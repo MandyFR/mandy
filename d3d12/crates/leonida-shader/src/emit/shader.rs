@@ -257,7 +257,7 @@ pub struct MeshOut {
 
 impl MeshOut {
     /// The layout for these maxima and signatures.
-    pub fn new(max_vertices: u32, max_primitives: u32, outputs: &[SigElement], prims: &[SigElement]) -> Self {
+    pub(crate) fn new(max_vertices: u32, max_primitives: u32, outputs: &[SigElement], prims: &[SigElement]) -> Self {
         let place = |first: u32, elements: &[SigElement]| {
             let mut at = Vec::with_capacity(elements.len());
             let mut next = first;
