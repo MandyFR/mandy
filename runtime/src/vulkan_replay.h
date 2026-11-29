@@ -1844,6 +1844,7 @@ inline target_dump::UavImage make_target_dump_uav(const ResourceBinding& binding
     uav.aspects = binding.aspects;
     uav.width = binding.width;
     uav.height = binding.height;
+    uav.depth = binding.depth;
     uav.mip_levels = binding.mip_levels;
     uav.array_layers = binding.array_layers;
     uav.mip = range.baseMipLevel;
@@ -5507,14 +5508,15 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data),
                                   &data);
             }
+            const bool dump_indirect =
+                vk.target_dump &&
+                (!ind->pipeline || (p.pipeline.bindless_set != VK_NULL_HANDLE && p.pipeline.writes_storage_image));
             for (std::uint32_t k = 0; k < records; ++k) {
                 vk.dispatch_indirect(command_buffer, indirect_buffer, arguments + VkDeviceSize(k) * stride);
+                if (dump_indirect)
+                    detail::dump_dispatch_targets(*vk.target_dump, command_buffer, true, tracker,
+                                                  predicate.buffer ? &predicate : nullptr);
             }
-            if (vk.target_dump)
-                detail::dump_dispatch_targets(
-                    *vk.target_dump, command_buffer,
-                    !ind->pipeline || (p.pipeline.bindless_set != VK_NULL_HANDLE && p.pipeline.writes_storage_image),
-                    tracker, predicate.buffer ? &predicate : nullptr);
             if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);
         } else if (const auto* xdxr_build = std::get_if<BuildAccelerationStructure>(&command);
                    xdxr_build && vk.xdxr_record) {

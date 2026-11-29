@@ -1654,6 +1654,10 @@ public:
     void set_target_dump_limits(VkDeviceSize max_bytes, std::uint32_t max_allocations) {
         target_dump_.set_staging_limits(max_bytes, max_allocations);
     }
+    void note_target_dump_storage_view(ResourceId id, const target_dump::StorageView& view) {
+        target_dump_.note_storage_view(id, view);
+    }
+    void fail_next_target_dump_prepare_for_test() noexcept { target_dump_.fail_next_prepare_for_test(); }
     VkDeviceSize target_dump_outstanding_bytes() const noexcept {
         return target_dump_.outstanding_staging_bytes();
     }
@@ -2638,11 +2642,13 @@ public:
             if (pool_) vk.vkDestroyCommandPool(context.device(), pool_, nullptr);
             throw;
         }
+        context_.target_dump_.note_queue_attached();
     }
 
     ~VulkanQueue() {
         auto& vk = context_.vk;
         stop_async();  // LEONIDA_SUBMIT_ASYNC: what is queued runs first
+        context_.target_dump_.note_queue_detached();
         std::fprintf(stderr, "[rt] d3d12: queue %p (progress %p) destroyed at t=%.3f s\n", static_cast<void*>(queue_),
                      static_cast<void*>(progress_), double(diagnostic_ms()) / 1000.0);
         context_.holds().detach(this);  // no thread releases into this queue from here on
@@ -3714,6 +3720,26 @@ private:
             if (!storage_images.empty()) context_.storage_pending_.clear();
             zero_buffers.swap(context_.zero_pending_);  // any queue can fill a buffer
         }
+        bool target_dump_active = false;
+        struct TargetDumpGuard {
+            TargetDump* dump = nullptr;
+            bool committed = false;
+            ~TargetDumpGuard() {
+                if (dump && !committed) dump->commit_submission(false, 0);
+            }
+        } target_dump_guard;
+        if (context_.target_dump_.enabled()) {
+            for (const VkSemaphore wait_sem : waits_) {
+                context_.target_dump_.note_queue_wait(queue_, wait_sem);
+            }
+            const std::uint64_t frame = submit_phases::totals().present_serial.load(std::memory_order_relaxed) + 1;
+            if (context_.target_dump_.active_for_frame(frame)) {
+                context_.target_dump_.begin_submission(frame, queue_);
+                replay.target_dump = &context_.target_dump_;
+                target_dump_guard.dump = &context_.target_dump_;
+                target_dump_active = true;
+            }
+        }
         for (const auto& zero : zero_buffers)
             context_.vk.vkCmdFillBuffer(command_buffer, zero.buffer, 0, VK_WHOLE_SIZE, 0);
         if (!zero_buffers.empty()) {
@@ -3729,6 +3755,10 @@ private:
             const VkImageSubresourceRange range{image->aspects, 0, image->mip_levels, 0, image->array_layers};
             auto pieces = detail::current(&next_tracker, id, range, VK_IMAGE_LAYOUT_UNDEFINED);
             detail::initialize(replay, command_buffer, *image, id, pieces, VK_IMAGE_LAYOUT_GENERAL, &next_tracker);
+            if (target_dump_active && image->aspects == VK_IMAGE_ASPECT_COLOR_BIT && !image->depth_uav &&
+                !image->stencil_uav) {
+                context_.target_dump_.note_storage_initialized(id, detail::make_target_dump_uav(*image, range));
+            }
         }
         // The prelude (set_prelude): recorded here, after the set's upload and before the lists, and in either case
         // after the last submission of another queue that recorded one (its pass writes what these lists read, and
@@ -3752,23 +3782,6 @@ private:
         bool wrote_readback = false;
         VkPipelineStageFlags2 readback_stages = 0;
         std::uint32_t open_labels = 0;  // events may span the lists of one ExecuteCommandLists
-        bool target_dump_active = false;
-        struct TargetDumpGuard {
-            TargetDump* dump = nullptr;
-            bool committed = false;
-            ~TargetDumpGuard() {
-                if (dump && !committed) dump->commit_submission(false, 0);
-            }
-        } target_dump_guard;
-        if (context_.target_dump_.enabled()) {
-            const std::uint64_t frame = submit_phases::totals().present_serial.load(std::memory_order_relaxed) + 1;
-            if (context_.target_dump_.active_for_frame(frame)) {
-                context_.target_dump_.begin_submission(frame, queue_);
-                replay.target_dump = &context_.target_dump_;
-                target_dump_guard.dump = &context_.target_dump_;
-                target_dump_active = true;
-            }
-        }
         CheckpointSubmission diagnostics;
         PFN_vkCmdSetCheckpointNV checkpoint = nullptr;
         if (execute_call) {
@@ -3829,8 +3842,16 @@ private:
             waits_.push_back(progress_);
             wait_values_.push_back(submitted_);
         }
-        const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0,
-                                               execute_call ? &diagnostics : nullptr);
+        bool target_dump_prepared = true;
+        if (target_dump_active) {
+            target_dump_prepared = context_.target_dump_.prepare_submission_commit();
+            if (!target_dump_prepared) {
+                std::fprintf(stderr,
+                             "[rt] target-dump: failed to prepare submission retirement record; aborting submission\n");
+            }
+        }
+        const bool submitted = ended && target_dump_prepared &&
+                               submit(command_buffer, VK_NULL_HANDLE, 0, execute_call ? &diagnostics : nullptr);
         if (mesh_draws)
             std::fprintf(stderr, "[rt] pso-mesh unix_ms=%lld draws=%u submitted=%d\n",
                          pipeline_profile::unix_ms(), mesh_draws, int(submitted));
@@ -4550,6 +4571,9 @@ private:
             return false;
         }
         const bool ok = (res == VK_SUCCESS);
+        if (ok && fence != VK_NULL_HANDLE && context_.target_dump_.enabled()) {
+            context_.target_dump_.note_queue_signal(queue_, fence, false);
+        }
         if (ok && gpu_latency::enabled()) {
             // LEONIDA_GPU_LATENCY=1: when the GPU finished this submission, measured from the submit.
             const auto kind = int(kind_);

@@ -12607,6 +12607,9 @@ public:
                     }
                 }
             }
+            if (has_storage_image && device_.context && device_.context->target_dump_enabled()) {
+                has_storage_image = leonida::target_dump::spirv_writes_storage_image(library->spirv(*entry));
+            }
             pipeline_.writes_storage_image = has_storage_image;
         } else {
             pipeline_.writes_storage_image = false;
@@ -20609,6 +20612,16 @@ private:
             const bool registered = state_.bind_image(words, image, bound, view_format,
                                                        channels_format, storage_format, resource.aspects(),
                                                        sampled, storage, slices);
+            if (registered && storage && !storage_plane && resource.aspects() == VK_IMAGE_ASPECT_COLOR_BIT) {
+                const bool is_3d = image.type == g::ImageType::image_3d;
+                const UINT mip_depth = std::max(1u, image.depth >> image.first_mip);
+                leonida::target_dump::StorageView sv{};
+                sv.format = storage_format;
+                sv.mip = image.first_mip;
+                sv.first_slice = is_3d ? slices.first : image.first_layer;
+                sv.slice_count = is_3d ? (slices.count ? slices.count : mip_depth) : image.layer_count;
+                state_.context->note_target_dump_storage_view(resource.id(), sv);
+            }
             if (registered && (resource.sparse_image() || storage_plane)) state_.context->note_shader_image(resource.id());
             if (!registered && (g::multisampled(image.type) || storage_plane)) return;
         }

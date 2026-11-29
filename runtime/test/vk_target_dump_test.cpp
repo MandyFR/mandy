@@ -703,6 +703,10 @@ struct MockDumpCounters {
     std::uint32_t memories_freed = 0;
     std::uint32_t copies = 0;
     std::uint64_t next_handle = 1;
+    bool map_succeeds = false;
+    std::vector<std::uint8_t> mapped_bytes;
+    std::vector<VkBufferImageCopy> copy_regions;
+    std::vector<std::string> events;
 };
 
 MockDumpCounters g_mock_dump;
@@ -729,18 +733,32 @@ VKAPI_ATTR void VKAPI_CALL mock_free_mem(VkDevice, VkDeviceMemory, const VkAlloc
     ++g_mock_dump.memories_freed;
 }
 VKAPI_ATTR VkResult VKAPI_CALL mock_bind_buf(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
-VKAPI_ATTR VkResult VKAPI_CALL mock_map_mem(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags,
-                                            void**) {
-    return VK_ERROR_MEMORY_MAP_FAILED;
+VKAPI_ATTR VkResult VKAPI_CALL mock_map_mem(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize size, VkMemoryMapFlags,
+                                            void** out) {
+    if (!g_mock_dump.map_succeeds) return VK_ERROR_MEMORY_MAP_FAILED;
+    if (g_mock_dump.mapped_bytes.size() < size) g_mock_dump.mapped_bytes.assign(static_cast<std::size_t>(size), 0x5Au);
+    *out = g_mock_dump.mapped_bytes.data();
+    return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL mock_unmap_mem(VkDevice, VkDeviceMemory) {}
 VKAPI_ATTR void VKAPI_CALL mock_barrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
                                         std::uint32_t, const VkMemoryBarrier*, std::uint32_t,
                                         const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
-VKAPI_ATTR void VKAPI_CALL mock_copy_img_buf(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, std::uint32_t,
-                                             const VkBufferImageCopy*) {
+VKAPI_ATTR void VKAPI_CALL mock_copy_img_buf(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, std::uint32_t count,
+                                             const VkBufferImageCopy* regions) {
     ++g_mock_dump.copies;
+    g_mock_dump.events.push_back("copy");
+    if (count > 0 && regions) g_mock_dump.copy_regions.push_back(regions[0]);
 }
+VKAPI_ATTR void VKAPI_CALL mock_dispatch_indirect(VkCommandBuffer, VkBuffer, VkDeviceSize) {
+    g_mock_dump.events.push_back("dispatch_indirect");
+}
+VKAPI_ATTR void VKAPI_CALL mock_bind_pipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
+VKAPI_ATTR void VKAPI_CALL mock_bind_descriptor_sets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
+                                                     std::uint32_t, std::uint32_t, const VkDescriptorSet*,
+                                                     std::uint32_t, const std::uint32_t*) {}
+VKAPI_ATTR void VKAPI_CALL mock_push_constants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t,
+                                               std::uint32_t, const void*) {}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_get_device_proc(VkDevice, const char* name) {
     if (std::strcmp(name, "vkCreateBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&mock_create_buffer);
     if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&mock_destroy_buffer);
@@ -773,9 +791,25 @@ int test_unit_helpers() {
     EXPECT(target_dump::raw_texel_size(VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT) == 4);
     EXPECT(target_dump::raw_texel_size(VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT) == 4);
     EXPECT(target_dump::raw_texel_size(VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT) == 2);
+    EXPECT(target_dump::raw_texel_size(VK_FORMAT_A4R4G4B4_UNORM_PACK16, VK_IMAGE_ASPECT_COLOR_BIT) == 2);
+    EXPECT(!target_dump::uses_png(VK_FORMAT_A4R4G4B4_UNORM_PACK16, VK_IMAGE_ASPECT_COLOR_BIT));
+    EXPECT(target_dump::format_name(VK_FORMAT_A4R4G4B4_UNORM_PACK16) == "VK_FORMAT_A4R4G4B4_UNORM_PACK16");
     EXPECT(target_dump::raw_texel_size(VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT) == 0);
 
-    // Queue-scoped UAV isolation, depth UAV skip, staging allocation/byte caps, and RAII cleanup.
+    // SPIR-V storage-image write classification: OpImageRead-only is false; OpImageWrite and OpImageTexelPointer are true.
+    {
+        const std::vector<std::uint32_t> read_only = {0x07230203u, 0x00010500u, 0u, 10u, 0u, (5u << 16) | 98u,
+                                                      1u,          2u,          3u, 4u};
+        const std::vector<std::uint32_t> writes = {0x07230203u, 0x00010500u, 0u, 10u, 0u, (4u << 16) | 99u, 1u, 2u, 3u};
+        const std::vector<std::uint32_t> atomic = {0x07230203u, 0x00010500u, 0u, 10u, 0u, (6u << 16) | 67u,
+                                                   1u,          2u,          3u, 4u,  5u};
+        EXPECT(!target_dump::spirv_writes_storage_image(read_only));
+        EXPECT(target_dump::spirv_writes_storage_image(writes));
+        EXPECT(target_dump::spirv_writes_storage_image(atomic));
+    }
+
+    // Queue-scoped UAV isolation, fence handoff, initial-state UAV, 3D Z slices, req.size staging caps, pre-submit OOM,
+    // multi-record indirect dispatch, stale index.json.tmp tolerance, and index retry.
     testfiles::ScratchDir unit_scratch("leonida_target_dump_unit");
     const fs::path unit_dir = unit_scratch.path() / "unit";
     EXPECT(set_target_dump_env(&unit_dir, ",1"));
@@ -787,6 +821,7 @@ int test_unit_helpers() {
         const auto queue_a = reinterpret_cast<VkQueue>(std::uintptr_t{0xA});
         const auto queue_b = reinterpret_cast<VkQueue>(std::uintptr_t{0xB});
         const auto fake_cb = reinterpret_cast<VkCommandBuffer>(std::uintptr_t{0xC});
+        const auto fake_fence = reinterpret_cast<VkSemaphore>(std::uintptr_t{0xF});
         dump.initialize(&mock_get_device_proc, fake_dev);
         VkPhysicalDeviceMemoryProperties mem{};
         mem.memoryTypeCount = 1;
@@ -813,33 +848,49 @@ int test_unit_helpers() {
         dump.begin_submission(1, queue_a);
         dump.note_uav(10, color_uav);
         dump.note_uav(11, depth_uav);
+        EXPECT(dump.prepare_submission_commit());
         dump.commit_submission(true, 1);
 
         // Dispatch on queue B must NOT capture queue A's UAV (no cross-queue transfer read).
         dump.begin_submission(1, queue_b);
         dump.after_dispatch(fake_cb, true, [](auto, auto, auto, auto) { return true; });
         EXPECT(g_mock_dump.copies == 0);
+        EXPECT(dump.prepare_submission_commit());
         dump.commit_submission(true, 2);
 
-        // Dispatch on queue A captures color_uav (1 allocation), and a second capture hits the 1-allocation cap.
+        // Read-only storage pipeline (writes_storage_image == false) must consume zero staging and emit zero copies.
+        dump.begin_submission(1, queue_a);
+        dump.after_dispatch(fake_cb, false, [](auto, auto, auto, auto) { return true; });
+        EXPECT(g_mock_dump.copies == 0);
+        EXPECT(dump.outstanding_staging_allocations() == 0 && dump.outstanding_staging_bytes() == 0);
+        EXPECT(dump.prepare_submission_commit());
+        dump.commit_submission(true, 3);
+
+        // Dispatch on queue A captures color_uav (1 allocation charged at req.size=256), and a second capture hits the
+        // 1-allocation cap.
         dump.begin_submission(1, queue_a);
         dump.after_dispatch(fake_cb, true, [](auto, auto, auto, auto) { return true; });
         EXPECT(g_mock_dump.copies == 1);
         EXPECT(dump.outstanding_staging_allocations() == 1);
-        EXPECT(dump.outstanding_staging_bytes() == 64);
+        EXPECT(dump.outstanding_staging_bytes() == 256);
         dump.after_dispatch(fake_cb, true, [](auto, auto, auto, auto) { return true; });
         EXPECT(g_mock_dump.copies == 1);  // capped at 1 outstanding allocation
-        // Rollback frees the staged buffer/memory via RAII and zeroes outstanding counters.
+        // Pre-submit allocation failure rolls back cleanly with zero deadlock and frees staging buffers.
+        dump.fail_next_prepare_for_test();
+        EXPECT(!dump.prepare_submission_commit());
         dump.commit_submission(false, 0);
         EXPECT(dump.outstanding_staging_allocations() == 0);
         EXPECT(dump.outstanding_staging_bytes() == 0);
         EXPECT(g_mock_dump.buffers_created == 1 && g_mock_dump.buffers_destroyed == 1);
         EXPECT(g_mock_dump.memories_allocated == 1 && g_mock_dump.memories_freed == 1);
 
+        // Staging byte limit must charge req.size (256 bytes per allocation), so a 512-byte cap allows 2 allocations
+        // and rejects the 3rd before vkAllocateMemory.
         dump.set_staging_limits(512, 4);
         color_uav.mip_levels = 2;
         color_uav.array_layers = 2;
         g_mock_dump.copies = 0;
+        const std::uint32_t allocs_before_cap = g_mock_dump.memories_allocated;
         dump.begin_submission(1, queue_a);
         dump.note_uav(10, color_uav, VK_REMAINING_MIP_LEVELS, VK_REMAINING_ARRAY_LAYERS);
         dump.clear_uav(10, 1, 1, 1, 1);
@@ -849,17 +900,187 @@ int test_unit_helpers() {
             captured.emplace_back(mip, layer);
             return true;
         });
-        EXPECT(g_mock_dump.copies == 3 && captured.size() == 3);
+        EXPECT(captured.size() == 3);
         EXPECT((captured[0] == std::pair{0u, 0u}));
         EXPECT((captured[1] == std::pair{0u, 1u}));
         EXPECT((captured[2] == std::pair{1u, 0u}));
+        EXPECT(g_mock_dump.copies == 2);
+        EXPECT(g_mock_dump.memories_allocated == allocs_before_cap + 2);
+        EXPECT(dump.outstanding_staging_bytes() == 512);
+        dump.commit_submission(false, 0);
+        EXPECT(dump.outstanding_staging_bytes() == 0);
+
+        // With enough byte budget (1024 >= 3 * 256), all 3 surviving subresources are copied, and forgetting prevents
+        // rollback from reviving them.
+        dump.set_staging_limits(1024, 4);
+        g_mock_dump.copies = 0;
+        dump.begin_submission(1, queue_a);
+        dump.note_uav(10, color_uav, VK_REMAINING_MIP_LEVELS, VK_REMAINING_ARRAY_LAYERS);
+        dump.clear_uav(10, 1, 1, 1, 1);
+        dump.after_dispatch(fake_cb, true, [](auto id, auto, auto, auto) { return id == 10; });
+        EXPECT(g_mock_dump.copies == 3);
         dump.forget_resource(10);
         dump.commit_submission(false, 0);
-
         dump.begin_submission(1, queue_a);
         dump.after_dispatch(fake_cb, true, [](auto, auto, auto, auto) { return true; });
         EXPECT(g_mock_dump.copies == 3);
         dump.commit_submission(false, 0);
+
+        // Cross-queue fence handoff without a second transition: A transitions X (id=10), signals fence to B, then A
+        // transitions Y (id=12) and dispatches. A's dump must capture only Y, never X.
+        color_uav.mip_levels = 1;
+        color_uav.array_layers = 1;
+        target_dump::UavImage other_uav = color_uav;
+        other_uav.image = reinterpret_cast<VkImage>(std::uintptr_t{0x103});
+        dump.note_queue_attached();
+        dump.note_queue_attached();
+        dump.begin_submission(1, queue_a);
+        dump.note_uav(10, color_uav);
+        EXPECT(dump.prepare_submission_commit());
+        dump.commit_submission(true, 4);
+        dump.note_queue_signal(queue_a, fake_fence, false);
+        dump.note_queue_wait(queue_b, fake_fence);
+        std::vector<std::uint64_t> queried_ids;
+        g_mock_dump.copies = 0;
+        dump.begin_submission(1, queue_a);
+        dump.note_uav(12, other_uav);
+        dump.after_dispatch(fake_cb, true, [&](auto id, auto, auto, auto) {
+            queried_ids.push_back(id);
+            return true;
+        });
+        EXPECT(g_mock_dump.copies == 1 && queried_ids.size() == 1 && queried_ids[0] == 12);
+        dump.commit_submission(false, 0);
+        dump.forget_resource(10);
+        dump.forget_resource(12);
+        dump.note_queue_detached();
+        dump.note_queue_detached();
+
+        // Initial-state UAV (no transition or clear): storage view + storage initialization populates active_uavs_,
+        // whereas an SRV-only image with no storage view is ignored.
+        g_mock_dump.copies = 0;
+        dump.note_storage_view(20, {VK_FORMAT_R8G8B8A8_UNORM, 0, 0, 1});
+        dump.begin_submission(1, queue_a);
+        dump.note_storage_initialized(20, color_uav);
+        dump.note_storage_initialized(21, other_uav);
+        queried_ids.clear();
+        dump.after_dispatch(fake_cb, true, [&](auto id, auto, auto, auto) {
+            queried_ids.push_back(id);
+            return true;
+        });
+        EXPECT(g_mock_dump.copies == 1 && queried_ids.size() == 1 && queried_ids[0] == 20);
+        dump.commit_submission(false, 0);
+        dump.forget_resource(20);
+
+        // Volume 3D UAV: storage view targeting Z slice 2 must read imageOffset.z = 2 (not slice 0) and query layout
+        // tracker on Vulkan array layer 0.
+        target_dump::UavImage vol_uav{};
+        vol_uav.image = reinterpret_cast<VkImage>(std::uintptr_t{0x104});
+        vol_uav.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vol_uav.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        vol_uav.width = 4;
+        vol_uav.height = 4;
+        vol_uav.depth = 4;
+        vol_uav.mip_levels = 1;
+        vol_uav.array_layers = 1;
+        vol_uav.volume = true;
+        g_mock_dump.copies = 0;
+        g_mock_dump.copy_regions.clear();
+        dump.note_storage_view(30, {VK_FORMAT_R8G8B8A8_UNORM, 0, 2, 1});
+        dump.begin_submission(1, queue_a);
+        dump.note_uav(30, vol_uav, 1, 1);
+        std::uint32_t queried_layout_layer = UINT32_MAX;
+        dump.after_dispatch(fake_cb, true, [&](auto id, auto, auto, auto layout_layer) {
+            if (id != 30) return false;
+            queried_layout_layer = layout_layer;
+            return true;
+        });
+        EXPECT(g_mock_dump.copies == 1 && queried_layout_layer == 0);
+        EXPECT(g_mock_dump.copy_regions.size() == 1);
+        EXPECT(g_mock_dump.copy_regions[0].imageSubresource.baseArrayLayer == 0);
+        EXPECT(g_mock_dump.copy_regions[0].imageOffset.z == 2);
+        EXPECT(g_mock_dump.copy_regions[0].imageExtent.depth == 1);
+        dump.commit_submission(false, 0);
+        dump.forget_resource(30);
+
+        // Multi-record ExecuteIndirect(DISPATCH): capture must fire after each indirect dispatch record, not once
+        // after the whole loop.
+        {
+            CommandList ind_list;
+            ExecuteIndirect ind{};
+            ind.kind = IndirectKind::dispatch;
+            ind.argument_buffer = 40;
+            ind.max_count = 2;
+            ind.stride = 16;
+            ind.pipeline = 41;
+            EXPECT(ind_list.execute_indirect(ind));
+            EXPECT(ind_list.close());
+
+            ResourceBinding arg_binding{};
+            arg_binding.buffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x201});
+            arg_binding.size = 64;
+            arg_binding.indirect_arguments = true;
+
+            ComputePipeline ind_pipe{};
+            ind_pipe.pipeline = reinterpret_cast<VkPipeline>(std::uintptr_t{0x202});
+            ind_pipe.layout = reinterpret_cast<VkPipelineLayout>(std::uintptr_t{0x203});
+            ind_pipe.bindless_set = reinterpret_cast<VkDescriptorSet>(std::uintptr_t{0x204});
+            ind_pipe.writes_storage_image = true;
+
+            ReplayFunctions rf{};
+            rf.bind_pipeline = &mock_bind_pipeline;
+            rf.bind_descriptor_sets = &mock_bind_descriptor_sets;
+            rf.push_constants = &mock_push_constants;
+            rf.dispatch_indirect = &mock_dispatch_indirect;
+            rf.compute_pipeline = [&](std::uintptr_t id) -> const ComputePipeline* {
+                return id == 41 ? &ind_pipe : nullptr;
+            };
+            rf.target_dump = &dump;
+
+            g_mock_dump.copies = 0;
+            g_mock_dump.events.clear();
+            dump.begin_submission(1, queue_a);
+            dump.note_uav(42, color_uav);
+            PreparedList prep;
+            const auto pr = prepare(
+                ind_list, [&](ResourceId id) -> const ResourceBinding* { return id == 40 ? &arg_binding : nullptr; },
+                rf, prep);
+            EXPECT(pr == ReplayResult::success);
+            emit(prep, fake_cb, rf, nullptr, nullptr);
+            EXPECT(g_mock_dump.copies == 2);
+            EXPECT(g_mock_dump.events.size() == 4);
+            EXPECT(g_mock_dump.events[0] == "dispatch_indirect" && g_mock_dump.events[1] == "copy" &&
+                   g_mock_dump.events[2] == "dispatch_indirect" && g_mock_dump.events[3] == "copy");
+            dump.commit_submission(false, 0);
+            dump.forget_resource(42);
+        }
+
+        // Successful submit retains staging buffers until retirement, tolerates a leftover index.json.tmp, and retries
+        // index publication on finalize after a failed write.
+        g_mock_dump.map_succeeds = true;
+        g_mock_dump.copies = 0;
+        EXPECT(std::ofstream(unit_dir / "index.json.tmp").put('S'));
+        // Place a directory at index.json so the first drain's rename fails, then remove it before finalize.
+        EXPECT(fs::create_directory(unit_dir / "index.json"));
+        dump.begin_submission(1, queue_a);
+        dump.note_uav(50, color_uav);
+        dump.after_dispatch(fake_cb, true, [](auto, auto, auto, auto) { return true; });
+        EXPECT(g_mock_dump.copies == 1);
+        EXPECT(dump.prepare_submission_commit());
+        dump.commit_submission(true, 10);
+        EXPECT(dump.has_pending() && dump.outstanding_staging_allocations() == 1);
+        dump.drain(9, 1);  // ticket 10 not yet retired: buffer must stay alive
+        EXPECT(dump.has_pending() && dump.outstanding_staging_allocations() == 1);
+        dump.drain(10, 1);  // ticket 10 retired: target written, index.json blocked by directory
+        EXPECT(!dump.has_pending() && dump.outstanding_staging_allocations() == 0);
+        EXPECT(fs::is_directory(unit_dir / "index.json"));
+        EXPECT(fs::remove(unit_dir / "index.json"));
+        dump.finalize_for_teardown();
+        EXPECT(fs::is_regular_file(unit_dir / "index.json"));
+        std::vector<std::uint8_t> index_bytes;
+        EXPECT(read_file_bytes(unit_dir / "index.json", index_bytes));
+        const std::string index_text(index_bytes.begin(), index_bytes.end());
+        EXPECT(index_text.find("\"frame\": 1") != std::string::npos);
+        EXPECT(index_text.find("pass_0000_uav0.png") != std::string::npos);
     }
     EXPECT(set_target_dump_env(nullptr, nullptr));
     return 0;

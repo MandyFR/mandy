@@ -7,13 +7,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -97,6 +100,7 @@ inline unsigned raw_texel_size(VkFormat format, VkImageAspectFlags aspect) {
     case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
     case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
     case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+    case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
         return 2;
     case VK_FORMAT_R8G8B8A8_SNORM:
     case VK_FORMAT_R8G8B8A8_UINT:
@@ -195,6 +199,7 @@ inline std::string format_name(VkFormat format) {
     case VK_FORMAT_B5G5R5A1_UNORM_PACK16: return "VK_FORMAT_B5G5R5A1_UNORM_PACK16";
     case VK_FORMAT_R4G4B4A4_UNORM_PACK16: return "VK_FORMAT_R4G4B4A4_UNORM_PACK16";
     case VK_FORMAT_B4G4R4A4_UNORM_PACK16: return "VK_FORMAT_B4G4R4A4_UNORM_PACK16";
+    case VK_FORMAT_A4R4G4B4_UNORM_PACK16: return "VK_FORMAT_A4R4G4B4_UNORM_PACK16";
     case VK_FORMAT_D16_UNORM: return "VK_FORMAT_D16_UNORM";
     case VK_FORMAT_D16_UNORM_S8_UINT: return "VK_FORMAT_D16_UNORM_S8_UINT";
     case VK_FORMAT_D32_SFLOAT: return "VK_FORMAT_D32_SFLOAT";
@@ -221,16 +226,42 @@ struct TargetImage {
     std::string slot;
 };
 
+inline bool spirv_writes_storage_image(std::span<const std::uint32_t> words) noexcept {
+    constexpr std::uint32_t kSpirvMagic = 0x07230203u;
+    constexpr std::uint16_t kOpImageTexelPointer = 67u;
+    constexpr std::uint16_t kOpImageWrite = 99u;
+    if (words.size() < 5 || words[0] != kSpirvMagic) return true;
+    std::size_t i = 5;
+    while (i < words.size()) {
+        const std::uint32_t word = words[i];
+        const std::uint32_t count = word >> 16;
+        const std::uint16_t op = static_cast<std::uint16_t>(word & 0xFFFFu);
+        if (count == 0 || count > words.size() - i) return true;
+        if (op == kOpImageWrite || op == kOpImageTexelPointer) return true;
+        i += count;
+    }
+    return false;
+}
+
+struct StorageView {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    std::uint32_t mip = 0;
+    std::uint32_t first_slice = 0;  // array layer for 1D/2D/Array, FirstWSlice for 3D
+    std::uint32_t slice_count = 1;  // array layer count or WSize for 3D
+};
+
 struct UavImage {
     VkImage image = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
     std::uint32_t width = 1;
     std::uint32_t height = 1;
+    std::uint32_t depth = 1;
     std::uint32_t mip_levels = 1;
     std::uint32_t array_layers = 1;
     std::uint32_t mip = 0;
     std::uint32_t layer = 0;
+    std::uint32_t slice_count = 1;
     std::uint32_t samples = 1;
     bool volume = false;
 };
@@ -396,6 +427,7 @@ public:
     }
 
     void begin_submission(std::uint64_t frame, VkQueue queue = VK_NULL_HANDLE) {
+        staged_batch_.clear();
         pending_passes_.clear();
         pending_captured_ = false;
         current_queue_ = queue;
@@ -406,8 +438,86 @@ public:
         const std::uint64_t target = target_frame_.load(std::memory_order_relaxed);
         capturing_ = target != 0 && frame == target && device_ != VK_NULL_HANDLE && fns_.complete() &&
                      memory_.memoryTypeCount != 0;
-        if (capturing_) saw_target_frame_.store(true, std::memory_order_relaxed);
+        if (capturing_) {
+            saw_target_frame_.store(true, std::memory_order_relaxed);
+            std::lock_guard io_lock(io_mutex_);
+            if (!index_written_) index_dirty_ = true;
+        }
         next_pass_ = committed_passes_;
+    }
+
+    void note_queue_attached() {
+        std::lock_guard lock(mutex_);
+        ++attached_queues_;
+        if (attached_queues_ > 1) {
+            for (auto& [key, tracked] : active_uavs_) tracked.queue = VK_NULL_HANDLE;
+        }
+    }
+
+    void note_queue_detached() {
+        std::lock_guard lock(mutex_);
+        if (attached_queues_ > 0) --attached_queues_;
+    }
+
+    void note_queue_signal(VkQueue queue, VkSemaphore fence = VK_NULL_HANDLE, bool force_release = true) {
+        if (!queue) return;
+        std::lock_guard lock(mutex_);
+        if (fence != VK_NULL_HANDLE) fence_signaler_[fence] = queue;
+        if (force_release || attached_queues_ > 1) {
+            for (auto& [key, tracked] : active_uavs_) {
+                if (tracked.queue == queue) tracked.queue = VK_NULL_HANDLE;
+            }
+        }
+    }
+
+    void note_queue_wait(VkQueue waiter, VkSemaphore fence) {
+        if (!waiter || fence == VK_NULL_HANDLE) return;
+        std::lock_guard lock(mutex_);
+        const auto it = fence_signaler_.find(fence);
+        if (it == fence_signaler_.end() || it->second == waiter) return;
+        const VkQueue signaler = it->second;
+        for (auto& [key, tracked] : active_uavs_) {
+            if (tracked.queue == signaler) tracked.queue = VK_NULL_HANDLE;
+        }
+    }
+
+    void note_storage_view(std::uint64_t id, const StorageView& view) {
+        if (!id || !enabled()) return;
+        std::lock_guard lock(mutex_);
+        auto& views = storage_views_[id];
+        for (const auto& existing : views) {
+            if (existing.format == view.format && existing.mip == view.mip &&
+                existing.first_slice == view.first_slice && existing.slice_count == view.slice_count) {
+                return;
+            }
+        }
+        views.push_back(view);
+    }
+
+    void note_storage_initialized(std::uint64_t id, const UavImage& image) {
+        if (!id || !image.image || image.aspects != VK_IMAGE_ASPECT_COLOR_BIT || !current_queue_) return;
+        std::lock_guard lock(mutex_);
+        const auto it = storage_views_.find(id);
+        if (it == storage_views_.end() || it->second.empty()) return;
+        for (const auto& view : it->second) {
+            if (view.mip >= image.mip_levels) continue;
+            if (image.volume) {
+                UavImage subresource = image;
+                subresource.mip = view.mip;
+                subresource.layer = 0;
+                active_uavs_.insert_or_assign(UavKey{id, view.mip, 0u}, TrackedUav{current_queue_, subresource});
+            } else {
+                if (view.first_slice >= image.array_layers) continue;
+                const auto layer_end =
+                    view.first_slice + std::min(view.slice_count, image.array_layers - view.first_slice);
+                for (auto layer = view.first_slice; layer < layer_end; ++layer) {
+                    UavImage subresource = image;
+                    subresource.mip = view.mip;
+                    subresource.layer = layer;
+                    active_uavs_.insert_or_assign(UavKey{id, view.mip, layer}, TrackedUav{current_queue_, subresource});
+                }
+            }
+        }
     }
 
     void note_uav(std::uint64_t id, const UavImage& image, std::uint32_t mip_count = 1,
@@ -415,10 +525,19 @@ public:
         // Depth/stencil UAVs write to separate storage-plane child images rather than the parent depth image; skip them
         // so post-dispatch capture never dumps stale pre-dispatch parent depth.
         if (!id || !image.image || image.aspects != VK_IMAGE_ASPECT_COLOR_BIT) return;
-        if (image.mip >= image.mip_levels || image.layer >= image.array_layers) return;
+        if (image.mip >= image.mip_levels) return;
         const auto mip_end = image.mip + std::min(mip_count, image.mip_levels - image.mip);
-        const auto layer_end = image.layer + std::min(layer_count, image.array_layers - image.layer);
         std::lock_guard lock(mutex_);
+        if (image.volume) {
+            for (auto mip = image.mip; mip < mip_end; ++mip) {
+                UavImage subresource = image;
+                subresource.mip = mip;
+                active_uavs_.insert_or_assign(UavKey{id, mip, 0u}, TrackedUav{current_queue_, subresource});
+            }
+            return;
+        }
+        if (image.layer >= image.array_layers) return;
+        const auto layer_end = image.layer + std::min(layer_count, image.array_layers - image.layer);
         for (auto mip = image.mip; mip < mip_end; ++mip) {
             for (auto layer = image.layer; layer < layer_end; ++layer) {
                 UavImage subresource = image;
@@ -436,7 +555,7 @@ public:
         while (it != active_uavs_.end() && std::get<0>(it->first) == id) {
             const UavImage& entry = it->second.image;
             if (entry.mip - base_mip >= level_count) break;
-            if (entry.layer >= base_layer && entry.layer - base_layer < layer_count)
+            if (entry.volume || (entry.layer >= base_layer && entry.layer - base_layer < layer_count))
                 it = active_uavs_.erase(it);
             else
                 ++it;
@@ -448,6 +567,7 @@ public:
         std::lock_guard lock(mutex_);
         erase_resource(active_uavs_, id);
         erase_resource(saved_uavs_, id);
+        storage_views_.erase(id);
     }
 
     void after_rendering(VkCommandBuffer cb, std::span<const TargetImage> targets,
@@ -459,7 +579,7 @@ public:
     template<typename IsGeneral>
     void after_dispatch(VkCommandBuffer cb, bool writes_storage_image, IsGeneral&& is_general,
                         const VkConditionalRenderingBeginInfoEXT* predicate = nullptr) {
-        if (!capturing_ || !writes_storage_image) return;
+        if (!capturing_ || !writes_storage_image || !current_queue_) return;
         std::vector<TargetImage> targets;
         {
             std::lock_guard lock(mutex_);
@@ -467,12 +587,71 @@ public:
             std::uint32_t slot_index = 0;
             for (const auto& [key, tracked] : active_uavs_) {
                 if (tracked.queue != current_queue_) continue;
+                const std::uint64_t id = std::get<0>(key);
                 const UavImage& uav = tracked.image;
                 if (!uav.image || uav.samples > 1 || uav.aspects != VK_IMAGE_ASPECT_COLOR_BIT) continue;
-                if (!is_general(std::get<0>(key), uav.aspects, uav.mip, uav.layer)) continue;
+                const std::uint32_t layout_layer = uav.volume ? 0u : uav.layer;
+                if (!is_general(id, uav.aspects, uav.mip, layout_layer)) continue;
+
+                const auto sv_it = storage_views_.find(id);
+                const bool has_views = sv_it != storage_views_.end() && !sv_it->second.empty();
+                if (uav.volume) {
+                    const std::uint32_t mip_depth = std::max(1u, uav.depth >> uav.mip);
+                    std::vector<std::pair<std::uint32_t, VkFormat>> slices;
+                    if (has_views) {
+                        for (const auto& view : sv_it->second) {
+                            if (view.mip != uav.mip || view.first_slice >= mip_depth) continue;
+                            const std::uint32_t z_end =
+                                view.first_slice + std::min(view.slice_count, mip_depth - view.first_slice);
+                            const VkFormat fmt = view.format != VK_FORMAT_UNDEFINED ? view.format : uav.format;
+                            for (std::uint32_t z = view.first_slice; z < z_end; ++z) slices.emplace_back(z, fmt);
+                        }
+                    } else if (uav.layer < mip_depth) {
+                        const std::uint32_t z_count = std::max(1u, uav.slice_count);
+                        const std::uint32_t z_end = uav.layer + std::min(z_count, mip_depth - uav.layer);
+                        for (std::uint32_t z = uav.layer; z < z_end; ++z) slices.emplace_back(z, uav.format);
+                    }
+                    std::sort(slices.begin(), slices.end(),
+                              [](const auto& a, const auto& b) { return a.first < b.first; });
+                    slices.erase(std::unique(slices.begin(), slices.end(),
+                                             [](const auto& a, const auto& b) { return a.first == b.first; }),
+                                 slices.end());
+                    for (const auto& [z, fmt] : slices) {
+                        TargetImage target{};
+                        target.image = uav.image;
+                        target.format = fmt;
+                        target.image_format = uav.format;
+                        target.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+                        target.layout_aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+                        target.layout = VK_IMAGE_LAYOUT_GENERAL;
+                        target.width = std::max(1u, uav.width >> uav.mip);
+                        target.height = std::max(1u, uav.height >> uav.mip);
+                        target.mip = uav.mip;
+                        target.layer = z;
+                        target.samples = uav.samples;
+                        target.volume = true;
+                        target.slot = "uav" + std::to_string(slot_index++);
+                        targets.push_back(std::move(target));
+                    }
+                    continue;
+                }
+
+                VkFormat view_format = uav.format;
+                if (has_views) {
+                    bool covered = false;
+                    for (const auto& view : sv_it->second) {
+                        if (view.mip == uav.mip && uav.layer >= view.first_slice &&
+                            uav.layer - view.first_slice < view.slice_count) {
+                            if (view.format != VK_FORMAT_UNDEFINED) view_format = view.format;
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (!covered) continue;
+                }
                 TargetImage target{};
                 target.image = uav.image;
-                target.format = uav.format;
+                target.format = view_format;
                 target.image_format = uav.format;
                 target.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
                 target.layout_aspects = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -482,7 +661,7 @@ public:
                 target.mip = uav.mip;
                 target.layer = uav.layer;
                 target.samples = uav.samples;
-                target.volume = uav.volume;
+                target.volume = false;
                 target.slot = "uav" + std::to_string(slot_index++);
                 targets.push_back(std::move(target));
             }
@@ -490,25 +669,47 @@ public:
         if (!targets.empty()) capture_pass(cb, "dispatch", targets, true, predicate);
     }
 
-    void commit_submission(bool submitted, std::uint64_t ticket) {
+    void fail_next_prepare_for_test() noexcept { fail_prepare_once_.store(true, std::memory_order_relaxed); }
+
+    bool prepare_submission_commit() noexcept {
+        staged_batch_.clear();
+        if (pending_passes_.empty()) return true;
+        if (fail_prepare_once_.exchange(false, std::memory_order_relaxed)) {
+            return false;
+        }
+        try {
+            staged_batch_.emplace_back();
+            staged_batch_.front().passes = std::move(pending_passes_);
+            pending_passes_.clear();
+            return true;
+        } catch (const std::bad_alloc&) {
+            staged_batch_.clear();
+            return false;
+        }
+    }
+
+    void commit_submission(bool submitted, std::uint64_t ticket) noexcept {
         if (!submitted) {
             {
                 std::lock_guard lock(mutex_);
-                active_uavs_ = std::move(saved_uavs_);
+                active_uavs_.swap(saved_uavs_);
+                saved_uavs_.clear();
             }
+            staged_batch_.clear();
             pending_passes_.clear();
             pending_captured_ = false;
             capturing_ = false;
             current_queue_ = VK_NULL_HANDLE;
             return;
         }
-        if (!pending_passes_.empty()) {
+        if (!staged_batch_.empty()) {
             committed_passes_ = next_pass_;
+            staged_batch_.front().ticket = ticket;
             std::lock_guard lock(mutex_);
-            in_flight_.push_back({ticket, std::move(pending_passes_)});
+            in_flight_.splice(in_flight_.end(), staged_batch_);
             has_pending_.store(true, std::memory_order_release);
-        }
-        {
+            saved_uavs_.clear();
+        } else {
             std::lock_guard lock(mutex_);
             saved_uavs_.clear();
         }
@@ -526,17 +727,16 @@ public:
     }
 
     void drain(std::uint64_t completed_ticket, std::uint64_t current_frame = 0) {
-        std::vector<InFlightBatch> ready;
+        std::list<InFlightBatch> ready;
         {
             std::lock_guard lock(mutex_);
             if (!in_flight_.empty()) {
                 for (auto it = in_flight_.begin(); it != in_flight_.end();) {
+                    auto next = std::next(it);
                     if (it->ticket <= completed_ticket) {
-                        ready.push_back(std::move(*it));
-                        it = in_flight_.erase(it);
-                    } else {
-                        ++it;
+                        ready.splice(ready.end(), in_flight_, it);
                     }
+                    it = next;
                 }
                 has_pending_.store(!in_flight_.empty(), std::memory_order_release);
             }
@@ -557,6 +757,7 @@ public:
             }
             std::stable_sort(completed_passes_.begin(), completed_passes_.end(),
                              [](const IndexPass& a, const IndexPass& b) { return a.pass < b.pass; });
+            index_dirty_ = true;
             write_index_locked();
         }
         if (current_frame > 0) finalize_if_complete(current_frame);
@@ -565,15 +766,17 @@ public:
     void finalize_for_teardown() {
         if (!configured_frame_) return;
         std::lock_guard io_lock(io_mutex_);
-        if ((saw_target_frame_.load(std::memory_order_relaxed) || !completed_passes_.empty()) && !index_written_) {
+        if ((saw_target_frame_.load(std::memory_order_relaxed) || !completed_passes_.empty()) &&
+            (!index_written_ || index_dirty_)) {
             write_index_locked();
         }
         target_frame_.store(0, std::memory_order_relaxed);
     }
 
     void discard_pending() {
+        staged_batch_.clear();
         pending_passes_.clear();
-        std::vector<InFlightBatch> leftovers;
+        std::list<InFlightBatch> leftovers;
         {
             std::lock_guard lock(mutex_);
             leftovers.swap(in_flight_);
@@ -691,33 +894,77 @@ private:
         });
     }
 
-    static bool open_exclusive(const std::filesystem::path& path, std::FILE*& file) {
+    static int open_exclusive(const std::filesystem::path& path, std::FILE*& file) {
         file = nullptr;
 #ifdef _WIN32
-        return _wfopen_s(&file, path.c_str(), L"wbx") == 0 && file != nullptr;
+        const errno_t err = _wfopen_s(&file, path.c_str(), L"wbx");
+        return (err == 0 && file != nullptr) ? 0 : static_cast<int>(err ? err : errno);
 #else
         file = std::fopen(path.c_str(), "wbx");
-        return file != nullptr;
+        return file != nullptr ? 0 : errno;
 #endif
+    }
+
+    static std::string utf8_filename(const std::filesystem::path& path) {
+        const auto u8 = path.filename().u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    }
+
+    static void report_publish_error(const std::filesystem::path& path, const char* op, int err_code,
+                                     const std::string& detail = {}) {
+        const std::string name = utf8_filename(path);
+        if (!detail.empty()) {
+            std::fprintf(stderr, "[rt] target-dump: failed to %s '%s': %s\n", op, name.c_str(), detail.c_str());
+        } else {
+            std::fprintf(stderr, "[rt] target-dump: failed to %s '%s' (errno=%d)\n", op, name.c_str(), err_code);
+        }
     }
 
     template<typename Writer>
     static bool publish_file(const std::filesystem::path& path, Writer&& writer) {
-        auto tmp = path;
-        tmp += ".tmp";
+        static std::atomic<std::uint64_t> temp_counter{0};
+        static const std::uint64_t run_nonce =
+            static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&temp_counter));
+        std::filesystem::path tmp;
         std::FILE* file = nullptr;
-        if (!open_exclusive(tmp, file)) return false;
+        int open_err = 0;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const std::uint64_t seq = temp_counter.fetch_add(1, std::memory_order_relaxed);
+            tmp = path;
+            tmp += ".tmp." + std::to_string(run_nonce) + "." + std::to_string(seq);
+            open_err = open_exclusive(tmp, file);
+            if (open_err == 0) break;
+            if (open_err != EEXIST) break;
+        }
+        if (open_err != 0 || !file) {
+            report_publish_error(path, "create temporary file for", open_err);
+            return false;
+        }
         bool ok = false;
+        int write_err = 0;
         try {
             ok = writer(file);
-        } catch (const std::exception&) {
+            if (!ok) write_err = errno;
+        } catch (const std::exception& e) {
+            ok = false;
+            report_publish_error(path, "write", 0, e.what());
+        }
+        if (!ok && write_err != 0) {
+            report_publish_error(path, "write", write_err);
+        } else if (!ok) {
+            report_publish_error(path, "write", errno);
+        }
+        if (std::fclose(file) != 0) {
+            const int close_err = errno;
+            if (ok) report_publish_error(path, "close", close_err);
             ok = false;
         }
-        if (std::fclose(file) != 0) ok = false;
         std::error_code ec;
         if (ok) {
             std::filesystem::rename(tmp, path, ec);
             if (!ec) return true;
+            report_publish_error(path, "rename", ec.value(), ec.message());
         }
         std::filesystem::remove(tmp, ec);
         return false;
@@ -733,29 +980,32 @@ private:
         outstanding_staging_bytes_ = outstanding_staging_bytes_ >= bytes ? outstanding_staging_bytes_ - bytes : 0;
     }
 
+    void log_staging_limit_locked() {
+        if (!staging_limit_logged_.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[rt] target-dump: staging limit reached (%u/%u allocations, %llu/%llu bytes); "
+                         "skipping further captures until earlier submissions retire\n",
+                         outstanding_staging_allocations_, max_staging_allocations_,
+                         static_cast<unsigned long long>(outstanding_staging_bytes_),
+                         static_cast<unsigned long long>(max_staging_bytes_));
+        }
+    }
+
     bool allocate_staging(VkDeviceSize bytes, StagingAllocation& out) {
         out.reset();
         {
             std::lock_guard lock(mutex_);
             if (outstanding_staging_allocations_ >= max_staging_allocations_ || bytes > max_staging_bytes_ ||
                 outstanding_staging_bytes_ > max_staging_bytes_ - bytes) {
-                if (!staging_limit_logged_.exchange(true, std::memory_order_relaxed)) {
-                    std::fprintf(stderr,
-                                 "[rt] target-dump: staging limit reached (%u/%u allocations, %llu/%llu bytes); "
-                                 "skipping further captures until earlier submissions retire\n",
-                                 outstanding_staging_allocations_, max_staging_allocations_,
-                                 static_cast<unsigned long long>(outstanding_staging_bytes_),
-                                 static_cast<unsigned long long>(max_staging_bytes_));
-                }
+                log_staging_limit_locked();
                 return false;
             }
             ++outstanding_staging_allocations_;
-            outstanding_staging_bytes_ += bytes;
         }
 
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
-        StagingAllocation guard(this, VK_NULL_HANDLE, VK_NULL_HANDLE, bytes);
+        StagingAllocation guard(this, VK_NULL_HANDLE, VK_NULL_HANDLE, 0);
         VkBufferCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         info.size = bytes;
@@ -766,6 +1016,17 @@ private:
 
         VkMemoryRequirements req{};
         fns_.buffer_requirements(device_, buffer, &req);
+        const VkDeviceSize charged = std::max(bytes, req.size);
+        {
+            std::lock_guard lock(mutex_);
+            if (charged > max_staging_bytes_ || outstanding_staging_bytes_ > max_staging_bytes_ - charged) {
+                log_staging_limit_locked();
+                return false;
+            }
+            outstanding_staging_bytes_ += charged;
+        }
+        guard.bytes = charged;
+
         const auto order = memory_type_order(
             memory_, req.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -905,8 +1166,12 @@ private:
                                std::vector<IndexTarget>& out_targets) {
         if (!target.staging) return false;
         void* mapped = nullptr;
-        if (fns_.map_memory(device_, target.staging.memory, 0, target.bytes, 0, &mapped) != VK_SUCCESS || !mapped)
+        const VkResult map_res = fns_.map_memory(device_, target.staging.memory, 0, target.bytes, 0, &mapped);
+        if (map_res != VK_SUCCESS || !mapped) {
+            std::fprintf(stderr, "[rt] target-dump: failed to map staging memory for pass %u slot '%s' (VkResult=%d)\n",
+                         pass_number, target.slot.c_str(), int(map_res));
             return false;
+        }
         const auto* bytes = static_cast<const std::uint8_t*>(mapped);
         const bool png = uses_png(target.format, target.aspect);
         char prefix[32];
@@ -933,6 +1198,9 @@ private:
                 return std::fwrite(json.data(), 1, json.size(), file) == json.size();
             })) {
             index_written_ = true;
+            index_dirty_ = false;
+        } else {
+            index_dirty_ = true;
         }
     }
 
@@ -941,7 +1209,7 @@ private:
         if (!target || current_frame <= target || has_pending_.load(std::memory_order_acquire)) return;
         std::lock_guard io_lock(io_mutex_);
         if (has_pending_.load(std::memory_order_acquire)) return;
-        if (!index_written_) write_index_locked();
+        if (!index_written_ || index_dirty_) write_index_locked();
         target_frame_.store(0, std::memory_order_relaxed);
     }
 
@@ -957,16 +1225,21 @@ private:
     mutable std::mutex mutex_;
     UavMap active_uavs_;
     UavMap saved_uavs_;
-    std::vector<InFlightBatch> in_flight_;
+    std::map<std::uint64_t, std::vector<StorageView>> storage_views_;
+    std::map<VkSemaphore, VkQueue> fence_signaler_;
+    std::uint32_t attached_queues_ = 0;
+    std::list<InFlightBatch> in_flight_;
     VkDeviceSize max_staging_bytes_ = default_max_staging_bytes;
     std::uint32_t max_staging_allocations_ = default_max_staging_allocations;
     VkDeviceSize outstanding_staging_bytes_ = 0;
     std::uint32_t outstanding_staging_allocations_ = 0;
     std::atomic<bool> staging_limit_logged_{false};
+    std::atomic<bool> fail_prepare_once_{false};
 
     std::mutex io_mutex_;
     std::vector<IndexPass> completed_passes_;
     bool index_written_ = false;
+    bool index_dirty_ = false;
 
     bool capturing_ = false;
     bool pending_captured_ = false;
@@ -974,6 +1247,7 @@ private:
     std::uint32_t committed_passes_ = 0;
     std::uint32_t next_pass_ = 0;
     std::vector<PendingPass> pending_passes_;
+    std::list<InFlightBatch> staged_batch_;
 };
 
 }
