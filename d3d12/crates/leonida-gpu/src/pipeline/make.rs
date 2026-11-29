@@ -157,6 +157,12 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // A masked twin (`Shader::masked`) has the title shader's hash: its form tells them
+            // apart (the plain key stays as it was).
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
@@ -361,6 +367,37 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
         at = next;
     }
     p
+}
+
+/// The pipeline with a pixel shader for the console's sample mask (`super::host_pipeline_masked`)
+/// for a draw into views of the formats `bound`, as [`for_formats`] picks one; if it is not made,
+/// queued and `None` at once ([`made_or_start`]).
+pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    match p.graphics.as_deref() {
+        Some(g) if variants_on() && p.formats != *bound && super::host::formats_differ(&p.formats, bound) => {
+            made_or_start(variant(p, g, &super::host::formats_for(&p.formats, bound)))
+        }
+        _ => made_or_start(p),
+    }
+}
+
+/// The host pipeline if it is made; otherwise queued (on first use) and `None` at once, for a draw
+/// that has another pipeline to go out with meanwhile. From trustno1-coder/VIctory-NVIDIA 0938dd9
+/// (GPL-3.0-or-later).
+fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);

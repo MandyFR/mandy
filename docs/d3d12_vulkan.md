@@ -164,7 +164,7 @@ The design is therefore an **IR per command list**:
   here, while the host hands out a video list (`E_NOINTERFACE` for `ID3D12GraphicsCommandList`), so they are not
   compared.
 - `Close` freezes the IR. `ExecuteBundle` is accepted only on a direct list, with an already-closed bundle as its callee; the bundle's recorded commands and calls are replayed at the call site, so the source can be reused or reset without changing the parent. Command-list creation and reset require an allocator of the same type. A bundle cannot be submitted directly to a command queue.
-- Bundle restrictions are checked while recording for the IR operations currently implemented here (barriers, clears, copies, resolves, `SetPredication`, `DiscardResource`, the atomic copies, `RSSetViewports`, `RSSetScissorRects`, `OMSetRenderTargets` and `ClearState`; `WriteBufferImmediate` is allowed in a bundle); those calls are not legal inside a D3D12 bundle and make `Close` return `E_INVALIDARG`. `d3d12_bundle_forbidden_test` measured the last four on the PC runtime without the debug layer: the bundle's `Close` fails (`E_FAIL`, where this layer gives `E_INVALIDARG`) on the default adapter and on WARP, and executing a bundle whose `Close` failed crashes the runtime, so the layer refuses it in `ExecuteBundle` instead. A bundle has no render targets, viewport or root signature of its own, so its state calls (pipeline state, root signature and arguments, vertex and index buffers, topology, blend factor, stencil references) and its draws and dispatches are kept as they were called, and `ExecuteBundle` plays them on the parent through the same members the application would have called. A draw then snapshots the parent's state plus what the bundle set, and what the bundle set stays on the parent afterwards. Commands that need no state (markers, immediate writes) are copied between them in order. `d3d12_bundle_test` measured the rule on the PC runtime, where the default adapter (an RTX 4060 Ti) and WARP drew the same picture in every case it ran. A bundle's draws see the parent's render targets, viewport and scissor, root signature and arguments (also when the bundle sets the same root signature first, so those arguments stay), and vertex and index buffers. A bundle starts with the pipeline state it was created or reset with, not the parent's. After `ExecuteBundle` the parent has that pipeline state and whatever else the bundle set: topology, root arguments, vertex and index buffers, and a different root signature with the bundle's arguments in place of the parent's. Topology: the default adapter takes the parent's when the bundle sets none. That is more lenient than Microsoft's stated rule (topology is undefined when a bundle begins), and WARP follows the rule by removing the device when a bundle draws or hands back without one, so a bundle should set it; the layer follows the default adapter. A bundle that sets a root argument before any root signature crashes the NVIDIA driver (the layer applies it to the parent's signature). The deferred calls are checked when they play, against the parent's root signature, so a bad one makes the parent's `Close` fail, not the bundle's. A per-list state setter must go through the deferred path (`defer()` in `d3d12_com.cpp`, replaying through a private member that does not trace) to work in a bundle. Not deferred yet: `ExecuteIndirect` in a bundle, and bundle `Dispatch` has no GPU test.
+- Bundle restrictions are checked while recording for the IR operations currently implemented here (barriers, clears, copies, resolves, `SetPredication`, `DiscardResource`, the atomic copies, `RSSetViewports`, `RSSetScissorRects`, `OMSetRenderTargets` and `ClearState`; `WriteBufferImmediate` is allowed in a bundle); those calls are not legal inside a D3D12 bundle and make `Close` return `E_INVALIDARG`. `d3d12_bundle_forbidden_test` measured the last four on the PC runtime without the debug layer: the bundle's `Close` fails (`E_FAIL`, where this layer gives `E_INVALIDARG`) on the default adapter and on WARP, and executing a bundle whose `Close` failed crashes the runtime, so the layer refuses it in `ExecuteBundle` instead. A bundle has no render targets, viewport or root signature of its own, so its state calls (pipeline state, root signature and arguments, vertex and index buffers, topology, blend factor, stencil references) and its draws and dispatches are kept as they were called, and `ExecuteBundle` plays them on the parent through the same members the application would have called. A draw then snapshots the parent's state plus what the bundle set, and what the bundle set stays on the parent afterwards. Commands that need no state (markers, immediate writes) are copied between them in order. `d3d12_bundle_test` measured the rule on the PC runtime, where the default adapter (an RTX 4060 Ti) and WARP drew the same picture in every case it ran. A bundle's draws see the parent's render targets, viewport and scissor, root signature and arguments (also when the bundle sets the same root signature first, so those arguments stay), and vertex and index buffers. A bundle starts with the pipeline state it was created or reset with, not the parent's. After `ExecuteBundle` the parent has that pipeline state and whatever else the bundle set: topology, root arguments, vertex and index buffers, and a different root signature with the bundle's arguments in place of the parent's. Topology: the default adapter takes the parent's when the bundle sets none. That is more lenient than Microsoft's stated rule (topology is undefined when a bundle begins), and WARP follows the rule by removing the device when a bundle draws or hands back without one, so a bundle should set it; the layer follows the default adapter. A bundle that sets a root argument before any root signature crashes the NVIDIA driver (the layer applies it to the parent's signature). The deferred calls are checked when they play, against the parent's root signature, so a bad one makes the parent's `Close` fail, not the bundle's. A per-list state setter must go through the deferred path (`defer()` in `d3d12_com.cpp`, replaying through a private member that does not trace) to work in a bundle. `ExecuteIndirect` in a bundle is deferred the same way (see `CreateCommandSignature` and `ExecuteIndirect` below): a single DRAW, DRAW_INDEXED, DISPATCH or DISPATCH_MESH operation with no count buffer plays at each `ExecuteBundle` with the parent's state at that call, and a count buffer or a signature with root or IA arguments makes the bundle's `Close` fail. `d3d12_bundle_indirect_dispatch` measured the DISPATCH case on the PC runtime (an RTX 4060, driver 610.88, and WARP, Windows 11 10.0.26300.9974): a bundle created with a compute pipeline and no root signature, executed twice with a different root UAV bound on the parent each time, wrote each run's counters through the parent's root UAV of that call, also when the bundle set the parent's root signature first, and a direct `Dispatch` right after the second `ExecuteBundle` (behind a UAV barrier, with no rebind) still wrote through the parent's root UAV, so the parent keeps its root signature and arguments. Both host adapters return `E_INVALIDARG` from the bundle's `Close` for a count buffer and for a root-constant signature, the code this layer gives. Bundle `Dispatch` itself has no GPU test.
 - What `Close` returns after one recorded call is compared with the PC runtime over WARP (no debug layer) by
   `d3d12_close_parity_test`, 116 cases on fresh lists, nothing executed. 85 agree (three of them enhanced texture
   barriers, two into `LAYOUT_UNDEFINED`: section 4.3); the other 31 are listed in the
@@ -400,9 +400,10 @@ What is implemented (all of it testable without the game):
 - **Device** (`runtime/shims/d3d12_vulkan_device.cpp`): an `ID3D12Device11` (PC ABI, 80 slots) that the Xbox-ABI
   proxy (`d3d12_xs_device.cpp`) forwards to, so slot 14's heap-handle conversion and slot 76's resource creation
   work unchanged. It creates the objects above, plus:
-  - descriptor heaps whose slots are 32 bytes (`GetDescriptorHandleIncrementSize`; the console's increments are
-    question 4). RTV/DSV slots hold a `TargetView`; shader-visible heaps return a GPU handle, but nothing reads it
-    yet;
+  - descriptor heaps whose slots are 32 bytes (`GetDescriptorHandleIncrementSize`). The game asks the device for the
+    increment and derives heap sizes and handle strides from the answer (measured, section 3.4), so the shim returns
+    its own host slot size. RTV/DSV slots hold a `TargetView`; shader-visible heaps return a GPU handle, but nothing
+    reads it yet;
   - `CreateRenderTargetView` / `CreateDepthStencilView` for whole resources, `TEXTURE1D`, `TEXTURE1DARRAY` (D3D-63),
     `TEXTURE2D`, `TEXTURE2DMS`, `TEXTURE2DARRAY` and `TEXTURE2DMSARRAY` (a slice range; `ArraySize` -1 is every
     slice from the first on, as on the host, `d3d12_view_slices_test`);
@@ -523,6 +524,8 @@ What is implemented (all of it testable without the game):
     direct parent's state at that call. Count buffers and compound signatures remain invalid in bundles.
     `d3d12_bundle_indirect_warp` and `d3d12_bundle_indirect_layer` compare DRAW and DRAW_INDEXED against direct
     pixels with two different parent bindings; the layer fixture also checks marker order and captured views.
+    `d3d12_bundle_indirect_dispatch` checks DISPATCH the same way against the counters WARP and the default
+    adapter write (bundle section above).
     Compound graphics signatures, non-unit instance divisors
     and unsupported capabilities stay guarded. A GPU-counted draw currently requires
     `maxDrawIndirectCount == UINT32_MAX`: Vulkan also limits the raw counter value, not just the caller's maximum.
@@ -2213,10 +2216,34 @@ The layer's descriptor model:
   the bound heap, and cache parsed descriptors by key so unchanged slots cost nothing. **Open:** whether the game
   uses unbounded tables; the trace will show the root-signature ranges.
 - The heap stride is the value the layer returns from `GetDescriptorHandleIncrementSize`. Prior art forwards device
-  slot 15 (`GetDescriptorHandleIncrementSize`) unchanged, but the actual increment values are still **Open**. Choose
-  32 bytes for CBV/SRV/UAV (the T# size) and 32 bytes for samplers (16 bytes of S# plus padding) pending the console
-  value. The game may hardcode the console increments or infer them from shader address arithmetic; the shader's
-  shift amount gives the stride it expects, and the layer must match it.
+  slot 15 (`GetDescriptorHandleIncrementSize`) unchanged. **Measured** in the executable: every one of the 943
+  indirect calls through `[device vtable + 0x78]` was resolved by tracing `rcx` from its function's start; ten reach
+  the device itself: `rcx` is loaded rip-relative from the BSS device global `0x148759D00` or from one of its aliases
+  `0x1475DF000`-`0x1475DF048`, the same global the measured device calls in section 7.1 use (the load is
+  `mov rcx, qword ptr [rip + displacement]`, so the literal address does not appear in the instruction).
+  The other 933 call the same slot on another object (queue, factory, wrapper) and are counted but not attributed.
+
+  | site | descriptor heap type (`edx`) | what the return does |
+  | --- | --- | --- |
+  | `0x141C7456B` | 0 (`CBV_SRV_UAV`) | `add rdi, rax` in the slot loop: the increment advances the GPU handle stored in each entry |
+  | `0x141F75FDD` | 0 (`CBV_SRV_UAV`) | the same handle-stride loop |
+  | `0x142478E42` | 0 (`CBV_SRV_UAV`) | stored for later: `mov dword ptr [rip + 0x516E1AE], eax` |
+  | `0x142478E5F` | 1 (`SAMPLER`) | discarded |
+  | `0x142478E71` | 2 (`RTV`) | discarded |
+  | `0x142478E83` | 3 (`DSV`) | discarded |
+  | `0x142478E9A` | 4 (`NUM_DESCRIPTOR_HEAP_TYPES`) | discarded |
+  | `0x145C5FF2F` | 0 (`CBV_SRV_UAV`) | `imul rsi, rax` and `imul rdi, rax`: two buffer sizes, each then rounded up to 64 KiB |
+  | `0x145CABB18` | 0 (`CBV_SRV_UAV`) | `mov ecx, eax; div rcx`: slot count from a byte count, handed to the heap-size path (`0x141CF3280`) that multiplies it back |
+  | `0x141CF32BE` | `edx` argument of its wrapper | `imul rdi, r12`: size = count x increment; the callers pass type 0 (`0x145CABB00`) or forward their own argument `0x145A54700`, itself called with types 1, 2 and 3 |
+
+  So the game queries the increment and derives sizes, divisions and handles from the answer: it does not hardcode a
+  stride, and it is the getter, not the shader's shift, that decides it here. The layer must therefore return the
+  host heap's own increment per type, never a console constant, or every size and handle walk above is wrong. In the
+  two table builders the CPU-side record stride is `0x40` while the handle advances by the returned value, so the
+  increment is a slot stride and a record can be wider than one slot. The bootstrap queried all five enum values but
+  cached only type 0; types 1-4 reach the getter only through `0x141CF3280`. **Open:** the numeric console values
+  themselves, and the console slot sizes behind them (32 bytes for CBV/SRV/UAV and for samplers stays this layer's
+  choice); the shader's shift amount still has to match whatever stride the layer hands out.
 - `CopyDescriptors` copies raw bytes. If the descriptor was produced by our `Create*View`, the copy is a valid
   T#/S#; if it came from game memory, it is still valid raw data. No re-encoding is needed.
 - Handle validation: a GPU descriptor handle is an arena VA; the heap registry maps the containing range to a
@@ -3264,13 +3291,13 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
 
 | D3D12 / Xbox object | Vulkan / layer object | Notes |
 |---|---|---|
-| `ID3D12Device` … `ID3D12Device11` | one `Device` object with the public chain plus measured Xbox overrides | The shipped BVH builder names Device11; slots 1/15/18/19/27/38 matched desktop in prior art, slot 48 is called as `(desc, riid, out)` with `IID_ID3D12CommandQueue` (PC slot 48 is `OpenExistingHeapFromAddress`; the 32-byte desc is a PC `D3D12_COMMAND_QUEUE_DESC` plus four Xbox words, logged once, and the proxy takes the slot 8 path with the PC prefix and only `DISABLE_GPU_TIMEOUT` kept), slot 62 is called as `CreateComputePipelineState`, slot 76 is Xbox texture creation, and heap slots 9/10 return in RAX. Unknown Xbox IIDs/slots are logged and refused. |
+| `ID3D12Device` … `ID3D12Device11` | one `Device` object with the public chain plus measured Xbox overrides | The shipped BVH builder names Device11; slots 1/15/18/19/27/38 matched desktop in prior art, slot 48 is called as `(desc, riid, out)` with `IID_ID3D12CommandQueue` (PC slot 48 is `OpenExistingHeapFromAddress`; the 32-byte desc is a PC `D3D12_COMMAND_QUEUE_DESC` plus four Xbox words, logged once, and the proxy takes the slot 8 path with the PC prefix and only `DISABLE_GPU_TIMEOUT` kept), slot 62 is called at `0x14247FE66` as a create with `(desc, 0, 0, &riid, &out)` — five parameters with an explicit IID/out pair, where the PC method it forwards to, `CreateComputePipelineState`, takes three — and static Capstone disassembly over the executable's `.text` (following the device globals `0x148759D00` and `0x1475DF000`–`0x1475DF048` from renderer init `0x142478440`) finds no device call site for slot 76 (`+0x260`; none of the 57 indirect `call [reg+0x260]` sites in `.text` loads a device global); its only measured caller is the shipped FidelityFX upscaler, with the seven `CreateCommittedResource` arguments ([d3d12_command_objects.md](d3d12_command_objects.md) §3.5a), and heap slots 9/10 return in RAX. Unknown Xbox IIDs/slots are logged and refused. |
 | `ID3D12CommandQueue` | one leased `VkQueue` per live queue: direct queues on the graphics family, compute queues on an async-compute family and copy queues on a transfer-only (DMA) family when the GPU has them (`src/queue_families.h`), else graphics-family leases | Distinct Vulkan queues allow cross-queue waits and signals to make progress. With more than one family in use, buffers, images, the arena and staging are created `VK_SHARING_MODE_CONCURRENT` over those families, so no ownership transfers are needed. Barriers on copy and compute queues are narrowed to the stages their family has; render-target and depth clears are refused there (as in D3D12), and the D24/RGB96 copy conversions and bindless flushes stay off a transfer-only queue. Tested by `vk_queue_test`. `PresentX`, `SuspendX`, `ResumeX` are Xbox queue methods, not in the public vtable; public GDKX samples present only through them (§4.5). Call shapes known, slots **Open**. |
 | `ID3D12CommandAllocator` | IR arena + `VkCommandPool` | Reset only when the previous submission's fence is complete. |
 | `ID3D12GraphicsCommandList` … `8` | `CommandList` with IR | Replay at `ExecuteCommandLists`; bundles inlined. Supports render passes, mesh dispatch, enhanced barriers; records the GCL8 front/back stencil references (applied only once a pipeline path consumes them). `Draw` views are inlined and moved into the command stream (D3D-289), eliminating per-draw heap allocations. |
 | `ID3D12RootSignature` | `RootSignature` + `VkPipelineLayout` | Deserialize the blob with the host `D3D12CreateVersionedRootSignatureDeserializer` when possible; clear the measured `0x03000000` flag byte on a copy first; fall back to a local parser. Build the user-SGPR map and static samplers. |
 | `ID3D12PipelineState` | `VkPipeline` + a `PipelineInfo` | Shader hash → SPIR-V + index entry; PSO state → Vulkan state; dynamic state where possible. The BVH builder's compute PSOs arrive at device slot 62 with a plain `D3D12_COMPUTE_PIPELINE_STATE_DESC`. |
-| `ID3D12DescriptorHeap` | `DescriptorHeap` (shadow + optional arena range) | CBV/SRV/UAV and sampler heaps can be shader-visible; RTV/DSV are host-only. Start handles use the measured RAX return at heap slots 9/10. Increments are layer-chosen (32/32) pending the console value. |
+| `ID3D12DescriptorHeap` | `DescriptorHeap` (shadow + optional arena range) | CBV/SRV/UAV and sampler heaps can be shader-visible; RTV/DSV are host-only. Start handles use the measured RAX return at heap slots 9/10. The game derives heap sizes and handle strides from `GetDescriptorHandleIncrementSize` (measured call sites, section 3.4), so the layer returns its own slot size (32/32) rather than a console value. |
 | `ID3D12Resource` | `Resource` (a range in the arena buffer; a separate `VkImage` for textures) | Committed, placed and reserved. Reserved buffers use sparse memory where supported (section 4.2). Xbox textures may arrive through device slot 76. `GetGPUVirtualAddress` returns a console VA (a buffer offset or an image key). |
 | `ID3D12Heap` | `Heap` (a reserved VA range) | Buffer ranges are backed by the arena; images get ranges of shared blocks or their own `VkDeviceMemory` (section 3.3). Residency calls are no-ops. True buffer/image aliasing inside a heap is **Open**. |
 | `ID3D12Fence` / `ID3D12Fence1` | `Fence` over a timeline `VkSemaphore` | `GetCompletedValue` = counter value; `SetEventOnCompletion` = wait thread + Win32 event; CPU `Signal` = host signal. |
@@ -3652,11 +3679,15 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
 - Sampled title images can use device-local memory even when Vulkan host image copies require a
   host-visible memory type. The runtime queries the same image with and without host-transfer usage.
   When only the latter permits plain device-local backing, it detiles the complete image into a reusable
-  staging buffer and transfers all its mips and layers together. Linear slot-133 placements retain host
-  copies. On a device without `VK_EXT_host_image_copy` every colour title image, linear placements too, takes the
-  staged upload: the refresh before a submission has no other way to fill one, and without it the title's textures
-  stayed zero (a flat green intro movie). An allocation failure retries the original host-copyable image.
-  `LEONIDA_TITLE_IMAGE_STAGING=0`
+  staging buffer and transfers all its mips and layers together. Linear slot-133 placements use host
+  copies when the image supports them.
+  A CPU-visible, single-sampled colour title image that needs no format conversion uses the staged upload
+  if the device, format or image usage lacks host-transfer support, or if the host-transfer image has no
+  compatible memory type. The runtime logs that last case once per Vulkan format. A GTX 1050 Ti on
+  NVIDIA 582.66 reported it for R8_UNORM, R8G8B8A8_UNORM and BC1_RGBA_UNORM_BLOCK.
+  [GTX 1050 Ti test results](https://github.com/ubiquitarianism/leonida/pull/1894#issuecomment-7174515492)
+  When both placements are available, an allocation failure on the staged path retries the original
+  host-copyable image. `LEONIDA_TITLE_IMAGE_STAGING=0`
   restores the original placement policy. With `LEONIDA_MEM_PROBE`, each title image class logs its
   Vulkan memory type mask, mask without host transfer, and selected type.
 - `WriteToSubresource`/`ReadFromSubresource` (implemented in `d3d12_vulkan_device.cpp`) complete before they
@@ -3678,7 +3709,8 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
   the host refuses and the layer copies on purpose.
   - A driver can report `VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT` for a format, create the image with
     host-transfer usage, and then give it no memory type (`memoryTypeBits = 0`). This was measured on a GTX 1050 Ti
-    with NVIDIA 582.78, and the validation layer of Vulkan SDK 1.4.363 reports nothing. Such a texture is made again
+    with NVIDIA 582.78 and again with 582.66 on Windows 10 (#1364), where the same image without host-transfer usage
+    takes device-local memory; the validation layer of Vulkan SDK 1.4.363 reports nothing. Such a texture is made again
     without host-transfer usage before it is bound, and takes the staging path. `d3d12_vulkan_device_test` and
     `d3d12_subresource_copy_test` force this branch on any GPU with `VulkanDeviceInfo::force_host_transfer_retry`
     (their third CPU-copy path; the second compares it with the host runtime).
@@ -3900,6 +3932,49 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
   gives those targets another format (say f16 for everything), a byte is lost in many pixels: the normals go wrong
   and the specular sparkles. Create them with the format the game asks for (`R8G8B8A8_UNORM` and the like) and don't
   substitute a wider or float format for them.
+
+<a id="xg-swizzle-linear-path"></a>
+#### The title already supports the linear tile path (`XG-SWIZZLE-LINEAR-PATH`)
+
+Read statically in 1.0.2.1; nothing was executed. Both `xg_xs.dll` imports are adjacent IAT thunks:
+`XGCreateTextureComputer` at `0x145F3FF40` (`JMP [0x146793F60]`) and `XGSuggestSwizzleMode` at
+`0x145F3FF50` (`JMP [0x146793F68]`).
+
+`XGSuggestSwizzleMode` has one shape at both call sites, `0x140C4B3CE` (in `0x140C4B030`) and
+`0x144ECCCA2` (in `0x144ECC940`). The helper loads the description's tile-class byte `[desc+8]`,
+compares it with `0xFF` (`0x140C4B3B5`, `0x144ECCB00`/`0x144ECCB28`) and calls only on equality, so
+the class is unknown. The arguments are `RCX` = the description block being filled, `RDX` = 0
+(`XOR EDX,EDX`) and `R8` = `RCX+0x2C` (`LEA R8,[RCX+0x2C]`), the block's 32-bit tile-mode field —
+i.e. `XGSuggestSwizzleMode(desc, NULL, &desc->tileMode)`. Both helpers zero the block at `+0x28`
+first, so that field is 0 unless a class is known; a known class writes `0x100 | class` (with
+`0x102` and `0x10A` as special cases) and never 0. The result the callee writes is therefore the
+mode, and 0 is already the value the title uses for "linear" everywhere.
+
+The consumers test that mode word as tiled with `CMP x,0x100` plus `BT x,9` (bits 8 and 9) and
+run the linear arithmetic on the `0` result:
+
+- `0x14555E9E0`, test at `0x14555EA2C`: 0 stores 0 at `[out+8]` and returns
+  `pitch*(row+…) + x` at `0x14555EA45`.
+- `0x14193DE10`, test at `0x14193DE73`: 0 goes to `0x14193DE9E` (which builds a layout through
+  `0x140C4B030` at `0x14193E06B` and then calls `0x1416F7100` from `0x14193DF4B`), not to the
+  tiled branch at `0x14193E314`.
+- `0x1404F4210`, test at `0x1404F448A`: 0 takes `0x1404F44E4`.
+- `0x145121690` takes its non-`0x980` path and calls the computer's `+0x40` with offset 0 and a
+  `pitch*height` span.
+
+What a shim can do with that: `XGSuggestSwizzleMode` writes `0` and returns `S_OK`, and
+`XGCreateTextureComputer` can hand back an object whose slots used at these sites (2, 8, 10 and
+`+0x40`) pass the byte offset through and report the full linear row span. The linear paths above
+compute `pitch*row + x` themselves and ask the object only for an offset, so nothing has to model
+a tile. `FUN_145121980` (`0x145121980`) is not the mode test but a cache: `0x144DB9180` keys it on
+the description bytes, `0xE` and `(flags&0xFF)<<16 | mode`, and it builds a tiled layout only on a
+miss, so an identity computer still has to answer whatever that branch asks.
+
+What is not established: `0x102` and `0x10A` are written by the two helpers, but the four
+consumers above only special-case `0x100` and bit 9, so whether the variants are meant to be tiled
+was not measured. The physical layout of a non-zero mode is not new here either
+([textures.md](textures.md), `runtime/src/gfx10_tiling.h`); 0 is the choice of the linear layout,
+not a description of one.
 
 ### 4.3 Barriers and layouts
 
@@ -4348,12 +4423,16 @@ will forward to. The queue-side calls ignore which queue they came on (one `VkQu
   working space, plane 1 is blended over plane 0 there, and the sum is encoded once:
 
   1. Decode. SDR planes: the SDR EOTF (below) gives linear Rec.709 with 1.0 = SDR white. HDR10 planes: PQ inverse to linear
-     nits (Rec.2020). Premultiplied data is divided by alpha for the decode and multiplied again after, so what is filtered
-     and blended is linear premultiplied colour; straight-alpha colour is premultiplied after the decode, so a transparent
-     texel adds no colour of its own (found in review by @Flyander).
+     nits (Rec.2020). For premultiplied UNORM, encoded RGB up to alpha is divided by alpha before decoding and multiplied
+     again afterwards. Encoded RGB above alpha is decoded as additive light, including all RGB when alpha is zero. Both
+     contributions are filtered separately so coverage cannot attenuate the additive light. Premultiplied
+     `*_UNORM_SRGB` planes are already hardware-decoded to linear premultiplied light by `texelFetch` (no encoded-space
+     division by alpha). Straight-alpha colour is premultiplied after the decode, so a transparent texel adds no colour of
+     its own (found in review by @Flyander).
   2. Convert, still linear. HDR10 output: SDR to Rec.2020 (the Rec.709 to Rec.2020 matrix from the primaries; rows sum to 1)
      times the SDR white level in nits. SDR output: HDR10 to Rec.709 (the inverse matrix), divided by the SDR white level, then
-     tone mapped (below). A plane already in the output's space is not converted.
+     tone mapped (below). Tone mapping unpremultiplies only the covered light and maps the filtered additive light
+     independently. A plane already in the output's space is not converted.
   3. Blend `over + (1 - alpha) * base` (premultiplied; straight alpha was premultiplied in step 1); black outside plane 0.
   4. Encode once: PQ of the nits for an HDR10 output (argument clamped to 0..10000 nits), the inverse SDR EOTF (clipped to
      0..1) for an SDR one.
@@ -4926,6 +5005,27 @@ when it cannot sample the submission lock for that long. A progress warning leav
 device state intact. The driver checkpoint and fault-info queries run after Vulkan reports device loss. This mode
 is off by default.
 
+Each fault address is also looked up in this process (RT-FAULT-ADDRESS-OWNER). On Windows, `VirtualQuery` of the
+same number gives the region's base, allocation base, state, protection and type. A GPU address isn't a CPU one,
+but a host import, a range of the title's memory and a raw CPU pointer that reached a shader all share the
+number. With `LEONIDA_ADDRESS_BINDINGS=1` as well, the device enables `VK_EXT_device_address_binding_report`, and
+a debug messenger records the GPU virtual address range of every buffer, image and allocation the driver binds
+and unbinds (`runtime/src/address_binding.h`). The fault report then lists, for each address:
+- the live objects that contain the address ("containing"), and those that only share its reported page, whose
+  size is the fault's `addressPrecision` ("on the page");
+- the live objects that end nearest below it and start nearest above it;
+- up to 16 recently unbound objects that held it, with their type, range, handle and the times they were bound
+  and unbound.
+
+"Nothing live or recently unbound there" means that no object of this device had that GPU address. On an
+RTX 5070 Ti the world-start loss of 1.0.2.1 reported write addresses far above every bound range, at about 50,000
+binds. The record keeps the last 16,384 unbinds and costs one map entry per live binding.
+
+There is one record per process. A second Vulkan instance in the same process (a second device) is refused a
+messenger, and its device doesn't enable the extension, so the two devices' GPU addresses aren't mixed. If
+`LEONIDA_ADDRESS_BINDINGS=1` is set but no messenger records the device, the fault report says that the bindings
+were not recorded, so this can't be mistaken for "nothing live or recently unbound there".
+
 Each dispatch line carries a `seq`: a number every recorded dispatch gets, across queues and submissions, in the
 order the submissions were recorded. The list keeps the last 64, so its numbers can have gaps where a submission
 recorded more than that.
@@ -5354,7 +5454,7 @@ nothing is copied from their trees.
 | 1 | The device entry point is now named `D3D12XboxCreateDevice(adapter, params, riid, out)`. What do its 24-word params and flag bits mean? | Public documentation and the executable's call sites. Log the words and accept any flag bits; do not treat a wrong params layout as fatal until the fields are understood. |
 | 2 | Which Xbox device/heap/queue/command-list slots differ? Prior art measured device slots 62 and 76 and descriptor-heap slots 9/10; slot 14 is the public `CreateDescriptorHeap`, with only the returned heap's start-handle return wrapped. **Partly measured** with the FSR DLL ([d3d12_command_objects.md §3.5a](d3d12_command_objects.md)): device slots 14, 15, 16, 18, 19, 27, 38, 62 and 76 at their expected shapes (24 in the code, not called), slot 67 a console-only pipeline call; command-list slots 14, 15, 25 and 26 at their PC positions, then shifted (+4 from `SetDescriptorHeaps` at 32, +2 at `ExecuteIndirect` at 61), with console-only methods at 85 and 141. The BVH builder's call sites add the rest of the +4 root group (37, 39, 43, 45) and console slots 71, 73, 80, 146 (the GCL7 `Barrier`) and 148 (an upload allocator whose pointer is also the GPU address) ([d3d12_command_objects.md §3.3, §3.3a](d3d12_command_objects.md)). A second, retail-title measurement adds console slots 83 (`CopyTextureRegion`), 84 (`CopyResource`), 26 (barriers), 127 (direct mesh dispatch — not the PC position, GCL6 slot 79), 59 (a second indirect/mesh dispatch path) and 96 (an async-compute budget call) (section 7). Presentation, queue and fence slots remain unknown. | Trace every `QueryInterface` and every method slot with per-slot hit counters. A wrong slot shows as an immediate crash or wrong argument; compare against the SDK vtable. |
 | 3 | How does the console map a root signature to `s0..s31` (order, per-stage visibility, spills above 32 dwords, static samplers, direct-heap base)? | **Compute partly measured** by a sibling project's console-compiler output (section 7): parameters inline in user SGPRs from `s4` in root order while each fits whole; the first that does not fit, and all after it, go into a packed array addressed by a 40-bit pointer at `s[0:1]`; thread-group ids follow the user SGPRs. That matches this repo's CS census (lowest CS pointer SGPR `s4`). VS/PS/MS bases remain open. Static samplers: no sampling instruction was found reading one from a driver table (SHADER-735, section 3.5; 0.66% undetermined); which S# is a static sampler remains open. Dump the game's root-signature blobs with the host deserializer; mask the `0x03000000` flag byte on a copy first; match against the per-shader user-SGPR read sets. If a signature exceeds 32 dwords, reverse the spill pointer from the shader. |
-| 4 | Are Xbox descriptor bytes GFX10 T#/S#, and what are the heap increments? Does the game use `Create*View` or build descriptors itself? | Dump a shader-visible heap after the first `CreateShaderResourceView` and after the first draw; compare the bytes the shader loads with the T# parser. The start-handle return ABI is known (RAX); the increment values still need measuring. |
+| 4 | Are Xbox descriptor bytes GFX10 T#/S#, and what are the heap increments? Does the game use `Create*View` or build descriptors itself? | Dump a shader-visible heap after the first `CreateShaderResourceView` and after the first draw; compare the bytes the shader loads with the T# parser. The start-handle return ABI is known (RAX). The game calls `GetDescriptorHandleIncrementSize` itself (ten device sites, all five heap types, section 3.4) and sizes heaps and handles from the answer; the numeric console values still need measuring, by hooking slot 15 and logging the answer. |
 | 5 | What is the buffer/descriptor/code VA range, and what arena capacity is needed? | Log every `GetGPUVirtualAddress` and every descriptor base; track the high-water mark. Choose a capacity; grow at a frame boundary if needed. |
 | 6 | Which swapchain/present path is used: DXGI, `PresentX`, or both? | **Partly answered from public samples (§4.5):** GDKX samples use `PresentX` + frame events and no DXGI swapchain (DXGI only for `IDXGIDevice1`→adapter→output). Hypothesis for the game, not observed: same. Still open: vtable slots, `D3D12XBOX_*` layouts, and whether the game also creates a swapchain. Check imports and the first present call. Implement the `PresentX` + frame-event presenter first; keep DXGI swapchain as fallback. |
 | 7 | Does the game build acceleration structures through the standard D3D12 calls or through `XboxBvhBuilder`'s own compute path? | Log `BuildRaytracingAccelerationStructure`, `CopyRaytracingAccelerationStructure`, `Emit...PostbuildInfo`, and the builder's command-list method calls on the first RT frame. The builder's container carries a DXIL bitcode blob and a console `XBCH` record; the record is `FSSM` and all 52 programs pass `spirv-val` ([embedded_shaders.md](embedded_shaders.md)). If the builder path is used, translate the `XBCH` record rather than the bitcode. |

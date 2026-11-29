@@ -91,6 +91,9 @@
 .PARAMETER DryRun
     Print the environment and the command line, check the paths, launch nothing.
 
+.PARAMETER CrashDump
+    Run under the native Windows crash monitor. A crash dump and stack go into a fresh private folder under -OutDir.
+
 .PARAMETER DigestOnly
     Launch nothing; write the summary and digest again from an earlier run's files (-Name, -OutDir).
 
@@ -120,6 +123,7 @@ param(
     [string]$Stacks = "",
     [hashtable]$SetEnv = @{},
     [switch]$NoCapture,
+    [switch]$CrashDump,
     [switch]$NoInput,
     [string[]]$ExtraArgs = @(),
     [switch]$FirstRunUi,
@@ -214,6 +218,12 @@ if (-not (Test-Path -LiteralPath $Runtime -PathType Leaf)) { $problems.Add("no g
 elseif (-not (Test-Path -LiteralPath (Join-Path $RuntimeDir "gta6rt_tls_host.dll") -PathType Leaf)) {
     $problems.Add("gta6rt_tls_host.dll is missing beside $Runtime (build the gta6rt target; without it the title exits at once)")
 }
+if ($CrashDump) {
+    $monitor = Join-Path $RuntimeDir "gta6rt_crash_monitor.exe"
+    if (-not (Test-Path -LiteralPath $monitor -PathType Leaf)) {
+        $problems.Add("-CrashDump needs the gta6rt_crash_monitor build target beside the runtime")
+    }
+}
 if (-not $GameDir) { $problems.Add("no game folder: pass -GameDir or set LEONIDA_GAME_DIR") }
 elseif (-not (Test-Path -LiteralPath (Join-Path $GameDir "MicrosoftGame.Config") -PathType Leaf)) {
     $problems.Add("$GameDir has no MicrosoftGame.Config: -GameDir is the folder with it and the .rpf archives")
@@ -231,7 +241,8 @@ if ($Shaders) {
 
 # ------------------------------------------------------------------------------------------ environment
 
-# Defaults: used only when this shell has not set the variable. They match the Linux harness (scripts/linux-boot/).
+# Defaults: used only when this shell has not set the variable. Some are the Linux harness's too (scripts/linux-boot/); it
+# does not set LEONIDA_DEVICE_FAULT.
 $defaults = [ordered]@{
     LEONIDA_D3D12                     = "vulkan"
     LEONIDA_DEVICE_TYPE               = "6"            # Series S identity; the runtime answers the ConsoleMode registry read with it
@@ -242,7 +253,10 @@ $defaults = [ordered]@{
     # LEONIDA_PEEK: the game-state and session-state RVAs (measured locally, not kept in the repository) when
     # LEONIDA_GAME_STATE_RVA and LEONIDA_SESSION_STATE_RVA name them; see below.
     LEONIDA_PEEK_SECONDS              = "5"
-    LEONIDA_DEVICE_FAULT              = "1"            # device-loss report (VK_EXT_device_fault, checkpoints)
+    # 2: the device-loss report and checkpoints without NVIDIA's diagnostics config. =1 adds that config, which is part
+    # of every compute journal file name, so a journal pre-compiled without it would not match. LEONIDA_AFTERMATH=1
+    # gets 1 (below).
+    LEONIDA_DEVICE_FAULT              = "2"            # device-loss report (VK_EXT_device_fault, checkpoints)
     LEONIDA_CAPTURE_EVERY             = "60"
     LEONIDA_CAPTURE_LIMIT             = "40"
     DISABLE_RTSS_LAYER                = "1"            # third-party Vulkan overlay layers off
@@ -266,20 +280,25 @@ if ($Shaders) { $perRun["LEONIDA_SHADERS"] = $Shaders }
 if ($Stacks) { $perRun["LEONIDA_STACKS"] = $Stacks }
 
 $bootEnv = [ordered]@{}
+$given = @{}   # the variables this shell, -SetEnv or KEY=VALUE set, as opposed to the defaults above
 foreach ($k in $defaults.Keys) {
     $cur = [Environment]::GetEnvironmentVariable($k)
-    if ($cur) { $bootEnv[$k] = $cur } else { $bootEnv[$k] = $defaults[$k] }
+    if ($cur) { $bootEnv[$k] = $cur; $given[$k] = $true } else { $bootEnv[$k] = $defaults[$k] }
 }
 foreach ($k in $perRun.Keys) { $bootEnv[$k] = $perRun[$k] }
 # Other LEONIDA_* switches already set in this shell are passed through as they are; they are listed below.
 foreach ($item in (Get-ChildItem Env: | Where-Object { $_.Name -like "LEONIDA_*" })) {
     if (-not $bootEnv.Contains($item.Name)) { $bootEnv[$item.Name] = $item.Value }
 }
-foreach ($k in $SetEnv.Keys) { $bootEnv[[string]$k] = [string]$SetEnv[$k] }
+foreach ($k in $SetEnv.Keys) { $bootEnv[[string]$k] = [string]$SetEnv[$k]; $given[[string]$k] = $true }
 foreach ($pair in $EnvPairs) {
     if ($pair -notmatch '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { throw "not a parameter and not KEY=VALUE: '$pair' (Get-Help $PSCommandPath -Full)" }
-    $bootEnv[$Matches[1]] = $Matches[2]
+    $bootEnv[$Matches[1]] = $Matches[2]; $given[$Matches[1]] = $true
 }
+# LEONIDA_AFTERMATH=1 wants NVIDIA's diagnostics config (shader debug info in the crash dump). The runtime reads
+# LEONIDA_DEVICE_FAULT first and leaves the config out for 2 (d3d12_vulkan_device.cpp), so the default becomes 1 then;
+# a value the user gave is kept.
+if ($bootEnv["LEONIDA_AFTERMATH"] -eq "1" -and -not $given["LEONIDA_DEVICE_FAULT"]) { $bootEnv["LEONIDA_DEVICE_FAULT"] = "1" }
 if ($bootEnv["LEONIDA_CAPTURE"]) { $Capture = $bootEnv["LEONIDA_CAPTURE"] }
 # The journal `gta6rt --precompile-pipelines` fills beside gta6rt.exe (when it runs without LEONIDA_PIPELINE_CACHE_DIR)
 # is read here as the runtime's read-only seed (LEONIDA_PIPELINE_JOURNAL_SEED_DIR, docs/d3d12_vulkan.md), so the pipelines
@@ -420,11 +439,30 @@ if (-not $DigestOnly) {
 
         # ------------------------------------------------------------------------------------------- the boot
         $started = Get-Date
-        $proc = Start-Process -FilePath $Runtime -ArgumentList $argLine -WorkingDirectory $RepoRoot -NoNewWindow -PassThru `
+        $launchFile = $Runtime
+        $launchArgs = $argLine
+        if ($CrashDump) {
+            $crashDir = Join-Path $OutDir ("{0}-crash-{1}" -f $Name, [guid]::NewGuid().ToString("N"))
+            $runtimePath = (Get-Item -LiteralPath $Runtime).FullName
+            $childCommand = "$(ConvertTo-ProcessArgument $runtimePath) $argLine"
+            $launchFile = $monitor
+            $launchArgs = (@($RepoRoot, $crashDir, $Seconds, $runtimePath, $childCommand) |
+                ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join " "
+        }
+        $proc = Start-Process -FilePath $launchFile -ArgumentList $launchArgs -WorkingDirectory $RepoRoot -NoNewWindow -PassThru `
             -RedirectStandardError $LogFile -RedirectStandardOutput $StdoutFile
         $handle = $proc.Handle   # keeps the exit code readable after the process ends
         $stopped = $false
-        if (-not $proc.WaitForExit($Seconds * 1000)) {
+        if ($CrashDump) {
+            # The monitor owns the deadline so a dump already in progress can finish.
+            $proc.WaitForExit()
+            $stopped = Test-Path -LiteralPath (Join-Path $crashDir "timed-out")
+            if (Test-Path -LiteralPath (Join-Path $crashDir "crash.dmp")) {
+                Write-Output "[boot] private crash diagnostics: $crashDir"
+            } elseif ($proc.ExitCode -ne 0) {
+                Write-Warning "No crash dump was saved. See the monitor diagnostics in $LogFile"
+            }
+        } elseif (-not $proc.WaitForExit($Seconds * 1000)) {
             $stopped = $true
             try { Stop-Process -Id $proc.Id -Force -Confirm:$false } catch { }
             [void]$proc.WaitForExit(20000)
@@ -443,6 +481,67 @@ if (-not $DigestOnly) {
 }
 
 # -------------------------------------------------------------------------------------------- the digest
+
+function Get-FaultContext {
+    param([string]$Path)
+    $apis = @("vkAcquireNextImageKHR", "vkBeginCommandBuffer", "vkCreateSwapchainKHR", "vkDeviceWaitIdle",
+              "vkEndCommandBuffer", "vkGetFenceStatus", "vkGetQueryPoolResults", "vkGetSemaphoreCounterValue",
+              "vkQueueBindSparse", "vkQueuePresentKHR", "vkQueueSubmit", "vkQueueWaitIdle", "vkResetFences",
+              "vkSignalSemaphore", "vkWaitForFences", "vkWaitSemaphores")
+    $api = "not observed"
+    $query = "not observed"
+    $lost = $false
+    [long]$queues = 0
+    [long]$reported = 0
+    [long]$decoded = 0
+    [long]$unrecognized = 0
+
+    # Select-String streams matches, including a report that arrives after a long trace.
+    $prefix = '^\s*\[rt\] (device-fault: |vulkan: the device was lost \()'
+    Select-String -LiteralPath $Path -CaseSensitive -Pattern $prefix | ForEach-Object {
+        $tag = $_.Matches[0]
+        $record = $_.Line.Substring($tag.Length).TrimEnd()
+        if ($tag.Groups[1].Value -eq "vulkan: the device was lost (") {
+            $lost = $true
+            if ($api -in @("not observed", "other")) {
+                if ($record -cmatch '^(vkWaitSemaphores|vkGetSemaphoreCounterValue) in the fence dispatcher returned VK_ERROR_DEVICE_LOST\)') {
+                    $api = $Matches[1]
+                } elseif ($record.StartsWith("a fence's counter read UINT64_MAX and vkDeviceWaitIdle then returned VK_ERROR_DEVICE_LOST)")) {
+                    $api = "vkDeviceWaitIdle"
+                }
+            }
+        } elseif ($record.StartsWith("VK_ERROR_DEVICE_LOST from ")) {
+            $lost = $true
+            if ($api -in @("not observed", "other")) {
+                $api = "other"
+                if ($record -cmatch '^VK_ERROR_DEVICE_LOST from ([^\s(]+)' -and $apis -ccontains $Matches[1]) {
+                    $api = $Matches[1]
+                }
+            }
+        } elseif ($record -cmatch '^queue \S+ checkpoints=([0-9]+)$') {
+            [uint32]$count = 0
+            if ([uint32]::TryParse($Matches[1], [ref]$count)) {
+                $queues++
+                $reported += $count
+            }
+        } elseif ($record -cmatch '^stage=0x[0-9a-fA-F]+ submission=[0-9]+ list=[0-9]+ command=[0-9]+ kind=\S+$') {
+            $decoded++
+        } elseif ($record -cmatch '^stage=0x[0-9a-fA-F]+ marker=\S+ \(unrecognized\)$') {
+            $unrecognized++
+        } elseif ($query -eq "not observed") {
+            if ($record.StartsWith("description:")) {
+                $query = if ($record.EndsWith(" (partial report)")) { "partial" } else { "complete" }
+            } elseif ($record -cmatch '^vkGetDeviceFaultInfoEXT (counts|data) failed \(-?[0-9]+\)$') {
+                $query = "$($Matches[1]) failed"
+            } elseif ($record -ceq "fault info collection failed") {
+                $query = "collection failed"
+            }
+        }
+    }
+    if ($lost -or $query -ne "not observed" -or $queues -or $decoded -or $unrecognized) {
+        "fault context: api=$api, query=$query, queues=$queues, reported=$reported, decoded=$decoded, unrecognized=$unrecognized"
+    }
+}
 
 $py = @(Resolve-Python $Python)
 if ($py.Count) {
@@ -556,6 +655,10 @@ if ($deviceLost -or $faultClasses.Count) {
 }
 $digest.Add("faults:   $faultText")
 if ($wrapped) { $digest.Add("wrapped:  $wrapped lines mention wrapped V#s") }
+if (Test-Path -LiteralPath $LogFile) {
+    $faultContext = Get-FaultContext $LogFile
+    if ($faultContext) { $digest.Add($faultContext) }
+}
 $digest.Add("frames:   $capText")
 $digest.Add("files:    $LogFile, $TraceFile, $SummaryFile")
 $digest | Out-File -FilePath $DigestFile -Encoding utf8

@@ -49,9 +49,9 @@ def barycentric_fallback():
     try:
         tools = os.path.abspath(os.path.join(HERE, "..", "..", "..", "tools"))
         r = subprocess.run([sys.executable, "-I", os.path.join(tools, "vk_subgroup_info.py")],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, errors="backslashreplace", timeout=60)
         answer = json.loads(r.stdout.strip().splitlines()[-1])
-        return answer.get("barycentric_fallback") is True
+        return isinstance(answer, dict) and answer.get("barycentric_fallback") is True
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return False
 
@@ -789,8 +789,7 @@ W64_EMULATED = os.environ.get("LEONIDA_W64_EMULATE") == "1"
 # LEONIDA_BARY_FALLBACK=1/0 overrides the device probe for raw barycentrics. Unset, Mesa ANV selects the fallback.
 BARY_FALLBACK = barycentric_fallback()
 # LEONIDA_F16_INTERP_FALLBACK=1/0, or the device probe when it is unset (as build.py reads it): *_f16 interps were
-# translated from decoded-half inputs, with no PerVertexKHR inputs at all, so the translator refuses a computed I/J
-# pair (ps_ij_computed) there.
+# translated from decoded-half inputs, with no PerVertexKHR inputs (computed I/J pairs use DerivativeControl instead).
 F16_HALVES = f16_interp_fallback()
 W64X_DUMPS = [("cs_dpp_w64", [1, 0, 3, 2, 5, 4, 7, 6]),
               ("cs_w64x_readlane", [121, 121, 16, 97, 16, 100, 100, 121]),
@@ -1079,7 +1078,8 @@ def timed_out(name, limit):
 def run(*cmd, env=None, cwd=None):
     limit = gpu_test_timeout()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=limit, cwd=cwd)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="backslashreplace",
+                           env=env, timeout=limit, cwd=cwd)
     except subprocess.TimeoutExpired:
         return 1, timed_out(cmd[0], limit)
     except OSError as e:
@@ -1516,7 +1516,8 @@ def mesh_w64x_test(tools, spirv, name):
         harness = os.path.join(tools, "vk_harness" + EXE)
         limit = gpu_test_timeout()
         try:
-            r = subprocess.run([harness, shader, fs, raw], capture_output=True, text=True, env=env, timeout=limit)
+            r = subprocess.run([harness, shader, fs, raw], capture_output=True, text=True,
+                               errors="backslashreplace", env=env, timeout=limit)
         except subprocess.TimeoutExpired:
             return timed_out(harness, limit)
         except OSError as e:
@@ -2148,9 +2149,10 @@ def nan_payload_problem(px, out):
 
 def pixel_test(tools, spirv, name):
     path = os.path.join(spirv, name + ".spv")
-    if name == "ps_ij_computed" and (BARY_FALLBACK or F16_HALVES):
-        # Before the .spv check: without PerVertexKHR inputs the translator refuses a computed I/J pair (no .spv).
-        return Skip("SKIP (computed I/J pairs need PerVertexKHR inputs: no --bary-fallback / --f16-interp-fallback)")
+    if name == "ps_ij_computed" and BARY_FALLBACK:
+        # Before the .spv check: under --bary-fallback the translator refuses a computed I/J pair (no .spv).
+        return Skip("SKIP (computed I/J pairs need PerVertexKHR inputs or BaryCoordKHR; "
+                    "unsupported under --bary-fallback)")
     if not os.path.isfile(path):
         return f"missing {name}.spv"
     if name == "ps_cbv_modulate":
