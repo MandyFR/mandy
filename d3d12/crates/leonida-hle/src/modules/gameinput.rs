@@ -2552,4 +2552,37 @@ mod tests {
             assert!(stamps.is_sorted(), "{stamps:?}");
         }
     }
+
+    #[test]
+    fn a_later_poll_stamps_each_taped_edge_at_its_tape_time() {
+        // After the wait: neutral at once, A 8 ms later, neutral again 16 ms later; the next poll comes at 24 ms.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tap.tape");
+        let tape = "wait\n0 4 0 0 0 0 0 0 0\n8 4 4 0 0 0 0 0 0\n10 4 0 0 0 0 0 0 0\n";
+        std::fs::write(&path, tape).unwrap();
+        std::fs::write(dir.path().join("tap.tape.go"), "").unwrap();
+        for one_pad in [false, true] {
+            let (hub, _host) = fake_with(one_pad);
+            hub.state().tape = Some(tape::Tape::replay(&path).unwrap());
+            hub.poll();
+            let start = hub.state().polled / 1000;
+            while now() < (start + 24) * 1000 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            hub.poll();
+            let state = hub.state();
+            let edges: Vec<(u32, u64)> = state.slots[FALLBACK]
+                .history
+                .iter()
+                .rev()
+                .take(2)
+                .map(|r| match &r.value {
+                    Value::Pad(p) => (p.buttons, r.timestamp),
+                    _ => unreachable!(),
+                })
+                .collect();
+            // The release is at 16 ms, so a reading for 16 ms on finds A let go.
+            assert_eq!(edges, [(0, (start + 16) * 1000), (A, (start + 8) * 1000)]);
+        }
+    }
 }

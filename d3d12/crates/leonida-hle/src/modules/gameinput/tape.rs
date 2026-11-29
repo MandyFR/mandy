@@ -89,8 +89,9 @@ impl Tape {
     }
 
     /// Called with each poll's pads, `ms` after input started: writes their changes, or puts the tape's
-    /// readings in their place. A replay also returns the readings of earlier tape times that came due in the
-    /// same poll, with those times (ours, in ms), so a late poll still hands the title every edge in order.
+    /// readings in their place. A replay also returns the readings of each tape time that came due in this
+    /// poll, with those times (ours, in ms), so a late poll still hands the title every edge in order and at
+    /// its time.
     pub(super) fn apply(&mut self, ms: u64, pads: &mut Pads) -> Vec<(u64, Pads)> {
         match self {
             Tape::Replay(replay) => replay.apply(ms, pads),
@@ -172,6 +173,10 @@ impl Replay {
                 }
             }
             self.at += 1;
+        }
+        // The last due time too, so its readings get their tape time, not the poll's.
+        if let Some(t) = time {
+            passed.push((t.max(0) as u64, self.now));
         }
         *pads = self.now;
         if playing && self.at == self.steps.len() {
@@ -354,7 +359,7 @@ mod tests {
         let mut pads = [None; PADS + 1];
         let passed = r.apply(16, &mut pads);
         let only = |p| [None, None, None, None, Some(p)];
-        assert_eq!(passed, [(0, only(n)), (8, only(a))]);
+        assert_eq!(passed, [(0, only(n)), (8, only(a)), (16, only(n))]);
         assert_eq!(pads, only(n));
         // Nothing more came due.
         assert_eq!(r.apply(20, &mut pads), []);
