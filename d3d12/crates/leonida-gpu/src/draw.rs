@@ -5668,8 +5668,6 @@ impl State {
         }
     }
 
-    /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
-    /// if its shaders can store to buffers).
     /// [`Self::drew`] for a mesh pipeline run as compute and a draw: the
     /// mesh program's own stores (to title buffers; its outputs to the mesh
     /// buffer are not counted) as well as the draw's.
@@ -5680,6 +5678,8 @@ impl State {
         }
     }
 
+    /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
+    /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             // (With 4 a known pipeline's stores are told apart by address, if they are all
