@@ -11,7 +11,7 @@
 //! nothing in the air, at some 1,270 host lists alive; VIctory-6700XT
 //! `FINDINGS-6700XT.md`, klbf-lab #127 on an RX 6800 XT). [`tight`] says
 //! when to let the flights land first. After kyokyotosh/VIctory-6700XT
-//! 018d372 (GPL-3.0), via PastiiJay/klbf-lab #127.
+//! 018d372 and e3c0703 (GPL-3.0), via PastiiJay/klbf-lab #127.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -79,15 +79,28 @@ pub(crate) fn log(adapter: &IDXGIAdapter3) {
 }
 
 /// The share of an aperture segment's limit from which it counts as full
-/// (`LEONIDA_SEGMENT_TIGHT`, in percent; 85 by default, 0: never).
+/// (`LEONIDA_SEGMENT_TIGHT`, in percent; 80 by default, 0: never).
 static TIGHT_PERCENT: LazyLock<u64> =
-    LazyLock::new(|| std::env::var("LEONIDA_SEGMENT_TIGHT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(85));
+    LazyLock::new(|| std::env::var("LEONIDA_SEGMENT_TIGHT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(80));
 
 /// How often the segments are looked at, at most.
 const LOOK_MS: u64 = 100;
 
+/// Whether a segment holding `resident` bytes of `limit` counts as full:
+/// above `percent` of it, and, once it did, until below `percent` less 10
+/// points (near the limit the video memory manager pages, and the card
+/// waited a second a frame). `percent` 0 and a `limit` of 0 (a segment the
+/// kernel gave no size) are never full.
+pub(crate) fn is_tight(resident: u64, limit: u64, percent: u64, was_tight: bool) -> bool {
+    if percent == 0 || limit == 0 {
+        return false;
+    }
+    let percent = if was_tight { percent.saturating_sub(10) } else { percent };
+    u128::from(resident) * 100 > u128::from(limit) * u128::from(percent)
+}
+
 /// Whether an aperture segment holds more than [`TIGHT_PERCENT`] of its
-/// limit, as of the last look (one every [`LOOK_MS`], by
+/// limit ([`is_tight`]), as of the last look (one every [`LOOK_MS`], by
 /// whichever thread asks first). Said in the log when it starts and stops.
 pub(crate) fn tight(adapter: &IDXGIAdapter3) -> bool {
     static TIGHT: AtomicBool = AtomicBool::new(false);
@@ -106,7 +119,8 @@ pub(crate) fn tight(adapter: &IDXGIAdapter3) -> bool {
             .into_iter()
             .filter(|s| s.aperture && s.limit > 0)
             .max_by_key(|s| s.resident * 1000 / s.limit);
-        let tight = fullest.is_some_and(|s| s.resident * 100 > s.limit * percent);
+        let was = TIGHT.load(Ordering::Relaxed);
+        let tight = fullest.is_some_and(|s| is_tight(s.resident, s.limit, percent, was));
         if TIGHT.swap(tight, Ordering::Relaxed) != tight
             && let Some(s) = fullest
         {
@@ -117,10 +131,69 @@ pub(crate) fn tight(adapter: &IDXGIAdapter3) -> bool {
                 limit_mb = s.limit >> 20,
                 "an aperture segment of the card's memory {} {}% of its limit: flights sent ahead {}",
                 if tight { "passed" } else { "fell below" },
-                percent,
-                if tight { "land before host lists are made" } else { "go on as before" }
+                if tight { percent } else { percent.saturating_sub(10) },
+                if tight { "land as they are sent and idle host lists go" } else { "go on as before" }
             );
         }
     }
     TIGHT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_tight;
+
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn below_the_percent_is_not_tight() {
+        assert!(!is_tight(GB, 2 * GB, 80, false));
+        assert!(!is_tight(0, 2 * GB, 80, false));
+    }
+
+    #[test]
+    fn above_the_percent_is_tight() {
+        assert!(is_tight(GB * 17 / 10, 2 * GB, 80, false));
+        assert!(is_tight(2 * GB, 2 * GB, 80, true));
+        // Exactly at the percent is not above it.
+        assert!(!is_tight(80, 100, 80, false));
+        assert!(is_tight(81, 100, 80, false));
+    }
+
+    /// Between 70 and 80 percent a segment stays full once it was, and does
+    /// not become full from below.
+    #[test]
+    fn it_stays_tight_ten_points_below_the_percent() {
+        for resident in [71, 75, 80] {
+            assert!(is_tight(resident, 100, 80, true), "{resident}");
+            assert!(!is_tight(resident, 100, 80, false) || resident > 80, "{resident}");
+        }
+        assert!(!is_tight(70, 100, 80, true));
+        assert!(!is_tight(50, 100, 80, true));
+    }
+
+    #[test]
+    fn percent_zero_is_never() {
+        assert!(!is_tight(2 * GB, 2 * GB, 0, false));
+        assert!(!is_tight(2 * GB, 2 * GB, 0, true));
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_never() {
+        assert!(!is_tight(GB, 0, 80, false));
+        assert!(!is_tight(GB, 0, 80, true));
+        assert!(!is_tight(0, 0, 80, true));
+    }
+
+    #[test]
+    fn a_percent_under_ten_does_not_wrap_when_it_was_tight() {
+        assert!(is_tight(1, 100, 5, true));
+        assert!(!is_tight(0, 100, 5, true));
+    }
+
+    #[test]
+    fn huge_sizes_do_not_overflow() {
+        assert!(is_tight(u64::MAX, u64::MAX / 2, 80, false));
+        assert!(!is_tight(u64::MAX / 4, u64::MAX, 80, false));
+    }
 }

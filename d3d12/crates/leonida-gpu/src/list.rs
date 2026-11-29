@@ -332,10 +332,34 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
-/// Whether a host list that ran waits for [`fresh_list`].
+/// Host lists kept idle while an aperture segment of the card's memory is near its limit
+/// (`crate::host::segments`).
 #[cfg(windows)]
-pub(crate) fn has_idle() -> bool {
-    !IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty()
+const IDLE_WHEN_TIGHT: usize = 64;
+
+/// What is past the first `keep` of `pool`, taken out (the pools are last in, first out: the oldest are first).
+#[cfg(any(windows, test))]
+pub(crate) fn past_first<T>(pool: &mut Vec<T>, keep: usize) -> Vec<T> {
+    pool.split_off(keep.min(pool.len()))
+}
+
+/// Lets idle host lists past [`IDLE_WHEN_TIGHT`] go, and their allocators' command memory with them: on an RX 6700 XT
+/// that memory lies in a 2 GB aperture segment (VIctory-6700XT `FINDINGS-6700XT.md`). They have run and been reset.
+/// Not counted in `ALLOCATOR_TRIMS`, which is `LEONIDA_ALLOCATOR_TRIM`'s. After kyokyotosh/VIctory-6700XT e3c0703
+/// (GPL-3.0), via PastiiJay/klbf-lab #127.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() <= IDLE_WHEN_TIGHT {
+            return;
+        }
+        let gone = past_first(&mut idle.0, IDLE_WHEN_TIGHT);
+        idle.1 -= gone.iter().map(|Idle(_, bytes, _)| bytes).sum::<u64>();
+        gone
+    };
+    // (Outside the lock: freeing lists takes the graphics kernel's time.)
+    drop(gone);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -2977,6 +3001,18 @@ mod tests {
     /// A 2D texture's [`Shape`].
     fn flat(format: u32, side: u32, levels: u32) -> Shape {
         Shape { format, width: u64::from(side), height: side, depth_or_array: 1, levels, volume: false }
+    }
+
+    /// What a tight segment's trim lets go is what is past the first `keep`, and a pool with fewer loses nothing.
+    #[test]
+    fn a_trim_keeps_the_first_and_takes_the_rest() {
+        let mut pool = vec![1, 2, 3, 4, 5];
+        assert_eq!(past_first(&mut pool, 2), [3, 4, 5]);
+        assert_eq!(pool, [1, 2]);
+        assert!(past_first(&mut pool, 2).is_empty());
+        assert!(past_first(&mut pool, 9).is_empty());
+        assert_eq!(past_first(&mut pool, 0), [1, 2]);
+        assert!(pool.is_empty());
     }
 
     /// (`LEONIDA_ALLOCATOR_TRIM`) The idle lists let go are the oldest put
