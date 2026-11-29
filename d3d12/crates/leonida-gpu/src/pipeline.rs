@@ -211,6 +211,8 @@ impl Shader {
             container: self.container.clone(),
             ambient: None,
             translated: OnceLock::new(),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
         });
         let ps_dxil = ps.and_then(Shader::translated).map(|t| t.host.dxil.as_slice());
         let dxil = match leonida_shader::emit::mesh_vs(&layout, ps_dxil) {
@@ -252,6 +254,8 @@ impl Shader {
                 picks: Default::default(),
                 bound: Default::default(),
             })),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
         });
         Some((cs, vs, layout))
     }
