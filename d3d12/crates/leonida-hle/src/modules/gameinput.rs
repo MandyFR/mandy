@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 mod family;
 mod hid;
 mod kbm;
+mod tape;
 
 pub use family::Family;
 pub use kbm::{PlayerContext, driving_controls, player_context, player_context_wanted, set_player_context};
@@ -505,6 +506,8 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// Leonida: the keyboard and mouse half of the stand-in pad.
     kbm: kbm::Kbm,
+    /// Leonida: the pads taped to a file or played back from one (`tape`).
+    tape: Option<tape::Tape>,
 }
 
 pub struct Hub {
@@ -553,6 +556,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 kbm: kbm::Kbm::new(keys),
+                tape: None,
             }),
             returned: Condvar::new(),
         }));
@@ -569,6 +573,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::with(source, one_pad(), kbm::Config::from_env());
+        hub.state().tape = tape::Tape::from_env();
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -659,21 +664,30 @@ impl State {
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // Leonida: the keys and mouse buttons as a pad, by the table of what the player is in (`kbm`).
         let stand_in = merged(self.kbm.pad(&pad_keys, kbm::measured(now), now), look);
+        // The pads the title is handed: slots 0-3, then the stand-in (`FALLBACK`).
+        let mut seen: tape::Pads = [None; PADS + 1];
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(stand_in, merged);
+            seen[FALLBACK] = Some(pads.into_iter().flatten().fold(stand_in, merged));
+        } else {
+            let any_pad = pads.iter().any(Option::is_some);
+            if let Some(first) = pads.iter_mut().flatten().next() {
+                *first = merged(*first, look);
+            }
+            seen[..PADS].copy_from_slice(&pads);
+            seen[FALLBACK] = (!any_pad).then_some(stand_in);
+        }
+        if let Some(tape) = &mut self.tape {
+            tape.apply(now / 1000, &mut seen);
+        }
+        if one_pad {
+            // A tape taped with `LEONIDA_ONE_PAD=0` still drives the one pad.
+            let pad = seen.into_iter().flatten().reduce(merged).unwrap_or_default();
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
-            return events;
+        } else {
+            for (slot, pad) in seen.into_iter().enumerate() {
+                self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+            }
         }
-        let any_pad = pads.iter().any(Option::is_some);
-        if let Some(first) = pads.iter_mut().flatten().next() {
-            *first = merged(*first, look);
-        }
-        for (slot, pad) in pads.into_iter().enumerate() {
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
-        }
-        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -2449,5 +2463,51 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn a_taped_run_hands_the_title_the_tapes_pads_in_both_pad_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let newest = |hub: &Hub, device: usize| {
+            match hub.state().slots[device].history.back().map(|r| &r.value) {
+                Some(Value::Pad(p)) => Some(*p),
+                _ => None,
+            }
+        };
+        let live = PadState { buttons: B, ..Default::default() };
+        // Recorded from a run with a host pad in slot 1 and the stand-in off (`LEONIDA_ONE_PAD=0`).
+        let taped = PadState {
+            buttons: A | LEFT_SHOULDER,
+            left_x: -0.5,
+            right_trigger: 1.0,
+            ..Default::default()
+        };
+        let path = dir.path().join("pads.tape");
+        let (hub, host) = fake_with(false);
+        hub.state().tape = Some(tape::Tape::record(&path).unwrap());
+        host.lock().unwrap().pads[1] = Some(taped);
+        hub.poll();
+        hub.state().tape = None;
+        let written = std::fs::read_to_string(&path).unwrap();
+        let words = |slot: &str| {
+            let line = written.lines().find(|l| l.split(' ').nth(1) == Some(slot)).unwrap();
+            line.split(' ').count()
+        };
+        // Slot 1 read the pad; the stand-in (4) was off.
+        assert_eq!((words("1"), words("4")), (9, 3));
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            hub.state().tape = Some(tape::Tape::replay(&path).unwrap());
+            host.lock().unwrap().pads[0] = Some(live);
+            host.lock().unwrap().keys = vec![key(b'W')];
+            hub.poll();
+            if one_pad {
+                // The one pad the title sees is the tape's, not the live pad or the keys.
+                assert_eq!(newest(hub, FALLBACK), Some(taped));
+            } else {
+                assert_eq!(newest(hub, 1), Some(taped));
+                assert!(!hub.state().slots[0].connected && !hub.state().slots[FALLBACK].connected);
+            }
+        }
     }
 }

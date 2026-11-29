@@ -67,6 +67,19 @@ Hookshot's release builds do; `-NoPrecompile` skips it.
    down for it (`LEONIDA_PIPELINE_BOOK=1`, set by the launcher), so the first session in a place still makes that
    place's pipelines as it meets them; from the next start on they are made ahead.
 
+## Game runs with the same input every time
+
+`LEONIDA_INPUT_RECORD=<file>` writes the pads the title is handed (the host pads, and the stand-in pad the keyboard
+and mouse drive) to a file, one line per change; `LEONIDA_INPUT_REPLAY=<file>` hands the title that file's readings
+at the same times in place of the live pads, so an A/B of two builds or a 300 s run for a pull request
+([#2464](https://github.com/ProjectLeonida/mandy/issues/2464)) gets the same play without anyone at the controls.
+`scripts/play-d3d12.ps1 -More @{ LEONIDA_INPUT_REPLAY = 'C:\runs\walk.tape' }` passes either one. A line `wait`
+put in the file holds the replay until `<file>.go` exists, so a script can start the taped play after a save has
+loaded, however long the load took. Only the pads are taped: the keyboard device and the mouse stay live,
+and the button prompts follow the live devices. Off unless set; the file format is in
+[docs/gameinput.md](../docs/gameinput.md#taped-pads-the-same-input-in-every-run-d3d12-runtime)
+(`crates/leonida-hle/src/modules/gameinput/tape.rs`, adapted from trustno1-coder/VIctory-NVIDIA `1082df39e`).
+
 ---
 
 > **Before you play**
