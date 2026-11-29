@@ -2709,8 +2709,7 @@ inline void copy_depth_uav(const ReplayFunctions& vk, VkCommandBuffer cb, const 
 
 namespace detail {
 
-// Resolves a draw's pipeline, attachments and buffers. Attachment views take the pipeline's formats, so a
-// typeless texture is viewed as the format the pipeline renders.
+// Resolves a draw's pipeline, attachments and buffers.
 template<typename Resolve>
 ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, Resolve&& resolve,
                           const ReplayFunctions& vk, PreparedDraw& p) {
@@ -2821,7 +2820,11 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
             iv_range.layerCount = target.layer_count;
         }
         ResourceBinding viewed = a.binding;
-        if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED) viewed.format = pipeline->color_formats[slot];
+        viewed.format = color_view_format(a.binding, target);
+        const VkFormat pipeline_format = pipeline->color_formats[slot];
+        if (viewed.format == VK_FORMAT_UNDEFINED ||
+            (pipeline_format != VK_FORMAT_UNDEFINED && viewed.format != pipeline_format))
+            return ReplayResult::invalid_draw;
         a.view = vk.image_view(viewed, iv_range);
         if (!a.view) return unsupported_at(__LINE__);
         shrink(a.binding, target, iv_range);

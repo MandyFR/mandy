@@ -257,6 +257,44 @@ int main() {
         EXPECT(requested_range.layerCount == view.layer_count && rendering_layers == view.layer_count);
         ++checks;
     }
+    {
+        auto volume = binding;
+        volume.volume = true;
+        volume.depth = 8;
+        volume.mip_levels = 2;
+        GraphicsPipeline pipeline{};
+        pipeline.pipeline = reinterpret_cast<VkPipeline>(std::uintptr_t{1});
+        auto draw_vk = vk;
+        draw_vk.graphics_pipeline = [&](std::uintptr_t) { return &pipeline; };
+        draw_vk.buffer_at = [](auto...) { return false; };
+        const auto ignore = [](auto...) {};
+        draw_vk.bind_vertex_buffers2 = ignore; draw_vk.bind_index_buffer = ignore;
+        draw_vk.set_viewport = ignore; draw_vk.set_scissor = ignore;
+        draw_vk.set_primitive_topology = ignore; draw_vk.set_primitive_restart_enable = ignore;
+        draw_vk.set_stencil_reference = ignore; draw_vk.set_blend_constants = ignore;
+        draw_vk.draw = ignore; draw_vk.draw_indexed = ignore;
+        draw_vk.bind_pipeline = ignore; draw_vk.push_constants = ignore;
+        auto views = std::make_shared<DrawViews>();
+        views->render_target_count = 1;
+        views->render_targets[0] = {1, 1, 1, 2, ColorViewFormat::rgba8_uint};
+        Draw draw{};
+        draw.views = views;
+        const auto resolve = [&](ResourceId) { return &volume; };
+        pipeline.color_formats = {VK_FORMAT_R8G8B8A8_UINT};
+        detail::PreparedDraw valid;
+        EXPECT(detail::prepare_draw(draw, nullptr, resolve, draw_vk, valid) == ReplayResult::success);
+        EXPECT(requested_format == VK_FORMAT_R8G8B8A8_UINT);
+        EXPECT(requested_range.baseMipLevel == 1 && requested_range.baseArrayLayer == 1);
+        EXPECT(requested_range.layerCount == 2 && valid.layers == 2);
+        for (auto format : {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM}) {
+            pipeline.color_formats = {format};
+            detail::PreparedDraw mismatch;
+            reset_counters();
+            EXPECT(detail::prepare_draw(draw, nullptr, resolve, draw_vk, mismatch) == ReplayResult::invalid_draw);
+            EXPECT(requested_format == VK_FORMAT_UNDEFINED);
+        }
+        checks += 3;
+    }
     auto wrong = binding; wrong.typeless = false;
     EXPECT(rejects(wrong, {1, 0, 0, 1, ColorViewFormat::rgba8_srgb}));
     wrong = binding; wrong.format = VK_FORMAT_R32_SFLOAT;

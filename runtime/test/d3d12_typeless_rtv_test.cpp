@@ -212,16 +212,17 @@ bool clear_and_read(ID3D12Device* device, DXGI_FORMAT whole_format, DXGI_FORMAT 
     readback->Unmap(0, &none);
     return true;
 }
-bool rejects_view(ID3D12Device* device, DXGI_FORMAT resource_format, const D3D12_RENDER_TARGET_VIEW_DESC* view,
+bool check_view(ID3D12Device* device, DXGI_FORMAT resource_format, const D3D12_RENDER_TARGET_VIEW_DESC* view,
                   UINT16 mips = 1, UINT16 layers = 1, UINT samples = 1,
-                  const DXGI_FORMAT* cast_list = nullptr, UINT32 cast_count = 0) {
+                  const DXGI_FORMAT* cast_list = nullptr, UINT32 cast_count = 0,
+                  HRESULT expected = E_INVALIDARG, bool volume = false) {
     Ref<ID3D12Resource> resource;
     D3D12_HEAP_PROPERTIES heap_properties{D3D12_HEAP_TYPE_DEFAULT};
     if (cast_count) {
         Ref<ID3D12Device10> device10;
         CHECK(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device10.p))));
         D3D12_RESOURCE_DESC1 tex1{};
-        tex1.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tex1.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         tex1.Width = tex1.Height = 4;
         tex1.DepthOrArraySize = layers;
         tex1.MipLevels = mips;
@@ -233,7 +234,7 @@ bool rejects_view(ID3D12Device* device, DXGI_FORMAT resource_format, const D3D12
             IID_PPV_ARGS(&resource.p))));
     } else {
         D3D12_RESOURCE_DESC texture{};
-        texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        texture.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         texture.Width = texture.Height = 4;
         texture.DepthOrArraySize = layers;
         texture.MipLevels = mips;
@@ -254,13 +255,15 @@ bool rejects_view(ID3D12Device* device, DXGI_FORMAT resource_format, const D3D12
     const auto handle = heap->GetCPUDescriptorHandleForHeapStart();
     // For the supported shape, overwrite a valid slot too: rejection must not leave its old RTV active.
     D3D12_RENDER_TARGET_VIEW_DESC seed{};
-    seed.ViewDimension = samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+    seed.ViewDimension = volume ? D3D12_RTV_DIMENSION_TEXTURE3D :
+                                       samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+    if (volume) seed.Texture3D = {0, 0, UINT_MAX};
     seed.Format = resource_format == DXGI_FORMAT_R8G8B8A8_TYPELESS ? DXGI_FORMAT_R8G8B8A8_UNORM : resource_format;
     device->CreateRenderTargetView(resource.p, &seed, handle);
     device->CreateRenderTargetView(resource.p, view, handle);
     const FLOAT color[] = {1, 1, 1, 1};
     list->ClearRenderTargetView(handle, color, 0, nullptr);
-    CHECK(list->Close() == E_INVALIDARG); // The invalid list is never sent to the GPU.
+    CHECK(list->Close() == expected);
     return true;
 }
 
@@ -524,40 +527,6 @@ bool clear_and_read_volume(ID3D12Device* device, std::vector<unsigned char>& pix
     return true;
 }
 
-bool rejects_volume_view(ID3D12Device* device, DXGI_FORMAT resource_format, const D3D12_RENDER_TARGET_VIEW_DESC* view) {
-    Ref<ID3D12Resource> resource;
-    D3D12_HEAP_PROPERTIES heap_properties{D3D12_HEAP_TYPE_DEFAULT};
-    D3D12_RESOURCE_DESC texture{};
-    texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    texture.Width = 4;
-    texture.Height = 4;
-    texture.DepthOrArraySize = 4;
-    texture.MipLevels = 2;
-    texture.Format = resource_format;
-    texture.SampleDesc.Count = 1;
-    texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    CHECK(SUCCEEDED(device->CreateCommittedResource(&heap_properties, D3D12_HEAP_FLAG_NONE, &texture,
-        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&resource.p))));
-    Ref<ID3D12DescriptorHeap> heap;
-    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-    CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap.p))));
-    Ref<ID3D12CommandAllocator> allocator;
-    Ref<ID3D12GraphicsCommandList> list;
-    CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.p))));
-    CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.p, nullptr,
-                                              IID_PPV_ARGS(&list.p))));
-    const auto handle = heap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_RENDER_TARGET_VIEW_DESC seed{};
-    seed.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-    seed.Format = resource_format == DXGI_FORMAT_R8G8B8A8_TYPELESS ? DXGI_FORMAT_R8G8B8A8_UNORM : resource_format;
-    seed.Texture3D = {0, 0, UINT_MAX};
-    device->CreateRenderTargetView(resource.p, &seed, handle);
-    device->CreateRenderTargetView(resource.p, view, handle);
-    const FLOAT color[] = {1, 1, 1, 1};
-    list->ClearRenderTargetView(handle, color, 0, nullptr);
-    CHECK(list->Close() == E_INVALIDARG);
-    return true;
-}
 } // namespace
 
 int main() {
@@ -766,7 +735,7 @@ int main() {
         const auto rejects = [&](DXGI_FORMAT resource_format, const D3D12_RENDER_TARGET_VIEW_DESC* view,
                                  UINT16 mips = 1, UINT16 layers = 1, UINT samples = 1,
                                  const DXGI_FORMAT* cast_list = nullptr, UINT32 cast_count = 0) {
-            if (!rejects_view(ours.p, resource_format, view, mips, layers, samples, cast_list, cast_count))
+            if (!check_view(ours.p, resource_format, view, mips, layers, samples, cast_list, cast_count))
                 return false;
             ++rejected;
             return true;
@@ -785,6 +754,9 @@ int main() {
         // Typed non-RGBA8 resources must also reject mismatched RTV formats.
         invalid.Format = DXGI_FORMAT_R16G16B16A16_UINT;
         if (!rejects(DXGI_FORMAT_R16G16B16A16_FLOAT, &invalid)) return 1;
+        const DXGI_FORMAT rgba16_uint = DXGI_FORMAT_R16G16B16A16_UINT;
+        if (!check_view(ours.p, DXGI_FORMAT_R16G16B16A16_UNORM, &invalid, 1, 1, 1,
+                        &rgba16_uint, 1, S_OK)) return 1;
         invalid.Format = DXGI_FORMAT_R8_UINT;
         if (!rejects(DXGI_FORMAT_R8_UNORM, &invalid)) return 1;
         invalid.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
@@ -914,7 +886,7 @@ int main() {
                 }
             }
             const auto rejects3d = [&](DXGI_FORMAT rf, const D3D12_RENDER_TARGET_VIEW_DESC* v) {
-                if (!rejects_volume_view(ours.p, rf, v)) return false;
+                if (!check_view(ours.p, rf, v, 2, 4, 1, nullptr, 0, E_INVALIDARG, true)) return false;
                 ++rejected;
                 return true;
             };
@@ -935,6 +907,12 @@ int main() {
             bad3d.Texture3D = {0, 0, UINT_MAX};
             bad3d.Format = DXGI_FORMAT_R16G16B16A16_UINT;
             if (!rejects3d(DXGI_FORMAT_R16G16B16A16_FLOAT, &bad3d)) return 1;
+            bad3d.Format = DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM;
+            if (!rejects3d(DXGI_FORMAT_R10G10B10A2_TYPELESS, &bad3d)) return 1;
+            const DXGI_FORMAT srgb = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            bad3d.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+            if (!check_view(ours.p, DXGI_FORMAT_R8G8B8A8_TYPELESS, &bad3d, 2, 4, 1,
+                            &srgb, 1, E_INVALIDARG, true)) return 1;
         }
     }
     if (vk.validation_errors()) return 1;

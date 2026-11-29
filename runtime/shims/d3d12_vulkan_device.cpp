@@ -2468,12 +2468,12 @@ bool is_tiled_layout(D3D12_TEXTURE_LAYOUT layout) {
 
 // A volume RTV covers W slices of one mip. UINT_MAX extends through the last slice of that mip.
 leonida::TargetView volume_rtv(leonida::ResourceId id, const D3D12_RESOURCE_DESC& resource,
-                               const D3D12_RENDER_TARGET_VIEW_DESC* view) {
+                               const D3D12_RENDER_TARGET_VIEW_DESC* view, bool listed_cast) {
     if (!(resource.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return {};
     const bool typeless = vulkan_format(resource.Format, false).typeless;
     if (typeless && (!view || view->ViewDimension != D3D12_RTV_DIMENSION_TEXTURE3D)) return {};
     if (!typeless && view && (view->ViewDimension != D3D12_RTV_DIMENSION_TEXTURE3D ||
-                              (view->Format != DXGI_FORMAT_UNKNOWN && view->Format != resource.Format)))
+                              (view->Format != DXGI_FORMAT_UNKNOWN && view->Format != resource.Format && !listed_cast)))
         return {};
     const D3D12_TEX3D_RTV slices = view ? view->Texture3D : D3D12_TEX3D_RTV{0, 0, UINT_MAX};
     if (slices.MipSlice >= resource.MipLevels) return {};
@@ -17964,9 +17964,15 @@ public:
             rd = resource->GetDesc();
         }
         if (rid) {
+            const DXGI_FORMAT asked = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : rd.Format;
+            const Format named = vulkan_format(asked, false);
+            const bool same_family = format_family(asked) == format_family(rd.Format);
+            const bool rgba8_crossing = rgba8_any_order(rd.Format) && rgba8_any_order(asked);
+            const bool cast_listed = r && asked != rd.Format && (same_family || rgba8_crossing) &&
+                                     r->lists_castable_format(asked) && r->allows_view_format(named.format);
             view = {rid, 0, 0, rd.DepthOrArraySize};
             if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-                view = volume_rtv(rid, rd, desc);
+                view = volume_rtv(rid, rd, desc, cast_listed);
             } else if (desc && desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1D) {
                 view = line_target_view(rid, rd, desc->Texture1D.MipSlice, 0, 1);
             } else if (desc && desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1DARRAY) {
@@ -17992,11 +17998,6 @@ public:
                                         !(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
             const bool typed_rgba8 = rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
                 rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || rd.Format == DXGI_FORMAT_R8G8B8A8_UINT;
-            // An RGBA8 or BGRA8 texture whose castable list names the RTV's format in the other channel order, or
-            // across B8G8R8X8 and B8G8R8A8, gets an RTV in that format.
-            const DXGI_FORMAT asked = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : rd.Format;
-            const bool cast_listed = r && asked != rd.Format && rgba8_any_order(rd.Format) && rgba8_any_order(asked) &&
-                                     r->lists_castable_format(asked);
             // A typed BGRA8 or B8G8R8X8 texture with a castable list refuses an RTV in another format the list
             // doesn't name, as a typed RGBA8 texture does. Without a list it keeps the image's format, as before.
             const bool typed_bgra8_listed = r && !typed_rgba8 && rgba8_any_order(rd.Format) &&
@@ -18076,19 +18077,14 @@ public:
                         // The view's own format, of the resource's family (B8G8R8X8 and B8G8R8A8 are two families
                         // that share Vulkan formats) or named by its castable list; the clear and the attachment
                         // view reinterpret the image in it.
-                        const Format named = vulkan_format(requested, false);
                         const int family = leonida::detail::typeless_view_family(named.format);
-                        const bool same_family =
-                            alpha_unused(requested) == alpha_unused(rd.Format) &&
-                            family == leonida::detail::typeless_view_family(vulkan_format(rd.Format, false).format);
-                        if (named.typeless || named.rgb96 || !family || !(same_family || cast_listed))
+                        if (named.typeless || named.rgb96 || !family || !(same_family || cast_listed) ||
+                            (r && !r->allows_view_format(named.format))) {
                             view = {};
-                        else
+                        } else {
                             view.format = static_cast<leonida::ColorViewFormat>(named.format);
-                        if (view.resource) {
-                            const auto format = vulkan_format(requested, false);
                             VkFormatProperties properties{};
-                            state_.format_properties(state_.info.physical, format.format, &properties);
+                            state_.format_properties(state_.info.physical, named.format, &properties);
                             if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) view = {};
                         }
                     }
