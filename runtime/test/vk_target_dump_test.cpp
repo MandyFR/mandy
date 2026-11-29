@@ -114,6 +114,57 @@ constexpr std::uint32_t mrt_color_uint_fs_spirv[] = {
     0x00000018u, 0x00000017u, 0x0003003eu, 0x00000014u, 0x00000018u, 0x000100fdu, 0x00010038u,
 };
 
+constexpr std::uint32_t counted_dump_cs_spirv[] = {
+    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000003du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000du, 0x00000020u, 0x00060010u,
+    0x00000004u, 0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001c2u,
+    0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u, 0x00007978u, 0x00080005u,
+    0x0000000du, 0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00040005u,
+    0x00000015u, 0x68737550u, 0x00000000u, 0x00050006u, 0x00000015u, 0x00000000u, 0x6f6c6f63u, 0x00000072u,
+    0x00050006u, 0x00000015u, 0x00000001u, 0x696c7073u, 0x00000074u, 0x00030005u, 0x00000017u, 0x00006370u,
+    0x00070005u, 0x00000020u, 0x4e5f6c67u, 0x6f576d75u, 0x72476b72u, 0x7370756fu, 0x00000000u, 0x00060005u,
+    0x00000034u, 0x67726174u, 0x695f7465u, 0x6567616du, 0x00000000u, 0x00040047u, 0x0000000du, 0x0000000bu,
+    0x0000001cu, 0x00030047u, 0x00000015u, 0x00000002u, 0x00050048u, 0x00000015u, 0x00000000u, 0x00000023u,
+    0x00000000u, 0x00050048u, 0x00000015u, 0x00000001u, 0x00000023u, 0x00000010u, 0x00040047u, 0x00000020u,
+    0x0000000bu, 0x00000018u, 0x00030047u, 0x00000034u, 0x00000019u, 0x00040047u, 0x00000034u, 0x00000021u,
+    0x00000000u, 0x00040047u, 0x00000034u, 0x00000022u, 0x00000000u, 0x00040047u, 0x0000003cu, 0x0000000bu,
+    0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u,
+    0x00000020u, 0x00000001u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u,
+    0x00000007u, 0x00000007u, 0x00040015u, 0x0000000au, 0x00000020u, 0x00000000u, 0x00040017u, 0x0000000bu,
+    0x0000000au, 0x00000003u, 0x00040020u, 0x0000000cu, 0x00000001u, 0x0000000bu, 0x0004003bu, 0x0000000cu,
+    0x0000000du, 0x00000001u, 0x00040017u, 0x0000000eu, 0x0000000au, 0x00000002u, 0x00020014u, 0x00000012u,
+    0x00030016u, 0x00000013u, 0x00000020u, 0x00040017u, 0x00000014u, 0x00000013u, 0x00000004u, 0x0004001eu,
+    0x00000015u, 0x00000014u, 0x0000000au, 0x00040020u, 0x00000016u, 0x00000009u, 0x00000015u, 0x0004003bu,
+    0x00000016u, 0x00000017u, 0x00000009u, 0x0004002bu, 0x00000006u, 0x00000018u, 0x00000001u, 0x00040020u,
+    0x00000019u, 0x00000009u, 0x0000000au, 0x0004002bu, 0x0000000au, 0x0000001cu, 0x00000000u, 0x0004003bu,
+    0x0000000cu, 0x00000020u, 0x00000001u, 0x00040020u, 0x00000021u, 0x00000001u, 0x0000000au, 0x0004002bu,
+    0x0000000au, 0x00000024u, 0x00000008u, 0x00040020u, 0x00000029u, 0x00000007u, 0x00000006u, 0x0004002bu,
+    0x00000006u, 0x0000002cu, 0x00000004u, 0x00090019u, 0x00000032u, 0x00000013u, 0x00000001u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000002u, 0x00000004u, 0x00040020u, 0x00000033u, 0x00000000u, 0x00000032u,
+    0x0004003bu, 0x00000033u, 0x00000034u, 0x00000000u, 0x0004002bu, 0x00000006u, 0x00000037u, 0x00000000u,
+    0x00040020u, 0x00000038u, 0x00000009u, 0x00000014u, 0x0004002bu, 0x0000000au, 0x0000003bu, 0x00000001u,
+    0x0006002cu, 0x0000000bu, 0x0000003cu, 0x0000003bu, 0x0000003bu, 0x0000003bu, 0x00050036u, 0x00000002u,
+    0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000008u, 0x00000009u,
+    0x00000007u, 0x0004003du, 0x0000000bu, 0x0000000fu, 0x0000000du, 0x0007004fu, 0x0000000eu, 0x00000010u,
+    0x0000000fu, 0x0000000fu, 0x00000000u, 0x00000001u, 0x0004007cu, 0x00000007u, 0x00000011u, 0x00000010u,
+    0x0003003eu, 0x00000009u, 0x00000011u, 0x00050041u, 0x00000019u, 0x0000001au, 0x00000017u, 0x00000018u,
+    0x0004003du, 0x0000000au, 0x0000001bu, 0x0000001au, 0x000500abu, 0x00000012u, 0x0000001du, 0x0000001bu,
+    0x0000001cu, 0x000300f7u, 0x0000001fu, 0x00000000u, 0x000400fau, 0x0000001du, 0x0000001eu, 0x0000001fu,
+    0x000200f8u, 0x0000001eu, 0x00050041u, 0x00000021u, 0x00000022u, 0x00000020u, 0x0000001cu, 0x0004003du,
+    0x0000000au, 0x00000023u, 0x00000022u, 0x000500aau, 0x00000012u, 0x00000025u, 0x00000023u, 0x00000024u,
+    0x000200f9u, 0x0000001fu, 0x000200f8u, 0x0000001fu, 0x000700f5u, 0x00000012u, 0x00000026u, 0x0000001du,
+    0x00000005u, 0x00000025u, 0x0000001eu, 0x000300f7u, 0x00000028u, 0x00000000u, 0x000400fau, 0x00000026u,
+    0x00000027u, 0x00000028u, 0x000200f8u, 0x00000027u, 0x00050041u, 0x00000029u, 0x0000002au, 0x00000009u,
+    0x0000001cu, 0x0004003du, 0x00000006u, 0x0000002bu, 0x0000002au, 0x000500b1u, 0x00000012u, 0x0000002du,
+    0x0000002bu, 0x0000002cu, 0x000200f9u, 0x00000028u, 0x000200f8u, 0x00000028u, 0x000700f5u, 0x00000012u,
+    0x0000002eu, 0x00000026u, 0x0000001fu, 0x0000002du, 0x00000027u, 0x000300f7u, 0x00000030u, 0x00000000u,
+    0x000400fau, 0x0000002eu, 0x0000002fu, 0x00000030u, 0x000200f8u, 0x0000002fu, 0x000100fdu, 0x000200f8u,
+    0x00000030u, 0x0004003du, 0x00000032u, 0x00000035u, 0x00000034u, 0x0004003du, 0x00000007u, 0x00000036u,
+    0x00000009u, 0x00050041u, 0x00000038u, 0x00000039u, 0x00000017u, 0x00000037u, 0x0004003du, 0x00000014u,
+    0x0000003au, 0x00000039u, 0x00040063u, 0x00000035u, 0x00000036u, 0x0000003au, 0x000100fdu, 0x00010038u,
+};
+
 constexpr std::uint32_t store_image_cs_spirv[] = {
     0x07230203u, 0x00010000u, 0x0008000bu, 0x0000001fu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
     0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
@@ -376,9 +427,11 @@ struct PipelineHandles {
                    device.device, VK_NULL_HANDLE, 1, &info, nullptr, &out) == VK_SUCCESS;
     }
 
-    bool init(VkImage uav_image) {
+    bool init(VkImage uav_image, bool counted = false) {
+        const auto store_shader = counted ? std::span<const std::uint32_t>(counted_dump_cs_spirv)
+                                          : std::span<const std::uint32_t>(store_image_cs_spirv);
         if (!create_module(fullscreen_vs_spirv, vs) || !create_module(solid_color_fs_spirv, fs_single) ||
-            !create_module(mrt_color_uint_fs_spirv, fs_mrt) || !create_module(store_image_cs_spirv, cs_store) ||
+            !create_module(mrt_color_uint_fs_spirv, fs_mrt) || !create_module(store_shader, cs_store) ||
             !create_module(noop_cs_spirv, cs_noop))
             return false;
 
@@ -1086,17 +1139,160 @@ int test_unit_helpers() {
     return 0;
 }
 
+int run_counted_dump(vktest::Device& d, unsigned count, VkImage target, const PipelineHandles& handles,
+                     const VkPhysicalDeviceMemoryProperties& memory, bool clamp) {
+    if (!d.buffer_device_address) return 77;
+    VkPhysicalDeviceProperties properties{};
+    d.instance_fn<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(d.physical, &properties);
+    testfiles::ScratchDir scratch("leonida_counted_dump");
+    const fs::path dir = scratch.path() / "counted";
+    EXPECT(set_target_dump_env(&dir, ",2"));
+
+    void* mapped_args = nullptr;
+    void* mapped_count = nullptr;
+    const auto args = d.buffer(2 * sizeof(VkDispatchIndirectCommand),
+                               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &mapped_args);
+    const auto count_buffer = d.buffer(sizeof(count), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &mapped_count);
+    EXPECT(args && count_buffer && mapped_args && mapped_count);
+    const std::array commands{VkDispatchIndirectCommand{4, kUavHeight, 1},
+                              VkDispatchIndirectCommand{kUavWidth, kUavHeight, 1}};
+    std::memcpy(mapped_args, commands.data(), sizeof(commands));
+    std::memcpy(mapped_count, &count, sizeof(count));
+    constexpr ResourceId args_id = 20, count_id = 21;
+
+    submit_phases::totals().present_serial.store(0, std::memory_order_relaxed);
+    {
+        VulkanContext context(d.device_proc, d.device, true);
+        EXPECT(context.loaded() && context.target_dump_enabled());
+        context.set_graphics_family(d.family);
+        context.set_occlusion_resolve_memory(memory);
+        if (clamp) {
+            const auto allocate = [&](const VkMemoryRequirements& req) {
+                const auto types = memory_type_order(memory, req.memoryTypeBits, 0,
+                                                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.size);
+                VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+                flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+                VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+                info.allocationSize = req.size;
+                const auto alloc = d.fn<PFN_vkAllocateMemory>("vkAllocateMemory");
+                VkDeviceMemory allocation = VK_NULL_HANDLE;
+                for (auto type : types) {
+                    info.memoryTypeIndex = type;
+                    if (alloc(d.device, &info, nullptr, &allocation) == VK_SUCCESS) return allocation;
+                }
+                return VkDeviceMemory{VK_NULL_HANDLE};
+            };
+            context.enable_indirect_clamp(d.device_proc, memory, properties.limits, allocate);
+        } else {
+            context.configure_counted_dispatch(d.device_proc, memory, properties.limits);
+        }
+        const auto add_buffer = [&](ResourceId id, VkBuffer buffer, VkDeviceSize size) {
+            ResourceBinding binding{};
+            binding.buffer = buffer;
+            binding.size = size;
+            binding.indirect_arguments = true;
+            context.add_resource(id, binding, VK_IMAGE_LAYOUT_UNDEFINED);
+        };
+        add_buffer(args_id, args, sizeof(commands));
+        add_buffer(count_id, count_buffer, sizeof(count));
+
+        ResourceBinding image{};
+        image.image = target;
+        image.format = VK_FORMAT_R8G8B8A8_UNORM;
+        image.width = kUavWidth;
+        image.height = kUavHeight;
+        context.add_resource(kUav0Id, image, VK_IMAGE_LAYOUT_UNDEFINED);
+        ComputePipeline shader{};
+        shader.pipeline = handles.cs_store_pipe;
+        shader.layout = handles.cs_store_layout;
+        shader.bindless_set = handles.uav_set;
+        shader.writes_storage_image = true;
+        context.add_pipeline(kPsoCsStore, shader);
+        VulkanQueue queue(context, d.queue, d.family);
+        EXPECT(queue.ok());
+
+        CommandList setup;
+        EXPECT(setup.transition({kUav0Id, all_subresources, d3d12_state::common, d3d12_state::unordered_access}));
+        Dispatch clear{};
+        clear.pipeline = kPsoCsStore;
+        clear.user_data = pack_color_push({0.0f, 0.0f, 1.0f, 1.0f});
+        clear.x = kUavWidth;
+        clear.y = kUavHeight;
+        clear.z = 1;
+        EXPECT(setup.dispatch(clear));
+        EXPECT(setup.transition({kUav0Id, all_subresources, d3d12_state::unordered_access, d3d12_state::common}));
+        EXPECT(setup.close());
+        const CommandList* setup_list = &setup;
+        EXPECT(queue.execute({&setup_list, 1}) == ReplayResult::success && queue.idle());
+        EXPECT(!fs::exists(dir / "index.json"));
+
+        submit_phases::totals().present_serial.store(1, std::memory_order_relaxed);
+        CommandList list;
+        EXPECT(list.transition({kUav0Id, all_subresources, d3d12_state::common, d3d12_state::unordered_access}));
+        ExecuteIndirect indirect{};
+        indirect.kind = IndirectKind::dispatch;
+        indirect.stride = sizeof(VkDispatchIndirectCommand);
+        indirect.max_count = static_cast<std::uint32_t>(commands.size());
+        indirect.argument_buffer = args_id;
+        indirect.count_buffer = count_id;
+        indirect.pipeline = kPsoCsStore;
+        indirect.user_data = pack_color_push({1.0f, 0.0f, 0.0f, 1.0f}, 1);
+        EXPECT(list.execute_indirect(indirect) && list.close());
+        const CommandList* submitted = &list;
+        EXPECT(queue.execute({&submitted, 1}) == ReplayResult::success && queue.idle());
+    }
+
+    constexpr std::array<std::uint8_t, 4> red{255, 0, 0, 255};
+    constexpr std::array<std::uint8_t, 4> blue{0, 0, 255, 255};
+    unsigned captured = 0;
+    for (unsigned pass = 0; pass < commands.size(); ++pass) {
+        DecodedPng snapshot;
+        const auto file = dir / ("pass_000" + std::to_string(pass) + "_uav0.png");
+        if (!fs::exists(file)) continue;
+        ++captured;
+        EXPECT(decode_rgba8_png(file, snapshot));
+        EXPECT(snapshot.width == kUavWidth && snapshot.height == kUavHeight);
+        const unsigned expected_red = pass < count ? (pass + 1) * 4 : count * 4;
+        for (unsigned y = 0; y < kUavHeight; ++y) {
+            for (unsigned x = 0; x < kUavWidth; ++x) {
+                const auto& expected = x < expected_red ? red : blue;
+                const auto actual = &snapshot.rgba[(y * kUavWidth + x) * 4];
+                EXPECT(std::equal(expected.begin(), expected.end(), actual));
+            }
+        }
+        std::printf("pass %u: %u red pixels, %u blue pixels\n", pass, expected_red * kUavHeight,
+                    (kUavWidth - expected_red) * kUavHeight);
+    }
+    std::vector<std::uint8_t> index;
+    unsigned entries = 0;
+    if (read_file_bytes(dir / "index.json", index)) {
+        std::string json(index.begin(), index.end());
+        for (std::size_t cursor = 0; (cursor = json.find("\"kind\": \"dispatch\"", cursor)) != std::string::npos; ++cursor)
+            ++entries;
+    }
+    std::printf("GPU count %u, max %zu: captured %u GPU snapshots, %u dispatch entries\n",
+                count, commands.size(), captured, entries);
+    EXPECT(d.validation_errors() == 0);
+    EXPECT(captured == count && entries == count);
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 2 ? argv[1] : "";
-    EXPECT(mode.empty() || mode == "--off" || mode == "--frame2" || mode == "--invalid");
+    const bool clamp = mode.starts_with("--clamped-count-");
+    const auto count_prefix = clamp ? std::string_view("--clamped-count-") : std::string_view("--count-");
+    const bool counted = mode.starts_with(count_prefix) && mode.size() == count_prefix.size() + 1 &&
+                         mode.back() >= '0' && mode.back() <= '2';
+    EXPECT(counted || mode.empty() || mode == "--off" || mode == "--frame2" || mode == "--invalid");
 
     if (mode == "--invalid") {
         if (test_unit_helpers() != 0) return 1;
     }
 
     vktest::Device d;
+    d.request_buffer_device_address = counted;
     const auto status = d.initialize(false);
     if (status == vktest::DeviceStatus::unavailable) return 77;
     EXPECT(status == vktest::DeviceStatus::ready);
@@ -1113,7 +1309,8 @@ int main(int argc, char** argv) {
     EXPECT(rt0 && rt1 && uav0 && depth_uav);
 
     PipelineHandles handles{d};
-    EXPECT(handles.init(uav0));
+    EXPECT(handles.init(uav0, counted));
+    if (counted) return run_counted_dump(d, unsigned(mode.back() - '0'), uav0, handles, memory_props, clamp);
 
     testfiles::ScratchDir scratch("leonida_target_dump");
     const fs::path dir = scratch.path() / "passes";

@@ -2581,6 +2581,14 @@ if(TARGET Vulkan::Headers)
     add_test(NAME vk_target_dump_invalid COMMAND vk_target_dump_test --invalid)
     set_tests_properties(vk_target_dump vk_target_dump_off vk_target_dump_frame2 vk_target_dump_invalid
                          PROPERTIES SKIP_RETURN_CODE 77)
+    foreach(dispatch_count RANGE 0 2)
+      add_test(NAME vk_target_dump_count_${dispatch_count} COMMAND vk_target_dump_test --count-${dispatch_count})
+      set_tests_properties(vk_target_dump_count_${dispatch_count} PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME vk_target_dump_clamped_count_${dispatch_count}
+               COMMAND vk_target_dump_test --clamped-count-${dispatch_count})
+      set_tests_properties(vk_target_dump_clamped_count_${dispatch_count}
+                           PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "LEONIDA_INDIRECT_CLAMP=1")
+    endforeach()
   endif()
   # CPU-only: the address guard's page-table buffer is shared by the device's queue families
   # (runtime/src/address_guard_buffer.h).

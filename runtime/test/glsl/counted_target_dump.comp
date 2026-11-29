@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D target_image;
+layout(push_constant) uniform Push { vec4 color; uint split; } pc;
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.split != 0 && gl_NumWorkGroups.x == 8 && xy.x < 4)
+        return;
+    imageStore(target_image, xy, pc.color);
+}

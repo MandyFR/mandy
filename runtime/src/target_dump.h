@@ -382,6 +382,7 @@ public:
         load(fns_.unmap_memory, "vkUnmapMemory");
         load(fns_.pipeline_barrier, "vkCmdPipelineBarrier");
         load(fns_.copy_image_to_buffer, "vkCmdCopyImageToBuffer");
+        load(fns_.copy_buffer, "vkCmdCopyBuffer");
         if (conditional_rendering) {
             load(fns_.begin_conditional_rendering, "vkCmdBeginConditionalRenderingEXT");
             load(fns_.end_conditional_rendering, "vkCmdEndConditionalRenderingEXT");
@@ -576,9 +577,15 @@ public:
         capture_pass(cb, "render", targets, false, predicate);
     }
 
+    struct DispatchArguments {
+        VkBuffer buffer;
+        VkDeviceSize offset;
+    };
+
     template<typename IsGeneral>
     void after_dispatch(VkCommandBuffer cb, bool writes_storage_image, IsGeneral&& is_general,
-                        const VkConditionalRenderingBeginInfoEXT* predicate = nullptr) {
+                        const VkConditionalRenderingBeginInfoEXT* predicate = nullptr,
+                        const DispatchArguments* arguments = nullptr) {
         if (!capturing_ || !writes_storage_image || !current_queue_) return;
         std::vector<TargetImage> targets;
         {
@@ -666,7 +673,7 @@ public:
                 targets.push_back(std::move(target));
             }
         }
-        if (!targets.empty()) capture_pass(cb, "dispatch", targets, true, predicate);
+        if (!targets.empty()) capture_pass(cb, "dispatch", targets, true, predicate, arguments);
     }
 
     void fail_next_prepare_for_test() noexcept { fail_prepare_once_.store(true, std::memory_order_relaxed); }
@@ -745,6 +752,7 @@ public:
             std::lock_guard io_lock(io_mutex_);
             for (auto& batch : ready) {
                 for (auto& pass : batch.passes) {
+                    if (pass.dispatch_arguments && !dispatch_has_work(pass.dispatch_arguments)) continue;
                     IndexPass entry;
                     entry.pass = pass.pass;
                     entry.kind = std::move(pass.kind);
@@ -814,6 +822,7 @@ private:
         PFN_vkUnmapMemory unmap_memory = nullptr;
         PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
         PFN_vkCmdCopyImageToBuffer copy_image_to_buffer = nullptr;
+        PFN_vkCmdCopyBuffer copy_buffer = nullptr;
         PFN_vkCmdBeginConditionalRenderingEXT begin_conditional_rendering = nullptr;
         PFN_vkCmdEndConditionalRenderingEXT end_conditional_rendering = nullptr;
 
@@ -878,6 +887,7 @@ private:
     struct PendingPass {
         std::uint32_t pass = 0;
         std::string kind;
+        StagingAllocation dispatch_arguments;
         std::vector<PendingTarget> targets;
     };
 
@@ -1046,13 +1056,53 @@ private:
         return true;
     }
 
+    void capture_dispatch_arguments(VkCommandBuffer cb, const DispatchArguments& args, VkBuffer staging) {
+        VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = args.buffer;
+        barrier.offset = args.offset;
+        barrier.size = sizeof(VkDispatchIndirectCommand);
+        fns_.pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, nullptr, 1, &barrier, 0, nullptr);
+        const VkBufferCopy copy{args.offset, 0, barrier.size};
+        fns_.copy_buffer(cb, args.buffer, staging, 1, &copy);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        barrier.buffer = staging;
+        barrier.offset = 0;
+        fns_.pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                              0, 0, nullptr, 1, &barrier, 0, nullptr);
+    }
+
+    bool dispatch_has_work(const StagingAllocation& staging) {
+        void* mapped = nullptr;
+        const auto result = fns_.map_memory(device_, staging.memory, 0, sizeof(VkDispatchIndirectCommand),
+                                             0, &mapped);
+        if (result != VK_SUCCESS || !mapped) {
+            std::fprintf(stderr, "[rt] target-dump: failed to read staged dispatch arguments (VkResult=%d)\n",
+                         int(result));
+            return false;
+        }
+        VkDispatchIndirectCommand args{};
+        std::memcpy(&args, mapped, sizeof(args));
+        fns_.unmap_memory(device_, staging.memory);
+        return args.x != 0 && args.y != 0 && args.z != 0;
+    }
+
     void capture_pass(VkCommandBuffer cb, const char* kind, std::span<const TargetImage> targets, bool is_dispatch,
-                      const VkConditionalRenderingBeginInfoEXT* predicate) {
+                      const VkConditionalRenderingBeginInfoEXT* predicate,
+                      const DispatchArguments* arguments = nullptr) {
+        PendingPass pass;
+        if (arguments &&
+            (!fns_.copy_buffer || !allocate_staging(sizeof(VkDispatchIndirectCommand), pass.dispatch_arguments)))
+            return;
         const bool suspend_predicate =
             predicate && predicate->buffer && fns_.end_conditional_rendering && fns_.begin_conditional_rendering;
         if (suspend_predicate) fns_.end_conditional_rendering(cb);
 
-        PendingPass pass;
         pass.pass = next_pass_;
         pass.kind = kind;
         for (const auto& target : targets) {
@@ -1153,6 +1203,8 @@ private:
             pass.targets.push_back(std::move(captured));
         }
 
+        if (arguments && !pass.targets.empty())
+            capture_dispatch_arguments(cb, *arguments, pass.dispatch_arguments.buffer);
         if (suspend_predicate) fns_.begin_conditional_rendering(cb, predicate);
 
         if (!pass.targets.empty()) {

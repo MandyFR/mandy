@@ -1886,7 +1886,8 @@ inline void track_target_dump_uav_clear(TargetDump& dump, ResourceId id, const P
 
 inline void dump_dispatch_targets(TargetDump& dump, VkCommandBuffer command_buffer, bool writes_storage_image,
                                   const LayoutTracker* tracker,
-                                  const VkConditionalRenderingBeginInfoEXT* predicate) {
+                                  const VkConditionalRenderingBeginInfoEXT* predicate,
+                                  const TargetDump::DispatchArguments* arguments = nullptr) {
     dump.after_dispatch(
         command_buffer, writes_storage_image,
         [tracker](std::uint64_t id, VkImageAspectFlags aspects, std::uint32_t mip, std::uint32_t layer) {
@@ -1898,7 +1899,7 @@ inline void dump_dispatch_targets(TargetDump& dump, VkCommandBuffer command_buff
                 if (piece.layout != VK_IMAGE_LAYOUT_GENERAL) return false;
             return true;
         },
-        predicate);
+        predicate, arguments);
 }
 
 inline void dump_rendering_targets(TargetDump& dump, VkCommandBuffer command_buffer, const PreparedDraw& d,
@@ -5521,10 +5522,14 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 vk.target_dump &&
                 (!ind->pipeline || (p.pipeline.bindless_set != VK_NULL_HANDLE && p.pipeline.writes_storage_image));
             for (std::uint32_t k = 0; k < records; ++k) {
-                vk.dispatch_indirect(command_buffer, indirect_buffer, arguments + VkDeviceSize(k) * stride);
-                if (dump_indirect)
+                const VkDeviceSize offset = arguments + VkDeviceSize(k) * stride;
+                vk.dispatch_indirect(command_buffer, indirect_buffer, offset);
+                if (dump_indirect) {
+                    const TargetDump::DispatchArguments command{indirect_buffer, offset};
                     detail::dump_dispatch_targets(*vk.target_dump, command_buffer, true, tracker,
-                                                  predicate.buffer ? &predicate : nullptr);
+                                                  predicate.buffer ? &predicate : nullptr,
+                                                  clamped || counted_dispatch ? &command : nullptr);
+                }
             }
             if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);
         } else if (const auto* xdxr_build = std::get_if<BuildAccelerationStructure>(&command);
