@@ -16,18 +16,24 @@
 #include <bit>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <share.h>
+#endif
 
 namespace leonida {
 
@@ -1134,14 +1140,8 @@ public:
     // The size of the module's file in bytes, or 0 when it is missing: what spirv() would read, without reading it.
     std::size_t spirv_bytes(const ShaderEntry& entry) const {
         std::error_code ec;
-        auto path = dir_;
-        path += "/" + entry.name + ".spv";
-        auto size = std::filesystem::file_size(path, ec);
-        if (ec && !entry.spv_file.empty()) {
-            auto alt = dir_;
-            alt += "/" + entry.spv_file;
-            size = std::filesystem::file_size(alt, ec);
-        }
+        auto size = std::filesystem::file_size(module_path(entry.name + ".spv"), ec);
+        if (ec && !entry.spv_file.empty()) size = std::filesystem::file_size(module_path(entry.spv_file), ec);
         return ec ? 0 : static_cast<std::size_t>(size);
     }
 
@@ -1161,18 +1161,25 @@ public:
 
     // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V.
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
-        auto path = dir_;
-        path += "/" + entry.name + ".spv";
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        if (!file && !entry.spv_file.empty()) {
-            auto alt = dir_;
-            alt += "/" + entry.spv_file;
-            file.open(alt, std::ios::binary | std::ios::ate);
-        }
+        std::ifstream file(module_path(entry.name + ".spv"), std::ios::binary | std::ios::ate);
+        if (!file && !entry.spv_file.empty()) file.open(module_path(entry.spv_file), std::ios::binary | std::ios::ate);
         return read_spirv_words(file, file.tellg());
     }
 
 private:
+    std::filesystem::path module_path(std::string_view filename) const {
+        // Index strings are UTF-8, including the optional explicit SPIR-V filename.
+        try {
+            std::u8string suffix = u8"/";
+            suffix.append(filename.begin(), filename.end());
+            auto path = dir_;
+            path += suffix;
+            return path;
+        } catch (const std::system_error&) {
+            return {};  // a filename the host cannot decode is an unavailable module
+        }
+    }
+
     // A non-negative integer field, or 0 when it is missing, not a number or out of range.
     static std::uint32_t u32(const Json* value) {
         if (!value || value->kind != Json::Kind::number) return 0;
@@ -1200,12 +1207,22 @@ private:
     template<typename Fail>
     bool load_index(const std::filesystem::path& dir, const std::string& prefix, Fail&& fail) {
         const auto index = dir / "index.json";
-        std::ifstream file(index, std::ios::binary);
+#ifdef _WIN32
+        auto* handle = _wfsopen(index.c_str(), L"rb", _SH_DENYNO);
+#else
+        auto* handle = std::fopen(index.c_str(), "rb");
+#endif
+        const auto close = [](std::FILE* f) { std::fclose(f); };
+        std::unique_ptr<std::FILE, decltype(close)> file(handle, close);
         if (!file) {
             const auto path = index.u8string();
             return fail("cannot open " + std::string(path.begin(), path.end()));
         }
-        const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        std::string text;
+        char block[16 * 1024];
+        while (const auto count = std::fread(block, 1, sizeof block, file.get()))
+            text.append(block, count);
+        if (std::ferror(file.get())) return fail("index.json could not be read");
         constexpr std::string_view utf8_bom = "\xef\xbb\xbf";
         std::string_view json(text);
         if (json.starts_with(utf8_bom)) json.remove_prefix(utf8_bom.size());

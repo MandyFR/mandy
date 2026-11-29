@@ -528,6 +528,8 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                     )
                     .ok()?;
                 let made = made?;
+                #[cfg(feature = "diagnostics")]
+                crate::census::made(&made, "the grey texture shown for one not there yet");
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
                     .ok()?;
@@ -1433,6 +1435,104 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether a dynamic raw view ([`HostHeap::raw_at`], [`HostHeap::raw_uav_at`]) is kept
+/// inside the buffer it views ([`raw_range`]). On by default; `LEONIDA_RAW_VIEW_CLAMP=0`
+/// makes it from the range asked for, as before (what would have been cut is still
+/// counted).
+fn raw_view_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// How a dynamic raw view's range was cut to its buffer ([`raw_range`]); the index of its
+/// counter in [`RAW_CUTS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawCut {
+    /// It begins where no whole dword of the buffer is left: a null view.
+    Past = 0,
+    /// It runs past the buffer's end (or past `u32::MAX` dwords): the dwords that fit.
+    Shortened = 1,
+    /// Under a dword asked for: one, as before.
+    Short = 2,
+    /// It does not begin on 16 bytes, as a raw view must: a null view.
+    Unaligned = 3,
+}
+
+/// Dynamic raw views cut to their buffer since the start ([`raw_range`]), shader then
+/// unordered ones, by [`RawCut`]; with `LEONIDA_RAW_VIEW_CLAMP=0` those that would have
+/// been.
+pub(crate) static RAW_CUTS: [[std::sync::atomic::AtomicU64; 4]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 2];
+
+/// A raw view of `len` bytes from byte `offset` of a buffer of `width` bytes, as the host
+/// takes it: its first dword and its dwords, kept inside the buffer, or none (a null view)
+/// when it begins where no whole dword is left or off the 16 bytes a raw view begins on;
+/// and how it was cut, if it was. A view's reads past its buffer's end reach whatever the
+/// driver placed after it, and a dynamic raw view was made from the range the title asked
+/// for without asking the buffer (the raw twins of heap views were already cut,
+/// [`twin_window`]). Under a dword asked for still reads one, as before.
+///
+/// From naixue2233/Yuk1-nvdia-gta6 34452a2 (GPL-3.0), which has it from
+/// MystifiedSky/VIctory-NVIDIA-Improved aec85ef, itself fxceless/victory-fork pull request
+/// 1266 (lichenlang89, dd5e8c9e): there it took away a violet patch on lit floors and
+/// streaks across white frames (light and instance data read as colours).
+fn raw_range(width: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<RawCut>) {
+    if !offset.is_multiple_of(16) {
+        return (None, Some(RawCut::Unaligned));
+    }
+    let (first, words) = (offset / 4, width / 4);
+    if first >= words {
+        return (None, Some(RawCut::Past));
+    }
+    let asked = (len / 4).max(1);
+    let dwords = asked.min(words - first).min(u64::from(u32::MAX));
+    let cut = if dwords < asked {
+        Some(RawCut::Shortened)
+    } else if len < 4 {
+        Some(RawCut::Short)
+    } else {
+        None
+    };
+    (Some((first, dwords as u32)), cut)
+}
+
+/// [`raw_range`] of `buffer`, counted in `RAW_CUTS[which]` (0 shader, 1 unordered), or the
+/// range as asked for with `LEONIDA_RAW_VIEW_CLAMP=0`.
+fn raw_view_range(buffer: &ID3D12Resource, offset: u64, len: u64, which: usize) -> Option<(u64, u32)> {
+    // SAFETY: a live buffer.
+    let width = unsafe { buffer.GetDesc() }.Width;
+    let (range, cut) = raw_range(width, offset, len);
+    if let Some(cut) = cut {
+        RAW_CUTS[which][cut as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if raw_view_clamp() {
+        range
+    } else {
+        Some((offset / 4, (len / 4).clamp(1, u64::from(u32::MAX)) as u32))
+    }
+}
+
+/// [`RAW_CUTS`] for the frame line.
+pub(crate) fn raw_cuts_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [srv, uav] = RAW_CUTS.each_ref().map(|cuts| cuts.each_ref().map(|n| n.load(Relaxed)));
+    format!(
+        "dynamic raw views cut to their buffer so far (LEONIDA_RAW_VIEW_CLAMP=0: counted, not cut): shader {} \
+         ({} begun past its end, null; {} shortened; {} under a dword; {} off 16 bytes, null), unordered {} \
+         ({} past, {} shortened, {} under a dword, {} off 16 bytes)",
+        srv.iter().sum::<u64>(),
+        srv[0],
+        srv[1],
+        srv[2],
+        srv[3],
+        uav.iter().sum::<u64>(),
+        uav[0],
+        uav[1],
+        uav[2],
+        uav[3]
+    )
+}
+
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
@@ -2298,6 +2398,45 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
+    }
+
+    /// Slot `index`, refused a new host texture for lack of room on the card,
+    /// shows the neutral grey ([`neutral_for`]: 1x1, no card memory) while it
+    /// waits with nothing made, instead of the null view [`HostHeap::mirror`]
+    /// left there ("null, waits"), which reads as black for the four seconds
+    /// it is held back and for as long after as the card stays full. A slot
+    /// that still shows an earlier copy keeps it, and one made from a record
+    /// is left as it is. A view that is no 2D texture's stays null.
+    ///
+    /// `LEONIDA_HELD_GREY=1`; off by default (unset or `0`: null, as before).
+    /// From voidopcode/vilocity b81a5dc and 7aceabd (voidopcode, GPL-3.0),
+    /// where it is on: black faces and black streaks on the sun's glint at
+    /// 1440p with the card full were the reason, and its two runs with the
+    /// card held full showed neither the black nor the grey, so its effect
+    /// is not measured there either.
+    pub(crate) fn texture_slot_grey(&self, index: u32, handle: u64) {
+        if !held_grey() || index >= self.count {
+            return;
+        }
+        let Some(view) = crate::descriptor::view(handle) else {
+            return;
+        };
+        let _made = self.made.lock(index);
+        if self.made.get(index).unwrap_or(0) != 0 || self.kept_in(index).is_some() {
+            return;
+        }
+        // (As `show_later` puts it there.)
+        let kept = neutral_for(&view, self.at(index));
+        self.put(index);
+        self.clear_twin(index);
+        if kept.is_some() {
+            static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(500) {
+                tracing::info!(so_far = n, slot = index, "a texture held back on a full card shows the neutral grey");
+            }
+        }
+        self.keep(index, kept);
     }
 
     /// See [`TextureQueue::room`].
@@ -3339,6 +3478,8 @@ impl HostHeap {
             }
             let views = views.as_mut()?;
             if views.recording != recording {
+                // (Copies still noted read slots about to be made anew.)
+                flush_listed();
                 views.recording = recording;
                 views.made.clear();
             }
@@ -3363,17 +3504,32 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
+            self.copy_listed(index, views.slot(made.at));
             if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                self.copy_listed(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
+    }
+
+    /// [`HostHeap::copy_from`] for [`HostHeap::make_listed`]: with [`batch_descriptors`] noted, and done by
+    /// [`flush_listed`] with the rest of the table in one `CopyDescriptors` call. The slots are the table's
+    /// dynamic ones, the list's alone, which the card reads only once the list is submitted.
+    fn copy_listed(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if !batch_descriptors() {
+            return self.copy_from(to, from);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(to as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        let to = self.cpu(to);
+        LISTED_COPIES.with(|c| c.borrow_mut().push((to, from)));
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
@@ -3449,6 +3605,44 @@ impl HostHeap {
         }
     }
 
+    /// As [`HostHeap::keep`], for a resource the caller holds: a reference is taken only when the slot
+    /// holds another. (Taken before the call, it was given back at once whenever the slot held the same
+    /// one already, which is most of a list's view slots: two atomic changes of a count that every
+    /// recording thread changes, 4 % of the list threads' samples with `keep` itself, 2026-11-29.)
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// For the memory lines (`crate::census::log_slots`): every buffer and
+    /// texture a slot of the heap shows and so keeps alive, once each, with
+    /// how many slots show it. Every slot's lock is taken in turn: not for a
+    /// thread that records.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn kept_now(&self) -> Vec<(ID3D12Resource, u32)> {
+        use windows::core::Interface;
+        let mut found: std::collections::HashMap<usize, (ID3D12Resource, u32)> = std::collections::HashMap::new();
+        for slot in self.kept.iter() {
+            let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(resource) = slot.as_ref() {
+                found.entry(resource.as_raw() as usize).or_insert_with(|| (resource.clone(), 0)).1 += 1;
+            }
+        }
+        found.into_values().collect()
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -3457,17 +3651,21 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
+    /// the host placed after the buffer. Kept inside the buffer, or null
+    /// when nothing of it is ([`raw_range`]).
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let Some((first, elements)) = raw_view_range(buffer, offset, len, 0) else {
+            self.null_raw_at(index);
+            return;
+        };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: offset / 4,
+                    FirstElement: first,
                     NumElements: elements,
                     StructureByteStride: 0,
                     Flags: D3D12_BUFFER_SRV_FLAG_RAW,
@@ -3483,7 +3681,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3499,16 +3697,20 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of
-    /// reaching whatever the host placed after the buffer.
+    /// reaching whatever the host placed after the buffer. Kept inside the
+    /// buffer, or null when nothing of it is ([`raw_range`]).
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let Some((first, elements)) = raw_view_range(buffer, offset, len, 1) else {
+            self.null_raw_uav_at(index);
+            return;
+        };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: offset / 4,
+                    FirstElement: first,
                     NumElements: elements,
                     StructureByteStride: 0,
                     CounterOffsetInBytes: 0,
@@ -3528,7 +3730,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3618,7 +3820,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3666,7 +3868,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
@@ -5270,6 +5472,18 @@ fn keep_views() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_KEEP_VIEWS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a slot refused a host texture on a full card shows the neutral
+/// grey while it waits ([`HostHeap::texture_slot_grey`]): `LEONIDA_HELD_GREY=1`,
+/// off by default; `LEONIDA_AB` can flip it while the title runs.
+fn held_grey() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_HELD_GREY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_HELD_GREY"))
+}
+
 /// What the texture view a slot is written with has to do with the one it
 /// shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6289,6 +6503,34 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
     }
 
+    /// A dynamic raw view stays inside its buffer: a range inside it is left
+    /// as it is, one over its end keeps the dwords that fit, one wholly past
+    /// it and one off the 16 bytes a raw view begins on are null views.
+    #[test]
+    fn raw_views_are_cut_to_their_buffer() {
+        // inside: 16 dwords from dword 4 of a buffer of 128 bytes
+        assert_eq!(raw_range(128, 16, 64), (Some((4, 16)), None));
+        // to the end exactly
+        assert_eq!(raw_range(128, 64, 64), (Some((16, 16)), None));
+        // over the end: the 4 dwords from byte 112 on
+        assert_eq!(raw_range(128, 112, 64), (Some((28, 4)), Some(RawCut::Shortened)));
+        // a buffer whose width is not whole dwords: the last bytes are no dword
+        assert_eq!(raw_range(126, 112, 64), (Some((28, 3)), Some(RawCut::Shortened)));
+        // wholly past it, and from its end on
+        assert_eq!(raw_range(128, 256, 16), (None, Some(RawCut::Past)));
+        assert_eq!(raw_range(128, 128, 16), (None, Some(RawCut::Past)));
+        // under a dword: one, as before; none when no dword is left
+        assert_eq!(raw_range(128, 0, 2), (Some((0, 1)), Some(RawCut::Short)));
+        assert_eq!(raw_range(2, 0, 2), (None, Some(RawCut::Past)));
+        // not on 16 bytes (dword-aligned or not): null
+        assert_eq!(raw_range(128, 8, 16), (None, Some(RawCut::Unaligned)));
+        assert_eq!(raw_range(128, 6, 16), (None, Some(RawCut::Unaligned)));
+        // a length that is not whole dwords: the whole dwords of it
+        assert_eq!(raw_range(128, 0, 10), (Some((0, 2)), None));
+        // more dwords than a view can count, of a buffer that has them
+        assert_eq!(raw_range(1 << 36, 0, 1 << 35), (Some((0, u32::MAX)), Some(RawCut::Shortened)));
+    }
+
     /// What a slot is made as is made beside the heap and copied in whole: the
     /// slot's descriptor is the one the view has, and each thread makes its
     /// own.
@@ -6408,6 +6650,17 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         };
         let memory = vec![0u64; 1 << 13];
         let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Give every placed view the same backing buffer. A loose-memory
+        // window has its own origin, so start + 456 need not be on one of
+        // its 456-byte elements.
+        struct Backing(u64);
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                crate::shadow::unregister(self.0 as usize, self.0);
+            }
+        }
+        crate::shadow::register(start as usize, start, 4096);
+        let _backing = Backing(start);
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -7239,6 +7492,58 @@ impl ListViews {
         debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
+}
+
+thread_local! {
+    /// Descriptor copies [`HostHeap::copy_listed`] noted that [`flush_listed`] has not done yet:
+    /// destination, source.
+    static LISTED_COPIES: std::cell::RefCell<Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the descriptor copies of the views a list made before go into a table's dynamic slots in one
+/// `CopyDescriptors` call for the table instead of one `CopyDescriptorsSimple` call a slot
+/// (`LEONIDA_BATCH_DESCRIPTORS=1`, or by turns with `LEONIDA_AB`; off by default). After PL-VIP/sureVI
+/// 60cc6e4 (GPL-3.0), which found `make_listed` 40 % of binding in a gameplay profile and measured 13.0 fps
+/// against 10.9-11.2 at a like load; it left it off after one diagnostics run lost the device for a reason
+/// not known. Here `make_listed` was 17 % of the list threads' samples (2026-11-29), and in turns of 3 s
+/// (66 phases, standing) the frame was the same with it (-0.01 +-0.31 ms) and no device was lost: the list
+/// threads have room. The copies are done right after the table's loop (`draw.rs`), and before a thread's
+/// views of a recording are made anew.
+pub(crate) fn batch_descriptors() -> bool {
+    const SWITCH: &str = "LEONIDA_BATCH_DESCRIPTORS";
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(SWITCH) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on(SWITCH))
+}
+
+/// Does the copies [`HostHeap::copy_listed`] noted on this thread, in one call.
+pub(crate) fn flush_listed() {
+    LISTED_COPIES.with(|c| {
+        let mut copies = c.borrow_mut();
+        if copies.is_empty() {
+            return;
+        }
+        if let Some(host) = host() {
+            let (to, from): (Vec<_>, Vec<_>) = copies.iter().copied().unzip();
+            // SAFETY: slots of our heaps and of this thread's heap; every range is one descriptor.
+            unsafe {
+                host.device.CopyDescriptors(
+                    to.len() as u32,
+                    to.as_ptr(),
+                    None,
+                    from.len() as u32,
+                    from.as_ptr(),
+                    None,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+        copies.clear();
+    });
 }
 
 thread_local! {
