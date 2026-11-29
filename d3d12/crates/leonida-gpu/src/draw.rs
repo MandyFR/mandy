@@ -2451,6 +2451,15 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        // The barycentrics stage takes triangles: points, lines and the
+        // topologies with adjacency do not draw through it.
+        // shortcut: such a draw is left out (a stage of each input kind would
+        // draw it; none of them has been seen).
+        if p.bary && self.topology_set && !matches!(host_topology(self.topology), 4 | 5) {
+            once!(topology = self.topology, "a draw with the barycentrics stage and no triangles is left out");
+            crate::drops::note(Why::BindFailed);
+            return false;
+        }
         if !self.bind(list, p, false) {
             crate::drops::note(Why::BindFailed);
             return false;

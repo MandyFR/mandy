@@ -611,6 +611,9 @@ pub(crate) struct HostPipeline {
     /// (`leonida_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Has the barycentrics geometry stage (`leonida_shader::emit::bary_gs`),
+    /// which takes triangles: lists and strips only.
+    pub(crate) bary: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -874,6 +877,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                bary: false,
                 state: String::new(),
                 mesh_compute: None,
             });
@@ -931,6 +935,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                bary: false,
                 state: String::new(),
                 mesh_compute: None,
             });
@@ -1086,6 +1091,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            bary: bary_gs.is_some(),
             mesh_compute: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

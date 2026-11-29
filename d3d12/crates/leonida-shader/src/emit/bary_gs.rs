@@ -52,7 +52,28 @@ pub fn needs_bary_gs(ps: &[u8]) -> bool {
 /// The geometry shader (a DXIL container) for triangles drawn with the
 /// translated vertex shader `vs` and pixel shader `ps`.
 pub fn bary_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
-    build(signature(vs, FourCC::OSG1)?, &signature(ps, FourCC::ISG1)?)
+    build(vertex_outputs(vs)?, &signature(ps, FourCC::ISG1)?)
+}
+
+/// The vertex shader's outputs with the interpolation it declares: the
+/// default by kind and type, then what its PSV0 lists (the translator takes
+/// those from the title's, and a float packed beside an integer can be
+/// constant there), so the stage's inputs and outputs carry the vertex
+/// shader's modes row for row.
+fn vertex_outputs(vs: &[u8]) -> Result<Vec<SigElement>, ShaderError> {
+    let mut outputs = signature(vs, FourCC::OSG1)?;
+    for e in &mut outputs {
+        e.interp = match (e.kind, e.comp) {
+            (3, _) => 4,
+            (0 | 6 | 7, 9) => 2,
+            (0, _) => 1,
+            _ => 0,
+        };
+    }
+    if let Some(psv) = Container::parse(vs)?.part(FourCC::PSV0) {
+        super::vertex_output_interpolation(psv.data, &mut outputs)?;
+    }
+    Ok(outputs)
 }
 
 /// What an output of the stage carries.
@@ -73,15 +94,8 @@ fn build(mut vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Ve
     if vs_outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a barycentrics stage behind an output without a register"));
     }
+    // (The modes are the vertex shader's: `vertex_outputs`.)
     for e in &mut vs_outputs {
-        // Interpolation as `emit_program` declares a vertex shader's
-        // outputs; a geometry shader's inputs carry the same modes.
-        e.interp = match (e.kind, e.comp) {
-            (3, _) => 4,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        };
         e.usage = (1 << e.cols) - 1;
     }
     let ours: Vec<&SigElement> = ps_inputs.iter().filter(|e| stand_in(e)).collect();
@@ -108,8 +122,7 @@ fn build(mut vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Ve
         outputs.push(e.clone());
         sources.push(Source::Output(id));
     }
-    let used = outputs.iter().chain(ours.iter().copied()).filter_map(|e| e.row).max();
-    let mut free = used.map_or(0, |r| r + 1);
+    let mut busy: Vec<u32> = outputs.iter().chain(ours.iter().copied()).filter_map(|e| e.row).collect();
     // (elements that shared a row stay together: old row, new row)
     let mut rows: Vec<(Option<u32>, u32)> = Vec::new();
     for id in moved {
@@ -117,17 +130,15 @@ fn build(mut vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Ve
         let row = match rows.iter().find(|(old, _)| *old == e.row) {
             Some(&(_, new)) => new,
             None => {
-                rows.push((e.row, free));
-                free += 1;
-                free - 1
+                let new = super::lowest_free_row(&mut busy)
+                    .ok_or(unsupported("a barycentrics stage with more than 32 output registers"))?;
+                rows.push((e.row, new));
+                new
             }
         };
         e.row = Some(row);
         outputs.push(e);
         sources.push(Source::Output(id));
-    }
-    if free > 32 {
-        return Err(unsupported("a barycentrics stage with more than 32 output registers"));
     }
     for e in &ours {
         let source = if e.name == super::BARY_INPUT {
@@ -247,4 +258,57 @@ fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
     ];
     let entry = s.entry;
     s.op(entry, name, Attr::ReadNone, ty, 4, &args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::container::{Psv, SigElement, psv, signature};
+    use crate::dxbc::FourCC;
+
+    fn el(name: &str, kind: u8, comp: u8, row: u32, col: u8, cols: u8, interp: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        }
+    }
+
+    /// The stage takes the vertex shader's interpolation from its PSV0: a
+    /// float the vertex shader declares constant (beside an integer in its
+    /// row) stays constant, where the default by type would make it linear
+    /// and the row would mix two modes.
+    #[test]
+    fn the_vertex_shaders_interpolation_comes_from_its_psv0() {
+        let outputs = [
+            el("SV_Position", 3, 9, 0, 0, 4, 4),
+            el("TEXCOORD", 0, 9, 1, 0, 1, 1),
+            el("TEXCOORD", 0, 5, 1, 1, 1, 1),
+            el("COLOR", 0, 9, 2, 0, 4, 2),
+        ];
+        let psv0 = psv(&Psv {
+            stage: 1,
+            flag: true,
+            inputs: &[],
+            outputs: &outputs,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        let osg1 = signature(&outputs, false);
+        let vs = crate::dxbc::build(&[(FourCC::OSG1, &osg1), (FourCC::PSV0, &psv0)]);
+        let modes: Vec<(String, u8, u8)> =
+            super::vertex_outputs(&vs).unwrap().into_iter().map(|e| (e.name, e.comp, e.interp)).collect();
+        let want = [("SV_Position", 9, 4), ("TEXCOORD", 9, 1), ("TEXCOORD", 5, 1), ("COLOR", 9, 2)];
+        assert_eq!(modes, want.map(|(n, c, i)| (n.to_owned(), c, i)));
+    }
 }

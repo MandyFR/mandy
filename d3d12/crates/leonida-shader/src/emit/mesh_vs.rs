@@ -136,26 +136,23 @@ fn build(
         });
         sources.push(Source::Out { primitive: true, at });
     }
-    let used = outputs.iter().chain(ours.iter().copied()).filter_map(|e| e.row).max();
-    let mut free = used.map_or(0, |r| r + 1);
+    let mut busy: Vec<u32> = outputs.iter().chain(ours.iter().copied()).filter_map(|e| e.row).collect();
     let mut rows: Vec<(Option<u32>, u32)> = Vec::new();
     for id in moved {
         let mut e = vertex[id].clone();
         let row = match rows.iter().find(|(old, _)| *old == e.row) {
             Some(&(_, new)) => new,
             None => {
-                rows.push((e.row, free));
-                free += 1;
-                free - 1
+                let new = super::lowest_free_row(&mut busy)
+                    .ok_or(unsupported("a mesh vertex shader with more than 32 output registers"))?;
+                rows.push((e.row, new));
+                new
             }
         };
         e.row = Some(row);
         e.usage = (1 << e.cols) - 1;
         outputs.push(e);
         sources.push(Source::Out { primitive: false, at: layout.vertex_at[id] });
-    }
-    if free > 32 {
-        return Err(unsupported("a mesh vertex shader with more than 32 output registers"));
     }
     for e in &ours {
         let source = if e.name == super::BARY_INPUT {

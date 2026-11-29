@@ -1536,6 +1536,16 @@ fn emit_program_plain(
     Ok((shader, wave_size))
 }
 
+/// The lowest of the 32 output registers not in `busy`, taken (added to
+/// it); `None` when all are. A system value our stages move out of the way
+/// of the barycentrics stand-ins goes there: below the highest register in
+/// use too, where one is free.
+fn lowest_free_row(busy: &mut Vec<u32>) -> Option<u32> {
+    let row = (0..32).find(|r| !busy.contains(r))?;
+    busy.push(row);
+    Some(row)
+}
+
 /// The title's vertex output interpolation lives in PSV0. A float packed
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
@@ -3027,6 +3037,17 @@ mod tests {
         };
         assert_eq!(lit(0, 1), 256, "the triangle in slot 0");
         assert_eq!(lit(cap, cap + 1), 0, "the sink slot (cap {cap}) drew");
+    }
+
+    /// A system value moved out of the stand-ins' way takes the lowest free
+    /// register, below the highest one in use where one is free.
+    #[test]
+    fn moved_outputs_take_the_lowest_free_register() {
+        let mut busy = vec![0, 1, 3, 31];
+        assert_eq!(lowest_free_row(&mut busy), Some(2));
+        assert_eq!(lowest_free_row(&mut busy), Some(4));
+        let mut full: Vec<u32> = (0..32).collect();
+        assert_eq!(lowest_free_row(&mut full), None);
     }
 
     /// A mesh program's outputs out of register order (the position in a
