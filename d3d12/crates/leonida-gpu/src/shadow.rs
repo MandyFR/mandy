@@ -6423,6 +6423,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         elide::made(&shadow);
         return Some(shadow);
     }
+    // Renderer port 1 at level 2 (`LEONIDA_PORT_CONSTANTS=2`, `crate::port`): rather than a copy in the PC's memory,
+    // which the card reads over the bus all the same, the title's own pages of the page pool, if one stretch of it.
+    // Not where windows may have a side in the card's memory (LEONIDA_CARD_WINDOWS_MB): those stay as they were.
+    if window_card_most() == 0
+        && let Some(placed) = crate::port::place_window_anywhere(start, len)
+    {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        drop(map);
+        elide::made(&shadow);
+        return Some(shadow);
+    }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a

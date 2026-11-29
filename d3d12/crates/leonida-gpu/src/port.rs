@@ -53,12 +53,27 @@
 //! the air writes there: in place nothing tells the flights' writes, so
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
+//!
+//! Leonida, level 2 (`LEONIDA_PORT_CONSTANTS=2`): the same for windows of
+//! title memory anywhere in the title's page pool, for 8 GB cards on 16 GB
+//! PCs. Windows outside buffers were 3.2-4.6 GB of copies in the PC's
+//! memory there (2026-11-29, RTX 3060 Ti), which the card reads over the bus
+//! all the same, beside the title's own pages: the PC ran out of memory in
+//! heavy scenes. A window is put in place only where such a copy would be
+//! made ([`place_window_anywhere`], after the card memory the CPU maps), so
+//! nothing the card reads from its own memory moves; only the window's own
+//! pages are opened (the heap locks them), at most `LEONIDA_PORT_MB` at once,
+//! and only in sections of a gigabyte and more (the page pool, allocated at
+//! the title's start and kept), so that a view of ours, which stays mapped,
+//! never holds a section the title let go. Title buffers are left as they
+//! are.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::inplace::{Placed, cover, stretch};
 
@@ -74,12 +89,37 @@ const MOST: u64 = 512 << 20;
 
 /// `LEONIDA_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// memory that is one stretch of a section, used in place); `2` also puts
+/// windows anywhere in the title's page pool in place where a copy in the
+/// PC's memory would be made ([`place_window_anywhere`]); unset or anything
+/// else: off, everything as before.
+pub(crate) fn level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("LEONIDA_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    *LEVEL.get_or_init(|| match std::env::var("LEONIDA_PORT_CONSTANTS").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether renderer port #1 is on ([`level`] 1 or 2).
+pub(crate) fn on() -> bool {
+    level() >= 1
+}
+
+/// Level 2 puts windows in place only in sections of at least this many
+/// bytes: the title's page pool (6.1 GiB in one section, made at its start
+/// and kept), so that a view of ours, which stays mapped, never holds a
+/// section the title let go.
+const POOL_LEAST: u64 = 1 << 30;
+
+/// The most bytes of level-2 regions at once (`LEONIDA_PORT_MB`, 3072): their
+/// pages are locked into the PC's memory while their heaps stand, as the
+/// copies they stand in for were.
+fn general_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("LEONIDA_PORT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3072) << 20)
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
@@ -87,6 +127,9 @@ struct Region {
     start: u64,
     end: u64,
     heap: ID3D12Heap,
+    /// Opened by level 2 ([`place_window_anywhere`]): only a window's own
+    /// pages, counted against [`general_most`].
+    general: bool,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -101,10 +144,11 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the start: regions opened, their bytes; title buffers and windows
 /// placed; refused because the memory is not one stretch of a section,
 /// not committed, refused by the host; regions forgotten because the title
-/// mapped other pages there. Then, since the last line: fills read out of
-/// ported memory on the CPU, their bytes, buffer copies on the CPU that
-/// touch it, their bytes.
-static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// mapped other pages there; level-2 regions opened. Then, since the last
+/// line: fills read out of ported memory on the CPU, their bytes, buffer
+/// copies on the CPU that touch it, their bytes. Last, since the start:
+/// level-2 windows refused over `LEONIDA_PORT_MB`.
+static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
@@ -144,22 +188,71 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+/// Level 2: a window of title memory `[start, start + len)` outside the
+/// title's 32-bit graphics memory in place, if it is one stretch of the page
+/// pool: called where a copy in the PC's memory would be made otherwise.
+/// `None` leaves the caller to make that copy, as before.
+pub(crate) fn place_window_anywhere(start: u64, len: u64) -> Option<Placed> {
+    // The 32-bit graphics memory is level 1's, which was asked first.
+    if level() < 2 || len == 0 || wanted(start, len) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    match place_in_as(&host.device, start, len, true) {
+        Ok(placed) => {
+            crate::inplace::counted(true, len);
+            let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    "renderer port 1 (level 2): a window of the page pool in place, no copy of it in the PC's memory"
+                );
+            }
+            Some(placed)
+        }
+        Err((at, why)) => {
+            let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
+            // "Not one stretch" is the common answer (private memory, scattered pages): said rarely.
+            if at != 3 && (n <= 8 || n.is_power_of_two()) {
+                tracing::info!(start = format_args!("{start:#x}"), len, why, "renderer port 1 (level 2): a window not in place, a copy as before");
+            }
+            None
+        }
+    }
+}
+
 /// [`place_for`]'s work: the region holding the pages of `[start, start +
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    place_in_as(device, start, len, false)
+}
+
+/// [`place_in`], with `general` for level 2 ([`place_window_anywhere`]): a
+/// region of only the pages asked for, within [`general_most`].
+fn place_in_as(device: &ID3D12Device, start: u64, len: u64, general: bool) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
         None => {
-            let region = open_region(device, at, end)?;
+            if general {
+                let alive: u64 = regions.iter().filter(|r| r.general).map(|r| r.end - r.start).sum();
+                if alive + (end - at) > general_most() {
+                    return Err((13, format!("{} MB in place already: LEONIDA_PORT_MB", alive >> 20)));
+                }
+            }
+            let region = open_region(device, at, end, general)?;
             regions.push(region);
             let n = regions.len() - 1;
             let r = &regions[n];
             STATS[0].fetch_add(1, Ordering::Relaxed);
             STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
+            if general {
+                STATS[8].fetch_add(1, Ordering::Relaxed);
+            }
             bounds(&regions);
             n
         }
@@ -171,20 +264,98 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
 }
 
+/// Level 2's scattered case: the page-pool window is not one run of a
+/// section, but every one of its 64 KiB pages is in a view of one. Map each
+/// page into one run of our own address space and open that run as the heap:
+/// the card then reads the same physical pages, in the window's order, with
+/// no copy. The title's views stay free to change.
+fn gather_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+    let bytes = (end - at) as usize;
+    let Some(pages) = crate::inplace::page_sections(at as usize, bytes) else {
+        return Err((3, "not one stretch of a section and not page-by-page views".to_owned()));
+    };
+    if pages
+        .iter()
+        .any(|(section, _)| !crate::inplace::section_bytes(*section).is_some_and(|b| b >= POOL_LEAST))
+    {
+        return Err((3, "not in the page pool (a section under a gigabyte)".to_owned()));
+    }
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: a placeholder of our own; the pages mapped into it are the
+    // title's committed section pages, and the heap below is the only owner.
+    let hole = unsafe {
+        mem::VirtualAlloc2(
+            process,
+            std::ptr::null(),
+            bytes,
+            mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+            mem::PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    }
+    .cast::<u8>();
+    if hole.is_null() {
+        return Err((5, format!("no placeholder for the window: {}", std::io::Error::last_os_error())));
+    }
+    for (i, (section, offset)) in pages.iter().enumerate() {
+        // SAFETY: a 64 KiB page of a section this run has a view of; the
+        // placeholder is ours and replaced page by page.
+        let view = unsafe {
+            mem::MapViewOfFile3(
+                *section as _,
+                process,
+                hole.add(i * K64 as usize).cast(),
+                *offset,
+                K64 as usize,
+                mem::MEM_REPLACE_PLACEHOLDER,
+                mem::PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if view.Value.is_null() {
+            return Err((5, format!("no view of page {}: {}", i, std::io::Error::last_os_error())));
+        }
+    }
+    match crate::inplace::open(device, crate::inplace::From::Part(hole as usize, bytes)) {
+        Ok(heap) => {
+            if STATS[8].load(Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    start = format_args!("{at:#x}"),
+                    bytes,
+                    pages = pages.len(),
+                    "renderer port 1 (level 2): a scattered page-pool window gathered into one view of ours"
+                );
+            }
+            Ok(Region { start: at, end, heap, general: true })
+        }
+        Err(e) => Err((5, format!("refused by the host on the gathered view: {e}"))),
+    }
+}
+
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
-/// a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+/// a view of ours of the same pages; with `general` (level 2) only `[at,
+/// end)` itself, and only in the page pool ([`POOL_LEAST`]).
+fn open_region(device: &ID3D12Device, at: u64, end: u64, general: bool) -> Result<Region, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
+        if general {
+            return gather_region(device, at, end);
+        }
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
+    if general && !crate::inplace::section_bytes(section).is_some_and(|b| b >= POOL_LEAST) {
+        return Err((3, "not in the page pool (a section under a gigabyte)".to_owned()));
+    }
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
     let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
-    if first < LOW && first + bytes > LOW {
+    if !general && first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
-    if bytes > MOST {
-        // Only what was asked for.
+    if general || bytes > MOST {
+        // Only what was asked for (level 2: the heap locks every page it
+        // holds, so no more than the copy it stands in for).
         offset += at - first;
         (first, bytes) = (at, end - at);
     }
@@ -210,17 +381,22 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     }
     match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
         Ok(heap) => {
-            tracing::info!(
-                start = format_args!("{first:#x}"),
-                bytes,
-                section = format_args!("{section:#x}"),
-                offset = format_args!("{offset:#x}"),
-                view = format_args!("{view:#x}"),
-                "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
-            );
+            // Level 2 opens hundreds of small regions: said for the first few.
+            let say = !general || STATS[8].load(Ordering::Relaxed) < 8;
+            if say {
+                tracing::info!(
+                    start = format_args!("{first:#x}"),
+                    bytes,
+                    section = format_args!("{section:#x}"),
+                    offset = format_args!("{offset:#x}"),
+                    view = format_args!("{view:#x}"),
+                    general,
+                    "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
+                );
+            }
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, heap, general })
         }
         Err(e) => {
             unmap();
@@ -294,14 +470,30 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
-    let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let per: Vec<f64> = STATS[9..13].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    // What stands now (the counts above are since the start): all regions, then level 2's.
+    let (alive, general) = {
+        let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let sum = |only_general: bool| {
+            regions.iter().filter(|r| !only_general || r.general).fold((0u64, 0u64), |a, r| (a.0 + 1, a.1 + (r.end - r.start)))
+        };
+        (sum(false), sum(true))
+    };
     tracing::info!(
-        "renderer port 1 (LEONIDA_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
-         (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
-         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
+        "renderer port 1 (LEONIDA_PORT_CONSTANTS={}): {} regions of title memory in place now ({} MB; level 2: {} of them, {} MB of at most {} MB); \
+         since the start {} regions opened ({} MB, {} by level 2) and {} title buffers and windows placed in them (no host copy, nothing sent up or \
+         fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies touching them ({:.1} KB); since the \
+         start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer, {} over LEONIDA_PORT_MB; {} regions forgotten \
+         (other pages mapped there)",
+        level(),
+        alive.0,
+        alive.1 >> 20,
+        general.0,
+        general.1 >> 20,
+        general_most() >> 20,
         s[0],
         s[1] >> 20,
+        s[8],
         s[2],
         per[0],
         per[1] / 1024.0,
@@ -311,6 +503,7 @@ pub(crate) fn log(frames: f64) {
         s[4],
         s[5],
         s[6],
+        s[13],
         s[7],
     );
 }
@@ -400,6 +593,68 @@ mod tests {
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// Level 2: a window in the page pool (a section of a gigabyte and more)
+    /// is placed in a region of only its own pages, and the card reads the
+    /// title's bytes there; a window in a small section is turned down.
+    #[test]
+    fn warp_level_two_opens_only_a_window_s_own_pages_of_the_page_pool() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            return;
+        }
+        const K: usize = 64 << 10;
+        // SAFETY (the whole test): the sections and views made here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let mut made = Vec::new();
+            for bytes in [POOL_LEAST as usize, 8 * K] {
+                let section = mem::CreateFileMappingW(
+                    windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    mem::PAGE_READWRITE | mem::SEC_RESERVE,
+                    (bytes as u64 >> 32) as u32,
+                    bytes as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                crate::inplace::title_memory_section(section as usize, bytes as u64, false);
+                // A view of its first 8 pages, committed, as `xmem` maps them.
+                let view = mem::MapViewOfFile3(section, process, std::ptr::null(), 0, 8 * K, 0, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+                assert!(!mem::VirtualAlloc(view.Value, 8 * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+                crate::inplace::title_memory_view(view.Value as usize, 8 * K, section as usize, 0);
+                made.push((section, view.Value as usize));
+            }
+            let (pool, small) = (made[0].1 as u64, made[1].1 as u64);
+            // A window over pages 2 to 4 of the pool's view.
+            let (start, len) = (pool + 2 * K as u64 + 0x10, 2 * K as u64);
+            let placed = place_in_as(&device, start, len, true).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias, 0x10);
+            {
+                let regions = REGIONS.lock().unwrap();
+                let r = regions.iter().find(|r| r.general && r.start <= start && start < r.end).expect("a level-2 region");
+                assert_eq!((r.start, r.end), (pool + 2 * K as u64, pool + 5 * K as u64), "only the window's own pages are opened");
+            }
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
+                *b = (i * 13 + 1) as u8;
+            }
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(got == std::slice::from_raw_parts(start as *const u8, len as usize), "the card reads the title's bytes");
+            // Not the page pool: a copy as before.
+            assert!(matches!(place_in_as(&device, small + K as u64, K as u64, true), Err((3, _))), "a small section is turned down");
+            drop(placed);
+            for &(section, view) in &made {
+                forget(view, 8 * K);
+                crate::inplace::views_gone(view, 8 * K);
+                assert!(mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) != 0, "the title's own view can be unmapped");
+                crate::inplace::title_memory_section_gone(section as usize);
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
         }
     }
 }

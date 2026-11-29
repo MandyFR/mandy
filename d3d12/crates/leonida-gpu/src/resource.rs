@@ -1812,6 +1812,23 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    // Never add host copies while the card is already over the budget the
+    // system gave it, explicit budget or not. The free room in our own
+    // texture pool is not room for the title's heaps: on the 8 GB card this
+    // is how the process reached 7,991 MB, the title's tile heap filled to
+    // 3,516/3,977 MB and the NVIDIA driver faulted. With the explicit budget
+    // checked first, this line was never reached on 8 GB profiles: the
+    // 2026-11-29 runs went on adding copies at 7,823 of a 7,256 MB budget
+    // until the driver faulted (nvwgf2umx.dll+0x34a44a) or a host list did
+    // not close (0x8007000E).
+    if let Some([budget, used, ..]) = memory
+        && used >= budget
+    {
+        return false;
+    }
+    // An explicit budget is the 8 GB workaround from the VIctory fork run
+    // reports: it has to override the 90 % rule, or characters stay
+    // untextured as soon as the card crosses that line.
     if let Some(limit) = texture_budget_bytes() {
         return filled < limit;
     }

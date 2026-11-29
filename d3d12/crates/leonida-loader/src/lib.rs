@@ -32,6 +32,10 @@ mod vipatch;
 // Leonida: where the title's own cheat system is, and the once-a-frame hook the trainer menu's game actions
 // run through (`LEONIDA_GAME_ACTIONS=1`); docs/mod-menu.md.
 pub mod game_actions;
+// Leonida: host DLLs loaded at the start of a run (`LEONIDA_PRELOAD_DLLS`), for proxy DLLs such as a
+// frame-generation mod's version.dll.
+#[cfg(windows)]
+mod preload;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
@@ -58,6 +62,8 @@ pub use crash::{
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(windows)]
+pub use preload::{PRELOAD_DLLS_ENV, preload_dlls};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]

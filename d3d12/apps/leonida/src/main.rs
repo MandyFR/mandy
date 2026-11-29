@@ -235,6 +235,9 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // Before the host GPU and Streamline: a proxy DLL hooks what loads after it.
+            #[cfg(windows)]
+            leonida_loader::preload_dlls();
             leonida_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
