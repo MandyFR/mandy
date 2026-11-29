@@ -91,6 +91,8 @@ mod diff_tests;
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+#[cfg(any(test, feature = "host"))]
+pub mod test_programs;
 mod lds_exact;
 mod lds_flags;
 mod lds_init;
@@ -2499,7 +2501,7 @@ mod tests {
     /// A pixel shader writing a constant colour.
     #[cfg(windows)]
     fn constant_color() -> Vec<u8> {
-        super::host::color_ps([1.0, 0.5, 0.25, 1.0]).dxil
+        super::test_programs::color_ps([1.0, 0.5, 0.25, 1.0]).dxil
     }
 
     #[test]
@@ -2840,17 +2842,17 @@ mod tests {
         }
     }
 
-    use super::host::{MESH_CULL as CULL, MESH_EDGE_FLAGS as EDGE_FLAGS, MESH_TRIANGLE as TRIANGLE};
+    use super::test_programs::{MESH_CULL as CULL, MESH_EDGE_FLAGS as EDGE_FLAGS, MESH_TRIANGLE as TRIANGLE};
 
     /// The triangle mesh program covering the whole target
-    /// ([`super::host::triangle_mesh_program`]).
+    /// ([`super::test_programs::triangle_mesh_program`]).
     fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
         triangle_mesh_to(prim, 4.0)
     }
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
-        super::host::triangle_mesh_program(prim, reach)
+        super::test_programs::triangle_mesh_program(prim, reach)
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above

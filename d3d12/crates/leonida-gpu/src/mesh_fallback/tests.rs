@@ -5,7 +5,8 @@
 //! each run), and the strip after them draws as a strip.
 
 use leonida_shader::HwStage;
-use leonida_shader::emit::host::{Host, MESH_CULL, MESH_TRIANGLE, color_ps, position_vs, triangle_mesh_program};
+use leonida_shader::emit::host::Host;
+use leonida_shader::emit::test_programs::{MESH_CULL, MESH_TRIANGLE, color_ps, position_vs, triangle_mesh_program};
 use leonida_shader::emit::{HostShader, MESH_OUT_BYTES, SLOT_MESH_IN, mesh_vs, set_host_mesh_shaders};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::*;
