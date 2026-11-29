@@ -1995,6 +1995,14 @@ impl State {
         };
     }
 
+    /// The title's topology on the list again, after a pass of ours set
+    /// another (the mesh fallback's triangle list).
+    fn restore_topology(&mut self, list: &HostList) {
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }
@@ -4705,7 +4713,8 @@ impl State {
                 self.mesh_scissor(list, true);
                 l.SetGraphicsRootShaderResourceView(mc.in_param, buffer.GetGPUVirtualAddress());
                 l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                l.DrawInstanced(mc.layout.max_primitives * 3, n, 0, 0);
+                // Instances from the cap on would read the sink slot.
+                l.DrawInstanced(mc.layout.max_primitives * 3, n.min(mc.layout.groups_cap()), 0, 0);
                 self.mesh_scissor(list, false);
             }
             l.ResourceBarrier(&[crate::host::transition(
@@ -4713,6 +4722,11 @@ impl State {
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
+        }
+        // The fallback drew a triangle list: the title's next draw has its
+        // own topology again.
+        if drawn {
+            self.restore_topology(list);
         }
         list.keep(&buffer);
         drawn
@@ -4785,6 +4799,11 @@ impl State {
             }
             l.ResourceBarrier(&[crate::host::transition(&buffer, read, D3D12_RESOURCE_STATE_COMMON)]);
         }
+        // The fallback drew a triangle list: the title's next draw has its
+        // own topology again.
+        if drawn {
+            self.restore_topology(list);
+        }
         list.keep(&buffer);
         drawn
     }
@@ -4821,7 +4840,7 @@ impl State {
         if let Some(p) = fallback {
             let ran = !held && self.mesh_as_compute(list, x, p);
             if ran {
-                self.drew(Some(p));
+                self.drew_mesh_as_compute(p);
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5651,6 +5670,16 @@ impl State {
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
+    /// [`Self::drew`] for a mesh pipeline run as compute and a draw: the
+    /// mesh program's own stores (to title buffers; its outputs to the mesh
+    /// buffer are not counted) as well as the draw's.
+    fn drew_mesh_as_compute(&mut self, p: &HostPipeline) {
+        self.drew(Some(p));
+        if let Some(mc) = p.mesh_compute.as_deref() {
+            self.drew(Some(&mc.cs));
+        }
+    }
+
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             // (With 4 a known pipeline's stores are told apart by address, if they are all
@@ -5901,16 +5930,20 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+        // A mesh program run as compute needs no host signature of its own
+        // (`mesh_indirect_as_compute` makes its own of a dispatch and a
+        // draw), and a host without mesh shaders may refuse a mesh one.
+        let as_compute = kind == MESH && p.mesh_compute.is_some();
+        let signature = (matches!(kind, DRAW | INDEXED | DISPATCH | MESH) && !as_compute)
             .then(|| match pack {
                 Some(pack) => pack_signature(&p.root, pack),
                 None => host_signature(kind, stride),
             })
-            .flatten()
-        else {
+            .flatten();
+        if signature.is_none() && !as_compute {
             why("no host signature");
             return false;
-        };
+        }
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             crate::drops::note(Why::SkipList);
             why("mesh draws are switched off (LEONIDA_MESH_TEST=skip)");
@@ -6017,11 +6050,11 @@ impl State {
                 (bounded, 0)
             }
         };
-        if kind == MESH && p.mesh_compute.is_some() {
+        if as_compute {
             let counted = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
             let ran = self.mesh_indirect_as_compute(list, p, (&bounded, at, stride), counted);
             if ran {
-                self.drew(Some(p));
+                self.drew_mesh_as_compute(p);
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
                 crate::drops::note(Why::BindFailed);
@@ -6029,6 +6062,10 @@ impl State {
             }
             return ran;
         }
+        // (Made above for every kind but a mesh program run as compute.)
+        let Some(signature) = signature else {
+            return false;
+        };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),

@@ -467,6 +467,7 @@ mod tests {
                     size: (8, 8),
                     mesh_groups: 0,
                     vertex_count: 0,
+                    instances: 0,
                 };
                 host.draw(&root, &pso, &d).unwrap()
             };

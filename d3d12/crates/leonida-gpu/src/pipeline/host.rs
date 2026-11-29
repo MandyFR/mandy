@@ -655,6 +655,13 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        // Whether mesh programs run as compute is known once the host device
+        // is made (`crate::host::create`): made first, so a pipeline made
+        // before it does not take (and keep) the mesh path on a host
+        // without mesh shaders.
+        if mesh.is_some() {
+            host()?;
+        }
         if mesh.is_some() && leonida_shader::emit::mesh_as_compute() {
             return Self::mesh_compute(shaders, g);
         }

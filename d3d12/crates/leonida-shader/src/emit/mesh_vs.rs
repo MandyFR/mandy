@@ -81,6 +81,12 @@ fn build(
     // A per-primitive output goes where the pixel shader reads it; one the
     // pixel shader does not read is not drawn with.
     for (p, &at) in primitive.iter().zip(&layout.primitive_at) {
+        // A render-target or viewport index is the rasteriser's, read or not
+        // (the translator refuses to export them as yet: `lower.rs`, "render-
+        // target or viewport index exports").
+        if matches!(p.kind, 4 | 5) {
+            return Err(unsupported("a per-primitive render-target or viewport index"));
+        }
         let Some(e) = ps_inputs
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(&p.name) && e.index == p.index && e.row.is_some())
@@ -133,9 +139,11 @@ fn build(
     let three = k(&mut s, 3);
     let prim = s.m.bin(b, Bin::UDiv, id, three);
     let corner = s.m.bin(b, Bin::URem, id, three);
-    // A group past the cap wrote to the sink slot: it draws nothing.
+    // Slots 0 to cap - 1 are groups' own; slot cap is the sink every group
+    // from cap on wrote to at once: an instance from cap on draws nothing
+    // (and nothing reads the sink).
     let cap = k(&mut s, layout.groups_cap());
-    let past = s.m.cmp(b, super::bitcode::pred::IUGT, group, cap);
+    let past = s.m.cmp(b, super::bitcode::pred::IUGE, group, cap);
     let group = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[group, cap]);
     s.m.tag(group, super::bitcode::Tag::Clamp);
 

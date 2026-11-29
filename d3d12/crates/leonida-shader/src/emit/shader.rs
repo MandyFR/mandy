@@ -276,8 +276,10 @@ impl MeshOut {
             primitive_stride,
             vertex_at,
             primitive_at,
-            osg1: super::container::signature(outputs, false),
-            psg1: super::container::signature(prims, false),
+            // In element order, as the offsets above: sorted by register the
+            // elements would no longer stand beside their offsets.
+            osg1: super::container::signature_in_order(outputs, false),
+            psg1: super::container::signature_in_order(prims, false),
         }
     }
 

@@ -2591,6 +2591,7 @@ mod tests {
                         size: (16, 16),
                         mesh_groups: 1,
                         vertex_count: 0,
+                        instances: 0,
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
@@ -2844,6 +2845,7 @@ mod tests {
                             size: (16, 16),
                             mesh_groups: 1,
                             vertex_count: 0,
+                            instances: 0,
                         },
                     )
                     .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
@@ -2911,6 +2913,7 @@ mod tests {
                 size: (16, 16),
                 mesh_groups,
                 vertex_count,
+                instances: 0,
             };
             for (prim, culled) in [
                 (TRIANGLE, false),
@@ -3002,6 +3005,123 @@ mod tests {
         if ran == 0 {
             eprintln!("no SM 6.6 device; skipped");
         }
+    }
+
+    /// The sink slot (`MeshOut::groups_cap`) takes the writes of every
+    /// group past the cap at once, so the pass-through vertex shader draws
+    /// nothing of it: a triangle there, in a buffer drawn with one instance
+    /// more than the cap, lights no texel, where the same triangle in slot 0
+    /// lights them all.
+    #[test]
+    #[cfg(windows)]
+    fn the_mesh_sink_slot_draws_nothing() {
+        use super::host::{Dispatch, Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_VERTEX};
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let ps = constant_color();
+        super::lower::TEST_MESH_COMPUTE.set(Some(true));
+        let cs = triangle_mesh(TRIANGLE);
+        super::lower::TEST_MESH_COMPUTE.set(None);
+        let cs = cs.unwrap();
+        let layout = cs.mesh_out.clone().unwrap();
+        let root = host.root_signature_for(&[(&cs, D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+        let pso = host.compute_pipeline_with(&root, &cs.dxil).unwrap();
+        let slot_words = (layout.group_bytes() / 4) as usize;
+        let header_words = (MESH_OUT_HEADER / 4) as usize;
+        let one = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(vec![0])),
+                        (1, Root::Uav((MESH_OUT_HEADER + layout.group_bytes()) / 4)),
+                    ],
+                    views: &[],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        let group0 = one.last().unwrap()[header_words..header_words + slot_words].to_vec();
+        let vs = mesh_vs(&layout, Some(&ps)).unwrap();
+        let vs_shader = HostShader {
+            stage: HwStage::Vs,
+            dxil: vs.clone(),
+            user_data: vec![],
+            samplers: vec![],
+            static_samplers: vec![],
+            root_cbvs: vec![],
+            root_srvs: vec![SLOT_MESH_IN],
+            root_uavs: vec![],
+            root_indexed_views: vec![],
+            half_views: vec![],
+            mesh_out: None,
+        };
+        let root = host.root_signature_for(&[(&vs_shader, D3D12_SHADER_VISIBILITY_VERTEX)]).unwrap();
+        let pso = host.pipeline_with(&root, &vs, &ps).unwrap();
+        let cap = layout.groups_cap();
+        // The triangle in slot `at` of a whole buffer, drawn with `instances`.
+        let lit = |at: u32, instances: u32| {
+            let mut data = vec![0u32; (MESH_OUT_BYTES / 4) as usize];
+            let first = header_words + at as usize * slot_words;
+            data[first..first + slot_words].copy_from_slice(&group0);
+            let texels = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::View { srv: true, data })],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 0,
+                        vertex_count: 3 * layout.max_primitives,
+                        instances,
+                    },
+                )
+                .unwrap();
+            texels.iter().filter(|t| t[3] != 0.0).count()
+        };
+        assert_eq!(lit(0, 1), 256, "the triangle in slot 0");
+        assert_eq!(lit(cap, cap + 1), 0, "the sink slot (cap {cap}) drew");
+    }
+
+    /// A mesh program's outputs out of register order (the position in a
+    /// row of its own after a parameter, as the 2020 compiler's first entry
+    /// can be) keep each element beside its byte offset: the layout's parts
+    /// list them in the order the offsets were made, which is the order the
+    /// pass-through vertex shader pairs them in.
+    #[test]
+    fn mesh_out_parts_keep_their_elements_beside_their_offsets() {
+        let el = |name: &str, kind: u8, row: u32, cols: u8| container::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: if kind == 0 { 2 } else { 0 },
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        };
+        let outputs = [el("TEXCOORD", 0, 2, 2), el("SV_Position", 3, 0, 4), el("COLOR", 0, 1, 3)];
+        let prims = [el("PRIMDATA", 0, 4, 1), el("PRIMFLAGS", 0, 3, 2)];
+        let layout = MeshOut::new(3, 1, &outputs, &prims);
+        assert_eq!(layout.vertex_at, [0, 8, 24]);
+        assert_eq!(layout.primitive_at, [12, 16]);
+        let names = |part: &[u8]| signature(part).unwrap().into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(&layout.osg1), ["TEXCOORD", "SV_Position", "COLOR"]);
+        assert_eq!(names(&layout.psg1), ["PRIMDATA", "PRIMFLAGS"]);
     }
 
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
@@ -4023,6 +4143,7 @@ mod barycentric_tests {
                             size: (8, 8),
                             mesh_groups: 0,
                             vertex_count: 0,
+                            instances: 0,
                         },
                     )
                     .expect("draw partial interpolation");

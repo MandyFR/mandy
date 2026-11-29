@@ -653,6 +653,8 @@ pub struct Draw<'a> {
     pub mesh_groups: u32,
     /// Vertices drawn (0: three, one triangle).
     pub vertex_count: u32,
+    /// Instances drawn (0: one).
+    pub instances: u32,
 }
 
 #[cfg(test)]
@@ -931,7 +933,7 @@ impl Host {
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {
                 let count = if d.vertex_count == 0 { 3 } else { d.vertex_count };
-                list.DrawInstanced(count, 1, 0, 0);
+                list.DrawInstanced(count, d.instances.max(1), 0, 0);
             }
             list.ResourceBarrier(&[transition(
                 &target,

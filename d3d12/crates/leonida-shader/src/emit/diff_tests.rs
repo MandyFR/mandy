@@ -774,6 +774,7 @@ fn translated_shaders_draw_as_pc_ones() {
         size: (16, 16),
         mesh_groups: 0,
         vertex_count: 0,
+        instances: 0,
     };
     let mut failures = Vec::new();
     let only = std::env::var("LEONIDA_DIFF_ONLY").ok();
@@ -897,6 +898,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
         size: (16, 16),
         mesh_groups,
         vertex_count: 0,
+        instances: 0,
     };
     let mut failures = Vec::new();
     let only = std::env::var("LEONIDA_DIFF_ONLY").ok();
