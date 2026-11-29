@@ -67,6 +67,15 @@ fn is_depth_companion(stencil: &View, depth: &View) -> bool {
         && s[7] == d[7]
 }
 
+/// The host topology a title's draws with `topology` go out with: the
+/// console's rectangles, fans, loops and quads as triangle lists.
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => 4,
+        t => t,
+    }
+}
+
 /// The device-local buffer mesh programs run as compute write to
 /// ([`leonida_shader::emit::MESH_OUT_BYTES`], made once; it starts and ends
 /// each use in the common state).
@@ -1980,27 +1989,15 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "console topology drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
+        if matches!(topology, TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP) {
+            once!(topology, "console topology drawn as a triangle list");
+        }
+        let host = host_topology(topology);
         // SAFETY: an open list.
         unsafe {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
-    }
-
-    /// The title's topology on the list again, after a pass of ours set
-    /// another (the mesh fallback's triangle list).
-    fn restore_topology(&mut self, list: &HostList) {
-        if self.topology_set {
-            self.set_topology(list, self.topology);
-        }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -4678,58 +4675,52 @@ impl State {
             once!("no mesh buffer: the mesh draw is dropped");
             return false;
         };
-        let l = &list.list;
         self.title_side_graphics = true;
         let bound = self.bind(list, &mc.cs, true);
         self.title_side_graphics = false;
         if !bound {
             return false;
         }
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        };
+        let run = self.mesh_run(list, &buffer, mc);
         // SAFETY: an open list, a live buffer and the compute pipeline bound.
-        unsafe {
-            l.ResourceBarrier(&[crate::host::transition(
-                &buffer,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
-            l.SetComputeRootUnorderedAccessView(mc.out_param, buffer.GetGPUVirtualAddress());
-            l.Dispatch(n, 1, 1);
-            l.ResourceBarrier(&[crate::host::transition(
-                &buffer,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-        }
-        // The compute pipeline took the list's pipeline slot.
-        self.host_pipeline = 0;
-        let drawn = self.prepare_for(list, false, true);
-        // SAFETY: as above, the graphics pipeline bound when `drawn`.
-        unsafe {
-            if drawn {
-                self.mesh_scissor(list, true);
-                l.SetGraphicsRootShaderResourceView(mc.in_param, buffer.GetGPUVirtualAddress());
-                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                // Instances from the cap on would read the sink slot.
-                l.DrawInstanced(mc.layout.max_primitives * 3, n.min(mc.layout.groups_cap()), 0, 0);
-                self.mesh_scissor(list, false);
-            }
-            l.ResourceBarrier(&[crate::host::transition(
-                &buffer,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
-        }
-        // The fallback drew a triangle list: the title's next draw has its
-        // own topology again.
+        let drawn = unsafe {
+            run.direct(n, || {
+                // The compute pipeline took the list's pipeline slot.
+                self.host_pipeline = 0;
+                let drawn = self.prepare_for(list, false, true);
+                if drawn {
+                    self.mesh_scissor(list, true);
+                }
+                drawn
+            })
+        };
         if drawn {
-            self.restore_topology(list);
+            self.mesh_scissor(list, false);
         }
         list.keep(&buffer);
         drawn
+    }
+
+    /// The recorder of a mesh run on `list` ([`crate::mesh_fallback`]): it
+    /// sets the title's topology again after its triangle list, for the
+    /// title's next draw.
+    fn mesh_run<'a>(
+        &self,
+        list: &'a HostList,
+        buffer: &'a ID3D12Resource,
+        mc: &crate::pipeline::host::MeshCompute,
+    ) -> crate::mesh_fallback::MeshRun<'a> {
+        crate::mesh_fallback::MeshRun {
+            list: &list.list,
+            buffer,
+            out_param: mc.out_param,
+            in_param: mc.in_param,
+            max_primitives: mc.layout.max_primitives,
+            groups_cap: mc.layout.groups_cap(),
+            restore: self
+                .topology_set
+                .then(|| windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(host_topology(self.topology) as i32)),
+        }
     }
 
     /// [`Self::mesh_as_compute`] for one indirect record: the record's
@@ -4754,55 +4745,30 @@ impl State {
             once!("no mesh buffer: the mesh draw is dropped");
             return false;
         };
-        let Ok(l2) = list.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return false;
-        };
         self.title_side_graphics = true;
         let bound = self.bind(list, &mc.cs, true);
         self.title_side_graphics = false;
         if !bound {
             return false;
         }
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
-        };
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-        let l = &list.list;
+        let run = self.mesh_run(list, &buffer, mc);
         // SAFETY: an open list, live buffers and the compute pipeline bound.
-        unsafe {
-            let va = buffer.GetGPUVirtualAddress();
-            l.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            let header = [mc.layout.max_primitives * 3, 0, 0, 0].map(|v| v);
-            let params: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = header
-                .iter()
-                .enumerate()
-                .map(|(k, &value)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va + 4 * k as u64, Value: value })
-                .collect();
-            l2.WriteBufferImmediate(params.len() as u32, params.as_ptr(), None);
-            l.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            l.SetComputeRootUnorderedAccessView(mc.out_param, va);
-            l.ExecuteIndirect(&dispatch, 1, arguments, at, count.map(|c| c.0), count.map_or(0, |c| c.1));
-            l.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read)]);
-        }
-        self.host_pipeline = 0;
-        let drawn = self.prepare_for(list, false, true);
-        // SAFETY: as above, the graphics pipeline bound when `drawn`.
-        unsafe {
-            if drawn {
-                self.mesh_scissor(list, true);
-                l.SetGraphicsRootShaderResourceView(mc.in_param, buffer.GetGPUVirtualAddress());
-                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                l.ExecuteIndirect(&draw, 1, &buffer, 0, None, 0);
-                self.mesh_scissor(list, false);
-            }
-            l.ResourceBarrier(&[crate::host::transition(&buffer, read, D3D12_RESOURCE_STATE_COMMON)]);
-        }
-        // The fallback drew a triangle list: the title's next draw has its
-        // own topology again.
+        let drawn = unsafe {
+            run.indirect(&dispatch, &draw, (arguments, at), count, || {
+                self.host_pipeline = 0;
+                let drawn = self.prepare_for(list, false, true);
+                if drawn {
+                    self.mesh_scissor(list, true);
+                }
+                drawn
+            })
+        };
+        let Some(drawn) = drawn else {
+            once!("a list without WriteBufferImmediate: the mesh draw is dropped");
+            return false;
+        };
         if drawn {
-            self.restore_topology(list);
+            self.mesh_scissor(list, false);
         }
         list.keep(&buffer);
         drawn
