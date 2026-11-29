@@ -127,12 +127,58 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     s.outputs = outputs;
     let b = s.entry;
 
+    let emitted = rect_vertices(&mut s, position);
+
+    // The rectangle's number: the triangle's, three vertices a rectangle.
+    let mut number = None;
+    if let Some(id) = primitive {
+        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
+        number = Some((id, n));
+    }
+    let stream = s.m.i8(0);
+    for vertex in 0..VERTICES as usize {
+        for (id, columns) in emitted.iter().enumerate() {
+            let name = if s.outputs[id].comp == 9 {
+                "storeOutput.f32"
+            } else {
+                "storeOutput.i32"
+            };
+            for (col, values) in columns.iter().enumerate() {
+                let args = [
+                    s.m.i32(id as u32),
+                    s.m.i32(0),
+                    s.m.i8(col as u8),
+                    values[vertex],
+                ];
+                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        if let Some((id, n)) = number {
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
+            s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
+        // The strip ends after the first triangle.
+        if vertex == 2 {
+            s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
+        }
+    }
+    s.m.terminate(b, Term::Ret);
+    Ok(s.finish())
+}
+
+/// What the six vertices a rectangle is emitted as carry, from the three
+/// it came as ([`rect_list_gs`]'s module text): `[input][column][vertex]`,
+/// two triangles, (v0, v1, third) and (v0, fifth, sixth). `position` is the
+/// input that holds the position.
+fn rect_vertices(s: &mut Shader, position: usize) -> Vec<Vec<[V; 6]>> {
+    let b = s.entry;
     // Every input of the three vertices: [element][column][vertex].
     let mut corners: Vec<Vec<[V; 3]>> = Vec::new();
     for id in 0..s.inputs.len() {
         let mut columns = Vec::new();
         for col in 0..s.inputs[id].cols {
-            columns.push([0, 1, 2].map(|vertex| load(&mut s, id, col, vertex)));
+            columns.push([0, 1, 2].map(|vertex| load(s, id, col, vertex)));
         }
         corners.push(columns);
     }
@@ -146,28 +192,28 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     let zero = s.m.f32(0);
     let mut plain = s.m.cmp(b, pred::OGT, w[0], zero);
     for &other in &w[1..] {
-        let one_w = same(&mut s, other, w[0]);
-        plain = both(&mut s, plain, one_w);
+        let one_w = same(s, other, w[0]);
+        plain = both(s, plain, one_w);
     }
     for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-        let (same_x, same_y) = (same(&mut s, x[i], x[j]), same(&mut s, y[i], y[j]));
-        let together = both(&mut s, same_x, same_y);
-        let apart = not(&mut s, together);
-        plain = both(&mut s, plain, apart);
+        let (same_x, same_y) = (same(s, x[i], x[j]), same(s, y[i], y[j]));
+        let together = both(s, same_x, same_y);
+        let apart = not(s, together);
+        plain = both(s, plain, apart);
     }
     // corner[i]: vertex i is the corner between the other two (the first
     // that shares x with one of them and y with the other).
     let mut corner: Vec<V> = Vec::new();
     for i in 0..3 {
         let (a, c) = ((i + 1) % 3, (i + 2) % 3);
-        let (xa, yc) = (same(&mut s, x[i], x[a]), same(&mut s, y[i], y[c]));
-        let (xc, ya) = (same(&mut s, x[i], x[c]), same(&mut s, y[i], y[a]));
-        let (one, other) = (both(&mut s, xa, yc), both(&mut s, xc, ya));
-        let shares = either(&mut s, one, other);
-        let mut here = both(&mut s, shares, plain);
+        let (xa, yc) = (same(s, x[i], x[a]), same(s, y[i], y[c]));
+        let (xc, ya) = (same(s, x[i], x[c]), same(s, y[i], y[a]));
+        let (one, other) = (both(s, xa, yc), both(s, xc, ya));
+        let shares = either(s, one, other);
+        let mut here = both(s, shares, plain);
         for &found in &corner {
-            let earlier = not(&mut s, found);
-            here = both(&mut s, here, earlier);
+            let earlier = not(s, found);
+            here = both(s, here, earlier);
         }
         corner.push(here);
     }
@@ -203,33 +249,55 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         emitted.push(out);
     }
 
-    // The rectangle's number: the triangle's, three vertices a rectangle.
-    let mut number = None;
-    if let Some(id) = primitive {
-        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
-        number = Some((id, n));
-    }
-    let stream = s.m.i8(0);
-    for vertex in 0..VERTICES as usize {
-        for (id, columns) in emitted.iter().enumerate() {
-            let name = if s.outputs[id].comp == 9 {
-                "storeOutput.f32"
-            } else {
-                "storeOutput.i32"
-            };
-            for (col, values) in columns.iter().enumerate() {
-                let args = [
-                    s.m.i32(id as u32),
-                    s.m.i32(0),
-                    s.m.i8(col as u8),
-                    values[vertex],
-                ];
-                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
-            }
+    emitted
+}
+
+/// The geometry shader (a DXIL container) for a rectangle list whose
+/// translated pixel shader `ps` reads the barycentrics stand-ins
+/// ([`super::bary_gs`]): the rectangle completed as [`rect_list_gs`] does,
+/// and each of its two triangles carrying the stand-ins as
+/// [`super::bary_gs`] writes them for a triangle: the weights at the
+/// triangle's own three vertices, and the other vertices' values of that
+/// triangle (its fourth vertex's where it has it). That is what a host
+/// with barycentrics draws behind [`rect_list_gs`].
+pub fn rect_bary_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    let ps_inputs = {
+        let c = Container::parse(ps)?;
+        match c.part(FourCC::ISG1) {
+            Some(part) => super::signature(part.data)?,
+            None => Vec::new(),
         }
-        if let Some((id, n)) = number {
-            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
-            s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+    };
+    let inputs = super::bary_gs::vertex_outputs(vs)?;
+    let super::bary_gs::Layout { inputs, outputs, sources } = super::bary_gs::layout(inputs, &ps_inputs, VERTICES)?;
+    let Some(position) = inputs
+        .iter()
+        .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
+    else {
+        return Err(unsupported("a rectangle list without a four-component position"));
+    };
+    let mut s = Shader::new(false);
+    s.geometry = Some(Geometry {
+        max_vertices: VERTICES,
+    });
+    s.inputs = inputs;
+    s.outputs = outputs;
+    let b = s.entry;
+    let emitted = rect_vertices(&mut s, position);
+    // The rectangle's number: the triangle's, three vertices a rectangle.
+    let primitive = sources
+        .iter()
+        .any(|x| matches!(x, super::bary_gs::Source::Primitive))
+        .then(|| s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]));
+    let stream = s.m.i8(0);
+    for vertex in 0..VERTICES {
+        // Vertex `local` of the emitted triangle that starts at `first`.
+        let (first, local) = (vertex / 3 * 3, vertex % 3);
+        for (out, source) in sources.iter().enumerate() {
+            let at = |_: &mut Shader, id: usize, col: u8, k: u32| emitted[id][usize::from(col)][(first + k) as usize];
+            let values = super::bary_gs::values(&mut s, out, source, local, primitive, at);
+            super::bary_gs::store(&mut s, out, values);
         }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
         // The strip ends after the first triangle.
@@ -339,6 +407,72 @@ mod tests {
             v.validate(&mut gs.clone()).unwrap();
             let plain = build(outputs(), &[]).unwrap();
             v.validate(&mut plain.clone()).unwrap();
+        }
+    }
+
+    /// The rectangle and barycentrics stage (no device needed): six
+    /// vertices, the vertex shader's outputs register for register, and
+    /// the stand-ins the pixel shader reads (the weights and vertex 1's and
+    /// 2's value of TEXCOORD0.x) written; the validator, where there is one,
+    /// takes it.
+    #[test]
+    fn the_rectangle_barycentrics_stage_writes_the_stand_ins() {
+        use super::super::container::{Psv, psv, signature};
+        let mut outputs = outputs();
+        for e in &mut outputs {
+            e.usage = (1 << e.cols) - 1;
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                (0, 9) => 2,
+                _ => 1,
+            };
+        }
+        let psv0 = psv(&Psv {
+            stage: 1,
+            flag: true,
+            inputs: &[],
+            outputs: &outputs,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        let osg1 = signature(&outputs, false);
+        let vs = crate::dxbc::build(&[(FourCC::OSG1, &osg1), (FourCC::PSV0, &psv0)]);
+        // The pixel shader: TEXCOORD0 in row 1, its stand-ins past its inputs.
+        let mut weights = element(super::super::BARY_INPUT, 0, 0, 9, 3, 3);
+        weights.interp = 2;
+        let mut v1 = element(super::super::VERTEX_INPUT, super::super::vertex_index(1, 1, 0), 0, 9, 4, 1);
+        v1.interp = 1;
+        let mut v2 = element(super::super::VERTEX_INPUT, super::super::vertex_index(2, 1, 0), 0, 9, 4, 1);
+        v2.interp = 1;
+        v2.col = 1;
+        let ps_inputs = vec![element("TEXCOORD", 0, 0, 9, 1, 4), weights, v1, v2];
+        let isg1 = signature(&ps_inputs, true);
+        let ps = crate::dxbc::build(&[(FourCC::ISG1, &isg1)]);
+        let gs = rect_bary_gs(&vs, &ps).unwrap();
+        let c = Container::parse(&gs).unwrap();
+        // Program version: geometry (2), shader model 6.6.
+        assert_eq!(c.part(FourCC::DXIL).unwrap().data[..4], [0x66, 0, 2, 0]);
+        // Six vertices: the rectangle's two triangles.
+        assert_eq!(c.part(FourCC::PSV0).unwrap().data[30..32], [6, 0]);
+        let outs = super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        for e in &ps_inputs {
+            assert!(
+                outs.iter().any(|o| (&o.name, o.index, o.row, o.col) == (&e.name, e.index, e.row, e.col)),
+                "{e:?} is not written"
+            );
+        }
+        // A position is still needed to complete the rectangle.
+        let no_position = crate::dxbc::build(&[(FourCC::OSG1, &signature(&outputs[1..], false))]);
+        assert!(rect_bary_gs(&no_position, &ps).is_err());
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut gs.clone()).unwrap();
         }
     }
 

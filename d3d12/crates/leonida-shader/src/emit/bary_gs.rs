@@ -60,7 +60,7 @@ pub fn bary_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
 /// those from the title's, and a float packed beside an integer can be
 /// constant there), so the stage's inputs and outputs carry the vertex
 /// shader's modes row for row.
-fn vertex_outputs(vs: &[u8]) -> Result<Vec<SigElement>, ShaderError> {
+pub(super) fn vertex_outputs(vs: &[u8]) -> Result<Vec<SigElement>, ShaderError> {
     let mut outputs = signature(vs, FourCC::OSG1)?;
     for e in &mut outputs {
         e.interp = match (e.kind, e.comp) {
@@ -77,7 +77,7 @@ fn vertex_outputs(vs: &[u8]) -> Result<Vec<SigElement>, ShaderError> {
 }
 
 /// What an output of the stage carries.
-enum Source {
+pub(super) enum Source {
     /// The vertex shader's output `id`, as it is.
     Output(usize),
     /// One of the weights: 1 at vertex `k`'s column, 0 elsewhere.
@@ -89,7 +89,21 @@ enum Source {
     Primitive,
 }
 
-fn build(mut vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+/// A barycentrics stage's outputs and what each carries, for the vertex
+/// shader outputs `vs_outputs` (its inputs) and the pixel shader inputs
+/// `ps_inputs`, emitting `vertices` vertices: [`bary_gs`] (one triangle)
+/// and [`super::rect::rect_bary_gs`] (a rectangle's two).
+pub(super) struct Layout {
+    pub(super) inputs: Vec<SigElement>,
+    pub(super) outputs: Vec<SigElement>,
+    pub(super) sources: Vec<Source>,
+}
+
+pub(super) fn layout(
+    mut vs_outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+    vertices: u32,
+) -> Result<Layout, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if vs_outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a barycentrics stage behind an output without a register"));
@@ -187,15 +201,23 @@ fn build(mut vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Ve
         sources.push(Source::Primitive);
     }
     let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
-    if scalars * 3 > MAX_SCALARS {
+    if scalars * vertices > MAX_SCALARS {
         return Err(unsupported(
             "a barycentrics stage with more output components than a geometry shader emits",
         ));
     }
+    Ok(Layout {
+        inputs: vs_outputs,
+        outputs,
+        sources,
+    })
+}
 
+fn build(vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+    let Layout { inputs, outputs, sources } = layout(vs_outputs, ps_inputs, 3)?;
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry { max_vertices: 3 });
-    s.inputs = vs_outputs;
+    s.inputs = inputs;
     s.outputs = outputs;
     let b = s.entry;
     let primitive = sources
@@ -205,42 +227,66 @@ fn build(mut vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Ve
     let stream = s.m.i8(0);
     for vertex in 0..3u32 {
         for (out, source) in sources.iter().enumerate() {
-            let float = s.outputs[out].comp == 9;
-            let cols = s.outputs[out].cols;
-            let values: Vec<V> = match *source {
-                Source::Output(id) => (0..cols).map(|col| load(&mut s, id, col, vertex)).collect(),
-                Source::Weights => (0..u32::from(cols))
-                    .map(|col| s.m.f32((if col == vertex { 1f32 } else { 0f32 }).to_bits()))
-                    .collect(),
-                Source::Vertex(input, k) => {
-                    let v = match input {
-                        Some((id, col)) => {
-                            let v = load(&mut s, id, col, k);
-                            let from_float = s.inputs[id].comp == 9;
-                            match (from_float, float) {
-                                (true, false) => s.m.cast(b, Cast::Bitcast, v, s.t.i32),
-                                (false, true) => s.m.cast(b, Cast::Bitcast, v, s.t.f32),
-                                _ => v,
-                            }
-                        }
-                        None if float => s.m.f32(0),
-                        None => s.m.i32(0),
-                    };
-                    vec![v]
-                }
-                Source::Primitive => vec![primitive.expect("the primitive id is read")],
-            };
-            let name = if float { "storeOutput.f32" } else { "storeOutput.i32" };
-            for (col, value) in values.into_iter().enumerate() {
-                let args = [s.m.i32(out as u32), s.m.i32(0), s.m.i8(col as u8), value];
-                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
-            }
+            let at = |s: &mut Shader, id: usize, col: u8, k: u32| load(s, id, col, k);
+            let values = values(&mut s, out, source, vertex, primitive, at);
+            store(&mut s, out, values);
         }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
     }
     s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
     s.m.terminate(b, Term::Ret);
     Ok(s.finish())
+}
+
+/// What output `out` carries at the emitted vertex that is vertex `local`
+/// of its triangle: `at(s, id, col, k)` is input `id`'s column `col` at
+/// vertex `k` of that triangle, and `primitive` the primitive id (when a
+/// source asks for it).
+pub(super) fn values(
+    s: &mut Shader,
+    out: usize,
+    source: &Source,
+    local: u32,
+    primitive: Option<V>,
+    mut at: impl FnMut(&mut Shader, usize, u8, u32) -> V,
+) -> Vec<V> {
+    let b = s.entry;
+    let float = s.outputs[out].comp == 9;
+    let cols = s.outputs[out].cols;
+    match *source {
+        Source::Output(id) => (0..cols).map(|col| at(s, id, col, local)).collect(),
+        Source::Weights => (0..u32::from(cols))
+            .map(|col| s.m.f32((if col == local { 1f32 } else { 0f32 }).to_bits()))
+            .collect(),
+        Source::Vertex(input, k) => {
+            let v = match input {
+                Some((id, col)) => {
+                    let v = at(s, id, col, k);
+                    let from_float = s.inputs[id].comp == 9;
+                    match (from_float, float) {
+                        (true, false) => s.m.cast(b, Cast::Bitcast, v, s.t.i32),
+                        (false, true) => s.m.cast(b, Cast::Bitcast, v, s.t.f32),
+                        _ => v,
+                    }
+                }
+                None if float => s.m.f32(0),
+                None => s.m.i32(0),
+            };
+            vec![v]
+        }
+        Source::Primitive => vec![primitive.expect("the primitive id is read")],
+    }
+}
+
+/// Stores `values` (one a column) to output `out` of the vertex being
+/// emitted.
+pub(super) fn store(s: &mut Shader, out: usize, values: Vec<V>) {
+    let b = s.entry;
+    let name = if s.outputs[out].comp == 9 { "storeOutput.f32" } else { "storeOutput.i32" };
+    for (col, value) in values.into_iter().enumerate() {
+        let args = [s.m.i32(out as u32), s.m.i32(0), s.m.i8(col as u8), value];
+        s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
+    }
 }
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.

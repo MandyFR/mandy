@@ -156,7 +156,7 @@ pub fn vertex_source(index: u32) -> (u8, u32, u8) {
     ((index >> 16) as u8, (index >> 2) & 0x3fff, (index & 3) as u8)
 }
 pub use mesh_vs::mesh_vs;
-pub use rect::rect_list_gs;
+pub use rect::{rect_bary_gs, rect_list_gs};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MeshOut, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
     MESH_OUT_BYTES, MESH_OUT_HEADER, SLOT_MESH_IN, SLOT_MESH_OUT, SLOT_STRIDES,
@@ -4502,6 +4502,117 @@ mod barycentric_tests {
             }
             ran += 1;
             eprintln!("the barycentrics stage draws on {backend} (compared: {native})");
+        }
+        if ran == 0 {
+            eprintln!("no SM 6.6 host; GPU checks skipped");
+        }
+    }
+
+    /// The stage for a rectangle list whose pixel shader reads the stand-ins
+    /// is a geometry shader of six vertices that writes every stand-in the
+    /// pixel shader reads, and the validator, where there is one, takes it.
+    #[test]
+    #[cfg(windows)]
+    fn the_rectangle_barycentrics_stage_is_a_valid_geometry_shader() {
+        let vs = texcoord_vs();
+        for (name, words, ena, _) in barycentric_programs() {
+            let ps = pixel_without_barycentrics(&words, ena).unwrap();
+            let gs = rect_bary_gs(&vs.dxil, &ps.dxil).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let c = Container::parse(&gs).unwrap();
+            // Program version: geometry (2), shader model 6.6.
+            assert_eq!(c.part(FourCC::DXIL).unwrap().data[..4], [0x66, 0, 2, 0], "{name}");
+            let psv = c.part(FourCC::PSV0).unwrap().data;
+            // Six vertices: the rectangle's two triangles.
+            assert_eq!(psv[30..32], [6, 0], "{name}");
+            let outs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+            let (_, ins) = parts(&ps);
+            for e in ins.iter().filter(|e| e.row.is_some() && e.kind == 0) {
+                assert!(
+                    outs.iter().any(|o| (&o.name, o.index, o.row, o.col) == (&e.name, e.index, e.row, e.col)),
+                    "{name}: {e:?} is not written"
+                );
+            }
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut gs.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+        }
+    }
+
+    /// A rectangle (three corners of the whole 8x8 target) drawn through the
+    /// rectangle and barycentrics stage with the stand-ins gives, pixel for
+    /// pixel, what the host draws through the rectangle stage with its own
+    /// barycentrics (where it has them to compare with): each of the
+    /// rectangle's two triangles carries its own weights and its own
+    /// vertices' values, the fourth vertex's included.
+    #[test]
+    #[cfg(windows)]
+    fn the_rectangle_barycentrics_stage_draws_what_host_barycentrics_draw() {
+        use super::host::{Draw, Host};
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vs = texcoord_vs();
+        // Top left, bottom left, bottom right: the corner is the second.
+        let vertices = [
+            -1.0, 1.0, 0.5, 1.0, 2.0, 3.0, 0.0, 0.0, -1.0, -1.0, 0.5, 1.0, 6.0, 5.0, 0.0, 0.0, 1.0,
+            -1.0, 0.5, 1.0, 10.0, 7.0, 0.0, 0.0,
+        ];
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let mut options =
+                windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            // SAFETY: a correctly sized output for the feature query.
+            unsafe {
+                host.device
+                    .CheckFeatureSupport(
+                        windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS3,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .unwrap();
+            }
+            let native = options.BarycentricsSupported.as_bool();
+            for (name, words, ena, _) in barycentric_programs() {
+                let draw = |ps: &HostShader, gs: &[u8]| {
+                    let root = host.root_signature(&vs, ps).unwrap();
+                    let pso = host
+                        .pipeline_with_gs(&root, &vs.dxil, Some(gs), &ps.dxil)
+                        .unwrap_or_else(|e| panic!("{backend} {name}: {e}"));
+                    let d = Draw {
+                        roots: Vec::new(),
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &vertices,
+                        stride: 32,
+                        size: (8, 8),
+                        mesh_groups: 0,
+                        vertex_count: 0,
+                        instances: 0,
+                    };
+                    host.draw(&root, &pso, &d).unwrap()
+                };
+                let ps = pixel_without_barycentrics(&words, ena).unwrap();
+                let gs = rect_bary_gs(&vs.dxil, &ps.dxil).unwrap();
+                let ours = draw(&ps, &gs);
+                assert!(
+                    ours.iter().flatten().all(|v| v.is_finite()),
+                    "{backend} {name}: {ours:?}"
+                );
+                if native {
+                    let theirs_ps = pixel(&words, ena).unwrap();
+                    let theirs_gs = rect_list_gs(&vs.dxil, Some(&theirs_ps.dxil[..])).unwrap();
+                    let theirs = draw(&theirs_ps, &theirs_gs);
+                    for (n, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+                        assert!(
+                            a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4),
+                            "{backend} {name} pixel {n}: stand-ins {a:?}, barycentrics {b:?}"
+                        );
+                    }
+                }
+            }
+            ran += 1;
+            eprintln!("the rectangle barycentrics stage draws on {backend} (compared: {native})");
         }
         if ran == 0 {
             eprintln!("no SM 6.6 host; GPU checks skipped");

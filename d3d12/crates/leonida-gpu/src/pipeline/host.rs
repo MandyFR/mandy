@@ -956,11 +956,12 @@ impl HostPipeline {
         }
         // `D3D12-BARYCENTRICS-FALLBACK`: a pixel shader translated for a host
         // without barycentrics (`leonida_shader::emit::set_host_barycentrics`)
-        // reads inputs that only the barycentrics geometry stage writes.
-        // shortcut: a rectangle list then goes without its own stage (the
-        // two do not combine yet): `draw` completes its rectangles as it does
-        // when the host refuses that stage.
+        // reads inputs that only the barycentrics geometry stage writes. A
+        // rectangle list gets one stage that does both
+        // (`leonida_shader::emit::rect_bary_gs`), so its indexed and indirect
+        // rectangles still draw.
         let mut bary_gs = None;
+        let mut rect_bary = false;
         // (A mesh program run as compute draws through `mesh_vs`, which writes
         // the stand-ins itself: every corner is its own vertex there.)
         let mesh_vs = stages
@@ -972,12 +973,25 @@ impl HostPipeline {
             && leonida_shader::emit::needs_bary_gs(&ps.host.dxil)
         {
             let vs = &stages[0].0.translated()?.host.dxil;
-            if rect_gs.take().is_some() {
-                tracing::warn!(?shaders, "a rectangle list without its geometry stage: its pixel shader needs the barycentrics stage");
+            if rect_gs.is_some() {
+                match leonida_shader::emit::rect_bary_gs(vs, &ps.host.dxil) {
+                    Ok(gs) => {
+                        rect_gs = Some(gs);
+                        rect_bary = true;
+                    }
+                    Err(e) => {
+                        // `draw` then completes the rectangles it can (not indexed or
+                        // indirect ones), as when the host refuses the rectangle stage.
+                        tracing::warn!(error = %e, ?shaders, "no rectangle and barycentrics geometry stage");
+                        rect_gs = None;
+                    }
+                }
             }
-            match leonida_shader::emit::bary_gs(vs, &ps.host.dxil) {
-                Ok(gs) => bary_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentrics geometry stage"),
+            if !rect_bary {
+                match leonida_shader::emit::bary_gs(vs, &ps.host.dxil) {
+                    Ok(gs) => bary_gs = Some(gs),
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentrics geometry stage"),
+                }
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -1015,6 +1029,12 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) if rect_bary => super::library::name(
+                "graphics rectangles barycentrics",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
             Some(gs) if bary_gs.is_some() => super::library::name(
                 "graphics barycentrics",
                 &root_blob,
@@ -1049,7 +1069,9 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref().or(bary_gs.as_ref())));
-        if made.is_err() && rect_gs.is_some() {
+        // (Not with the barycentrics in it: without the stage the pixel shader
+        // reads inputs nothing writes.)
+        if made.is_err() && rect_gs.is_some() && !rect_bary {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
@@ -1091,7 +1113,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
-            bary: bary_gs.is_some(),
+            bary: bary_gs.is_some() || rect_bary,
             mesh_compute: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
