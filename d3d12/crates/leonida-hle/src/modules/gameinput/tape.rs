@@ -89,8 +89,9 @@ impl Tape {
     }
 
     /// Called with each poll's pads, `ms` after input started: writes their changes, or puts the tape's
-    /// readings in their place.
-    pub(super) fn apply(&mut self, ms: u64, pads: &mut Pads) {
+    /// readings in their place. A replay also returns the readings of earlier tape times that came due in the
+    /// same poll, with those times (ours, in ms), so a late poll still hands the title every edge in order.
+    pub(super) fn apply(&mut self, ms: u64, pads: &mut Pads) -> Vec<(u64, Pads)> {
         match self {
             Tape::Replay(replay) => replay.apply(ms, pads),
             Tape::Record { file, last } => {
@@ -102,6 +103,7 @@ impl Tape {
                     let _ = writeln!(file, "{}", text(ms, slot, pads[slot]));
                 }
                 *last = Some(*pads);
+                Vec::new()
             }
         }
     }
@@ -134,8 +136,11 @@ impl Replay {
         }
     }
 
-    fn apply(&mut self, ms: u64, pads: &mut Pads) {
+    fn apply(&mut self, ms: u64, pads: &mut Pads) -> Vec<(u64, Pads)> {
         let playing = self.at < self.steps.len();
+        let mut passed = Vec::new();
+        // The time of the steps applied last; a step of another time keeps their readings first.
+        let mut time: Option<i64> = None;
         while let Some(&step) = self.steps.get(self.at) {
             match step {
                 Step::Wait => {
@@ -155,9 +160,14 @@ impl Replay {
                     self.asked = None;
                 }
                 Step::Set { ms: at, slot, pad } => {
-                    if at as i64 + self.shift > ms as i64 {
+                    let due = at as i64 + self.shift;
+                    if due > ms as i64 {
                         break;
                     }
+                    if let Some(t) = time.filter(|&t| t != due) {
+                        passed.push((t.max(0) as u64, self.now));
+                    }
+                    time = Some(due);
                     self.now[slot] = pad;
                 }
             }
@@ -167,6 +177,7 @@ impl Replay {
         if playing && self.at == self.steps.len() {
             tracing::info!(ms, "input replay: played out, its last readings stay");
         }
+        passed
     }
 }
 
@@ -328,6 +339,25 @@ mod tests {
         assert_eq!(seen(260), [None, None, None, None, Some(b)]);
         // Played out: its last readings stay, never the live pads.
         assert_eq!(seen(60_000), [None, None, None, None, Some(b)]);
+    }
+
+    #[test]
+    fn a_late_poll_returns_each_earlier_tape_time() {
+        let (n, a) = (pad(0, 0.0), pad(0x4, 0.0));
+        let tape = [
+            text(0, 4, Some(n)),
+            text(8, 4, Some(a)),
+            text(16, 4, Some(n)),
+        ]
+        .join("\n");
+        let mut r = replay(&tape, missing());
+        let mut pads = [None; PADS + 1];
+        let passed = r.apply(16, &mut pads);
+        let only = |p| [None, None, None, None, Some(p)];
+        assert_eq!(passed, [(0, only(n)), (8, only(a))]);
+        assert_eq!(pads, only(n));
+        // Nothing more came due.
+        assert_eq!(r.apply(20, &mut pads), []);
     }
 
     #[test]

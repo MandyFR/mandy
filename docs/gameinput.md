@@ -342,7 +342,9 @@ the floats as their bits, `ms` counted from the start of input. Slots 0-3 are th
 `LEONIDA_INPUT_REPLAY=<file>` hands the title those readings at those times in place of the live pads (it wins over
 `LEONIDA_INPUT_RECORD`); after the last line its readings stay. A line `wait` holds the replay until `<file>.go`
 exists, looked for four times a second at most; the line after it plays then and later lines keep their spacing,
-so a recording can be cut with a `wait` wherever it should start. Lines starting with `#` and
+so a recording can be cut with a `wait` wherever it should start. A poll that comes late still gives each taped
+time its own reading, so `GetNextReading` sees a short tap; a client that only reads the current state can still
+miss one between two reads. Lines starting with `#` and
 blank lines are skipped; any other line that is not a step is counted in the log and skipped, never read as a
 disconnect. With `LEONIDA_ONE_PAD` on, every taped slot drives the one pad. The keyboard device, the mouse and the
 active input family stay live. `gameinput/tape.rs`, adapted from trustno1-coder/VIctory-NVIDIA `1082df39e`, whose

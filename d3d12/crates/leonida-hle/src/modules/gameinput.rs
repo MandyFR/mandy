@@ -508,6 +508,8 @@ struct State {
     kbm: kbm::Kbm,
     /// Leonida: the pads taped to a file or played back from one (`tape`).
     tape: Option<tape::Tape>,
+    /// When the last poll ran (its readings' timestamp).
+    polled: u64,
 }
 
 pub struct Hub {
@@ -557,6 +559,7 @@ impl Hub {
                 running: Vec::new(),
                 kbm: kbm::Kbm::new(keys),
                 tape: None,
+                polled: 0,
             }),
             returned: Condvar::new(),
         }));
@@ -676,16 +679,23 @@ impl State {
             seen[..PADS].copy_from_slice(&pads);
             seen[FALLBACK] = (!any_pad).then_some(stand_in);
         }
-        if let Some(tape) = &mut self.tape {
-            tape.apply(now / 1000, &mut seen);
-        }
-        if one_pad {
-            // A tape taped with `LEONIDA_ONE_PAD=0` still drives the one pad.
-            let pad = seen.into_iter().flatten().reduce(merged).unwrap_or_default();
-            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-        } else {
-            for (slot, pad) in seen.into_iter().enumerate() {
-                self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        let passed = match &mut self.tape {
+            Some(tape) => tape.apply(now / 1000, &mut seen),
+            None => Vec::new(),
+        };
+        // Each tape time a late poll passed over is a reading of its own, so `GetNextReading` sees every edge;
+        // stamped no earlier than the last poll, so timestamps never go back.
+        let polled = std::mem::replace(&mut self.polled, now);
+        let passed = passed.into_iter().map(|(ms, pads)| ((ms * 1000).max(polled).min(now), pads));
+        for (at, seen) in passed.chain([(now, seen)]) {
+            if one_pad {
+                // A tape taped with `LEONIDA_ONE_PAD=0` still drives the one pad.
+                let pad = seen.into_iter().flatten().reduce(merged).unwrap_or_default();
+                self.update(devices, FALLBACK, Some(Value::Pad(pad)), at, &mut events);
+            } else {
+                for (slot, pad) in seen.into_iter().enumerate() {
+                    self.update(devices, slot, pad.map(Value::Pad), at, &mut events);
+                }
             }
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -2508,6 +2518,38 @@ mod tests {
                 assert_eq!(newest(hub, 1), Some(taped));
                 assert!(!hub.state().slots[0].connected && !hub.state().slots[FALLBACK].connected);
             }
+        }
+    }
+
+    #[test]
+    fn a_late_poll_keeps_a_taped_tap_in_the_reading_history() {
+        // Neutral, A at 8 ms, neutral again at 16 ms; the poll comes after all three.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tap.tape");
+        let tape = "0 4 0 0 0 0 0 0 0\n8 4 4 0 0 0 0 0 0\n10 4 0 0 0 0 0 0 0\n";
+        std::fs::write(&path, tape).unwrap();
+        // All three are due at the poll (the clock is the process's, maybe just started).
+        while now() < 20_000 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for one_pad in [false, true] {
+            let (hub, _host) = fake_with(one_pad);
+            hub.state().tape = Some(tape::Tape::replay(&path).unwrap());
+            hub.poll();
+            let state = hub.state();
+            let pads: Vec<u32> = state.slots[FALLBACK]
+                .history
+                .iter()
+                .map(|r| match &r.value {
+                    Value::Pad(p) => p.buttons,
+                    _ => unreachable!(),
+                })
+                .collect();
+            // The tap is a reading of its own between two neutral ones, so `GetNextReading` finds both edges.
+            assert!(pads.ends_with(&[A, 0]), "{pads:?}");
+            let history = &state.slots[FALLBACK].history;
+            let stamps: Vec<u64> = history.iter().map(|r| r.timestamp).collect();
+            assert!(stamps.is_sorted(), "{stamps:?}");
         }
     }
 }
