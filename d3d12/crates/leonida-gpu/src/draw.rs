@@ -2439,10 +2439,21 @@ impl State {
             crate::drops::note(Why::SkipList);
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
+        let Some(mut p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
             crate::drops::note(crate::pipeline::why_gone(self.pipeline as This));
             return false;
         };
+        // The barycentrics stage takes three vertices; a draw of triangles
+        // with adjacency goes out with the variant whose stage takes six.
+        if p.bary && self.topology_set && matches!(self.topology, TRIANGLE_LIST_ADJACENCY | TRIANGLE_STRIP_ADJACENCY) {
+            let Some(adjacency) =
+                crate::pipeline::host_pipeline_adjacency(self.pipeline as This, &self.target_formats)
+            else {
+                crate::drops::note(Why::NotMade);
+                return false;
+            };
+            p = adjacency;
+        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -2451,11 +2462,16 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
-        // The barycentrics stage takes triangles: points, lines and the
-        // topologies with adjacency do not draw through it.
-        // shortcut: such a draw is left out (a stage of each input kind would
-        // draw it; none of them has been seen).
-        if p.bary && self.topology_set && !matches!(host_topology(self.topology), 4 | 5) {
+        // The barycentrics stage takes triangles (with adjacency in its
+        // variant above): points and lines do not draw through it.
+        // shortcut: such a draw is left out (a stage that turns them into
+        // triangles would draw it; none has been seen).
+        let triangles = if p.adjacency {
+            matches!(self.topology, TRIANGLE_LIST_ADJACENCY | TRIANGLE_STRIP_ADJACENCY)
+        } else {
+            matches!(host_topology(self.topology), 4 | 5)
+        };
+        if p.bary && self.topology_set && !triangles {
             once!(topology = self.topology, "a draw with the barycentrics stage and no triangles is left out");
             crate::drops::note(Why::BindFailed);
             return false;
@@ -6960,6 +6976,8 @@ fn describe(view: Option<&View>) -> String {
 
 /// The console's own primitive topologies.
 const TRIANGLE_FAN: u32 = 6;
+const TRIANGLE_LIST_ADJACENCY: u32 = 12;
+const TRIANGLE_STRIP_ADJACENCY: u32 = 13;
 const RECTANGLES: u32 = 17;
 const LINE_LOOP: u32 = 18;
 const QUADS: u32 = 19;

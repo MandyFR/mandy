@@ -129,7 +129,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use bary_gs::{bary_gs, needs_bary_gs};
+pub use bary_gs::{bary_gs, bary_gs_adjacency, needs_bary_gs};
 pub use lower::{
     host_barycentrics, host_settings, mesh_as_compute, set_host_barycentrics, set_host_max_wave, set_host_mesh_shaders,
     set_host_rdna, take_pack_why,

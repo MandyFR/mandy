@@ -52,7 +52,15 @@ pub fn needs_bary_gs(ps: &[u8]) -> bool {
 /// The geometry shader (a DXIL container) for triangles drawn with the
 /// translated vertex shader `vs` and pixel shader `ps`.
 pub fn bary_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
-    build(vertex_outputs(vs)?, &signature(ps, FourCC::ISG1)?)
+    build(vertex_outputs(vs)?, &signature(ps, FourCC::ISG1)?, false)
+}
+
+/// [`bary_gs`] for triangle lists and strips with adjacency: the stage takes
+/// six vertices and draws the triangle at 0, 2 and 4 (the adjacent vertices
+/// are only there for a geometry shader to read, and the rasterizer draws
+/// the same triangle without one).
+pub fn bary_gs_adjacency(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    build(vertex_outputs(vs)?, &signature(ps, FourCC::ISG1)?, true)
 }
 
 /// The vertex shader's outputs with the interpolation it declares: the
@@ -213,10 +221,19 @@ pub(super) fn layout(
     })
 }
 
-fn build(vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+fn build(
+    vs_outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+    adjacency: bool,
+) -> Result<Vec<u8>, ShaderError> {
     let Layout { inputs, outputs, sources } = layout(vs_outputs, ps_inputs, 3)?;
     let mut s = Shader::new(false);
-    s.geometry = Some(Geometry { max_vertices: 3 });
+    let (input, step) = if adjacency {
+        (Geometry::TRIANGLES_ADJACENCY, 2)
+    } else {
+        (Geometry::TRIANGLES, 1)
+    };
+    s.geometry = Some(Geometry { input, max_vertices: 3 });
     s.inputs = inputs;
     s.outputs = outputs;
     let b = s.entry;
@@ -227,7 +244,7 @@ fn build(vs_outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8
     let stream = s.m.i8(0);
     for vertex in 0..3u32 {
         for (out, source) in sources.iter().enumerate() {
-            let at = |s: &mut Shader, id: usize, col: u8, k: u32| load(s, id, col, k);
+            let at = |s: &mut Shader, id: usize, col: u8, k: u32| load(s, id, col, k * step);
             let values = values(&mut s, out, source, vertex, primitive, at);
             store(&mut s, out, values);
         }
@@ -356,5 +373,41 @@ mod tests {
             super::vertex_outputs(&vs).unwrap().into_iter().map(|e| (e.name, e.comp, e.interp)).collect();
         let want = [("SV_Position", 9, 4), ("TEXCOORD", 9, 1), ("TEXCOORD", 5, 1), ("COLOR", 9, 2)];
         assert_eq!(modes, want.map(|(n, c, i)| (n.to_owned(), c, i)));
+    }
+
+    /// The adjacency stage declares triangles with adjacency (7) where the
+    /// plain one declares triangles (3), in its PSV0 and its program, and
+    /// otherwise writes the same outputs: what the pixel shader reads.
+    #[test]
+    fn the_adjacency_stage_takes_triangles_with_adjacency() {
+        use crate::dxbc::Container;
+        let outputs = [el("SV_Position", 3, 9, 0, 0, 4, 4), el("TEXCOORD", 0, 9, 1, 0, 1, 2)];
+        let osg1 = signature(&outputs, false);
+        let vs = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let vertex = super::super::vertex_index(1, 1, 0);
+        let mut v1 = el(super::super::VERTEX_INPUT, 0, 9, 3, 0, 1, 1);
+        v1.index = vertex;
+        let inputs = [
+            el("TEXCOORD", 0, 9, 1, 0, 1, 2),
+            el(super::super::BARY_INPUT, 0, 9, 2, 0, 3, 2),
+            v1,
+        ];
+        let isg1 = signature(&inputs, true);
+        let ps = crate::dxbc::build(&[(FourCC::ISG1, &isg1)]);
+        let plain = super::bary_gs(&vs, &ps).unwrap();
+        let adjacency = super::bary_gs_adjacency(&vs, &ps).unwrap();
+        let part = |gs: &[u8], cc| Container::parse(gs).unwrap().part(cc).unwrap().data.to_vec();
+        // PSV0 runtime info starts at byte 4; its first word is the input primitive.
+        assert_eq!(part(&plain, FourCC::PSV0)[4..8], 3u32.to_le_bytes());
+        assert_eq!(part(&adjacency, FourCC::PSV0)[4..8], 7u32.to_le_bytes());
+        assert_eq!(part(&plain, FourCC::OSG1), part(&adjacency, FourCC::OSG1));
+        assert_eq!(part(&plain, FourCC::ISG1), part(&adjacency, FourCC::ISG1));
+        assert_ne!(part(&plain, FourCC::DXIL), part(&adjacency, FourCC::DXIL));
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut adjacency.clone()).unwrap();
+        }
     }
 }

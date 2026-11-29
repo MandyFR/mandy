@@ -778,6 +778,18 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
     make::ready(p)
 }
 
+/// As [`host_pipeline_for`], for a draw of triangles with adjacency with a
+/// pipeline whose barycentrics stage takes triangles: the variant whose
+/// stage takes six vertices ([`make::for_adjacency`]); `None` while it is
+/// being made or if it cannot be.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_adjacency<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::for_adjacency(&pipeline(this).host, bound)
+}
+
 /// Why the title pipeline `this` has no host pipeline now, for the drop
 /// counters (`crate::drops`): on a skip list, not made yet, or refused.
 #[cfg(windows)]

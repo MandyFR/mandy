@@ -326,7 +326,9 @@ macro_rules! numbers {
 impl GraphicsState {
     /// The state as bytes.
     fn put(&self, out: &mut Vec<u8>) {
-        out.push(u8::from(self.depth_bounds));
+        // Bit 0: depth bounds; bit 1: made for triangles with adjacency
+        // (books written before it read as without).
+        out.push(u8::from(self.depth_bounds) | u8::from(self.adjacency) << 1);
         for f in [self.rasterizer.DepthBiasClamp, self.rasterizer.SlopeScaledDepthBias] {
             out.extend(f.to_le_bytes());
         }
@@ -369,7 +371,8 @@ impl GraphicsState {
     fn get(bytes: &[u8]) -> Option<GraphicsState> {
         let mut g = GraphicsState::default();
         let (&bounds, mut rest) = bytes.split_first()?;
-        g.depth_bounds = bounds != 0;
+        g.depth_bounds = bounds & 1 != 0;
+        g.adjacency = bounds & 2 != 0;
         let mut next = || {
             let (head, after) = rest.split_first_chunk::<4>()?;
             rest = after;
@@ -421,7 +424,12 @@ mod tests {
 
     #[test]
     fn a_state_comes_back_as_it_was() {
-        let mut g = GraphicsState { sample_mask: 7, depth_bounds: true, ..Default::default() };
+        let mut g = GraphicsState {
+            sample_mask: 7,
+            depth_bounds: true,
+            adjacency: true,
+            ..Default::default()
+        };
         g.rasterizer.DepthBias = -3;
         g.rasterizer.SlopeScaledDepthBias = 1.25;
         g.blend.RenderTarget[3].RenderTargetWriteMask = 5;

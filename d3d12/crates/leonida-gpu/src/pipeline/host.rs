@@ -33,6 +33,10 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(super) depth_format: DXGI_FORMAT,
     pub(super) samples: DXGI_SAMPLE_DESC,
+    /// Made for draws of triangles with adjacency: a barycentrics stage
+    /// takes six vertices (`leonida_shader::emit::bary_gs_adjacency`).
+    /// Only set on a variant made at such a draw ([`Self::with_adjacency`]).
+    pub(crate) adjacency: bool,
 }
 
 impl Default for GraphicsState {
@@ -87,6 +91,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            adjacency: false,
         }
     }
 }
@@ -319,6 +324,17 @@ impl GraphicsState {
             targets,
             depth_format: self.depth_format,
             samples: self.samples,
+            adjacency: self.adjacency,
+        }
+    }
+
+    /// The same state for draws of triangles with adjacency (in the formats
+    /// it declares): its barycentrics stage takes six vertices. Its
+    /// description differs, so it has a name of its own in the library.
+    pub(crate) fn with_adjacency(&self, formats: &TargetFormats) -> GraphicsState {
+        GraphicsState {
+            adjacency: true,
+            ..self.with_formats(formats)
         }
     }
 }
@@ -447,7 +463,7 @@ impl GraphicsState {
             self.targets,
             self.depth_format.0,
             self.samples
-        )
+        ) + if self.adjacency { " adjacency" } else { "" }
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -614,6 +630,10 @@ pub(crate) struct HostPipeline {
     /// Has the barycentrics geometry stage (`leonida_shader::emit::bary_gs`),
     /// which takes triangles: lists and strips only.
     pub(crate) bary: bool,
+    /// Its barycentrics stage takes triangles with adjacency instead
+    /// (`leonida_shader::emit::bary_gs_adjacency`): list and strip
+    /// with adjacency only.
+    pub(crate) adjacency: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -878,6 +898,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 bary: false,
+                adjacency: false,
                 state: String::new(),
                 mesh_compute: None,
             });
@@ -936,6 +957,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 bary: false,
+                adjacency: false,
                 state: String::new(),
                 mesh_compute: None,
             });
@@ -988,7 +1010,12 @@ impl HostPipeline {
                 }
             }
             if !rect_bary {
-                match leonida_shader::emit::bary_gs(vs, &ps.host.dxil) {
+                let made = if g.adjacency {
+                    leonida_shader::emit::bary_gs_adjacency(vs, &ps.host.dxil)
+                } else {
+                    leonida_shader::emit::bary_gs(vs, &ps.host.dxil)
+                };
+                match made {
                     Ok(gs) => bary_gs = Some(gs),
                     Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentrics geometry stage"),
                 }
@@ -1114,6 +1141,7 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             bary: bary_gs.is_some() || rect_bary,
+            adjacency: bary_gs.is_some() && g.adjacency,
             mesh_compute: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

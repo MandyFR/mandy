@@ -89,6 +89,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     }
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry {
+        input: Geometry::TRIANGLES,
         max_vertices: VERTICES,
     });
     s.inputs = outputs.clone();
@@ -279,6 +280,7 @@ pub fn rect_bary_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
     };
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry {
+        input: Geometry::TRIANGLES,
         max_vertices: VERTICES,
     });
     s.inputs = inputs;

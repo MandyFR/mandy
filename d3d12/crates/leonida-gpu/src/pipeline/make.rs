@@ -55,6 +55,8 @@ pub(crate) struct Pending {
     /// without a graphics state), and the same shaders and state for other
     /// formats bound at a draw ([`for_formats`]): a chain, one link per set.
     pub(crate) formats: TargetFormats,
+    /// Made for draws of triangles with adjacency ([`for_adjacency`]).
+    adjacency: bool,
     variant: OnceLock<Arc<Pending>>,
 }
 
@@ -169,6 +171,7 @@ impl Pending {
             scene_input,
             left_out,
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
+            adjacency: graphics.as_ref().is_some_and(|g| g.adjacency),
             variant: OnceLock::new(),
             shaders,
             graphics,
@@ -334,28 +337,60 @@ fn variants_on() -> bool {
 #[cold]
 pub(crate) fn for_formats<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
     match p.graphics.as_deref() {
-        Some(g) if variants_on() => ready(variant(p, g, &super::host::formats_for(&p.formats, bound))),
+        Some(g) if variants_on() => ready(variant(p, g, &super::host::formats_for(&p.formats, bound), false)),
         _ => ready(p),
     }
 }
 
-/// The pipeline of `p`'s shaders and state `g` for the formats `bound`:
-/// found in the chain from `p`, or added to it (logged once per set).
-fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) -> &'a Arc<Pending> {
+/// The host pipeline for a draw of triangles with adjacency with `p`, whose
+/// barycentrics stage takes triangles ([`HostPipeline::bary`]): that of the
+/// same shaders and state with a stage that takes six vertices, made at the
+/// first such draw (a title draws few, so not every barycentrics pipeline
+/// is made twice), in the formats a draw into `bound` takes.
+#[cold]
+pub(crate) fn for_adjacency<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    let g = p.graphics.as_deref()?;
+    let formats = if variants_on() && super::host::formats_differ(&p.formats, bound) {
+        super::host::formats_for(&p.formats, bound)
+    } else {
+        p.formats
+    };
+    let v = variant(p, g, &formats, true);
+    if !v.adjacency {
+        return None;
+    }
+    ready(v)
+}
+
+/// The pipeline of `p`'s shaders and state `g` for the formats `bound`, for
+/// draws of triangles with adjacency or not: found in the chain from `p`,
+/// or added to it (logged once per set).
+fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats, adjacency: bool) -> &'a Arc<Pending> {
     let mut at = p;
     for _ in 0..64 {
         let next = at.variant.get_or_init(|| {
             let so_far = VARIANTS.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::info!(
-                pipeline = %hashes(p),
-                declared = ?p.formats,
-                bound = ?bound,
-                so_far,
-                "a pipeline is made again for the render target formats bound at its draw (LEONIDA_TARGET_VARIANTS=0: the draw goes out with the title's pipeline)"
-            );
-            Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(g.with_formats(bound)))))
+            let state = if adjacency {
+                tracing::info!(
+                    pipeline = %hashes(p),
+                    bound = ?bound,
+                    so_far,
+                    "a pipeline is made again for triangles with adjacency (its barycentrics stage takes six vertices)"
+                );
+                g.with_adjacency(bound)
+            } else {
+                tracing::info!(
+                    pipeline = %hashes(p),
+                    declared = ?p.formats,
+                    bound = ?bound,
+                    so_far,
+                    "a pipeline is made again for the render target formats bound at its draw (LEONIDA_TARGET_VARIANTS=0: the draw goes out with the title's pipeline)"
+                );
+                g.with_formats(bound)
+            };
+            Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(state))))
         });
-        if next.formats == *bound {
+        if next.formats == *bound && next.adjacency == adjacency {
             return next;
         }
         at = next;

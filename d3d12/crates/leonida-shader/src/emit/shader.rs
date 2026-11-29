@@ -300,11 +300,20 @@ impl MeshOut {
     }
 }
 
-/// What a geometry shader declares: triangles in, triangle strips out on
-/// stream 0, one instance.
+/// What a geometry shader declares: triangles (with or without adjacency)
+/// in, triangle strips out on stream 0, one instance.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Geometry {
+    /// DXIL input primitive: 3 triangles, 7 triangles with adjacency.
+    pub input: u32,
     pub max_vertices: u32,
+}
+
+impl Geometry {
+    /// Triangles in.
+    pub const TRIANGLES: u32 = 3;
+    /// Triangles with adjacency in: six vertices, the triangle's at 0, 2, 4.
+    pub const TRIANGLES_ADJACENCY: u32 = 7;
 }
 
 /// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
@@ -1005,10 +1014,10 @@ impl Shader {
             props.push(self.m.md_value(f));
         }
         if let Some(g) = self.geometry {
-            // Input primitive (3: triangles), maximum vertices, stream
-            // mask, output topology (5: triangle strips), instances.
+            // Input primitive, maximum vertices, stream mask, output
+            // topology (5: triangle strips), instances.
             props.push(i32c(&mut self, 1));
-            let state = [3, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
+            let state = [g.input, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
             props.push(self.m.md_node(state.to_vec()));
         }
         if let Some(threads) = self.threads {
@@ -1133,7 +1142,7 @@ impl Shader {
             outputs: &self.outputs,
             prims: &self.prims,
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
-            geometry: self.geometry.map(|g| g.max_vertices),
+            geometry: self.geometry.map(|g| (g.input, g.max_vertices)),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
             wave_size: self.wave_size,
