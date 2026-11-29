@@ -181,7 +181,7 @@ impl TableGroup {
 }
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 enum Root {
     #[default]
     None,
@@ -535,6 +535,49 @@ unsafe impl Send for BakeList {}
 /// upload-only host command list.
 static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(None);
 
+/// Leonida: bake upload lists sent ahead ([`bake_ahead`]) and not known to have run yet, with the
+/// number of their submission.
+static BAKE_FLYING: std::sync::Mutex<Vec<(BakeList, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a decoration bake's uploads are sent ahead as a flight of their own (`Host::execute_gated`),
+/// their slots shown by the gate's thread once the card has run them, and the list with the bake's
+/// draw sent behind a gate in the card's queue that opens then, instead of settling everything in
+/// the air, waiting for the uploads and showing the slots then (`LEONIDA_BAKE_AHEAD=1`, or by turns
+/// with `LEONIDA_AB`; off by default). Either way no list sees a slot's new view before its upload
+/// has run, and the bake's draw sees it. On a tour (2026-11-29) the synchronous form was the one
+/// submission waited for in play ("lists run synchronously"): 0.2 a frame, 20 to 60 ms each, 3.5 to
+/// 12.4 ms a frame of a list thread's time. With the gate right behind the uploads (the first form
+/// of this) the card waited 2.2 to 3.4 ms at each while the slots were shown, and in turns of 4 s
+/// moving (33 pairs) the frame was the same: median +0.9 +-1.6 ms (the median pair -0.4). In front of
+/// the bake's list, as now, no submission made the card wait at it, and the frame was still the same
+/// (33 pairs: +2.0 +-1.8 ms, the median pair +0.2), with no fault in 546 frames of a recorded tour:
+/// the list threads' waits do not reach the frame here, so it stays off.
+fn bake_ahead() -> bool {
+    const SWITCH: &str = "LEONIDA_BAKE_AHEAD";
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(SWITCH) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on(SWITCH))
+}
+
+/// Leonida: the bake's upload list just sent ahead as submission `number` ([`bake_ahead`]) waits in
+/// [`BAKE_FLYING`] until the card has run it; the slot takes one there that it has run (reset), or
+/// none, and a new one is made at the next bake.
+fn bake_flown(slot: &mut Option<BakeList>, number: u64) {
+    let mut flying = BAKE_FLYING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = slot.take() {
+        flying.push((list, number));
+    }
+    let finished = crate::host::finished_submission();
+    if let Some(i) = flying.iter().position(|&(_, n)| n <= finished) {
+        let (list, _) = flying.swap_remove(i);
+        list.0.reset();
+        *slot = Some(list);
+    }
+}
+
 /// Pending descriptor publications for a synchronous bake upload pass: slots
 /// stay on `neutral()` (or their previous compatible view) until the dedicated
 /// upload list has finished executing on the host GPU.
@@ -542,6 +585,12 @@ struct BakeSync {
     publish: Vec<(u32, u64, u64)>,
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
+
+/// Leonida: a bake's [`BakeSync::keep`], let go on the gate's thread once its slots are shown
+/// ([`bake_ahead`]).
+struct BakeKept(#[allow(dead_code)] Vec<std::sync::Arc<crate::resource::HostTexture>>);
+// SAFETY: reference-counted host textures (D3D12 objects, free-threaded), only dropped there.
+unsafe impl Send for BakeKept {}
 
 /// The pixel shaders of the title's decoration bake (the title:
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
@@ -1001,6 +1050,10 @@ fn wait_needed(waited: bool, merge: bool) -> bool {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// The pixels of each 2x2 quad the title's sample mask keeps (`OMSetSampleMaskX`,
+    /// [`State::set_sample_mask`]), when it leaves some out: draws then take their pipeline's
+    /// masked twin (`crate::pipeline::host_pipeline_masked`). `None`: every pixel.
+    pixel_mask: Option<u32>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1089,6 +1142,108 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// The title's calls on this list since its reset, those of them that set a root argument,
+    /// and what its last indirect execution had: what a next one could be merged with
+    /// ([`indirect_runs_line`]).
+    #[cfg(feature = "diagnostics")]
+    calls: u64,
+    #[cfg(feature = "diagnostics")]
+    root_calls: u64,
+    #[cfg(feature = "diagnostics")]
+    last_indirect: Option<LastIndirect>,
+}
+
+/// A buffer of 256 zeros on the card, for the empty indirect executions of `LEONIDA_EXP_EMPTY_INDIRECT`
+/// ([`State::execute_indirect`]).
+#[cfg(feature = "diagnostics")]
+struct Empty(ID3D12Resource);
+
+// SAFETY: D3D12 objects are free-threaded.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for Empty {}
+// SAFETY: as above.
+#[cfg(feature = "diagnostics")]
+unsafe impl Sync for Empty {}
+
+/// [`Empty`], made the first time (committed memory of the default heap starts zeroed).
+#[cfg(feature = "diagnostics")]
+fn empty_record() -> Option<&'static Empty> {
+    static EMPTY: std::sync::OnceLock<Option<Empty>> = std::sync::OnceLock::new();
+    EMPTY
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a buffer.
+            let done = unsafe {
+                host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            };
+            tracing::info!(made = done.is_ok(), "empty indirect records for LEONIDA_EXP_EMPTY_INDIRECT");
+            done.ok()?;
+            made.map(Empty)
+        })
+        .as_ref()
+}
+
+/// An indirect execution's place in its list's calls and what it ran with ([`State::note_indirect_run`]).
+#[cfg(feature = "diagnostics")]
+struct LastIndirect {
+    calls: u64,
+    root_calls: u64,
+    pipeline: usize,
+    kind: u32,
+    stride: u32,
+    roots: Vec<Root>,
+}
+
+/// Since the last frame-rate line, the title's indirect executions: all of them; after one with
+/// the same pipeline, kind and record stride on the same list with no other call of the title's
+/// between; with only root argument sets between that left every root argument as it was; that
+/// changed one; that changed more; with other calls between; after one with another pipeline,
+/// kind or stride; the first of their list; those of at most one record; those with a count in
+/// a buffer. How many could run as fewer, longer executions (diagnostics).
+/// (Then, of the root arguments that changed between two executions of one pipeline: tables,
+/// views, constants, others.)
+#[cfg(feature = "diagnostics")]
+static INDIRECT_RUNS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// `LEONIDA_INDIRECT_RUNS=1` (diagnostics; off): [`INDIRECT_RUNS`] counted, which copies every indirect
+/// execution's root arguments. Standing at the test save on 2026-11-29 (RTX 4060 Ti, 1080 lines): about
+/// 13,000 executions a frame, every one of at most one record with no count in a buffer, none after one
+/// of its pipeline with nothing between; between two of one pipeline the title sets 1.7 tables, 0.9
+/// views and 0.9 constants on average. An empty execution after each of the mesh ones
+/// (`LEONIDA_EXP_EMPTY_INDIRECT`, on and off by turns of 3 s, 57 phases) cost +0.67 +-0.77 ms a frame:
+/// the executions themselves cost the card next to nothing, so merging them would not pay.
+#[cfg(feature = "diagnostics")]
+fn indirect_runs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_INDIRECT_RUNS"))
+}
+
+/// For the frame-rate line: the title's indirect executions by what came between them ([`INDIRECT_RUNS`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn indirect_runs_line(frames: f64) {
+    let n: [f64; 14] = std::array::from_fn(|i| INDIRECT_RUNS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if n[0] > 0.0 {
+        tracing::info!(
+            "the title's indirect executions per frame: {:.0}; after one of the same pipeline and signature on their list: {:.0} with no \
+             call between, {:.0} with only root argument sets between that left them as they were, {:.0} that changed one root \
+             argument, {:.0} that changed more, {:.0} with other calls between; {:.0} after another pipeline or signature, {:.0} \
+             first of their list; {:.0} of at most one record, {:.0} with a count in a buffer; root arguments changed between \
+             two of one pipeline: {:.0} tables, {:.0} views, {:.0} constants, {:.0} other",
+            n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11], n[12], n[13]
+        );
+    }
 }
 
 impl Drop for State {
@@ -1140,7 +1295,20 @@ fn scissor_test() -> bool {
 /// is issued), 2 for `scissor` (each runs its shaders but rasterises one
 /// pixel), 0 otherwise. It tells a card hung by a mesh shader from one hung
 /// by what the shader's triangles cover.
+///
+/// Also by turns, as timing experiments (`LEONIDA_AB` switches): `LEONIDA_EXP_MESH_SKIP` (what the
+/// mesh draws cost the card in all) and `LEONIDA_EXP_MESH_ONE_PIXEL` (what is left of it without
+/// their pixels: the mesh programs' own share).
 fn mesh_test() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    {
+        if crate::ab::pick("LEONIDA_EXP_MESH_SKIP") == Some(true) {
+            return 1;
+        }
+        if crate::ab::pick("LEONIDA_EXP_MESH_ONE_PIXEL") == Some(true) {
+            return 2;
+        }
+    }
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LEONIDA_MESH_TEST").as_deref() {
         Ok("skip") => 1,
@@ -1684,6 +1852,64 @@ fn recheck_every() -> u64 {
     })
 }
 
+/// The look count of a slot a look found changed with nothing told of it
+/// ([`painted_every`]): looked at again every so many frames for good, not by
+/// [`RECHECK_FRAMES`].
+const PAINTED: u8 = u8::MAX;
+
+/// How many frames apart a texture picked by index is looked at once a look
+/// found it changed with nothing to tell of it (`LEONIDA_PAINTED_EVERY=<frames>`,
+/// 8 unless said, at most 120; 0: as before, by [`RECHECK_FRAMES`] and then
+/// [`recheck_every`]).
+///
+/// Such a texture is one the title paints through another view of its pages
+/// (all of 191 in a run on an RTX 3080 Ti had blocks shown elsewhere): changed
+/// again and again 13 to 53 frames after its upload, the schedule's looks,
+/// and between looks shown as it was up to 40 frames before. Here the look
+/// after a change comes in the next frame ([`recheck_soon`]), and then the
+/// schedule began again: 4, 12, 40 frames on. A look reads 48 KiB. After
+/// trustno1-coder/VIctory-NVIDIA cbf5d68d and 76db3ec3 (Chris James, GPL-3.0,
+/// as this), where it is off unless given a number of frames.
+fn painted_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("LEONIDA_PAINTED_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).min(120)
+    })
+}
+
+/// The memory (start addresses) of textures a look found painted, with
+/// [`painted_every`]: one uploaded there again starts at that pace, under
+/// whatever slot, and not by [`RECHECK_FRAMES`] (the mark was a slot's, and a
+/// slot written again lost it: such textures were found changed for the first
+/// time 56 and 176 frames after their upload there). At most
+/// [`PAINTED_AT_MOST`] addresses; memory used again for another texture costs
+/// that one a look every few frames.
+static PAINTED_AT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+const PAINTED_AT_MOST: usize = 4096;
+
+/// `at` holds a texture a look found painted ([`PAINTED_AT`]).
+fn painted_at(at: u64) {
+    let mut set = PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() >= PAINTED_AT_MOST {
+        set.clear();
+    }
+    set.insert(at);
+}
+
+/// The wait and look count of an upload's first look: at [`painted_every`]'s
+/// pace for memory found painted before ([`PAINTED_AT`]), else as given.
+fn first_look(at: u64, wait: u64, looks: u8) -> (u64, u8) {
+    if painted_every() > 0
+        && PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&at))
+    {
+        (wait.min(painted_every()), PAINTED)
+    } else {
+        (wait, looks)
+    }
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -2002,6 +2228,40 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // A graphics pipeline set brings its own sample mask back (the console's sample mask of
+        // `OMSetSampleMaskX` lasts until the next graphics pipeline; the title sets it again after
+        // the pipeline where it wants one). Kept across it, draws of the next pipelines lost a
+        // quarter to three quarters of their pixels in a quad pattern. A compute pipeline set
+        // leaves it.
+        if self.pixel_mask.is_some() && crate::pipeline::is_graphics(pipeline) {
+            self.pixel_mask = None;
+        }
+    }
+
+    /// `OMSetSampleMaskX(mask)`: the mask the later draws are made under, as the pixels of each
+    /// quad it keeps (`leonida_shader::emit::quad_pixels`; a list's reset keeps every pixel).
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.pixel_mask = leonida_shader::emit::quad_pixels(mask);
+    }
+
+    /// The host pipeline for a graphics draw: the one for the bound formats
+    /// (`crate::pipeline::host_pipeline_for`), or under a sample mask that leaves pixels out its
+    /// masked twin once that is made (the title's pipeline draws every pixel meanwhile).
+    fn graphics_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        let p = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)?;
+        if self.pixel_mask.is_none() {
+            return Some(p);
+        }
+        match crate::pipeline::host_pipeline_masked(self.pipeline as This, &self.target_formats) {
+            Some(masked) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!("a draw under a sample mask is drawn with a pixel shader that discards the pixels the mask leaves out (LEONIDA_SAMPLE_MASK=0: every pixel)")
+                });
+                Some(masked)
+            }
+            None => Some(p),
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -2022,15 +2282,33 @@ impl State {
         }
     }
 
+    /// A call of the title's on this list ([`indirect_runs_line`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn tick(&mut self) {
+        self.calls += 1;
+    }
+
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.root_calls += 1;
+        }
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.root_calls += 1;
+        }
         set(self.roots(compute), slot, Root::View(address));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.root_calls += 1;
+        }
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -2148,11 +2426,11 @@ impl State {
                 // SAFETY: live host resources.
                 let (m, d) = unsafe { (motion.GetDesc(), depth.GetDesc()) };
                 if (m.Width, m.Height) == (d.Width, d.Height) {
-                    crate::fg::gbuffer(self.depth as u64, titles[i] as u64, [m.Width as u32, m.Height]);
+                    crate::fg::gbuffer(list, self.depth as u64, titles[i] as u64, [m.Width as u32, m.Height]);
                 }
             }
         }
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let now =(keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("LEONIDA_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now)
@@ -2309,6 +2587,10 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        // The pixels of each quad a masked pixel shader keeps (all four without a mask).
+        if kind == leonida_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask.unwrap_or(0xf);
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == leonida_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2439,12 +2721,14 @@ impl State {
             crate::drops::note(Why::SkipList);
             return false;
         }
-        let Some(mut p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
+        let Some(mut p) = self.graphics_pipeline() else {
             crate::drops::note(crate::pipeline::why_gone(self.pipeline as This));
             return false;
         };
         // The barycentrics stage takes three vertices; a draw of triangles
-        // with adjacency goes out with the variant whose stage takes six.
+        // with adjacency goes out with the variant whose stage takes six
+        // (under a sample mask that variant draws every pixel, as the title's
+        // pipeline does while its masked twin is made).
         if p.bary && self.topology_set && matches!(self.topology, TRIANGLE_LIST_ADJACENCY | TRIANGLE_STRIP_ADJACENCY) {
             let Some(adjacency) =
                 crate::pipeline::host_pipeline_adjacency(self.pipeline as This, &self.target_formats)
@@ -3363,6 +3647,9 @@ impl State {
                 }
             }
             let exact = bake_exact();
+            // (With the uploads sent ahead: the number of their submission, once the list is let
+            // go of the slot below.)
+            let mut flown = None;
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
@@ -3395,7 +3682,35 @@ impl State {
                     PASS_BUDGET.set(None);
                 }
                 crate::texture::BAKING.set(false);
-                if bake_list.has_recorded_work() {
+                let recorded = bake_list.has_recorded_work();
+                if bake_ahead() && (recorded || !sync.publish.is_empty()) {
+                    if recorded {
+                        bake_list.close();
+                    }
+                    // Shown by the gate's thread, the heap looked up again there (it may be gone).
+                    let at = std::ptr::from_ref(heap) as usize;
+                    let BakeSync { publish, keep } =
+                        std::mem::replace(&mut sync, BakeSync { publish: Vec::new(), keep: Vec::new() });
+                    let keep = BakeKept(keep);
+                    let show = move || {
+                        crate::descriptor::with_heap(at, |heap| {
+                            if let Some(host) = heap.host() {
+                                for (index, handle, key) in publish {
+                                    let _ = host.publish_uploaded_slot(index, handle, key);
+                                }
+                            }
+                        });
+                        drop(keep);
+                    };
+                    let (number, _) = gpu.execute_gated(recorded.then_some(bake_list), Box::new(show));
+                    if recorded {
+                        if number == 0 {
+                            bake_list.reset();
+                        } else {
+                            flown = Some(number);
+                        }
+                    }
+                } else if recorded {
                     bake_list.close();
                     gpu.execute_sync_internal(bake_list);
                     bake_list.reset();
@@ -3411,6 +3726,12 @@ impl State {
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
+                if let Some(number) = flown {
+                    bake_flown(&mut bake_slot, number);
+                }
+                // The bake's draw picks by index what this pass, or one on another thread, uploaded:
+                // its list waits behind a gate not opened yet (none in the synchronous form).
+                list.wait_gate(crate::host::gate_pending());
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return;
             }
@@ -3742,6 +4063,8 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
+            // The look count the upload's first look starts from ([`PAINTED`]).
+            let mut looks_next = 0;
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 let now = crate::texture::fingerprint(at, len);
                 // Leonida: a change the look's three windows did not see
@@ -3762,9 +4085,15 @@ impl State {
                 }
                 if now == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match (RECHECK_FRAMES.get(usize::from(looks) + 1), recheck_every()) {
-                        (Some(wait), _) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                    // A texture found painted keeps its pace for good ([`painted_every`]).
+                    let next = if looks == PAINTED && painted_every() > 0 {
+                        Some((painted_every(), PAINTED))
+                    } else {
+                        RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
+                    };
+                    match (next, recheck_every()) {
+                        (Some((wait, looks)), _) => {
+                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
                         }
                         // Past the schedule: on a slow beat for as long as
                         // the slot shows this texture (`recheck_every`).
@@ -3792,6 +4121,13 @@ impl State {
                 }
                 if recheck_soon() {
                     again_in = 1;
+                }
+                // Painted through another view: looked at on a steady beat from now on, at that
+                // memory under any slot ([`painted_every`]; the next look still comes at once).
+                if painted_every() > 0 {
+                    looks_next = PAINTED;
+                    again_in = again_in.min(painted_every());
+                    painted_at(at);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
@@ -4006,7 +4342,8 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        let (wait, looks) = first_look(at, again_in, looks_next);
+                        host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
                 }
@@ -4137,7 +4474,8 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    let (wait, looks) = first_look(at, again_in, looks_next);
+                    host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
             }
@@ -4310,6 +4648,10 @@ impl State {
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
         {
+            if matches!(role, crate::ambient::Role::Reflect | crate::ambient::Role::Alpha) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!(?role, "a stand-in's program is dispatched directly"));
+            }
             let recorded = self.ambient(list, p, role);
             // Its passes set a compute root signature and pipeline of their own.
             self.cache.side_changed(true);
@@ -4323,7 +4665,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, TRUE_DEPTH, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, TRUE_DEPTH, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4364,6 +4706,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Reflect => REFLECTIONS,
+            Role::Alpha => ALPHA,
         };
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
@@ -4423,12 +4766,12 @@ impl State {
                 }
                 Some(depth)
             }
-            Role::Radiance | Role::Air | Role::Reflect => None,
+            Role::Radiance | Role::Air | Role::Reflect | Role::Alpha => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
@@ -4684,7 +5027,7 @@ impl State {
     /// `x * max_primitives * 3` vertices through its pass-through vertex
     /// shader. The buffer starts and ends each use in the common state, so
     /// every list finds it there.
-    fn mesh_as_compute(&mut self, list: &HostList, x: u32, p: &crate::pipeline::host::HostPipeline) -> bool {
+    fn mesh_as_compute(&mut self, list: &HostList, x: u32, p: &crate::pipeline::host::HostPipeline, mode: u8) -> bool {
         let Some(mc) = p.mesh_compute.as_deref() else {
             return false;
         };
@@ -4714,13 +5057,13 @@ impl State {
                 self.host_pipeline = 0;
                 let drawn = self.prepare_for(list, false, true);
                 if drawn {
-                    self.mesh_scissor(list, true);
+                    self.mesh_scissor(list, true, mode);
                 }
                 drawn
             })
         };
         if drawn {
-            self.mesh_scissor(list, false);
+            self.mesh_scissor(list, false, mode);
         }
         list.keep(&buffer);
         drawn
@@ -4759,6 +5102,7 @@ impl State {
         p: &crate::pipeline::host::HostPipeline,
         (arguments, at, stride): (&ID3D12Resource, u64, u32),
         count: Option<(&ID3D12Resource, u64)>,
+        mode: u8,
     ) -> bool {
         let Some(mc) = p.mesh_compute.as_deref() else {
             return false;
@@ -4783,7 +5127,7 @@ impl State {
                 self.host_pipeline = 0;
                 let drawn = self.prepare_for(list, false, true);
                 if drawn {
-                    self.mesh_scissor(list, true);
+                    self.mesh_scissor(list, true, mode);
                 }
                 drawn
             })
@@ -4793,16 +5137,18 @@ impl State {
             return false;
         };
         if drawn {
-            self.mesh_scissor(list, false);
+            self.mesh_scissor(list, false, mode);
         }
         list.keep(&buffer);
         drawn
     }
 
     /// A mesh draw under `LEONIDA_MESH_TEST=scissor` rasterises one pixel:
-    /// the scissors before it (`on`), the title's after it.
-    fn mesh_scissor(&self, list: &HostList, on: bool) {
-        if mesh_test() != 2 {
+    /// the scissors before it (`on`), the title's after it. `mode`: [`mesh_test`] as it was
+    /// for the draw (taken once, so that the title's scissors come back whatever a switch by
+    /// turns did in between).
+    fn mesh_scissor(&self, list: &HostList, on: bool, mode: u8) {
+        if mode != 2 {
             return;
         }
         if on {
@@ -4820,7 +5166,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         // (A test of the mesh programs leaves some out on purpose.)
-        let held = mesh_test() == 1 || !mesh_kept(self.pipeline);
+        let mode = mesh_test();
+        let held = mode == 1 || !mesh_kept(self.pipeline);
         if held {
             crate::drops::begin();
             crate::drops::note(Why::SkipList);
@@ -4829,7 +5176,7 @@ impl State {
         let fallback = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
             .filter(|p| p.mesh_compute.is_some());
         if let Some(p) = fallback {
-            let ran = !held && self.mesh_as_compute(list, x, p);
+            let ran = !held && self.mesh_as_compute(list, x, p, mode);
             if ran {
                 self.drew_mesh_as_compute(p);
                 DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4845,7 +5192,7 @@ impl State {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    self.mesh_scissor(list, true);
+                    self.mesh_scissor(list, true, mode);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
@@ -4858,7 +5205,7 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
-                    self.mesh_scissor(list, false);
+                    self.mesh_scissor(list, false, mode);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -5372,6 +5719,9 @@ impl State {
                     }
                 }
             }
+            // The table's descriptor copies noted by `make_listed`, in one call
+            // (`LEONIDA_BATCH_DESCRIPTORS`): before anything else can make these slots.
+            crate::descriptor::host::flush_listed();
             made.push((slot, first * 32));
         }
         made
@@ -5454,6 +5804,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::fg::hudless_wanted() {
+            self.before_presented_target(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -5482,6 +5835,28 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Leonida: while frame generation makes frames (`crate::fg::hudless_wanted`), before a draw into
+    /// one colour target and no depth: the draw is told to `crate::fg::before_target_draw`, which copies
+    /// the picture without the interface in front of the title's interface composite when the target is
+    /// a texture the title presents. `triangle`: one triangle, one instance (the composite's shape).
+    /// Only a copy and its barrier are recorded; the draw's preparation makes the target a render
+    /// target again. From trustno1-coder/VIctory-NVIDIA's `before_shown_target` (GPL-3.0-or-later).
+    fn before_presented_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::fg::before_target_draw(list, target as This, p, triangle);
     }
 
     /// Whether the bound pipeline completes rectangles itself, in the
@@ -5572,6 +5947,10 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
             crate::drops::begin();
+        }
+        // (Never the interface composite, which is not indexed: only counted when into a presented texture.)
+        if crate::fg::hudless_wanted() {
+            self.before_presented_target(list, false);
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
@@ -5814,6 +6193,62 @@ impl State {
         Some((scratch, at))
     }
 
+    /// What came between this indirect execution and the one before it on the list
+    /// ([`INDIRECT_RUNS`]): whether the two could run as one.
+    #[cfg(feature = "diagnostics")]
+    fn note_indirect_run(&mut self, kind: u32, stride: u32, max: u32, counted: bool) {
+        const DISPATCH: u32 = 2;
+        let roots = if kind == DISPATCH { &self.compute } else { &self.graphics };
+        let class = match &self.last_indirect {
+            Some(l) if l.pipeline == self.pipeline && l.kind == kind && l.stride == stride => {
+                // (This call is counted already: `tick` comes first.)
+                let between = self.calls.saturating_sub(l.calls + 1);
+                let root_sets = self.root_calls - l.root_calls;
+                if between == 0 {
+                    1
+                } else if between == root_sets {
+                    let n = roots.len().max(l.roots.len());
+                    let mut changed = 0;
+                    for i in (0..n).filter(|&i| roots.get(i) != l.roots.get(i)) {
+                        changed += 1;
+                        let at = match roots.get(i) {
+                            Some(Root::Table(_)) => 10,
+                            Some(Root::View(_)) => 11,
+                            Some(Root::Constants(_)) => 12,
+                            _ => 13,
+                        };
+                        INDIRECT_RUNS[at].fetch_add(1, Ordering::Relaxed);
+                    }
+                    match changed {
+                        0 => 2,
+                        1 => 3,
+                        _ => 4,
+                    }
+                } else {
+                    5
+                }
+            }
+            Some(_) => 6,
+            None => 7,
+        };
+        INDIRECT_RUNS[0].fetch_add(1, Ordering::Relaxed);
+        INDIRECT_RUNS[class].fetch_add(1, Ordering::Relaxed);
+        if max <= 1 {
+            INDIRECT_RUNS[8].fetch_add(1, Ordering::Relaxed);
+        }
+        if counted {
+            INDIRECT_RUNS[9].fetch_add(1, Ordering::Relaxed);
+        }
+        self.last_indirect = Some(LastIndirect {
+            calls: self.calls,
+            root_calls: self.root_calls,
+            pipeline: self.pipeline,
+            kind,
+            stride,
+            roots: roots.clone(),
+        });
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -5830,6 +6265,10 @@ impl State {
         // Why it does not run, if it does not: counted by the caller
         // (`crate::drops`, the row of indirect executions).
         crate::drops::begin();
+        #[cfg(feature = "diagnostics")]
+        if indirect_runs_on() {
+            self.note_indirect_run(kind, stride, max, count.is_some());
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5935,7 +6374,8 @@ impl State {
             why("no host signature");
             return false;
         }
-        if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
+        let mode = if kind == MESH { mesh_test() } else { 0 };
+        if kind == MESH && (mode == 1 || !mesh_kept(self.pipeline)) {
             crate::drops::note(Why::SkipList);
             why("mesh draws are switched off (LEONIDA_MESH_TEST=skip)");
             return false;
@@ -6043,7 +6483,7 @@ impl State {
         };
         if as_compute {
             let counted = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-            let ran = self.mesh_indirect_as_compute(list, p, (&bounded, at, stride), counted);
+            let ran = self.mesh_indirect_as_compute(list, p, (&bounded, at, stride), counted, mode);
             if ran {
                 self.drew_mesh_as_compute(p);
                 DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6076,7 +6516,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
-            self.mesh_scissor(list, true);
+            self.mesh_scissor(list, true, mode);
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
@@ -6090,8 +6530,20 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        // Timing experiment (`LEONIDA_AB` switch `LEONIDA_EXP_EMPTY_INDIRECT`): after each of the title's
+        // mesh executions one more of the same signature, whose record launches nothing (a buffer of
+        // zeros): what an indirect execution costs the card by itself, its work aside.
+        #[cfg(feature = "diagnostics")]
+        if kind == MESH
+            && crate::ab::pick("LEONIDA_EXP_EMPTY_INDIRECT") == Some(true)
+            && let Some(zero) = empty_record()
+        {
+            // SAFETY: an open list with everything set; a buffer of zeros larger than any record, kept
+            // for good, read through implicit promotion from the common state.
+            unsafe { list.list.ExecuteIndirect(&signature, 1, &zero.0, 0, None::<&ID3D12Resource>, 0) };
+        }
         if kind == MESH {
-            self.mesh_scissor(list, false);
+            self.mesh_scissor(list, false, mode);
         }
         if let Some(pack) = pack {
             // The records set three words of its user data.
@@ -6100,6 +6552,26 @@ impl State {
         }
         if kind == DISPATCH {
             self.dispatched(p);
+            // The reflections' guard after an indirect dispatch too: the title runs the
+            // reflections' history (`CS_UpdateHistory`) so, and with the guard hooked on
+            // direct dispatches alone it never ran (no line of it in any log), whatever
+            // `LEONIDA_REFLECT_MOST` said: the sky every missed ray holds stayed on eyes
+            // and glossy floors. The other roles keep to their direct dispatches.
+            if let Some(role @ (crate::ambient::Role::Reflect | crate::ambient::Role::Alpha)) =
+                p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on()
+            {
+                // (The bound of the transparent surfaces' light, `Role::Alpha`, follows its
+                // program here too, as KyleS98/VIctory-Neo a6e85c6 has it.)
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!(?role, "a stand-in's program is dispatched indirectly: the pass follows it there"));
+                let recorded = self.ambient(list, p, role);
+                self.cache.side_changed(true);
+                if recorded {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+            }
         } else {
             self.drew(Some(p));
         }
@@ -6386,6 +6858,39 @@ mod pack_tests {
         assert_eq!(pack_grid([240, 135, 1], 2), ([16_200, 1, 1], [240, 135, 32_400]));
         assert_eq!(pack_grid([3, 1, 1], 4), ([1, 1, 1], [3, 1, 3]));
         assert_eq!(pack_grid([0, 1, 1], 4), ([0, 1, 1], [0, 1, 0]));
+    }
+}
+
+#[cfg(test)]
+mod sample_mask_tests {
+    use super::*;
+
+    /// `OMSetSampleMaskX`: the pixels of each quad the title's mask keeps reach the masked pixel
+    /// shader's dword (`USER_PIXEL_MASK`) by their sample 0 bits; a mask that keeps every pixel's
+    /// sample 0, and a list's reset, keep all four (draws then take the title's pipeline).
+    #[test]
+    fn the_sample_mask_reaches_the_masked_pixel_shader() {
+        let word = |s: &State| s.host_word(false, leonida_shader::emit::USER_PIXEL_MASK, 0, 0, None);
+        let mut s = State::default();
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        // The fade's complementary pairs.
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b0110), 0b0110));
+        s.set_sample_mask(0xffff_0000_0000_ffff);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b1001), 0b1001));
+        s.set_sample_mask(0x0000_0000_0000_ffff);
+        assert_eq!(word(&s), 0b0001);
+        s.set_sample_mask(0);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0), 0));
+        // Every pixel's sample 0: no mask for the host.
+        s.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.set_sample_mask(u64::MAX);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.reset(std::ptr::null());
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
     }
 }
 
