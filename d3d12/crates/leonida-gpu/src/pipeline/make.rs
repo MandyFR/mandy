@@ -410,7 +410,7 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats, ad
 pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
     match p.graphics.as_deref() {
         Some(g) if variants_on() && p.formats != *bound && super::host::formats_differ(&p.formats, bound) => {
-            made_or_start(variant(p, g, &super::host::formats_for(&p.formats, bound)))
+            made_or_start(variant(p, g, &super::host::formats_for(&p.formats, bound), false))
         }
         _ => made_or_start(p),
     }
