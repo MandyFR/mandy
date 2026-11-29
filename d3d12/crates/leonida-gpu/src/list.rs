@@ -341,10 +341,44 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
+    keep_idle(
+        lists.into_iter().map(|Detached { host, _uploads, _state }| {
+            // The descriptor slots and the upload memory its commands named.
+            drop(_state);
+            drop(_uploads);
+            host
+        }),
+        ran,
+    );
+}
+
+/// [`recycle`] for lists sent ahead whose flight has landed (`crate::host::land`): what their commands named
+/// (descriptor slots, upload memory, the host textures and refreshes they held) waits `crate::host::retire`'s lag,
+/// and the lists go back to the pool at once. After kyokyotosh/VIctory-6700XT f173347 (GPL-3.0), via
+/// PastiiJay/klbf-lab #127.
+///
+/// Held in the line of landed flights for that lag instead, 64 flights of lists (some 700 at the first world load)
+/// kept their allocators' command memory, and lists for new recordings were made meanwhile: on an RX 6700 XT in a
+/// 32 GB PC the driver's 2 GB aperture segment for that memory ran full and the device was removed (0x887A0007,
+/// nothing in the air; VIctory-6700XT `FINDINGS-6700XT.md`). Not measured here on an RX 6800 XT, which klbf-lab #127
+/// reports the same way.
+#[cfg(windows)]
+pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
+    let hosts = lists.into_iter().map(|Detached { host, _uploads, _state }| {
+        crate::host::retire((_state, _uploads, host.take_held()));
+        host
+    });
+    if pools() {
+        keep_idle(hosts, ran);
+    } else {
+        hosts.for_each(crate::host::retire);
+    }
+}
+
+/// Resets the host lists that ran and keeps them for [`fresh_list`], up to [`IDLE_MOST`]; the others go.
+#[cfg(windows)]
+fn keep_idle(hosts: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) {
+    for (i, host) in hosts.enumerate() {
         // Reset and closed here for the line's next detaches ([`IDLE_CLOSED`]), while that pool wants some.
         if ran.contains(&i) && closed_ahead() && IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
             host.reset();

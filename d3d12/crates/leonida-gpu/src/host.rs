@@ -570,11 +570,12 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 }
 
 /// How many submissions later than it could (the last one that may use it
-/// has finished) an object let go is dropped, and a host list that has run
-/// is reset, about two frames: the device losses of the night of 2026-11-25
-/// were page faults in memory nothing of ours named any more, at no command
-/// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `LEONIDA_BURY_LAG=0`: not.
+/// has finished) an object let go is dropped, about two frames: the device
+/// losses of the night of 2026-11-25 were page faults in memory nothing of
+/// ours named any more, at no command in particular. Objects let go while
+/// nothing runs wait as well: lists recorded and not yet sent may name
+/// them. What a host list that ran sent ahead held waits the same
+/// ([`land`]); the list itself does not. `LEONIDA_BURY_LAG=0`: not.
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
@@ -713,7 +714,7 @@ fn reaping() -> bool {
 /// on the submitting thread at the end of each submission sent ahead: in a
 /// timeline of the world (Series X, RX 7900 XTX) host lists were reset 250
 /// times a frame, 20 ms of threads' time. Only what is already due is
-/// sent ([`bury_lag`] and [`land`]'s lag are unchanged). After mgrein's
+/// sent ([`bury_lag`] is unchanged). After mgrein's
 /// VIctory-7900XTX a2cf68bb (GPL-3.0-or-later, as this), through
 /// Grimkaaah/Victory-Grimkaaah f2586ef (GPL-3.0), which measured -2.3 to
 /// -3.8 ms a frame with it on its host.
@@ -733,7 +734,7 @@ fn reaper() -> Option<&'static std::sync::mpsc::Sender<Reaped>> {
                             Reaped::Lists(landed) => {
                                 let _reaping = crate::timeline::span("reaper: landed lists reset and given back");
                                 for (lists, order) in landed {
-                                    crate::list::recycle(lists, &order);
+                                    crate::list::recycle_landed(lists, &order);
                                 }
                             }
                             Reaped::Objects(objects) => {
@@ -1649,6 +1650,21 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+/// What a host list that ran still held for its commands
+/// ([`HostList::take_held`]), kept through [`retire`]: its deferred work
+/// (upload buffers, kept pipelines and heaps, read-back buffers, prelude
+/// uploads, fronts), the host textures and twins it names, the refreshes
+/// still being found. What a reset hands to a pool at once (scratch chunks,
+/// batched-clamp buffers) is not here, as in the other way of resetting.
+/// After kyokyotosh/VIctory-6700XT f173347 (GPL-3.0), via PastiiJay/klbf-lab
+/// #127.
+pub(crate) struct Held {
+    _deferred: Deferred,
+    _states: States,
+    _twins: ByCopy<TwinUse>,
+    _coming: Option<(usize, std::sync::Arc<aside::Coming>)>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4817,13 +4833,14 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
+/// a queue does for the lists it ran (`crate::list::recycle_landed`): what
+/// their commands named waits [`bury_lag`] submissions more ([`retire`]);
+/// the lists and their allocators are used again at once. After
+/// kyokyotosh/VIctory-6700XT f173347 (GPL-3.0), via PastiiJay/klbf-lab #127:
+/// holding the lists themselves for that lag kept their command memory in
+/// the driver's 2 GB aperture segment until it ran full.
 fn land() {
-    let landed: Vec<_> = {
-        let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
-        line.landed.drain(..n).collect()
-    };
+    let landed = std::mem::take(&mut line().landed);
     if landed.is_empty() {
         return;
     }
@@ -4838,7 +4855,7 @@ fn land() {
         None => landed,
     };
     for (lists, order) in landed {
-        crate::list::recycle(lists, &order);
+        crate::list::recycle_landed(lists, &order);
     }
 }
 
@@ -8374,6 +8391,18 @@ impl HostList {
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+    }
+
+    /// What the list holds for the commands it recorded, taken out to be
+    /// kept through [`retire`] while the list itself is reset and used again
+    /// ([`land`]); [`HostList::reset`] then finds them empty.
+    pub(crate) fn take_held(&self) -> Held {
+        Held {
+            _deferred: std::mem::take(&mut *self.deferred()),
+            _states: std::mem::take(&mut *self.states.lock().unwrap_or_else(|e| e.into_inner())),
+            _twins: std::mem::take(&mut *self.twins.lock().unwrap_or_else(|e| e.into_inner())),
+            _coming: self.coming.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        }
     }
 
     /// Only after the list's last submission finished (every one is waited
