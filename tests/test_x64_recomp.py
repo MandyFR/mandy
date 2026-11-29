@@ -237,6 +237,19 @@ def run(code):
 
 @unittest.skipUnless(HAS_QEMU, "qemu-system-aarch64 not installed")
 class ExecTests(unittest.TestCase):
+    def test_pushf_preserves_materialized_x86_flags(self):
+        cases = (
+            ("same-block compare", ("b8 05 00 00 00", "83 f8 09"), 0x095),
+            ("cross-block compare", ("b8 05 00 00 00", "83 f8 09", "eb 00"), 0x095),
+            ("compare then decrement", ("b8 05 00 00 00", "b9 10 00 00 00", "83 f8 09", "ff c9", "eb 00"), 0x015),
+            ("restored flags", ("6a 17", "9d"), 0x015),
+        )
+        for name, prefix, expected in cases:
+            with self.subTest(name=name):
+                # PUSHF; pop rdi; keep CF, PF, AF, ZF, SF and OF; ret.
+                result, _ = run(asm(*prefix, "9c 5f", "81 e7 d5 08 00 00", "c3"))
+                self.assertEqual(result, expected)
+
     def test_mov_add_ret(self):
         # mov eax,40; add eax,2; mov edi,eax; ret -> 42
         r, _ = run(asm("b8 28 00 00 00", "83 c0 02", "89 c7", "c3"))

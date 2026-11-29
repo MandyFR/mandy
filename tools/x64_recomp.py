@@ -1481,7 +1481,9 @@ class FunctionTranslator:
                                 else:
                                     nearest[f] = w
                     prods = set(nearest.values())
-                    if not passed and len(prods) == 1 and set(nearest) == need:
+                    # PUSHF needs the full x86 word, including parity and auxiliary carry.
+                    # Materialize its writers even if one current-block instruction supplies it.
+                    if ins.mnem != "pushf" and not passed and len(prods) == 1 and set(nearest) == need:
                         self.arm_path[ins.addr] = next(iter(prods))
                     else:
                         self.arm_path[ins.addr] = None
@@ -2508,7 +2510,6 @@ class FunctionTranslator:
             else:
                 self._store(ins, op, T0)
         elif m == "pushf":
-            self._mkflags(0)
             a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
             a.orr_i(T0, T0, 2, sf=0)
             a.ldr(T1, CTX_REG, CTX_DF, size=4)
