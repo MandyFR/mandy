@@ -428,6 +428,7 @@ fn cut(this: This, wait: ValueWait) {
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
     }
+    fresh.title_kind(list.kind);
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
@@ -498,6 +499,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        fresh.title_kind(list.kind);
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -564,6 +566,7 @@ pub(crate) fn ahead_of_frame_part(part: crate::draw::AheadPart) -> Option<Detach
 #[cfg(windows)]
 fn ahead_list(record: impl FnOnce(&crate::host::HostList) -> bool) -> Option<Detached> {
     let host = fresh_list()?;
+    host.title_kind(0);
     let recorded = record(&host);
     // (Nothing recorded: no step, no texture, nothing kept.)
     let empty = !recorded || host.untouched();
@@ -599,6 +602,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
+            fresh.title_kind((*list).kind);
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
@@ -721,7 +725,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(list) => {
+                list.title_kind(kind);
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
                 None
@@ -2785,6 +2792,7 @@ fn value_written(this: This, address: u64, value: u64) {
             return;
         };
         current.close();
+        fresh.title_kind(list.kind);
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.

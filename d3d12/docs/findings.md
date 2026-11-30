@@ -1365,3 +1365,58 @@ tour that made its pipelines): the card 49.8 -> 51.5 ms a frame, the indirect dr
 1.17 (114 -> 125 draws a frame), 89a622617919c92a 1.43 -> 1.44, 321d411b20a35ef9 0.48 -> 0.47. No gain on this
 card: the primitive stage that takes every slot costs NVIDIA less than the counts' barrier and group-shared word
 cost the programs. Left off. (The tour with it on, d157, drew as without.)
+
+## The card's time by kind and by program, from GPU Trace's ranges (2026-11-30)
+
+Another PC: RTX 4060 Ti 8 GB (PCIe 4.0 x8, driver 610.88), Ryzen 7 7800X3D, 31 GB, Windows 11 build 26300; Series S,
+DLSS Quality (1280x720 to 1920x1080), no frame generation, standing at one kept save. Measured on c22a0a732 and again
+on f9f3ec4c6.
+
+**`LEONIDA_GPU_ZONES=1` (diagnostics, off by default)** wraps what each host list records in event ranges by kind:
+`T_draw`, `T_mesh`, `T_dispatch` and `T_ind_draw`, `T_ind_mesh`, `T_ind_dispatch` (only the title's command itself),
+`P_clamp` and `P_clamp_batch` (our clamps), `P_other` (everything else between the title's commands); a list of the
+title's compute type names its ranges `C:...`. With `=2` the title's commands' ranges also carry the pipeline's
+shaders (`T_ind_mesh|[mesh adc5c689b0552cc2, pixel 64ea0f3428db6a24]`). Nsight Graphics' GPU Trace (`ngfx
+--activity "GPU Trace Profiler" ... --limit-to-frames 3 --allocated-timestamps 400000 --auto-export`; without the
+larger timestamp pool three frames overflowed the default 100,000) then exports one row per range with its counters
+in `GPUTRACE_REGIMES.xls`; a range's time is `gpc__cycles_elapsed.avg / gpc__cycles_elapsed.avg.per_second`. Two
+counters there mislead: `gr__dispatch_count` is not Direct3D's dispatches (one DLSS evaluate counts 113 to 125), and
+`fe__cycles_stalled_cmd_wfi` is the front end waiting, not the card idle (DLSS, 40 % SM throughput, shows 55 %).
+
+- **The title's own translated work is 81 % of the card's time, ours 17 %** (c22a0a732, two traces of 3 frames,
+  37 to 39 ms of ranges a frame): indirect mesh draws 15.3 to 15.7 ms (41 %, SM throughput 11 %), direct dispatches
+  7.2 to 8.0, indirect dispatches 4.0, the other draws about 3.5, DLSS 1.0; `P_other` 3.9 to 4.0 and the clamp batches
+  2.4 (648 a frame, 3.2 us each, SM 0 %). The title's compute-type lists are at most 3.5 ms of it (draws show up in
+  them too, so their type is not only the compute queue's).
+- **The mesh time is a few programs.** 9 programs are 11.2 of the 15.3 ms, all the console's vertex programs wrapped
+  as 128/128/128 mesh programs with 5 to 9 float4 outputs and no LDS: `MS_VS_PropFoliageDeferred` adc5c689b0552cc2
+  3.3 ms (125 draws, 26 us each, SM 12 %), `MSNC_VS_PropFoliageSkinDeferred` 89a622617919c92a 2.6, then
+  df4b2c7798c14c90, fe660f2d6d57de76, 910b4be059bfb28f, 903776ba469c8bac, a6a6702e5c2a8ba9, 0a2ea81ca59d6510,
+  321d411b20a35ef9. In their long ranges the SMs are active with no warp 70 % of the time, DRAM 4 %, L2 6 %.
+- **On f9f3ec4c6** (one trace, about 6,000 draws a frame against 4,360): 29.3 ms of ranges, indirect mesh 9.5 ms
+  (33 %), the nine 6.2 ms (adc5c689b0552cc2 1.1). An indirect mesh range there can hold several executions (4,125
+  draws in 1,516 ranges), so only totals compare.
+
+**Why the 128-vertex groups are slow on NVIDIA, and what would not help** (a synthetic Direct3D 12 benchmark, no game
+data: the same clustered small triangles and the same per-vertex arithmetic, 400 draws of 8,192 vertices, 9 float4
+outputs, a heavy vertex; microseconds a draw on the 4060 Ti): 128-thread groups of 128 vertices 29 to 33; 32-vertex
+groups 8.3; 32 threads making 4 vertices each, the same 128-vertex groups 40.7; a compute pass for the vertices and
+a light mesh program reading them, a UAV barrier between them each draw 39.3 (17.5 for a 512-vertex draw that takes
+1.3 as a mesh), sixteen draws to a barrier 24.5; a vertex program with an index buffer 7.3; a vertex program per
+triangle corner with no index buffer 20.1. So what the group pays for is its output storage, not its thread count,
+and the title's groups cannot be cut: a primitive's export packs three 10-bit vertex indices that may name any of
+the group's 128 vertices. Only the vertex path with an index buffer gets around it, and it needs a pass that makes
+the indices before the draw.
+
+**What it would be worth in the frame** (`LEONIDA_SKIP_TRY_A` with the nine programs by turns of 4 s,
+`LEONIDA_AB=4,LEONIDA_SKIP_TRY_A`, a phase against the two around it, `LEONIDA_CARD_SPANS=1`): on f9f3ec4c6 the frame's
+median -3.4 ms (31 triplets; -3.4 in the 8 at a steady 4,100 / 3,100 draws), the card busy -7.1 to -8.3 ms; with them
+left out the frame is 32.2 ms, the card 27.3 busy and 5.7 idle, the submitting thread 26.9. On c22a0a732 -3.6 to -5.4
+ms. Even drawn for nothing they would take some 3 ms off the frame while the submitting thread works about 27 ms a
+frame, so a vertex path for them waits for that thread. (The same spot, the drawn phases: c22a0a732 frame 39.6 ms,
+card 40.4, submitting thread 21.8; f9f3ec4c6 35.6, 35.7, 26.8.)
+
+Also seen: `LEONIDA_GPU_LOAD_MS=50` (the title's GPU timestamps saying 50 ms of work) left the upscale's render size
+at 1280x720 for 3,600 calls in the world, so no dynamic resolution there reads them. `LEONIDA_PROFILE` with
+`LEONIDA_PROFILE_ONLY=leonida-image` on f9f3ec4c6 faulted in `ntdll` under `KERNEL32` while walking a stack 12 s
+into its window and took the process down, like the walk of the title's threads above.

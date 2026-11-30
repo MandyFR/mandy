@@ -697,7 +697,9 @@ fn clamp_into(
     pack: u32,
 ) -> bool {
     let before = list.indirect_state(dst);
+    list.zone(crate::host::Zone::Clamp);
     let recorded = record_clamp_packed(c, &list.list, (dst, before), budget, src, count, spec, ahead, pack);
+    list.zone(crate::host::Zone::Other);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -907,7 +909,9 @@ pub(crate) fn open_batch(
     // (A command of its own for the timing run: its time was the next execution's.)
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "clamp batch".to_owned());
+    list.zone(crate::host::Zone::ClampBatch);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs, wait);
+    list.zone(crate::host::Zone::Other);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))

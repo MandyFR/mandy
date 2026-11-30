@@ -4864,8 +4864,10 @@ impl State {
                 DISPATCH_SIZES[6].fetch_add(1, Ordering::Relaxed);
             }
         }
+        list.zone_named(crate::host::Zone::TitleDispatch, Some(&p.name));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.zone(crate::host::Zone::Other);
         self.dispatched(p);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -5288,8 +5290,13 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    list.zone_named(
+                        crate::host::Zone::TitleMesh,
+                        crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str()),
+                    );
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    list.zone(crate::host::Zone::Other);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false, mode);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6045,11 +6052,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            list.zone(crate::host::Zone::TitleDraw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.zone(crate::host::Zone::Other);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6180,11 +6189,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            list.zone(crate::host::Zone::TitleDraw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.zone(crate::host::Zone::Other);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6699,6 +6710,14 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true, mode);
         }
+        list.zone_named(
+            match kind {
+                MESH => crate::host::Zone::TitleIndirectMesh,
+                DISPATCH => crate::host::Zone::TitleIndirectDispatch,
+                _ => crate::host::Zone::TitleIndirectDraw,
+            },
+            Some(&p.name),
+        );
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6711,6 +6730,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        list.zone(crate::host::Zone::Other);
         // Timing experiment (`LEONIDA_AB` switch `LEONIDA_EXP_EMPTY_INDIRECT`): after each of the title's
         // mesh executions one more of the same signature, whose record launches nothing (a buffer of
         // zeros): what an indirect execution costs the card by itself, its work aside.

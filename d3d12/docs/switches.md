@@ -270,6 +270,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_GPU_TIMING` | off unless set and not `0` |  |  | yes | `leonida-gpu/copystat.rs` +1 | With `LEONIDA_GPU_TIMING`: a GPU timestamp before each noted command and at the end, and where they are read back. |
 | `LEONIDA_GPU_TIMING_KINDS` | see the code |  |  |  | `leonida-gpu/copystat.rs` | (`LEONIDA_GPU_TIMING_KINDS=&lt;n&gt;`: so many of the heaviest are listed instead of forty.) |
 | `LEONIDA_GPU_TIMING_SLOW_MS` | see the code |  |  |  | `leonida-gpu/host.rs` | From how many milliseconds a list of the timing run is logged as slow, with what its time is made of (`LEONIDA_GPU_TIMING_SLOW_MS`, 50). |
+| `LEONIDA_GPU_ZONES` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` | With `LEONIDA_GPU_ZONES` (`2`: the title's commands' ranges also name their pipeline): what a host list records is wrapped in event ranges by kind (the title's draws, mesh and compute dispatches, indirect executions; our... |
 | `LEONIDA_GROUP_PACK` | see the code |  |  | yes | `leonida-gpu/draw.rs` +6 | `LEONIDA_GROUP_PACK=&lt;K&gt;`: the most console groups of 32 threads a host group runs (2, 4 or 8; 0, 1 or unset: one to a group, as the console does). |
 | `LEONIDA_GUARD_ASK` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_GUARD_ASK=1` asks every time, as before. |
 | `LEONIDA_GUARD_HOLES` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_GUARD_HOLES=0` looks at the first address only, as before. |

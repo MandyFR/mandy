@@ -1649,6 +1649,76 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `LEONIDA_GPU_ZONES` (`2`: the title's commands' ranges also name their pipeline): what a
+    /// host list records is wrapped in event ranges by kind (the title's draws, mesh and compute
+    /// dispatches, indirect executions; our clamps; the rest), for profilers that export each range's
+    /// counters (Nsight GPU Trace). The [`Zone`] whose range is open on the list, 0 none.
+    #[cfg(feature = "diagnostics")]
+    zone: std::sync::atomic::AtomicU8,
+    /// The title list's type it records for (2: compute, for the title's compute queue), for the
+    /// names of [`Zone`] ranges.
+    #[cfg(feature = "diagnostics")]
+    title_kind: std::sync::atomic::AtomicU32,
+}
+
+/// Leonida research: what a stretch of a host list records, for profilers that measure event
+/// ranges (Nsight GPU Trace exports each range's counters). `LEONIDA_GPU_ZONES=1`; diagnostics only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Zone {
+    /// Whatever the port records between the title's commands (state, copies, barriers, steps).
+    Other = 1,
+    /// The title's draw (indexed or not).
+    TitleDraw,
+    /// The title's direct mesh dispatch.
+    TitleMesh,
+    /// The title's direct compute dispatch.
+    TitleDispatch,
+    /// The title's indirect executions, by kind.
+    TitleIndirectDraw,
+    TitleIndirectMesh,
+    TitleIndirectDispatch,
+    /// The port's clamp of one indirect execution's records.
+    Clamp,
+    /// The port's batched clamp pass.
+    ClampBatch,
+}
+
+impl Zone {
+    #[cfg(feature = "diagnostics")]
+    fn name(self) -> &'static str {
+        match self {
+            Zone::Other => "P_other",
+            Zone::TitleDraw => "T_draw",
+            Zone::TitleMesh => "T_mesh",
+            Zone::TitleDispatch => "T_dispatch",
+            Zone::TitleIndirectDraw => "T_ind_draw",
+            Zone::TitleIndirectMesh => "T_ind_mesh",
+            Zone::TitleIndirectDispatch => "T_ind_dispatch",
+            Zone::Clamp => "P_clamp",
+            Zone::ClampBatch => "P_clamp_batch",
+        }
+    }
+}
+
+/// `LEONIDA_GPU_ZONES` ([`Zone`]).
+#[cfg(feature = "diagnostics")]
+fn zones_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("LEONIDA_GPU_ZONES");
+        if on {
+            tracing::info!("GPU zones: host lists mark what they record as event ranges (research)");
+        }
+        on
+    })
+}
+
+/// `LEONIDA_GPU_ZONES=2`: the title's commands' ranges also name their pipeline ([`HostList::zone_named`]).
+#[cfg(feature = "diagnostics")]
+fn zones_named() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| zones_on() && std::env::var("LEONIDA_GPU_ZONES").is_ok_and(|v| v.trim() == "2"))
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -5811,6 +5881,10 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                zone: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(feature = "diagnostics")]
+                title_kind: std::sync::atomic::AtomicU32::new(0),
             })
         }
     }
@@ -8311,6 +8385,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        self.zone(Zone::Other);
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -8336,6 +8411,11 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.zone.swap(0, std::sync::atomic::Ordering::Relaxed) != 0 {
+            // SAFETY: an open list with the range `zone` began open.
+            unsafe { self.list.EndEvent() };
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -8385,6 +8465,8 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        #[cfg(feature = "diagnostics")]
+        self.zone.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.gate.store(0, Ordering::Relaxed);
@@ -8910,6 +8992,70 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn note_read(&self, what: impl FnOnce() -> String, range: (u64, u64)) {
         self.note(what, Some(range));
+    }
+
+    /// With `LEONIDA_GPU_ZONES`: what the list records from here on is `zone`'s ([`Zone`]): the
+    /// open event range ends and `zone`'s begins, if it is another. Without, nothing.
+    #[inline]
+    pub(crate) fn zone(&self, zone: Zone) {
+        #[cfg(feature = "diagnostics")]
+        if zones_on() {
+            let was = self.zone.swap(zone as u8, std::sync::atomic::Ordering::Relaxed);
+            if was == zone as u8 {
+                return;
+            }
+            let text: Vec<u16> = self.zone_prefix().encode_utf16().chain(zone.name().encode_utf16()).chain([0]).collect();
+            const UNICODE: u32 = 0;
+            // SAFETY: an open list; the range `was` names was begun on it; the text is copied.
+            unsafe {
+                if was != 0 {
+                    self.list.EndEvent();
+                }
+                self.list.BeginEvent(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = zone;
+    }
+
+    /// The title list's type this host list records for ([`Zone`] names: `C:` for the compute queue's).
+    pub(crate) fn title_kind(&self, kind: u32) {
+        #[cfg(feature = "diagnostics")]
+        self.title_kind.store(kind, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = kind;
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn zone_prefix(&self) -> &'static str {
+        match self.title_kind.load(std::sync::atomic::Ordering::Relaxed) {
+            2 => "C:",
+            _ => "",
+        }
+    }
+
+    /// As [`HostList::zone`]; with `LEONIDA_GPU_ZONES=2` the range is the title command's own and
+    /// its name ends in `name` (the pipeline's shaders), so ranges can be told apart by program.
+    #[inline]
+    pub(crate) fn zone_named(&self, zone: Zone, name: Option<&str>) {
+        #[cfg(feature = "diagnostics")]
+        if zones_named() {
+            let was = self.zone.swap(zone as u8, std::sync::atomic::Ordering::Relaxed);
+            let mut text = format!("{}{}|{}", self.zone_prefix(), zone.name(), name.unwrap_or("?"));
+            text.truncate(160);
+            let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            const UNICODE: u32 = 0;
+            // SAFETY: an open list; the range `was` names was begun on it; the text is copied.
+            unsafe {
+                if was != 0 {
+                    self.list.EndEvent();
+                }
+                self.list.BeginEvent(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32);
+            }
+            return;
+        }
+        let _ = name;
+        self.zone(zone);
     }
 
     #[cfg(feature = "diagnostics")]
