@@ -435,6 +435,45 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
         .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Whether driver `Create*PipelineState` calls are serialized under a mutex.
+/// Defaults to `true` on AMD (`VendorId == 0x1002`), where concurrent pipeline
+/// creation across worker threads triggers `0xc0000005` / `0x887A0020` inside
+/// `amdxc64.dll` while keeping DXIL shader translation parallel across workers;
+/// defaults to `false` on other vendors. Overridable via
+/// `LEONIDA_PIPELINE_CREATE_LOCK=0|1`.
+fn should_serialize_create(env: Option<&str>, vendor_id: Option<u32>) -> bool {
+    const AMD: u32 = 0x1002;
+    match env {
+        Some("0") => false,
+        Some("1") => true,
+        _ => vendor_id == Some(AMD),
+    }
+}
+
+fn acquire_create_lock(enabled: bool, gate: &'static Mutex<()>) -> Option<MutexGuard<'static, ()>> {
+    enabled.then(|| gate.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Held around driver `Create*PipelineState` calls when
+/// [`should_serialize_create`] is enabled.
+fn create_lock() -> Option<MutexGuard<'static, ()>> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static CREATING: Mutex<()> = Mutex::new(());
+    let enabled = *ON.get_or_init(|| {
+        let env = std::env::var("LEONIDA_PIPELINE_CREATE_LOCK").ok();
+        let vendor = crate::host::host().and_then(|h| h.adapter_vendor_id());
+        let on = should_serialize_create(env.as_deref(), vendor);
+        if on {
+            tracing::info!(
+                vendor = ?vendor.map(|v| format!("{v:#x}")),
+                "serializing host pipeline state creation (LEONIDA_PIPELINE_CREATE_LOCK)"
+            );
+        }
+        on
+    });
+    acquire_create_lock(enabled, &CREATING)
+}
+
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// A saved library that could not replace [`LIBRARY_FILE`] while this run
 /// had it mapped (a system that refuses to replace a mapped file): the next
@@ -565,6 +604,7 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
+        let _create = create_lock();
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -590,8 +630,11 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside the library lock (compiles take up to seconds), but
+    // serialized under `create_lock()` on AMD where concurrent driver PSO
+    // creation crashes `amdxc64.dll`.
     let pso = {
+        let _create = create_lock();
         let _call = call("make", name);
         create()?
     };
@@ -1034,5 +1077,44 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn create_lock_policy_defaults_on_for_amd_and_respects_override() {
+        const AMD: u32 = 0x1002;
+        const NVIDIA: u32 = 0x10DE;
+        const INTEL: u32 = 0x8086;
+        assert!(should_serialize_create(None, Some(AMD)));
+        assert!(!should_serialize_create(None, Some(NVIDIA)));
+        assert!(!should_serialize_create(None, Some(INTEL)));
+        assert!(!should_serialize_create(None, None));
+        assert!(!should_serialize_create(Some("0"), Some(AMD)));
+        assert!(should_serialize_create(Some("1"), Some(NVIDIA)));
+        assert!(should_serialize_create(Some("1"), None));
+    }
+
+    #[test]
+    fn create_lock_serializes_concurrent_creators() {
+        static TEST_GATE: Mutex<()> = Mutex::new(());
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                s.spawn(move || {
+                    for _ in 0..50 {
+                        let _guard = acquire_create_lock(true, &TEST_GATE);
+                        assert!(_guard.is_some());
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(now, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        assert!(acquire_create_lock(false, &TEST_GATE).is_none());
     }
 }
