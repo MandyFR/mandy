@@ -37,7 +37,21 @@ class TitleBufferWindows {
     static constexpr auto kRetryAfter = std::chrono::seconds(2);
     std::chrono::steady_clock::time_point failed_at_{};
     bool failed_ = false;
+    bool address_logged_ = false;
+    unsigned failure_lines_ = 0;
+    // The first failures of each block allocation, with the Vulkan call and its result (the count is in
+    // GeometryViews' line, `allocation failures`).
+    void note_block_failure(const char* call, VkResult result, VkDeviceSize bytes) {
+        if (failure_lines_ >= 4) return;
+        ++failure_lines_;
+        std::fprintf(stderr, "[rt] d3d12: title buffer block of %llu KiB: %s failed (VkResult %d)\n",
+                     static_cast<unsigned long long>(bytes >> 10), call, int(result));
+    }
     bool local_refused_ = false;  // device-local blocks refused once: host memory from then on
+    // SystemMemory: where a device_local allocation goes instead (set_system_memory; GeometryViews from
+    // LEONIDA_GEOMETRY_HOST).
+    int system_memory_ = 0;
+    bool system_memory_logged_ = false;
     std::uint64_t quick_refusals_ = 0;
     // The blocks' (device address, capacity), readable without the owner's lock: published in order, a slot never
     // reused before release(). A destroyed block's slot keeps its other fields and only its address goes to 0 (the
@@ -73,7 +87,51 @@ class TitleBufferWindows {
         blocks_.erase(it);
     }
 
+    // The memory types a system-memory block may take: host-visible ones outside device-local memory (the GPU reads
+    // them over the bus), the write-back (cached) ones only when `cached`, else the write-combined ones only. None of
+    // them: every type `bits` allows (an integrated GPU, whose memory is all device-local).
+    template<class Device>
+    static std::uint32_t system_memory_types(const Device& d, std::uint32_t bits, bool cached) {
+        if constexpr (requires { d.memory.memoryTypes[0].propertyFlags; d.memory.memoryTypeCount; }) {
+            std::uint32_t host = 0, wanted = 0;
+            for (std::uint32_t i = 0; i < d.memory.memoryTypeCount && i < 32; ++i) {
+                if (!(bits & (1u << i))) continue;
+                const VkMemoryPropertyFlags f = d.memory.memoryTypes[i].propertyFlags;
+                if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+                    !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                    continue;
+                host |= 1u << i;
+                if (bool(f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == cached) wanted |= 1u << i;
+            }
+            return wanted ? wanted : host ? host : bits;
+        } else {
+            (void)d;
+            (void)cached;
+            return bits;
+        }
+    }
+
 public:
+    // Whether a block at device address `address` of `capacity` bytes can be named by shaders: its offset from
+    // heap_base (`base`, the arena's address), as a V#'s 48-bit base holds it. With `signed_offsets` (every loaded
+    // module sign-extends the base) any block within 2^47 of heap_base on either side; otherwise only one above it, at
+    // a positive offset below 2^47 (the range both decoder generations read alike).
+    static bool shader_reachable(VkDeviceAddress address, VkDeviceSize capacity, VkDeviceAddress base,
+                                 bool signed_offsets) {
+        constexpr std::uint64_t k47 = 1ull << 47;
+        if (!address || !capacity || capacity > k47) return false;
+        const std::uint64_t offset = address - base;  // mod 2^64: a block below heap_base is a negative offset
+        if (offset < k47) return capacity <= k47 - offset;
+        // Below heap_base: [offset, offset + capacity) must stay within [-2^47, 2^47).
+        return signed_offsets && offset >= ~(k47 - 1);
+    }
+    // Where blocks asked for as device_local go: kDeviceLocal (Resizable BAR while the driver gives it, the default),
+    // kSystemCached (host memory outside VRAM, write-back where the device offers it: what VIctory gives its copies
+    // of title memory) or kSystemUncached (host memory outside VRAM, write-combined). The GPU reads the system-memory
+    // kinds over the bus. Set before the first allocation.
+    static constexpr int kDeviceLocal = 0, kSystemCached = 1, kSystemUncached = 2;
+    void set_system_memory(int kind) { system_memory_ = kind; }
+    int system_memory() const { return system_memory_; }
     VkDeviceSize reserved() const { return reserved_; }
     // f(device address, capacity) for each live block; from any thread.
     template <class F>
@@ -171,7 +229,10 @@ public:
         info.size = b.capacity;
         info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         d.share(info);
-        if (vk.vkCreateBuffer(d.info.device, &info, nullptr, &b.buffer) != VK_SUCCESS) return failed();
+        if (const VkResult made = vk.vkCreateBuffer(d.info.device, &info, nullptr, &b.buffer); made != VK_SUCCESS) {
+            note_block_failure("vkCreateBuffer", made, b.capacity);
+            return failed();
+        }
         VkMemoryRequirements req{};
         vk.vkGetBufferMemoryRequirements(d.info.device, b.buffer, &req);
         if (req.size > remaining_cap) {
@@ -186,10 +247,26 @@ public:
         // story load the driver refused every 4 MiB device-local, host-visible block with a device address
         // (VK_ERROR_OUT_OF_HOST_MEMORY, speed-8/-9) while host memory still served: once that happens, later blocks
         // go straight to host memory instead of through DeviceState::allocate's sleeping retries first.
+        // A device_local request under set_system_memory takes system memory instead, out of the types that are not
+        // device-local (memory_type_order would otherwise give the first host-visible type, which can be the BAR).
         VkMemoryPropertyFlags chosen = 0;
-        const bool want_local = device_local && !local_refused_;
-        b.memory = d.allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                              want_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0, &chosen, true);
+        const bool system = device_local && system_memory_ != kDeviceLocal;
+        const bool want_local = device_local && !local_refused_ && !system;
+        VkMemoryRequirements types = req;
+        if (system) types.memoryTypeBits = system_memory_types(d, req.memoryTypeBits, system_memory_ == kSystemCached);
+        b.memory = d.allocate(types, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              want_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                              : system && system_memory_ == kSystemCached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+                                                                          : 0,
+                              &chosen, true);
+        if (b.memory && system && !system_memory_logged_) {
+            system_memory_logged_ = true;
+            std::fprintf(stderr, "[rt] d3d12: title buffer copies in system memory (LEONIDA_GEOMETRY_HOST): memory "
+                                 "flags 0x%x (%s, %s)\n",
+                         unsigned(chosen),
+                         (chosen & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "device-local: no other type" : "not VRAM",
+                         (chosen & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "write-back" : "write-combined");
+        }
         if (b.memory && want_local && !(chosen & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
             local_refused_ = true;
             std::fprintf(stderr, "[rt] d3d12: title buffer windows: device-local memory refused a %llu KiB block; "
@@ -197,14 +274,20 @@ public:
                          static_cast<unsigned long long>(req.size >> 10));
         }
         void* host{};
-        if (b.memory && vk.vkBindBufferMemory(d.info.device, b.buffer, b.memory, 0) == VK_SUCCESS &&
-            vk.vkMapMemory(d.info.device, b.memory, 0, VK_WHOLE_SIZE, 0, &host) == VK_SUCCESS) {
+        VkResult bound = VK_ERROR_OUT_OF_DEVICE_MEMORY, mapped_result = VK_ERROR_MEMORY_MAP_FAILED;
+        if (!b.memory) note_block_failure("vkAllocateMemory (DeviceState::allocate)", bound, req.size);
+        else if ((bound = vk.vkBindBufferMemory(d.info.device, b.buffer, b.memory, 0)) != VK_SUCCESS)
+            note_block_failure("vkBindBufferMemory", bound, req.size);
+        else if ((mapped_result = vk.vkMapMemory(d.info.device, b.memory, 0, VK_WHOLE_SIZE, 0, &host)) != VK_SUCCESS)
+            note_block_failure("vkMapMemory", mapped_result, req.size);
+        if (b.memory && bound == VK_SUCCESS && mapped_result == VK_SUCCESS) {
             VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
             address.buffer = b.buffer;
             b.address = vk.vkGetBufferDeviceAddress(d.info.device, &address);
             const auto biased = b.address - d.arena.address;
-            // A positive 47-bit offset works with both generations of the translated V# decoder.
-            if (b.address && biased < (1ull << 47) && b.capacity <= (1ull << 47) - biased) {
+            bool signed_offsets = false;
+            if constexpr (requires { d.vsharp_offsets_signed(); }) signed_offsets = d.vsharp_offsets_signed();
+            if (shader_reachable(b.address, b.capacity, d.arena.address, signed_offsets)) {
                 b.mapped = static_cast<std::uint8_t*>(host);
                 b.reserved_bytes = req.size;
                 b.free_ranges.emplace(0, b.capacity);
@@ -224,6 +307,14 @@ public:
                                  static_cast<unsigned long long>(blocks_.back().capacity >> 10),
                                  static_cast<unsigned long long>(biased));
                 return take(blocks_.back());
+            }
+            if (!address_logged_) {
+                address_logged_ = true;
+                std::fprintf(stderr, "[rt] d3d12: title buffer block refused: its device address 0x%llx is not within "
+                                     "reach of a V# base from heap_base 0x%llx (%s offsets; later ones are counted, "
+                                     "not logged)\n",
+                             static_cast<unsigned long long>(b.address),
+                             static_cast<unsigned long long>(d.arena.address), signed_offsets ? "signed" : "unsigned");
             }
             vk.vkUnmapMemory(d.info.device, b.memory);
         }

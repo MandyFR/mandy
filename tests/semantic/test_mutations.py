@@ -20,12 +20,12 @@ TRANSLATOR = "rdna2spirv.py"
 # (label, file, old text, new text, test that must fail)
 MUTATIONS = [
     ("SDWA sext() ignored", TRANSLATOR,
-     'f = "OpBitFieldSExtract" if a.get("sext") else "OpBitFieldUExtract"',
-     'f = "OpBitFieldUExtract"',
+     'self.emit(f"{r} = OpShiftRightArithmetic %uint {up} {self.cu(32 - width)}")',
+     'self.emit(f"{r} = OpShiftRightLogical %uint {up} {self.cu(32 - width)}")',
      "test_ps_sdwa"),
     ("SDWA source field offset dropped", TRANSLATOR,
-     'self.emit(f"{r} = {f} %uint {v} {self.cu(off)} {self.cu(width)}")',
-     'self.emit(f"{r} = {f} %uint {v} {self.cu(0)} {self.cu(width)}")',
+     'self.emit(f"{r} = OpBitFieldUExtract %uint {v} {self.cu(off)} {self.cu(width)}")',
+     'self.emit(f"{r} = OpBitFieldUExtract %uint {v} {self.cu(0)} {self.cu(width)}")',
      "test_ps_sdwa"),
     ("v_min3/max3 min and max swapped", TRANSLATOR,
      'f = ("S" if op.endswith("i32") else "U") + ("Min" if "min" in op else "Max")',
@@ -68,11 +68,11 @@ MUTATIONS = [
      'self.emit(f"{arg} = OpFMul %float {t} {self.fconst(1.0)}")',
      "test_ps_ops4"),
     ("v_mul_legacy_f32 drops zero-times-anything guard", TRANSLATOR,
-     # since SHADER-340 v_mul_legacy_f32 flushes its inputs and product; the guard is the OpSelect on either zero
-     '            self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")\n'
-     '            self.emit(f"{r} = OpSelect %float {either} %f0 {self.flush_f32(m)}")',
-     '            self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")\n'
-     '            self.emit(f"{r} = OpCopyObject %float {self.flush_f32(m)}")',
+     # Under default FTZ32 v_mul_legacy_f32 uses the canonical fmulz select; dropping it fails test_ps_legacy_mul.
+     '                self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")\n'
+     '                self.emit(f"{r} = OpSelect %float {either} %f0 {m}")',
+     '                self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")\n'
+     '                self.emit(f"{r} = OpCopyObject %float {m}")',
      "test_ps_legacy_mul"),
 ]
 

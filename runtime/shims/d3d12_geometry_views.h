@@ -1,7 +1,10 @@
 #pragma once
 
 #include "d3d12_title_buffer_windows.h"
+#include "../src/command_list_epochs.h"
+#include "../src/memory_breakdown.h"
 #include "../src/title_geometry_watch.h"
+#include "../src/submit_phases.h"
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -9,13 +12,14 @@
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace rt::d3d12 {
 
-// One persistent device-local copy for each geometry extent. The console heap retains its original indices.
+// One persistent copy for each geometry extent, in device-local memory (or system memory: LEONIDA_GEOMETRY_HOST). The console heap retains its original indices.
 // Every CPU mapping of a source tile is watched; a physical remap changes which aliases must be watched.
 // Views whose title range is released are retired immediately and their backing storage is reclaimed once
 // in-flight GPU submissions up to their retire ticket have completed; previously cap-refused ranges retry
@@ -30,6 +34,7 @@ class GeometryViews {
     struct NoopRetire {
         void operator()(Address, std::size_t, VkDeviceSize) const noexcept {}
     };
+    struct NoCopy {};
     struct View {
         Address source{};
         std::size_t size{};
@@ -52,8 +57,9 @@ class GeometryViews {
     struct Retired {
         VkDeviceSize va{};
         std::size_t size{};
-        std::uint64_t ticket{};  // kAfterExecutes until execute_end() stamps it
-        std::uint64_t epoch{};   // the last execute begun when it was retired (kAfterExecutes only)
+        std::uint64_t ticket{};  // kAfterExecutes until execute_end() / stamp_retired() stamps it
+        std::uint64_t epoch{};   // the last execute enqueued when it was retired (kAfterExecutes only)
+        std::uint64_t lists{};   // the command-list epoch of the retirement (kAfterExecutes only)
     };
     std::uint64_t cap_override_{};
     mutable std::mutex mutex_;
@@ -109,19 +115,27 @@ class GeometryViews {
     std::map<Address, Tile> tiles_;
     std::vector<Retired> retired_;
     std::atomic<std::size_t> retired_count_{0};
-    // The ExecuteCommandLists replays in progress (execute_begin/execute_end), by the serial each began with. A view
-    // retired at kAfterExecutes may be named by any of them: by a list recorded before the retirement, or by a console
-    // heap slot their before_execute_ translated. It gets its retire ticket only once all of them have recorded their
-    // submissions, so a ticket read then covers them, however many tickets a replay records and on whichever queue.
+    // The ExecuteCommandLists replays in progress (execute_enqueue/execute_end), by the serial each enqueued with.
+    // A view retired at kAfterExecutes may be named by any of them (console heap slots their before_execute_
+    // translated) or by any live command list recorded before the retirement (src/command_list_epochs.h). It gets
+    // its retire ticket only once all such replays have recorded their submissions and all such command lists are gone,
+    // so a ticket read then covers them, however many tickets a replay records and on whichever queue.
     std::mutex execute_mutex_;  // a leaf lock
     std::uint64_t execute_serial_{};
     std::vector<std::uint64_t> executing_;
     std::atomic<bool> unstamped_{false};
     leonida::geometry_writes::ReleaseQueue releases_;
+    leonida::geometry_writes::WriteQueue writes_;
+    std::unordered_map<Address, std::vector<Address>> peer_to_tiles_;
+    std::vector<Address> written_queue_scratch_;
+    std::vector<Address> hot_tiles_scratch_;
+    std::vector<Address> hot_overlap_tiles_;
+    std::vector<Address> candidate_vas_;
+    std::uint64_t hot_gen_seen_ = ~std::uint64_t(0);
     std::atomic<std::uint64_t> free_generation_{0};
     std::uint64_t serial_{}, bytes_{}, cap_refusals_{}, allocation_failures_{}, ready_{}, uploads_{}, uploaded_{};
     std::uint64_t submissions_{}, dirty_refreshes_{}, refilled_{}, tile_fills_{};
-    std::uint64_t evicted_{}, reaped_{}, retries_succeeded_{};
+    std::uint64_t evicted_{}, reaped_{}, retries_succeeded_{}, final_copies_{};
     std::unordered_map<Address, std::size_t> tile_reads_;  // refresh(): offset in tile_scratch_, SIZE_MAX unreadable
     // refresh() scratch: per view, whether it waits on a tile (pinned), is filled whole, was touched, was counted;
     // and the tiles found written, in address order.
@@ -138,15 +152,26 @@ class GeometryViews {
     std::uint64_t cleared_{};
     bool retry_{};
 
+    void unregister_peers_locked(Address va, const std::vector<std::pair<Address, Cell*>>& peers) {  // mutex_ held
+        for (const auto& item : peers) {
+            const auto pit = peer_to_tiles_.find(item.first);
+            if (pit == peer_to_tiles_.end()) continue;
+            std::erase(pit->second, va);
+            if (pit->second.empty()) peer_to_tiles_.erase(pit);
+        }
+    }
+
     void detach_tiles_locked(std::size_t id, Address source, std::size_t size) {  // mutex_ held
         for (auto p = source & ~(tile_size - 1); p < source + size; p += tile_size) {
             const auto it = tiles_.find(p);
             if (it == tiles_.end()) continue;
             std::erase(it->second.views, id);
             if (it->second.views.empty()) {
+                unregister_peers_locked(p, it->second.peers);
                 for (auto [peer, cell] : it->second.peers) leonida::geometry_writes::release(peer);
                 if (it->second.primary) leonida::geometry_writes::release(p);
                 tiles_.erase(it);
+                hot_gen_seen_ = ~std::uint64_t(0);
             }
         }
     }
@@ -160,9 +185,14 @@ class GeometryViews {
             std::vector<Address> others;
             if (auto aliases = watch::aliases.load(std::memory_order_acquire)) aliases(va, others);
             auto old = std::move(t.peers);
-            for (auto peer : others) t.peers.emplace_back(peer, watch::acquire(peer));
+            unregister_peers_locked(va, old);
+            for (auto peer : others) {
+                t.peers.emplace_back(peer, watch::acquire(peer));
+                peer_to_tiles_[peer].push_back(va);
+            }
             for (auto [peer, cell] : old) watch::release(peer);
             t.mapping = mapping;
+            hot_gen_seen_ = ~std::uint64_t(0);
         }
         for (auto [addr, peer] : t.peers)
             version = (std::max)(version, peer->version.load(std::memory_order_acquire));
@@ -173,6 +203,37 @@ class GeometryViews {
         t.version = version;
         retry_ |= t.retry;
         return !t.retry;
+    }
+
+    // Rebuilds `hot_overlap_tiles_` (sorted, unique primary tile VAs in `tiles_` whose primary or any peer is
+    // currently hot in geometry_writes) whenever `hot_generation` or `tiles_`/`peer_to_tiles_` changed. mutex_ held.
+    void sync_hot_overlap_locked() {
+        auto& s = leonida::geometry_writes::state();
+        if (s.hot_count.load(std::memory_order_acquire) == 0) {
+            hot_overlap_tiles_.clear();
+            hot_gen_seen_ = ~std::uint64_t(0);
+            return;
+        }
+        const std::uint64_t gen = s.hot_generation.load(std::memory_order_acquire);
+        if (gen == hot_gen_seen_) return;
+        hot_overlap_tiles_.clear();
+        if (!tiles_.empty()) {
+            leonida::geometry_writes::hot_tiles(hot_tiles_scratch_);
+            for (const Address h : hot_tiles_scratch_) {
+                if (tiles_.find(h) != tiles_.end()) hot_overlap_tiles_.push_back(h);
+                if (!peer_to_tiles_.empty()) {
+                    if (const auto pit = peer_to_tiles_.find(h); pit != peer_to_tiles_.end()) {
+                        for (const Address primary : pit->second) hot_overlap_tiles_.push_back(primary);
+                    }
+                }
+            }
+            if (hot_overlap_tiles_.size() > 1) {
+                std::sort(hot_overlap_tiles_.begin(), hot_overlap_tiles_.end());
+                hot_overlap_tiles_.erase(std::unique(hot_overlap_tiles_.begin(), hot_overlap_tiles_.end()),
+                                         hot_overlap_tiles_.end());
+            }
+        }
+        hot_gen_seen_ = gen;
     }
     // The tile's 64 KiB as this refresh read it, or null when it could not be read whole. Read at most once a refresh.
     template<class Copy>
@@ -213,9 +274,14 @@ class GeometryViews {
 
 public:
     explicit GeometryViews(std::uint64_t cap_override = 0) : cap_override_(cap_override) {
+        pool_.set_system_memory(system_memory_setting());
         leonida::geometry_writes::subscribe(releases_);
+        leonida::geometry_writes::subscribe_writes(writes_);
     }
-    ~GeometryViews() { leonida::geometry_writes::unsubscribe(releases_); }
+    ~GeometryViews() {
+        leonida::geometry_writes::unsubscribe_writes(writes_);
+        leonida::geometry_writes::unsubscribe(releases_);
+    }
     GeometryViews(const GeometryViews&) = delete;
     GeometryViews& operator=(const GeometryViews&) = delete;
     GeometryViews(GeometryViews&&) = delete;
@@ -230,6 +296,16 @@ public:
     }
 
     std::uint64_t effective_cap() const { return cap_override_ ? cap_override_ : cap(); }
+
+    // LEONIDA_GEOMETRY_HOST: where the copies live. Unset or 0: device-local memory (the BAR) while the driver gives it;
+    // 1: system memory, write-back (cached) where the device offers it; 2: system memory, write-combined. The GPU then
+    // reads the copies over the bus (VRAM saved, each read of a vertex or index slower).
+    static int system_memory_setting() {
+        const char* v = std::getenv("LEONIDA_GEOMETRY_HOST");
+        if (!v || !*v || *v == '0') return TitleBufferWindows::kDeviceLocal;
+        return *v == '2' ? TitleBufferWindows::kSystemUncached : TitleBufferWindows::kSystemCached;
+    }
+    int system_memory() const { return pool_.system_memory(); }
 
     bool has_released() const { return leonida::geometry_writes::has_released(releases_); }
     bool has_retired() const { return retired_count_.load(std::memory_order_acquire) != 0; }
@@ -257,6 +333,10 @@ public:
     std::uint64_t evicted() const {
         std::lock_guard lock(mutex_);
         return evicted_;
+    }
+    std::uint64_t final_copies() const {
+        std::lock_guard lock(mutex_);
+        return final_copies_;
     }
     std::uint64_t reaped() const {
         std::lock_guard lock(mutex_);
@@ -301,6 +381,7 @@ public:
         VkDeviceSize va{};
         bool at_cap = false;
         const bool over_bytes = bytes_ >= limit || bytes > limit - bytes_;
+        leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::geometry);
         if (over_bytes || !pool_.allocate(device, bytes, va, mapped, true, limit, &at_cap)) {
             if (at_cap || over_bytes) {
                 refused_[key] = gen;
@@ -338,7 +419,9 @@ public:
         bytes_ += bytes;
         bool ready = true;
         for (auto p = cpu & ~(tile_size - 1); p < cpu + bytes; p += tile_size) {
-            auto& tile = tiles_[p];
+            auto [tile_it, inserted] = tiles_.try_emplace(p);
+            auto& tile = tile_it->second;
+            if (inserted) hot_gen_seen_ = ~std::uint64_t(0);
             // Previously watched tiles may have other dirty views waiting for refresh().
             if (!tile.primary) update(p, tile);
             tile.views.push_back(id);
@@ -355,24 +438,36 @@ public:
     }
 
     // retire_range's ticket for a view that work already in flight may name: the ticket is taken by execute_end()
-    // once every ExecuteCommandLists replay begun by then has recorded its submissions.
+    // once every ExecuteCommandLists replay enqueued or begun by then has recorded its submissions.
     static constexpr std::uint64_t kAfterExecutes = UINT64_MAX;
 
-    // An ExecuteCommandLists replay starts (before its before_execute_ work): its serial, for execute_end().
-    std::uint64_t execute_begin() {
+    // Registers an ExecuteCommandLists batch at enqueue time (before it enters VulkanQueue::inbox_ or held_), so any
+    // view retired with kAfterExecutes while this already-recorded batch waits in an async inbox or behind a fence
+    // gate cannot be stamped and reaped until this batch has recorded its GPU submission. Paired with execute_end().
+    std::uint64_t execute_enqueue() {
         std::lock_guard lock(execute_mutex_);
         executing_.push_back(++execute_serial_);
         return execute_serial_;
     }
-    // The replay that began with `serial` has recorded its submissions. Views retired while only replays now finished
-    // were in progress get submitted() (the context's submitted_retire_ticket(), read here, after those replays
-    // recorded theirs) as their retire ticket. Lock order: mutex_ -> execute_mutex_, as in retire_range.
+    // The last replay enqueued, and the oldest still in progress (kAfterExecutes when none): what
+    // execute_end stamps by, for a copy the device retires the same way outside these views (a title window,
+    // DeviceState::retire_orphan_windows).
+    std::uint64_t execute_epoch() {
+        std::lock_guard lock(execute_mutex_);
+        return execute_serial_;
+    }
+    std::uint64_t oldest_execute() {
+        std::lock_guard lock(execute_mutex_);
+        std::uint64_t oldest = kAfterExecutes;
+        for (const auto s : executing_) oldest = (std::min)(oldest, s);
+        return oldest;
+    }
+    // Stamps every unstamped retired view whose pre-retirement replays have finished and whose pre-retirement
+    // command lists are gone (src/command_list_epochs.h) with submitted() (the context's submitted_retire_ticket(),
+    // read after oldest_list so any list released before that read has had its submissions counted).
+    // Lock order: mutex_ -> execute_mutex_, as in retire_range.
     template<class Submitted>
-    void execute_end(std::uint64_t serial, Submitted&& submitted) {
-        {
-            std::lock_guard lock(execute_mutex_);
-            std::erase(executing_, serial);
-        }
+    void stamp_retired(Submitted&& submitted) {
         if (!unstamped_.load(std::memory_order_acquire)) return;
         std::lock_guard lock(mutex_);
         std::uint64_t oldest = kAfterExecutes;
@@ -380,22 +475,40 @@ public:
             std::lock_guard execute(execute_mutex_);
             for (const auto s : executing_) oldest = (std::min)(oldest, s);
         }
+        // Before the ticket: a list released after this read has had its submissions counted in it.
+        const std::uint64_t oldest_list = leonida::command_list_epochs::oldest();
         const std::uint64_t ticket = submitted();
         bool left = false;
         for (auto& r : retired_) {
             if (r.ticket != kAfterExecutes) continue;
-            if (r.epoch < oldest) r.ticket = ticket;
+            if (r.epoch < oldest && r.lists <= oldest_list) r.ticket = ticket;
             else left = true;
         }
         unstamped_.store(left, std::memory_order_release);
+    }
+    // The replay that was enqueued with `serial` has recorded its submissions (or was dropped). Views retired while
+    // only replays now finished and command lists now gone were live get submitted() as their retire ticket.
+    template<class Submitted>
+    void execute_end(std::uint64_t serial, Submitted&& submitted) {
+        if (!serial) return;
+        {
+            std::lock_guard lock(execute_mutex_);
+            std::erase(executing_, serial);
+        }
+        stamp_retired(submitted);
     }
 
     // Retires every live view overlapping [begin, end), unlinking it from lookup/refresh/watch immediately and
     // deferring its backing storage reclamation until GPU submissions through `retire_ticket` have completed
     // (kAfterExecutes: through the submissions of every replay in progress now, see execute_end).
-    template<class OnRetire = NoopRetire>
+    // With `final_copy` (a refresh's copy), a ready view whose title range is readable now is copied from it once more
+    // before it leaves the refresh: a released range that is still readable (a heap block freed in memory that stays
+    // committed) may hold new bytes, and a list recorded before the release that runs in a submission the view waits
+    // for reads those, as it would have read them in the console's memory. Decommitted or unmapped memory is not
+    // readable, so such a view keeps what it held.
+    template<class OnRetire = NoopRetire, class Copy = NoCopy>
     std::size_t retire_range(Address begin, Address end, std::uint64_t retire_ticket = 0,
-                             OnRetire&& on_retire = {}) {
+                             OnRetire&& on_retire = {}, Copy&& final_copy = {}) {
         if (end <= begin) return 0;
         struct CallbackItem {
             Address source;
@@ -425,13 +538,20 @@ public:
             const std::size_t first_retired = retired_.size();
             for (const auto id : ids) {
                 View& v = views_[id];
+                if constexpr (!std::is_same_v<std::decay_t<Copy>, NoCopy>) {
+                    if (v.ready && final_copy(v.dst, reinterpret_cast<const std::uint8_t*>(v.source), v.size) ==
+                                       GeometryCopy::copied) {
+                        ++final_copies_;
+                        uploaded_ += v.size;
+                    }
+                }
                 detach_tiles_locked(id, v.source, v.size);
                 if (v.ready) {
                     --ready_;
                     v.ready = false;
                 }
                 callbacks.push_back({v.source, v.size, v.va});
-                retired_.push_back({v.va, v.size, retire_ticket, 0});
+                retired_.push_back({v.va, v.size, retire_ticket, 0, 0});
             }
             if (!ids.empty()) {
                 std::unique_lock structure(structure_mutex_);
@@ -447,15 +567,19 @@ public:
                 for (const auto id : ids) fast_.erase({views_[id].source, views_[id].size});
                 for (const auto& k : stale_refused) fast_.erase(k);
             }
-            // No resolve() or find() answers these views from here on, so a replay that begins now cannot name them:
-            // they wait only for the replays begun so far.
+            // No resolve() or find() answers these views from here on, so a replay or command list whose recording
+            // begins now cannot name them: they wait only for replays enqueued so far and command lists already alive.
             if (retire_ticket == kAfterExecutes && !ids.empty()) {
                 std::uint64_t epoch = 0;
                 {
                     std::lock_guard execute(execute_mutex_);
                     epoch = execute_serial_;
                 }
-                for (std::size_t i = first_retired; i < retired_.size(); ++i) retired_[i].epoch = epoch;
+                const std::uint64_t lists = leonida::command_list_epochs::advance();
+                for (std::size_t i = first_retired; i < retired_.size(); ++i) {
+                    retired_[i].epoch = epoch;
+                    retired_[i].lists = lists;
+                }
             }
             for (const auto& k : stale_refused) refused_.erase(k);
             for (const auto id : ids) {
@@ -495,21 +619,21 @@ public:
         return freed;
     }
 
-    // Drains released title ranges recorded by xmem (retiring matching views at `retire_ticket`) and reaps retired
-    // views whose GPU work completed by `completed_ticket`.
-    template<class Device, class OnRetire = NoopRetire>
+    // Drains released title ranges recorded by xmem (retiring matching views at `retire_ticket`, with `final_copy` as
+    // retire_range takes it) and reaps retired views whose GPU work completed by `completed_ticket`.
+    template<class Device, class OnRetire = NoopRetire, class Copy = NoCopy>
     void drain_released(Device& device, std::uint64_t retire_ticket, std::uint64_t completed_ticket,
-                        OnRetire&& on_retire = {}) {
+                        OnRetire&& on_retire = {}, Copy&& final_copy = {}) {
         std::vector<std::pair<Address, Address>> ranges;
         leonida::geometry_writes::take_released(releases_, ranges);
         for (const auto& [begin, end] : ranges) {
-            retire_range(begin, end, retire_ticket, on_retire);
+            retire_range(begin, end, retire_ticket, on_retire, final_copy);
             leonida::title_gpu_views::Range pair{};
             if (end > begin && leonida::title_gpu_views::view_at(begin, 1, pair) &&
                 begin >= pair.gpu && begin - pair.gpu < pair.size) {
                 const Address offset = begin - pair.gpu;
                 const Address span = (std::min)(end - begin, pair.size - offset);
-                retire_range(pair.cpu + offset, pair.cpu + offset + span, retire_ticket, on_retire);
+                retire_range(pair.cpu + offset, pair.cpu + offset + span, retire_ticket, on_retire, final_copy);
             }
         }
         reap(device, completed_ticket);
@@ -522,11 +646,33 @@ public:
         std::lock_guard serial(refresh_mutex_);
         std::unique_lock lock(mutex_);
         ++submissions_;
-        auto now = leonida::geometry_writes::state().serial.load(std::memory_order_acquire);
-        if (serial_ == now && !retry_) return;
+        sync_hot_overlap_locked();
+        const bool has_writes = writes_.pending.load(std::memory_order_acquire);
+        if (!retry_ && !has_writes && hot_overlap_tiles_.empty()) return;
+        bool overflow = false;
+        written_queue_scratch_.clear();
+        if (has_writes) leonida::geometry_writes::take_written(writes_, written_queue_scratch_, overflow);
+        candidate_vas_.clear();
+        const bool full_walk = retry_ || overflow;
+        if (!full_walk) {
+            for (const Address w : written_queue_scratch_) {
+                if (tiles_.find(w) != tiles_.end()) candidate_vas_.push_back(w);
+                if (!peer_to_tiles_.empty()) {
+                    if (const auto pit = peer_to_tiles_.find(w); pit != peer_to_tiles_.end()) {
+                        for (const Address primary : pit->second) candidate_vas_.push_back(primary);
+                    }
+                }
+            }
+            for (const Address h : hot_overlap_tiles_) candidate_vas_.push_back(h);
+            if (candidate_vas_.empty()) return;
+            if (candidate_vas_.size() > 1) {
+                std::sort(candidate_vas_.begin(), candidate_vas_.end());
+                candidate_vas_.erase(std::unique(candidate_vas_.begin(), candidate_vas_.end()), candidate_vas_.end());
+            }
+        }
         const auto start = std::chrono::steady_clock::now();
         const auto before = uploaded_;
-        serial_ = now;
+        serial_ = leonida::geometry_writes::state().serial.load(std::memory_order_acquire);
         retry_ = false;
         refreshing_ = true;
         struct RefreshGuard {
@@ -550,24 +696,46 @@ public:
         // submission fixes its console heap slots then waited for the whole pass (speed-35: 116 ms of fixing a
         // submission with indirect draws on). So the lock is let go every 64 tiles. Walking by key (lower_bound)
         // survives both inserts from resolve() and erasures from retire_range() while unlocked.
-        Address cursor = 0;
-        bool have_cursor = true;
-        std::size_t walked = 0;
-        while (have_cursor) {
-            auto it = tiles_.lower_bound(cursor);
-            if (it == tiles_.end()) break;
-            const Address va = it->first;
-            Tile& tile = it->second;
-            const bool written = update(va, tile);
-            if (tile.retry)
-                for (auto id : tile.views)
-                    if (id < marks_.size() && views_[id].alive) marks_[id] |= kPinned;
-            if (written) written_vas_.push_back(va);
-            if (va > UINTPTR_MAX - tile_size) have_cursor = false;
-            else cursor = va + tile_size;
-            if (!(++walked & 63)) {
-                lock.unlock();
-                lock.lock();
+        const auto is_hot_overlap = [&](Address va) {
+            return !hot_overlap_tiles_.empty() &&
+                   std::binary_search(hot_overlap_tiles_.begin(), hot_overlap_tiles_.end(), va);
+        };
+        if (full_walk) {
+            Address cursor = 0;
+            bool have_cursor = true;
+            std::size_t walked = 0;
+            while (have_cursor) {
+                auto it = tiles_.lower_bound(cursor);
+                if (it == tiles_.end()) break;
+                const Address va = it->first;
+                Tile& tile = it->second;
+                const bool written = update(va, tile);
+                if (tile.retry)
+                    for (auto id : tile.views)
+                        if (id < marks_.size() && views_[id].alive) marks_[id] |= kPinned;
+                if (written || (!tile.retry && is_hot_overlap(va))) written_vas_.push_back(va);
+                if (va > UINTPTR_MAX - tile_size) have_cursor = false;
+                else cursor = va + tile_size;
+                if (!(++walked & 63)) {
+                    lock.unlock();
+                    lock.lock();
+                }
+            }
+        } else {
+            std::size_t walked = 0;
+            for (const Address va : candidate_vas_) {
+                auto it = tiles_.find(va);
+                if (it == tiles_.end()) continue;
+                Tile& tile = it->second;
+                const bool written = update(va, tile);
+                if (tile.retry)
+                    for (auto id : tile.views)
+                        if (id < marks_.size() && views_[id].alive) marks_[id] |= kPinned;
+                if (written || (!tile.retry && is_hot_overlap(va))) written_vas_.push_back(va);
+                if (!(++walked & 63)) {
+                    lock.unlock();
+                    lock.lock();
+                }
             }
         }
         const std::size_t changed_tiles = written_vas_.size();
@@ -618,7 +786,10 @@ public:
         for (std::size_t id = 0; id < marks_.size(); ++id)
             if ((marks_[id] & (kWhole | kPinned)) == kWhole && views_[id].alive) fill(views_[id], copy);
         written_vas_.clear();
-        if (uploaded_ != before) ++dirty_refreshes_;
+        if (uploaded_ != before) {
+            ++dirty_refreshes_;
+            leonida::submit_phases::note_change(leonida::submit_phases::change_geometry);  // not a "submit floor" one
+        }
         refilled_ += uploaded_ - before;
         const auto end = std::chrono::steady_clock::now();
         refresh_time_ += end - start;
@@ -666,14 +837,17 @@ public:
         if (!effective_cap()) return;
         std::lock_guard lock(mutex_);
         std::fprintf(stderr, "[rt] geometry buffers: seen %zu, backed %zu (%llu bytes), populated %llu, cap %llu MiB, "
-                             "cap refused %llu, retried ok %llu, evicted %llu (reaped %llu, retired %zu), "
-                             "allocation failures %llu, uploads %llu (%llu bytes), watched tiles %zu, reserved %llu bytes\n",
+                             "cap refused %llu, retried ok %llu, evicted %llu (reaped %llu, retired %zu, copied at "
+                             "retirement %llu), allocation failures %llu, uploads %llu (%llu bytes), watched tiles %zu, "
+                             "reserved %llu bytes (%s)\n",
                      keys_.size() + refused_.size(), live_views_, (unsigned long long)bytes_, (unsigned long long)ready_,
                      (unsigned long long)(effective_cap() >> 20), (unsigned long long)cap_refusals_,
                      (unsigned long long)retries_succeeded_, (unsigned long long)evicted_,
-                     (unsigned long long)reaped_, retired_.size(), (unsigned long long)allocation_failures_,
+                     (unsigned long long)reaped_, retired_.size(), (unsigned long long)final_copies_,
+                     (unsigned long long)allocation_failures_,
                      (unsigned long long)uploads_, (unsigned long long)uploaded_, tiles_.size(),
-                     static_cast<unsigned long long>(pool_.reserved()));
+                     static_cast<unsigned long long>(pool_.reserved()),
+                     pool_.system_memory() ? "system memory" : "device-local");
         std::fprintf(stderr, "[rt] geometry refresh: %llu/%llu submissions uploaded dirty views, %llu bytes (%llu views by "
                              "their written tiles only); %.3f s checking and refreshing sources, %llu bytes cleared\n",
                      static_cast<unsigned long long>(dirty_refreshes_), static_cast<unsigned long long>(submissions_),
@@ -688,6 +862,9 @@ public:
             if (tile.primary) leonida::geometry_writes::release(va);
         }
         tiles_.clear();
+        peer_to_tiles_.clear();
+        hot_overlap_tiles_.clear();
+        hot_gen_seen_ = ~std::uint64_t(0);
         {
             std::unique_lock structure(structure_mutex_);
             keys_.clear();
