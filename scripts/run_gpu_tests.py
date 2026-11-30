@@ -56,6 +56,7 @@ from check import barycentric_problem
 from check import NAN_PAYLOAD_TEST, nan_payload_problem
 from check import GET_LOD_TESTS, STORE_WORDS, get_lod_test, store_words_problem   # TEST-184: image atomics and queries
 from check import wide_pixel_skip   # ps_w64x_readlane: judged only where the fragment stage was required 64-wide
+from check import paravirtual_exp2_skip   # ps_exp_f32_denorm_rt: judged only where OpExp2 is exact on 2^-125
 from check import FMA_FUSED_ENV, judge_fma_fused   # cs_fma_fused: strict under LEONIDA_FMA=khr, fused/split under glsl
 from check import bary_persp_problem   # ps_persp_bary's perspective-correct reference
 
@@ -1628,6 +1629,7 @@ def run_suite(a, work: str) -> int:
                 # TEST-175: docs/design.md rules that were checked on the CPU only (derivations in the .asm headers)
                 "ps_cmp_nlg": (0x40000037, 0x40000007, 0x40000001, 0x3F800000),
                 "ps_far_branch": (0x00000007, 0x00000013, 0x00000051, 0x0000000B),   # far branches (.asm header)
+                "ps_pops_wait_loop": (0x00000001, 0x00000000, 0x3F800000, 0x3F800000),   # POPS wait loop (.asm header)
                 "ps_vcmp_f16": (0x48A12080, 0x4CE9B1A2, 0x4BA72C98, 0x4FEFBDBA),   # 16-bit float v_cmp e32 (.asm header)
                 "ps_vcmp_f16_e64": (0x44C11100, 0x4CF171C1, 0x47C71D18, 0x4FF77DD9),   # same, e64 with swapped operands
                 "ps_vcmpx_f16": (0x68A12080, 0x6CE9B1A2, 0x6BA72C98, 0x6FEFBDBA),   # 16-bit float v_cmpx e32 (.asm header)
@@ -1653,6 +1655,9 @@ def run_suite(a, work: str) -> int:
                 "ps_w64x_readlane": (0x40000079, 0x40000010, 0x40000064, 0x400000BE),   # same expectation as check.py
             }
             if skip := wide_pixel_skip(name, msg):   # a 64-wide pixel stage the device could not give: nothing to judge
+                results.append((name, None, str(skip)))
+                continue
+            if skip := paravirtual_exp2_skip(name, msg):   # Apple Paravirtual: OpExp2 is two ulps low on 2^-125
                 results.append((name, None, str(skip)))
                 continue
             if name in const_wants:

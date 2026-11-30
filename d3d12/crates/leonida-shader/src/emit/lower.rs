@@ -5623,15 +5623,37 @@ impl<'a> Lower<'a> {
     /// is. The same finding as fxceless/victory-fork f6a09d3 (pull request
     /// #1026 there, GPL-3.0).
     fn legacy_mad(&mut self, a: V, b: V, addend: V) -> V {
+        let (orig_a, orig_b) = (a, b);
         let (a, b, addend) = (self.flush_subnormal(a), self.flush_subnormal(b), self.flush_subnormal(addend));
         let fused = self.fmad(a, b, addend);
         let c = self.cur;
         let zero = self.s.m.f32(0);
+        // +0 + addend: a zero addend's sign comes out as an addition makes it.
+        let plain = self.s.m.bin(c, Bin::Add, zero, addend);
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            let (fa, fb) = (self.s.m.bounded(orig_a, 12).is_some(), self.s.m.bounded(orig_b, 12).is_some());
+            let normal_finite = |l: &Self, x: V| {
+                l.s.m
+                    .float_k(x)
+                    .is_some_and(|k| k.abs() >= f32::from_bits(0x0080_0000) && k.is_finite())
+            };
+            if orig_a == orig_b || fa && fb || normal_finite(self, orig_a) || normal_finite(self, orig_b) {
+                return fused;
+            }
+            let asked = match (fa, fb) {
+                (true, _) => a,
+                (_, true) => b,
+                _ => {
+                    let (a, b) = (self.unary(6, a), self.unary(6, b));
+                    self.binary(36, a, b)
+                }
+            };
+            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+            return self.s.m.select(c, z, plain, fused);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let either = self.s.m.bin(c, Bin::Or, az, bz);
-        // +0 + addend: a zero addend's sign comes out as an addition makes it.
-        let plain = self.s.m.bin(c, Bin::Add, zero, addend);
         self.s.m.select(c, either, plain, fused)
     }
 

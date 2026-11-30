@@ -13373,6 +13373,9 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
+            // Leonida: with `LEONIDA_CAPTURE_SHOWN=1`, what the swap chain shows is saved too (generated frames).
+            #[cfg(feature = "diagnostics")]
+            crate::shown::install(&swap_chain, &self.device, &self.queue);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

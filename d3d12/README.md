@@ -531,8 +531,11 @@ What to expect:
   limit about a minute into the world (`0x8007000E`, then a driver fault).
   The 3072 MiB cap from [PR #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6)
   let eligible title memory windows use CPU-mapped VRAM while the card had room.
-  The launcher sets it by itself on PCs with under 24 GB of RAM (Windows lets
-  the card share half the RAM) and leaves it off on larger ones. Pass a cap in
+  The launcher sets it by itself on PCs with under 48 GB of RAM (Windows lets
+  the card share half the RAM), unless the card has under 6 GB, and leaves it
+  off otherwise. It only takes effect where the card has GPU upload heaps
+  (resizable BAR, and a Windows and driver that offer it): without them the
+  runtime logs once that the cap does nothing. Pass a cap in
   MiB to `play-nvidia.ps1` or any resolution wrapper to choose for yourself:
   `-WindowsBarMB 0` disables it, and `-More @{LEONIDA_WINDOWS_BAR_MB='...'}`
   takes precedence.
