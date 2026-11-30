@@ -2517,9 +2517,11 @@ void test_depth_readonly_dsv_and_concurrent_srv() {
         g_ds.pipeline = fake_handle<VkPipeline>(0x799);
         g_ds.depth_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
         g_ds.depth_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        g_ds.variant = [](std::uint32_t f) { return fake_handle<VkPipeline>(0x7a0 + f); };
         env.gfx[9] = g_ds;
 
         env.vk.separate_depth_stencil_layouts = true;
+        env.vk.separate_depth_stencil_attachment_access = true;
         env.vk.begin_rendering = +[](VkCommandBuffer, const VkRenderingInfo* info) {
             CapturedRendering c{};
             if (info->pDepthAttachment) {
@@ -2732,7 +2734,32 @@ void test_depth_readonly_dsv_and_concurrent_srv() {
     const auto vkCreateGraphicsPipelines = dev.fn<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines");
     const auto vkDestroyPipeline = dev.fn<PFN_vkDestroyPipeline>("vkDestroyPipeline");
 
-    const bool has_stencil = dev.depth_format_usable(VK_FORMAT_D32_SFLOAT_S8_UINT);
+    const auto query_separate_access = [](vktest::Device& d) -> bool {
+#ifdef VK_KHR_MAINTENANCE_7_EXTENSION_NAME
+        const auto get_props2 = d.instance_fn<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2");
+        const auto enum_exts =
+            d.instance_fn<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
+        if (!get_props2 || !enum_exts) return false;
+        std::uint32_t ext_count = 0;
+        if (enum_exts(d.physical, nullptr, &ext_count, nullptr) != VK_SUCCESS || !ext_count) return false;
+        std::vector<VkExtensionProperties> exts(ext_count);
+        if (enum_exts(d.physical, nullptr, &ext_count, exts.data()) != VK_SUCCESS) return false;
+        const bool has_m7 = std::any_of(exts.begin(), exts.end(), [](const auto& e) {
+            return std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_7_EXTENSION_NAME) == 0;
+        });
+        if (!has_m7) return false;
+        VkPhysicalDeviceMaintenance7PropertiesKHR m7{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m7};
+        get_props2(d.physical, &props2);
+        return m7.separateDepthStencilAttachmentAccess == VK_TRUE;
+#else
+        (void)d;
+        return false;
+#endif
+    };
+    const bool separate_access = query_separate_access(dev);
+    const bool has_stencil = separate_access && dev.depth_format_usable(VK_FORMAT_D32_SFLOAT_S8_UINT);
     const VkFormat depth_fmt = has_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
     const VkImageAspectFlags depth_aspects =
         VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
@@ -2909,7 +2936,8 @@ void test_depth_readonly_dsv_and_concurrent_srv() {
     CHECK(vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &gp_ci, nullptr, &p_ro_both) == VK_SUCCESS);
 
     {
-        VulkanContext ctx(dev.device_proc, dev.device, true, dev.conditional_rendering, dev.buffer_device_address);
+        VulkanContext ctx(dev.device_proc, dev.device, true, dev.conditional_rendering, dev.buffer_device_address,
+                          false, {}, separate_access);
         CHECK(ctx.loaded());
         VulkanQueue queue(ctx, dev.queue, dev.family);
         CHECK(queue.ok());
@@ -2963,10 +2991,12 @@ void test_depth_readonly_dsv_and_concurrent_srv() {
         gp1.depth_format = depth_fmt;
         gp1.depth_aspects = depth_aspects;
         gp1.vertex_slots = 0b1;
+        gp1.depth_writes = false;
         ctx.add_graphics_pipeline(101, gp1);
 
         GraphicsPipeline gp2 = gp1;
         gp2.pipeline = p_ro_both;
+        gp2.stencil_writes = false;
         ctx.add_graphics_pipeline(102, gp2);
 
         CommandList list;
@@ -3085,7 +3115,32 @@ void test_depth_pso_readonly_writable_dsv_gpu() {
     const auto vkCreateGraphicsPipelines = dev.fn<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines");
     const auto vkDestroyPipeline = dev.fn<PFN_vkDestroyPipeline>("vkDestroyPipeline");
 
-    const bool has_stencil = dev.depth_format_usable(VK_FORMAT_D32_SFLOAT_S8_UINT);
+    const auto query_separate_access = [](vktest::Device& d) -> bool {
+#ifdef VK_KHR_MAINTENANCE_7_EXTENSION_NAME
+        const auto get_props2 = d.instance_fn<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2");
+        const auto enum_exts =
+            d.instance_fn<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
+        if (!get_props2 || !enum_exts) return false;
+        std::uint32_t ext_count = 0;
+        if (enum_exts(d.physical, nullptr, &ext_count, nullptr) != VK_SUCCESS || !ext_count) return false;
+        std::vector<VkExtensionProperties> exts(ext_count);
+        if (enum_exts(d.physical, nullptr, &ext_count, exts.data()) != VK_SUCCESS) return false;
+        const bool has_m7 = std::any_of(exts.begin(), exts.end(), [](const auto& e) {
+            return std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_7_EXTENSION_NAME) == 0;
+        });
+        if (!has_m7) return false;
+        VkPhysicalDeviceMaintenance7PropertiesKHR m7{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m7};
+        get_props2(d.physical, &props2);
+        return m7.separateDepthStencilAttachmentAccess == VK_TRUE;
+#else
+        (void)d;
+        return false;
+#endif
+    };
+    const bool separate_access = query_separate_access(dev);
+    const bool has_stencil = separate_access && dev.depth_format_usable(VK_FORMAT_D32_SFLOAT_S8_UINT);
     const VkFormat depth_fmt = has_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
     const VkImageAspectFlags depth_aspects =
         VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
@@ -3273,7 +3328,8 @@ void test_depth_pso_readonly_writable_dsv_gpu() {
     CHECK(vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &gp_ci, nullptr, &p_disabled) == VK_SUCCESS);
 
     {
-        VulkanContext ctx(dev.device_proc, dev.device, true, dev.conditional_rendering, dev.buffer_device_address);
+        VulkanContext ctx(dev.device_proc, dev.device, true, dev.conditional_rendering, dev.buffer_device_address,
+                          false, {}, separate_access);
         CHECK(ctx.loaded());
         VulkanQueue queue(ctx, dev.queue, dev.family);
         CHECK(queue.ok());
