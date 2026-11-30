@@ -247,6 +247,10 @@ contents is not touched or needed.
   kept as it is, so the title's code finds the symbols as before. The output holds those tags of the game's movie: keep it
   on your PC, never commit it. `--pad-inflated 28148 --out ps_prompt_glyphs.gfx` builds the standalone movie
   (with its own ActionScript block, which has never run in the title) padded to the same length.
+  `--mono` draws the PlayStation glyphs in a look close to the PS5's own prompts: white keys and discs with black
+  symbols, and the d-pad as the DualSense's four separate arrow keys pointing at the middle (the pressed ones white,
+  the rest grey). Its sprites have no see-through box behind them: a highlight's colour change showed that box as a
+  black halo.
 - **Checking it.** Run with `LEONIDA_PROMPTS=playstation` (or `keyboard`) and look in the log for
   `prompt glyphs: PlayStation movie loaded` (or `keyboard movie loaded`) and `prompt glyphs: the title reads its glyph
   movie`, which names the family and the glyphs served. If the second line never appears, the title does not read the

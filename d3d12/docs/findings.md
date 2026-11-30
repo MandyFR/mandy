@@ -1202,6 +1202,36 @@ the card's own 55 ms.
   +-0.32 and -0.46 +-0.32 ms, the submitting thread -0.06 +-0.30 and -0.29 +-0.31. The frame here waits for the
   submitting thread (0.0 ms on the card in the frame line), so the card's 1.3 ms shows only once that thread is
   quicker. Kept on.
+- **Where the submitting thread's time goes, sampled (2026-11-30, the merged build 31439e0b4, standing, Series X,
+  frame generation; `LEONIDA_PROFILE` every 4 ms from 200 to 260 s, runs d180 and d181).** The submitting thread is
+  busy 68% of its samples and waits 32%. Of its waits, 53% are in `queue::ahead_of_frame` (the list ahead of each
+  frame: the views' pool looking at the heap's slots), about 12 ms of a frame of some 80; 20% in `Host::submit`
+  helping the wide pool refresh copies and waiting for its last jobs; 5% in a descriptor drop; 2% for landing jobs.
+  Its work (inclusive): `Host::submit` 66%, `ahead_of_frame` 25%, the wide refreshes 13%, `stale_under_flights` 7%,
+  the write watch 6%, the driver 6-7%, `merge_under_writes` 6%, the present 6%. Meanwhile our helper pools stand
+  idle: landing 97.8% of their samples waiting, records (9 threads) 99.7%, the wide pool 94.6%, picked textures
+  99.9%, the heap sync 95%; the six list threads are busy 76%, of it the tables (`State::tables` 6.3% self,
+  `descriptor::view_at` 5.3%, the per-recording views 4.0%). So the frame stands on one thread waiting for pools
+  that are mostly asleep: main's wider pools and the list ahead split in two (`whab1`/`whab2` by turns) are the
+  first thing to measure, and the views made by a list thread kept past its recording (the VIctory team's table
+  view memo with epochs, through kylepelham/El1xr) the next, once epochs are kept for every change of a texture's or
+  a buffer's host copy.
+- **Main's switches of 2026-11-29 on this card, by turns of 4 s standing (two runs each, no pipeline past its wait).**
+  Its three new launcher defaults (d198): `LEONIDA_QUICK_FIND_WINDOWS` the frame's median -0.00 +-0.44 and -0.16
+  +-0.48 ms, renderer port 2 (`LEONIDA_PORT_DESCRIPTORS`) -0.40 +-0.44 and -0.68 +-0.48, scoped copy forgetting
+  (`LEONIDA_COPY_SCOPED`) -0.76 +-0.53 and -0.86 +-0.54 (the submitting thread -0.98 and -1.17): together a millisecond
+  or so here against 2 to 3.4 ms each on the RX 6800 they were measured on; kept on. The helper counts and the list
+  ahead split (d196): `LEONIDA_VIEW_THREADS_WIDE` -0.17 +-0.25 and -0.27 +-0.35, `LEONIDA_RECORD_THREADS_WIDE` +0.18
+  +-0.25 and +0.38 +-0.35, `LEONIDA_AHEAD_SPLIT` -0.22 +-0.29 and -0.73 +-0.39 (means -0.65 and -0.66),
+  `LEONIDA_WIDE_HALF` +0.84 +-0.34 and +1.24 +-0.44 (the card +0.73 and +1.70; the submitting thread works 0.6-0.9 ms
+  less, the frame is slower: six helpers beside the title's threads on six cores). So wider pools do not take away
+  the submitting thread's wait for the list ahead of the frame that the profile shows; the list split in two takes
+  about half a millisecond.
+  The same night, by turns of 4 s standing, two runs each: `LEONIDA_BATCH_KEPT` (d185) -0.35 +-0.37 and -0.28
+  +-0.44 ms median, `LEONIDA_PRESENT_SMOOTH` (d186) -0.12 +-0.40 and -0.07 +-0.37: neither moves the frame (the
+  smoother is for the steadiness of presents, which these fits do not see). With frame generation a stable 30
+  frames shown needs 15 rendered, 66.7 ms a frame: the standing frame is 63-82 ms by view (79 on average, d156),
+  the tours' 71-73.
 - **After a translator change the world waits for the pipelines the warm did not make.** Standing and touring with
   chain30's build (new translations): pipelines not made within their 10 s wait (`LEONIDA_PIPELINE_WAIT_MS=10000`,
   each waited for once) were 10 in the second run (d173), 55 in the third (d154) and none in the fifth and sixth
@@ -1247,3 +1277,10 @@ their own counts (`LEONIDA_MESH_COUNTS=1 LEONIDA_WAVE_WHY=1 LEONIDA_HOST_WAVE=32
 <shaders.rpf>`), and what it saves on the card: the GPU timing lines of 910b4be059bfb28f, ff2afa5e9a460ff0,
 adc5c689b0552cc2, 89a622617919c92a, 321d411b20a35ef9 and db875f50a166bd91 with and without it, with the
 translations and pipelines made ahead (`leonida shaders`, `leonida warm --used`) under the same setting.
+
+Timed (2026-11-30, the merged build, GPU timing runs standing, 27 reports each; d183 without, d184 with, after a
+tour that made its pipelines): the card 49.8 -> 51.5 ms a frame, the indirect draws 28.1 -> 29.4, the mesh kinds
+2.1 -> 2.2; of the six named, 910b4be059bfb28f 0.50 -> 0.51, ff2afa5e9a460ff0 1.25 -> 1.28, adc5c689b0552cc2 0.92 ->
+1.17 (114 -> 125 draws a frame), 89a622617919c92a 1.43 -> 1.44, 321d411b20a35ef9 0.48 -> 0.47. No gain on this
+card: the primitive stage that takes every slot costs NVIDIA less than the counts' barrier and group-shared word
+cost the programs. Left off. (The tour with it on, d157, drew as without.)

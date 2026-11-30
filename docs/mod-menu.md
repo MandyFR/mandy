@@ -246,8 +246,21 @@ player's reference.
 
 Teleports go through the title's own teleport now when its natives are found: `teleport <x> <y> <z>`, and the
 menu's Teleport page, call SET_ENTITY_COORDS on PLAYER_PED_ID's reference (the place as four packed floats, the
-axis flags off and the area cleared), in place of the write of the ped's position below. Not yet seen in the
-running title.
+axis flags off and the area cleared), in place of the write of the ped's position below.
+
+Seen in the running title (run d195): 6,805 natives found by their handlers; PLAYER_PED_ID gave a reference of
+two slots; god mode on and off with it; and the teleport moved the player at once, but into the bay far from the
+deck: the place the actions had read (the ped's +0x70) is not in the world's coordinates. The title keeps an
+entity's place relative to an origin of its own, and GET_ENTITY_COORDS turns it into the world's (the native
+database says the command decodes +0x70). So the place the actions give (`game_actions::position`, the info line,
+the Teleport page's own place and its saved spots) is now GET_ENTITY_COORDS on the player, read on the title's
+thread a few times a second, and `lift <metres>` sets the player that far above it.
+
+The time of day set while the title still loads can end it: run d197 set 23:00 sixty seconds after the start and the
+title stopped within two seconds (an access violation, a write of title memory in KERNELBASE on another thread).
+Set in the world (run d199, at 120 s) it did not, and the night it gave looked as it should (the moon, the stars,
+the bridge's lights, a lit porch; no one-frame dips or spikes in 545 frames). Scripts set the time once the world is
+there.
 
 ## What is not there yet, and why
 

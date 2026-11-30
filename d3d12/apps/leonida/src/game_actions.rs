@@ -14,7 +14,8 @@
 //!   `pause <0|1>`, `weather <n|name|free>`, `nudge <dx> <dy> <dz> [frames]`, `spawn <model name|0x key>` (a
 //!   vehicle of any model the title has, made by the spawn its vehicle cheats call), `god <0|1>` (the player
 //!   invincible, through the title's natives found by their handlers: `leonida_loader::natives`),
-//!   `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS; the menu's Teleport page goes there too),
+//!   `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
+//!   Teleport page goes there too), `lift <metres>` (that far above the player's place in the world),
 //!   and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
@@ -75,6 +76,9 @@ pub enum Request {
     God(bool),
     /// The player's ped set at a place by the title's own teleport: SET_ENTITY_COORDS on PLAYER_PED_ID's reference.
     Teleport { to: [f32; 3] },
+    /// The player's ped set so many metres above (or below) its place in the world (GET_ENTITY_COORDS, then
+    /// [`Request::Teleport`]).
+    Lift(f32),
     /// A native by its hash with these argument slots, its first four result slots into the log (for tests: the
     /// arguments are the caller's to get right).
     Native { hash: u64, args: Vec<u64> },
@@ -114,6 +118,12 @@ static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
 static GOD_AT: AtomicU64 = AtomicU64::new(0);
+/// Whether the natives that give the player's place in the world were found; that place, and the update it was read
+/// at (on the title's thread, every [`WORLD_EVERY`] updates: the menu's thread may not call a native).
+static WORLD_ON: AtomicBool = AtomicBool::new(false);
+static WORLD: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static WORLD_AT: AtomicU64 = AtomicU64::new(0);
+const WORLD_EVERY: u64 = 15;
 static CLOCK_SYNC: AtomicBool = AtomicBool::new(false);
 /// The position a warp holds, and for how many more frames.
 static WARP: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
@@ -191,6 +201,11 @@ const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 /// a ped's reference (two slots); it resets the ped's wanted state.
 const SET_ENTITY_COORDS: u64 = 0xF9F5_FD94_F97B_C258;
 const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
+/// GET_ENTITY_COORDS: an entity's reference (two slots) and a flag; its place in the world as four floats (two
+/// slots). The title keeps an entity's place at +0x70 relative to an origin of its own, which this native turns into
+/// the world's coordinates SET_ENTITY_COORDS takes: a place read at +0x70 and set through the native was elsewhere
+/// (run d195, the player in the bay far from the deck the numbers were read on).
+const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 
 /// The most argument slots a native call passes.
 const NATIVE_SLOTS: usize = 32;
@@ -330,6 +345,7 @@ fn parse_command(text: &str) -> Result<Command, String> {
         }
         "god" => Request::God(int(0)? != 0),
         "teleport" => Request::Teleport { to: [float(0)?, float(1)?, float(2)?] },
+        "lift" => Request::Lift(float(0)?),
         "native" => {
             let slot = |word: &str| -> Result<u64, String> {
                 match word.strip_prefix("0x") {
@@ -675,7 +691,21 @@ impl Game {
                 // (what the flags do here is not checked); the last float 0.
                 // SAFETY: as above; SET_ENTITY_COORDS with its nine slots.
                 unsafe { self.native(SET_ENTITY_COORDS, &[me[0], me[1], place[0], place[1], 0, 0, 0, 1, 0]) }?;
-                Ok(format!("the player set at ({:.1}, {:.1}, {:.1}); the ped is at {:?}", to[0], to[1], to[2], self.position()))
+                // SAFETY: forwarded from this function's contract.
+                let world = unsafe { self.world_position() };
+                Ok(format!(
+                    "the player set at ({:.1}, {:.1}, {:.1}); now at {world:?} in the world ({:?} as the ped keeps it)",
+                    to[0],
+                    to[1],
+                    to[2],
+                    self.position()
+                ))
+            }
+            Request::Lift(by) => {
+                // SAFETY: forwarded from this function's contract.
+                let [x, y, z] = unsafe { self.world_position() }.ok_or("the player's place in the world does not read")?;
+                // SAFETY: as above.
+                unsafe { self.perform(&Request::Teleport { to: [x, y, z + by] }, frame) }
             }
             Request::Native { hash, ref args } => {
                 // SAFETY: forwarded from this function's contract; the arguments are the asker's.
@@ -685,6 +715,22 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
         }
+    }
+
+    /// The player's place in the world ([`GET_ENTITY_COORDS`] on PLAYER_PED_ID's reference).
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn world_position(&self) -> Option<[f32; 3]> {
+        // SAFETY: forwarded from this function's contract; PLAYER_PED_ID takes no arguments.
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }.ok()?;
+        if me[0] == 0 {
+            return None;
+        }
+        // SAFETY: as above; GET_ENTITY_COORDS with the reference's two slots and its flag.
+        let out = unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 1]) }.ok()?;
+        let place = [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
+        place.iter().all(|c| c.is_finite() && c.abs() < 1.0e6).then_some(place)
     }
 
     /// Calls the native with `hash` ([`call_native`]); its first four result slots.
@@ -740,7 +786,14 @@ impl Game {
             RAN_LATER.load(Ordering::Relaxed),
         );
         let ped = self.ped();
-        let _ = writeln!(s, "  player ped {ped:x?}, position {:?}, forward {:?}", self.position(), self.forward());
+        // SAFETY: forwarded from this function's contract.
+        let world = unsafe { self.world_position() };
+        let _ = writeln!(
+            s,
+            "  player ped {ped:x?}, in the world {world:?}, position as the ped keeps it {:?}, forward {:?}",
+            self.position(),
+            self.forward()
+        );
         // The global `player_context` reads: the vehicle the player is in, null on foot.
         let vehicle = self.at(Site::PlayerVehicle).and_then(mem::read_u64);
         let _ = writeln!(s, "  player's vehicle {vehicle:x?}");
@@ -813,6 +866,13 @@ impl Game {
                 }
             }
         }
+        if WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY {
+            WORLD_AT.store(frame, Ordering::Relaxed);
+            // SAFETY: forwarded from this function's contract.
+            if let Some(place) = unsafe { self.world_position() } {
+                *WORLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(place);
+            }
+        }
         if GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY {
             // SAFETY: forwarded from this function's contract.
             if let Err(why) = unsafe { self.perform(&Request::God(true), frame) } {
@@ -858,6 +918,7 @@ fn work_waits(frame: u64) -> bool {
         // What is kept up is looked at twice a second or so.
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
+        || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -917,10 +978,16 @@ fn ask(request: Request) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(request);
 }
 
-/// Where the player's ped is, when the game actions are on and there is one (the title's own global, which its
-/// own position function reads).
+/// Where the player's ped is, when the game actions are on and there is one: its place in the world when the natives
+/// for it were found (read on the title's thread, the last one read; `None` until then), as the teleport takes it;
+/// else the place as the ped keeps it (the title's own global, which its own position function reads). Never one of
+/// them for the other.
 pub fn position() -> Option<[f32; 3]> {
-    GAME.get()?.position()
+    let game = GAME.get()?;
+    if WORLD_ON.load(Ordering::Relaxed) {
+        return *WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    game.position()
 }
 
 /// The horizontal direction the ped faces, as a unit vector.
@@ -1149,6 +1216,10 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         game.natives.repeated,
         game.natives.unplaced
     );
+    WORLD_ON.store(
+        [PLAYER_PED_ID, GET_ENTITY_COORDS].iter().all(|&hash| game.natives.find(hash).is_some()),
+        Ordering::Relaxed,
+    );
     println!(
         "game actions   on ({}=1): the title's cheat update is hooked; {} of {} things found; log in {}",
         places::ENV,
@@ -1309,6 +1380,7 @@ mod tests {
         assert_eq!(parse_command("god 1"), d(Request::God(true)));
         assert_eq!(parse_command("god 0"), d(Request::God(false)));
         assert_eq!(parse_command("teleport 1 2.5 -3"), d(Request::Teleport { to: [1.0, 2.5, -3.0] }));
+        assert_eq!(parse_command("lift 4"), d(Request::Lift(4.0)));
         assert_eq!(parse_command("native 0x6471F11FF69D8A77"), d(Request::Native { hash: 0x6471_F11F_F69D_8A77, args: vec![] }));
         assert_eq!(
             parse_command("native 0x10 1 -1 0xff"),
