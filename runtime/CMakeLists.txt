@@ -2787,7 +2787,9 @@ if(TARGET Vulkan::Headers)
     add_test(NAME vk_target_dump_off COMMAND vk_target_dump_test --off)
     add_test(NAME vk_target_dump_frame2 COMMAND vk_target_dump_test --frame2)
     add_test(NAME vk_target_dump_invalid COMMAND vk_target_dump_test --invalid)
+    add_test(NAME vk_target_dump_shared_scope COMMAND vk_target_dump_test --shared-scope)
     set_tests_properties(vk_target_dump vk_target_dump_off vk_target_dump_frame2 vk_target_dump_invalid
+                         vk_target_dump_shared_scope
                          PROPERTIES SKIP_RETURN_CODE 77)
     foreach(dispatch_count RANGE 0 2)
       add_test(NAME vk_target_dump_count_${dispatch_count} COMMAND vk_target_dump_test --count-${dispatch_count})

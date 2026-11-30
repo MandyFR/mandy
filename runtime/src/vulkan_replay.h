@@ -5864,12 +5864,21 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
     };
 
     detail::RenderingScope scope{};
+    const detail::PreparedDraw* scope_dump_draw = nullptr;
+    std::array<VkImageLayout, detail::max_render_targets> scope_dump_color_layouts{};
+    VkImageLayout scope_dump_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     gpu_profile::Kind scope_profile_kind = gpu_profile::Kind::graphics;
     std::uintptr_t scope_profile_id = 0;
     const auto end_scope = [&] {
         if (!scope.active) return;
         vk.end_rendering(command_buffer);
         scope.active = false;
+        if (vk.target_dump && scope_dump_draw) {
+            detail::dump_rendering_targets(*vk.target_dump, command_buffer, *scope_dump_draw,
+                                           scope_dump_color_layouts, scope_dump_depth_layout, separate,
+                                           predicate.buffer ? &predicate : nullptr);
+            scope_dump_draw = nullptr;
+        }
     };
 
     for (std::size_t i = 0; i < commands.size(); ++i) {
@@ -6144,6 +6153,11 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                     scope_profile_kind = draw->mesh ? gpu_profile::Kind::mesh : gpu_profile::Kind::graphics;
                     scope_profile_id = draw->pipeline;
                 }
+                if (vk.target_dump) {
+                    scope_dump_draw = &d;
+                    scope_dump_color_layouts = color_layouts;
+                    scope_dump_depth_layout = depth_state.depth_layout;
+                }
             }
             if (d.pipeline && graphics.writes_buffer && vk.on_buffer_write)
                 vk.on_buffer_write(vk.on_buffer_write_context);
@@ -6307,12 +6321,6 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if constexpr (Checkpoints) {
                 if (checkpoints->submission.markers) end_scope();
                 checkpoints->drawn(command_buffer);
-            }
-            if (vk.target_dump) {
-                end_scope();
-                detail::dump_rendering_targets(*vk.target_dump, command_buffer, d, color_layouts,
-                                               depth_state.depth_layout, separate,
-                                               predicate.buffer ? &predicate : nullptr);
             }
             continue;
         }

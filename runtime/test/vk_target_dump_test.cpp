@@ -668,8 +668,12 @@ void register_scene(VulkanContext& context, VkImage rt0, VkImage rt1, VkImage ua
 PFN_vkGetDeviceProcAddr g_real_get_device_proc = nullptr;
 PFN_vkCmdCopyImageToBuffer g_real_copy_image_to_buffer = nullptr;
 PFN_vkCreateBuffer g_real_create_buffer = nullptr;
+PFN_vkCmdBeginRendering g_real_begin_rendering = nullptr;
+PFN_vkCmdEndRendering g_real_end_rendering = nullptr;
 std::uint32_t g_copy_image_to_buffer_calls = 0;
 std::uint32_t g_create_buffer_calls = 0;
+std::uint32_t g_begin_rendering_calls = 0;
+std::uint32_t g_end_rendering_calls = 0;
 
 VKAPI_ATTR void VKAPI_CALL counting_copy_image_to_buffer(VkCommandBuffer cb, VkImage src, VkImageLayout layout,
                                                          VkBuffer dst, std::uint32_t count,
@@ -684,6 +688,16 @@ VKAPI_ATTR VkResult VKAPI_CALL counting_create_buffer(VkDevice dev, const VkBuff
     return g_real_create_buffer(dev, info, alloc, buffer);
 }
 
+VKAPI_ATTR void VKAPI_CALL counting_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo* info) {
+    ++g_begin_rendering_calls;
+    g_real_begin_rendering(cb, info);
+}
+
+VKAPI_ATTR void VKAPI_CALL counting_end_rendering(VkCommandBuffer cb) {
+    ++g_end_rendering_calls;
+    g_real_end_rendering(cb);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL counting_get_device_proc(VkDevice dev, const char* name) {
     PFN_vkVoidFunction fn = g_real_get_device_proc(dev, name);
     if (!fn) return nullptr;
@@ -694,6 +708,14 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL counting_get_device_proc(VkDevice dev, 
     if (std::strcmp(name, "vkCreateBuffer") == 0) {
         g_real_create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(fn);
         return reinterpret_cast<PFN_vkVoidFunction>(&counting_create_buffer);
+    }
+    if (std::strcmp(name, "vkCmdBeginRendering") == 0 || std::strcmp(name, "vkCmdBeginRenderingKHR") == 0) {
+        g_real_begin_rendering = reinterpret_cast<PFN_vkCmdBeginRendering>(fn);
+        return reinterpret_cast<PFN_vkVoidFunction>(&counting_begin_rendering);
+    }
+    if (std::strcmp(name, "vkCmdEndRendering") == 0 || std::strcmp(name, "vkCmdEndRenderingKHR") == 0) {
+        g_real_end_rendering = reinterpret_cast<PFN_vkCmdEndRendering>(fn);
+        return reinterpret_cast<PFN_vkVoidFunction>(&counting_end_rendering);
     }
     return fn;
 }
@@ -1277,6 +1299,91 @@ int run_counted_dump(vktest::Device& d, unsigned count, VkImage target, const Pi
     return 0;
 }
 
+int run_shared_scope_dump(vktest::Device& d, VkImage rt0, VkImage rt1, VkImage uav0, VkImage depth_uav,
+                          const PipelineHandles& handles, const VkPhysicalDeviceMemoryProperties& memory_props) {
+    testfiles::ScratchDir scratch("leonida_target_dump_shared_scope");
+    const fs::path dir = scratch.path() / "passes";
+    EXPECT(set_target_dump_env(&dir, ",1"));
+
+    g_real_get_device_proc = d.device_proc;
+    g_copy_image_to_buffer_calls = 0;
+    g_create_buffer_calls = 0;
+    g_begin_rendering_calls = 0;
+    g_end_rendering_calls = 0;
+    submit_phases::totals().present_serial.store(0, std::memory_order_relaxed);
+
+    {
+        VulkanContext context(&counting_get_device_proc, d.device, true);
+        EXPECT(context.loaded());
+        context.set_graphics_family(d.family);
+        context.set_occlusion_resolve_memory(memory_props);
+        EXPECT(context.target_dump_enabled());
+        register_scene(context, rt0, rt1, uav0, depth_uav, handles);
+
+        VulkanQueue queue(context, d.queue, d.family);
+        EXPECT(queue.ok());
+
+        CommandList list;
+        EXPECT(list.transition({kRt0Id, all_subresources, d3d12_state::common, d3d12_state::render_target}));
+        auto views = std::make_shared<DrawViews>();
+        views->render_target_count = 1;
+        views->render_targets[0] = {kRt0Id, 0, 0, 1};
+        // 256 red full-target draws + 1 green right-half scissored draw in the same rendering scope.
+        // Splitting the scope per draw would exceed the 256-allocation staging cap and miss the final green half.
+        for (int i = 0; i < 257; ++i) {
+            const bool final_draw = i == 256;
+            Draw draw{};
+            draw.pipeline = kPsoSingle;
+            draw.user_data = pack_color_push(final_draw ? std::array<float, 4>{0.0f, 1.0f, 0.0f, 1.0f}
+                                                        : std::array<float, 4>{1.0f, 0.0f, 0.0f, 1.0f});
+            draw.views = views;
+            draw.topology = kTopologyTriangleList;
+            draw.viewport = {0.0f, 0.0f, float(kRtWidth), float(kRtHeight), 0.0f, 1.0f};
+            draw.scissor = final_draw ? Rect{std::int32_t(kRtWidth / 2), 0, std::int32_t(kRtWidth),
+                                             std::int32_t(kRtHeight)}
+                                      : Rect{0, 0, std::int32_t(kRtWidth), std::int32_t(kRtHeight)};
+            draw.count = 3;
+            draw.instances = 1;
+            EXPECT(list.draw(std::move(draw)));
+        }
+        EXPECT(list.transition({kRt0Id, all_subresources, d3d12_state::render_target, d3d12_state::common}));
+        EXPECT(list.close());
+
+        const CommandList* l = &list;
+        EXPECT(queue.execute({&l, 1}) == ReplayResult::success);
+    }
+
+    EXPECT(d.validation_errors() == 0);
+    EXPECT(g_begin_rendering_calls == 1);
+    EXPECT(g_end_rendering_calls == 1);
+    EXPECT(g_copy_image_to_buffer_calls == 1);
+
+    std::vector<std::uint8_t> index_bytes;
+    EXPECT(read_file_bytes(dir / "index.json", index_bytes));
+    const std::string index_text(reinterpret_cast<const char*>(index_bytes.data()), index_bytes.size());
+    EXPECT(index_text.find("\"pass\": 0") != std::string::npos);
+    EXPECT(index_text.find("\"pass\": 1") == std::string::npos);
+    EXPECT(index_text.find("\"file\": \"pass_0000_rt0.png\"") != std::string::npos);
+    EXPECT(std::distance(fs::directory_iterator(dir), fs::directory_iterator{}) == 2);
+
+    DecodedPng png;
+    EXPECT(decode_rgba8_png(dir / "pass_0000_rt0.png", png));
+    EXPECT(png.width == kRtWidth && png.height == kRtHeight);
+    unsigned red_px = 0, green_px = 0;
+    for (std::uint32_t y = 0; y < kRtHeight; ++y) {
+        for (std::uint32_t x = 0; x < kRtWidth; ++x) {
+            const std::uint8_t* p = png.rgba.data() + (std::size_t(y) * kRtWidth + x) * 4;
+            const std::array<std::uint8_t, 4> want = x < kRtWidth / 2
+                                                         ? std::array<std::uint8_t, 4>{255, 0, 0, 255}
+                                                         : std::array<std::uint8_t, 4>{0, 255, 0, 255};
+            EXPECT(std::equal(want.begin(), want.end(), p));
+            if (x < kRtWidth / 2) ++red_px; else ++green_px;
+        }
+    }
+    EXPECT(red_px == 64 && green_px == 64);
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1285,7 +1392,8 @@ int main(int argc, char** argv) {
     const auto count_prefix = clamp ? std::string_view("--clamped-count-") : std::string_view("--count-");
     const bool counted = mode.starts_with(count_prefix) && mode.size() == count_prefix.size() + 1 &&
                          mode.back() >= '0' && mode.back() <= '2';
-    EXPECT(counted || mode.empty() || mode == "--off" || mode == "--frame2" || mode == "--invalid");
+    EXPECT(counted || mode.empty() || mode == "--off" || mode == "--frame2" || mode == "--invalid" ||
+           mode == "--shared-scope");
 
     if (mode == "--invalid") {
         if (test_unit_helpers() != 0) return 1;
@@ -1311,6 +1419,7 @@ int main(int argc, char** argv) {
     PipelineHandles handles{d};
     EXPECT(handles.init(uav0, counted));
     if (counted) return run_counted_dump(d, unsigned(mode.back() - '0'), uav0, handles, memory_props, clamp);
+    if (mode == "--shared-scope") return run_shared_scope_dump(d, rt0, rt1, uav0, depth_uav, handles, memory_props);
 
     testfiles::ScratchDir scratch("leonida_target_dump");
     const fs::path dir = scratch.path() / "passes";
