@@ -509,15 +509,23 @@ fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), S
     if data.len() > MAX_WRITE {
         return Err(format!("a write is at most {MAX_WRITE} bytes"));
     }
-    let lower = name.to_ascii_lowercase();
-    let extension = lower.rsplit_once('.').map_or("", |(_, e)| e);
-    if lower == "mod.json"
-        || [
-            "exe", "dll", "bat", "cmd", "com", "ps1", "vbs", "msi", "scr", "lnk", "sys", "reg",
-            "hta", "jar",
-        ]
-        .contains(&extension)
-    {
+    let rel = safe_relative(name)?;
+    let is_manifest = rel.parent().is_none_or(|p| p.as_os_str().is_empty())
+        && rel
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| f.eq_ignore_ascii_case("mod.json"));
+    let blocked_extension = rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            [
+                "exe", "dll", "bat", "cmd", "com", "ps1", "vbs", "msi", "scr", "lnk", "sys", "reg",
+                "hta", "jar",
+            ]
+            .contains(&e.to_ascii_lowercase().as_str())
+        });
+    if is_manifest || blocked_extension {
         return Err(format!("`{name}` cannot be written by a mod"));
     }
     let path = inside(root, name)?;
@@ -914,4 +922,42 @@ fn memory_table(lua: &Lua, shared: &Rc_<Shared>, platform: &Rc<dyn Platform>) ->
         })?,
     )?;
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_file_blocks_manifest_and_executables_after_path_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mod.json"), r#"{"name":"orig"}"#).unwrap();
+
+        for bad in [
+            "mod.json",
+            "MOD.JSON",
+            "mod.json/",
+            "mod.json/.",
+            "evil.exe",
+            "evil.exe/",
+            "evil.exe/.",
+            "sub/evil.dll/",
+            "sub/evil.bat/.",
+            "sub/./evil.ps1",
+        ] {
+            assert!(
+                write_file(dir.path(), bad, b"pwned").is_err(),
+                "`{bad}` must be refused by write_file"
+            );
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mod.json")).unwrap(),
+            r#"{"name":"orig"}"#
+        );
+        assert!(!dir.path().join("evil.exe").exists());
+        assert!(!dir.path().join("sub").join("evil.dll").exists());
+        assert!(!dir.path().join("sub").join("evil.bat").exists());
+        assert!(!dir.path().join("sub").join("evil.ps1").exists());
+    }
 }
