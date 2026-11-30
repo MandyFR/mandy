@@ -2025,6 +2025,20 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// `LEONIDA_VRAM_BUDGET_MB`: the budget of the card's own memory, in bytes,
+/// that every decision on it takes in place of the one the system gives
+/// ([`crate::host::Host::video_memory`]: the texture queue's room, the card
+/// copies of title buffers, the staging per frame). `None` (the system's
+/// budget) when unset or not a whole number of MB from 256 up to 1 TiB.
+/// Under Wine the system's budget is what Vulkan reports as left to the
+/// process; set above what the card has free, allocations fail rather than
+/// move to the PC's memory as on Windows.
+#[cfg(any(windows, test))]
+pub(crate) fn fixed_card_budget(setting: Option<&str>) -> Option<u64> {
+    let mb = setting?.trim().parse::<u64>().ok()?;
+    (256..=1 << 20).contains(&mb).then_some(mb << 20)
+}
+
 /// The limit `LEONIDA_TEXTURE_BUDGET_MB` sets on the bytes of host copies of
 /// the title's textures, if it is set.
 #[cfg(windows)]
@@ -5731,6 +5745,23 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_turn(false, most, 2496 * MIB, 576 * MIB), None);
         // At the cap with nothing kept, the reserve was never given up.
         assert_eq!(targets_turn(false, most, 3072 * MIB, 0), None);
+    }
+
+    #[test]
+    fn a_fixed_card_budget_is_a_size_in_mb() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(fixed_card_budget(Some("7000")), Some(7_000 * MIB));
+        assert_eq!(fixed_card_budget(Some(" 7000 ")), Some(7_000 * MIB));
+        assert_eq!(fixed_card_budget(Some("256")), Some(256 * MIB));
+        // Unset, empty or not a number of MB: the system's budget stays.
+        assert_eq!(fixed_card_budget(None), None);
+        assert_eq!(fixed_card_budget(Some("")), None);
+        assert_eq!(fixed_card_budget(Some("7 GB")), None);
+        assert_eq!(fixed_card_budget(Some("-1")), None);
+        // Too small to be meant, or past any card.
+        assert_eq!(fixed_card_budget(Some("0")), None);
+        assert_eq!(fixed_card_budget(Some("255")), None);
+        assert_eq!(fixed_card_budget(Some("1048577")), None);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

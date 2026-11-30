@@ -13810,7 +13810,27 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        // `LEONIDA_VRAM_BUDGET_MB`: the card's budget every decision takes, in place of the system's
+        // (`crate::resource::fixed_card_budget`). The lines above keep saying the system's.
+        static FIXED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let fixed = *FIXED.get_or_init(|| {
+            let setting = std::env::var("LEONIDA_VRAM_BUDGET_MB").ok().filter(|v| !v.trim().is_empty());
+            let fixed = crate::resource::fixed_card_budget(setting.as_deref());
+            match (&setting, fixed) {
+                (_, Some(bytes)) => tracing::info!(
+                    budget_mb = bytes >> 20,
+                    system_mb = own.Budget >> 20,
+                    "the card's budget is LEONIDA_VRAM_BUDGET_MB's, not the system's"
+                ),
+                (Some(value), None) => tracing::warn!(
+                    value = %value,
+                    "LEONIDA_VRAM_BUDGET_MB is not a whole number of MB from 256: the system's budget is used"
+                ),
+                (None, None) => {}
+            }
+            fixed
+        });
+        Some([fixed.unwrap_or(own.Budget), own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
