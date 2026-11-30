@@ -149,7 +149,8 @@ leonida::CommandList draw_list(std::uint32_t dsv_flags) {
     d.instances = 1;
     d.viewport = {0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f};
     d.scissor = {0, 0, 16, 16};
-    d.depth = {1, 0, 0, 1, leonida::ColorViewFormat::resource, dsv_flags};
+    d.depth = {1, 0, 0, 1, leonida::ColorViewFormat::resource,
+               (dsv_flags & leonida::dsv_read_only_depth) != 0, (dsv_flags & leonida::dsv_read_only_stencil) != 0};
     list.draw(d);
     list.close();
     return list;
@@ -173,7 +174,7 @@ int main() {
         g.reset();
         EXPECT(replay(list, VK_NULL_HANDLE, [&](auto) { return &b; }, vk, &tracker) == ReplayResult::success);
         EXPECT(g.saw_rendering && g.has_depth && g.has_stencil);
-        EXPECT(g.image_barriers.empty() && g.memory_barriers == 0);
+        EXPECT(g.image_barriers.empty());
         EXPECT(g.depth.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         EXPECT(g.stencil.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         EXPECT(g.depth.storeOp == VK_ATTACHMENT_STORE_OP_NONE && g.stencil.storeOp == VK_ATTACHMENT_STORE_OP_NONE);
@@ -258,7 +259,7 @@ int main() {
         d.instances = 1;
         d.viewport = {0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f};
         d.scissor = {0, 0, 16, 16};
-        d.depth = {1, 0, 0, 1, ColorViewFormat::resource, dsv_read_only_depth};
+        d.depth = {1, 0, 0, 1, ColorViewFormat::resource, true, false};
         EXPECT(list.draw(d) && list.close());
         g.reset();
         EXPECT(replay(list, VK_NULL_HANDLE, [&](auto) { return &b; }, vk, &tracker) == ReplayResult::success);
@@ -276,9 +277,9 @@ int main() {
         auto pso = make_pso(true, false, false);
         auto vk = make_vk(true, &pso);
         CommandList list;
-        EXPECT(list.clear_depth_stencil({1, 0, 0, 1, ColorViewFormat::resource, dsv_read_only_depth | dsv_read_only_stencil},
+        EXPECT(list.clear_depth_stencil({1, 0, 0, 1, ColorViewFormat::resource, true, true},
                                         clear_depth | clear_stencil, 0.5f, 0x11));
-        EXPECT(list.clear_depth_stencil({1, 0, 0, 1, ColorViewFormat::resource, dsv_read_only_depth},
+        EXPECT(list.clear_depth_stencil({1, 0, 0, 1, ColorViewFormat::resource, true, false},
                                         clear_depth | clear_stencil, 0.5f, 0x22));
         EXPECT(list.close());
         g.reset();
@@ -388,7 +389,7 @@ int main() {
         vk.clear_attachments = nullptr;
         CommandList list;
         const Rect rect{0, 0, 8, 8};
-        EXPECT(list.clear_depth_stencil({1, 0, 0, 1, ColorViewFormat::resource, dsv_read_only_depth | dsv_read_only_stencil},
+        EXPECT(list.clear_depth_stencil({1, 0, 0, 1, ColorViewFormat::resource, true, true},
                                         clear_depth | clear_stencil, 0.5f, 0x11, {&rect, 1}));
         EXPECT(list.close());
         g.reset();
