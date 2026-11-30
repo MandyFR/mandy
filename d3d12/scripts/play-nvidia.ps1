@@ -351,12 +351,12 @@ if ($Resolution -or $Lowest) {
 if ($Dlss -and -not $dlssOn) { Write-Host "-Dlss ${Dlss}: no DLSS here (its files, or a build with it): the title's picture is not made by DLSS." }
 if ($FrameGen) { $settings.LEONIDA_FRAME_GEN = "$FrameGen" }
 if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
+$card = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
 # Leonida: DLSS frame generation twice the frames shown by default on cards that make it (RTX 40 and 50) when its
 # Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
 # G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
 if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and $StreamlineDir) {
-    $card = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
     if ($card -match 'RTX\s*(40|50)\d\d') {
         $settings.LEONIDA_FRAME_GEN = '2'
         # Reflex holds the frames shown to 28 a second (14 rendered, 71.4 ms apart), so that the made frames fall
@@ -372,6 +372,11 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         $settings.LEONIDA_FG_LIMIT_FPS = '28'
     }
 }
+# Leonida: no relay copy on Radeon RX 6000 (RDNA2). RX 6800 XT, relay 2 (2026-11-30): with LEONIDA_RELAY_COPY=1 the
+# light rose and fell with where the camera looked and went black (the automatic exposure reading a late value); the
+# same build and place with it at 0: the light right, 17 to 20 fps (relay 0: right too, 8 fps). Only that card is
+# measured. -More @{LEONIDA_RELAY_COPY='1'} puts it back.
+if ($card -match 'RX\s*6\d\d\d') { $settings.Remove('LEONIDA_RELAY_COPY') }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }
