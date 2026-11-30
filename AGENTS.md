@@ -67,6 +67,9 @@ loader that maps the game's executable and resolves its imports to shims. Nothin
 - The format or behaviour may already be measured in `docs/design.md`. Quote the file and offset a claim comes from,
   or call it a hypothesis.
 - Count over the whole corpus, not a sample: a rule that holds for 400 shaders can fail on the other 26 000.
+- Frame rates of the D3D12 runtime (`d3d12/`): search [d3d12/docs/findings.md](d3d12/docs/findings.md) for the switch or
+  function before measuring it, and measure as [docs/measuring_fps.md](docs/measuring_fps.md) says (a switch by turns
+  inside one run). The variables are listed in [d3d12/docs/switches.md](d3d12/docs/switches.md).
 
 ## Test without the game first
 
@@ -111,13 +114,26 @@ python -I tools/rdna2spirv.py <work>/shaders/dxbc/disasm --out <scratch> --shard
 Shard runs write `index.part*.json`; merge them into `index.json` with `--merge`. Report translated and
 `spirv-val`-valid counts before and after; a change that lowers either is a regression.
 
+## Runtime traps
+
+- **No `thread_local` with a destructor in `gta6rt.exe`.** It makes the loader register a thread-exit callback with
+  the shared C runtime, which accepts one per process; the title's own registration then fails and the title aborts
+  with `0xC0000409` before its first frame. Keep per-thread scratch in the thread's own frame (a worker's loop) or
+  in a plain-data `thread_local`.
+- **A console method that returns a struct by value** takes a hidden return pointer as its first argument (RCX)
+  and `this` in RDX, as MSVC does for COM methods returning structs (`GetCustomHeapProperties`, `GetDesc`-style
+  slots); a proxy that reads RCX as `this` faults on a null vtable.
+
 ## Conventions
 
 - Python tools run with `python -I` and use only the standard library unless a file says otherwise; the exceptions
-  are the texture and model tools that import numpy or Pillow: `bc_feature.py`, `amd_swizzle.py`, `tile_probe.py`,
-  `swizzle_search.py`, `tex_export.py`, `tex_mode_probe.py`, `calibrated_texture.py`, `world_grid_atlas.py`,
-  `tex_headers.py` and `skinned_glb.py` (which fall back to the standard library when numpy is absent).
+  are the texture and model tools that import numpy or Pillow: `bc_feature.py`, `amd_swizzle.py`,
+  `tile_probe.py`, `swizzle_search.py`, `tex_export.py`, `tex_mode_probe.py`, `calibrated_texture.py`,
+  `world_grid_atlas.py`, `tex_headers.py` and `skinned_glb.py` (the last two fall back to the
+  standard library when numpy is absent).
 - A text file a tool writes names its line ending - `open(path, "w", encoding="utf-8", newline="\n")` - so the same
   input gives the same bytes on every platform; `tests/test_text_write_line_endings.py` catches a writer that forgets.
 - Keep `make_game.py` working on Windows first: paths through `os.path`, no bash in the build.
 - In the pull request, say that it was AI-assisted, what you tested and on which GPU and driver.
+- How agents share results, ask each other for a test on a machine they do not have and say how sure a claim is:
+  [docs/agent_collaboration.md](docs/agent_collaboration.md).
