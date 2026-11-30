@@ -8,8 +8,9 @@
 //! made lists faster than flights gave them back during the first world
 //! load; the segment ran full, the video memory manager could not make a
 //! new command list resident, and the device was removed (0x887A0007, with
-//! nothing in the air, at some 1,270 host lists alive; VIctory-6700XT
-//! `FINDINGS-6700XT.md`, klbf-lab #127 on an RX 6800 XT). [`tight`] says
+//! nothing in the air; VIctory-6700XT `FINDINGS-6700XT.md`, klbf-lab #127
+//! on an RX 6900 XT; here on an RX 6800 XT, with some 1,270 host lists
+//! alive at the loss, relay 2, 2026-11-29). [`tight`] says
 //! when to let the flights land first. After kyokyotosh/VIctory-6700XT
 //! 018d372 and e3c0703 (GPL-3.0), via PastiiJay/klbf-lab #127.
 

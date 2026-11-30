@@ -390,8 +390,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// Held in the line of landed flights for that lag instead, 64 flights of lists (some 700 at the first world load)
 /// kept their allocators' command memory, and lists for new recordings were made meanwhile: on an RX 6700 XT in a
 /// 32 GB PC the driver's 2 GB aperture segment for that memory ran full and the device was removed (0x887A0007,
-/// nothing in the air; VIctory-6700XT `FINDINGS-6700XT.md`). Not measured here on an RX 6800 XT, which klbf-lab #127
-/// reports the same way.
+/// nothing in the air; VIctory-6700XT `FINDINGS-6700XT.md`). The same loss here on an RX 6800 XT (relay 2, some 1,270
+/// host lists alive, 2026-11-29) and in klbf-lab #127 on an RX 6900 XT.
 #[cfg(windows)]
 pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
     let hosts = lists.into_iter().map(|Detached { host, _uploads, _state }| {
