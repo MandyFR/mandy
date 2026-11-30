@@ -2924,6 +2924,41 @@ bool startup_cache_checkpoints_enabled() {
 }
 
 // Writes the session cache at a startup checkpoint or during device teardown. The size cap applies to either write.
+// RT-PIPELINE-CACHE-GROWTH-STALL: says once when the title's builds keep compiling but the driver's cache stops
+// growing, so the next run would compile them again (pipeline_cache_store::GrowthWatch). The size is taken when the
+// cache is created and at every session save, also one over the write limit.
+std::mutex& pipeline_cache_growth_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+leonida::pipeline_cache_store::GrowthWatch& pipeline_cache_growth() {
+    static leonida::pipeline_cache_store::GrowthWatch watch;
+    return watch;
+}
+
+void note_pipeline_cache_size(const leonida::VulkanDeviceFunctions& vk, VkDevice device, VkPipelineCache cache) {
+    std::size_t size = 0;
+    if (!cache || !vk.vkGetPipelineCacheData || vk.vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS)
+        return;
+    std::lock_guard lock(pipeline_cache_growth_mutex());
+    pipeline_cache_growth().observe(size, leonida::pipeline_profile::compiled_builds().load());
+}
+
+void report_pipeline_cache_growth(std::size_t size) {
+    const auto compiled = leonida::pipeline_profile::compiled_builds().load();
+    std::lock_guard lock(pipeline_cache_growth_mutex());
+    auto& watch = pipeline_cache_growth();
+    const std::size_t before = watch.bytes();
+    const unsigned long long builds = compiled - watch.compiled();
+    if (watch.stalled(size, compiled))
+        std::fprintf(stderr, "[rt] d3d12: the Vulkan pipeline cache grew %zu bytes (to %zu) over %llu pipeline builds "
+                             "that compiled: the driver no longer keeps new pipelines, so the next run compiles them "
+                             "again. A large pipeline_cache.bin or pipeline_cache.session.bin can cause it "
+                             "(docs/d3d12_vulkan.md, pipeline caches)\n",
+                     size > before ? size - before : 0, size, builds);
+}
+
 void save_session_pipeline_cache(const leonida::VulkanDeviceFunctions& vk, VkDevice device, VkPipelineCache cache,
                                  bool checkpoint = false, const char* op = nullptr) {
     if (!cache || !vk.vkGetPipelineCacheData) return;
@@ -2934,6 +2969,7 @@ void save_session_pipeline_cache(const leonida::VulkanDeviceFunctions& vk, VkDev
     std::size_t size = 0;
     if (vk.vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS ||
         size <= sizeof(VkPipelineCacheHeaderVersionOne)) return;
+    report_pipeline_cache_growth(size);
     const std::size_t seed = g_offline_seed_bytes.load(std::memory_order_relaxed);
     if (leonida::pipeline_cache_store::over_save_limit(size, seed, limit)) {
         std::fprintf(stderr, "[rt] d3d12: pipeline cache is %zu bytes (%zu of them the offline seed), over the "
@@ -3788,6 +3824,7 @@ struct DeviceState {
                 else if (!direct_session_cache() && !compile_helper::build_host)
                     pipeline_cache_seeded = merge_session_pipeline_cache(vk, info.device, pipeline_cache_handle, pso_identity);
             }
+            note_pipeline_cache_size(vk, info.device, pipeline_cache_handle);
             if (!pipeline_journal_dir().empty()) {
                 char text[32] = {};
                 size_t length = 0;
@@ -13739,6 +13776,10 @@ struct DeviceState {
                 reduction.reductionMode = g::vulkan_reduction_mode(sampler.filter_mode);
                 reduction.pNext = sampler_info.pNext;
                 sampler_info.pNext = &reduction;
+                if (!info.sampler_filter_minmax_component_mapping)
+                    log_once("minimum/maximum filter sampler without filterMinmaxImageComponentMapping; only R is "
+                             "defined, mode",
+                             int(sampler.filter_mode));
             } else {
                 log_once("minimum/maximum filter sampler without samplerFilterMinmax; blended instead, mode",
                          int(sampler.filter_mode));
@@ -17727,6 +17768,7 @@ ComputeBuild build_compute_pipeline(DeviceState& device, const leonida::ShaderEn
     auto& compiling = leonida::driver_compile;
     VkResult created = VK_ERROR_UNKNOWN;
     bool from_shared = false, probe_compiled = false;
+    int hit_reported = -1;  // what the journal sees as its hit, printed below to explain a missing write
     ULONGLONG probe_ms = 0, driver_ms = 0;
     {
         // Every driver call of the build (shader module, journal cache, pipeline) in one turn through the compile
@@ -17773,7 +17815,8 @@ ComputeBuild build_compute_pipeline(DeviceState& device, const leonida::ShaderEn
         }
         compiling.name.store(nullptr, std::memory_order_release);
         vk.vkDestroyShaderModule(dev, module, nullptr);  // Vulkan lets a module go once the pipeline exists
-        journal.finish(!from_shared && created == VK_SUCCESS && built, trace.hit(), driver_ms);
+        hit_reported = trace.hit();  // what finish() sees; decides whether the file is written
+        journal.finish(!from_shared && created == VK_SUCCESS && built, hit_reported, driver_ms);
     }
     std::vector<std::uint32_t>().swap(words);
     profile.finish(int(created));
@@ -17793,8 +17836,15 @@ ComputeBuild build_compute_pipeline(DeviceState& device, const leonida::ShaderEn
     out.journaled = journal.written();
     out.ms = GetTickCount64() - started;
     if (created == VK_SUCCESS && built && out.ms >= 2000)
-        std::fprintf(stderr, "[rt] d3d12: compute pipeline %s took %.1f s to build (%zu B SPIR-V)\n",
-                     entry->name.c_str(), double(out.ms) / 1000.0, bytes);
+        // The timer starts before the journal file is read and before the shared cache is asked, so this
+        // line reports the whole call. Name where the pipeline came from: a compile, the shared cache or
+        // its own journal file, which is what a compile cost has to be read from.
+        std::fprintf(stderr,
+                     "[rt] d3d12: compute pipeline %s took %.1f s to obtain from %s (%zu B SPIR-V; hit %d,"
+                     " seeded %d, written %d)\n",
+                     entry->name.c_str(), double(out.ms) / 1000.0,
+                     out.journal_hit ? "its journal file" : out.from_shared ? "the shared cache" : "a compile",
+                     bytes, hit_reported, int(journal.seeded), int(out.journaled));
     return out;
 }
 
@@ -21255,6 +21305,15 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
     return bind_title_image(device, words, why, nullptr, nullptr);
 }
 
+bool valid_shader_4_component_mapping(UINT mapping) {
+    if ((mapping >> 12) != 1) return false;
+    for (UINT i = 0; i < 4; ++i) {
+        if (D3D12_DECODE_SHADER_4_COMPONENT_MAPPING(i, mapping) > D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1)
+            return false;
+    }
+    return true;
+}
+
 bool image_descriptor(const Resource& resource, const TextureView& asked, bool storage, leonida::gfx10::Image& out,
                       VkFormat& view_format, DeviceState::VolumeSlices& slices) {
     TextureView view = asked;
@@ -21263,6 +21322,15 @@ bool image_descriptor(const Resource& resource, const TextureView& asked, bool s
     const D3D12_RESOURCE_DESC& desc = resource.desc();
     if (storage && (resource.aspects() & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
         log_once("storage view not supported for depth-stencil texture:", int(desc.Format));
+        return false;
+    }
+    // A shader-resource view's own fields (an unordered-access view has neither).
+    if (!storage && !valid_shader_4_component_mapping(view.mapping)) {
+        log_once("invalid shader view component mapping:", int(view.mapping));
+        return false;
+    }
+    if (!storage && (std::isnan(view.min_lod) || view.min_lod < 0.0f)) {
+        log_once("invalid shader view ResourceMinLODClamp; first mip", int(view.first_mip));
         return false;
     }
     // Plane 1 of a depth-stencil texture is its stencil, viewed as X24_TYPELESS_G8_UINT (D24S8) or
@@ -21303,11 +21371,6 @@ bool image_descriptor(const Resource& resource, const TextureView& asked, bool s
         if (resource.aspects() != VK_IMAGE_ASPECT_COLOR_BIT || format.typeless ||
             (view.format != DXGI_FORMAT_UNKNOWN && view.format != desc.Format)) {
             log_once("multisample shader view requires a matching typed colour format:", int(desc.Format));
-            return false;
-        }
-        // Four 3-bit selectors followed by D3D12's always-set bit.
-        if ((view.mapping >> 12) != 1) {
-            log_once("invalid multisample shader view component mapping:", int(view.mapping));
             return false;
         }
     }
@@ -21351,6 +21414,17 @@ bool image_descriptor(const Resource& resource, const TextureView& asked, bool s
             (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS && view.format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
         if (!depth_format_fits) {
             log_once("incompatible depth shader-resource view format:", int(view.format));
+            return false;
+        }
+    }
+    // Both view kinds: a typeless texture needs a concrete view format, and a view format cannot be typeless.
+    if (!stencil && !depth_plane) {
+        if (view.format == DXGI_FORMAT_UNKNOWN && vulkan_format(desc.Format, false).typeless) {
+            log_once("typeless texture view requires a concrete view format:", int(desc.Format));
+            return false;
+        }
+        if (view.format != DXGI_FORMAT_UNKNOWN && vulkan_format(view.format, false).typeless) {
+            log_once("view format cannot be typeless:", int(view.format));
             return false;
         }
     }
@@ -21444,6 +21518,14 @@ bool image_descriptor(const Resource& resource, const TextureView& asked, bool s
         log_once("multisample shader view ends past the texture array; layers", int(view.layer_count));
         return false;
     }
+    if (!storage && view.mip_count != UINT_MAX && view.mip_count > UINT(desc.MipLevels) - view.first_mip) {
+        log_once("shader view ends past the texture mips; mips", int(view.mip_count));
+        return false;
+    }
+    if (!storage && view.layer_count != UINT_MAX && view.layer_count > remaining) {
+        log_once("shader view ends past the texture array; layers", int(view.layer_count));
+        return false;
+    }
     out = {};
     out.address = resource.image_address();
     out.format = code;
@@ -21485,10 +21567,6 @@ bool image_descriptor(const Resource& resource, const TextureView& asked, bool s
     else if (alpha_unused(view.format != DXGI_FORMAT_UNKNOWN ? view.format : desc.Format)) channels[3] = g::select_one;
     for (UINT i = 0; i < 4; ++i) {
         const UINT from = D3D12_DECODE_SHADER_4_COMPONENT_MAPPING(i, view.mapping);
-        if (msaa && from > D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) {
-            log_once("invalid multisample shader view component selector:", from);
-            return false;
-        }
         out.swizzle[i] = from < 4 ? channels[from]
                                   : from == D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0 ? g::select_zero : g::select_one;
     }
@@ -27525,6 +27603,10 @@ public:
                 log_once("shader-resource view dimension not supported for buffer:", desc->ViewDimension);
                 return;
             }
+            if (!valid_shader_4_component_mapping(desc->Shader4ComponentMapping)) {
+                log_once("invalid buffer shader-resource view component mapping:", int(desc->Shader4ComponentMapping));
+                return;
+            }
             write_buffer_srv(const_cast<Resource*>(r)->GetGPUVirtualAddress(), r->desc().Width, desc, destination);
             return;
         }
@@ -27594,7 +27676,9 @@ public:
                 view.first_mip = desc->TextureCubeArray.MostDetailedMip;
                 view.mip_count = desc->TextureCubeArray.MipLevels;
                 view.first_layer = desc->TextureCubeArray.First2DArrayFace;
-                view.layer_count = desc->TextureCubeArray.NumCubes < ~0u / 6 ? desc->TextureCubeArray.NumCubes * 6 : ~0u;
+                view.layer_count = desc->TextureCubeArray.NumCubes == ~0u ? ~0u
+                                 : desc->TextureCubeArray.NumCubes < ~0u / 6 ? desc->TextureCubeArray.NumCubes * 6
+                                                                             : 0u;
                 view.min_lod = desc->TextureCubeArray.ResourceMinLODClamp;
                 break;
             default:
@@ -31691,6 +31775,13 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     info.sampler_anisotropy = chosen_features.samplerAnisotropy;
     info.sampler_mirror_clamp_to_edge = chosen12.samplerMirrorClampToEdge;
     info.sampler_filter_minmax = chosen12.samplerFilterMinmax;
+    if (info.sampler_filter_minmax) {
+        VkPhysicalDeviceSamplerFilterMinmaxProperties minmax{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &minmax};
+        vkGetPhysicalDeviceProperties2(info.physical, &properties);
+        info.sampler_filter_minmax_component_mapping = minmax.filterMinmaxImageComponentMapping == VK_TRUE;
+    }
     enable12.runtimeDescriptorArray = info.bindless;
     enable12.descriptorBindingSampledImageUpdateAfterBind = info.bindless;
     enable12.descriptorBindingStorageImageUpdateAfterBind = info.bindless;

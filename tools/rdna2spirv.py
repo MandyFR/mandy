@@ -386,6 +386,34 @@ def user_data_dword(stage, sgpr):
         return None
     return sgpr - (MS_ROOT_SGPR - GRAPHICS_ROOT_DWORD)
 
+
+# POPS: the hardware gives a pixel shader with an ordered section its collision word in the SGPR after its user
+# SGPRs and the primitive mask (Mesa's pops_collision_wave_id argument, GFX9-10.3): the collision wave id in bits
+# 0-9, this wave's id in bits 16-25, the overlap flag in bit 31. The program takes the wave id out with s_bfe_u32
+# and this field (offset 16, width 10).
+POPS_WAVE_ID_FIELD = 0x000A0010
+# What the translator puts in that SGPR at entry: no overlap, wave id 1, collision id 0. The program's wait loop
+# leaves once wave_id + ~collision_id is below src_pops_exiting_wave_id + ~collision_id, unsigned. With the exiting
+# id read as 0 (Gen.src_u) that is 0 < 0xFFFFFFFF, true at the first test. A word with wave id == collision id
+# (0, what the push constants usually hold) gives 0xFFFFFFFF < 0xFFFFFFFF, never true: a wave that reaches the loop
+# runs it to the loop guard. The overlap test before the loop skips it whenever a lane is on, so only a subgroup
+# with EXEC all off there entered it.
+POPS_COLLISION_SEED = 1 << 16
+
+
+def pops_collision_sgpr(insns, entry_reads):
+    """The SGPR a pixel shader's POPS collision word arrives in: the source of the s_bfe_u32 that takes out the
+    word's wave id (POPS_WAVE_ID_FIELD), when the program reads that SGPR's entry value (`entry_reads`, from
+    shader_meta's user_sgpr_reads). None when no such read is found: the word is then left as the push constants
+    give it, as before."""
+    for ins in insns:
+        a = ins["args"]
+        if (base_op(ins["op"]) == "s_bfe_u32" and len(a) == 3 and a[1]["k"] == "sgpr" and a[1].get("n", 1) == 1
+                and a[2]["k"] == "imm" and a[2]["v"] & 0xFFFFFFFF == POPS_WAVE_ID_FIELD
+                and a[1]["r"] in entry_reads):
+            return a[1]["r"]
+    return None
+
 # v_pipeflush (GFX10 VOP1) only flushes the VALU pipeline: no register, memory or EXEC effect to translate.
 # s_icache_inv invalidates the instruction cache; s_ttracedata / s_ttracedata_imm send thread-trace data;
 # s_code_end pads the end of a code object; s_version records the ISA version. None of them has a register, memory,
@@ -513,6 +541,7 @@ class Gen:
         self.uses_minlod = False
         self.uses_img_offset = False
         self.uses_pops = False
+        self.pops_word_sgpr = None  # PS: the SGPR the POPS collision word arrives in (pops_collision_sgpr)
         self.round_mode = False     # the program writes MODE.FP_ROUND[3:2] (f16/f64 rounding): kept in %mode_r16
         self.uses_fhalf = False        # %fhalf_g (0.5) constant
         self.uses_f64 = False
@@ -740,7 +769,8 @@ class Gen:
         elif k == "special" and a["t"] == "src_pops_exiting_wave_id":
             # POPS (primitive-ordered pixel shading): the hardware wait loop compares this against the
             # collision word. Ordering comes from fragment-shader interlock around the whole shader instead
-            # (see assemble), so the id reads as 0 and the runtime puts 0 (no collision) in the collision SGPR.
+            # (see assemble), so the id reads as 0 and the collision word is seeded at entry with
+            # POPS_COLLISION_SEED, which ends the wait loop at its first test.
             v = self.cu(0)
             self.uses_pops = True
         elif k == "imm":
@@ -4388,6 +4418,46 @@ class Gen:
             self.emit(f"OpBranch {lbl_end}")
             self.emit(f"{lbl_end} = OpLabel")
 
+    FLAT_GLOBAL_OPS = frozenset(
+        ["global_load_dword", "global_load_dwordx2", "global_load_dwordx3", "global_load_dwordx4",
+         "global_store_dword", "global_store_dwordx2", "global_store_dwordx3", "global_store_dwordx4",
+         "global_load_ubyte", "global_load_sbyte", "global_load_ushort", "global_load_sshort"])
+
+    def flat_mem(self, op, a, mods):
+        """flat_load_* vD, v[a:a+1] / flat_store_* v[a:a+1], vD: the FLAT forms of global_mem and global_sub.
+
+        A FLAT address is a 64-bit VGPR pair with no SADDR. The RDNA2 ISA's flat-memory chapter sends an address inside
+        the LDS or private (scratch) aperture to that memory and any other address to global memory, where it is the
+        same access as GLOBAL with `off`. The aperture bases are per-queue values a program reads as src_shared_base and
+        src_private_base; the translator does not accept those operands, so a program that builds an aperture
+        address from them is refused as a whole, and the FLAT accesses that do translate are global ones. (An aperture
+        address taken from memory or a constant would be read as global memory: not seen, and not detectable here.)
+
+        The instruction offset must be 0. Its behaviour on the console's GPU is not measured, and LLVM marks GFX10.1
+        with FeatureFlatSegmentOffsetBug ("inst_offset is ignored when flat instructions access global memory") and
+        then folds no offset into a FLAT access, so a non-zero one is refused rather than guessed."""
+        rest = op[len("flat_"):]
+        gop = "global_" + rest
+        if gop not in self.GLOBAL_SUB and gop not in self.FLAT_GLOBAL_OPS:
+            raise Unsupported(op)
+        offsets = [m.split(":", 1)[1] for m in mods if m.startswith("offset:")]
+        try:
+            nonzero = any(int(o, 0) != 0 for o in offsets)
+        except ValueError:
+            nonzero = True
+        if nonzero:
+            raise Unsupported(f"{op} instruction offset (FLAT, GFX10)")
+        store = rest.startswith("store_")
+        vaddr = a[0] if store else (a[1] if len(a) > 1 else None)
+        if len(a) != 2 or vaddr["k"] != "vgpr" or vaddr.get("n") != 2:
+            raise Unsupported(op + " addressing")
+        args = [a[0], a[1], {"k": "special", "t": "off", "neg": False, "abs": False}]
+        mods = [m for m in mods if not m.startswith("offset:")]
+        if gop in self.GLOBAL_SUB:
+            self.global_sub(gop, args, mods)
+        else:
+            self.global_mem(gop, args, mods)
+
     def buf_dword_ptr(self, arr, host, step, i, same_base=False):
         """Pointer to dword i (a Python int or a uint id) of a buffer access whose first dword is at host address
         `host`, `arr` the same address as a PSB array: arr[i] for the linear layout (step None), else host + i * step
@@ -6232,6 +6302,13 @@ class Gen:
         used = self.uses_lds if lds_used is None else lds_used
         return self.bar_rounds and used and 4 * self.lds_dwords + 12 > 16384
 
+    def note_pops_word(self, insns):
+        """PS: the SGPR the POPS collision word arrives in (pops_collision_sgpr), seeded at entry. Called once
+        build_meta, whose user_sgpr_reads says which entry values the program reads, is known."""
+        if self.stage == "ps":
+            reads = {r["sgpr"] for r in (self.build_meta or {}).get("user_sgpr_reads", ())}
+            self.pops_word_sgpr = pops_collision_sgpr(insns, reads)
+
     def fit_shared_memory(self):
         """SHADER-309: a compute shader's Workgroup memory, the LDS array plus %x_buf, must fit in MAX_SHARED_BYTES
         (#1721: RADV dies on a module 4 bytes over 64 KiB; the device's own limit is the runtime's check). Called before any code is generated. The LDS array is a
@@ -6532,14 +6609,14 @@ class Gen:
         after write, on the same memory) waits for the next round, whose barrier orders the memory. A scalar load
         (s_load / s_buffer_load) is a read of the same memory as the vector ops: on hardware every lane's earlier
         store is done before the wave issues it, but here the other half could load before this half has stored
-        (#1587: valu_fuzz --family mem --emulate, lanes 32-63 read the fill pattern). Not ordered: sampling an
-        image the wave wrote."""
+        (#1587: valu_fuzz --family mem --emulate, lanes 32-63 read the fill pattern). Image samples, gathers, and
+        BVH ray-intersection reads also count as memory reads so they order against earlier/later stores."""
         if op in ("ds_swizzle_b32", "ds_bpermute_b32", "ds_permute_b32", "ds_nop"):
             return
         if op.startswith("ds_"):
             kind = "lds"
         elif op.startswith(("buffer_", "tbuffer_", "global_", "flat_", "image_load", "image_store", "image_atomic",
-                            "s_load_", "s_buffer_load_")):
+                            "image_sample", "image_gather4", "image_bvh", "s_load_", "s_buffer_load_")):
             kind = "mem"
         else:
             return
@@ -8448,7 +8525,13 @@ class Gen:
             # Pass the modifiers through the lane select so the conversion applies them to the half source.
             args[first] = {**src, "k": "ssa", "v": src0}
         else:
-            args[first] = {"k": "ssa", "v": self.modify(src0, src)}
+            # neg/abs go to the op's reader (as for a plain VGPR source), not a 32-bit modify of the lane value, so a
+            # 16-bit or packed op applies them to its own width.
+            args[first] = {"k": "ssa", "v": src0}
+            if src.get("neg"):
+                args[first]["neg"] = True
+            if src.get("abs"):
+                args[first]["abs"] = True
         if dpp8 is not None or bound:
             write = enabled
         else:
@@ -8553,9 +8636,11 @@ class Gen:
             const = (src["v"] & 0xFFFFFFFF) if src["k"] == "imm" else None
             if src["k"] == "fimm":
                 const = struct.unpack("<I", struct.pack("<f", src["v"]))[0]
-            # an SGPR that isn't a mask (a constant, say) gives each lane its own bit, as a constant does (mask_src)
-            val = None if const is not None else (self.mask_src(src, wide=False) if src["k"] == "sgpr"
-                                                  else self.src_u(src))
+            # Any non-mask source (plain SGPR, m0, scc/src_scc, plain-data vcc_lo/vcc_hi, null) gives each lane
+            # its own bit via exec_bit; a lane-mask source already holds 0/~0 per lane in src_u.
+            val = None if const is not None else (
+                self.src_u(src) if self.holds_lane_mask(src) else self.exec_bit(self.src_u(src))
+            )
             self.exec_half_write(0 if a[0]["t"] == "exec_lo" else 1, val, const)
         elif op == "v_mov_b32" or op == "s_mov_b32":
             lit_val = None
@@ -11407,6 +11492,8 @@ class Gen:
         elif op.startswith(("global_load_dword", "global_store_dword")) or \
                 op in ("global_load_ushort", "global_load_sshort", "global_load_ubyte", "global_load_sbyte"):
             self.global_mem(op, a, mods)
+        elif op.startswith(("flat_load_", "flat_store_")):
+            self.flat_mem(op, a, mods)
         elif op in ("s_add_u32", "s_addc_u32", "s_sub_u32", "s_subb_u32"):
             # 32-bit add/sub with carry/borrow through SCC (used for 64-bit address arithmetic, e.g. s_getpc + offset).
             sub = op.startswith("s_sub")
@@ -17872,6 +17959,8 @@ def assemble(gen):
         iface += ["%frag_coord"] + (["%front_facing"] if "front" in gen.frag_inputs.values() else []) +             (["%bary"] if bary else [])
     for i in range(USER_SGPRS):          # index constants for the user-data copy at entry
         gen.cu(i)
+    if gen.uses_pops and gen.pops_word_sgpr is not None:
+        gen.cu(POPS_COLLISION_SEED)
     # SPIR-V module layout: every OpCapability, then every OpExtension, then imports.
     caps = ["Shader"] + (["Int64", "PhysicalStorageBufferAddresses"] if psb else ["Int64"] if gen.uses_storage64 else []) + \
         (["Int64Atomics", "Int64ImageEXT"] if gen.uses_storage64 else []) + \
@@ -18578,6 +18667,11 @@ def assemble(gen):
                f"%ud{i} = OpLoad %uint %ud{i}p",
                f"%ud{i}s = OpAccessChain %_ptr_Function_uint %sgpr {gen.cu(i)}",
                f"OpStore %ud{i}s %ud{i}"]
+    if gen.uses_pops and gen.pops_word_sgpr is not None:
+        # The POPS collision word is the hardware's, not user data: whatever the push constants hold at its dword
+        # (often 0, wave id == collision id) would keep a wave that enters the wait loop in it until the loop guard.
+        fn += [f"%pops_word = OpAccessChain %_ptr_Function_uint %sgpr {gen.cu(gen.pops_word_sgpr)}",
+               f"OpStore %pops_word {gen.cu(POPS_COLLISION_SEED)}"]
     if vs:
         # The hardware's VS input VGPRs are zero-based: v0 is the vertex id without the draw's base vertex and v3
         # the instance id without its first instance (Mesa: ac.vertex_id = load_vertex_id_zero_base, the base in
@@ -20047,7 +20141,7 @@ def read_before_write_vgprs(insns):
             elif x["k"] == "vlist":
                 regs += x["r"]
         if (base_op(op) in DST_ALSO_READ or
-                (op.startswith(("global_load_", "buffer_load_")) and "_d16" in op and "format" not in op) or
+                (op.startswith(("global_load_", "flat_load_", "buffer_load_")) and "_d16" in op and "format" not in op) or
                 op == "buffer_load_format_d16_hi_x") and \
                 a[0]["k"] == "vgpr":   # d16 keeps a half
             regs.append(a[0]["r"])
@@ -22325,6 +22419,7 @@ def _translate(path):
             g.literal_samplers = [tuple(w) for w in g.build_meta["literal_samplers"]]
             g.literal_sampler_index = {w: i for i, w in enumerate(g.literal_samplers)}
             g.literal_sampler_sites = meta_extra.get("literal_sampler_sites", {})
+        g.note_pops_word(insns)
         g.fit_shared_memory()
         end = next((k for k, ins in enumerate(insns) if base_op(ins["op"]) == "s_endpgm"), len(insns))
         g.tsharp_from_heap = descriptor_sources.analyse([insns[:end]], [[]], user_limit, sys_sgprs)
@@ -22403,6 +22498,7 @@ def _translate(path):
         g.literal_samplers = [tuple(w) for w in g.build_meta["literal_samplers"]]
         g.literal_sampler_index = {w: i for i, w in enumerate(g.literal_samplers)}
         g.literal_sampler_sites = meta_extra.get("literal_sampler_sites", {})
+    g.note_pops_word(insns)
 
     g.bar_rounds = needs_barrier_rounds(g, blocks, succ)
     g.tsharp_from_heap = descriptor_sources.analyse(blocks, succ, user_limit, sys_sgprs)
@@ -22790,7 +22886,7 @@ def interp_copy_sources(insns):
         ins["seq"] = i      # program order: also unique without encoding comments (test fixtures share a pc)
         a = ins["args"]
         if not (a and a[0].get("k") == "vgpr") or base_op(ins["op"]).startswith(
-                ("buffer_store", "tbuffer_store", "scratch_store", "global_store", "image_store", "ds_write")):
+                ("buffer_store", "tbuffer_store", "scratch_store", "global_store", "flat_store", "image_store", "ds_write")):
             continue
         for r in vgpr_dest_registers(ins, extra=int("tfe" in ins["mods"])):
             writes.setdefault(r, []).append(ins)
