@@ -708,6 +708,25 @@ fn reaping() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_REAPER").is_none_or(|v| v != "0"))
 }
 
+/// Leonida, an experiment (`LEONIDA_SCRATCH_AT_LAND=1`; off by default;
+/// `LEONIDA_AB` can turn it on and off while the title runs): a landed host
+/// list gives its scratch chunks back to the pool in [`land`], before it goes
+/// to the reaper thread, instead of when the reaper resets it. A 3090 run
+/// whose reaper line backed up held 16.3 GB of mapped scratch in lists
+/// waiting there. The chunks come back when they would with
+/// `LEONIDA_REAPER=0` (after [`land`]'s lag), but the rest (the list's reset,
+/// retired objects, fronts) stays on the reaper. Off by default until runs
+/// without a backed-up line are understood: two of four ended in a crash of
+/// the title.
+fn scratch_at_land() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_SCRATCH_AT_LAND") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_SCRATCH_AT_LAND").is_some_and(|v| v == "1"))
+}
+
 /// The thread that lets go of what the host is done with, when
 /// [`reaping`]: resetting the host lists of landed flights and keeping
 /// them for reuse ([`land`]), and dropping retired objects whose
@@ -4843,6 +4862,16 @@ fn land() {
     // holds them.
     let landed = match reaper() {
         Some(tx) => {
+            // ([`scratch_at_land`]) Their scratch first, here: the card has
+            // run their flights (they were settled) and [`land`]'s lag has
+            // passed, as when the reaper resets them.
+            if scratch_at_land() {
+                for (lists, _) in &landed {
+                    for detached in lists {
+                        detached.host().give_scratch_back();
+                    }
+                }
+            }
             let handed = landed_count(&landed);
             REAPING.fetch_add(handed, Ordering::Relaxed);
             match tx.send(Reaped::Lists(landed)) {
@@ -9260,6 +9289,21 @@ impl HostList {
         let found = (chunk.gpu, at, (chunk.data + at as usize) as *mut u8, held.then(|| chunk.buffer.clone()));
         s.used += len;
         Some(found)
+    }
+
+    /// ([`scratch_at_land`]) Gives the list's scratch chunks back to the
+    /// pool now, as [`HostList::reset`] does: every submission of the list
+    /// has run. Without the pool ([`scratch_pool`]) they stay with the list.
+    pub(crate) fn give_scratch_back(&self) {
+        if !scratch_pool() {
+            return;
+        }
+        let chunks = {
+            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (scratch.current, scratch.used) = (0, 0);
+            std::mem::take(&mut scratch.chunks)
+        };
+        give_chunks(chunks);
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
