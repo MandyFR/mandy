@@ -711,6 +711,7 @@ impl Queue {
         true
     }
 
+    #[cfg(test)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         self.pop_with(screens_only, slow_limit, false)
     }
