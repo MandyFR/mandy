@@ -450,16 +450,88 @@ fn should_serialize_create(env: Option<&str>, vendor_id: Option<u32>) -> bool {
     }
 }
 
-fn acquire_create_lock(enabled: bool, gate: &'static Mutex<()>) -> Option<MutexGuard<'static, ()>> {
-    enabled.then(|| gate.lock().unwrap_or_else(|e| e.into_inner()))
+/// Priority for [`CreateGate`], ordered from most urgent (`0`) to least (`3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum CreatePriority {
+    Screen = 0,
+    Requested = 1,
+    Early = 2,
+    Slow = 3,
 }
 
-/// Held around driver `Create*PipelineState` calls when
-/// [`should_serialize_create`] is enabled.
-fn create_lock() -> Option<MutexGuard<'static, ()>> {
+#[derive(Default)]
+struct GateState {
+    busy: bool,
+    waiting: [usize; 4],
+}
+
+/// Priority-ordered mutex around driver `Create*PipelineState` calls so active
+/// `Screen` / `Requested` draws never sit in line behind queued background
+/// `Early` or `Slow` precompiles.
+struct CreateGate {
+    state: Mutex<GateState>,
+    ready: std::sync::Condvar,
+}
+
+impl CreateGate {
+    const fn new() -> Self {
+        Self { state: Mutex::new(GateState { busy: false, waiting: [0; 4] }), ready: std::sync::Condvar::new() }
+    }
+
+    fn lock(&self, priority: CreatePriority) -> CreateGuard<'_> {
+        let p = priority as usize;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiting[p] += 1;
+        while state.busy || state.waiting[..p].iter().any(|&n| n > 0) {
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.waiting[p] -= 1;
+        state.busy = true;
+        CreateGuard(self)
+    }
+
+    fn is_busy(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).busy
+    }
+}
+
+struct CreateGuard<'a>(&'a CreateGate);
+
+impl Drop for CreateGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.busy = false;
+        self.0.ready.notify_all();
+    }
+}
+
+std::thread_local! {
+    static CURRENT_PRIORITY: std::cell::Cell<CreatePriority> =
+        const { std::cell::Cell::new(CreatePriority::Requested) };
+}
+
+pub(super) struct PriorityReset(CreatePriority);
+
+impl Drop for PriorityReset {
+    fn drop(&mut self) {
+        CURRENT_PRIORITY.set(self.0);
+    }
+}
+
+/// Sets the [`CreatePriority`] for driver pipeline creation on the current
+/// thread until the returned guard drops.
+pub(super) fn with_create_priority(priority: CreatePriority) -> PriorityReset {
+    let prev = CURRENT_PRIORITY.replace(priority);
+    PriorityReset(prev)
+}
+
+static CREATING: CreateGate = CreateGate::new();
+
+/// Whether driver `Create*PipelineState` calls are serialized on this adapter.
+pub(super) fn create_is_serialized() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    static CREATING: Mutex<()> = Mutex::new(());
-    let enabled = *ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         let env = std::env::var("LEONIDA_PIPELINE_CREATE_LOCK").ok();
         let vendor = crate::host::host().and_then(|h| h.adapter_vendor_id());
         let on = should_serialize_create(env.as_deref(), vendor);
@@ -470,8 +542,27 @@ fn create_lock() -> Option<MutexGuard<'static, ()>> {
             );
         }
         on
-    });
-    acquire_create_lock(enabled, &CREATING)
+    })
+}
+
+/// Whether a driver `Create*PipelineState` call is currently in progress
+/// under the serialization gate.
+pub(super) fn create_busy() -> bool {
+    create_is_serialized() && CREATING.is_busy()
+}
+
+fn acquire_create_lock<'a>(
+    enabled: bool,
+    gate: &'a CreateGate,
+    priority: CreatePriority,
+) -> Option<CreateGuard<'a>> {
+    enabled.then(|| gate.lock(priority))
+}
+
+/// Held around driver `Create*PipelineState` calls when
+/// [`should_serialize_create`] is enabled.
+fn create_lock() -> Option<CreateGuard<'static>> {
+    acquire_create_lock(create_is_serialized(), &CREATING, CURRENT_PRIORITY.get())
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -1095,16 +1186,17 @@ mod tests {
 
     #[test]
     fn create_lock_serializes_concurrent_creators() {
-        static TEST_GATE: Mutex<()> = Mutex::new(());
+        static TEST_GATE: CreateGate = CreateGate::new();
         let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::scope(|s| {
-            for _ in 0..8 {
+            for i in 0..8 {
                 let in_flight = in_flight.clone();
                 let max_in_flight = max_in_flight.clone();
+                let pri = [CreatePriority::Screen, CreatePriority::Requested, CreatePriority::Early, CreatePriority::Slow][i % 4];
                 s.spawn(move || {
                     for _ in 0..50 {
-                        let _guard = acquire_create_lock(true, &TEST_GATE);
+                        let _guard = acquire_create_lock(true, &TEST_GATE, pri);
                         assert!(_guard.is_some());
                         let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                         max_in_flight.fetch_max(now, Ordering::SeqCst);
@@ -1115,6 +1207,33 @@ mod tests {
             }
         });
         assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
-        assert!(acquire_create_lock(false, &TEST_GATE).is_none());
+        assert!(acquire_create_lock(false, &TEST_GATE, CreatePriority::Requested).is_none());
+    }
+
+    #[test]
+    fn create_lock_grants_screen_and_requested_before_early_and_slow() {
+        static PRI_GATE: CreateGate = CreateGate::new();
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        // Hold the gate while queuing waiters of every priority.
+        let holder = PRI_GATE.lock(CreatePriority::Slow);
+        std::thread::scope(|s| {
+            let spawn_waiter = |label: &'static str, pri: CreatePriority| {
+                let order = order.clone();
+                s.spawn(move || {
+                    let _g = PRI_GATE.lock(pri);
+                    order.lock().unwrap().push(label);
+                });
+            };
+            spawn_waiter("slow", CreatePriority::Slow);
+            spawn_waiter("early", CreatePriority::Early);
+            spawn_waiter("requested", CreatePriority::Requested);
+            spawn_waiter("screen", CreatePriority::Screen);
+            // Wait until all 4 threads are parked on the gate before releasing.
+            while PRI_GATE.state.lock().unwrap().waiting.iter().sum::<usize>() < 4 {
+                std::thread::yield_now();
+            }
+            drop(holder);
+        });
+        assert_eq!(*order.lock().unwrap(), ["screen", "requested", "early", "slow"]);
     }
 }

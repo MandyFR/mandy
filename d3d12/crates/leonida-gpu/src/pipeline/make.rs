@@ -192,6 +192,19 @@ impl Pending {
     }
 
     fn make(&self) {
+        // `queue_state` is already set to `MAKING` by `Queue::pop`, so check `used`
+        // (set by `ready` / `made_or_start`) to distinguish draw-requested from
+        // speculative `early` compiles.
+        let priority = if self.screen {
+            super::library::CreatePriority::Screen
+        } else if self.used.load(Ordering::Relaxed) {
+            super::library::CreatePriority::Requested
+        } else if self.was_slow.load(Ordering::Relaxed) {
+            super::library::CreatePriority::Slow
+        } else {
+            super::library::CreatePriority::Early
+        };
+        let _pri = super::library::with_create_priority(priority);
         self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
@@ -699,6 +712,10 @@ impl Queue {
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_with(screens_only, slow_limit, false)
+    }
+
+    fn pop_with(&mut self, screens_only: bool, slow_limit: usize, slow_blocked: bool) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
@@ -706,7 +723,9 @@ impl Queue {
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
             p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
+            // When driver creation is serialized, avoid starting speculative
+            // multi-second `slow` compiles while another create call holds the gate.
+            if p.is_none() && self.slow_now < slow_limit && !slow_blocked {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
@@ -752,7 +771,7 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some(p) = queue.pop_with(screens_only, slow_limit(), super::library::create_busy()) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -806,10 +825,15 @@ fn workers() -> bool {
                     loop {
                         let p = next(screens_only);
                         p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        let was_slow = p.was_slow.load(Ordering::Relaxed);
+                        if was_slow || super::library::create_is_serialized() {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
+                            if was_slow {
+                                queue.slow_now -= 1;
+                            }
+                            if was_slow || !queue.slow.is_empty() {
+                                AVAILABLE.notify_all();
+                            }
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
@@ -969,6 +993,7 @@ mod tests {
         assert!(!asked.was_slow.load(Ordering::Relaxed));
         assert!(queue.pop(false, 1).is_none());
         queue.slow_now -= 1;
+        assert!(queue.pop_with(false, 1, true).is_none(), "slow_blocked defers speculative slow compiles");
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
     }
