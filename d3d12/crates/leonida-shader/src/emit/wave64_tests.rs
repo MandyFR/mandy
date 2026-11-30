@@ -1923,3 +1923,88 @@ fn a_loop_the_lanes_leave_one_by_one_is_left_by_each_host_wave_together_when_ask
         Err(_) => eprintln!("no dxil.dll: neither form validated"),
     }
 }
+
+/// A cross-half wave OR inside a scalar 8-iteration loop: with double-buffered
+/// shared exchange banks (`LEONIDA_EXCHANGE_SITES > 0`), each exchange in the
+/// loop emits one group barrier instead of two and produces bit-identical results
+/// on the GPU across all iterations.
+#[test]
+fn exchanges_in_a_loop_meet_once_with_double_buffered_banks() {
+    // s20 = 0 (loop counter), s21 = 0 (accumulator)
+    // loop:
+    //   v7 = v0 + s20
+    //   WAVE_OR_V7_TO_S7 (cross-half exchange inside cyclic block)
+    //   s21 = s21 + s7
+    //   s20 = s20 + 1
+    //   s_cmp_lt_u32 s20, 8
+    //   s_cbranch_scc1 loop
+    // buffer_store_dword s21 -> uav[0]
+    let mut words = vec![
+        0xBE94_0380, // s_mov_b32 s20, 0
+        0xBE95_0380, // s_mov_b32 s21, 0
+    ];
+    let loop_start = words.len();
+    words.push(0x4A0E_0014); // v_add_nc_u32 v7, s20, v0
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x8015_0715, // s_add_u32 s21, s21, s7
+        0x8014_8114, // s_add_u32 s20, s20, 1
+        0xBF04_8814, // s_cmp_lt_u32 s20, 8
+    ]);
+    let rel = (loop_start as isize - (words.len() as isize + 1)) as i16 as u16;
+    words.push(0xBF85_0000 | u32::from(rel)); // s_cbranch_scc1 loop_start
+    words.extend_from_slice(&[
+        0x7E00_0215, // v_mov_b32 v0, s21
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ]);
+
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let lower_with = |sites: u32| {
+        let was_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let was_sites = lower::TEST_EXCHANGE_SITES.replace(Some(sites));
+        lower::TEST_GROUP_SYNCS.set(0);
+        let shader = lowered(&native, &p, &HashSet::new());
+        let syncs = lower::TEST_GROUP_SYNCS.get();
+        lower::TEST_EXCHANGE_SITES.set(was_sites);
+        lower::TEST_HOST_WAVE.set(was_wave);
+        (syncs, shader.expect("lower"))
+    };
+    let (off_syncs, off) = lower_with(0);
+    let (on_syncs, on) = lower_with(24);
+    assert!(
+        on_syncs < off_syncs,
+        "double-buffered loop exchange should emit fewer barriers: {on_syncs} vs {off_syncs}"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        for s in [&off, &on] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let want: u32 = (0u32..8).map(|i| (0u32..64).fold(0u32, |acc, l| acc | (l + i))).sum();
+    for (label, s) in [("off", &off), ("on", &on)] {
+        let Ok((root, pso)) = host.compute_pipeline(s) else {
+            continue;
+        };
+        let ud = vec![0u32; s.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(1)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        assert_eq!(out[0][0], want, "{label}: 8-iteration wave OR sum mismatch");
+    }
+}

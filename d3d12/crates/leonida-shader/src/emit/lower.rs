@@ -516,6 +516,12 @@ struct Lower<'a> {
     /// group, and per IR block whether a thread can run it more than once ([`in_cycle`]).
     fresh_pairs: (u32, u32, u32),
     cyclic: Vec<bool>,
+    /// With `exchange`: stride in dwords (`2 * waves`) to a second shared exchange bank so
+    /// shared-bank exchanges (including inside loops) alternate banks with one group barrier
+    /// instead of two, plus per-IR-block entry/current bank parity (`i32` in `{0, 1}`).
+    double_bank: Option<u32>,
+    bank_in: Vec<Option<V>>,
+    bank_cur: Vec<Option<V>>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -2403,6 +2409,7 @@ impl<'a> Lower<'a> {
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut fresh_pairs = (0u32, 0u32, 0u32);
+        let mut double_bank: Option<u32> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
@@ -2504,6 +2511,12 @@ impl<'a> Lower<'a> {
                                 // takes nothing through LDS: no dwords where a program with all
                                 // of D3D12's 32 KiB of its own has not got them)
                                 if !LOCAL_WAVES.get() || s.lds_dwords + 2 * waves + 1 <= 8192 {
+                                    s.lds_dwords += 2 * waves;
+                                }
+                                if group > 32 && !LOCAL_WAVES.get() && exchange_sites() > 0 && s.lds_dwords + 2 * waves + 2 <= 8192 {
+                                    // A second shared bank (`2 * waves` dwords) lets cyclic/shared
+                                    // exchanges alternate banks with one barrier instead of two.
+                                    double_bank = Some(2 * waves);
                                     s.lds_dwords += 2 * waves;
                                 }
                                 if group > 32 {
@@ -2843,6 +2856,9 @@ impl<'a> Lower<'a> {
             pair: None,
             fresh_pairs,
             cyclic: if fresh_pairs.0 > 0 { in_cycle(p) } else { Vec::new() },
+            double_bank,
+            bank_in: vec![None; p.blocks.len()],
+            bank_cur: vec![None; p.blocks.len()],
             halves,
             ticket,
             partial_active: None,
@@ -3637,6 +3653,17 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.new_block()
             });
+        }
+        if self.double_bank.is_some() {
+            for (idx, &b) in order.iter().enumerate() {
+                let v = if idx == 0 {
+                    self.s.m.i32(0)
+                } else {
+                    self.s.m.phi(self.block[b].expect("reachable"), self.s.t.i32)
+                };
+                self.bank_in[b] = Some(v);
+                self.bank_cur[b] = Some(v);
+            }
         }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
@@ -5938,6 +5965,35 @@ impl<'a> Lower<'a> {
                 })
                 .collect();
         }
+        let ir = if at == self.cur {
+            Some(self.cur_ir)
+        } else {
+            self.tail.iter().position(|t| *t == Some(at))
+        };
+        if let (Some(stride), Some(ir)) = (self.double_bank, ir)
+            && let Some(mut bank) = self.bank_cur[ir]
+        {
+            let pair = self.exchange_pair(slot);
+            let stride_v = self.s.m.i32(stride);
+            let mut out = Vec::with_capacity(mine.len());
+            for &m in mine {
+                let bank_off = self.s.m.bin(at, Bin::Mul, bank, stride_v);
+                let bank_pair = self.s.m.bin(at, Bin::Add, pair, bank_off);
+                let index = self.s.m.bin(at, Bin::Add, bank_pair, half);
+                let ptr = self.s.m.element(at, lds, index);
+                self.s.m.store(at, ptr, m);
+                self.group_sync(at);
+                let k1 = self.s.m.bin(at, Bin::Add, bank_pair, one);
+                let p0 = self.s.m.element(at, lds, bank_pair);
+                let p1 = self.s.m.element(at, lds, k1);
+                let lo = self.s.m.load(at, p0);
+                let hi = self.s.m.load(at, p1);
+                bank = self.s.m.bin(at, Bin::Xor, bank, one);
+                out.push((lo, hi));
+            }
+            self.bank_cur[ir] = Some(bank);
+            return out;
+        }
         mine.iter()
             .map(|&m| {
                 // the pair of dwords of this thread's console wave: its half's, then both
@@ -5973,11 +6029,12 @@ impl<'a> Lower<'a> {
         }
         let slot = self.exchange.as_ref()?.0;
         let pair = self.exchange_pair(slot);
+        let shared_banks = if self.double_bank.is_some() { 2 } else { 1 };
         self.fresh_pairs.1 += n;
         Some(
             (0..n)
                 .map(|k| {
-                    let off = self.s.m.i32(2 * waves * (taken + k + 1));
+                    let off = self.s.m.i32(2 * waves * (taken + k + shared_banks));
                     self.s.m.bin(at, Bin::Add, pair, off)
                 })
                 .collect(),
@@ -15481,6 +15538,22 @@ impl<'a> Lower<'a> {
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
+        }
+        if self.double_bank.is_some() {
+            for (b, phi) in self.bank_in.iter().enumerate() {
+                let Some(phi) = *phi else { continue };
+                if !matches!(phi, V::Inst(_)) {
+                    continue;
+                }
+                let mut incoming = Vec::new();
+                for &q in &p.blocks[b].preds {
+                    let Some(qb) = self.tail[q] else { continue };
+                    let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                    let v = self.bank_cur[q].unwrap_or_else(|| self.s.m.i32(0));
+                    incoming.push((v, qb));
+                }
+                self.s.m.set_phi(phi, incoming);
+            }
         }
         Ok(())
     }
