@@ -250,6 +250,12 @@ class ExecTests(unittest.TestCase):
                 result, _ = run(asm(*prefix, "9c 5f", "81 e7 d5 08 00 00", "c3"))
                 self.assertEqual(result, expected)
 
+    def test_pushf_drops_unsupported_popf_bits(self):
+        # Restore CF/PF/AF and DF, along with reserved bit 5, RF and VM.
+        # PUSHFQ must preserve the modeled bits and bit 1 only.
+        result, _ = run(asm("68 37 04 03 00", "9d", "9c 5f", "c3"))
+        self.assertEqual(result, 0x417)
+
     def test_mov_add_ret(self):
         # mov eax,40; add eax,2; mov edi,eax; ret -> 42
         r, _ = run(asm("b8 28 00 00 00", "83 c0 02", "89 c7", "c3"))

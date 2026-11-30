@@ -2511,6 +2511,9 @@ class FunctionTranslator:
                 self._store(ins, op, T0)
         elif m == "pushf":
             a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
+            # POPF stores the raw operand. Keep only CF, PF, AF, ZF, SF and OF here.
+            a.movz(T1, 0x8D5, 0, sf=0)
+            a.and_r(T0, T0, T1, sf=0)
             a.orr_i(T0, T0, 2, sf=0)
             a.ldr(T1, CTX_REG, CTX_DF, size=4)
             a.orr_r(T0, T0, T1, sf=0, shift=0, imm6=10)
