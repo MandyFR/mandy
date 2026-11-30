@@ -139,7 +139,13 @@ $settings = @{
     # The play set. Textures are waited for: one loaded once at the start could stay empty for the run otherwise.
     LEONIDA_TEXTURE_NO_WAIT = '0'; LEONIDA_RELAY = '2'; LEONIDA_CARD_STEPS = '2'
     LEONIDA_WIDE_BACK = '1'; LEONIDA_CARD_REHASH_RUNS = '1'
-    LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'; LEONIDA_RELAY_COPY = '1'
+    LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'
+    # Leonida: the relay copy queue is on except on Radeon RX 6000 (RDNA2); the layer decides by the card it makes its
+    # device on (host.rs relay_copy), so -Adapter, LEONIDA_ADAPTER and the F1 menu's card count. RX 6800 XT, relay 2
+    # (2026-11-30): with it the light rose and fell with where the camera looked and went black (the automatic
+    # exposure reading a late value); the same build and place with it at 0: the light right, 17 to 20 fps (relay 0:
+    # right too, 8 fps). Only that card is measured. -More @{LEONIDA_RELAY_COPY='1'} forces it on, '0' off.
+    LEONIDA_RELAY_COPY = 'auto'
     # Copy-backs caught half-written are fetched again (torn.rs).
     LEONIDA_FETCH_CHECK = '1'
     # Leonida: an indirect batch stays open past a program only if all it can store goes through views its bind
@@ -372,11 +378,6 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         $settings.LEONIDA_FG_LIMIT_FPS = '28'
     }
 }
-# Leonida: no relay copy on Radeon RX 6000 (RDNA2). RX 6800 XT, relay 2 (2026-11-30): with LEONIDA_RELAY_COPY=1 the
-# light rose and fell with where the camera looked and went black (the automatic exposure reading a late value); the
-# same build and place with it at 0: the light right, 17 to 20 fps (relay 0: right too, 8 fps). Only that card is
-# measured. -More @{LEONIDA_RELAY_COPY='1'} puts it back.
-if ($card -match 'RX\s*6\d\d\d') { $settings.Remove('LEONIDA_RELAY_COPY') }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }

@@ -263,6 +263,9 @@ Also in, off by default:
   every 2D target.
 - `LEONIDA_ADAPTER=<part of a card's name, or #index>` (`host.rs`): the card to
   run on when there is more than one (`play-nvidia.ps1 -Adapter`).
+- `LEONIDA_RELAY_COPY=0|1|auto` (`host.rs`): whether the relay's fetches come
+  over the card's copy queue. `auto` (the launchers' default) is on except on
+  Radeon RX 6000 cards, judged by the card the device is made on.
 
 ---
 

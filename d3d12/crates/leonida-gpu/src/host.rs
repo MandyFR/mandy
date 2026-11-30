@@ -1337,6 +1337,11 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         if let Some(adapter) = adapter.as_ref() {
             segments::log(adapter);
+            if let Ok(desc) = adapter.cast::<IDXGIAdapter1>().and_then(|a| a.GetDesc1()) {
+                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]);
+                let _ = HOST_RX6000.set(rx6000(desc.VendorId, &name));
+            }
         }
         tracing::info!("host D3D12 device ready");
         Ok(Host {
@@ -1438,6 +1443,23 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rx6000_is_amd_and_rx_then_6_and_three_digits() {
+        for (vendor, name, want) in [
+            (0x1002, "AMD Radeon RX 6800 XT", true),
+            (0x1002, "AMD Radeon RX 6700M", true),
+            (0x1002, "AMD Radeon RX6600", true),
+            (0x1002, "AMD Radeon RX 7900 XTX", false),
+            (0x1002, "AMD Radeon(TM) Graphics", false),
+            (0x1002, "AMD Radeon RX 580", false),
+            (0x10de, "NVIDIA GeForce RTX 4070 SUPER", false),
+            (0x10de, "RX 6800", false),
+            (0x1414, "Microsoft Basic Render Driver", false),
+        ] {
+            assert_eq!(super::rx6000(vendor, name), want, "{name}");
+        }
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -3668,9 +3690,34 @@ fn relay_exact() -> bool {
     *ON.get_or_init(|| relay() && std::env::var_os("LEONIDA_RELAY").is_none_or(|v| v == "2"))
 }
 
+/// Whether the card the host's device was made on is a Radeon RX 6000
+/// (RDNA2), set when the first [`Host`] is made. Unset: the card is not known.
+static HOST_RX6000: OnceLock<bool> = OnceLock::new();
+
+/// A Radeon RX 6000 by its adapter description: AMD's vendor id and `RX`,
+/// optional spaces, `6` and three digits in the name ("RX 6800 XT", "RX6600").
+fn rx6000(vendor: u32, name: &str) -> bool {
+    if vendor != 0x1002 {
+        return false;
+    }
+    let name = name.to_ascii_uppercase();
+    let bytes = name.as_bytes();
+    name.match_indices("RX").any(|(at, _)| {
+        let rest = &bytes[at + 2..];
+        let digits = &rest[rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..];
+        digits.len() >= 4 && digits[0] == b'6' && digits[1..4].iter().all(u8::is_ascii_digit)
+    })
+}
+
 /// Whether the pieces the relay fetches from the card's memory come over the
-/// card's copy queue (`LEONIDA_RELAY_COPY=1`) and not over the queue that
-/// draws.
+/// card's copy queue and not over the queue that draws. `LEONIDA_RELAY_COPY`:
+/// `1` on, `auto` on unless the host's card is a Radeon RX 6000 (on if the
+/// card is not known), anything else or unset off.
+///
+/// RX 6000 is off under `auto` because of what an RX 6800 XT showed at relay
+/// 2 (2026-11-30): with the copy queue the light rose and fell with where
+/// the camera looked and went black; the same build and place at 0 had the
+/// light right.
 ///
 /// On the drawing queue a fetch runs behind whatever was sent meanwhile,
 /// and with the relay that is most of a frame: the thread that lands flights
@@ -3686,7 +3733,19 @@ fn relay_exact() -> bool {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_RELAY_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("LEONIDA_RELAY_COPY") {
+        Some(v) if v == "1" => true,
+        Some(v) if v == "auto" => {
+            let rx6000 = HOST_RX6000.get().copied().unwrap_or(false);
+            tracing::info!(
+                rx6000,
+                "LEONIDA_RELAY_COPY=auto: relay copy queue {}",
+                if rx6000 { "off, the host's card is a Radeon RX 6000" } else { "on, the host's card is not a Radeon RX 6000" }
+            );
+            !rx6000
+        }
+        _ => false,
+    })
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
