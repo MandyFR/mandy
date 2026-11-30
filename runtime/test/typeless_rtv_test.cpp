@@ -282,7 +282,7 @@ int main() {
         const auto resolve = [&](ResourceId) { return &volume; };
         pipeline.color_formats = {VK_FORMAT_R8G8B8A8_UINT};
         detail::PreparedDraw valid;
-        EXPECT(detail::prepare_draw(draw, nullptr, resolve, draw_vk, valid) == ReplayResult::success);
+        EXPECT(detail::prepare_draw(draw, nullptr, resolve, draw_vk, valid, nullptr) == ReplayResult::success);
         EXPECT(requested_format == VK_FORMAT_R8G8B8A8_UINT);
         EXPECT(requested_range.baseMipLevel == 1 && requested_range.baseArrayLayer == 1);
         EXPECT(requested_range.layerCount == 2 && valid.layers == 2);
@@ -290,7 +290,7 @@ int main() {
             pipeline.color_formats = {format};
             detail::PreparedDraw mismatch;
             reset_counters();
-            EXPECT(detail::prepare_draw(draw, nullptr, resolve, draw_vk, mismatch) == ReplayResult::invalid_draw);
+            EXPECT(detail::prepare_draw(draw, nullptr, resolve, draw_vk, mismatch, nullptr) == ReplayResult::invalid_draw);
             EXPECT(requested_format == VK_FORMAT_UNDEFINED);
         }
         checks += 3;

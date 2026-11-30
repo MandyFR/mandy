@@ -101,6 +101,25 @@ The thunk keeps the Win64 argument registers and the return address intact (it i
 reaches a shared stub that saves them, so a floating-point caller still reads 0.0 from xmm0 and a debugger can unwind
 through it.
 
+### Guest asserts: `LEONIDA_SKIP_ASSERTS`
+
+A title's assert ends in an `int3`. Without a debugger that breakpoint is unhandled and the run ends there.
+`LEONIDA_SKIP_ASSERTS=N` (a decimal number, 1 to 1000000; diagnostic, off by default) makes `--init` and `--run`
+install a vectored exception handler ([src/assert_skip.h](src/assert_skip.h)) before any image code runs. It steps
+over up to N `int3` (the byte 0xCC) at addresses in no host module, the mapped images and code a title wrote
+itself, and prints one line for each:
+
+```
+[rt] LEONIDA_SKIP_ASSERTS: int3 at game.exe+0x1234 stepped over (1 of 3)
+```
+
+After N it says so once (`3 int3 stepped over; the one at ... is not`) and the next `int3` ends the run as before. An
+`int3` in a host module (gta6rt, its shims, a system DLL) is never stepped over. Unset, empty or `0` installs
+nothing; any other value is reported and treated as `0`. No `--trace` is needed; with one, each skip is also an
+`int3_skipped` event and the trace's own handler records the breakpoint and its stack first. `LEONIDA_SKIP_INT3`
+(with `--trace`) is the older switch: it steps over every guest `int3` without a limit and logs each address once;
+while a trace is open it runs first. Each skipped address is a finding, not a fix: a correct run reaches none.
+
 ### Compat modules: `LEONIDA_COMPAT_DIR`
 
 Opt-in. When `LEONIDA_COMPAT_DIR` names a folder, an import whose DLL is a file in that folder (matched by file name,
@@ -111,15 +130,24 @@ bundled package DLLs and the host, and the DLL owns all of its module's imports:
 the unimplemented thunk, not to a shim, so one console DLL is never served by two implementations that do not share
 state. The binding is reported as `host`, and `[rt] compat: <dll> -> <path>` is printed once per DLL. A file in the
 folder that Windows refuses to load stops the run with the error code. Unset or empty: no change. The DLLs stay
-loaded for the process lifetime. Only static imports go through this step; a run-time `LoadLibrary` of the same name
-does not yet.
+loaded for the process lifetime. A run-time `LoadLibrary` of the same name (from a mapped image, through
+`shims/library_loader.cpp`) gets the same DLL and handle, ahead of the shim; `GetModuleHandle` answers it once loaded,
+`GetProcAddress` on it gives only its own exports, and `FreeLibrary` leaves it loaded. A file Windows refuses to load
+there fails that `LoadLibrary` with Windows' error instead of stopping the run. A name with a directory gets the
+compat DLL only when it is that file, any name outside ASCII is looked up as well, and `LoadLibraryEx` with
+`DONT_RESOLVE_DLL_REFERENCES` fails with `ERROR_NOT_SUPPORTED`, as for bundled DLLs. A DLL Windows loaded from the
+folder as another compat DLL's dependency is found by `GetModuleHandle` and `LoadLibrary` of its name, and
+`GetProcAddress` on it gives only its own exports. The folder's file names are listed once, when the loader starts:
+a file added during the run is not seen.
 
-It exists for drop-in implementations of console DLLs that have no shim here, such as the `AcpHal`, `chad`, `xapu`
-and `XCRDAPI` crates of [omonkeyz/xbox-emulator](https://github.com/omonkeyz/xbox-emulator) (GPL-3.0-or-later).
-Measured on the 1.0.2.1 executable at `867d922`: without the folder, `--dry-run` leaves 20 imports unimplemented
-(AcpHal 9, chad 5, xapu 5, XCRDAPI 1); with those four DLLs built from `f89e410`, it leaves 0, with the four
-package DLLs still mapped (`module=72`). Those DLLs run static initializers when Windows loads them, and with the
-defaults one of them hooks the process: the package DLLs mapped after it then fail to map. With
+It exists for drop-in implementations of console DLLs, such as the `AcpHal`, `chad`, `xapu` and `XCRDAPI` crates
+of [omonkeyz/xbox-emulator](https://github.com/omonkeyz/xbox-emulator) (GPL-3.0-or-later). All four modules now
+have a shim here as well (`shims/acphal.cpp`, `shims/xapu_queue.cpp` for `xapu.dll`, `shims/xapu_chad.cpp` for
+`chad.dll`, and `shims/dstorage.cpp` for `xcrdapi.dll`); a DLL in the folder replaces its module's shim, as above.
+Measured on the 1.0.2.1 executable at `867d922`, before those shims: without the folder, `--dry-run` leaves 20
+imports unimplemented (AcpHal 9, chad 5, xapu 5, XCRDAPI 1); with those four DLLs built from `f89e410`, it leaves 0,
+with the four package DLLs still mapped (`module=72`). Those DLLs run static initializers when Windows loads them,
+and with the defaults one of them hooks the process: the package DLLs mapped after it then fail to map. With
 `TOMBOX_GDK_EARLY=0 TOMBOX_GDK_RUNTIME=0 TOMBOX_OSHOST=0 TOMBOX_PAD=0 TOMBOX_TIMER_1MS=0` they map; their network
 guard stays on and denies all traffic. `loader_test` covers the step with a synthetic DLL (no game data).
 
@@ -163,6 +191,15 @@ line at startup naming what the host lacks, and one the first time each instruct
 them the CPU runs them and the handler never sees them. Each emulated instruction costs an exception round trip, so a
 hot loop of them is slow; patching such a site in place is a later step. `cpu_emulation_test` runs every form for
 real: natively on a Zen host, through the handler on an Intel one.
+
+Pre-Haswell `AVX1 + SSE4.2` hosts (Intel Sandy Bridge and Ivy Bridge) also lack VEX-encoded `BMI1`/`BMI2`, `MOVBE`,
+`LZCNT`, `F16C`, `FMA3`, and `AVX2`: `src/bmi_emulation.h` and `src/avx2_emulation.h` emulate them on `#UD`, while
+`Loader::protect_sections` compiles verified `>=5`-byte `BMI1`, `BMI2`, `MOVBE`, `FMA3` and `AVX2` sites ahead of time
+into in-place `AVX1` VEX rewrites or near native `AVX1`/`x86-64` stubs (`src/isa_jit_patch.h`, disabled with
+`LEONIDA_ISA_PATCH=0`; `LEONIDA_ISA_FUSE_4B=1` opts in to forward-fusing 4-byte `0xC5` `AVX2` sites across unmarked
+instruction boundaries) and patches `.pdata` and leaf `TZCNT`/`LZCNT` sites (`F3 0F BC`/`F3 0F BD`, which otherwise
+execute without faulting as `BSF`/`BSR`) to stubs or `#UD` traps (`LEONIDA_LZCNT_PATCH=0` disables the `LZCNT`/`TZCNT`
+rewrite).
 
 `module_names` checks native and mapped renamed DLLs, distinct Unicode identities, basename cache
 reuse, existing ACP aliases, the wide and case-insensitive lookups, export execution, and path errors. On native Windows with Python available,
@@ -286,7 +323,11 @@ Current limits, by design:
   (`shims/dstorage.cpp`, declarations in `shims/dstorage_xs_abi.h`). Files open through the `GAME:` mapping and the
   overlay; each queue reads file or memory ranges into memory in order on its own worker thread, inflating zlib
   requests (RFC 1950, `src/shader_library.h`'s inflater), and reports through status arrays, `ID3D12Fence` signals
-  and events. BCPack, swizzle and physical-page requests are not done yet.
+  and events. BCPack requests are decoded by `src/bcpack.cpp` (BC1, BC3, BC4, BC5, BC6H and BC7; BC2 requests fail
+  with `E_NOTIMPL` because no decoder is available yet), followed by the optional macro-unshuffle (swizzle), and
+  physical page numbers resolve through `xmem` when the request runs. These paths are on by default; with
+  `LEONIDA_DSTORAGE_EXTENDED=0`, requests that use BCPack, swizzle or physical page lists fail with `E_NOTIMPL`
+  when the queue processes them.
   See [docs/directstorage.md](../docs/directstorage.md) for the ABI evidence and what is unverified.
 
 - `gameinput.dll` / `xgameruntime.dll` — `GameInputCreate`: the v0 GameInput API for gamepads on SDL3
@@ -298,6 +339,11 @@ Current limits, by design:
   unverified. A build without SDL3 links `shims/gameinput_no_sdl.cpp` instead: no devices, or with
   `LEONIDA_INPUT_SCRIPT` set one scripted pad driven by the script alone, so a headless or CI build can get past the
   title's first prompt ([docs/gameinput.md](../docs/gameinput.md#scripted-input-without-sdl3)).
+
+- `bcrypt.dll` — `BCryptGenRandom` (`shims/bcrypt_rng.cpp`): delegates to host
+  `BCryptGenRandom` or `SystemFunction036` (RtlGenRandom). For reproducible diagnostics and testing, setting
+  `LEONIDA_RNG_SEED` to a 64-bit integer seed (decimal or `0x` hex) switches the RNG to a deterministic splitmix64
+  generator.
 
 ### What `xgameruntime.dll` reports: environment overrides
 
@@ -329,6 +375,7 @@ ones marked *diagnostic* only add log lines or exist to compare a run with and w
 | `LEONIDA_LAZY_PIPELINES` | on | Graphics pipelines are built at their first draw. `0` builds each at `CreatePipelineState`, as before; the title creates far more pipelines at startup than it draws with. |
 | `LEONIDA_LAZY_COMPUTE` | on | Compute pipelines are built at the first dispatch that names them, or earlier by the warm-up thread. `0` builds each at `CreateComputePipelineState`. |
 | `LEONIDA_ASYNC_MIN_BYTES` | unset | `<n>`, with `LEONIDA_ASYNC_PIPELINES=1`: only a pipeline of n bytes of SPIR-V or more (compute: its module; graphics: all its stages) is built asynchronously, its draws or dispatches skipped until the compile worker has it; a smaller one is built where it is needed, as with asynchronous builds off, so small lighting and post programs are not skipped while the large ray-tracing ones compile. Unset or `0`: every pipeline is asynchronous. Text that is not a decimal number is ignored, with a log line. ([docs/d3d12_vulkan.md](../docs/d3d12_vulkan.md), "Only the large ones asynchronous") |
+| `LEONIDA_ASYNC_MIN_BYTES_GRAPHICS` | unset | `<n>`, with `LEONIDA_ASYNC_PIPELINES=1`: the threshold of `LEONIDA_ASYNC_MIN_BYTES` for graphics and mesh pipelines only (all their stages), so a draw can wait for a different size than a dispatch. `0`: every graphics pipeline is asynchronous (its draws skipped until built) while compute keeps `LEONIDA_ASYNC_MIN_BYTES`. Unset: graphics take `LEONIDA_ASYNC_MIN_BYTES`, as before the variable. Text that is not a decimal number is ignored, with a log line. ([docs/d3d12_vulkan.md](../docs/d3d12_vulkan.md), "Only the large ones asynchronous") |
 | `LEONIDA_COMPUTE_WARMUP_MAX_BYTES` | `1048576` | The largest SPIR-V module, in bytes, the background warm-up thread (`LEONIDA_COMPUTE_WARMUP`) builds ahead of its first dispatch. Larger modules wait for that dispatch. |
 | `LEONIDA_PIPELINE_ORDER_LOG` | unset (off) | `1` appends, for each pipeline and variant (the unbound-slot mask of a graphics pipeline) that a dispatch or draw names for the first time, one line to `pipeline_order.log` beside `pipeline_cache.session.bin`: the PSO's description key, the variant, when the title created the PSO and when it first used it (milliseconds since the process started), the build time and whether the handle was ready already. A line of counts is printed at exit (`[rt] pipeline-order: requested N, already ready M, median lead X ms`). The hook never blocks and allocates nothing; it takes only a non-blocking `try_lock`, on the first request of a pipeline and of a variant. Record only: nothing builds, orders or skips differently, and no cache file is touched. At most 8192 lines per run; a file past 8 MiB is set aside as `pipeline_order.log.prev`. The file holds hashes and numbers, no shader or game data, and stays local. See `docs/d3d12_vulkan.md`. |
 | `LEONIDA_PIPELINE_PREWARM_ORDER` | unset (off) | `<file>`: an order log written with `LEONIDA_PIPELINE_ORDER_LOG=1` in an earlier run; `1`: `pipeline_order.log` beside the session cache. The graphics and mesh pipelines that run asked for first are queued, when the title creates them, as warm-ups on the compile workers in the recorded order: after every demanded build, one at a time and none while a demanded build runs. The run read is this GPU's with the most records. With `LEONIDA_PIPELINE_COMPILE=on-demand`, a console stream in the plan is parsed by its first prewarm job rather than at its first bind. A missing, garbled or other-GPU file is ignored with one `[rt] pipeline-prewarm:` line. See `docs/d3d12_vulkan.md`. |
@@ -339,6 +386,7 @@ ones marked *diagnostic* only add log lines or exist to compare a run with and w
 | `LEONIDA_CONSOLE_FORMATS` | on | Texture descriptions the console accepts and a PC GPU may not (an R9G9B9E5 render target, an sRGB RGBA8 or BGRA8 texture with unordered access) get a host format that can do the job. `0` refuses them, as a PC D3D12 runtime does. |
 | `LEONIDA_CONSOLE_HEAP_SHADOW` | on | A console descriptor heap has a copy in the descriptor arena that the shaders read. `0` keeps its bytes in the title's memory only (the comparison for a run that misbehaves with the copy). |
 | `LEONIDA_IMPORT_BELOW_ARENA` | unset | `1` keeps a host-memory import that the driver put below the GPU address arena. By default such an import is not used and the shadow buffer in the arena answers, because a V# cannot name an address below the arena. |
+| `LEONIDA_HOST_IMAGE_COPY` | `auto` | Whether `WriteToSubresource`/`ReadFromSubresource` copy on the CPU with `VK_EXT_host_image_copy`. `auto` (unset, or any text other than `0` and `1`) uses it where the device has it, except on NVIDIA (vendor `0x10DE`), where a real boot lost the device; `1` uses it wherever the device has it; `0` never enables the extension, so every CPU texture copy takes the staging submit. Device creation logs one `[rt] d3d12: host image copy:` line with the choice and why (`docs/d3d12_vulkan.md`). |
 | `LEONIDA_ORDER_TEXTURE_UPLOADS` | on | A title texture in a host-transfer image is filled through the ordered host copy (`write_host_texture`). `0` fills it with `WriteToSubresource`. |
 | `LEONIDA_PLACED_IMAGE_KEYS` | on | A texture the title placed at its own address (device slot 133) and that the GPU writes keeps its own image address as its T# key. `0` re-keys it to the title address, like a texture the GPU does not write. |
 | `LEONIDA_PLACED_TEXTURE_UAV` | on | Device slot 71 writes an unordered-access view of a texture in the title's placed memory. `0` writes a null descriptor. |
@@ -389,6 +437,7 @@ ones marked *diagnostic* only add log lines or exist to compare a run with and w
 | `LEONIDA_SHADOW_ALIAS_MS` | `0` | The shortest time, in milliseconds, between two copies of the title-memory pages that XMem maps at two addresses into the slot-133 shadows and title windows: pages a write reached since they were guarded at every address, or every time while they can't be (a page pinned for a kernel write). `0` copies them at every submission; a larger value lets a GPU read of them be up to that many milliseconds behind the title's writes. |
 | `LEONIDA_SHADOW_KEEP` | on | The slot-133 shadows and title windows copy a page only in the 256-byte pieces where the title's bytes changed since the last copy, so what a shader stored in the copy stays, also on pages copied without a sign that the title wrote them (aliased while they can't be guarded at every address, unguarded, pinned). A title writing the same bytes again to reset such a value is not seen. `0` copies those pages whole, as before, overwriting the GPU's writes. |
 | `LEONIDA_REFRESH_PER_FRAME` | `0` | Trades correctness for speed. `1`: the slot-133 shadows, title windows and geometry copies are brought up to date only by the first submission after each present, not by every submission; `2`: the console descriptor heaps too. A GPU read of them can then be a frame behind the title's writes (wrong pixels). `0` refreshes all of them at every submission. |
+| `LEONIDA_CLWB_PATCH` | on | Rewrites trapping `CLWB` instructions in title code in place to `CLFLUSHOPT` (or a same-length `NOP` when the host CPU lacks `CLFLUSHOPT`) on the first `#UD` fault instead of trapping on every execution (`src/cpu_emulation.h`). `0` keeps emulating every `CLWB` through the exception handler. |
 | `LEONIDA_GEOMETRY_ASYNC` | unset | Trades correctness for speed. `1` refreshes the geometry copies (`shims/d3d12_geometry_views.h`) on a worker thread of the layer, started at submission and not waited for, instead of on the title's submitting thread. A draw may read a copy the worker is still writing: wrong vertices for a frame. |
 | `LEONIDA_GEOMETRY_WHOLE_VIEWS` | unset | A geometry copy that is already filled copies only the 64 KiB tiles of title memory written since the last refresh (`shims/d3d12_geometry_views.h`). Any value other than `0` copies every view over a written tile whole, as before. |
 | `LEONIDA_GEOMETRY_HOST` | unset | Where the geometry copies (`shims/d3d12_geometry_views.h`, under `LEONIDA_GEOMETRY_MB`) live. Unset or `0`: device-local memory through the BAR while the driver gives it (several GB of VRAM in a world run). `1`: system memory outside VRAM, write-back where the device offers a cached host type; `2`: system memory, write-combined. The GPU then reads every vertex and index of a copy over the bus, which can cost frame time in geometry-heavy passes. A device whose host-visible memory is all device-local (an integrated GPU) keeps its types. The choice is logged once and in the `geometry buffers` line. |
@@ -396,6 +445,8 @@ ones marked *diagnostic* only add log lines or exist to compare a run with and w
 | `LEONIDA_TITLE_VIEW_REFRESH_MS` | `0` | The shortest time, in milliseconds, between two checks of a title texture's bytes when a device slot 70 view of it is written. `0` checks at every view. The periodic pass still checks the texture on its own period, and a texture known stale is checked at once. Has no effect with `LEONIDA_TITLE_FILL_ASYNC=1`. |
 | `LEONIDA_TITLE_EVERY_BUDGET_US` | `0` | Microseconds one pass over the textures filled from the title's memory may spend on the textures it visits every pass (mapped by the title, or known stale), resuming where the last pass stopped; the texture that crosses the limit is finished. A mapped texture never filled yet is visited first whatever the limit. `0` visits all of them every pass. It limits the synchronous pass only: with `LEONIDA_TEXTURE_REFRESH_ASYNC=1` the pass runs on the refresh worker, and the limit does not apply. |
 | `LEONIDA_TITLE_TEXTURE_FILL_MS` | `8` | Milliseconds one pass over the textures filled from the title's memory may spend filling; a texture already started is finished. `0` removes the time limit and leaves `LEONIDA_TITLE_TEXTURE_FILL_MB` to bound the pass. |
+| `LEONIDA_TITLE_PARTIAL_MIPS` | unset | `1`: a 2D texture of one slice the title keeps in its own memory, whose larger mips are not readable, is filled from the first mip that is when its last slot-70 view starts there or later. Views that start above keep the fallback until a later fill has their mips. Unset, a texture waits for all its mips. |
+| `LEONIDA_TITLE_PARTIAL_MIPS_MB` | `2048` | With `LEONIDA_TITLE_PARTIAL_MIPS=1`, the image memory the textures filled in part may hold, in MiB: each has memory for all its mips. A texture past it keeps the fallback. |
 | `LEONIDA_MAP_READBACK` | unset | `1` writes the GPU's texels of a small render or unordered-access target the title placed into the title's pages when the title maps it, so a CPU read of the target sees what the GPU rendered (the title reads its exposure statistics that way). Only a single-row, single-mip, single-layer, single-sample 2D target of at most 4 KiB a row; the copy waits for the GPU's work already submitted, and a page that is not writable is left as it is. Unset, the title reads its own pages, which the GPU never writes. |
 | `LEONIDA_SLOT133_IMPORT` | on | *Diagnostic.* `0` imports no title-placed buffer (device slot 133) as host memory: each takes the shadow-buffer fallback, so no GPU store can reach the title's memory through an import. |
 | `LEONIDA_ARENA_NULL_MB` | `0` | `n` (MiB) keeps the first `n` MiB of the descriptor arena, at `heap_base + 0`, zeroed and never allocated, and moves the zero page and the quad indices above it. A translated shader whose address arithmetic starts from a null base then reads or writes there instead of in a title buffer or the shared zero page. Ignored when it would take half of the arena or more; the device logs the region it made. |
@@ -593,16 +644,20 @@ It prints counts only; on the 1.0.2.1 corpus all 26,503 containers resolve.
 own command line and turns its `exit` into the end of the run); CTest's `run_tiny_game` does that with a stand-in game.
 The game's `atexit` handlers and static destructors go to a table of the run's own (the CRT's process-wide one is
 shared with gta6rt): `exit` and a return from `main` run them newest first before the run ends, `_cexit` runs them and
-returns, and `_exit`, `quick_exit`, `ExitProcess` and `abort` skip them, as natively. `run_tiny_atexit` runs a stand-in
-program natively and through `--run` for each of those paths (and for `_exit` from a second thread during `exit`) and
-holds both to the Windows sequence (under Wine, whose CRT differs, a native difference is only reported). The
-executable's thread-local destructor callback (`_register_thread_local_exe_atexit_callback`) is kept by the run too:
-the host UCRT accepts one per process and fast-fails the second, and gta6rt's own startup registers the first. `exit`
-and `_cexit` call it once, as `(nullptr, DLL_PROCESS_DETACH, nullptr)`, before the atexit handlers, as the UCRT does,
-so the leaving thread's `thread_local` objects end before the static ones; `_exit`, `quick_exit`, `ExitProcess` and
-`abort` do not. Other threads' `thread_local` objects end through the loader's thread-detach notification, which calls
-the same function from the executable's TLS directory. `run_tiny_atexit` covers `exit` and `_cexit` with a
-`thread_local` object. `at_quick_exit` handlers are not covered (`quick_exit` runs none).
+returns, and `_exit`, `quick_exit`, `ExitProcess` and `abort` skip them, as natively. The game's `at_quick_exit`
+handlers (`_crt_at_quick_exit`) go to a second table of the run's own, which `quick_exit` runs newest first, and its
+thread-local destructor callback (`_register_thread_local_exe_atexit_callback`) is the run's too: `exit` and `_cexit`
+call it for the exiting thread before the `atexit` handlers, as the UCRT does. Registration and the cleanup of `exit`,
+`quick_exit` and `_cexit` (the thread-local callback, the table's drain and `_cexit`'s stream flush) hold one lock of
+the run's own, as the UCRT's exit lock: a second thread in `_cexit`, or registering during a drain, waits for it. A handler that lets a C++ exception escape ends the run as the UCRT's `terminate` would (exit code 3).
+`run_tiny_atexit` runs a stand-in program natively and through `--run` for each of those paths (and for `_exit`,
+`_cexit` and `at_quick_exit` from a second thread during a drain, and a handler that throws) and holds both to the
+Windows sequence (under Wine, whose CRT differs, a native difference is only reported). The thread-local destructor
+callback cannot stay with the host CRT: the host UCRT accepts one per process and fast-fails the second, and gta6rt's
+own startup registers the first. `exit` and `_cexit` call it as `(nullptr, DLL_PROCESS_DETACH, nullptr)`, so the
+leaving thread's `thread_local` objects end before the static ones; `_exit`, `quick_exit`, `ExitProcess` and `abort`
+do not. Other threads' `thread_local` objects end through the loader's thread-detach notification, which calls the
+same function from the executable's TLS directory.
 `run_tiny_frame` does it with a stand-in that imports `d3d12_xs.dll!D3D12XboxCreateDevice` and, with
 `LEONIDA_D3D12=vulkan`, clears a render target and reads it back on the Vulkan device: the loader, the game thread,
 the Xbox-ABI proxies and the device in one process (`test/fixtures/tiny_frame.cpp`; `test/check_tiny_frame.py` checks
@@ -669,7 +724,7 @@ from the ANSI code page.
 | `xmem_attributes` | the first `XMemAlloc`, `XMemFree`, `XMemAllocDefault`, `XMemFreeDefault` and `XMemVirtualAlloc` for each distinct raw attribute word (not every allocation) | `api`, `attributes`, `size` (not for the frees), `caller` (module+RVA) |
 | `xmem_physical_pages` | the first `XMemAllocatePhysicalPages` for each distinct attribute word | `api`, `attributes`, `pages`, `caller` |
 | `file_open_failed` | a guest `CreateFileW`/`CreateFile2` that fails (at most 256 events) | `api`, `path` (as the title passed it), `error` (Win32), `caller` (module+RVA) |
-| `int3_skipped` | with `LEONIDA_SKIP_INT3` set when the trace opens: first int3 at each address, which is then stepped over (after 4096 distinct addresses, a new one is logged each time it is hit) | `at` (module+RVA) |
+| `int3_skipped` | with `LEONIDA_SKIP_INT3` set when the trace opens: first int3 at each address, which is then stepped over (after 4096 distinct addresses, a new one is logged each time it is hit); with `LEONIDA_SKIP_ASSERTS` (below): every int3 it steps over | `at` (module+RVA); `skip` (the count, `LEONIDA_SKIP_ASSERTS` only) |
 | `debug_string` | `OutputDebugStringA/W` with no debugger attached | `text` |
 | `exception` | any exception, before handlers run | `code`, `at`, `access`/`address` for access violations, `cpp` for C++ throws, `stack` (up to 16 frames) |
 | `exit` / `error` | `--run` returns, or the loader throws | `code` / `what` |
@@ -677,7 +732,7 @@ from the ANSI code page.
 Every line also has `seq` and `t` (seconds since the trace opened). Addresses are `module+0xRVA` for mapped images,
 `host:name.dll+0xRVA` for host modules. The exception handler only records: it returns `EXCEPTION_CONTINUE_SEARCH`,
 so the process behaves the same with or without the trace (except under the diagnostic `LEONIDA_SKIP_INT3`, which
-steps over int3). It works with any `LEONIDA_UNIMPLEMENTED` policy.
+steps over int3; `LEONIDA_SKIP_ASSERTS` steps over int3 with or without the trace). It works with any `LEONIDA_UNIMPLEMENTED` policy.
 
 The file can quote what the game prints, so it stays on your machine. In issues and pull requests, share counts or
 lines from synthetic fixtures only.

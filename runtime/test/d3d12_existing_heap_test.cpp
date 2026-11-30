@@ -6,6 +6,7 @@
 // committed range; without it, the device reports EXISTING_HEAPS unsupported and answers an accepted range E_NOTIMPL.
 // No shaders or game data.
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device3-openexistingheapfromaddress
+#include "test_temp_dir.h"
 #include "../shims/title_gpu_placements.h"
 #include "../shims/xg_xs_layout.h"
 #include "vk_test_device.h"
@@ -87,7 +88,12 @@ int check(ID3D12Device* device, const char* who) {
     EXPECT_HR(device3->OpenExistingHeapFromAddress(nullptr, IID_PPV_ARGS(&heap.p)), E_INVALIDARG);
     EXPECT(heap.p == nullptr);
     EXPECT_HR(device3->OpenExistingHeapFromFileMapping(nullptr, IID_PPV_ARGS(&heap.p)), E_INVALIDARG);
-    EXPECT_HR(device3->OpenExistingHeapFromFileMapping(reinterpret_cast<HANDLE>(0x1234), IID_PPV_ARGS(&heap.p)),
+    // A low integer may name a live handle; -1 is the current-process pseudo-handle.
+    // Choose a negative value outside that range and verify the test precondition.
+    const HANDLE invalid_mapping = reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-0x10000));
+    DWORD handle_flags = 0;
+    EXPECT(!GetHandleInformation(invalid_mapping, &handle_flags));
+    EXPECT_HR(device3->OpenExistingHeapFromFileMapping(invalid_mapping, IID_PPV_ARGS(&heap.p)),
               E_INVALIDARG);
     EXPECT(heap.p == nullptr);
     Ref<ID3D12Device5> device5;
@@ -1094,7 +1100,7 @@ int check_kernel_write(ID3D12Device* device) {
     constexpr SIZE_T size = 4 * 0x10000;
     constexpr DWORD chunk = 0x2000;
     wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{};
-    EXPECT(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"lsh", 0, path));
+    EXPECT(wcscpy_s(directory, testfiles::temp_dir().c_str()) == 0 && GetTempFileNameW(directory, L"lsh", 0, path));
     std::vector<std::uint8_t> file_bytes(2 * chunk);
     for (size_t i = 0; i < file_bytes.size(); ++i) file_bytes[i] = std::uint8_t(i * 29u + 1u);
     {
@@ -1282,7 +1288,7 @@ int check_shared_pages(ID3D12Device* device) {
 
     // Step 4: a kernel write into page 1 (buffers 1 and 2) through the file shims.
     wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{};
-    EXPECT(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"lsp", 0, path));
+    EXPECT(wcscpy_s(directory, testfiles::temp_dir().c_str()) == 0 && GetTempFileNameW(directory, L"lsp", 0, path));
     std::vector<std::uint8_t> file_bytes(0x200);
     for (size_t i = 0; i < file_bytes.size(); ++i) file_bytes[i] = std::uint8_t(i * 7u + 3u);
     {
@@ -1398,7 +1404,7 @@ int check_placed_target_backing(ID3D12Device* device) {
 
 // Two sampled BC placements have distinct T#s. A CPU write to the first and a GPU copy into
 // the second must each promote only their destination and keep previously copied descriptors usable.
-int check_shared_bc_placements(ID3D12Device* device) {
+int check_shared_bc_placements(ID3D12Device* device, bool must_share = false) {
     const char* who = "shared slot-133 BC images";
     if (!rt::d3d12::bindless_set_layout(device)) return 0;
     constexpr UINT width = 32, height = 32, pitch = width / 4 * 8;
@@ -1421,6 +1427,8 @@ int check_shared_bc_placements(ID3D12Device* device) {
     const auto second = rt::d3d12::bindless_hash_lookup(device, bv);
     EXPECT(first && second && first != second);
     const bool shared = !rt::d3d12::vulkan_memory_flags(a.p);
+    const char* defer = std::getenv("LEONIDA_PLACED_IMAGE_DEFER");
+    EXPECT(shared || !must_share || (defer && !std::strcmp(defer, "0")));
     EXPECT(bool(rt::d3d12::vulkan_memory_flags(b.p)) == !shared);
     std::array<std::uint8_t, pitch * height / 4> pattern{}, result{};
     for (std::size_t i = 0; i < pattern.size(); ++i) pattern[i] = std::uint8_t(i * 13 + 71);
@@ -1833,7 +1841,7 @@ int check_write_watched(ID3D12Device* device, ID3D12Device* second, DWORD modifi
     EXPECT(pages != nullptr && VirtualAlloc(pages, size / 2, MEM_COMMIT, PAGE_READWRITE | modifier) == pages);
     leonida::title_write_watch::add(reinterpret_cast<std::uintptr_t>(pages), size);  // as xmem records it
     wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{};
-    EXPECT(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"lww", 0, path));
+    EXPECT(wcscpy_s(directory, testfiles::temp_dir().c_str()) == 0 && GetTempFileNameW(directory, L"lww", 0, path));
     std::vector<std::uint8_t> file_bytes(0x3000);
     for (size_t i = 0; i < file_bytes.size(); ++i) file_bytes[i] = std::uint8_t(i * 23u + 9u);
     {
@@ -2264,6 +2272,54 @@ int check_written_pages_all(ID3D12Device* device) {
     return failures;
 }
 
+// A mapped plane above 256 KiB is hashed by samples every pass and every byte each sixth one. A byte the samples do
+// not cover must still reach the GPU, from ordinary pages and from write-combined ones (the title's graphics
+// memory), whose every-byte hash reads through a streaming copy.
+int check_mapped_plane_byte(ID3D12Device* device, DWORD modifier) {
+    const char* who = modifier ? "persistent write-combined plane, one byte" : "persistent plane, one byte";
+    constexpr UINT width = 1024, height = 512, size = width * height;
+    auto* pages = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | modifier));
+    EXPECT(pages);
+    GpuReader gpu;
+    EXPECT(!gpu.init(device, size));
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.Format = DXGI_FORMAT_R8_UNORM;
+    desc.SampleDesc.Count = desc.DepthOrArraySize = desc.MipLevels = 1;
+    leonida::title_xg_layouts::note({UINT(desc.Dimension), UINT(desc.Format), height, 1, 1, width}, 1);
+    Ref<ID3D12Resource> texture;
+    EXPECT_HR(rt::d3d12::create_buffer_at_host_address(device, pages, desc, 6, IID_PPV_ARGS(&texture.p)), S_OK);
+    void* mapped = nullptr;
+    EXPECT_HR(texture->Map(0, nullptr, &mapped), S_OK);
+    EXPECT(mapped == pages);
+    std::memset(pages, 0x40, size);
+    ID3D12CommandList* lists[]{gpu.list.p};
+    std::vector<std::uint8_t> pixels(size);
+    std::ptrdiff_t changed = 0;
+    for (unsigned pass = 0; pass < 14 && changed != 1; ++pass) {
+        // 1,000 bytes into a page: the sampled hash reads the first 64 bytes of a page and 64 from its middle.
+        if (pass == 1) pages[5 * 4096 + 1000] = 0x41;
+        gpu.queue->ExecuteCommandLists(1, lists);
+        EXPECT_HR(gpu.queue->Signal(gpu.fence.p, pass + 1), S_OK);
+        EXPECT_HR(gpu.fence->SetEventOnCompletion(pass + 1, gpu.done), S_OK);
+        EXPECT(WaitForSingleObject(gpu.done, 30000) == WAIT_OBJECT_0);
+        EXPECT_HR(texture->ReadFromSubresource(pixels.data(), width, size, 0, nullptr), S_OK);
+        changed = std::count(pixels.begin(), pixels.end(), std::uint8_t(0x41));
+        EXPECT(std::count(pixels.begin(), pixels.end(), std::uint8_t(0x40)) == std::ptrdiff_t(size) - changed);
+        if (!pass) EXPECT(!changed);
+    }
+    EXPECT(changed == 1);
+    texture->Unmap(0, nullptr);
+    texture.p->Release();
+    texture.p = nullptr;
+    VirtualFree(pages, 0, MEM_RELEASE);
+    std::printf("%s: seen on the GPU\n", who);
+    return 0;
+}
+
 // Replace mapped bytes twice, including compressed edge blocks, mip tails and array slices.
 int check_mapped_bc_array(ID3D12Device* device) {
     const char* who = "persistent BC1 array";
@@ -2329,6 +2385,79 @@ int check_mapped_bc_array(ID3D12Device* device) {
     return 0;
 }
 
+// Model a device that supports host image copies, with two per-image exceptions.
+PFN_vkGetInstanceProcAddr original_instance_proc;
+PFN_vkGetPhysicalDeviceFormatProperties2 original_format_properties;
+PFN_vkGetPhysicalDeviceImageFormatProperties2 original_image_properties;
+
+VKAPI_ATTR void VKAPI_CALL without_r8_host_transfer(VkPhysicalDevice device, VkFormat format,
+                                                     VkFormatProperties2* properties) {
+    original_format_properties(device, format, properties);
+    if (format != VK_FORMAT_R8_UNORM) return;
+    for (auto* p = static_cast<VkBaseOutStructure*>(properties->pNext); p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3)
+            reinterpret_cast<VkFormatProperties3*>(p)->optimalTilingFeatures &=
+                ~VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL without_bc1_host_usage(VkPhysicalDevice device,
+                                                      const VkPhysicalDeviceImageFormatInfo2* info,
+                                                      VkImageFormatProperties2* properties) {
+    if (info->format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK && (info->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    return original_image_properties(device, info, properties);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL per_format_instance_proc(VkInstance instance, const char* name) {
+    if (std::strcmp(name, "vkGetPhysicalDeviceFormatProperties2") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(without_r8_host_transfer);
+    if (std::strcmp(name, "vkGetPhysicalDeviceImageFormatProperties2") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(without_bc1_host_usage);
+    return original_instance_proc(instance, name);
+}
+
+// Pascal can create the mapped R8 movie plane with HOST_TRANSFER yet offer no memory for it.
+// Use the bound-image requirements API for both the probe and the eventual allocation.
+PFN_vkGetDeviceProcAddr original_device_proc;
+std::atomic<VkImage> host_plane{};
+
+VKAPI_ATTR VkResult VKAPI_CALL track_plane(VkDevice device, const VkImageCreateInfo* info,
+                                           const VkAllocationCallbacks* allocator, VkImage* image) {
+    auto create = reinterpret_cast<PFN_vkCreateImage>(original_device_proc(device, "vkCreateImage"));
+    const VkResult result = create(device, info, allocator, image);
+    if (result == VK_SUCCESS && info->format == VK_FORMAT_R8_UNORM &&
+        info->extent.width == 256 && info->extent.height == 8 && (info->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
+        host_plane = *image;
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL untrack_plane(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
+    VkImage expected = image;
+    host_plane.compare_exchange_strong(expected, VK_NULL_HANDLE);
+    reinterpret_cast<PFN_vkDestroyImage>(original_device_proc(device, "vkDestroyImage"))(device, image, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL plane_requirements(VkDevice device, VkImage image, VkMemoryRequirements* requirements) {
+    auto get = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
+        original_device_proc(device, "vkGetImageMemoryRequirements"));
+    get(device, image, requirements);
+    if (image == host_plane) requirements->memoryTypeBits = 0;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL plane_device_proc(VkDevice device, const char* name) {
+    if (!std::strcmp(name, "vkGetDeviceImageMemoryRequirements") ||
+        !std::strcmp(name, "vkGetDeviceImageMemoryRequirementsKHR")) return nullptr;
+    if (!std::strcmp(name, "vkCreateImage")) return reinterpret_cast<PFN_vkVoidFunction>(track_plane);
+    if (!std::strcmp(name, "vkDestroyImage")) return reinterpret_cast<PFN_vkVoidFunction>(untrack_plane);
+    if (!std::strcmp(name, "vkGetImageMemoryRequirements")) return reinterpret_cast<PFN_vkVoidFunction>(plane_requirements);
+    return original_device_proc(device, name);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL plane_instance_proc(VkInstance instance, const char* name) {
+    if (!std::strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(plane_device_proc);
+    return original_instance_proc(instance, name);
+}
+
 void print_cases(const std::vector<Case>& cases, const char* who) {
     for (const Case& c : cases)
         std::printf("%s: %-44s hr=0x%08lX size=%llu align=%llu type=%d cpu=%d pool=%d flags=0x%x\n", who, c.name,
@@ -2391,7 +2520,28 @@ int main(int argc, char** argv) {
             failures += check_placed_view_map_changes(ours.p);
             failures += check_shared_bc_placements(ours.p);
             failures += check_mapped_plane(ours.p);
+            for (const DWORD modifier : {DWORD(0), DWORD(PAGE_WRITECOMBINE)})
+                failures += check_mapped_plane_byte(ours.p, modifier);
             failures += check_mapped_bc_array(ours.p);
+
+            original_instance_proc = vk.instance_proc;
+            original_format_properties =
+                vk.instance_fn<PFN_vkGetPhysicalDeviceFormatProperties2>("vkGetPhysicalDeviceFormatProperties2");
+            original_image_properties =
+                vk.instance_fn<PFN_vkGetPhysicalDeviceImageFormatProperties2>("vkGetPhysicalDeviceImageFormatProperties2");
+            auto per_format = info;
+            per_format.get_instance_proc = per_format_instance_proc;
+            Ref<ID3D12Device> limited;
+            if (FAILED(rt::d3d12::create_vulkan_device(per_format, IID_PPV_ARGS(&limited.p)))) return 1;
+            failures += check_mapped_plane(limited.p);
+            failures += check_mapped_bc_array(limited.p);
+
+            original_device_proc = vk.device_proc;
+            auto no_plane_memory = info;
+            no_plane_memory.get_instance_proc = plane_instance_proc;
+            Ref<ID3D12Device> restricted;
+            if (FAILED(rt::d3d12::create_vulkan_device(no_plane_memory, IID_PPV_ARGS(&restricted.p)))) return 1;
+            failures += check_mapped_plane(restricted.p);
         }
         {
             // Without host image copies a title image is filled through the staged upload, a linear plane too.
@@ -2400,6 +2550,7 @@ int main(int argc, char** argv) {
             Ref<ID3D12Device> staged;
             if (FAILED(rt::d3d12::create_vulkan_device(no_host_copy, IID_PPV_ARGS(&staged.p)))) return 1;
             failures += check_placed_view_map_changes(staged.p);
+            failures += check_shared_bc_placements(staged.p, true);
             failures += check_mapped_plane(staged.p);
             failures += check_mapped_bc_array(staged.p);
         }

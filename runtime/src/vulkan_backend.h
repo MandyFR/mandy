@@ -125,8 +125,8 @@ struct VulkanDeviceFunctions {
     X(vkCmdPushConstants) X(vkCmdDispatch)                                                                     \
     X(vkCmdBindVertexBuffers2) X(vkCmdBindIndexBuffer) X(vkCmdSetViewport) X(vkCmdSetScissor)                  \
     X(vkCmdSetViewportWithCount) X(vkCmdSetScissorWithCount)                                                   \
-    X(vkCmdSetPrimitiveTopology) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds)                          \
-    X(vkCmdSetBlendConstants) X(vkCmdDraw)                                                                              \
+    X(vkCmdSetPrimitiveTopology) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdSetStencilReference)                 \
+    X(vkCmdSetDepthBounds) X(vkCmdSetBlendConstants) X(vkCmdDraw) X(vkCmdSetSampleLocationsEXT)                  \
     X(vkCmdDrawIndexed) X(vkCreateGraphicsPipelines) X(vkQueueBindSparse) X(vkGetImageSparseMemoryRequirements)   \
     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkMergePipelineCaches)   \
     X(vkCreateEvent) X(vkDestroyEvent) X(vkResetEvent) X(vkCmdSetEvent) X(vkCmdWaitEvents) X(vkCmdDrawMeshTasksEXT) X(vkCmdDrawMeshTasksIndirectEXT) X(vkCmdDrawMeshTasksIndirectCountEXT) \
@@ -1191,6 +1191,7 @@ public:
         replay_.set_primitive_topology = vk.vkCmdSetPrimitiveTopology;
         replay_.set_primitive_restart_enable = vk.vkCmdSetPrimitiveRestartEnable;
         replay_.set_stencil_reference = vk.vkCmdSetStencilReference;
+        replay_.set_sample_locations = vk.vkCmdSetSampleLocationsEXT;
         replay_.set_blend_constants = vk.vkCmdSetBlendConstants;
         replay_.set_depth_bounds = vk.vkCmdSetDepthBounds;
         replay_.draw = vk.vkCmdDraw;
@@ -2908,6 +2909,31 @@ public:
         return context_.observe_result(context_.vk.vkQueueWaitIdle(queue_), "vkQueueWaitIdle") == VK_SUCCESS;
     }
 
+    // Waits on the CPU until what this queue has submitted so far is done: its own timeline, without the device's
+    // submit lock, so other queues keep submitting, and without waiting for anything submitted after (review D9;
+    // idle() waits for the whole VkQueue, which D3D12 queues may share, and blocks every submission meanwhile).
+    bool wait_submitted() {
+        std::uint64_t value = 0;
+        {
+            std::lock_guard state(state_mutex_);
+            value = submitted_;
+        }
+        if (!value) return true;
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &progress_;
+        wait.pValues = &value;
+        constexpr std::uint64_t slice_ns = 100'000'000;  // 100 ms
+        for (;;) {  // bounded slices: a lost device wakes the wait
+            if (context_.is_device_lost()) return false;
+            const VkResult res = context_.vk.vkWaitSemaphores(context_.device(), &wait, slice_ns);
+            if (res == VK_SUCCESS) return true;
+            if (res == VK_TIMEOUT) continue;
+            if (res == VK_ERROR_DEVICE_LOST) context_.mark_device_lost();
+            return false;
+        }
+    }
+
 private:
     // Completed stages, reused by later ARRAY_OF_POINTERS builds. Only execute_now() touches the pool, and it holds
     // state_mutex_ (including the deferred/held release paths), so no extra lock is needed.
@@ -3508,9 +3534,8 @@ private:
         if (statistics_segments && can_resolve_occlusion) {
             if (!segment_pool(VK_QUERY_TYPE_PIPELINE_STATISTICS, statistics_segments, statistics))
                 return queue_unsupported(__LINE__);
-            for (const auto& list : prepared)
-                statistics->mesh.insert(statistics->mesh.end(), list.statistics_mesh.begin(),
-                                        list.statistics_mesh.end());
+            // This batch's lists only: `prepared` keeps the entries of a larger batch past lists.size().
+            statistics->mesh = batch_statistics_mesh(std::span<const PreparedList>(prepared).first(lists.size()));
             if (std::find(statistics->mesh.begin(), statistics->mesh.end(), 1) == statistics->mesh.end()) {
                 statistics->mesh.clear();
             } else {
@@ -4418,8 +4443,7 @@ private:
             semaphores = sparse_waits;
             values = sparse_values;
         }
-        const std::vector<VkPipelineStageFlags> stages(semaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        VkResult res = VK_SUCCESS;
+        const std::vector<VkPipelineStageFlags> stages(semaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);        VkResult res = VK_SUCCESS;
         {
             std::lock_guard lock(context_.submit_mutex());
             VkSemaphore signals[2]{progress_, VK_NULL_HANDLE};
