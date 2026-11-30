@@ -22,7 +22,7 @@ import report_paths  # noqa: E402
 
 # Tools that use report_paths and must not define their own copy again.
 SHARED = ("anim_index", "awc_manifest", "bink_index", "gamedata_index", "gamedata_xml", "gen_d3d12_stubs",
-          "glb_inspect", "meshlet_page", "navmesh_index", "rpf_probe", "tile_probe", "world_index",
+          "glb_inspect", "meshlet_page", "navmesh_index", "rpf_probe", "text_tables", "tile_probe", "world_index",
           "world_lights_paths", "world_names")
 # The one tool that still carries its own copy (an open pull request edits its call site). Do not add to this list:
 # import report_paths instead.
