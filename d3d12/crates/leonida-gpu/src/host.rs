@@ -598,9 +598,9 @@ fn bury(finished: u64) {
     // Let go of on the reaper thread ([`reaper`]), if there is one.
     if let Some(tx) = reaper() {
         let handed = done.len() as u64;
-        REAPING.fetch_add(handed, Ordering::Relaxed);
+        REAPING[REAPING_OBJECTS].fetch_add(handed, Ordering::Relaxed);
         if let Err(std::sync::mpsc::SendError(Reaped::Objects(done))) = tx.send(Reaped::Objects(done)) {
-            REAPING.fetch_sub(handed, Ordering::Relaxed);
+            REAPING[REAPING_OBJECTS].fetch_sub(handed, Ordering::Relaxed);
             drop(done);
         }
     }
@@ -684,17 +684,34 @@ mod retired_tests {
 /// and list's front ([`fronts_let_go`]): its line is as long as what is
 /// handed to it, and what waits there holds its memory (a landed list its
 /// scratch chunks until it is reset). Counting only the objects showed an
-/// empty line while the lists and fronts behind them held gigabytes.
-static REAPING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// empty line while the lists and fronts behind them held gigabytes. By
+/// kind, for the memory line: retired objects, landed host lists, fronts.
+static REAPING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+const REAPING_OBJECTS: usize = 0;
+const REAPING_LISTS: usize = 1;
+const REAPING_FRONTS: usize = 2;
 
 /// For the memory lines: the objects let go that wait for the submissions
-/// that may use them ([`retire`], [`bury_lag`]), and those handed to the
-/// reaper thread and not dropped yet.
+/// that may use them ([`retire`], [`bury_lag`]); what is handed to the
+/// reaper thread and not dealt with yet, by kind ([`REAPING`]); and, with
+/// [`scratch_at_land`], the scratch chunks and bytes landed lists gave back
+/// in [`land`] since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn waiting_to_go() -> [u64; 2] {
+pub(crate) fn waiting_to_go() -> [u64; 6] {
     let waiting: usize = RETIRED.iter().map(|queue| queue.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
-    [waiting as u64, REAPING.load(Ordering::Relaxed)]
+    [
+        waiting as u64,
+        REAPING[REAPING_OBJECTS].load(Ordering::Relaxed),
+        REAPING[REAPING_LISTS].load(Ordering::Relaxed),
+        REAPING[REAPING_FRONTS].load(Ordering::Relaxed),
+        SCRATCH_GIVEN_AT_LAND[0].load(Ordering::Relaxed),
+        SCRATCH_GIVEN_AT_LAND[1].load(Ordering::Relaxed),
+    ]
 }
+
+/// ([`scratch_at_land`]) Scratch chunks and their bytes that landed lists
+/// gave back in [`land`], since the start.
+static SCRATCH_GIVEN_AT_LAND: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether what the host is done with is let go of on a thread of its own
 /// ([`reaper`]; on by default, `LEONIDA_REAPER=0` turns it off;
@@ -758,19 +775,19 @@ fn reaper() -> Option<&'static std::sync::mpsc::Sender<Reaped>> {
                                 for (lists, order) in landed {
                                     crate::list::recycle(lists, &order);
                                 }
-                                REAPING.fetch_sub(handed, Ordering::Relaxed);
+                                REAPING[REAPING_LISTS].fetch_sub(handed, Ordering::Relaxed);
                             }
                             Reaped::Objects(objects) => {
                                 let _reaping = crate::timeline::span("reaper: retired objects dropped");
                                 let handed = objects.len() as u64;
                                 drop(objects);
-                                REAPING.fetch_sub(handed, Ordering::Relaxed);
+                                REAPING[REAPING_OBJECTS].fetch_sub(handed, Ordering::Relaxed);
                             }
                             Reaped::Fronts(fronts) => {
                                 let _reaping = crate::timeline::span("reaper: lists' fronts dropped");
                                 let handed = fronts.len() as u64;
                                 drop(fronts);
-                                REAPING.fetch_sub(handed, Ordering::Relaxed);
+                                REAPING[REAPING_FRONTS].fetch_sub(handed, Ordering::Relaxed);
                             }
                         }
                     }
@@ -4866,22 +4883,34 @@ fn land() {
             // run their flights (they were settled) and [`land`]'s lag has
             // passed, as when the reaper resets them.
             if scratch_at_land() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "scratch at land: on (LEONIDA_SCRATCH_AT_LAND): landed host lists give their scratch chunks back \
+                         before they go to the reaper thread"
+                    )
+                });
+                let (mut chunks, mut bytes) = (0u64, 0u64);
                 for (lists, _) in &landed {
                     for detached in lists {
-                        detached.host().give_scratch_back();
+                        let [n, b] = detached.host().give_scratch_back();
+                        chunks += n;
+                        bytes += b;
                     }
                 }
+                SCRATCH_GIVEN_AT_LAND[0].fetch_add(chunks, Ordering::Relaxed);
+                SCRATCH_GIVEN_AT_LAND[1].fetch_add(bytes, Ordering::Relaxed);
             }
             let handed = landed_count(&landed);
-            REAPING.fetch_add(handed, Ordering::Relaxed);
+            REAPING[REAPING_LISTS].fetch_add(handed, Ordering::Relaxed);
             match tx.send(Reaped::Lists(landed)) {
                 Ok(()) => return,
                 Err(std::sync::mpsc::SendError(Reaped::Lists(landed))) => {
-                    REAPING.fetch_sub(handed, Ordering::Relaxed);
+                    REAPING[REAPING_LISTS].fetch_sub(handed, Ordering::Relaxed);
                     landed
                 }
                 Err(_) => {
-                    REAPING.fetch_sub(handed, Ordering::Relaxed);
+                    REAPING[REAPING_LISTS].fetch_sub(handed, Ordering::Relaxed);
                     return;
                 }
             }
@@ -9294,16 +9323,19 @@ impl HostList {
     /// ([`scratch_at_land`]) Gives the list's scratch chunks back to the
     /// pool now, as [`HostList::reset`] does: every submission of the list
     /// has run. Without the pool ([`scratch_pool`]) they stay with the list.
-    pub(crate) fn give_scratch_back(&self) {
+    /// Returns the chunks and bytes given back.
+    pub(crate) fn give_scratch_back(&self) -> [u64; 2] {
         if !scratch_pool() {
-            return;
+            return [0, 0];
         }
         let chunks = {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
             std::mem::take(&mut scratch.chunks)
         };
+        let given = [chunks.len() as u64, chunks.iter().map(|c| c.1).sum()];
         give_chunks(chunks);
+        given
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -10852,10 +10884,10 @@ fn fronts_lean() -> bool {
 fn fronts_let_go(fronts: Vec<ListFront>) {
     if let Some(tx) = reaper() {
         let handed = fronts.len() as u64;
-        REAPING.fetch_add(handed, Ordering::Relaxed);
+        REAPING[REAPING_FRONTS].fetch_add(handed, Ordering::Relaxed);
         // (Given back, and dropped here, if the thread is gone.)
         if tx.send(Reaped::Fronts(fronts)).is_err() {
-            REAPING.fetch_sub(handed, Ordering::Relaxed);
+            REAPING[REAPING_FRONTS].fetch_sub(handed, Ordering::Relaxed);
         }
     }
 }

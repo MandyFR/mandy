@@ -338,11 +338,13 @@ pub(crate) fn log() {
     for line in lines(&stands()) {
         tracing::info!("{line}");
     }
-    let [waiting, handed] = crate::host::waiting_to_go();
+    let [waiting, objects, lists, fronts, given_chunks, given_bytes] = crate::host::waiting_to_go();
     tracing::info!(
-        "memory, what waits to be let go: {waiting} objects let go that wait for the submissions that may use them (LEONIDA_BURY_LAG), \
-         {handed} retired objects, landed host lists and lists' fronts handed to the thread that lets them go \
-         and not let go yet (LEONIDA_REAPER=0: let go by the submitting thread)"
+        "memory, what waits to be let go: {waiting} objects let go that wait for the submissions that may use them (LEONIDA_BURY_LAG); \
+         handed to the thread that lets them go and not let go yet: {objects} retired objects, {lists} landed host lists, \
+         {fronts} lists' fronts (LEONIDA_REAPER=0: let go by the submitting thread); \
+         scratch given back at land (LEONIDA_SCRATCH_AT_LAND): {given_chunks} chunks, {} MiB",
+        given_bytes >> 20
     );
 }
 
