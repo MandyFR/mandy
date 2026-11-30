@@ -345,6 +345,8 @@ pub(crate) fn past_first<T>(pool: &mut Vec<T>, keep: usize) -> Vec<T> {
 
 /// Lets idle host lists past [`IDLE_WHEN_TIGHT`] go, and their allocators' command memory with them: on an RX 6700 XT
 /// that memory lies in a 2 GB aperture segment (VIctory-6700XT `FINDINGS-6700XT.md`). They have run and been reset.
+/// They are taken out here under the pool's lock and freed by `crate::host::let_go_apart` (on a thread of its own
+/// unless `LEONIDA_TRIM_ASYNC=0`: freeing 448 lists took the submitting thread 150-260 ms).
 /// Not counted in `ALLOCATOR_TRIMS`, which is `LEONIDA_ALLOCATOR_TRIM`'s. After kyokyotosh/VIctory-6700XT e3c0703
 /// (GPL-3.0), via PastiiJay/klbf-lab #127.
 #[cfg(windows)]
@@ -359,7 +361,7 @@ pub(crate) fn trim_idle() {
         gone
     };
     // (Outside the lock: freeing lists takes the graphics kernel's time.)
-    drop(gone);
+    crate::host::let_go_apart(gone);
 }
 
 /// The host sides of lists whose submission has run (submissions are

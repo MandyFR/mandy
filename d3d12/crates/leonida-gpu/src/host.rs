@@ -1740,11 +1740,93 @@ fn give_prelude(prelude: ListPrelude) {
 }
 
 /// Lets idle preludes past [`PRELUDES_MOST`]'s second number go, and their
-/// command memory with them.
+/// command memory with them: taken out here, under the lock, and freed by
+/// [`let_go_apart`].
 pub(crate) fn trim_preludes() {
     let gone: Vec<IdlePrelude> = crate::list::past_first(&mut PRELUDES.lock().unwrap_or_else(|e| e.into_inner()), PRELUDES_MOST.1);
-    // (Outside the lock: freeing lists takes the graphics kernel's time.)
-    drop(gone);
+    let_go_apart(gone);
+}
+
+/// Since the last frame line: the microseconds spent freeing what a trim took
+/// out ([`let_go_apart`]) and the objects freed, on `leonida-trim` or inline.
+#[cfg(feature = "diagnostics")]
+static TRIM_FREED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether what a trim takes out is freed on a thread of its own
+/// (`LEONIDA_TRIM_ASYNC=0`: by the thread that trims, as before). Diagnostics
+/// builds: on and off while the title runs (`crate::ab`).
+fn trim_async() -> bool {
+    crate::toggled!("LEONIDA_TRIM_ASYNC")
+}
+
+/// Frees `gone`, what a trim ([`crate::list::trim_idle`], [`trim_preludes`])
+/// took out of its pool, outside the pool's lock and, unless
+/// `LEONIDA_TRIM_ASYNC=0`, on a thread of its own, `leonida-trim`. Freeing a
+/// host list is the graphics kernel's time (some 0.2 ms a list), and some 448
+/// lists and 112 preludes freed by the submitting thread held the line of
+/// submissions and the title's present for 153 and 262 ms at a trim (two
+/// captures, RX 6800 XT, 2026-11-30). The memory is still freed at once, by a
+/// thread that does nothing else (not the reaper of [`retire`], which sits
+/// behind other work). Where that thread cannot be made or the send fails,
+/// `gone` is freed here.
+pub(crate) fn let_go_apart<T: Send + 'static>(gone: Vec<T>) {
+    type Gone = (Box<dyn Send>, usize);
+    if gone.is_empty() {
+        return;
+    }
+    let count = gone.len();
+    let gone: Gone = (Box::new(gone), count);
+    static TRIMMER: OnceLock<Option<std::sync::mpsc::Sender<Gone>>> = OnceLock::new();
+    let free = |(gone, _count): Gone| {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        drop(gone);
+        #[cfg(feature = "diagnostics")]
+        {
+            TRIM_FREED[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            TRIM_FREED[1].fetch_add(_count as u64, Ordering::Relaxed);
+        }
+    };
+    let gone = if trim_async() {
+        let sender = TRIMMER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Gone>();
+            std::thread::Builder::new()
+                .name("leonida-trim".into())
+                .spawn(move || {
+                    crate::cores::keep_helper_on_fast_cores("leonida-trim");
+                    for gone in rx {
+                        let _freeing = crate::timeline::span("trim: idle lists and preludes freed");
+                        free(gone);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        match sender {
+            Some(tx) => match tx.send(gone) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::SendError(gone)) => gone,
+            },
+            None => gone,
+        }
+    } else {
+        gone
+    };
+    free(gone);
+}
+
+/// The trim's line of the frame lines, per frame ([`TRIM_FREED`]).
+#[cfg(feature = "diagnostics")]
+fn trim_line(frames: f64) {
+    let n: Vec<f64> = TRIM_FREED.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if n[1] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "trim of an aperture segment per frame (LEONIDA_TRIM_ASYNC): {:.2} ms freeing {:.1} idle lists and preludes",
+        n[0] / 1000.0,
+        n[1]
+    );
 }
 
 /// Whether a host list's prelude is made when the list first needs one. A
@@ -5409,6 +5491,8 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     retire_waits_line(frames);
     #[cfg(feature = "diagnostics")]
+    trim_line(frames);
+    #[cfg(feature = "diagnostics")]
     buffers_made::line();
     #[cfg(feature = "diagnostics")]
     crate::residency::line();
@@ -7100,7 +7184,9 @@ impl Host {
         RELAY_MOVED.notify_one();
         // An aperture segment near its limit: every flight lands before the
         // next is sent, as without sending ahead, and idle host lists past a
-        // few go, their command memory with them ([`segments`]).
+        // few go, their command memory with them ([`segments`]). They are
+        // taken out here and freed on `leonida-trim` ([`let_go_apart`]), so
+        // that the line does not stand behind the graphics kernel.
         let tight = self.adapter.as_ref().is_some_and(segments::tight);
         if tight {
             crate::list::trim_idle();
@@ -14778,3 +14864,28 @@ mod gate_tests {
     }
 }
 
+
+#[cfg(test)]
+mod trim_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What a trim took out is freed whole, by the trim's thread or a thread of its own, and an empty take is a no-op.
+    #[test]
+    fn what_a_trim_took_out_is_freed() {
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let freed = Arc::new(AtomicUsize::new(0));
+        super::let_go_apart(Vec::<Counted>::new());
+        super::let_go_apart((0..40).map(|_| Counted(freed.clone())).collect());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while freed.load(Ordering::SeqCst) < 40 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(freed.load(Ordering::SeqCst), 40);
+    }
+}
