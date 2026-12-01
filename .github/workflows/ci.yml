@@ -129,14 +129,14 @@ jobs:
       - name: Tests (standard library only, no game data)
         shell: bash
         run: |
-          # Keep the pytest selection predicate, but run the selected files four at a time.
+          # Keep the pytest selection predicate, but run the selected files eight at a time (one short Python process each).
           # The runner reports every failure instead of stopping at the first one.
           while IFS= read -r t; do
             if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
               continue
             fi
             printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 4 --shard "${SHARD:-1/1}"
+          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8 --shard "${SHARD:-1/1}"
 
   check-build:
     needs: change-scope
@@ -299,7 +299,7 @@ jobs:
               continue
             fi
             printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 4 --shard "${SHARD:-1/1}"
+          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8 --shard "${SHARD:-1/1}"
 
   linux-python-and-viewer:
     needs: [change-scope, linux-pytest-and-viewer, linux-tests]
