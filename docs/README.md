@@ -12,6 +12,7 @@ method, scope and caveats. No game data is included.
 
 | Document | What it covers |
 |---|---|
+| [ai_index.md](ai_index.md) ([fr](fr/INDEX_IA.md)) | Finding code and finding who works on it, for people and coding agents. |
 | [mandy_fr.md](mandy_fr.md) ([fr](fr/README.md)) | What Mandy FR is, its five rules, following and sending back to Mandy. |
 | [maintaining.md](maintaining.md) ([fr](fr/MAINTENEUR.md)) | When a pull request can be merged, and the gate that says what is missing. |
 | [ai_tools.md](ai_tools.md) ([fr](fr/OUTILS_IA.md)) | The Claude Code commands and reviewer, and the rules for an AI. |
