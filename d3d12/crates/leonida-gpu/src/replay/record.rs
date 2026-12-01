@@ -2428,8 +2428,9 @@ fn subresource(range: &D3D12_BARRIER_SUBRESOURCE_RANGE, desc: Option<&wire::Desc
 /// legacy barriers the runtime itself issues for the same wait. A global one
 /// is the alias + UAV pair `play::wait_for_all` falls back to, a texture one
 /// a transition between the states its layouts stand for (a UAV barrier or
-/// nothing when they are the same), a buffer one a UAV barrier on the whole
-/// buffer (D3D12 requires offset 0 and the whole size).
+/// nothing when they are the same), a buffer one a UAV barrier when the
+/// access after is UAV, else the same alias + UAV pair (a legacy barrier
+/// cannot name another buffer access).
 /// The enhanced masks order the same accesses with less; these are the same
 /// waits, never fewer.
 /// shortcut: a texture subresource range that names more than one
@@ -2443,6 +2444,9 @@ unsafe fn enhanced(groups: &[D3D12_BARRIER_GROUP], r: &Recorder) -> Vec<Barrier>
     let mut all = Vec::new();
     for group in groups {
         let n = group.NumBarriers as usize;
+        if n == 0 {
+            continue;
+        }
         match group.Type.0 {
             GLOBAL => {
                 // SAFETY: the type says which pointer of the union holds, and
@@ -2481,10 +2485,20 @@ unsafe fn enhanced(groups: &[D3D12_BARRIER_GROUP], r: &Recorder) -> Vec<Barrier>
                 // SAFETY: as above.
                 let barriers = unsafe { std::slice::from_raw_parts(group.Anonymous.pBufferBarriers, n) };
                 for b in barriers {
-                    all.push(Barrier::Uav {
-                        flags: 0,
-                        res: r.resource(unsafe { std::mem::transmute_copy::<_, Ptr>(&b.pResource) }),
-                    });
+                    let res = r.resource(unsafe { std::mem::transmute_copy::<_, Ptr>(&b.pResource) });
+                    if b.AccessAfter.0 == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 {
+                        all.push(Barrier::Uav { flags: 0, res });
+                    } else {
+                        all.push(Barrier::Alias {
+                            flags: 0,
+                            before: NONE,
+                            after: NONE,
+                        });
+                        all.push(Barrier::Uav {
+                            flags: 0,
+                            res: NONE,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -3086,5 +3100,129 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(subresource(&plane_of_3d, Some(&three_d)), 5, "3D has one array slice");
+    }
+
+    #[test]
+    fn enhanced_records_its_texture_and_buffer_barriers() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let r = Recorder::new(Settings {
+            folder: dir.path().to_path_buf(),
+            at: At::Trigger,
+            frames: 1,
+            always: false,
+        })
+        .expect("a recorder");
+        let ptr = 0x1000usize;
+        let id = r.id();
+        r.ids.set(ptr, id);
+        let desc = gpu::from_desc(&D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 2,
+            MipLevels: 2,
+            Format: DXGI_FORMAT(28),
+            ..Default::default()
+        });
+        r.resources.write().unwrap().insert(
+            id,
+            Arc::new(Res {
+                id,
+                ptr,
+                place: Place::BackBuffer {},
+                desc: desc.clone(),
+                made_in: 0,
+                clear: None,
+                subs: gpu::subresources(&desc),
+                seen: gpu::Seen::No,
+                late: false,
+            }),
+        );
+        // SAFETY: `enhanced` only takes the address of this resource, which is
+        // registered above; it is never called through.
+        let fake = || ManuallyDrop::new(Some(unsafe { ID3D12Resource::from_raw(ptr as Ptr) }));
+        let mut texture = D3D12_TEXTURE_BARRIER {
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            pResource: fake(),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: 1,
+                NumMipLevels: 1,
+                FirstArraySlice: 1,
+                NumArraySlices: 1,
+                NumPlanes: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let texture_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: &texture,
+            },
+        };
+        // SAFETY: the group points at the barrier and resource above.
+        assert_eq!(
+            unsafe { enhanced(&[texture_group], &r) },
+            vec![Barrier::Transition {
+                flags: 0,
+                res: id,
+                sub: 3,
+                before: 0x8,
+                after: 0xC0,
+            }]
+        );
+        texture.LayoutBefore = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS;
+        texture.LayoutAfter = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+        let same_state = D3D12_BARRIER_GROUP {
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: &texture,
+            },
+            ..texture_group
+        };
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { enhanced(&[same_state], &r) },
+            vec![Barrier::Uav { flags: 0, res: id }]
+        );
+        let mut buffer = D3D12_BUFFER_BARRIER {
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            pResource: fake(),
+            ..Default::default()
+        };
+        let buffer_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &buffer,
+            },
+        };
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { enhanced(&[buffer_group], &r) },
+            vec![Barrier::Uav { flags: 0, res: id }]
+        );
+        buffer.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        let copy = D3D12_BARRIER_GROUP {
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &buffer,
+            },
+            ..buffer_group
+        };
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { enhanced(&[copy], &r) },
+            vec![
+                Barrier::Alias {
+                    flags: 0,
+                    before: NONE,
+                    after: NONE,
+                },
+                Barrier::Uav {
+                    flags: 0,
+                    res: NONE,
+                },
+            ]
+        );
     }
 }
