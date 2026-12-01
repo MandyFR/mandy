@@ -510,15 +510,12 @@ fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), S
         return Err(format!("a write is at most {MAX_WRITE} bytes"));
     }
     let rel = safe_relative(name)?;
+    let file_name = rel.file_name().and_then(|f| f.to_str());
     let is_manifest = rel.parent().is_none_or(|p| p.as_os_str().is_empty())
-        && rel
-            .file_name()
-            .and_then(|f| f.to_str())
-            .is_some_and(|f| f.eq_ignore_ascii_case("mod.json"));
-    let blocked_extension = rel
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
+        && file_name.is_some_and(|f| f.eq_ignore_ascii_case("mod.json"));
+    let blocked_extension = file_name
+        .and_then(|f| f.rsplit_once('.'))
+        .is_some_and(|(_, e)| {
             [
                 "exe", "dll", "bat", "cmd", "com", "ps1", "vbs", "msi", "scr", "lnk", "sys", "reg",
                 "hta", "jar",
@@ -941,6 +938,10 @@ mod tests {
             "evil.exe",
             "evil.exe/",
             "evil.exe/.",
+            ".exe",
+            ".exe/",
+            "sub/.bat",
+            "sub/.ps1/.",
             "sub/evil.dll/",
             "sub/evil.bat/.",
             "sub/./evil.ps1",
@@ -956,6 +957,9 @@ mod tests {
             r#"{"name":"orig"}"#
         );
         assert!(!dir.path().join("evil.exe").exists());
+        assert!(!dir.path().join(".exe").exists());
+        assert!(!dir.path().join("sub").join(".bat").exists());
+        assert!(!dir.path().join("sub").join(".ps1").exists());
         assert!(!dir.path().join("sub").join("evil.dll").exists());
         assert!(!dir.path().join("sub").join("evil.bat").exists());
         assert!(!dir.path().join("sub").join("evil.ps1").exists());
