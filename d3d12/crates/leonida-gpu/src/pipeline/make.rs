@@ -762,6 +762,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
+/// Wakes workers parked on a deferred `slow` queue when a driver
+/// `Create*PipelineState` call releases the serialization gate (including
+/// synchronous creates run on a draw thread).
+pub(super) fn notify_create_idle() {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !queue.slow.is_empty() {
+        AVAILABLE.notify_all();
+    }
+}
+
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -819,15 +829,10 @@ fn workers() -> bool {
                     loop {
                         let p = next(screens_only);
                         p.make();
-                        let was_slow = p.was_slow.load(Ordering::Relaxed);
-                        if was_slow || super::library::create_is_serialized() {
+                        if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            if was_slow {
-                                queue.slow_now -= 1;
-                            }
-                            if was_slow || !queue.slow.is_empty() {
-                                AVAILABLE.notify_all();
-                            }
+                            queue.slow_now -= 1;
+                            AVAILABLE.notify_all();
                         }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
@@ -1000,6 +1005,40 @@ mod tests {
         assert!(queue.pop_with(false, 1, true).is_none(), "slow_blocked defers speculative slow compiles");
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// While another thread (including a synchronous draw-thread create) holds
+    /// the driver creation gate, workers parked in `next()` defer speculative
+    /// `slow` work and wake as soon as the gate guard drops.
+    #[test]
+    fn next_defers_slow_while_create_gate_held_and_wakes_on_release() {
+        assert!(workers());
+        let slow = Arc::new(Pending::new(Vec::new(), None));
+        let hold = super::super::library::test_hold_create_gate();
+        {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.push_as(&slow, EARLY, true) == Some(true) {
+                WAITING.fetch_add(1, Ordering::Relaxed);
+                AVAILABLE.notify_all();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            slow.queue_state.load(Ordering::Relaxed),
+            EARLY,
+            "workers must defer slow work while the create gate is held"
+        );
+        assert!(slow.made.get().is_none());
+        // Releasing the gate directly (as a draw thread does) must wake a worker.
+        drop(hold);
+        let started = Instant::now();
+        while slow.made.get().is_none() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert!(
+            matches!(slow.made.get(), Some(None)),
+            "releasing the create gate must wake a worker parked on slow work"
+        );
     }
 
     /// Passes over the screen go before all others, and workers of their own

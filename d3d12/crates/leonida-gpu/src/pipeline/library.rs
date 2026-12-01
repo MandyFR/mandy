@@ -508,13 +508,18 @@ impl CreateGate {
     }
 }
 
-struct CreateGuard<'a>(&'a CreateGate);
+pub(super) struct CreateGuard<'a>(&'a CreateGate);
 
 impl Drop for CreateGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.busy = false;
-        self.0.ready.notify_all();
+        {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.busy = false;
+            self.0.ready.notify_all();
+        }
+        if std::ptr::eq(self.0, &CREATING) {
+            super::make::notify_create_idle();
+        }
     }
 }
 
@@ -557,10 +562,21 @@ pub(super) fn create_is_serialized() -> bool {
     })
 }
 
+/// Test-only helper that holds [`CREATING`] directly without requiring a D3D12
+/// host or AMD adapter.
+#[cfg(test)]
+pub(super) fn test_hold_create_gate() -> CreateGuard<'static> {
+    CREATING.lock(CreatePriority::Screen)
+}
+
 /// Whether a driver `Create*PipelineState` call is currently in progress
 /// under the serialization gate.
+///
+/// `CREATING` is only ever locked when [`create_is_serialized`] is true (or by
+/// `test_hold_create_gate`), so checking it directly avoids calling
+/// `crate::host::host()` while callers hold `QUEUE`.
 pub(super) fn create_busy() -> bool {
-    create_is_serialized() && CREATING.is_busy()
+    CREATING.is_busy()
 }
 
 fn acquire_create_lock<'a>(
