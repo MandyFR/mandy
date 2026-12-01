@@ -2092,7 +2092,7 @@ access in flight at that moment could still pass.
 - Sparse buffers outside the arena are guarded only if they are registered as backings.
 
 **Checked:**
-- `tests/semantic/test_address_guard.py`: the fixture `cs_address_guard` with the guard on, with it off at run time
+- `tests/semantic/test_address_guard_semantic.py`: the fixture `cs_address_guard` with the guard on, with it off at run time
   and without the flag, through `spirv_mini_interp`; the kind and span of each instruction family; the table model;
   the constants shared by the translator, the runtime and `tools/address_guard.py`.
 - `runtime/test/address_guard_test.cpp`: the page table, incremental writes, negative offsets, wrap, chunks and
