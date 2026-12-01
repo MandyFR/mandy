@@ -25,7 +25,7 @@ import subprocess
 import sys
 import warnings
 
-VERSION = 1
+VERSION = 2
 MAX_BYTES = 1_000_000
 CHUNK = 40
 KINDS = {".py": "python", ".rs": "rust", ".ps1": "powershell", ".md": "markdown", ".h": "cpp", ".hpp": "cpp", ".cpp": "cpp",
@@ -41,7 +41,7 @@ CPP_NOT = re.compile(r"^\s*(?:return|else|if|for|while|switch|case|do|throw|dele
                      r"std::scoped_lock)\b")
 PS = re.compile(r"^\s*function\s+([\w:-]+)", re.I)
 HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-SWITCH_ROW = re.compile(r"^\|\s*`(LEONIDA_\w+)`\s*\|(.*)\|\s*$")
+SWITCH = re.compile(r'"(LEONIDA_[A-Z0-9_]*[A-Z0-9])"')
 
 
 SCHEMA = [f"DROP TABLE IF EXISTS {t}" for t in ("file", "symbol", "chunk", "body")] + [
@@ -104,6 +104,8 @@ def rust_symbols(lines):
         m = RUST.match(line)
         if m:
             yield m.group(2), m.group(1).replace("!", "").split()[0], n, s.rstrip("{ ")[:160], (doc[0] if doc else "")
+        for name in SWITCH.findall(line):
+            yield name, "switch", n, s[:160], (doc[0] if doc else "")
         if not s.startswith("#["):
             doc = []
 
@@ -119,7 +121,7 @@ def cpp_symbols(lines):
             yield m.group(1).rsplit("::", 1)[-1], "fn", n, line.strip()[:160], ""
 
 
-def symbols(path, kind, text):
+def symbols(kind, text):
     """(name, kind, line, signature, first line of its documentation) of what a file defines."""
     lines = text.split("\n")
     if kind == "python":
@@ -141,9 +143,6 @@ def symbols(path, kind, text):
             m = None if fence else HEADING.match(line)
             if m:
                 yield m.group(2), "heading", n, m.group(2), ""
-            m = SWITCH_ROW.match(line) if path.endswith("switches.md") else None
-            if m:
-                yield m.group(1), "switch", n, m.group(1), re.split(r"(?<!\\)\|", m.group(2))[-1].strip()[:200]
 
 
 class Index:
@@ -229,7 +228,7 @@ class Index:
         text = data.decode("utf-8-sig", "replace").replace("\r\n", "\n")
         file = self.db.execute("INSERT INTO file(path, size, mtime) VALUES(?,?,?)", (path, size, mtime)).lastrowid
         self.db.executemany("INSERT INTO symbol VALUES(?,?,?,?,?,?)",
-                            [(file, n, k, line, sig, doc) for n, k, line, sig, doc in symbols(path, kind, text)])
+                            [(file, n, k, line, sig, doc) for n, k, line, sig, doc in symbols(kind, text)])
         lines = text.split("\n")
         for start in range(0, len(lines), CHUNK):
             body = "\n".join(lines[start:start + CHUNK])
