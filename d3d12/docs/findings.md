@@ -562,6 +562,43 @@ stops at 1,000. If something makes static samplers on the device before the list
 runs and not in others, those runs fall back to the driver; the log then names the file
 to delete to begin anew.
 
+## The static samplers' places on driver 621.24 (2026-12-01)
+
+`pipeline/places.rs` is a model of one card and one driver - its first lines say RTX 4060 Ti,
+616.64, and so does the section above. On an RTX 4090 with 621.24, four of its five tests fail, and
+the one thing they get wrong is what a loaded pipeline does with its places.
+
+**On 616.64 a loaded pipeline gives its places back**: the root signature goes, the place with it,
+and the next samplers made take the lowest free ones - so a stored pipeline reads through whatever
+is now at its old places, which is the fault all the numbering exists to survive.
+
+**On 621.24 it keeps them.** `the_table_of_static_samplers` prints the places 0 to 15 hold after
+each of its steps, and the step that differs is this one:
+
+```
+host                : places 0 to 15 hold [0, 1, ..., 15]
+host;make=22,20,21  : places 0 to 15 hold [0, 1, ..., 15]     <- unchanged
+```
+
+The model says the three samplers made since take 0, 1 and 2 and the sixteen slide to 3..15
+(`[22, 20, 21, 0..12]`). They do not slide on 621.24. KelboLive measured the same on an RTX 4070 Ti
+SUPER with 621.01, and `a_loaded_pipeline_keeps_its_places_or_loses_them` prints `keeps its places`
+on both cards.
+
+**At run time this changes nothing harmful.** `Places::check` loads a stored pipeline and compares it
+with one made now; on 621.24 it finds no difference, reports `same`, and the library is used - which
+is correct, because the places really are the ones the pipeline was stored with. The numbering at the
+start still happens, and is now unnecessary on this driver rather than wrong.
+
+**For the tests it changes four, red on 621.24 and only there**, all of them asserting the 616.64
+vectors. `the_check_looks_at_every_kind_of_sampler` is the clearest: it makes the places shift on
+purpose and expects the check to say so; with no shift the check answers `same`, which is the truth.
+
+**What is not done**: the four are left as they are. With one driver measured and the other machine
+missing, a test that accepted both would stop reporting the change it exists to report. Two runs of
+those four on a 40-series card with 616.64 - the command is in the section above - say whether the
+bit is the driver version or the card, and that is all that is missing.
+
 ### The precompile and the game's pipelines (2026-12-01)
 
 Right after a precompile (`leonida warm`) that had just made the 4,875 pipelines earlier runs drew
