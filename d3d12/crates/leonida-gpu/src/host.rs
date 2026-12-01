@@ -13811,26 +13811,38 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         // `LEONIDA_VRAM_BUDGET_MB`: the card's budget every decision takes, in place of the system's
-        // (`crate::resource::fixed_card_budget`). The lines above keep saying the system's.
-        static FIXED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let fixed = *FIXED.get_or_init(|| {
-            let setting = std::env::var("LEONIDA_VRAM_BUDGET_MB").ok().filter(|v| !v.trim().is_empty());
-            let fixed = crate::resource::fixed_card_budget(setting.as_deref());
-            match (&setting, fixed) {
-                (_, Some(bytes)) => tracing::info!(
+        // (`crate::resource::effective_budget`). The lines above keep saying the system's.
+        static SAID_BUDGET: std::sync::Once = std::sync::Once::new();
+        let setting = crate::resource::card_budget_setting();
+        SAID_BUDGET.call_once(|| match crate::resource::card_budget_fixed() {
+            Some(bytes) => {
+                tracing::info!(
                     budget_mb = bytes >> 20,
                     system_mb = own.Budget >> 20,
                     "the card's budget is LEONIDA_VRAM_BUDGET_MB's, not the system's"
-                ),
-                (Some(value), None) => tracing::warn!(
-                    value = %value,
-                    "LEONIDA_VRAM_BUDGET_MB is not a whole number of MB from 256: the system's budget is used"
-                ),
-                (None, None) => {}
+                );
+                // Past the system's budget the runtime's own guards allow the process more than the system
+                // gives it, which on Windows ended runs 20 and 24 ([`crate::resource::room`]). Clamping would
+                // defeat the Wine use this is for, so say it once and go on.
+                if bytes > own.Budget {
+                    tracing::warn!(
+                        budget_mb = bytes >> 20,
+                        system_mb = own.Budget >> 20,
+                        "LEONIDA_VRAM_BUDGET_MB is above the system's budget: from here the runtime lets the process go past what the system gives it"
+                    );
+                }
             }
-            fixed
+            None => {
+                if let Some(value) = setting {
+                    tracing::warn!(
+                        value = %value,
+                        "LEONIDA_VRAM_BUDGET_MB is not a whole number of MB from 256: the system's budget is used"
+                    );
+                }
+            }
         });
-        Some([fixed.unwrap_or(own.Budget), own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let budget = crate::resource::effective_budget(own.Budget, setting);
+        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

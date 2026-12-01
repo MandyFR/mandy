@@ -159,6 +159,9 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (working, private) = crate::copystat::process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    // The budget is `LEONIDA_VRAM_BUDGET_MB`'s when it is set, not the card's: say so on the line, or 7,000 MB
+    // reads as the card's own beside the log's "as the system counts it".
+    let fixed = crate::resource::card_budget_fixed().is_some();
     let idle = (c[1] / 1e3).min(ms);
     // The frame-time line's last numbers (every five seconds), once there is one.
     let stalls = super::frametime::LAST.lock().ok().and_then(|last| *last);
@@ -174,7 +177,11 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3),
         format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
         format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+        if fixed {
+            format!("VRAM {:.1}/{:.1} GB FIXED  SHARED {:.1}", gb(used), gb(budget), gb(shared))
+        } else {
+            format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared))
+        },
         format!("THIS PANEL {:.0} US A FRAME", cost),
     ];
     if let Some(s) = stalls {

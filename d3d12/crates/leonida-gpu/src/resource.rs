@@ -2030,13 +2030,51 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// ([`crate::host::Host::video_memory`]: the texture queue's room, the card
 /// copies of title buffers, the staging per frame). `None` (the system's
 /// budget) when unset or not a whole number of MB from 256 up to 1 TiB.
-/// Under Wine the system's budget is what Vulkan reports as left to the
-/// process; set above what the card has free, allocations fail rather than
-/// move to the PC's memory as on Windows.
+///
+/// A measure for Wine and Proton rather than a knob for Windows: there the
+/// system's budget is what Vulkan reports as left to the process, and above
+/// what the card has free allocations fail rather than move to the PC's memory
+/// as on Windows. Below what the card has in use it keeps the card over budget,
+/// and the copies the keep rule evicts are made again as fast as the texture
+/// budget lets them be.
+///
+/// Measured under Proton with `4000` against a system budget of 6 967 MB (RTX
+/// 3060 Ti, driver 620.73.04): the highest in use over 2 min 18 s was 3 999 MB,
+/// a draw whose texture did not fit brought up to date the copy already on the
+/// card instead of taking new room, and nothing failed to allocate. With
+/// `LEONIDA_TEXTURE_BUDGET_MB` unset the make-then-evict churn is not what runs:
+/// the host copies stayed flat (666 alive, 1 180 MB) while pipelines were still
+/// being made.
 #[cfg(any(windows, test))]
 pub(crate) fn fixed_card_budget(setting: Option<&str>) -> Option<u64> {
     let mb = setting?.trim().parse::<u64>().ok()?;
     (256..=1 << 20).contains(&mb).then_some(mb << 20)
+}
+
+/// `LEONIDA_VRAM_BUDGET_MB` as the environment gives it, read once: the log,
+/// the choice and the panel all see the same answer.
+#[cfg(any(windows, test))]
+pub(crate) fn card_budget_setting() -> Option<&'static str> {
+    static SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SETTING
+        .get_or_init(|| std::env::var("LEONIDA_VRAM_BUDGET_MB").ok().filter(|v| !v.trim().is_empty()))
+        .as_deref()
+}
+
+/// The bytes `LEONIDA_VRAM_BUDGET_MB` names, when it names a budget that can be
+/// used ([`fixed_card_budget`]).
+#[cfg(any(windows, test))]
+pub(crate) fn card_budget_fixed() -> Option<u64> {
+    fixed_card_budget(card_budget_setting())
+}
+
+/// The budget the runtime works to: `LEONIDA_VRAM_BUDGET_MB`'s when it names
+/// one, the system's ([`fixed_card_budget`]'s `None`) otherwise. The choice is a
+/// function of its own so that a test covers it: the environment and the
+/// adapter's answer are read elsewhere.
+#[cfg(any(windows, test))]
+pub(crate) fn effective_budget(system: u64, setting: Option<&str>) -> u64 {
+    fixed_card_budget(setting).unwrap_or(system)
 }
 
 /// The limit `LEONIDA_TEXTURE_BUDGET_MB` sets on the bytes of host copies of
@@ -5762,6 +5800,23 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(fixed_card_budget(Some("0")), None);
         assert_eq!(fixed_card_budget(Some("255")), None);
         assert_eq!(fixed_card_budget(Some("1048577")), None);
+    }
+
+    /// The choice [`fixed_card_budget`] feeds, apart from the process-global
+    /// environment: the setting's budget when it names one, the system's
+    /// otherwise.
+    #[test]
+    fn a_fixed_card_budget_wins_over_the_systems_and_the_system_otherwise() {
+        const MIB: u64 = 1 << 20;
+        let system = 15_293 * MIB; // an RTX 4070 Ti SUPER's own, as the system reports it
+        assert_eq!(effective_budget(system, Some("7000")), 7_000 * MIB);
+        // Above the system's too: the Wine case, where the system's budget is what Vulkan leaves the process.
+        assert_eq!(effective_budget(system, Some("20000")), 20_000 * MIB);
+        assert_eq!(effective_budget(system, Some("256")), 256 * MIB);
+        assert_eq!(effective_budget(system, None), system);
+        assert_eq!(effective_budget(system, Some("")), system);
+        assert_eq!(effective_budget(system, Some("7 GB")), system);
+        assert_eq!(effective_budget(system, Some("0")), system);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
