@@ -1,0 +1,10 @@
+# Sensitive paths: GitHub asks for the approval of one of these people, other than the author.
+# Chemins sensibles : GitHub demande l'accord de l'une de ces personnes, autre que l'auteur.
+/.github/ @MoonEyes @OreoFR
+/.claude/ @MoonEyes @OreoFR
+/AGENTS.md @MoonEyes @OreoFR
+/CLAUDE.md @MoonEyes @OreoFR
+/CONTRIBUTING.md @MoonEyes @OreoFR
+/docs/maintaining.md @MoonEyes @OreoFR
+/docs/fr/MAINTENEUR.md @MoonEyes @OreoFR
+/scripts/pr_gate.py @MoonEyes @OreoFR
