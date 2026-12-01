@@ -677,6 +677,18 @@ pub(crate) fn stores_bound(shader: &Arc<Shader>, t: &Translated) -> bool {
     }
 }
 
+/// Diagnostics (`LEONIDA_BATCH_WHY`, `crate::draw`): what [`stores_bound`] says of `shader`
+/// (translated as `t`), asked for if nobody has yet: `None` until its thread has looked.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn bound_answer(shader: &Arc<Shader>, t: &Translated) -> Option<bool> {
+    stores_bound(shader, t);
+    match t.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        BOUND_YES => Some(true),
+        BOUND_NO => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 fn ask_bound(shader: Arc<Shader>) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1343,6 +1355,46 @@ mod bound_tests {
         let mut ps = bound.clone();
         ps.stage = HwStage::Ps;
         assert!(!super::bound_programs(&[bound.clone(), ps]), "a second storing program the host does not bind by");
+    }
+
+    /// A program that also has the view heap among its parameters (in s6, after the table in s4):
+    /// it picks a buffer from the heap at a slot it computes, reads through it, and stores what it
+    /// read through the descriptor in s[`at`..`at` + 4]: 12, the table's descriptor 1 (an entry
+    /// of unordered access), or 16, the one it picked from the heap.
+    fn heap_reader(at: u32) -> NativeProgram {
+        let code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x8F08_8500, // s_lshl_b32 s8, s0, 5 (a slot of the heap, 32 bytes each)
+            0xF408_0403,
+            0x08 << 25, // s_load_dwordx4 s[16:19], s[6:7], s8
+            0xF408_0302,
+            0x7D << 25 | 0x20, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+            0x342A_0084,       // v_lshlrev_b32 v21, 4, v0
+            0xE038_1000,
+            0x8004_0D15, // buffer_load_dwordx4 v[13:16], v21, s[16:19], 0 offen
+            0xE078_1000,
+            0x8000_0D15 | (at / 4) << 16, // buffer_store_dwordx4 v[13:16], v21, s[at:at+3], 0 offen
+        ];
+        let mut p = program(RootType::Table, vec![used(ResourceType::Uav, RootType::Table, 8)], &code);
+        p.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        p.io = StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [32, 1, 1] });
+        p
+    }
+
+    /// What a program reads through views it picks from the heap is no store: its stores through
+    /// the table entry its bind declares are declared all the same (`crate::draw::stores_declared`,
+    /// `LEONIDA_BATCH_HEAP_READS`); a store through the view it picked is not.
+    #[test]
+    fn reads_through_views_picked_from_the_heap_leave_bound_stores_declared() {
+        let reads = heap_reader(12);
+        assert!(super::stores(&reads), "the program stores");
+        assert!(super::stores_in_bound_views(&reads));
+        assert!(super::bound_programs(std::slice::from_ref(&reads)));
+        let stores = heap_reader(16);
+        assert!(super::stores(&stores));
+        assert!(!super::stores_in_bound_views(&stores));
+        assert!(!super::bound_programs(std::slice::from_ref(&stores)));
     }
 }
 

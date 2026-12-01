@@ -871,31 +871,152 @@ fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
         })
 }
 
-/// Diagnostics: why [`stores_declared`] says no of `p`, for the first stage that stores.
+/// Why [`stores_declared`] says no of a pipeline, as the frame-rate line counts the batches that
+/// ends ([`undeclared_kind`], [`batch_why_line`]).
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Undeclared {
+    /// The structure builder's, whose stores are not declared while it is quarantined.
+    Builder,
+    /// A stage stores by address.
+    ByAddress,
+    /// A stage stores otherwise than through a buffer view (scalar stores, code not known).
+    PastViews,
+    /// A stage stores through a view it picks from the heap (`crate::picked::picks`).
+    HeapStores,
+    /// A stage picks views from the heap and stores through none of them, and all it stores goes
+    /// through views bound to it (`crate::pipeline::stores_bound`); or not; or that is not known
+    /// yet.
+    HeapReadsBound,
+    HeapReadsUnbound,
+    HeapReadsNotYet,
+    /// A stage picks views from the heap, and neither of those is known yet.
+    HeapNotYet,
+    /// A stage stores through a view its bind does not declare.
+    NotBound,
+    /// A stage's stores are not looked at yet.
+    NotYet,
+    /// None: every stage that stores is declared.
+    Other,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl Undeclared {
+    #[cfg(test)]
+    const ALL: [Undeclared; 11] = [
+        Undeclared::Builder,
+        Undeclared::ByAddress,
+        Undeclared::PastViews,
+        Undeclared::HeapStores,
+        Undeclared::HeapReadsBound,
+        Undeclared::HeapReadsUnbound,
+        Undeclared::HeapReadsNotYet,
+        Undeclared::HeapNotYet,
+        Undeclared::NotBound,
+        Undeclared::NotYet,
+        Undeclared::Other,
+    ];
+
+    /// As the frame-rate line names it (no `", "` in it: the line lists them so).
+    fn label(self) -> &'static str {
+        match self {
+            Undeclared::Builder => "the structure builder",
+            Undeclared::ByAddress => "stores by address",
+            Undeclared::PastViews => "scalar stores or code not known",
+            Undeclared::HeapStores => "stores through a view picked from the heap",
+            Undeclared::HeapReadsBound => "reads only from the heap (stores bound yes)",
+            Undeclared::HeapReadsUnbound => "reads only from the heap (stores bound no)",
+            Undeclared::HeapReadsNotYet => "reads only from the heap (stores bound not yet)",
+            Undeclared::HeapNotYet => "views picked from the heap (not looked at yet)",
+            Undeclared::NotBound => "a view not declared at its bind",
+            Undeclared::NotYet => "stores not looked at yet",
+            Undeclared::Other => "?",
+        }
+    }
+}
+
+/// What [`undeclared_kind`] knows of a stage that stores to buffers.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct StoringStage {
+    /// `crate::pipeline::Translated::stores_by_address`.
+    by_address: bool,
+    /// `crate::pipeline::Translated::stores_past_views`.
+    past_views: bool,
+    /// It picks views from the heap: it has the root SRV [`leonida_shader::emit::SLOT_STRIDES`].
+    heap: bool,
+    /// Whether all it stores goes through views bound to it (`crate::pipeline::stores_bound`):
+    /// `None` until a thread of its own has looked.
+    bound: Option<bool>,
+    /// Whether it stores through a view it picks from the heap (`crate::picked::picks`): `None`
+    /// until a thread of its own has looked.
+    picks: Option<bool>,
+}
+
+/// Why the stores of a pipeline (`builder`: the structure builder's) are not all declared
+/// ([`stores_declared`]), from its stages that store, in order: the first stage that is not
+/// declared decides; [`Undeclared::Other`] if each is.
+#[cfg(any(test, feature = "diagnostics"))]
+fn undeclared_kind(builder: bool, stages: &[StoringStage]) -> Undeclared {
+    if builder {
+        return Undeclared::Builder;
+    }
+    for s in stages {
+        if s.by_address {
+            return Undeclared::ByAddress;
+        }
+        if s.past_views {
+            return Undeclared::PastViews;
+        }
+        if s.heap {
+            // (A stage whose stores are all bound stores through no view of the heap.)
+            return match (s.picks, s.bound) {
+                (Some(true), _) => Undeclared::HeapStores,
+                (_, Some(true)) => Undeclared::HeapReadsBound,
+                (Some(false), Some(false)) => Undeclared::HeapReadsUnbound,
+                (Some(false), None) => Undeclared::HeapReadsNotYet,
+                (None, _) => Undeclared::HeapNotYet,
+            };
+        }
+        match s.bound {
+            Some(true) => {}
+            Some(false) => return Undeclared::NotBound,
+            None => return Undeclared::NotYet,
+        }
+    }
+    Undeclared::Other
+}
+
+/// The batch ends counted for each reason, a frame (`frames`): every reason counted, the most
+/// first, as `<reason> <ends a frame>` items separated by `", "` (the frame-rate line).
+#[cfg(any(test, feature = "diagnostics"))]
+fn by_reason(mut counts: Vec<(&'static str, u64)>, frames: f64) -> String {
+    counts.retain(|c| c.1 > 0);
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    counts.iter().map(|(why, n)| format!("{why} {:.1}", *n as f64 / frames)).collect::<Vec<_>>().join(", ")
+}
+
+/// Diagnostics: why [`stores_declared`] says no of `p`, for the first stage that stores
+/// ([`undeclared_kind`]). What [`crate::pipeline::stores_bound`] and [`crate::picked::picks`]
+/// say of each stage that stores is asked for here if nobody has yet.
 #[cfg(feature = "diagnostics")]
 fn undeclared_why(p: &HostPipeline, builder: bool) -> &'static str {
-    if builder {
-        return "the structure builder";
-    }
-    for stage in &p.stages {
-        let t = stage.translated();
-        if !t.stores {
-            continue;
-        }
-        if t.stores_by_address {
-            return "stores by address";
-        }
-        if t.stores_past_views {
-            return "scalar stores or code not known";
-        }
-        if t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES) {
-            return "views picked from the heap";
-        }
-        if !crate::pipeline::stores_bound(&stage.shader, t) {
-            return "a view not declared at its bind, or not looked at yet";
-        }
-    }
-    "?"
+    let stages: Vec<StoringStage> = p
+        .stages
+        .iter()
+        .filter(|stage| stage.translated().stores)
+        .map(|stage| {
+            let t = stage.translated();
+            StoringStage {
+                by_address: t.stores_by_address,
+                past_views: t.stores_past_views,
+                heap: t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES),
+                bound: crate::pipeline::bound_answer(&stage.shader, t),
+                picks: crate::picked::answer(&stage.shader, &t.picks),
+            }
+        })
+        .collect();
+    undeclared_kind(builder, &stages).label()
 }
 
 /// Diagnostics: `LEONIDA_BATCH_WHY=1` counts what ends indirect batches and by which
@@ -909,9 +1030,10 @@ pub(crate) fn batch_why() -> bool {
 /// Since the last frame-rate line ([`batch_why`]): batches opened; batches ended by a shader
 /// that stores (1, 0, and with 2 at the title's next wait or draw), by a shader whose stores
 /// are not all declared (4), by a copy, for a record declared written (3, 4), for a full
-/// table or another source; executions that read from a batch.
+/// table; executions that read from a batch; batches ended for a record in another source
+/// (or at an offset the pass does not take: [`crate::indirect::batch::Table::full_for`]).
 #[cfg(feature = "diagnostics")]
-static BATCH_WHY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static BATCH_WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// By writer and reader program ([`batch_why`]): how often a record the reader executes lay
 /// in a range declared for the writer since the batch's pass, and the smallest and largest
@@ -925,6 +1047,12 @@ static BATCH_PAIRS: std::sync::Mutex<Option<BatchPairs>> = std::sync::Mutex::new
 #[cfg(feature = "diagnostics")]
 static BATCH_UNDECLARED: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
 
+/// By reason ([`batch_why`], [`undeclared_why`]): batches ended because not all a program
+/// stores is declared (4), all of them (the programs' list has the first eight).
+#[cfg(feature = "diagnostics")]
+static BATCH_UNDECLARED_WHY: std::sync::Mutex<Option<std::collections::HashMap<&'static str, u64>>> =
+    std::sync::Mutex::new(None);
+
 /// For the frame-rate line: what ended indirect batches ([`BATCH_WHY`]) and the pairs of
 /// programs behind the records declared written ([`BATCH_PAIRS`]).
 #[cfg(feature = "diagnostics")]
@@ -932,13 +1060,19 @@ pub(crate) fn batch_why_line(frames: f64) {
     if !batch_why() {
         return;
     }
-    let [opened, stored, undeclared, copied, written, full, read] =
-        [0, 1, 2, 3, 4, 5, 6].map(|i: usize| BATCH_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [opened, stored, undeclared, copied, written, full, read, other] =
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|i: usize| BATCH_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "indirect batches per frame (LEONIDA_INDIRECT_BATCH={}): {opened:.0} opened; ended by a storing shader {stored:.0}, by one whose \
          stores are not all declared {undeclared:.0}, by a copy {copied:.0}, for a record declared written since the pass {written:.0}, \
-         for a full table or another source {full:.0}; {read:.0} executions read from an open batch",
-        batches()
+         for a full table or another source {:.0}; {read:.0} executions read from an open batch",
+        batches(),
+        full + other
+    );
+    let reasons = BATCH_UNDECLARED_WHY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    tracing::info!(
+        "  batches ended per frame for stores not all declared, by reason: {}; for a full table {full:.1}, for another source {other:.1}",
+        by_reason(reasons.into_iter().collect(), frames)
     );
     let said = crate::pipeline::BOUND_SAID.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     let undeclared = BATCH_UNDECLARED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -6246,6 +6380,9 @@ impl State {
                 };
                 let mut by = BATCH_UNDECLARED.lock().unwrap_or_else(|e| e.into_inner());
                 *by.get_or_insert_with(Default::default).entry(format!("{} ({why})", p.name)).or_default() += 1;
+                drop(by);
+                let mut reasons = BATCH_UNDECLARED_WHY.lock().unwrap_or_else(|e| e.into_inner());
+                *reasons.get_or_insert_with(Default::default).entry(why).or_default() += 1;
             }
             self.batch = None;
         }
@@ -6393,7 +6530,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 if batch_why() {
-                    BATCH_WHY[5].fetch_add(1, Ordering::Relaxed);
+                    BATCH_WHY[if table.full_for(id) { 5 } else { 7 }].fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -7057,6 +7194,74 @@ mod batch_tests {
         assert_eq!(spans.runs(), [(50, 400)]);
         spans.add(0, 1000);
         assert_eq!(spans.runs(), [(0, 1000)]);
+    }
+}
+
+#[cfg(test)]
+mod undeclared_tests {
+    use super::{StoringStage, Undeclared, by_reason, undeclared_kind};
+
+    fn heap(bound: Option<bool>, picks: Option<bool>) -> StoringStage {
+        StoringStage { heap: true, bound, picks, ..StoringStage::default() }
+    }
+
+    fn plain(bound: Option<bool>) -> StoringStage {
+        StoringStage { bound, ..StoringStage::default() }
+    }
+
+    /// `LEONIDA_BATCH_WHY` counts the batches ended for stores not all declared by what the stage
+    /// that is not declared does: one that picks views from the heap only to read through them is
+    /// told from one that stores through one, and by what is known of its stores.
+    #[test]
+    fn batch_ends_for_undeclared_stores_are_told_apart() {
+        use Undeclared::*;
+        let kind = |stages: &[StoringStage]| undeclared_kind(false, stages);
+        assert_eq!(undeclared_kind(true, &[plain(Some(true))]), Builder);
+        assert_eq!(kind(&[StoringStage { by_address: true, past_views: true, ..heap(Some(false), Some(false)) }]), ByAddress);
+        assert_eq!(kind(&[StoringStage { past_views: true, ..heap(Some(false), Some(false)) }]), PastViews);
+        // A view picked from the heap and stored through...
+        assert_eq!(kind(&[heap(Some(false), Some(true))]), HeapStores);
+        assert_eq!(kind(&[heap(None, Some(true))]), HeapStores);
+        // ...or only read through: what the stage stores is bound to it, is not, or is not known yet.
+        assert_eq!(kind(&[heap(Some(true), Some(false))]), HeapReadsBound);
+        assert_eq!(kind(&[heap(Some(true), None)]), HeapReadsBound, "stores all bound go through no view of the heap");
+        assert_eq!(kind(&[heap(Some(false), Some(false))]), HeapReadsUnbound);
+        assert_eq!(kind(&[heap(None, Some(false))]), HeapReadsNotYet);
+        // Neither known yet.
+        assert_eq!(kind(&[heap(None, None)]), HeapNotYet);
+        assert_eq!(kind(&[heap(Some(false), None)]), HeapNotYet);
+        // No view from the heap.
+        assert_eq!(kind(&[plain(Some(false))]), NotBound);
+        assert_eq!(kind(&[plain(None)]), NotYet);
+        // The first stage that is not declared decides; each declared: none.
+        assert_eq!(kind(&[plain(Some(true)), heap(Some(true), Some(false))]), HeapReadsBound);
+        assert_eq!(kind(&[heap(None, None), plain(Some(false))]), HeapNotYet);
+        assert_eq!(kind(&[plain(Some(true))]), Other);
+        assert_eq!(kind(&[]), Other);
+    }
+
+    #[test]
+    fn each_reason_has_a_label_of_its_own() {
+        let labels: std::collections::BTreeSet<_> = Undeclared::ALL.iter().map(|k| k.label()).collect();
+        assert_eq!(labels.len(), Undeclared::ALL.len());
+        assert!(labels.iter().all(|l| !l.contains(", ")), "the line separates them by \", \"");
+    }
+
+    /// Every reason a batch ended for is on the line, the most first: not only the first eight
+    /// (as the programs are).
+    #[test]
+    fn every_reason_counted_is_on_the_line() {
+        let counts: Vec<(&'static str, u64)> =
+            Undeclared::ALL.iter().enumerate().map(|(i, k)| (k.label(), 10 * (i as u64 + 1))).collect();
+        let line = by_reason(counts, 10.0);
+        let items: Vec<&str> = line.split(", ").collect();
+        assert_eq!(items.len(), Undeclared::ALL.len(), "{line}");
+        assert_eq!(items[0], "? 11.0");
+        assert_eq!(items[1], "stores not looked at yet 10.0");
+        assert_eq!(items[10], "the structure builder 1.0");
+        // Nothing counted: not listed.
+        assert_eq!(by_reason(vec![("a", 0), ("b", 5)], 2.0), "b 2.5");
+        assert_eq!(by_reason(Vec::new(), 1.0), "");
     }
 }
 

@@ -130,6 +130,18 @@ pub(crate) fn picks(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> 
     }
 }
 
+/// Diagnostics (`LEONIDA_BATCH_WHY`, `crate::draw`): what [`picks`] says of `shader`, asked
+/// for if nobody has yet: `None` until its thread has looked.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn answer(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> Option<bool> {
+    picks(shader, known);
+    match known.load(Relaxed) {
+        YES => Some(true),
+        NO => Some(false),
+        _ => None,
+    }
+}
+
 fn ask(shader: Arc<crate::pipeline::Shader>) {
     use std::sync::mpsc::{Sender, channel};
     static ASKS: OnceLock<Mutex<Sender<Arc<crate::pipeline::Shader>>>> = OnceLock::new();

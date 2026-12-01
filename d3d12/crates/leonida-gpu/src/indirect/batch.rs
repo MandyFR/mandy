@@ -325,6 +325,14 @@ impl Table {
         }
         Some(place(i))
     }
+    /// Diagnostics (`LEONIDA_BATCH_WHY`, `crate::draw`): whether [`Table::place_packed`] has no
+    /// place for a record of the host copy `id` because every job is taken: the pass reads that
+    /// copy and has [`JOBS`] jobs. (Else the record is in another source, or at an offset the
+    /// pass does not take.)
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn full_for(&self, id: u64) -> bool {
+        self.sources.contains(&id) && self.times.len() as u32 >= JOBS
+    }
 }
 
 /// What the pass waits for before it reads the records ([`record`]).
@@ -391,5 +399,30 @@ pub(super) fn record(
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JOBS, TABLE, Table};
+
+    /// A batch with no place for an execution's record either does not read the copy the record
+    /// is in or has every job taken: `LEONIDA_BATCH_WHY` counts the two apart.
+    #[test]
+    fn a_table_is_full_for_a_copy_it_reads_once_every_job_is_taken() {
+        const DISPATCH: u32 = 2;
+        let mut memory = vec![0u32; (TABLE / 4) as usize];
+        // SAFETY: TABLE bytes on 4, alive past the table, read by no list.
+        let mut table = unsafe { Table::new(memory.as_mut_ptr().cast(), 0, [7, 9, 0, 0]) };
+        for i in 0..JOBS {
+            assert!(!table.full_for(7), "{i} jobs");
+            assert!(table.place(7, u64::from(i) * 32, DISPATCH).is_some());
+        }
+        assert!(table.place(7, u64::from(JOBS) * 32, DISPATCH).is_none());
+        assert!(table.full_for(7));
+        assert!(table.full_for(9), "another copy the pass reads");
+        assert!(!table.full_for(8), "a copy the pass does not read: another source");
+        // A record it has already is still placed.
+        assert!(table.place(7, 0, DISPATCH).is_some());
     }
 }
