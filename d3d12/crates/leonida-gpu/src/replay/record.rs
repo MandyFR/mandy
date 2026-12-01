@@ -2378,11 +2378,58 @@ fn layout_state(layout: D3D12_BARRIER_LAYOUT) -> i32 {
     }
 }
 
+/// A texture barrier's wait on the wire: a transition between the states its
+/// layouts stand for, a UAV barrier when both stand for the same UAV state,
+/// nothing when both stand for any other state (a real device refuses a
+/// transition to the state it is in: `E_INVALIDARG`).
+fn texture_barrier(
+    res: u32,
+    range: &D3D12_BARRIER_SUBRESOURCE_RANGE,
+    before: i32,
+    after: i32,
+    desc: Option<&wire::Desc>,
+) -> Option<Barrier> {
+    const UNORDERED_ACCESS: i32 = 0x8;
+    if before == after {
+        return (before == UNORDERED_ACCESS).then_some(Barrier::Uav { flags: 0, res });
+    }
+    Some(Barrier::Transition {
+        flags: 0,
+        res,
+        sub: subresource(range, desc),
+        before,
+        after,
+    })
+}
+
+/// The subresource a texture barrier's range names, [`ALL`] when it names
+/// more than one (or the resource is unknown).
+fn subresource(range: &D3D12_BARRIER_SUBRESOURCE_RANGE, desc: Option<&wire::Desc>) -> u32 {
+    if range.NumMipLevels == 0 {
+        // The index is the subresource itself (`0xffffffff`: every one).
+        return range.IndexOrFirstMipLevel;
+    }
+    let Some(desc) = desc else { return ALL };
+    if range.NumMipLevels != 1 || range.NumArraySlices != 1 || range.NumPlanes != 1 {
+        return ALL;
+    }
+    let mips = u32::from(desc.mips.max(1));
+    let array = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 {
+        1
+    } else {
+        u32::from(desc.depth).max(1)
+    };
+    range.IndexOrFirstMipLevel
+        + range.FirstArraySlice * mips
+        + range.FirstPlane * mips * array
+}
+
 /// The barriers one enhanced `Barrier` call stands for on the wire: the
 /// legacy barriers the runtime itself issues for the same wait. A global one
 /// is the alias + UAV pair `play::wait_for_all` falls back to, a texture one
-/// a transition between the states its layouts stand for, a buffer one a UAV
-/// barrier on the whole buffer (D3D12 requires offset 0 and the whole size).
+/// a transition between the states its layouts stand for (a UAV barrier or
+/// nothing when they are the same), a buffer one a UAV barrier on the whole
+/// buffer (D3D12 requires offset 0 and the whole size).
 /// The enhanced masks order the same accesses with less; these are the same
 /// waits, never fewer.
 /// shortcut: a texture subresource range that names more than one
@@ -2417,18 +2464,17 @@ unsafe fn enhanced(groups: &[D3D12_BARRIER_GROUP], r: &Recorder) -> Vec<Barrier>
                 // SAFETY: as above; a texture barrier's resource is live.
                 let barriers = unsafe { std::slice::from_raw_parts(group.Anonymous.pTextureBarriers, n) };
                 for b in barriers {
-                    all.push(Barrier::Transition {
-                        flags: 0,
-                        res: r.resource(unsafe { std::mem::transmute_copy::<_, Ptr>(&b.pResource) }),
-                        sub: if b.Subresources.NumMipLevels == 0 {
-                            // The index is the subresource itself (`0xffffffff`: every one).
-                            b.Subresources.IndexOrFirstMipLevel
-                        } else {
-                            ALL
-                        },
-                        before: layout_state(b.LayoutBefore),
-                        after: layout_state(b.LayoutAfter),
-                    });
+                    let res = r.resource(unsafe { std::mem::transmute_copy::<_, Ptr>(&b.pResource) });
+                    let desc = read(&r.resources).get(&res).map(|res| res.desc.clone());
+                    if let Some(barrier) = texture_barrier(
+                        res,
+                        &b.Subresources,
+                        layout_state(b.LayoutBefore),
+                        layout_state(b.LayoutAfter),
+                        desc.as_ref(),
+                    ) {
+                        all.push(barrier);
+                    }
                 }
             }
             BUFFER => {
@@ -2945,5 +2991,100 @@ mod tests {
         ] {
             assert_eq!(layout_state(queue), layout_state(common));
         }
+    }
+
+    #[test]
+    fn same_state_texture_barriers_are_a_wait_or_nothing() {
+        let range = D3D12_BARRIER_SUBRESOURCE_RANGE {
+            NumMipLevels: 1,
+            NumArraySlices: 1,
+            NumPlanes: 1,
+            ..Default::default()
+        };
+        let desc = gpu::from_desc(&D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 2,
+            MipLevels: 2,
+            Format: DXGI_FORMAT(28),
+            ..Default::default()
+        });
+        let uav = Barrier::Uav { flags: 0, res: 7 };
+        assert_eq!(texture_barrier(7, &range, 0x8, 0x8, Some(&desc)), Some(uav.clone()));
+        assert_eq!(texture_barrier(7, &range, 0x8, 0x8, None), Some(uav));
+        assert_eq!(texture_barrier(7, &range, 0, 0, Some(&desc)), None);
+        assert_eq!(texture_barrier(7, &range, 0xC0, 0xC0, Some(&desc)), None);
+        assert_eq!(
+            texture_barrier(7, &range, 0x8, 0xC0, Some(&desc)),
+            Some(Barrier::Transition {
+                flags: 0,
+                res: 7,
+                sub: 0,
+                before: 0x8,
+                after: 0xC0,
+            })
+        );
+    }
+
+    #[test]
+    fn one_subresource_ranges_flatten_to_that_subresource() {
+        let desc = gpu::from_desc(&D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 2,
+            MipLevels: 2,
+            Format: DXGI_FORMAT(28),
+            ..Default::default()
+        });
+        let one = D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: 1,
+            NumMipLevels: 1,
+            FirstArraySlice: 1,
+            NumArraySlices: 1,
+            NumPlanes: 1,
+            ..Default::default()
+        };
+        assert_eq!(subresource(&one, Some(&desc)), 3, "mip 1 of slice 1");
+        let plane = D3D12_BARRIER_SUBRESOURCE_RANGE {
+            FirstArraySlice: 1,
+            FirstPlane: 1,
+            NumMipLevels: 1,
+            NumArraySlices: 1,
+            NumPlanes: 1,
+            ..Default::default()
+        };
+        assert_eq!(subresource(&plane, Some(&desc)), 6, "plane 1 of slice 1");
+        let many = D3D12_BARRIER_SUBRESOURCE_RANGE {
+            NumMipLevels: 2,
+            NumArraySlices: 1,
+            NumPlanes: 1,
+            ..Default::default()
+        };
+        assert_eq!(subresource(&many, Some(&desc)), ALL, "two mips");
+        let index = D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: 3,
+            ..Default::default()
+        };
+        assert_eq!(subresource(&index, Some(&desc)), 3);
+        assert_eq!(subresource(&index, None), 3);
+        let every = D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: ALL,
+            ..Default::default()
+        };
+        assert_eq!(subresource(&every, Some(&desc)), ALL);
+        let three_d = gpu::from_desc(&D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DepthOrArraySize: 6,
+            MipLevels: 4,
+            Format: DXGI_FORMAT(28),
+            ..Default::default()
+        });
+        let plane_of_3d = D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: 1,
+            FirstPlane: 1,
+            NumMipLevels: 1,
+            NumArraySlices: 1,
+            NumPlanes: 1,
+            ..Default::default()
+        };
+        assert_eq!(subresource(&plane_of_3d, Some(&three_d)), 5, "3D has one array slice");
     }
 }
