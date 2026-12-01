@@ -49,3 +49,5 @@ __pycache__/
 # Predictor profiles are fitted from the user's own texture pools.
 *.bcph
 *.bcph.stamp
+# made by tools/d3d12_switches.py
+/d3d12/docs/switches.generated.md
