@@ -2800,7 +2800,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// the host device.
     #[test]
     fn host_list_reuses_and_grows_scratch_across_submissions() {
-        let Some(host) = super::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         // What earlier tests left in the debug layer's queue, if it is on.
@@ -2983,7 +2983,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// small record still runs.
     #[test]
     fn host_list_budget_starts_empty_at_each_submission() {
-        let Some(host) = super::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let Ok(list) = host.new_list() else {
@@ -3169,7 +3169,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// diagnostics build) no barrier names a state the buffer is not in.
     #[test]
     fn host_list_window_executions_need_no_barrier_of_their_own() {
-        let Some(host) = super::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         // What earlier tests left in the debug layer's queue, if it is on.
@@ -3822,7 +3822,7 @@ void main(uint3 g : SV_GroupID) {
     /// the debug layer on no barrier names a state the buffer is not in.
     #[test]
     fn host_list_batches() {
-        let Some(host) = super::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let _ = host.log_messages();
@@ -3903,7 +3903,7 @@ void main() {
         const WRITTEN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         // Where the title has the records (32 bytes apart).
         const TITLE: u64 = 0x10_0000;
-        let Some(host) = super::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let _ = host.log_messages();

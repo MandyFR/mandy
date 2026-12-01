@@ -1562,7 +1562,7 @@ void look() {
 
     #[test]
     fn card_wrote_failure_does_not_poison_card_mask() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         // A dummy live resource (never mapped because `take()` rejects `HEAP_TILES + 1`).

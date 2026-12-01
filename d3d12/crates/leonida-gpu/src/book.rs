@@ -688,7 +688,7 @@ mod tests {
     /// live, and not after.
     #[test]
     fn a_pooled_texture_and_its_block_are_in_the_book() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         FORCED.store(true, Ordering::Relaxed);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

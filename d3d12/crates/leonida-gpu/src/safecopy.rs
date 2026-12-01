@@ -636,7 +636,7 @@ mod tests {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         assert!(on());
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         const N: usize = 128 << 20;
         let from = Pages::new(N);
         from.fill();

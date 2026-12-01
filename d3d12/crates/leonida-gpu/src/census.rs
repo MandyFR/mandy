@@ -470,7 +470,7 @@ mod tests {
     /// is counted, with the 64 KiB it takes, until the device destroys it.
     #[test]
     fn a_buffer_is_counted_while_the_device_holds_it() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         let Some(buffer) = host.uav_buffer(256) else { return };
         let (what, bytes) = counted(&buffer).expect("counted when made");
         assert_eq!(what, "card buffers");

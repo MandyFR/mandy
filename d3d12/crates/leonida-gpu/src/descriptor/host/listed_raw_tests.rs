@@ -293,7 +293,7 @@ fn sub_dword_views_null_twins_and_recycled_raw_cbv_clears_bias() {
         return;
     }
     const SIZE: u64 = 4096;
-    let Some(host) = host() else { return };
+    let Some(host) = crate::host::require_host() else { return };
     let mut heap = HostHeap::new(false, 4).expect("a host view heap");
     if heap.raw == 0 {
         // Portable hosts (1,000,000-descriptor cap) still have room inside this test's small heap

@@ -7041,7 +7041,7 @@ mod tests {
     /// 2D textures and arrays have a neutral stand-in, others a null view.
     #[test]
     fn a_texture_not_there_yet_has_a_neutral_stand_in() {
-        let Some(host) = host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         // SAFETY: plain heap creation and queries.
         unsafe {
             let heap: ID3D12DescriptorHeap = host
@@ -7216,7 +7216,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         const ELEMENTS: usize = 1 << 14;
         const BYTES: u64 = ELEMENTS as u64 * 8;
         const TITLES: u32 = 12; // R16G16B16A16_UINT
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU
         };
         let heap: ID3D12DescriptorHeap = {
@@ -7483,7 +7483,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     /// takes: the device, which such a view removes, stays.
     #[test]
     fn an_oversized_constant_buffer_view_leaves_the_device_alive() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU
         };
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -7511,7 +7511,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     /// A null 3D UAV made on the real device leaves it alive.
     #[test]
     fn null_3d_uav_is_accepted_by_the_device() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU
         };
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -7591,7 +7591,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     /// own.
     #[test]
     fn views_are_made_beside_the_heap_and_copied_in() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU here
         };
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -7700,7 +7700,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     /// brought up to date for it; another's is its buffer's.
     #[test]
     fn views_off_their_elements_get_a_copy_of_their_bytes() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU here
         };
         let memory = vec![0u64; 1 << 13];
@@ -8752,7 +8752,7 @@ mod bake_flip_tests {
     /// keeps the first record's key, so it does not show the new record.
     #[test]
     fn an_upload_cannot_publish_a_replacement_slot_record() {
-        let Some(host) = host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         let heap = HostHeap::new(false, 4).unwrap();
         let list = host.new_list().unwrap();
         let record = |address| {

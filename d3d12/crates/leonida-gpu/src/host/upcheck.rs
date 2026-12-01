@@ -857,7 +857,7 @@ mod tests {
     #[test]
     #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 and a process of its own"]
     fn a_result_caught_in_between_is_put_right() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let (title, start, shadow) = title(0x3333, false);
@@ -909,7 +909,7 @@ mod tests {
     #[test]
     #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 LEONIDA_UPCOPY_CHECK=1 and a process of its own"]
     fn the_check_finds_an_undeclared_write_undone() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         assert!(on(), "set LEONIDA_UPCOPY_CHECK=1");
@@ -1022,7 +1022,7 @@ mod tests {
     #[test]
     #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 LEONIDA_PICKED_WRITES=2 LEONIDA_PICKED_MB=1 and a process of its own"]
     fn writes_through_picked_views_come_back() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         assert!(crate::picked::lands(), "set LEONIDA_PICKED_WRITES=2");
@@ -1067,7 +1067,7 @@ mod tests {
     /// card is busy meanwhile, so all three are prepared before the first
     /// runs: each must read its own.
     fn each_reads_its_own(len: usize, resource: usize, carded: bool) {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let (title, start, shadow) = title_of(resource, true, len);
@@ -1153,7 +1153,7 @@ mod tests {
     /// between: every read sees what stands before it, and in the end title
     /// memory and the copies hold the last of everything.
     fn in_order(resource: usize, sizes: [usize; 3]) {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let buffers: Vec<_> = sizes.iter().enumerate().map(|(i, &n)| title_of(resource + i, i == 0, n)).collect();
@@ -1311,7 +1311,7 @@ mod tests {
     #[test]
     #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 and a process of its own"]
     fn copy_draw_copy_draw() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let (title, start, shadow) = title_of(0x9400, true, LEN);
@@ -1379,7 +1379,7 @@ mod tests {
     #[test]
     #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 and a process of its own"]
     fn declared_writes_beside_the_titles_own_stay() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         for view in [false, true] {

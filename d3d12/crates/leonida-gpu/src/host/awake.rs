@@ -232,7 +232,7 @@ mod tests {
     /// awake meanwhile; the thread ends when it is let go.
     #[test]
     fn mapped_card_memory_is_written_by_the_cpu_and_read_by_the_card() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let awake = start(&host.device, || true);

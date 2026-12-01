@@ -1512,7 +1512,7 @@ mod tests {
     /// not compiled again (a stream without a topology never loads).
     #[test]
     fn a_mesh_pipeline_loads_from_the_library() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU here
         };
         if !host.mesh_shaders() {
@@ -1608,7 +1608,7 @@ mod tests {
     /// `OMSetDepthBounds` (including across a command-list cut).
     #[test]
     fn depth_bounds_pipeline_loads_and_filters_draws() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         if !host.depth_bounds() {

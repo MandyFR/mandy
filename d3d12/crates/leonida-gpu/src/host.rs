@@ -1231,6 +1231,17 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// The host GPU, or a SKIP line and `None` when this machine has no D3D12
+/// device: a test that needs one then returns, and the run says it did.
+#[cfg(test)]
+pub(crate) fn require_host() -> Option<&'static Host> {
+    let host = host();
+    if host.is_none() {
+        eprintln!("SKIP: no D3D12 device");
+    }
+    host
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -5749,7 +5760,7 @@ mod late_tests {
     fn a_late_texture_readback_blocks_a_following_cpu_copy() {
         use super::{INFINITE, WHY_READ, WaitForSingleObject, blocked_by, host, read_backs};
 
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             eprintln!("no D3D12 device; texture readback dependency not tested");
             return;
         };
@@ -10533,7 +10544,7 @@ mod scratch_address_tests {
     /// chunk has a buffer to itself.
     #[test]
     fn a_lists_scratch_memory_is_at_its_buffers_address() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             eprintln!("no D3D12 device; scratch addresses not tested");
             return;
         };
@@ -10577,7 +10588,7 @@ mod read_back_pool_tests {
     /// when the list is reset is not kept.
     #[test]
     fn a_reset_lists_read_back_buffer_is_the_next_read_backs() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             eprintln!("no D3D12 device; the read-back buffers' table not tested");
             return;
         };
@@ -10642,7 +10653,7 @@ mod batch_scratch_tests {
     /// bytes, get a fill of their own.
     #[test]
     fn constant_buffers_with_the_same_bytes_share_one_fill_until_title_memory_is_written() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             eprintln!("no D3D12 device; constant buffer fills not tested");
             return;
         };
@@ -10701,7 +10712,7 @@ mod batch_scratch_tests {
     /// into it, closes and is reset again as any list.
     #[test]
     fn a_reset_takes_an_old_allocator_anew() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             eprintln!("no D3D12 device; the allocator trim not tested");
             return;
         };
@@ -10738,7 +10749,7 @@ mod batch_scratch_tests {
     #[test]
     fn a_reset_list_gives_its_batch_scratch_buffers_back() {
         use crate::indirect::batch::{JOBS, SLOT};
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             eprintln!("no D3D12 device; the table of batch scratch buffers not tested");
             return;
         };
@@ -15632,7 +15643,7 @@ mod gate_tests {
     #[test]
     #[ignore = "wants LEONIDA_LATE_WAIT=3 and a process of its own"]
     fn a_list_behind_the_gate_reads_what_was_done_before_it_opened() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         assert!(late(), "set LEONIDA_LATE_WAIT=3");

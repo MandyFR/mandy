@@ -1096,7 +1096,7 @@ mod tests {
     /// before; its staging piece begins as zeros.
     #[test]
     fn a_texture_gives_its_piece_back_when_it_goes() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 256,

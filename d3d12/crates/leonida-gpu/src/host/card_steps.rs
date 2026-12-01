@@ -1538,7 +1538,7 @@ mod tests {
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
     fn the_card_copies_what_is_recorded() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU
         };
         let (a, a_data) = host.shared_buffer(1 << 16).unwrap();
@@ -1644,7 +1644,7 @@ mod tests {
     /// piece, and a level that cannot be gathered between them and behind.
     #[test]
     fn the_card_gathers_what_is_recorded() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU
         };
         let Some(pass) = pass(host) else {
@@ -1729,7 +1729,7 @@ mod tests {
         // under a flight's writes: the flights that declared them are waited
         // for.
         let write_watch = if std::env::var_os("TEST_UNWATCHED").is_some() { 0 } else { 0x20_0000 };
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         assert!(relay_exact() && stage() == 2, "set LEONIDA_RELAY=2 LEONIDA_CARD_STEPS=2");

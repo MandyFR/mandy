@@ -7018,7 +7018,7 @@ mod batch_tests {
     /// shader is bound to behind the pass is not, and the next batch begins with nothing.
     #[test]
     fn what_shaders_may_write_is_kept_since_the_pass() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         let Ok(list) = host.new_list() else {
@@ -7257,7 +7257,7 @@ mod cache_tests {
     /// A host list that continues the title's (`replay`) has nothing set.
     #[test]
     fn a_new_host_list_after_a_cut_has_nothing_cached() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU
         };
         let list = host.new_list().expect("a host list");

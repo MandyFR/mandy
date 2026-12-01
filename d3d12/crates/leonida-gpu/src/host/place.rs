@@ -500,7 +500,7 @@ mod tests {
     #[test]
     #[ignore]
     fn small_buffers_cost() {
-        let Some(host) = super::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         const N: usize = 1000;

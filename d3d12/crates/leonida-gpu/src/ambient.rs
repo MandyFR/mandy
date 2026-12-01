@@ -863,7 +863,7 @@ mod tests {
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");

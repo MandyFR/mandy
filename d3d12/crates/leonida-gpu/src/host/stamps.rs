@@ -156,7 +156,7 @@ mod tests {
     /// PC's own counter.
     #[test]
     fn a_submissions_times_are_the_pcs() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         timeline_ready();

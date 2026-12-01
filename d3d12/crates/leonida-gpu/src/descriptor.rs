@@ -2524,7 +2524,7 @@ mod tests {
     #[test]
     fn a_fresh_table_holds_the_half_views_past_its_range_starts() {
         use leonida_shader::{ResourceType, RootType, UsedResource};
-        let Some(device) = crate::host::host() else {
+        let Some(device) = crate::host::require_host() else {
             return; // no host GPU
         };
         let list = device.new_list().expect("a host list");
@@ -2588,7 +2588,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_list_ahead_of_a_frame_is_for_a_heap_the_title_still_has() {
-        let Some(device) = crate::host::host() else {
+        let Some(device) = crate::host::require_host() else {
             return; // no host GPU
         };
         let desc = HeapDesc {

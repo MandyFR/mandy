@@ -4706,7 +4706,7 @@ mod tests {
     #[test]
     fn buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU here
         };
         let null = std::ptr::null();
@@ -4937,7 +4937,7 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Graphics::Direct3D12::*;
 
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         crate::texture::TEST_ALIAS_DIRECT.set(Some(direct));
@@ -5031,7 +5031,7 @@ mod tests {
     fn an_alias_source_is_held_after_the_title_releases_it() {
         use std::sync::atomic::Ordering::Relaxed;
 
-        let Some(_host) = crate::host::host() else {
+        let Some(_host) = crate::host::require_host() else {
             return;
         };
         let null = std::ptr::null();
@@ -5075,7 +5075,7 @@ mod tests {
     fn a_texture_made_where_nothing_lay_is_found_by_the_quick_way() {
         use std::sync::atomic::Ordering::Relaxed;
 
-        let Some(_host) = crate::host::host() else {
+        let Some(_host) = crate::host::require_host() else {
             return;
         };
         ALIAS_QUICK_TEST.set(Some(true));
@@ -5127,7 +5127,7 @@ mod tests {
     fn a_depth_texture_and_its_twin_copy_into_each_other() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU here
         };
         let null = std::ptr::null();
@@ -5296,7 +5296,7 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU here
         };
         let null = std::ptr::null();
@@ -5488,7 +5488,7 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
         use windows::core::s;
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return; // no host GPU here
         };
         let null = std::ptr::null();

@@ -3155,7 +3155,7 @@ mod prelude_upload_tests {
     fn a_list_recorded_before_a_change_reads_it_at_its_submission() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const COPY_SOURCE: u32 = 0x800;
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         if !prelude_upload() {
             return;
         }
@@ -3307,7 +3307,7 @@ mod prelude_upload_tests {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         if !prelude_upload() || !upload_guard() {
             return;
         }
@@ -3989,7 +3989,7 @@ mod allocation_costs {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn cold_texture_costs() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         let desc = [3u32, 0, 0, 0, 1024, 0, 1024, 0xb_0001, 98, 1, 0, 0x105, 0, 0];
         // SAFETY: 56 bytes in the description's layout.
         let desc = unsafe { desc.as_ptr().cast::<crate::resource::ResourceDesc>().read_unaligned() };
@@ -4046,7 +4046,7 @@ mod allocation_costs {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn allocation_costs() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::require_host() else { return };
         let device = &host.device;
         let not_zeroed = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
         const N: usize = 1000;
@@ -4366,7 +4366,7 @@ mod alias_cast_tests {
     /// host-texture allocations on the placed resource, matching the copy path bit-for-bit.
     #[test]
     fn castable_r9g9b9e5_views_sample_written_r32_uint_and_sint_without_copying() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         if !super::relaxed_format_casting(&host.device) {
@@ -4660,7 +4660,7 @@ mod alias_cast_tests {
     /// descriptor slot both refresh `HostHeap::mirror` and `HostHeap::make_listed` descriptors.
     #[test]
     fn cast_alias_switches_live_and_tracks_replaced_source_at_same_address() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         if !super::relaxed_format_casting(&host.device) {
@@ -4773,7 +4773,7 @@ mod alias_cast_tests {
     /// pass resumes zero-copy casting and reads the mip 1 result directly from `source`.
     #[test]
     fn same_dispatch_source_uav_and_aliased_srv_falls_back_to_copy_without_state_conflict() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         if !super::relaxed_format_casting(&host.device) {
@@ -4897,7 +4897,7 @@ mod alias_cast_tests {
     /// fails.
     #[test]
     fn state_tables_fresh_cache_tracks_mid_list_va_reuse_and_live_cast_flip() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         if !super::relaxed_format_casting(&host.device) {
@@ -5158,7 +5158,7 @@ mod alias_cast_tests {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn waterside_alias_cast_vs_copy_gpu_benchmark() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         if !super::relaxed_format_casting(&host.device) {
@@ -5455,7 +5455,7 @@ mod alias_cast_tests {
             }
         }
 
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         if !super::relaxed_format_casting(&host.device) {
@@ -5842,7 +5842,7 @@ mod alias_cast_tests {
             }
         }
 
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::require_host() else {
             return;
         };
         if !super::relaxed_format_casting(&host.device) {
