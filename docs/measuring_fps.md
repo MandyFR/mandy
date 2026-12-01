@@ -2,7 +2,7 @@
 
 How to find out whether a change or a switch moves the frame of the Rust D3D12 runtime (`d3d12/`), and how not to fool
 yourself. It is about method; the measurements are in [d3d12/docs/findings.md](../d3d12/docs/findings.md) and the list
-of switches in [d3d12/docs/switches.md](../d3d12/docs/switches.md).
+of switches that `python -I tools/d3d12_switches.py` makes ([d3d12/docs/switches.md](../d3d12/docs/switches.md)).
 
 ## 1. Look first
 
@@ -27,9 +27,9 @@ both sides are measured in one scene, at one cache temperature, beside the same 
   the phase only says whether that value counts, so give the value too, in the same `-More`: without
   `LEONIDA_GUARD_HOT=<ms>` or the hashes of `LEONIDA_SKIP_TRY_A` both sides are off and the A/B compares nothing with
   nothing. The same goes for another switch it needs (`LEONIDA_PORT_GUARD` for `LEONIDA_GUARD_HOT`). "See the code"
-  under *Kind* in [switches.md](../d3d12/docs/switches.md) is a sign to look there first.
+  under *Kind* in the list of `python -I tools/d3d12_switches.py --name NAME` is a sign to look there first.
 - Only switches the code reads that way follow it; for any
-  other name the phases are logged and nothing changes, so check the name in [switches.md](../d3d12/docs/switches.md)
+  other name the phases are logged and nothing changes, so check the name in the list of `python -I tools/d3d12_switches.py --name NAME`
   or the code before you believe a "no difference".
 - Not every switch may be turned in play: `findings.md` has one that ends the title (`LEONIDA_ASYNC_SUBMIT`).
 - Each phase ends with a line `A/B phase <n> bits <b> on [...]`: frames, mean, median, p90, draws a frame, the card's

@@ -6,11 +6,13 @@ Sources written by hand here; the last test runs on the repository's own. No bui
 """
 import contextlib
 import io
+import subprocess
 import os
 import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -170,6 +172,34 @@ class CommandTest(unittest.TestCase):
             self.assertNotIn(b"\r", data)
             # A moved folder must not turn the list into an empty one.
             self.assertGreater(data.count(b"| `LEONIDA_"), 300)
+
+
+class CommittedPageTest(unittest.TestCase):
+    def test_the_list_is_not_committed(self):
+        with open(os.path.join(ds.ROOT, "d3d12", "docs", "switches.md"), encoding="utf-8") as f:
+            self.assertNotIn("| `LEONIDA_", f.read())
+        ignored = subprocess.run(["git", "check-ignore", "-q", ds.PAGE], cwd=ds.ROOT)
+        self.assertEqual(ignored.returncode, 0)
+
+    def test_one_name(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ds.main(["--name", "leonida_ab"]), 0)
+            self.assertEqual(ds.main(["--name", "NO_SUCH_NAME_HERE"]), 1)
+        self.assertIn("| `LEONIDA_AB` |", out.getvalue())
+
+    def test_the_default_path(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            os.makedirs(os.path.join(tmp, "d3d12", "docs"))
+            with mock.patch.object(ds, "gather", return_value={}):
+                self.assertEqual(ds.main(["--root", tmp]), 0)
+            self.assertTrue(os.path.isfile(os.path.join(tmp, *ds.PAGE.split("/"))))
+
+    def test_the_default_page_is_current_once_made(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            page = os.path.join(tmp, "p.md")
+            self.assertEqual(ds.main(["--out", page]), 0)
+            self.assertEqual(ds.main(["--check", page]), 0)
 
 
 if __name__ == "__main__":

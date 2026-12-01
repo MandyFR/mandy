@@ -25,7 +25,7 @@ FILES = {
                      "  other(5);\nvoid later(int);\n",
     "scripts/p.ps1": "function Get-Thing {\n}\n",
     "docs/n.md": "# Title\n\n```sh\n# not a heading\n```\n\n## The heap reads rule\n\nwords about a heap and its reads\n",
-    "d3d12/docs/switches.md": "| Name | Words |\n|---|---|\n| `LEONIDA_HEAP` | see | reads a \\| b |\n",
+    "d3d12/src/sw.rs": '/// Whether heap reads stay in a batch.\nfn heap() -> bool { asked!("LEONIDA_HEAP") }\n',
     "blob.bin": "end_batch",
 }
 
@@ -78,7 +78,8 @@ class IndexTest(unittest.TestCase):
     def test_documentation_and_switches(self):
         self.assertEqual(self.ix.symbol("end_batch")[0][4], "Ends the batch early.")
         self.assertEqual(self.ix.symbol("Reader")[0][4], "Reads a heap.")
-        self.assertEqual(self.ix.symbol("LEONIDA_HEAP"), [("d3d12/docs/switches.md", 3, "switch", "LEONIDA_HEAP", "reads a \\| b")])
+        self.assertEqual([r[:3] + r[4:] for r in self.ix.symbol("LEONIDA_HEAP")],
+                         [("d3d12/src/sw.rs", 2, "switch", "Whether heap reads stay in a batch.")])
 
     def test_symbol_order_and_path(self):
         self.write("z.py", "def batch():\n    pass\n\n\ndef batch_end():\n    pass\n")

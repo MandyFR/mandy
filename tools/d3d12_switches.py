@@ -1,7 +1,10 @@
 """List the LEONIDA_* variables the D3D12 runtime (`d3d12/`) names, with what the code says of each.
 
-    python -I tools/d3d12_switches.py --out d3d12/docs/switches.md
-    python -I tools/d3d12_switches.py --check d3d12/docs/switches.md     # names missing from the page, or no longer read
+    python -I tools/d3d12_switches.py                                    # the page, in d3d12/docs/switches.generated.md
+    python -I tools/d3d12_switches.py --name LEONIDA_HEAP_READS          # what the page says of the names that hold this
+    python -I tools/d3d12_switches.py --check d3d12/docs/switches.generated.md   # is that page still current?
+
+The page is not committed: it changed with nearly every pull request, so nearly every pull request conflicted.
 
 The page is made from the sources alone: where a name is read, whether the code treats it as a switch, whether
 `LEONIDA_AB` can turn it while the title runs, and the sentence of the comment that names it. The sentences are the
@@ -28,6 +31,7 @@ AB_CALL = r"(?:toggled!|asked!|asked_for!|\bab::pick|\bab::bit|\bswitched)"
 PLACEHOLDERS = {"LEONIDA_X"}
 LAUNCHER = "d3d12/scripts/play-nvidia.ps1"
 FINDINGS = "d3d12/docs/findings.md"
+PAGE = "d3d12/docs/switches.generated.md"
 LONGEST = 220
 
 
@@ -231,8 +235,8 @@ def page(found):
     said = sum(1 for e in real.values() if e["said"])
     out = [
         "# The D3D12 runtime's `LEONIDA_*` variables", "",
-        "Made by `python -I tools/d3d12_switches.py --out d3d12/docs/switches.md` from the sources of `d3d12/`; do not",
-        "edit it by hand. No CI job keeps it up to date: run the command again, or `--check`, when you need it current.",
+        "Made by `python -I tools/d3d12_switches.py` from the sources of `d3d12/`; do not edit it by hand and do not commit",
+        "it. Run the command again, or `--check`, when you need it current.",
         "It says which names exist and what the code's own comments say of them. It is **not** a list of recommended",
         "settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,",
         "and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.", "",
@@ -288,8 +292,9 @@ def gather(root):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="List the LEONIDA_* variables the D3D12 runtime names.")
     ap.add_argument("--root", default=ROOT, help="the repository (default: the one this script is in)")
-    what = ap.add_mutually_exclusive_group(required=True)
-    what.add_argument("--out", help="write the page here")
+    what = ap.add_mutually_exclusive_group()
+    what.add_argument("--out", help=f"write the page here (default: {PAGE})")
+    what.add_argument("--name", help="print what the page says of the names that hold this text, and write nothing")
     what.add_argument("--check", help="compare the names of this page with the sources; exit 1 when they differ")
     args = ap.parse_args(argv)
     try:
@@ -297,6 +302,11 @@ def main(argv=None):
     except (OSError, subprocess.CalledProcessError) as error:
         print(f"d3d12_switches.py: cannot list the sources: {error}", file=sys.stderr)
         return 2
+    if args.name is not None:
+        lines = [x for x in page(found).split("\n") if x.startswith("| `LEONIDA_")
+                 and args.name.upper() in x.split("`")[1]]
+        print("\n".join(lines) if lines else "no such name")
+        return 0 if lines else 1
     if args.check:
         try:
             with open(args.check, encoding="utf-8") as f:
@@ -309,13 +319,14 @@ def main(argv=None):
         for name in gone:
             print(f"no longer in the sources: {name}")
         return 1 if missing or gone else 0
+    out = args.out or os.path.join(args.root, *PAGE.split("/"))
     try:
-        with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+        with open(out, "w", encoding="utf-8", newline="\n") as f:
             f.write(page(found))
     except OSError as error:
         print(f"d3d12_switches.py: {error}", file=sys.stderr)
         return 2
-    print(f"{len(found)} names written to {args.out}")
+    print(f"{len(found)} names written to {out}")
     return 0
 
 

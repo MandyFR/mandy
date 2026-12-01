@@ -84,7 +84,7 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
 - Count over the whole corpus, not a sample: a rule that holds for 400 shaders can fail on the other 26 000.
 - Frame rates of the D3D12 runtime (`d3d12/`): search [d3d12/docs/findings.md](d3d12/docs/findings.md) for the switch
   or function before measuring it, and measure as [docs/measuring_fps.md](docs/measuring_fps.md) says (a switch by
-  turns inside one run). The variables are listed in [d3d12/docs/switches.md](d3d12/docs/switches.md).
+  turns inside one run). The variables: `python -I tools/d3d12_switches.py --name NAME`.
 - Show the test **fails without the fix**, not just that it passes with it. Run the new case on `main`, or revert
   only the source the change touches and run again (for D3D12 Rust crates and Python `tests/`,
   `python -I scripts/red_green.py <PR | ref>` automates this). Say which you did.
