@@ -21,11 +21,12 @@
 //!   condition was made of (both terms of an `and` that held, the opposite
 //!   comparison). The lowering branches on a lane's condition and then
 //!   guards each instruction behind the branch with the same condition.
-//! - [`LOADS`]: within a block, a read of the same place as an earlier read
-//!   gives that one's result while no store, atomic, barrier or other call
-//!   with an effect stands between them (another thread's unsynchronised
-//!   store may fall between any two reads or before both: the title's code
-//!   cannot tell which).
+//! - [`LOADS`]: a read of the same place as an earlier dominating read gives
+//!   that one's result while no store, atomic, barrier or other call with an
+//!   effect can occur between them (including across blocks along the
+//!   dominator tree when no path from the immediate dominator writes; wave
+//!   and quad operations stay block-local because active lanes can change
+//!   across branches).
 //!
 //! - [`GUARDS`]: a value kept for the lanes a guard leaves out (`select(g, new, old)`,
 //!   what a console instruction under EXEC writes) that is read only where `g` holds, or by
@@ -40,6 +41,8 @@
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
+
+use crate::fxhash::FxHashMap;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -146,8 +149,8 @@ fn opposite(p: u8) -> u8 {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: FxHashMap<V, bool>,
+    compares: FxHashMap<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -247,7 +250,11 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = false;
+                if passes & REUSE != 0 {
+                    changed |= self.hoist_handles();
+                }
+                changed |= self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -769,6 +776,121 @@ impl Module {
         })
     }
 
+    /// Hoists uniform `dx.op.createHandleFromHeap` calls (and their `annotateHandle`
+    /// plus pure, non-trapping index/clamp operands such as `cbufferLoadLegacy` + add)
+    /// to the earliest dominating block where all operands are defined, so `REUSE`
+    /// collapses identical descriptors created in sibling branches or loops to one.
+    fn hoist_handles(&mut self) -> bool {
+        if self.blocks.len() <= 1 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let mut depth = vec![0usize; self.blocks.len()];
+        let mut dfs = vec![0usize];
+        while let Some(b) = dfs.pop() {
+            for &c in &tree.children[b] {
+                depth[c] = depth[b] + 1;
+                dfs.push(c);
+            }
+        }
+        let mut def_block: Vec<Option<usize>> = vec![None; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = Some(b);
+            }
+        }
+        let is_false = |v: V| matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Int(0)));
+        let mut eligible = vec![false; self.insts.len()];
+        let mut work = Vec::new();
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    && args.len() >= 4
+                    && is_false(args[3])
+                {
+                    eligible[i as usize] = true;
+                    work.push(i);
+                }
+            }
+        }
+        if work.is_empty() {
+            return false;
+        }
+        // Mark `annotateHandle` wrapping an eligible uniform heap handle.
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.annotateHandle"
+                    && let Some(&V::Inst(h)) = args.get(1)
+                    && eligible[h as usize]
+                {
+                    eligible[i as usize] = true;
+                }
+            }
+        }
+        // Walk backward from eligible handles to include pure, non-trapping index/clamp operands.
+        while let Some(i) = work.pop() {
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                let V::Inst(op) = v else { return };
+                if eligible[op as usize] || def_block[op as usize].is_none() {
+                    return;
+                }
+                let hoistable = match &self.insts[op as usize].op {
+                    Op::Bin(bin, _, _) => !matches!(bin, Bin::UDiv | Bin::SDiv | Bin::URem),
+                    Op::Cast(..) | Op::Extract(..) => true,
+                    Op::Call(f, _) => {
+                        let name = &self.funcs[*f as usize].name;
+                        name.starts_with("dx.op.cbufferLoadLegacy")
+                            || name == "dx.op.binary.i32"
+                            || name == "dx.op.createHandleFromBinding"
+                            || name.starts_with("dx.op.createHandleForLib")
+                    }
+                    _ => false,
+                };
+                if hoistable {
+                    eligible[op as usize] = true;
+                    work.push(op);
+                }
+            });
+        }
+        // Move eligible instructions in RPO order to the deepest dominating operand block.
+        let mut moved = false;
+        for &b in &tree.order {
+            if b == 0 {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len());
+            for i in body {
+                if !eligible[i as usize] {
+                    kept.push(i);
+                    continue;
+                }
+                let mut target = 0usize;
+                let mut ok = true;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(op) = v {
+                        match def_block[op as usize] {
+                            Some(ob) if depth[ob] > depth[target] => target = ob,
+                            Some(_) => {}
+                            None => ok = false,
+                        }
+                    }
+                });
+                if ok && target != b && depth[target] < depth[b] {
+                    self.blocks[target].body.push(i);
+                    def_block[i as usize] = Some(target);
+                    moved = true;
+                } else {
+                    kept.push(i);
+                }
+            }
+            self.blocks[b].body = kept;
+        }
+        moved
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
@@ -815,22 +937,72 @@ impl Module {
                 }
             }
         }
+        // Precompute per-block write presence and immediate dominators so `LOADS`
+        // can reuse dominating `Effect::Reads` across blocks whenever no path
+        // from the immediate dominator can execute an `Effect::Writes`.
+        let (has_write, idom) = if passes & LOADS != 0 {
+            let has_write: Vec<bool> = self
+                .blocks
+                .iter()
+                .map(|blk| {
+                    blk.body
+                        .iter()
+                        .any(|&i| self.class(&effects, i) == Effect::Writes)
+                })
+                .collect();
+            let mut idom = vec![None; self.blocks.len()];
+            for (p, children) in tree.children.iter().enumerate() {
+                for &c in children {
+                    idom[c] = Some(p);
+                }
+            }
+            (has_write, idom)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let path_has_write = |b: usize, dom: usize| -> bool {
+            if tree.preds[b].as_slice() == [dom] {
+                return false;
+            }
+            let mut visited = vec![false; has_write.len()];
+            let mut stack = Vec::new();
+            for &p in &tree.preds[b] {
+                if p != dom && !visited[p] {
+                    visited[p] = true;
+                    stack.push(p);
+                }
+            }
+            while let Some(u) = stack.pop() {
+                if has_write[u] {
+                    return true;
+                }
+                for &p in &tree.preds[u] {
+                    if p != dom && !visited[p] {
+                        visited[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            false
+        };
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
-        // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut known: FxHashMap<Key, V> = FxHashMap::default();
+        // Dominating memory reads still valid (no `Effect::Writes` since).
+        let mut dom_reads: FxHashMap<Key, V> = FxHashMap::default();
+        // Wave/quad operations in the current block (active lanes stay fixed within a block).
+        let mut lane_reads: FxHashMap<Key, V> = FxHashMap::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<Key>, Learned, Vec<Key>, Option<FxHashMap<Key, V>>),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
+                Step::Leave(keys, learned, added_reads, saved_reads) => {
                     for k in keys {
                         known.remove(&k);
                     }
@@ -840,10 +1012,19 @@ impl Module {
                     for k in learned.compares {
                         facts.compares.remove(&k);
                     }
+                    if let Some(prev) = saved_reads {
+                        dom_reads = prev;
+                    } else {
+                        for k in added_reads {
+                            dom_reads.remove(&k);
+                        }
+                    }
                     continue;
                 }
             };
             let mut added = Vec::new();
+            let mut added_reads = Vec::new();
+            let mut saved_reads = None;
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -859,10 +1040,16 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
-            read.clear();
+            lane_reads.clear();
+            if passes & LOADS != 0
+                && b != 0
+                && idom[b].is_none_or(|dom| path_has_write(b, dom))
+            {
+                saved_reads = Some(std::mem::take(&mut dom_reads));
+            }
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -926,21 +1113,46 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
-                // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
+                // Reads of memory (valid across blocks along the dominator tree
+                // while no `Effect::Writes` intervenes), and wave operations
+                // (block-local: the same lanes run the whole block).
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                    match class {
+                        Effect::Reads => {
+                            if let Some(&first) = dom_reads.get(&key) {
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
+                            }
+                            if saved_reads.is_none() {
+                                added_reads.push(key.clone());
+                            }
+                            dom_reads.insert(key, V::Inst(i));
+                        }
+                        Effect::Lanes => {
+                            if let Some(&first) = lane_reads.get(&key) {
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
+                            }
+                            lane_reads.insert(key, V::Inst(i));
+                        }
+                        _ => {}
                     }
-                    read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
-                    read.clear();
+                    lane_reads.clear();
+                    if saved_reads.is_none() {
+                        for k in added_reads.drain(..) {
+                            dom_reads.remove(&k);
+                        }
+                        saved_reads = Some(std::mem::take(&mut dom_reads));
+                    } else {
+                        dom_reads.clear();
+                    }
                 }
                 kept.push(i);
             }
@@ -949,7 +1161,7 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(added, learned, added_reads, saved_reads));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1220,7 +1432,7 @@ impl Module {
                     body.push(i);
                     continue;
                 };
-                let mut value = |m: &mut Module, body: &mut Vec<u32>, t: &Cond| -> V {
+                let value = |m: &mut Module, body: &mut Vec<u32>, t: &Cond| -> V {
                     t.existing.unwrap_or_else(|| {
                         let x = m.insts.len() as u32;
                         m.insts.push(Inst { ty: i1, op: Op::Bin(Bin::Xor, t.base, yes) });
@@ -1680,7 +1892,7 @@ mod tests {
             ..
         } = kit();
         let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
-        let mut cond = |m: &mut Module, k: V| {
+        let cond = |m: &mut Module, k: V| {
             let v = m.call(b, reads, vec![k, k]);
             m.cmp(b, pred::NE, v, zero)
         };
@@ -2619,6 +2831,180 @@ mod tests {
         }
         g.k.m.terminate(g.cur, Term::Ret);
         g.k.m
+    }
+
+    #[test]
+    fn uniform_heap_handles_hoist_out_of_branches_and_deduplicate() {
+        let Diamond {
+            k: Kit { mut m, b: entry, writes, .. },
+            then,
+            other,
+            join,
+            ..
+        } = diamond();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let cfty = m.func_ty(i32t, vec![i32t, i32t]);
+        let cb = m.function("dx.op.cbufferLoadLegacy.i32", cfty, Some(Attr::ReadOnly), false);
+        let hfty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", hfty, Some(Attr::ReadNone), false);
+        let afty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let ann = m.function("dx.op.annotateHandle", afty, Some(Attr::ReadNone), false);
+        let (op_heap, op_ann, op_cb) = (m.i32(218), m.i32(216), m.i32(59));
+        let (slot, off, props) = (m.i32(0), m.i32(4), m.i32(1));
+        let (no, yes) = (m.bool(false), m.bool(true));
+
+        // Both branches independently compute `cb(0) + 4` -> uniform `createHandleFromHeap` -> `annotateHandle`.
+        let r1 = m.call(then, cb, vec![op_cb, slot]);
+        let idx1 = m.bin(then, Bin::Add, r1, off);
+        let h1 = m.call(then, heap, vec![op_heap, idx1, no, no]);
+        let a1 = m.call(then, ann, vec![op_ann, h1, props]);
+        m.call(then, writes, vec![a1, off]);
+
+        let r2 = m.call(other, cb, vec![op_cb, slot]);
+        let idx2 = m.bin(other, Bin::Add, r2, off);
+        let h2 = m.call(other, heap, vec![op_heap, idx2, no, no]);
+        let a2 = m.call(other, ann, vec![op_ann, h2, props]);
+        m.call(other, writes, vec![a2, off]);
+
+        // A nonuniform handle in `then` must NOT be hoisted to `entry`.
+        let h_nu = m.call(then, heap, vec![op_heap, idx1, no, yes]);
+        m.call(then, writes, vec![h_nu, off]);
+        let _ = join;
+
+        m.optimise(REUSE | DEAD);
+        let then_stores = super::tests::stores(&m, then);
+        let other_stores = super::tests::stores(&m, other);
+        assert_eq!(
+            then_stores[0][0], other_stores[0][0],
+            "uniform heap handles in sibling branches should hoist to entry and collapse to one"
+        );
+        let V::Inst(a_id) = then_stores[0][0] else { panic!() };
+        assert!(
+            m.blocks[entry].body.contains(&a_id),
+            "hoisted annotateHandle should live in entry"
+        );
+        let V::Inst(nu_id) = then_stores[1][0] else { panic!() };
+        assert!(
+            m.blocks[then].body.contains(&nu_id),
+            "nonuniform createHandleFromHeap must remain in its branch"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn cross_block_reads_reuse_dominating_load_without_writes() {
+        let Diamond {
+            k: Kit { mut m, b: entry, reads, writes, .. },
+            then,
+            other,
+            join,
+            ..
+        } = diamond();
+        let seven = m.i32(7);
+        let i32t = m.int(32);
+        let top = m.call(entry, reads, vec![seven, seven]);
+        let in_then = m.call(then, reads, vec![seven, seven]);
+        let in_other = m.call(other, reads, vec![seven, seven]);
+        let joined = m.phi(join, i32t);
+        m.set_phi(joined, vec![(in_then, then), (in_other, other)]);
+        let in_join = m.call(join, reads, vec![seven, seven]);
+        let sum = m.bin(join, Bin::Add, joined, in_join);
+        m.call(join, writes, vec![sum, top]);
+        m.optimise(LOADS | DEAD);
+        let stores = super::tests::stores(&m, join);
+        assert_eq!(stores.len(), 1);
+        let V::Inst(sum_id) = stores[0][0] else { panic!() };
+        assert!(
+            matches!(m.insts[sum_id as usize].op, Op::Bin(Bin::Add, _, z) if z == top),
+            "join should reuse entry's dominating read when neither branch writes"
+        );
+        assert!(
+            m.blocks[then].body.is_empty() && m.blocks[other].body.is_empty(),
+            "redundant reads in both branches should be eliminated"
+        );
+        assert_eq!(
+            m.blocks[join].body.len(),
+            2,
+            "join should keep only sum and the store (redundant read eliminated)"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn cross_block_reads_invalidated_when_branch_writes() {
+        let Diamond {
+            k: Kit { mut m, b: entry, reads, writes, .. },
+            then,
+            other,
+            join,
+            ..
+        } = diamond();
+        let seven = m.i32(7);
+        let top = m.call(entry, reads, vec![seven, seven]);
+        // `then` writes, so a read after the write in `then` and any read in `join` must stay fresh.
+        m.call(then, writes, vec![top, seven]);
+        let after_write = m.call(then, reads, vec![seven, seven]);
+        m.call(then, writes, vec![after_write, seven]);
+        // `other` is a sibling of `then` and has no write before its read: it can still reuse `top`.
+        let in_other = m.call(other, reads, vec![seven, seven]);
+        m.call(other, writes, vec![in_other, seven]);
+        // `join` is reachable from `then` (which wrote), so it must NOT reuse `top`.
+        let in_join = m.call(join, reads, vec![seven, seven]);
+        m.call(join, writes, vec![in_join, seven]);
+        m.optimise(LOADS | DEAD);
+        assert_eq!(super::tests::stores(&m, then)[1][0], after_write);
+        assert_eq!(super::tests::stores(&m, other)[0][0], top, "sibling branch without prior write reuses entry read");
+        assert_eq!(super::tests::stores(&m, join)[0][0], in_join, "merge after writing branch must not reuse entry read");
+        m.write();
+    }
+
+    #[test]
+    fn cross_block_reads_in_loop_respect_backedge_writes() {
+        // Loop WITH a write in the latch: header must NOT reuse preheader read.
+        let Kit { mut m, b: entry, reads, writes, .. } = kit();
+        let header = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let one = m.i32(1);
+        let pre = m.call(entry, reads, vec![one, one]);
+        m.terminate(entry, Term::Br(header));
+        let in_header = m.call(header, reads, vec![one, one]);
+        let cond = m.cmp(header, pred::NE, in_header, one);
+        m.terminate(header, Term::CondBr(cond, latch, exit));
+        m.call(latch, writes, vec![in_header, pre]);
+        m.terminate(latch, Term::Br(header));
+        m.call(exit, writes, vec![in_header, pre]);
+        m.terminate(exit, Term::Ret);
+        m.optimise(LOADS | DEAD);
+        assert_eq!(
+            super::tests::stores(&m, exit)[0][0],
+            in_header,
+            "loop header must re-read when backedge writes"
+        );
+        m.write();
+
+        // Loop WITHOUT any write: header reuses preheader read.
+        let Kit { mut m, b: entry, reads, writes, .. } = kit();
+        let header = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let one = m.i32(1);
+        let pre = m.call(entry, reads, vec![one, one]);
+        m.terminate(entry, Term::Br(header));
+        let in_header = m.call(header, reads, vec![one, one]);
+        let cond = m.cmp(header, pred::NE, in_header, one);
+        m.terminate(header, Term::CondBr(cond, latch, exit));
+        m.terminate(latch, Term::Br(header));
+        m.call(exit, writes, vec![in_header, pre]);
+        m.terminate(exit, Term::Ret);
+        m.optimise(LOADS | DEAD);
+        assert_eq!(
+            super::tests::stores(&m, exit)[0][0],
+            pre,
+            "write-free loop header should reuse preheader read"
+        );
+        m.write();
     }
 
     #[test]
