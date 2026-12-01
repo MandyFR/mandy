@@ -1307,6 +1307,9 @@ fn create() -> windows::core::Result<Host> {
             );
             tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LEONIDA_D3D12_BACKGROUND=0)");
         }
+        // The driver's background work while the title runs: switched off,
+        // or its threads at the idle priority, as asked ([`crate::driver_background`]).
+        crate::driver_background::start();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
