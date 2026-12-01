@@ -67,6 +67,13 @@ A change of code, or a switch that cannot be turned in play, needs separate runs
   reads the runs in that order (logs, or the game gate's run folders with their `summary.json`): one value a run (its
   world median frame time), neighbouring pairs, the effect with its standard error and 95 % interval from at least
   4 balanced pairs, and "B faster" or "B slower" only when the interval leaves 0 out and all pairs but one agree.
+- `scripts/game-abba.ps1` does all of it in game: the gate runs in that order, for one exe with two settings
+  (`-Data`, `-MoreA`, `-MoreB`) or two builds (`-CheckoutA`, `-DataA`, `-CheckoutB`, `-DataB`: a data folder each, their
+  caches differ), then `abba` into `<Out>\comparison.txt`. It leaves out a measured run whose gate failed, whose
+  pipeline cache was not warm before the measured window, whose exe is not its arm's, or whose `-MoreA`/`-MoreB`
+  settings do not show in the runtime's settings line, and runs that slot again (`-Retry`, 1). `-DryRun` prints the
+  plan and the gate commands. Set both arms' switch explicitly (`LEONIDA_X=0` against `LEONIDA_X=1`): only what an
+  arm sets is checked. At 4 pairs and 300 s in the world it is 11 or 12 runs, about an hour.
 
 ## 4. Which number means what
 

@@ -106,6 +106,47 @@ class Runs(unittest.TestCase):
         self.assertAlmostEqual(ab.run_value(self.gate("ok", 25.0))[0], 40.0)
         self.assertEqual(ab.run_value(self.gate("bad", 25.0, "FAIL"))[2], "gate FAIL")
 
+    def summary_run(self, name, result="PASS", warm=80.0, exe="1" * 16, settings=None):
+        """A gate run folder with its world at 80 s."""
+        d = os.path.join(self.dir, name)
+        os.makedirs(d)
+        with open(os.path.join(d, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump({"run": {"exe_sha16": exe}, "verdict": {"result": result}, "settings": settings or {},
+                       "times": {"world_at_s": 80.0, "warm_at_s": warm}, "fps": {"median": 25.0}}, f)
+        return d
+
+    def test_check_keeps_a_good_run_and_gives_its_exe(self):
+        d = self.summary_run("ok", settings={"LEONIDA_X": "1", "LEONIDA_P": "<hidden, 9 chars>"})
+        self.assertEqual(ab.check_run(d, exe="1" * 16, settings=("LEONIDA_X=1", "LEONIDA_P=F:\\x")), (None, "1" * 16))
+
+    def test_check_leaves_out_what_does_not_measure_the_arm(self):
+        why = {
+            "gate FAIL": ab.check_run(self.summary_run("fail", result="FAIL")),
+            "the pipeline cache was never warm": ab.check_run(self.summary_run("cold", warm=None)),
+            "pipelines were made in the measured window": ab.check_run(self.summary_run("late", warm=150.0)),
+            "another exe than its arm's first run": ab.check_run(self.summary_run("exe", exe="2" * 16), exe="1" * 16),
+            "LEONIDA_X shows another value": ab.check_run(self.summary_run("off", settings={"LEONIDA_X": "0"}),
+                                                          settings=("LEONIDA_X=1",)),
+            "LEONIDA_X is not in the settings line": ab.check_run(self.summary_run("gone", settings={"LEONIDA_Y": "1"}),
+                                                                  settings=("LEONIDA_X=1",)),
+        }
+        for expected, (got, _exe) in why.items():
+            self.assertEqual(got, expected)
+        # A runtime without the settings line: nothing to check the setting against.
+        self.assertIsNone(ab.check_run(self.summary_run("old"), settings=("LEONIDA_X=1",))[0])
+
+    def test_check_prints_json(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(ab.main(["check", self.summary_run("cli", warm=None), "--exe", "1" * 16]), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"excluded": "the pipeline cache was never warm", "exe": "1" * 16})
+
+    def test_a_run_the_runner_left_out_is_left_out(self):
+        d = self.gate("excluded", 25.0)
+        with open(os.path.join(d, ab.EXCLUDED), "w", encoding="utf-8") as f:
+            f.write("the pipeline cache was never warm\n")
+        self.assertEqual(ab.run_value(d), (None, None, "excluded: the pipeline cache was never warm"))
+
     def test_a_log_gives_the_median_of_its_world_lines(self):
         menus = self.log("menus.log", [60.0] * 5, 13)
         world = self.log("world.log", [20.0, 25.0, 25.0], 4000)

@@ -3,6 +3,7 @@
     python -I tools/d3d12_ab_compare.py abba A:<run> B:<run> B:<run> A:<run> ... [--json]
     python -I tools/d3d12_ab_compare.py phases <log> [--keep-draw-jumps] [--json]
     python -I tools/d3d12_ab_compare.py plan --pairs 4 [--switch] [--json]
+    python -I tools/d3d12_ab_compare.py check <run> [--exe <sha16>] [--setting NAME=VALUE ...]
 
 `abba` compares separate runs given in the order they were run (docs/measuring_fps.md, section 3). A run is a
 folder of the game gate (its summary.json: the median of the presents' frame times in the world, and a run
@@ -25,6 +26,11 @@ pair whose draws a frame differ by more than a tenth is a change of scene, not o
 
 `plan` prints a balanced order: warm-up runs, a discarded run of the first measured side, then ABBA pairs.
 
+`check` tells scripts/game-abba.ps1 whether a gate run counts, as JSON: its gate passed, the pipeline cache was
+warm before the measured window (60 s in the world), the exe is its arm's (--exe), and each --setting shows in the
+runtime's settings line when the run has one (a value it hid counts as shown). A run folder with an
+ab-excluded.txt (written by the runner) is left out of `abba`, its first line being why.
+
 Standard library only; reads files, never runs them; prints no log line, path or argument text.
 """
 
@@ -45,6 +51,10 @@ import d3d12_run_fps  # noqa: E402  (the frame line reader)
 T95 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131,
        2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042]
 WORLD_DRAWS = 1000
+# The gate's measured window starts 60 s into the world (tools/game_gate.py AFTER_WORLD_S).
+AFTER_WORLD_S = 60.0
+# Written by scripts/game-abba.ps1 in a run folder it leaves out.
+EXCLUDED = "ab-excluded.txt"
 PHASE = re.compile(r"A/B phase (\d+) bits (\d+) on \[[^\]]*\]: (\d+) frames, mean ([\d.]+) ms, median ([\d.]+), "
                    r"p90 ([\d.]+), ([\d.]+) draws a frame")
 COUNTERS = re.compile(r"A/B counters phase (\d+) bits (\d+): (.*)$")
@@ -113,6 +123,9 @@ def trend_fit(runs):
 def run_value(path):
     """(frame ms, draws a frame, why left out or None) of one run."""
     summary = os.path.join(path, "summary.json") if os.path.isdir(path) else None
+    if summary and os.path.exists(os.path.join(path, EXCLUDED)):
+        with open(os.path.join(path, EXCLUDED), encoding="utf-8") as f:
+            return None, None, "excluded: " + (f.readline().strip() or "no reason given")
     if summary:
         if not os.path.exists(summary):
             return None, None, "no summary"
@@ -222,6 +235,36 @@ def phase_effects(phases, keep_jumps=False):
     return {"switches": out}
 
 
+def check_run(path, exe=None, settings=()):
+    """(why a gate run is left out or None, its exe hash), for scripts/game-abba.ps1."""
+    summary = os.path.join(path, "summary.json")
+    if not os.path.exists(summary):
+        return "no summary", None
+    with open(summary, encoding="utf-8") as f:
+        s = json.load(f)
+    run_exe = (s.get("run") or {}).get("exe_sha16")
+    result = (s.get("verdict") or {}).get("result")
+    if result != "PASS":
+        return f"gate {result or 'unknown'}", run_exe
+    times = s.get("times") or {}
+    world, warm = times.get("world_at_s"), times.get("warm_at_s")
+    if warm is None:
+        return "the pipeline cache was never warm", run_exe
+    if world is not None and warm > world + AFTER_WORLD_S:
+        return "pipelines were made in the measured window", run_exe
+    if exe and run_exe != exe:
+        return "another exe than its arm's first run", run_exe
+    shown = s.get("settings") or {}
+    for item in settings if shown else ():
+        name, _, value = item.partition("=")
+        got = shown.get(name)
+        if got is None:
+            return f"{name} is not in the settings line", run_exe
+        if not got.startswith("<hidden") and got != value:
+            return f"{name} shows another value", run_exe
+    return None, run_exe
+
+
 def plan(pairs, switch):
     warm = ["warm-up A", "warm-up B"]
     discard = ["discarded A"] if switch else ["discarded B", "discarded A"]
@@ -277,7 +320,18 @@ def main(argv=None):
     p.add_argument("--pairs", type=int, default=4)
     p.add_argument("--switch", action="store_true")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("check")
+    p.add_argument("run")
+    p.add_argument("--exe")
+    p.add_argument("--setting", action="append", default=[])
     args = parser.parse_args(argv)
+    if args.command == "check":
+        if not os.path.isdir(args.run):
+            print("the run given is not a folder", file=sys.stderr)
+            return 2
+        why, run_exe = check_run(args.run, args.exe, args.setting)
+        print(json.dumps({"excluded": why, "exe": run_exe}))
+        return 0
     if args.command == "abba":
         items = []
         for item in args.runs:
