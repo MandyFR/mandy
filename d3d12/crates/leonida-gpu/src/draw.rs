@@ -856,12 +856,15 @@ fn batch_stale(mode: u8, wrote: bool, in_list: impl FnOnce() -> bool, since: imp
 /// stores does so otherwise than through a buffer view
 /// (`crate::pipeline::Translated::stores_past_views`) or picks its views from the heap by a
 /// number it computes (what it writes through one of those is declared nowhere:
-/// [`State::heap_buffers`]), and every store of every stage goes through a table entry or root
-/// view that the bind declares (`crate::pipeline::stores_bound`: not a view picked per lane, at
-/// an offset the program computes or past the first of a range; no until a thread of its own
-/// has looked). `builder`: it is the structure builder's, whose stores are not declared while it
-/// is quarantined.
+/// [`State::heap_buffers`]; with [`batch_heap_reads`] a stage that only reads through them is
+/// let through, as `stores_bound` says no of one that stores through them), and every store of
+/// every stage goes through a table entry or root view that the bind declares
+/// (`crate::pipeline::stores_bound`: not a view picked from the heap or per lane, at an offset
+/// the program computes or past the first of a range; no until a thread of its own has looked).
+/// `builder`: it is the structure builder's, whose stores are not declared while it is
+/// quarantined.
 fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
+    let heap_reads = batch_heap_reads();
     !builder
         && p.stages.iter().all(|stage| {
             let t = stage.translated();
@@ -869,6 +872,7 @@ fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
                 t.stores,
                 t.stores_past_views,
                 t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES),
+                heap_reads,
                 || crate::pipeline::stores_bound(&stage.shader, t),
             )
         })
@@ -879,11 +883,32 @@ fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
 /// not), picks no view from the heap (`heap`: it has the root SRV
 /// [`leonida_shader::emit::SLOT_STRIDES`]), and all it stores goes through views bound to it
 /// (`bound`, asked last: [`crate::pipeline::stores_bound`] starts a thread the first time).
-fn stage_declared(stores: bool, past_views: bool, heap: bool, bound: impl FnOnce() -> bool) -> bool {
-    !stores || (!(past_views || heap) && bound())
+fn stage_declared(stores: bool, past_views: bool, heap: bool, heap_reads: bool, bound: impl FnOnce() -> bool) -> bool {
+    !stores || (!past_views && (heap_reads || !heap) && bound())
 }
 
-/// Why [`stores_declared`] says no of a pipeline, as the frame-rate line counts the batches that
+/// `LEONIDA_BATCH_HEAP_READS=1` (`LEONIDA_AB` can turn it on and off while the title runs): with
+/// `LEONIDA_INDIRECT_BATCH=4`, a stage that picks views from the heap no longer ends the open
+/// batch for that alone ([`stage_declared`]): whether all it stores goes through views bound to
+/// it decides, as for any other stage (`crate::pipeline::stores_bound`).
+///
+/// The translator gives a program the root SRV [`leonida_shader::emit::SLOT_STRIDES`] for any
+/// buffer access through a view it picks from the heap, reads included, and `stores_bound`
+/// already says no of a program that stores through such a view or through a table at an offset
+/// it computes: the batch still ends for those, whose writes are declared nowhere. A program that
+/// only reads through views of the heap writes nothing through them.
+///
+/// Measured on an RTX 3090 (NVIDIA 621.40) in the world with `LEONIDA_INDIRECT_BATCH=4`, the
+/// setting of `scripts/play-nvidia.ps1`: some 600 clamp passes a frame, about 2.3 ms of the card's time, the
+/// costliest entry of a GPU timing run; about 509 batches a frame (85 % of the ends) ended by a
+/// program whose stores are not all declared. The 13 programs the per-program list named (80 of
+/// those ends) all picked views from the heap, and none of them was among the shaders
+/// `crate::picked` found storing through such views. Off by default until an A/B measures it.
+fn batch_heap_reads() -> bool {
+    crate::asked!("LEONIDA_BATCH_HEAP_READS")
+}
+
+/// Why [`stores_declared`] says no of a pipeline, as the frame-rate line counts the batches it
 /// ends ([`undeclared_kind`], [`batch_why_line`]).
 #[cfg(any(test, feature = "diagnostics"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -969,12 +994,12 @@ struct StoringStage {
 /// ([`stores_declared`]), from its stages that store, in order: the first stage that is not
 /// declared decides; [`Undeclared::Other`] if each is.
 #[cfg(any(test, feature = "diagnostics"))]
-fn undeclared_kind(builder: bool, stages: &[StoringStage]) -> Undeclared {
+fn undeclared_kind(builder: bool, heap_reads: bool, stages: &[StoringStage]) -> Undeclared {
     if builder {
         return Undeclared::Builder;
     }
     for s in stages {
-        if stage_declared(true, s.past_views, s.heap, || s.bound == Some(true)) {
+        if stage_declared(true, s.past_views, s.heap, heap_reads, || s.bound == Some(true)) {
             continue;
         }
         return if s.by_address {
@@ -1028,7 +1053,7 @@ fn undeclared_why(p: &HostPipeline, builder: bool) -> &'static str {
             }
         })
         .collect();
-    undeclared_kind(builder, &stages).label()
+    undeclared_kind(builder, batch_heap_reads(), &stages).label()
 }
 
 /// Diagnostics: `LEONIDA_BATCH_WHY=1` counts what ends indirect batches and by which
@@ -7108,6 +7133,7 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod batch_tests {
     use super::{batch_stale, stage_declared};
+    use crate::host::Spans;
 
     /// What a stage that stores needs for a batch to stay open past it
     /// (`LEONIDA_INDIRECT_BATCH=4`): it stores through buffer views alone, picks no view from the
@@ -7115,14 +7141,27 @@ mod batch_tests {
     #[test]
     fn a_stage_is_declared_when_it_stores_through_its_bound_views_alone() {
         let not_asked = || -> bool { panic!("stores_bound asked") };
-        assert!(stage_declared(false, true, true, not_asked), "it stores nothing");
-        assert!(!stage_declared(true, true, false, not_asked), "it stores past views");
-        assert!(!stage_declared(true, false, true, not_asked), "it picks views from the heap");
-        assert!(!stage_declared(true, true, true, not_asked));
-        assert!(stage_declared(true, false, false, || true));
-        assert!(!stage_declared(true, false, false, || false), "a store through a view its bind does not declare");
+        assert!(stage_declared(false, true, true, false, not_asked), "it stores nothing");
+        assert!(!stage_declared(true, true, false, false, not_asked), "it stores past views");
+        assert!(!stage_declared(true, false, true, false, not_asked), "it picks views from the heap");
+        assert!(!stage_declared(true, true, true, false, not_asked));
+        assert!(stage_declared(true, false, false, false, || true));
+        assert!(!stage_declared(true, false, false, false, || false), "a store through a view its bind does not declare");
     }
-    use crate::host::Spans;
+
+    /// `LEONIDA_BATCH_HEAP_READS`: a stage that picks views from the heap is declared when all it
+    /// stores goes through views bound to it (`crate::pipeline::stores_bound` says so of no stage
+    /// that stores through a view of the heap); the rest as without it.
+    #[test]
+    fn with_heap_reads_a_stage_reading_from_the_heap_is_declared_when_its_stores_are_bound() {
+        let not_asked = || -> bool { panic!("stores_bound asked") };
+        assert!(stage_declared(true, false, true, true, || true));
+        assert!(!stage_declared(true, false, true, true, || false));
+        assert!(!stage_declared(true, true, true, true, not_asked), "it stores past views");
+        assert!(stage_declared(false, true, true, true, not_asked), "it stores nothing");
+        assert!(stage_declared(true, false, false, true, || true));
+        assert!(!stage_declared(true, false, true, false, not_asked), "off: as before");
+    }
 
     /// With 3 an execution leaves the open batch only when shaders recorded since its pass may
     /// have written the execution's own record; 2 never asks (its batches end at the title's
@@ -7241,8 +7280,8 @@ mod undeclared_tests {
     #[test]
     fn batch_ends_for_undeclared_stores_are_told_apart() {
         use Undeclared::*;
-        let kind = |stages: &[StoringStage]| undeclared_kind(false, stages);
-        assert_eq!(undeclared_kind(true, &[plain(Some(true))]), Builder);
+        let kind = |stages: &[StoringStage]| undeclared_kind(false, false, stages);
+        assert_eq!(undeclared_kind(true, false, &[plain(Some(true))]), Builder);
         assert_eq!(kind(&[StoringStage { by_address: true, past_views: true, ..heap(Some(false), Some(false)) }]), ByAddress);
         assert_eq!(kind(&[StoringStage { past_views: true, ..heap(Some(false), Some(false)) }]), PastViews);
         // A view picked from the heap and stored through...
@@ -7264,6 +7303,23 @@ mod undeclared_tests {
         assert_eq!(kind(&[heap(None, None), plain(Some(false))]), HeapNotYet);
         assert_eq!(kind(&[plain(Some(true))]), Other);
         assert_eq!(kind(&[]), Other);
+    }
+
+    /// With `LEONIDA_BATCH_HEAP_READS` a stage that reads from the heap, its stores bound, is
+    /// declared: the next stage decides; the other reasons are as without it.
+    #[test]
+    fn with_heap_reads_a_stage_reading_from_the_heap_with_its_stores_bound_ends_no_batch() {
+        use Undeclared::*;
+        let kind = |stages: &[StoringStage]| undeclared_kind(false, true, stages);
+        assert_eq!(kind(&[heap(Some(true), Some(false))]), Other);
+        assert_eq!(kind(&[heap(Some(true), None)]), Other);
+        assert_eq!(kind(&[heap(Some(true), Some(false)), plain(None)]), NotYet);
+        assert_eq!(kind(&[heap(Some(false), Some(false))]), HeapReadsUnbound);
+        assert_eq!(kind(&[heap(None, Some(false))]), HeapReadsNotYet);
+        assert_eq!(kind(&[heap(Some(false), Some(true))]), HeapStores);
+        assert_eq!(kind(&[heap(None, None)]), HeapNotYet);
+        assert_eq!(kind(&[StoringStage { past_views: true, ..heap(Some(true), Some(false)) }]), PastViews);
+        assert_eq!(undeclared_kind(true, true, &[heap(Some(true), Some(false))]), Builder);
     }
 
     #[test]

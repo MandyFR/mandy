@@ -325,6 +325,7 @@ impl Table {
         }
         Some(place(i))
     }
+
     /// Diagnostics (`LEONIDA_BATCH_WHY`, `crate::draw`): whether [`Table::place_packed`] has no
     /// place for a record of the host copy `id` because every job is taken: the pass reads that
     /// copy and has [`JOBS`] jobs. (Else the record is in another source, or at an offset the
