@@ -3086,6 +3086,10 @@ impl State {
         // by index are brought up to date: that pass reads a picked view of
         // this target through `readable` too, and the state it leaves has to
         // keep `SHADER_RESOURCE` (`State::prepare_for`).
+        // The bake list runs that same pass (`early_textures` → `heap_textures`
+        // on `bake_list`), so it can now record the combined-state barrier for
+        // this target too: the same state, tracked per list, and the draw's own
+        // list gets its transition in `prepare_for`.
         let tested = if !compute && self.depth_state == DEPTH_READ {
             self.depth
         } else {
