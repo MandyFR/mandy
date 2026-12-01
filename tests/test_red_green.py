@@ -236,6 +236,48 @@ class Python(unittest.TestCase):
         self.assertEqual(code, 1)
 
 
+class Mutation(unittest.TestCase):
+    # Two code changes far enough apart to be two hunks: the tested one and one no test looks at.
+    BASE = ("pub fn value() -> u32 {\n    1\n}\n\n" + "".join(f"// padding line {i}\n" for i in range(10))
+            + "\npub fn spare() -> u32 {\n    5\n}\n" + LIB[LIB.index("\n#[cfg(test)]"):])
+
+    def test_each_code_hunk_undone_alone_is_caught_or_not(self):
+        repo = Repo(self)
+        repo.commit("base", {"d3d12/crates/foo/Cargo.toml": '[package]\nname = "foo"\n',
+                             "d3d12/crates/foo/src/lib.rs": self.BASE})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": self.BASE.replace("    1\n", "    2\n").replace(
+            "    5\n", "    6\n").replace("fn value_is_one() {\n        assert_eq!(super::value(), 1);",
+                                          "fn value_is_two() {\n        assert_eq!(super::value(), 2);")})
+        code, r, _ = repo.run("--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (17, "not caught")])
+        text = rg.report(r)
+        self.assertIn("mutations (2 hunks undone one at a time): 1 caught, 1 not caught", text)
+        self.assertIn("d3d12/crates/foo/src/lib.rs:17: not caught", text)
+        # The worktree is back on the base afterwards: the mutations left nothing behind.
+        tree = os.path.join(repo.dir, ".git", "red-green", "tree")
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=tree, capture_output=True, text=True).stdout
+        self.assertEqual(status, "")
+
+    def test_a_python_fix_undone_is_caught(self):
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": Python.TEST})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual(r["verdict"], "red then green", r)
+        self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [("tools/bar.py", "caught")])
+
+    def test_no_mutation_without_the_option(self):
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": Python.TEST})
+        _code, r, _ = repo.run("--no-cargo")
+        self.assertIsNone(r["mutations"])
+
+
 class CompilerCrash(unittest.TestCase):
     def fixed_repo(self):
         repo = crate_repo(self)

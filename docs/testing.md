@@ -157,6 +157,12 @@ python -I scripts/red_green.py <pull request number>
   and the report says so; a second crash gives `compiler crashed`. Run it again later, or on another machine.
 - `red does not build` is the case the fork-CI steps above call "does not build without the pull request's new
   file": the test needs the new code, which does not show that it catches the bug.
+- `--mutate` also checks that the tests catch the change itself, what verifiers do by hand by removing a line of the
+  fix. After the green side, it undoes each hunk of the pull request's code alone (Rust and Python files it changes,
+  outside the tests and `#[cfg(test)]` code) and runs the tests again. A hunk is `caught` when a test that went red
+  then green fails, `not caught` when they all still pass, `does not build`, or `does not apply` (`main` moved those
+  lines since). It tries at most `--mutate-max` hunks (10). A `not caught` hunk is code no new test looks at; it
+  does not change the verdict.
 - `--crate <name>` adds a crate, `--no-cargo` or `--no-python` leaves one kind out, `--base <ref>` tests on another
   base, and `--no-fetch` uses the refs as they are.
 

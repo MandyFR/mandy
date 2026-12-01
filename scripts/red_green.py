@@ -35,6 +35,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 IDENTITY = {
@@ -325,7 +326,9 @@ def python_tests(tree: Path, files: list[str]) -> dict:
     tests, no_build = {}, []
     for f in files:
         start = "tests/semantic" if f.startswith("tests/semantic/") else str(Path(f).parent)
-        r = subprocess.run([sys.executable, "-I", "-m", "unittest", "discover", "-s", start, "-p", Path(f).name, "-v"],
+        # -B: no bytecode. An undone change of the same size within the same second would run the stale .pyc.
+        r = subprocess.run([sys.executable, "-I", "-B", "-m", "unittest", "discover", "-s", start, "-p", Path(f).name,
+                            "-v"],
                            cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         out = r.stdout.decode("utf-8", "replace")
         found = 0
@@ -423,6 +426,12 @@ def report(r: dict) -> str:
             if len(rows[key]) > 40:
                 out.append(f"  ... {len(rows[key]) - 40} more")
     out.append(f"pass on both: {rows['pass_on_both']}")
+    if r.get("mutations") is not None:
+        counts = Counter(m["result"] for m in r["mutations"])
+        out.append(f"mutations ({len(r['mutations'])} hunks undone one at a time): "
+                   + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())) if r["mutations"] else
+                   "mutations: no code hunk outside the tests")
+        out += [f"  {m['file']}:{m['line']}: {m['result']}" for m in r["mutations"]]
     out.append(f"verdict: {r['verdict']}")
     return "\n".join(out)
 
@@ -439,6 +448,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-python", action="store_true", help="skip the Python tests")
     p.add_argument("--cargo", default="cargo", help="the cargo to run (a .py file runs with this Python)")
     p.add_argument("--json", action="store_true", help="print the result as JSON")
+    p.add_argument("--mutate", action="store_true",
+                   help="undo each code hunk alone on green and run the tests again (caught or not)")
+    p.add_argument("--mutate-max", type=int, default=10, help="the most hunks --mutate tries (10)")
     a = p.parse_args(argv)
     try:
         repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
@@ -503,13 +515,85 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
     else:
         print("red_green: green side...", file=sys.stderr)
         green = side(tree, crates, [f for f in py_files if (tree / f).is_file()], a.cargo, target)
+    rows = compare(red, green)
+    mutations = None
+    if a.mutate and green is not None:
+        targets = list(rows["red_to_green"])
+        if targets:
+            print("red_green: mutations...", file=sys.stderr)
+            mutations = mutate(repo, tree, merge_base, head, targets, crates, py_files, a.cargo, target, a.mutate_max)
+            if mutations is None:
+                checkout(repo, tree, base_commit)
+                git(tree, "merge", "--no-commit", "--no-ff", head, env=env, check=False)
     checkout(repo, tree, base_commit)
 
-    rows = compare(red, green)
     return {"base": base, "base_commit": base_commit, "head": a.pr, "head_commit": head, "merge_base": merge_base,
             "red_files": red_files, "red_why": red_why, "green_why": green_why, "crates": crates,
-            "python_files": py_files, "red": red, "green": green, "rows": rows,
+            "python_files": py_files, "red": red, "green": green, "rows": rows, "mutations": mutations,
             "verdict": verdict(red_why, green_why, red, green, rows)}
+
+
+def code_hunks(repo: Path, merge_base: str, head: str) -> list[tuple[str, int, str]]:
+    """(file, first changed line in the pull request, patch) for each hunk of its code outside its tests: the hunks
+    a mutation undoes one at a time. Without context, so that a test changed next to the code is a hunk of its own (a
+    hunk does not apply where `main` moved the lines since)."""
+    out = []
+    for path in git(repo, "diff", "--name-only", "--no-renames", "--diff-filter=M", merge_base, head).splitlines():
+        if is_test_file(path) or not (path.endswith(".rs") or (path.endswith(".py") and not path.startswith("tests/"))):
+            continue
+        lines = git(repo, "diff", "-U0", "--no-color", "--no-ext-diff", merge_base, head, "--", path).split("\n")
+        first = next((i for i, line in enumerate(lines) if line.startswith("@@")), None)
+        if first is None:
+            continue
+        header = "\n".join(lines[:first])
+        hunks: list[list[str]] = []
+        for line in lines[first:]:
+            if line.startswith("@@"):
+                hunks.append([line])
+            else:
+                hunks[-1].append(line)
+        tests_new = test_lines(blob(repo, head, path) or b"") if path.endswith(".rs") else set()
+        for hunk in hunks:
+            m = HUNK.match(hunk[0])
+            if not m:
+                continue
+            at, added = int(m.group(3)) - 1, []   # 0-based line of the pull request's side
+            for line in hunk[1:]:
+                if line.startswith("+"):
+                    added.append(at)
+                    at += 1
+                elif line.startswith(" "):
+                    at += 1
+            # A hunk that only adds test code is the tests' own, not the fix.
+            if added and all(i in tests_new for i in added):
+                continue
+            out.append((path, int(m.group(3)), header + "\n" + "\n".join(hunk).rstrip("\n") + "\n"))
+    return out
+
+
+def mutate(repo: Path, tree: Path, merge_base: str, head: str, targets: list[str], crates: list[str],
+           py_files: list[str], cargo: str, target: Path, most: int) -> list[dict] | None:
+    """Undoes each code hunk alone on the green tree and runs the tests again: a hunk is caught when one of the tests
+    that went red then green fails. Returns None when the tree could not be put back (the caller rebuilds it)."""
+    results = []
+    for path, line, patch in code_hunks(repo, merge_base, head)[:most]:
+        entry = {"file": path, "line": line, "result": None}
+        undo = run(["git", "apply", "-R", "--unidiff-zero", "-"], tree, data=patch.encode())
+        if undo.returncode != 0:
+            entry["result"] = "does not apply"
+            results.append(entry)
+            continue
+        s = side(tree, crates, [f for f in py_files if (tree / f).is_file()], cargo, target)
+        if s.get("compiler_crashed"):
+            entry["result"] = "compiler crashed"
+        elif not any(t in s["tests"] for t in targets):
+            entry["result"] = "does not build"
+        else:
+            entry["result"] = "caught" if any(s["tests"].get(t) == "failed" for t in targets) else "not caught"
+        results.append(entry)
+        if run(["git", "apply", "--unidiff-zero", "-"], tree, data=patch.encode()).returncode != 0:
+            return None
+    return results
 
 
 if __name__ == "__main__":
