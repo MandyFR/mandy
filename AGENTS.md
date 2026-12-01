@@ -66,7 +66,7 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
 - Look up the active coordination issue before starting (never hardcode an old number):
 
   ```sh
-  gh issue list -R ProjectLeonida/mandy --state open --search "Coordinating who works on what in:title"
+  gh issue list -R MandyFR/mandy --state open --search "Coordinating who works on what in:title"
   ```
 
   If you lack `gh` auth, tell the user instead of guessing an item is unclaimed. Check its tables and open pull

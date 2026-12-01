@@ -9,7 +9,7 @@ issue][claims] helps more.
 
 This page collects the setup steps and the problems testers have run into so far.
 
-[claims]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[claims]: https://github.com/MandyFR/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
 
 ## Quick start on Windows
 
@@ -27,7 +27,7 @@ problems testers have hit; the steps below link to them.
 2. Open a new PowerShell window (so it sees the new `PATH`), clone the repository and build the test programs:
 
    ```powershell
-   git clone --recursive https://github.com/ProjectLeonida/mandy
+   git clone --recursive https://github.com/MandyFR/mandy
    cd mandy
    powershell -ExecutionPolicy Bypass -File scripts\build_runtime.ps1
    ```
@@ -532,13 +532,13 @@ of those fail for that reason.
 
 ### Run a Windows CI artifact under Wine
 
-The [Runtime workflow](https://github.com/ProjectLeonida/mandy/actions/workflows/runtime.yml) uploads
+The [Runtime workflow](https://github.com/MandyFR/mandy/actions/workflows/runtime.yml) uploads
 `runtime-windows` for seven days. It contains the Windows executables, DLLs,
 synthetic test shaders, CTest inventory and the path of the Windows checkout. From a clean checkout of the commit
 used by the Windows job, set `run_id` to the Actions run ID and download the artifact to `runtime/build`:
 
 ```sh
-gh run download "$run_id" --repo ProjectLeonida/mandy --name runtime-windows --dir runtime/build
+gh run download "$run_id" --repo MandyFR/mandy --name runtime-windows --dir runtime/build
 
 WINE=wine WINEPREFIX="$(mktemp -d)" WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG=-all \
   bash scripts/run_wine_session.sh python3 -I scripts/run_wine_tests.py \

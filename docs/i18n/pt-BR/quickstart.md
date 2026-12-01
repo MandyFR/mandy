@@ -54,7 +54,7 @@ Se o objetivo é **jogar no Windows com o runtime Direct3D 12 (`d3d12/`)**:
 2. Clone o repositório **com o submódulo**:
 
    ```powershell
-   git clone --recursive https://github.com/ProjectLeonida/mandy
+   git clone --recursive https://github.com/MandyFR/mandy
    cd mandy
    ```
 
@@ -122,7 +122,7 @@ compara sua máquina com perfis de referência (estimativa aproximada, não é u
 2. Baixe o projeto **com o submódulo**:
 
    ```powershell
-   git clone --recursive https://github.com/ProjectLeonida/mandy
+   git clone --recursive https://github.com/MandyFR/mandy
    ```
 
    O botão *"Download ZIP"* do GitHub omite `third_party/rpf9-explorer` (o build tenta buscá-lo automaticamente se
