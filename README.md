@@ -1,11 +1,11 @@
 <h1 align="center">
   <br>
   <a>
-  <img src="assets/logo.svg" alt="Leonida Continued" width="200">
+  <img src="assets/mandy-fr.svg" alt="Mandy FR" width="200">
 </a>
 
   <br>
-  <b>Leonida Continued</b>
+  <b>Mandy FR</b>
   <br>
 </h1>
 
@@ -21,9 +21,15 @@
   <a href="#want-to-help">Want to help?</a> |
   <a href="#credits">Credits</a> |
   <a href="#license">License</a> |
-  <a href="https://discord.gg/ETf4qj5acN">Discord</a> |
-  <a href="https://t.me/mandyport">Telegram</a>
+  <a href="https://discord.gg/ETf4qj5acN">Mandy's Discord</a> |
+  <a href="https://t.me/mandyport">Mandy's Telegram</a>
 </p>
+
+> [!NOTE]
+> **Mandy FR** est une copie communautaire francophone de
+> [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy), avec tout son historique. Ce n'est pas un dépôt
+> officiel de Mandy : le travail d'origine et ses auteurs sont là-bas. Voir [docs/fr/README.md](docs/fr/README.md) et
+> le [guide de démarrage en français](docs/i18n/fr/quickstart.md).
 
 Leonida runs the Xbox Series version of Grand Theft Auto VI on a Windows PC. The console's CPU is x86-64 like a
 PC's, so the game's own code is loaded and run natively; the console's system software is reimplemented, and its
@@ -84,7 +90,7 @@ heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`
 
 ### Starting it
 
-1. Download this repository: `git clone https://github.com/ProjectLeonida/mandy` (or the ZIP).
+1. Download this repository: `git clone https://github.com/MandyFR/mandy` (or the ZIP).
 2. **NVIDIA cards:** double-click `d3d12\Get-NVIDIA-DLSS.cmd` once. It fetches the few NVIDIA files DLSS and frame
    generation need (about 70 MB, from NVIDIA's own GitHub) into `d3d12\nvidia-sdk\`. Without them the game runs
    all the same, without DLSS and frame generation.
@@ -165,7 +171,7 @@ builds into `Documents\Leonida`; `python -I make_game.py --help` lists every opt
 of work space (the asset export alone about 370 GB), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
 AMDGPU target for `llvm-mc` (`scripts\build_llvm_mc.ps1` builds one on Windows) and, for the runtime stage, Visual
 Studio 2022 with the Windows SDK 10.0.26100 or newer; `--stages check,shaders,runtime` needs about 30 GB. Clone with
-`git clone --recursive https://github.com/ProjectLeonida/mandy` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
+`git clone --recursive https://github.com/MandyFR/mandy` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
 translator's contract, [docs/linux.md](docs/linux.md) the Linux steps.
 
 | Piece | Where it stands |

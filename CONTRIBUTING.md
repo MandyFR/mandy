@@ -33,7 +33,7 @@ went with it. A `#N` from before that date is an **old** number and links nowher
   [docs/testing.md](docs/testing.md) covers how to run the suite.
 - The plan and status of the D3D12 → Vulkan layer are in [docs/d3d12_vulkan.md](docs/d3d12_vulkan.md).
 
-[claims]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[claims]: https://github.com/MandyFR/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
 
 ## Working on the code
 
@@ -75,6 +75,8 @@ output independently:
 
 ## Pull requests
 
+- **Never push directly to `main`.** Nobody (human or agent) pushes directly to `main` — always create a separate
+  branch and open a pull request so every change goes through CI and review.
 - One topic per pull request, based on current `main`. Follow-up work goes in a new pull request, not into an open
   one.
 - Fill in the [template](.github/pull_request_template.md): the claim, `Depends on:`, `Fixes: #N` for an issue it
@@ -113,6 +115,7 @@ How maintainers review and merge pull requests.
 
 **Don't**
 
+- Push directly to `main`; every change lands through a branch and pull request.
 - Merge your own pull request (exceptions: a fix for a regression a merge just caused, or something important).
 - Post game content (logs, screenshots, shader dumps).
 - Forget to say you used AI.
