@@ -82,7 +82,8 @@ output independently:
 - Fill in the [template](.github/pull_request_template.md): the claim, `Depends on:`, `Fixes: #N` for an issue it
   closes, what you tested, `GPUs tested:` (vendor, model, driver and OS) and whether it was AI-assisted.
 - A pull request that conflicts with `main` is labeled `needs rebase` (`tools/pr_conflict_label.py`, run on every
-  push to `main` and hourly). Rebase it on `main` yourself; the label goes within the hour once it merges cleanly.
+  push to `main` and hourly). Merge `main` into your branch yourself (no force-push once a review has started); the
+  label goes within the hour once it merges cleanly.
   Reviews start with the pull requests that do.
 
 ## Maintainer quick guide
@@ -105,7 +106,8 @@ How maintainers review and merge pull requests.
 
 - Merge `main` into the branch. Never rebase, never force-push.
 - Run the pull request's own tests, then the full suite once, and compare with plain `main`.
-- Don't wait for GitHub CI: the queue takes hours.
+- Wait for GitHub CI: it has to be green on the head, and the last finished run of `main` too.
+- `python -I scripts/pr_gate.py <n>` lists what is still missing ([docs/maintaining.md](docs/maintaining.md)).
 
 **Then**
 
@@ -116,6 +118,7 @@ How maintainers review and merge pull requests.
 **Don't**
 
 - Push directly to `main`; every change lands through a branch and pull request.
-- Merge your own pull request (exceptions: a fix for a regression a merge just caused, or something important).
+- Merge your own pull request (exceptions: a fix for a regression a merge just caused, or something
+  important that another maintainer agreed to in writing).
 - Post game content (logs, screenshots, shader dumps).
 - Forget to say you used AI.
