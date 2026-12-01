@@ -73,8 +73,14 @@ jobs:
       # in the renderer; drop the --skip with it. A failing test here also stops the crates after leonida-gpu.
       - name: Tests (no GPU, no game data)
         timeout-minutes: 30
-        run: cargo test --workspace --exclude xtask --locked -- --skip depth_bounds_pipeline_loads_and_filters_draws
-      # tests/replay.rs is compiled only with the diagnostics feature.
+        run: cargo test --workspace --exclude xtask --exclude leonida-gpu --locked
+      # One thread: this crate's device tests share the runner's one WARP device,
+      # and in parallel they fail about one run in eight (two different tests in
+      # 16 runs, and two more in CI on 2026-12-01). Serial, 8 of 8 passed at 37 s
+      # against 13 s, and every test alone 15 of 15. The whole crate serial is 55 s.
+      - name: Tests (leonida-gpu, one thread)
+        timeout-minutes: 30
+        run: cargo test -p leonida-gpu --locked -- --test-threads=1 --skip depth_bounds_pipeline_loads_and_filters_draws
       - name: Replay test (diagnostics)
         timeout-minutes: 15
         run: cargo test -p leonida-gpu --features diagnostics --test replay --locked
