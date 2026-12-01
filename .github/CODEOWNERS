@@ -2,6 +2,7 @@
 # Chemins sensibles : GitHub demande l'accord de l'une de ces personnes, autre que l'auteur.
 /.github/ @MoonEyes @OreoFR
 /.claude/ @MoonEyes @OreoFR
+/.mcp.json @MoonEyes @OreoFR
 /AGENTS.md @MoonEyes @OreoFR
 /CLAUDE.md @MoonEyes @OreoFR
 /CONTRIBUTING.md @MoonEyes @OreoFR
