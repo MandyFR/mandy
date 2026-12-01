@@ -269,6 +269,13 @@ $settings = @{
     # Ryzen 5 7600X (2026-11-29), two runs: the frame's median -0.83 ms (+-0.16) and -0.94 (+-0.52), the submitting
     # thread -0.49 (+-0.12) and -0.74 (+-0.62). '8' in -More: eight, as before.
     LEONIDA_THIN_THREADS = '6'
+    # Leonida: the driver's background shader work stops while the world is drawn and goes on in loading screens and
+    # menus (driver_background.rs). After each change of translations its threads took one or two processors for 9 to
+    # 15 minutes of play. In the same cold state, standing, Series S settings, RTX 3080, driver 32.0.16.2140
+    # (2026-12-01): 26.1 frames a second with 'world' against 24.9, the card's work a frame the same (29.5 and
+    # 30.5 ms); switched every 20 s in one run, 38.1 ms median frame with the work off, 39.6 with it allowed.
+    # '1' in -More: whenever the driver likes, as before; '0': never.
+    LEONIDA_D3D12_BACKGROUND = 'world'
     # Leonida: a texture whose bytes hashed the same four turns running is hashed one turn in 16 (texture.rs). By
     # turns of 4 s standing, same PC and save (2026-11-29, runs d118): the frame's median -1.67 (+-0.81) and -0.76
     # (+-0.82) ms, the submitting thread -2.88 (+-0.50) and -2.62 (+-0.49); a tour with it on (d121) showed no texture

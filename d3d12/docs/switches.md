@@ -21,7 +21,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
-| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +38 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
+| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +39 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +4 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
@@ -206,7 +206,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_CROSS_PC` | see the code |  |  |  | `leonida-gpu/host/cross.rs` | With `LEONIDA_CROSS_PC=0` only copies whose both sides are in the card's memory. |
 | `LEONIDA_CUT_WAITS` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_CUT_WAITS=0` holds whole lists, as before. |
 | `LEONIDA_CUT_WRITES` | see the code |  |  |  | `leonida-gpu/list.rs` | The title wrote a value at the bottom of the pipe (not a timestamp, not a query result): listed (diagnostics), and with `LEONIDA_CUT_WRITES=1` the host list is cut right behind it, so that the value is stored when the ca... |
-| `LEONIDA_D3D12_BACKGROUND` | see the code |  |  | yes | `leonida-gpu/host.rs` | `LEONIDA_D3D12_BACKGROUND=0`: the runtime's background work (the driver compiling shaders again on the "D3D Background Thread"s, for minutes after pipelines were made or loaded) is switched off. |
+| `LEONIDA_D3D12_BACKGROUND` | see the code | yes | yes | yes | `leonida-gpu/driver_background.rs` +2 | `LEONIDA_D3D12_BACKGROUND`: - unset or `1`: the driver works whenever it likes, as before; - `0`: never (`D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK`, set when the device is made); - `world`: not while the... |
 | `LEONIDA_D3D12_DEBUG` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` +7 | With `LEONIDA_D3D12_DEBUG` set (diagnostics builds): the debug layer's messages. |
 | `LEONIDA_D3D12_GBV` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` | GPU-based validation (`LEONIDA_D3D12_GBV`): out-of-range descriptor heap indices and the like become messages naming the command instead of page faults. |
 | `LEONIDA_D3D12_WARP` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` +2 | A switch used to be on whenever its variable existed, so `LEONIDA_D3D12_WARP=0` (typed to switch it off, or left over from comparing two runs) still selected the software adapter. |

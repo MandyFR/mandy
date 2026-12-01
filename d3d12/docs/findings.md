@@ -1719,3 +1719,30 @@ container 19).
   818, 820 and 821 s.
 - Left: the `ite` itself (`masks_in_order`, `paths`, `finish`: 232 s), lowering of the compute programs (167 s) and
   `spill::build` (98 s).
+
+## The driver's background shader work in play (2026-12-01)
+
+RTX 3080 10 GB, driver 32.0.16.2140, Series S settings, standing in the world, gate runs of 900 s with the driver mod and a
+sampler of each thread's processor time (`D3D Background Thread` being the driver's).
+
+- **After pipelines are made or loaded, the driver compiles their shaders again on four threads of its own, and keeps the
+  result in its own cache.** Until that is done for the translations in use, those threads take 1.0 to 2.3 processors:
+  9 to 15 minutes of play after each change of translations, again after a session that ended first. A second run of
+  the same shaders has none (the threads stop about 45 s after the world comes up).
+- **That costs the frame through the processor, not the card.** While they ran: 24.4-25.2 frames a second, the card 77 %
+  busy and 8.2 ms a frame idle behind the submitting thread; once they stopped: 26.4-27.2, 83 % and 5.7 ms. The card's
+  own work a frame was about 31 ms in both, and 29.5 ms with shaders the driver never got to (below) against 30.4 ms
+  with its finished ones: the work brings this card nothing measurable.
+- **`LEONIDA_AB` switching it every 20 s in one run** (`LEONIDA_D3D12_BACKGROUND` in the phases): 38.1 ms median frame
+  with the work off, 39.6 ms allowed (3 to 8 ms in the phases where the threads burst to 160-235 %); the card's work the
+  same. Giving the threads the idle priority instead did not help (39.3 ms: they kept about 0.9 processor).
+- **Asking the driver to finish early** (`SetBackgroundProcessingMode` with
+  `D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY` and an event): honoured within 5 to 9 s each time, but the
+  threads went on at the same rate.
+- **What the driver did stays done across the switches:** work allowed in turns finished all the same.
+- **`LEONIDA_D3D12_BACKGROUND=world`** (`crates/leonida-gpu/src/driver_background.rs`, the NVIDIA launcher's default
+  now): the work is switched off while the world is drawn (500 draws a frame or more, as the game gate counts it) and
+  allowed in loading screens and menus. With shaders the driver had never seen (`LEONIDA_LEGACY_PLAIN=1`, a new data
+  folder), first with `world`, then with the defaults: 26.1 frames a second against 24.9 for the 14 minutes the
+  defaults' threads ran, the card's work 29.5 and 30.5 ms a frame. (The `world` run was the folder's first: its
+  pipelines compiled in the game during its first minutes.)

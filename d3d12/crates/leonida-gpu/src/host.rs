@@ -1293,9 +1293,10 @@ fn create() -> windows::core::Result<Host> {
         // for minutes after pipelines were made or loaded) is switched off.
         // An experiment: while those threads ran, the same shot took
         // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
-        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
-        // whether the card is slower with the shaders it then keeps is not
-        // known.
+        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default; on
+        // an RTX 3080 the card's work a frame was the same with the shaders it
+        // then keeps ([`crate::driver_background`], where `world` switches the
+        // work off only while the world is drawn).
         if std::env::var_os("LEONIDA_D3D12_BACKGROUND").is_some_and(|v| v == "0")
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
@@ -1307,8 +1308,8 @@ fn create() -> windows::core::Result<Host> {
             );
             tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LEONIDA_D3D12_BACKGROUND=0)");
         }
-        // The driver's background work while the title runs: switched off,
-        // or its threads at the idle priority, as asked ([`crate::driver_background`]).
+        // The driver's background work while the title runs: off in the world
+        // with `world`, or as `LEONIDA_AB` turns it ([`crate::driver_background`]).
         crate::driver_background::start();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32

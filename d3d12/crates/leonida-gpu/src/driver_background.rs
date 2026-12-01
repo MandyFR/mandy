@@ -124,29 +124,35 @@ pub(crate) fn start() {
     if policy != Policy::OutsideWorld && !ab {
         return;
     }
-    let _ = std::thread::Builder::new().name("leonida-driver-bg".into()).spawn(move || {
-        let mut world = World::default();
-        let mut now: Option<bool> = None;
-        let (mut draws, mut frames) = (crate::list::draws_so_far(), crate::queue::presented());
-        loop {
-            std::thread::sleep(EVERY);
-            let (d, f) = (crate::list::draws_so_far(), crate::queue::presented());
-            let drawn = world.count(d.saturating_sub(draws), f.saturating_sub(frames));
-            (draws, frames) = (d, f);
-            let want = allowed(phase(), policy, drawn);
-            if now != Some(want) && set_mode(want) {
-                if phase().is_none() {
-                    tracing::info!(allowed = want, "the driver's background shader work (LEONIDA_D3D12_BACKGROUND=world)");
+    let _ = std::thread::Builder::new()
+        .name("leonida-driver-bg".into())
+        .spawn(move || {
+            let mut world = World::default();
+            let mut now: Option<bool> = None;
+            let (mut draws, mut frames) = (crate::list::draws_so_far(), crate::queue::presented());
+            loop {
+                std::thread::sleep(EVERY);
+                let (d, f) = (crate::list::draws_so_far(), crate::queue::presented());
+                let drawn = world.count(d.saturating_sub(draws), f.saturating_sub(frames));
+                (draws, frames) = (d, f);
+                let want = allowed(phase(), policy, drawn);
+                if now != Some(want) && set_mode(want) {
+                    if phase().is_none() {
+                        tracing::info!(
+                            allowed = want,
+                            "the driver's background shader work (LEONIDA_D3D12_BACKGROUND=world)"
+                        );
+                    }
+                    now = Some(want);
                 }
-                now = Some(want);
             }
-        }
-    });
+        });
 }
 
 /// Allows the driver's background work or switches it off; whether that took.
 fn set_mode(allow: bool) -> bool {
-    let Some(device6) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device6>().ok()) else {
+    let Some(device6) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device6>().ok())
+    else {
         return false;
     };
     let mode = if allow {
@@ -155,7 +161,10 @@ fn set_mode(allow: bool) -> bool {
         D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK
     };
     // SAFETY: a plain call on the host's device, no event, no out value.
-    unsafe { device6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }.is_ok()
+    unsafe {
+        device6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None)
+    }
+    .is_ok()
 }
 
 #[cfg(test)]
@@ -169,7 +178,11 @@ mod tests {
         assert_eq!(policy(Some("0")), Policy::Never);
         assert_eq!(policy(Some("world")), Policy::OutsideWorld);
         assert_eq!(policy(Some(" world ")), Policy::OutsideWorld);
-        assert_eq!(policy(Some("anything")), Policy::Always, "an unknown value leaves the driver as it is");
+        assert_eq!(
+            policy(Some("anything")),
+            Policy::Always,
+            "an unknown value leaves the driver as it is"
+        );
     }
 
     #[test]
@@ -178,7 +191,10 @@ mod tests {
         assert!(!allowed(None, Policy::OutsideWorld, true));
         assert!(allowed(None, Policy::Always, true));
         assert!(!allowed(None, Policy::Never, false));
-        assert!(allowed(Some(true), Policy::Never, true), "an A/B phase goes before the policy");
+        assert!(
+            allowed(Some(true), Policy::Never, true),
+            "an A/B phase goes before the policy"
+        );
         assert!(!allowed(Some(false), Policy::Always, false));
     }
 
@@ -188,7 +204,10 @@ mod tests {
         // A loading screen: a few dozen draws a frame.
         assert!(!world.count(40 * 30, 30));
         for _ in 1..ENTER {
-            assert!(!world.count(4_000 * 15, 15), "one count of the world is not enough");
+            assert!(
+                !world.count(4_000 * 15, 15),
+                "one count of the world is not enough"
+            );
         }
         assert!(world.count(4_000 * 15, 15));
         // A frame that drew little (a cut, a menu over the world) does not leave it.
@@ -200,7 +219,10 @@ mod tests {
         for _ in 1..LEAVE {
             assert!(world.count(20 * 15, 15));
         }
-        assert!(!world.count(20 * 15, 15), "left after enough counts in a row");
+        assert!(
+            !world.count(20 * 15, 15),
+            "left after enough counts in a row"
+        );
     }
 
     #[test]
