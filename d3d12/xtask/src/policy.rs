@@ -12,6 +12,9 @@ use anyhow::{Context, Result, bail};
 
 // (The translator's one file is 570 KiB of source.)
 const MAX_FILE_SIZE: usize = 640 * 1024;
+/// A source file may be longer: the size check is about data hidden in a file that has no business
+/// being large, and Rust source is ordinary code at any length. The content checks below still run.
+const MAX_SOURCE_FILE_SIZE: usize = 8 * 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -155,9 +158,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    let size_limit = if ext.as_deref() == Some("rs") { MAX_SOURCE_FILE_SIZE } else { MAX_FILE_SIZE };
+    if content.len() > size_limit {
         problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+            "{} bytes exceeds the {size_limit}-byte limit",
             content.len()
         ));
     }
@@ -236,6 +240,18 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn a_source_file_past_the_data_limit_is_still_source() {
+        // Two files in this repository are longer than MAX_FILE_SIZE and are ordinary code.
+        let line = b"fn a() -> u32 { 1 }\n";
+        let long: Vec<u8> = line.iter().copied().cycle().take(640 * 1024 + 1).collect();
+        assert!(check("crates/x/src/host.rs", &long).is_empty());
+        // The limit still holds for a text file that has no reason to be that long, and the content
+        // checks are unchanged for either.
+        assert!(!check("notes.txt", &long).is_empty());
+        assert!(check("crates/x/src/lib.rs", &[0u8; 16]).iter().any(|p| p.contains("NUL")));
     }
 
     #[test]
