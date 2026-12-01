@@ -4,6 +4,10 @@ These notes record what has been measured in the local Xbox Series package and w
 The headline counts are the measured numbers at the time of the note; the linked page has the
 method, scope and caveats. No game data is included.
 
+> [!NOTE]
+> Mandy FR works on the Direct3D 12 runtime ([d3d12/](../d3d12/README.md)) only. The pages about `runtime/`, Vulkan, SPIR-V and
+> the asset export are kept as they came from Mandy ([About Mandy FR](mandy_fr.md#what-we-work-on)).
+
 ## Start here
 
 | Document | What it covers |

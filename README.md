@@ -167,6 +167,9 @@ Mandy's maintainers have not measured it.
 
 ## The rest of the repository
 
+> [!NOTE]
+> **Not worked on in Mandy FR**, which is only about the Direct3D 12 runtime in `d3d12/`. This part is as it came from Mandy.
+
 Besides the playable runtime, the repository holds the original Leonida work: a build that carves and translates the
 game's shaders and exports its assets, and a second, recompiled runtime. **None of it is needed to play.**
 
@@ -222,8 +225,6 @@ The biggest open pieces:
   resolution at its 1080-line floor) on an RTX 4060 Ti, where the goal is a steady 30. The graphics card (mostly the
   translated mesh and compute shaders) and the one thread that hands the game's work to it both take about 56 ms.
 - **The picture faults** listed under [Known problems](#known-problems).
-- **A first world frame on the recompiled runtime** ([where it stops](docs/linux_proton.md#where-it-stops)), and the
-  wave64 cross-half code of vertex, pixel and geometry shaders on 32-wide subgroups.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first: work is claimed before a pull request is opened. Never attach game
 files, extracted assets, generated shaders or logs that quote them to issues or pull requests.

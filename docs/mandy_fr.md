@@ -8,6 +8,14 @@ An unofficial French-speaking community copy of [ProjectLeonida/mandy](https://g
 - GPL v3, unchanged. The licences of `third_party/` and `d3d12/` stay in place.
 - No game data, no keys, nothing online: [AGENTS.md](../AGENTS.md) and [CONTRIBUTING.md](../CONTRIBUTING.md) apply.
 
+## What we work on
+
+**The Direct3D 12 runtime in `d3d12/`, and what it needs** (its launcher, its scripts, its documentation, the CI). Nothing
+else. The old C++ runtime and its Vulkan layer (`runtime/`), the SPIR-V translator and the asset export (`make_game.py`,
+`tools/rdna2spirv.py` and the like, `tests/semantic/`) stay as they came from Mandy: no pull request here other than a sync,
+send those to Mandy. A tool the D3D12 runtime or its launcher uses is in scope. The pages about them
+in `docs/` are kept for the record.
+
 ## Where to start
 
 | I want to | I read |

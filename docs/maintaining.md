@@ -9,7 +9,7 @@ open and say which one.
 
 1. **Claim**: made by the pull request's author, for the same work.
 2. **State**: no draft, no conflict, no requested change, no unanswered question, every `Depends on:` merged.
-3. **Scope**: one topic, not already in `main` nor in another pull request. Read the whole diff.
+3. **Scope**: `d3d12/` and what it needs, one topic, not already in `main` nor in another pull request. Read the whole diff.
 4. **Red and green by someone else**, on the current head merged into `main`. A verdict on an older head does not count.
    Docs, a sync with Mandy or a setting have no red: the verdict says what was read and which tests pass.
 5. **Neighbours**: the tests of what it touches, compared with plain `main`. No new failure.
@@ -20,7 +20,8 @@ open and say which one.
    maintainer agreed to in writing.
    The checks still apply.
 
-The gate reads GitHub and says what is missing of lines 1, 2, 4, 6, 7 and 9. It does not read the questions in the comments,
+The gate reads GitHub and says what is missing of lines 1, 2, 4, 6, 7 and 9, and the
+old runtime's paths of line 3. It does not read the questions in the comments,
 shows `Depends on:` without following it, and looks only at the `CI` workflow of `main`. It merges nothing:
 
 ```powershell
@@ -50,8 +51,7 @@ After the merge, leave a trace: head, `main`, who checked, run, CI, AI used.
 
 ## The in-game run
 
-For `d3d12/`, `runtime/shims/d3d12_*` and `runtime/src/vulkan_*`: 300 s or more in the world, no device loss, no crash, on
-the current head (900 s for memory or queues). [game_gate.md](game_gate.md) does it with one command.
+For `d3d12/`: 300 s or more in the world, no device loss, no crash, on the current head (900 s for memory or queues). [game_gate.md](game_gate.md) does it with one command.
 
 - Docs, tests and tools need none. The gate only looks at paths: anything else is up to you.
 - If the picture can change, look at the screen and compare with `main` on the same scene. Never post a screenshot.
