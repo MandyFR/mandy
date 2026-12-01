@@ -700,17 +700,41 @@ fn next(screens_only: bool) -> Arc<Pending> {
 }
 
 /// Stack of each pipeline worker: room for the driver's shader compiler,
-/// which runs on it (reserved address space; committed only as used).
+/// which runs on it. On Windows this is reserved address space, committed
+/// only as used; Wine commits the whole of it (see [`pipeline_stack`]).
 const PIPELINE_STACK: usize = 64 << 20;
+
+/// The stack a pipeline worker asks for, if not the default. None under Wine:
+/// it maps a thread's whole stack as committed memory. With 64 MB stacks the
+/// idle pool (10 to 18 workers) took 0.6 to 1.1 GiB of Linux commit, with 0.6
+/// to 5 MiB of it resident.
+fn pipeline_stack(wine: bool) -> Option<usize> {
+    (!wine).then_some(PIPELINE_STACK)
+}
+
+/// Whether we run under Wine (its ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
 
 /// The thread builder of pipeline worker `i`.
 fn worker_builder(i: usize) -> std::thread::Builder {
-    std::thread::Builder::new()
-        .name(format!("leonida-pipelines-{i}"))
-        // The driver compiles pipelines on this thread, recursively:
-        // NVIDIA's compiler (nvgpucomp64) overflowed the default 2 MB
-        // on a world compute program and refused it as out of memory.
-        .stack_size(PIPELINE_STACK)
+    let builder = std::thread::Builder::new().name(format!("leonida-pipelines-{i}"));
+    // The driver compiles pipelines on this thread, recursively: NVIDIA's
+    // compiler (nvgpucomp64) overflowed the default 2 MB on a world compute
+    // program and refused it as out of memory.
+    match pipeline_stack(on_wine()) {
+        Some(bytes) => builder.stack_size(bytes),
+        None => builder,
+    }
 }
 
 /// How many workers make pipelines: `asked` (`LEONIDA_PIPELINE_WORKERS`, 1 to
@@ -818,8 +842,19 @@ mod tests {
             .expect("a worker thread")
             .join()
             .expect("the stack limits");
+        if on_wine() {
+            assert!(reserved < PIPELINE_STACK, "stack of {reserved} bytes under Wine");
+            return;
+        }
         assert!(reserved >= PIPELINE_STACK, "stack of {reserved} bytes");
         assert_eq!(PIPELINE_STACK, 64 << 20);
+    }
+
+    /// Wine commits a whole stack, so a worker there keeps the default one.
+    #[test]
+    fn wine_workers_keep_the_default_stack() {
+        assert_eq!(pipeline_stack(true), None);
+        assert_eq!(pipeline_stack(false), Some(PIPELINE_STACK));
     }
 
     #[test]
