@@ -18046,11 +18046,21 @@ HRESULT stream_unsupported(const char* reason, int type = 0) {
     return E_NOTIMPL;
 }
 
+// The console re-read of a stream (CreatePipelineState) is a second reading of the same stream: a reason it
+// gives is not the call's refusal, so it is kept out of the log. The reason of the PC reading is kept.
+thread_local bool quiet_refusal = false;
+
+// Sets it for the time it lives, and clears it again even if the reading throws.
+struct QuietRefusal {
+    QuietRefusal() { quiet_refusal = true; }
+    ~QuietRefusal() { quiet_refusal = false; }
+};
+
 // A stream this layer refuses with E_INVALIDARG, with the reason: without one the refusal is silent, so the
 // pipelines it skips are not visible in the log.
 HRESULT stream_invalid(const char* reason, int type = 0) {
     d3d12_trace::stream_refusal = reason;
-    log_once(reason, type);
+    if (!quiet_refusal) log_once(reason, type);
     return E_INVALIDARG;
 }
 
@@ -27975,6 +27985,8 @@ public:
     // PC slot 11; the Xbox ABI reaches it through device slots 62 and 67 (the proxy forwards).
     HRESULT STDMETHODCALLTYPE CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid,
                                                          void** out) override {
+        // The classic path is not a stream call: it does not leave a stream's reason behind.
+        d3d12_trace::stream_refusal = nullptr;
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!desc) return E_INVALIDARG;
@@ -27992,6 +28004,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid,
                                                           void** out) override {
+        // The classic path is not a stream call: it does not leave a stream's reason behind.
+        d3d12_trace::stream_refusal = nullptr;
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!desc) return E_INVALIDARG;
@@ -28096,8 +28110,10 @@ public:
                 const char* reason = d3d12_trace::stream_refusal;
                 if (!reason && hr == E_INVALIDARG) {
                     // A refusal from the graphics state itself (create_graphics) carries no reason of its own.
-                    log_once("a pipeline state stream this layer refuses", 0);
                     reason = "a pipeline state stream this layer refuses";
+                    // The console audit reads the field, so the reason is left there for it.
+                    d3d12_trace::stream_refusal = reason;
+                    log_once(reason, 0);
                 }
                 d3d12_trace::record("PipelineStream::Refused", reason ? reason : "other backend state");
             }
@@ -28116,8 +28132,15 @@ public:
             console_stream_enum_enabled()) {
             const char* pc_reason = d3d12_trace::stream_refusal;
             PipelineStream console;
-            if (SUCCEEDED(parse_pipeline_stream(*desc, console, true)) && !console.as.pShaderBytecode &&
-                is_mesh_container(console.ms)) {
+            bool console_read = false;
+            {
+                // The re-read's reason is not the call's refusal (the reading may be discarded), so it is
+                // kept out of the log; the PC reading's reason is the one that is kept.
+                const QuietRefusal quiet;
+                console_read = SUCCEEDED(parse_pipeline_stream(*desc, console, true)) && !console.as.pShaderBytecode &&
+                               is_mesh_container(console.ms);
+            }
+            if (console_read) {
                 log_once("console pipeline stream: type 24 contains a mesh shader; DXIL kind", 13);
                 d3d12_xs::used_console_stream = true;
                 d3d12_trace::stream_refusal = nullptr;

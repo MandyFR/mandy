@@ -3361,8 +3361,9 @@ The trace will enumerate them.
   - With D3D12 tracing, each refused stream has one `PipelineStream::Refused` reason: the `E_NOTIMPL` and the
     `E_INVALIDARG` refusals both carry it. Accepted mesh PSOs have a separate `PipelineStream::Mesh` count.
     `LEONIDA_PSO_STREAM_AUDIT=1` also prints raw tags, shader stages and FSSM hashes for refused streams. The call
-    number joins to the backend result. A refusal is also logged once with its reason, so a skipped pipeline shows
-    in the log without tracing.
+    number joins to the backend result. A refusal is also logged with its reason, so a skipped pipeline shows in
+    the log without tracing. The console re-read of a stream (the paragraph above) keeps its own reason out of
+    the log, because that reading may be discarded.
   - `LEONIDA_PSO_PROFILE=1` measures wall time and calling-thread CPU time for each Vulkan pipeline creation.
     Begin and end records share an ID.
     Compute records distinguish warmup, dispatch and eager creation. Graphics records name the lazy recipe's
@@ -3372,8 +3373,12 @@ The trace will enumerate them.
   - The stream becomes the same descriptions `CreateGraphicsPipelineState` and `CreateComputePipelineState` take, so
     a VS stream builds the same PSO as the classic call.
   - `E_INVALIDARG`, as on the PC runtime: a type given twice, an unknown type, a truncated stream, MS with VS,
-    tessellation or GS, CS with a graphics stage, or no stage at all. Each of these refusals is logged once with
-    its reason.
+    tessellation or GS, CS with a graphics stage, or no stage at all. The stream's own refusals name their case,
+    in the log and in the trace: no subobjects, the stream ending inside a subobject type or inside its payload,
+    an unknown subobject type, two subobjects of one family, too many render targets, a compute stage with
+    graphics stages, no shader stage, a mesh pipeline with a vertex, tessellation or geometry stage, a graphics
+    pipeline with no vertex stage, and no description. The refusals of the graphics state itself (what
+    `create_graphics` and `create_compute` refuse) keep one generic reason.
   - `E_NOTIMPL` with a log, for what is not built yet: an AS, a depth-bounds test, view instancing.
   - `DEPTH_STENCIL2`'s per-face read and write masks go to each face's `VkStencilOpState` (the front face's in the
     description, the back face's beside it), so `OPTIONS14.IndependentFrontAndBackStencilRefMaskSupported` is TRUE:
