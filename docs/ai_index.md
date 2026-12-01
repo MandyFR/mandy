@@ -23,7 +23,8 @@ python -I scripts/ai_index.py symbol LEONIDA_BATCH_HEAP_READS
 | `outline PATH` | what a file defines |
 
 Every answer is `path:line`. The first use reads everything (about 40 s, 130 MB on one Windows PC); later ones only what
-changed. The index stays in the git directory and is never committed. It is a hint: read the lines before you rely on them.
+changed. The index stays in the git directory and is never committed. It is a hint: C++ and Rust are
+read line by line, so some definitions are missed. Read the lines before you rely on them.
 
 In Claude Code the same four questions are the `mandy-index` MCP server of [`.mcp.json`](../.mcp.json): Claude Code asks
 before it starts it. It needs `python` in the `PATH`.

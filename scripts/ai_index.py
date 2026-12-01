@@ -35,10 +35,20 @@ KINDS = {".py": "python", ".rs": "rust", ".ps1": "powershell", ".md": "markdown"
 RUST = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const|extern(?:\s+\"[^\"]*\")?)\s+)*"
                   r"(fn|struct|enum|union|trait|mod|type|const|static(?:\s+mut)?|macro_rules!)\s+([A-Za-z_]\w*)")
 CPP = re.compile(r"^\s*(?:template\s*<.*>\s*)?(class|struct|enum(?:\s+class)?|union|namespace|#define)\s+([A-Za-z_]\w*)")
-CPP_FN = re.compile(r"^(?:[A-Za-z_][\w:<>,&*\s]*[\s&*])([A-Za-z_][\w:~]*)\s*\([^;]*$")
+CPP_FN = re.compile(r"^\s*(?:[A-Za-z_][\w:<>,*&\[\]]*[\s*&]+)+([A-Za-z_~][\w:~]*)\s*\(([^=;{]|=(?=[^;{]*\)))*"
+                    r"(?:$|\{|:)")
+CPP_NOT = re.compile(r"^\s*(?:return|else|if|for|while|switch|case|do|throw|delete|new|goto|using|typedef|co_return)\b")
 PS = re.compile(r"^\s*function\s+([\w:-]+)", re.I)
 HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 SWITCH_ROW = re.compile(r"^\|\s*`(LEONIDA_\w+)`\s*\|(.*)\|\s*$")
+
+
+SCHEMA = [f"DROP TABLE IF EXISTS {t}" for t in ("file", "symbol", "chunk", "body")] + [
+    "CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT UNIQUE, size INTEGER, mtime INTEGER)",
+    "CREATE TABLE symbol(file INTEGER, name TEXT, kind TEXT, line INTEGER, sig TEXT, doc TEXT)",
+    "CREATE INDEX symbol_name ON symbol(name COLLATE NOCASE)", "CREATE INDEX symbol_file ON symbol(file)",
+    "CREATE TABLE chunk(id INTEGER PRIMARY KEY, file INTEGER, line INTEGER)", "CREATE INDEX chunk_file ON chunk(file)",
+    "CREATE VIRTUAL TABLE body USING fts5(path, text, tokenize=\"unicode61 tokenchars '_'\")"]
 
 
 class IndexError_(Exception):
@@ -75,10 +85,12 @@ def python_symbols(text):
                 doc = (ast.get_docstring(child) or "").split("\n", 1)[0]
                 yield child.name, kind, child.lineno, prefix + child.name, doc
                 stack.append((child, prefix + child.name + "."))
-            elif not prefix and isinstance(child, ast.Assign):
-                for t in child.targets:
+            elif isinstance(child, (ast.Assign, ast.AnnAssign)):
+                for t in [] if prefix else child.targets if isinstance(child, ast.Assign) else [child.target]:
                     if isinstance(t, ast.Name) and t.id.isupper():
                         yield t.id, "const", child.lineno, t.id, ""
+            elif isinstance(child, (ast.stmt, ast.ExceptHandler)):
+                stack.append((child, prefix))            # definitions under an if, a try or a with
 
 
 def rust_symbols(lines):
@@ -98,11 +110,11 @@ def rust_symbols(lines):
 def cpp_symbols(lines):
     for n, line in enumerate(lines, 1):
         m = CPP.match(line)
-        if m and not line.rstrip().endswith(";"):
+        if m and ("{" in line or not line.rstrip().endswith(";")):
             yield m.group(2), m.group(1).split()[0].lstrip("#"), n, line.strip()[:160], ""
             continue
-        m = CPP_FN.match(line)
-        if m and not line.startswith(("return", "else", "if", "for", "while", "switch")):
+        m = None if CPP_NOT.match(line) else CPP_FN.match(line)
+        if m:
             yield m.group(1).rsplit("::", 1)[-1], "fn", n, line.strip()[:160], ""
 
 
@@ -143,27 +155,24 @@ class Index:
         self.path = db
         try:
             self.db = self.open()
-        except sqlite3.DatabaseError:                    # a file cut short by a crash or written by something else
+        except sqlite3.DatabaseError as e:               # a file cut short by a crash or written by something else
+            if isinstance(e, sqlite3.OperationalError):  # busy, locked, disk: not a reason to throw another's index away
+                raise
             for end in ("", "-wal", "-shm", "-journal"):
                 if os.path.exists(db + end):
                     os.remove(db + end)
             self.db = self.open()
 
     def open(self):
-        db = sqlite3.connect(self.path, timeout=60)
+        db = sqlite3.connect(self.path, timeout=300, isolation_level=None)
         try:
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version != VERSION:
-                db.executescript("""DROP TABLE IF EXISTS file; DROP TABLE IF EXISTS symbol; DROP TABLE IF EXISTS chunk;
-                    DROP TABLE IF EXISTS body;
-                    CREATE TABLE file(id INTEGER PRIMARY KEY, path TEXT UNIQUE, size INTEGER, mtime INTEGER);
-                    CREATE TABLE symbol(file INTEGER, name TEXT, kind TEXT, line INTEGER, sig TEXT, doc TEXT);
-                    CREATE INDEX symbol_name ON symbol(name COLLATE NOCASE); CREATE INDEX symbol_file ON symbol(file);
-                    CREATE TABLE chunk(id INTEGER PRIMARY KEY, file INTEGER, line INTEGER);
-                    CREATE INDEX chunk_file ON chunk(file);
-                    CREATE VIRTUAL TABLE body USING fts5(path, text, tokenize="unicode61 tokenchars '_'");""")
-                db.execute(f"PRAGMA user_version={VERSION}")
-                db.commit()
+            if db.execute("PRAGMA user_version").fetchone()[0] != VERSION:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")        # one process makes the tables, the others wait and see them
+                    if db.execute("PRAGMA user_version").fetchone()[0] != VERSION:
+                        for statement in SCHEMA:
+                            db.execute(statement)
+                        db.execute(f"PRAGMA user_version={VERSION}")
             return db
         except BaseException:
             db.close()
@@ -216,7 +225,7 @@ class Index:
             return
         if b"\0" in data[:8192]:
             return
-        text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+        text = data.decode("utf-8-sig", "replace").replace("\r\n", "\n")
         file = self.db.execute("INSERT INTO file(path, size, mtime) VALUES(?,?,?)", (path, size, mtime)).lastrowid
         self.db.executemany("INSERT INTO symbol VALUES(?,?,?,?,?,?)",
                             [(file, n, k, line, sig, doc) for n, k, line, sig, doc in symbols(path, kind, text)])
@@ -263,13 +272,13 @@ class Index:
 
     def refs(self, name, path="", limit=50):
         """Every tracked line that holds the text, from git itself."""
-        p = subprocess.run(["git", "-C", self.root, "grep", "-nIF", "-e", name, "--", path or "."], capture_output=True)
+        p = subprocess.run(["git", "-C", self.root, "grep", "-nIF", "-e", name], capture_output=True)
         if p.returncode > 1:
             raise IndexError_(p.stderr.decode("utf-8", "replace").strip())
         out = []
-        for line in p.stdout.decode("utf-8", "replace").splitlines()[:limit]:
+        for line in p.stdout.decode("utf-8", "replace").split("\n"):
             m = re.match(r"(.+?):(\d+):(.*)", line)
-            if m:
+            if m and m.group(1).startswith(path) and len(out) < limit:
                 out.append((m.group(1), int(m.group(2)), m.group(3).strip()[:200]))
         return out
 
@@ -287,6 +296,8 @@ def shown(kind, sig, doc):
 def answer(ix, what, text, path="", limit=0):
     """The lines that answer one question, as text."""
     ix.refresh()
+    path = path.replace("\\", "/")
+    path = path[2:] if path.startswith("./") else path
     if what == "find":
         return [f"{p}:{n}: {t}" for p, n, t in ix.find(text, path, limit or 10)]
     if what == "symbol":
@@ -308,6 +319,8 @@ def rpc(ix, message):
     if ident is None:
         return None
     params = message.get("params") or {}
+    if not isinstance(params, dict) or not isinstance(params.get("arguments") or {}, dict):
+        return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "params is not an object"}}
     if method == "initialize":
         result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
                   "serverInfo": {"name": "mandy-index", "version": str(VERSION)}}
@@ -322,12 +335,13 @@ def rpc(ix, message):
     elif method == "tools/call":
         args = params.get("arguments") or {}
         name, text, path, limit = params.get("name"), args.get("text"), args.get("path") or "", args.get("limit") or 0
-        if name not in TOOLS or not isinstance(text, str) or not isinstance(path, str) or not isinstance(limit, int):
+        if (not isinstance(name, str) or name not in TOOLS or not isinstance(text, str) or not isinstance(path, str)
+                or not isinstance(limit, int) or len(text) > 1000 or "\0" in text or "\0" in path):
             return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "bad tool call"}}
         try:
             lines, bad = answer(ix, name, text, path, max(0, min(limit, 400))), False
-        except (IndexError_, sqlite3.Error) as e:
-            lines, bad = [str(e)], True
+        except Exception as e:                           # one bad question must not end the server
+            lines, bad = [f"{type(e).__name__}: {e}".encode("utf-8", "replace").decode("utf-8")], True
         result = {"content": [{"type": "text", "text": "\n".join(lines) or "nothing found"}], "isError": bad}
     else:
         return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": f"no method {method}"}}

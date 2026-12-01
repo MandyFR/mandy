@@ -26,7 +26,7 @@ import subprocess
 import sys
 
 TITLE = "Coordinating who works on what"
-LINE = re.compile(r"^[\s>*-]*`?(claiming|done|releasing|finding):\s*(.*?)`?\s*$", re.I)
+LINE = re.compile(r"^[\s*-]*`?(claiming|done|releasing|finding):[\s*]*(.*?)[`*\s]*$", re.I)
 
 
 class ClaimError(Exception):
@@ -82,23 +82,36 @@ def board(items, pulls):
             key = ident.upper()
             if not key:
                 continue
-            if key in live and live[key]["who"].lower() != who.lower():
-                live[key]["also"].append(who)
-            elif key in live:
-                live[key].update(what=what or live[key]["what"], paths=paths or live[key]["paths"])
-            else:
-                live[key] = {"id": ident, "who": who, "what": what, "paths": paths, "since": when, "pr": None, "also": []}
+            row = live.get(key)
+            while row and row["pr"] is not None and row["pr"] not in pulls:   # its pull request is merged or closed
+                row = live[key] = dict(row["also"][0], also=row["also"][1:]) if row["also"] else None
+            new = {"id": ident, "who": who, "what": what, "paths": paths, "since": when, "pr": None, "also": []}
+            if row is None:
+                live[key] = new
+            elif row["who"].lower() == who.lower():
+                row.update(what=what or row["what"], paths=paths or row["paths"])
+            elif who.lower() not in [w["who"].lower() for w in row["also"]]:
+                row["also"].append(new)
         elif verb in ("done", "releasing"):
             key = split_claim(text)[0].upper()
             row = live.get(key)
             if row is None or row["who"].lower() != who.lower():
                 continue
             if verb == "releasing":
-                del live[key]
+                if row["also"]:                          # the next one who asked has it now
+                    live[key] = dict(row["also"][0], also=row["also"][1:])
+                else:
+                    del live[key]
                 continue
             m = re.search(r"#(\d+)", text)
             row["pr"] = int(m.group(1)) if m else row["pr"]
-    return [r for r in live.values() if r["pr"] is None or r["pr"] in pulls]
+    out = []
+    for r in live.values():
+        while r and r["pr"] is not None and r["pr"] not in pulls:
+            r = dict(r["also"][0], also=r["also"][1:]) if r["also"] else None
+        if r:
+            out.append(dict(r, also=[w["who"] for w in r["also"]]))
+    return out
 
 
 def state(row, now, stale_hours):

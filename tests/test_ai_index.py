@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -14,10 +15,13 @@ ai = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ai)
 
 FILES = {
-    "tools/a.py": 'LIMIT = 3\n\n\nclass Reader:\n    """Reads a heap."""\n\n    def next_row(self):\n        return LIMIT\n',
+    "tools/a.py": '\ufeffLIMIT = 3\n\n\nclass Reader:\n    """Reads a heap."""\n\n    def next_row(self):\n        return LIMIT\n'
+                  '\n\ntry:\n    def inner():\n        pass\nexcept E:\n    WIDE: int = 3\n',
     "d3d12/src/draw.rs": "use x;\n\n/// Ends the batch early.\n/// More.\n#[inline]\npub(crate) unsafe fn end_batch(a: u32) {\n}\n"
                          "pub const MAX_ROWS: usize = 4;\nstatic mut COUNT: u32 = 0;\nmacro_rules! row { () => {} }\n",
-    "runtime/x.cpp": "class Pool {\n};\nstruct Fwd;\nint Pool::take(int n) {\n  if (n) {\n  }\n}\n#define WIDE 4\n",
+    "runtime/x.cpp": "class Pool {\n};\nstruct Fwd;\nint Pool::take(int n) {\n  if (n) {\n  }\n}\n#define WIDE 4\n"
+                     "struct One { int x; };\n  ULONG Release() override { return 1; }\n  int x = call(3);\n  return call(4);\n"
+                     "  other(5);\nvoid later(int);\n",
     "scripts/p.ps1": "function Get-Thing {\n}\n",
     "docs/n.md": "# Title\n\n```sh\n# not a heading\n```\n\n## The heap reads rule\n\nwords about a heap and its reads\n",
     "d3d12/docs/switches.md": "| Name | Words |\n|---|---|\n| `LEONIDA_HEAP` | see | reads a \\| b |\n",
@@ -54,11 +58,12 @@ class IndexTest(unittest.TestCase):
         return [(n, k, s.split("(")[0]) for n, k, s, _ in self.ix.outline(path)]
 
     def test_definitions(self):
-        self.assertEqual(self.names("tools/a.py"), [(1, "const", "LIMIT"), (4, "class", "Reader"), (7, "def", "Reader.next_row")])
+        self.assertEqual(self.names("tools/a.py"), [(1, "const", "LIMIT"), (4, "class", "Reader"), (7, "def", "Reader.next_row"),
+                                                    (12, "def", "inner"), (15, "const", "WIDE")])
         self.assertEqual([(n, k) for n, k, _, _ in self.ix.outline("d3d12\\src\\draw.rs")],
                          [(6, "fn"), (8, "const"), (9, "static"), (10, "macro_rules")])
         self.assertEqual([(n, k) for n, k, _, _ in self.ix.outline("runtime/x.cpp")],
-                         [(1, "class"), (4, "fn"), (8, "define")])
+                         [(1, "class"), (4, "fn"), (8, "define"), (9, "struct"), (10, "fn")])
         self.assertEqual(self.names("scripts/p.ps1"), [(1, "function", "function Get-Thing {")])
         self.assertEqual(self.names("docs/n.md"), [(1, "heading", "Title"), (7, "heading", "The heap reads rule")])
 
@@ -109,6 +114,23 @@ class IndexTest(unittest.TestCase):
         self.assertEqual(self.ix.symbol("Big"), [])
         self.assertEqual(self.ix.find("zebra"), [])
 
+    def test_paths_as_windows_writes_them(self):
+        self.assertTrue(ai.answer(self.ix, "find", "batch", "d3d12\\src"))
+        self.assertTrue(ai.answer(self.ix, "symbol", "end_batch", "./d3d12/s"))
+        self.assertEqual(len(ai.answer(self.ix, "refs", "end_batch", "d3d12/s")), 1)
+
+    def test_several_first_uses_at_once(self):
+        root = self.root
+        code = ("import importlib.util as u,sys\ns=u.spec_from_file_location('a',sys.argv[1]);m=u.module_from_spec(s)\n"
+                "s.loader.exec_module(m);i=m.Index(sys.argv[2]);i.refresh();print(len(i.symbol('Reader')))")
+        path = self.ix.path
+        self.ix.close()
+        os.remove(path)
+        run = [subprocess.Popen([sys.executable, "-I", "-c", code, spec.origin, root], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True) for _ in range(4)]
+        self.assertEqual([(p.communicate(timeout=120)[0].strip(), p.returncode) for p in run], [("1", 0)] * 4)
+        self.ix = ai.Index(root)
+
     def test_a_broken_index_is_made_again(self):
         path = self.ix.path
         self.ix.close()
@@ -129,15 +151,20 @@ class IndexTest(unittest.TestCase):
         asked = [call("initialize", protocolVersion="2025-06-18"), {"jsonrpc": "2.0", "method": "notifications/initialized"},
                  call("tools/list"), call("tools/call", name="symbol", arguments={"text": "Reader"}),
                  call("tools/call", name="find", arguments={"text": "zebra"}), call("tools/call", name="rm", arguments={"text": "x"}),
-                 call("tools/call", name="find", arguments={"text": 3}), call("nope")]
+                 call("tools/call", name="find", arguments={"text": 3}), call("nope"),
+                 call("tools/call", name="refs", arguments={"text": "a\0"}), call("tools/call", name="find", arguments=[1]),
+                 call("tools/call", name=["find"], arguments={"text": "x"}), dict(call("ping"), params=[1]),
+                 call("tools/call", name="find", arguments={"text": "x" * 40000}),
+                 call("tools/call", name="symbol", arguments={"text": "\ud800"})]
         sink = io.BytesIO()
         ai.serve(self.ix, io.BytesIO("\n".join([json.dumps(m) for m in asked] + ["[broken"]).encode()), sink)
         got = [json.loads(x) for x in sink.getvalue().splitlines()]
-        self.assertEqual(len(got), 8)
+        self.assertEqual(len(got), 14)
         self.assertEqual({t["name"] for t in got[1]["result"]["tools"]}, set(ai.TOOLS))
         self.assertEqual(got[2]["result"]["content"][0]["text"], "tools/a.py:4: class Reader  -- Reads a heap.")
         self.assertEqual(got[3]["result"]["content"][0]["text"], "nothing found")
-        self.assertEqual([g["error"]["code"] for g in got[4:]], [-32602, -32602, -32601, -32700])
+        self.assertEqual([g["error"]["code"] for g in got[4:] if "error" in g],
+                         [-32602, -32602, -32601, -32602, -32602, -32602, -32602, -32602, -32700])
 
 
 if __name__ == "__main__":

@@ -23,8 +23,8 @@ python -I scripts/ai_index.py symbol LEONIDA_BATCH_HEAP_READS
 | `outline CHEMIN` | ce que définit un fichier |
 
 Chaque réponse est `chemin:ligne`. La première fois lit tout (environ 40 s et 130 Mo sur un PC Windows), ensuite seulement
-ce qui a changé. L'index reste dans le dossier git et n'est jamais commité. C'est un indice : lis les lignes avant de t'y
-fier.
+ce qui a changé. L'index reste dans le dossier git et n'est jamais commité. C'est un indice : le C++ et le Rust sont
+lus ligne par ligne, donc il manque des définitions. Lis les lignes avant de t'y fier.
 
 Dans Claude Code, les mêmes quatre questions sont le serveur MCP `mandy-index` de [`.mcp.json`](../../.mcp.json) : Claude
 Code demande avant de le lancer. Il faut `python` dans le `PATH`.

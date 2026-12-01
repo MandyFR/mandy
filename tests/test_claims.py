@@ -31,7 +31,8 @@ class BoardTest(unittest.TestCase):
                            "since": T.format(0), "pr": None, "also": []}])
 
     def test_shapes_of_the_line(self):
-        for body in ("claiming: GPU-1", "Claiming: gpu-1 x", "- claiming: GPU-1", "`claiming: GPU-1 x`", "hello\r\nclaiming: GPU-1\r\n"):
+        for body in ("claiming: GPU-1", "Claiming: gpu-1 x", "- claiming: GPU-1", "`claiming: GPU-1 x`", "hello\r\nclaiming: GPU-1\r\n", "**claiming:** GPU-1",
+                     "**claiming: GPU-1**"):
             self.assertEqual([r["id"].upper() for r in rows(say(body))], ["GPU-1"], body)
         for body in ("> claiming: GPU-1", "I am claiming GPU-1", "claiming:", ""):
             self.assertEqual(rows(say(body)), [], body)
@@ -47,6 +48,17 @@ class BoardTest(unittest.TestCase):
         self.assertIsNone(rows(say("claiming: A x"), say("done: A -> #7", "bob", 1))[0]["pr"])
         self.assertEqual(rows(say("claiming: A x"), say("done: A -> #8", hour=1)), [])      # merged or closed
         self.assertEqual(rows(say("claiming: A x"), say("releasing: A", hour=1), say("claiming: A y", "bob", 2))[0]["who"], "bob")
+
+    def test_a_claim_that_lives_is_never_lost(self):
+        closed = [say("claiming: A x"), say("done: A -> #8", hour=1)]
+        self.assertEqual(rows(*closed, say("claiming: A y", "bob", 2))[0]["who"], "bob")
+        self.assertEqual(rows(*closed, say("claiming: A again", hour=2))[0]["what"], "again")
+        both = [say("claiming: A x"), say("claiming: A y", "bob", 1), say("claiming: A z", "carol", 2)]
+        got = rows(*both, say("releasing: A", hour=3))
+        self.assertEqual([(r["who"], r["also"], r["since"]) for r in got], [("bob", ["carol"], T.format(1))])
+        self.assertEqual(rows(*both, say("done: A -> #8", hour=3))[0]["who"], "bob")
+        got = rows(*both, say("done: A -> #8", hour=3), say("claiming: A w", "dan", 4))
+        self.assertEqual([(r["who"], r["also"]) for r in got], [("bob", ["carol", "dan"])])
 
     def test_state(self):
         row = rows(say("claiming: A x"))[0]
