@@ -13,6 +13,7 @@
 </h4>
 
 <p align="center">
+  <a href="docs/fr/README.md">Français</a> |
   <a href="docs/i18n/README.md">Other languages</a> |
   <a href="#where-it-stands">Status</a> |
   <a href="#playing-it">Playing it</a> |
@@ -26,10 +27,14 @@
 </p>
 
 > [!NOTE]
+> **Mandy FR** is an unofficial French-speaking community copy of
+> [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy), with its whole history. The original work and its
+> authors are there. See [About Mandy FR](docs/mandy_fr.md).
+>
 > **Mandy FR** est une copie communautaire francophone de
 > [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy), avec tout son historique. Ce n'est pas un dépôt
-> officiel de Mandy : le travail d'origine et ses auteurs sont là-bas. Voir [docs/fr/README.md](docs/fr/README.md) et
-> le [guide de démarrage en français](docs/i18n/fr/quickstart.md).
+> officiel de Mandy : le travail d'origine et ses auteurs sont là-bas. En français :
+> [jouer](docs/fr/JOUER.md), [contribuer](docs/fr/CONTRIBUER.md), [les règles](docs/fr/README.md).
 
 Leonida runs the Xbox Series version of Grand Theft Auto VI on a Windows PC. The console's CPU is x86-64 like a
 PC's, so the game's own code is loaded and run natively; the console's system software is reimplemented, and its
@@ -48,17 +53,18 @@ game's shaders itself: you need neither the large shader and asset build nor the
 
 > [!NOTE]
 > **This is a continuation of NotRexed's Leonida project (`ItsNotRexed/Leonida`, now private).** The original
-> author has left the project, and development continues here with its full commit history. Credit for the work up to
+> author has left the project, and development continues in ProjectLeonida/mandy, which this repository copies with its
+> full commit history. Credit for the work up to
 > that point belongs to NotRexed and the contributors listed in the history.
 
-Discord: https://discord.gg/ETf4qj5acN · Telegram: https://t.me/mandyport
+Mandy's community: Discord https://discord.gg/ETf4qj5acN · Telegram https://t.me/mandyport
 
 <a id="project-status"></a>
 
 ## Where it stands
 
-**Playable in the open world, at about half the frame rate of the console.** Measured by the maintainer on
-2026-11-28 (this project's own numbers, not quoted from another project):
+**Playable in the open world, at about half the frame rate of the console.** The numbers below are the ones Mandy's
+README gives, measured by its maintainers on the dates shown; they were not measured again here:
 
 | | |
 |---|---|
@@ -130,7 +136,7 @@ the window to give it the mouse, Esc pauses and frees it; the full key table is 
 [d3d12/README.md](d3d12/README.md#keyboard-and-mouse). Lua mods go in `mods\` ([docs/lua-modding.md](docs/lua-modding.md)).
 
 On Linux the same runtime runs under Wine/Proton with VKD3D-Proton: `scripts/play-linux.sh` ([docs/linux.md](docs/linux.md)).
-It has not been measured by the maintainer.
+Mandy's maintainers have not measured it.
 
 ## Known problems
 
@@ -171,8 +177,9 @@ builds into `Documents\Leonida`; `python -I make_game.py --help` lists every opt
 of work space (the asset export alone about 370 GB), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
 AMDGPU target for `llvm-mc` (`scripts\build_llvm_mc.ps1` builds one on Windows) and, for the runtime stage, Visual
 Studio 2022 with the Windows SDK 10.0.26100 or newer; `--stages check,shaders,runtime` needs about 30 GB. Clone with
-`git clone --recursive https://github.com/MandyFR/mandy` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
-translator's contract, [docs/linux.md](docs/linux.md) the Linux steps.
+`git clone --recursive https://github.com/MandyFR/mandy` for the `third_party/rpf9-explorer` submodule.
+[docs/design.md](docs/design.md) has the formats and the translator's contract, [docs/linux.md](docs/linux.md) the
+Linux steps.
 
 | Piece | Where it stands |
 |---|---|
@@ -223,8 +230,9 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
 
 ## Credits
 
-- Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
-  repository continues.
+- Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project.
+- [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy) and its contributors: its continuation, which this
+  repository copies.
 - The Direct3D 12 runtime is a tree of other people's work: [VIctory](https://github.com/Marvisak/VIctory) by
   Marvisak and its contributors (the loader, the runtime services, the Direct3D 12 back end and the shader
   recompiler), [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
@@ -245,7 +253,9 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
   assembly and validation.
 - NVIDIA's DLSS and Streamline files are fetched from NVIDIA's own repositories by `d3d12\Get-NVIDIA-DLSS.cmd`, under
   NVIDIA's licences; this repository does not carry them.
-- Logo: ["Grand Theft Auto VI" icon by SlyDevil](https://www.steamgriddb.com/icon/122618) on SteamGridDB.
+- Logo of this repository (`assets/mandy-fr.svg`): drawn for Mandy FR, letters outlined from Lato Black Italic (SIL Open
+  Font License 1.1). Mandy's logo (`assets/logo.svg`, `assets/logo.png`):
+  ["Grand Theft Auto VI" icon by SlyDevil](https://www.steamgriddb.com/icon/122618) on SteamGridDB.
 
 Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or
 endorsed by them.

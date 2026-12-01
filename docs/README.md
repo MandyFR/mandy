@@ -8,6 +8,9 @@ method, scope and caveats. No game data is included.
 
 | Document | What it covers |
 |---|---|
+| [mandy_fr.md](mandy_fr.md) ([fr](fr/README.md)) | What Mandy FR is, its five rules, following and sending back to Mandy. |
+| [maintaining.md](maintaining.md) ([fr](fr/MAINTENEUR.md)) | When a pull request can be merged, and the gate that says what is missing. |
+| [ai_tools.md](ai_tools.md) ([fr](fr/OUTILS_IA.md)) | The Claude Code commands and reviewer, and the rules for an AI. |
 | [design.md](design.md) | Overall project design, asset status, translator contract and open blockers. |
 | [related_projects.md](related_projects.md) | Prior art we may read and the licence boundaries on it. |
 | [boot_leads.md](boot_leads.md) | Open leads that may move the retail boot further (TLS at module index 0, feature level at device creation, command-list replay, descriptor words, shader corpus count, frame pacing), each with where it lands, how to implement it and how to test it, and a status table: BL-2, BL-5 and BL-6 are done, BL-3 and BL-4 have open pull requests, BL-1 waits for a retail confirmation. |
