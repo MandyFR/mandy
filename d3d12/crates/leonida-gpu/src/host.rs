@@ -1424,6 +1424,29 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
     }
 }
 
+/// PCI vendor ID of the adapter a run would use, without making a device.
+/// `None` when no hardware adapter answers; callers then keep their old
+/// behaviour. `LEONIDA_ADAPTER` is honoured, as it is for the device in
+/// [`create`], otherwise the first hardware adapter Windows would pick.
+pub fn adapter_vendor_id() -> Option<u32> {
+    // SAFETY: plain DXGI enumeration and a description query, no device made.
+    unsafe {
+        if let Some(adapter) = chosen_adapter() {
+            return adapter.GetDesc1().ok().map(|desc| desc.VendorId);
+        }
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            return Some(desc.VendorId);
+        }
+        None
+    }
+}
+
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {

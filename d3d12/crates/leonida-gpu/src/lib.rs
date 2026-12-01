@@ -53,6 +53,8 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub use host::adapter_vendor_id;
 
 /// LOCAL (11/26): the F1 settings menu is shown (host/menu.rs): the title gets no keyboard.
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

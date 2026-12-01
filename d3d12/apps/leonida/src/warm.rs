@@ -18,6 +18,20 @@ const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
+/// PCI vendor id of AMD, whose driver compiler refuses most PSOs when several
+/// processes ask it at once, and faults (`0xc0000005`) when enough are refused.
+const AMD: u32 = 0x1002;
+
+/// Processes to use when `--jobs` was not passed. `None` is a machine with no
+/// DXGI adapter to ask; it keeps the old default.
+fn default_jobs(vendor: Option<u32>, cores: usize) -> usize {
+    if vendor == Some(AMD) {
+        1
+    } else {
+        (cores * 2 / 3).max(1)
+    }
+}
+
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
@@ -60,7 +74,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or_else(|| default_jobs(leonida_gpu::adapter_vendor_id(), cores)).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -227,4 +241,23 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AMD, default_jobs};
+
+    #[test]
+    fn amd_compiles_one_pipeline_at_a_time() {
+        for cores in [1, 4, 16, 32] {
+            assert_eq!(default_jobs(Some(AMD), cores), 1, "{cores} logical cores");
+        }
+    }
+
+    #[test]
+    fn other_vendors_keep_two_thirds_of_the_cores() {
+        assert_eq!(default_jobs(Some(0x10de), 16), 10);
+        assert_eq!(default_jobs(None, 16), 10);
+        assert_eq!(default_jobs(None, 1), 1);
+    }
 }
