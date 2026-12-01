@@ -130,7 +130,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{PixelMask, host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, take_pack_why, with_pixel_mask};
+pub use lower::{PixelMask, host_settings, set_host_max_wave, set_host_min_wave, set_host_nvidia, set_host_rdna, take_pack_why, with_pixel_mask};
 
 /// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
 /// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample

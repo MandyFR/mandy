@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-673 names; 633 have a sentence of a comment below, the others no comment or only a bare list.
+674 names; 634 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -712,6 +712,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_MED3_CLAMP` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` | Whether the median of a value and two constants that are normal numbers or infinities is a clamp (`Lower::med3_clamp`; `LEONIDA_MED3_CLAMP=0`: the general form, as before): the same bits, with fewer instructions (bounds... |
 | `LEONIDA_MESH_COUNTS` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` +2 | A mesh program's own output counts (`LEONIDA_MESH_COUNTS=1`; off by default). |
 | `LEONIDA_MESH_LOOP_EXITS` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` | `LEONIDA_MESH_LOOP_EXITS`, on unless `0` (then a lane at the limit leaves the program from inside the loop, [`Lower::abort_block`], as before). |
+| `LEONIDA_MESH_WAVE32` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_MESH_WAVE32=1` asks it on any host that runs waves of 32 (to try it on NVIDIA, whose waves are always 32), `=0` never. |
 | `LEONIDA_MINMAX_NONZERO` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` | Whether a float maximum or minimum with a constant whose magnitude bits are not all zero leaves out the test for two zeros (`Lower::max_min`; `LEONIDA_MINMAX_NONZERO=0`: as before). |
 | `LEONIDA_NAN_EXACT` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` +1 | Whether a float compare and the program's other NaN tests tell a NaN by its bits (`\|x\| &gt; the bits of infinity`, [`Lower::is_nan_f32`]) instead of an unordered `fcmp` (on; `LEONIDA_NAN_EXACT=0`: as before). |
 | `LEONIDA_NAN_SCRUB_INF` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | Whether the scrub (`LEONIDA_NAN_SCRUB`) holds an infinity at the largest finite half-float of its sign, 65504, instead of making it 0 (on; `LEONIDA_NAN_SCRUB_INF=0`: 0, as before). |

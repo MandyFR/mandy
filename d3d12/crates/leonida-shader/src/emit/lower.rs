@@ -1688,6 +1688,68 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The narrowest wave the host GPU runs (0: not known); see [`set_host_min_wave`].
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The host GPU's `WaveLaneCountMin`: below 32 (Intel Arc runs 16 to 32) the driver may run a
+/// program in waves narrower than the 32 lanes our translation of the console's code assumes,
+/// unless the program asks for its wave size ([`mesh_wave32`]).
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether mesh programs ask for waves of 32 (`WaveSize(32)`), as compute programs that need
+/// the console's lanes already do: on by default on a host whose waves can be narrower than 32
+/// lanes but reach 32 (Intel Arc: 16 to 32), where the driver otherwise picks the width.
+/// `LEONIDA_MESH_WAVE32=1` asks it on any host that runs waves of 32 (to try it on NVIDIA,
+/// whose waves are always 32), `=0` never.
+///
+/// A mesh program has no cross-lane operations here (`Lower::cross_lane` refuses them), but the
+/// console's code still counts on its group being whole waves of 32 or 64: LDS shared within a
+/// wave without barriers, branches the wave takes together. In waves of 16 two host waves run
+/// what was one console wave, unordered. On a B580 (driver 32.0.101.8991) every crash was a
+/// device hang inside mesh programs, also with each mesh draw cut to one pixel, and none with
+/// mesh draws skipped (2026-11-30/12-01).
+pub(super) fn mesh_wave32() -> bool {
+    let set = std::env::var("LEONIDA_MESH_WAVE32").ok();
+    mesh_wave32_for(set.as_deref(), host_min_wave(), host_max_wave())
+}
+
+/// [`mesh_wave32`] for a value of `LEONIDA_MESH_WAVE32` and the host's narrowest and widest wave.
+fn mesh_wave32_for(set: Option<&str>, min: u32, max: u32) -> bool {
+    // (0: the host's waves are not known yet, so nothing is asked of it)
+    let runs_32 = min > 0 && (min..=max).contains(&32);
+    match set {
+        Some("0") => false,
+        Some("1") => runs_32,
+        _ => runs_32 && min < 32,
+    }
+}
+
+#[cfg(test)]
+mod mesh_wave32_tests {
+    use super::mesh_wave32_for;
+
+    #[test]
+    fn mesh_programs_ask_for_waves_of_32_only_where_the_driver_could_pick_narrower() {
+        // Intel Arc (16 to 32): on by default, off when asked.
+        assert!(mesh_wave32_for(None, 16, 32));
+        assert!(!mesh_wave32_for(Some("0"), 16, 32));
+        // NVIDIA (always 32) and AMD RDNA (32 and 64): nothing to fix, unless asked on a host
+        // that runs waves of 32.
+        assert!(!mesh_wave32_for(None, 32, 32));
+        assert!(!mesh_wave32_for(None, 32, 64));
+        assert!(mesh_wave32_for(Some("1"), 32, 32));
+        assert!(mesh_wave32_for(Some("1"), 32, 64));
+        // A host that never runs waves of 32 (older AMD: 64 alone) would refuse `WaveSize(32)`.
+        assert!(!mesh_wave32_for(Some("1"), 64, 64));
+        assert!(!mesh_wave32_for(None, 64, 64));
+        // Not known yet (0): nothing asked.
+        assert!(!mesh_wave32_for(None, 0, 0));
+        assert!(!mesh_wave32_for(None, 0, 32));
+    }
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1824,10 +1886,17 @@ fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and whether mesh programs ask
+/// for waves of 32 ([`mesh_wave32`], which the narrowest wave decides).
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(mesh_wave32()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2181,6 +2250,10 @@ pub(super) fn host_max_wave() -> u32 {
         return lanes;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn host_min_wave() -> u32 {
+    HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -2791,6 +2864,9 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if mesh_wave32() {
+                s.wave_size = Some(32);
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
