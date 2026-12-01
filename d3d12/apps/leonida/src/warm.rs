@@ -26,10 +26,14 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+/// A first run's cache has no pipelines folder yet (the game makes it), and the files below are opened in it.
+fn ensure_folder(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
     let dir = folder()?;
-    // A first run's cache has no pipelines folder yet (the game makes it), and the files below are opened in it.
-    std::fs::create_dir_all(&dir)?;
+    ensure_folder(&dir)?;
     if let Some(these) = these {
         return if store { store_these(&dir, &these) } else { make(&dir, &these) };
     }
@@ -412,4 +416,31 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_folder;
+
+    #[test]
+    fn ensure_folder_makes_keeps_and_names_the_path() {
+        let root = std::env::temp_dir().join(format!("leonida-warm-folder-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("pipelines");
+
+        // Fresh: made, parents included.
+        ensure_folder(&dir).unwrap();
+        assert!(dir.is_dir());
+        // Already there: left as it is.
+        std::fs::write(dir.join("warm-done.txt"), "x").unwrap();
+        ensure_folder(&dir).unwrap();
+        assert!(dir.join("warm-done.txt").is_file());
+        // A file in the way: the error says which path.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        let err = format!("{:#}", ensure_folder(&dir).unwrap_err());
+        assert!(err.contains(&format!("creating {}", dir.display())), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
