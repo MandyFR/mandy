@@ -208,13 +208,39 @@ fn run_cases(
     cases: &[[u32; 4]],
     check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
-    run_cases_on(shader, cases, &[("hardware", false), ("warp", true)], check);
+    run_cases_waves(shader, cases, None, check);
+}
+
+/// As [`run_cases`], for a program lowered for 32-lane host waves: a device
+/// that runs another width is skipped.
+fn run_cases_32(
+    shader: &HostShader,
+    cases: &[[u32; 4]],
+    check: impl FnMut(&str, usize, [u32; 4], u32),
+) {
+    run_cases_waves(shader, cases, Some(32), check);
+}
+
+fn run_cases_waves(
+    shader: &HostShader,
+    cases: &[[u32; 4]],
+    lanes: Option<u32>,
+    check: impl FnMut(&str, usize, [u32; 4], u32),
+) {
+    run_cases_on(
+        shader,
+        cases,
+        &[("hardware", false), ("warp", true)],
+        lanes,
+        check,
+    );
 }
 
 fn run_cases_on(
     shader: &HostShader,
     cases: &[[u32; 4]],
     devices: &[(&str, bool)],
+    lanes: Option<u32>,
     mut check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -227,6 +253,12 @@ fn run_cases_on(
                 continue;
             }
         };
+        if let Some(lanes) = lanes
+            && !host.takes_waves_of(lanes)
+        {
+            eprintln!("{label}: the adapter does not run {lanes}-lane waves; skipped");
+            continue;
+        }
         let (root, pso) = host
             .compute_pipeline(shader)
             .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
@@ -255,10 +287,16 @@ fn run_cases_on(
         }
         ran += 1;
     }
-    if ran == 0 && devices.iter().all(|&(_, warp)| !warp) {
-        // A case for the hardware adapter alone, on a machine without one.
-        eprintln!("no SM 6.6 hardware device; a hardware-only case not run");
-        return;
+    if ran == 0 {
+        if let Some(lanes) = lanes {
+            eprintln!("no SM 6.6 device that runs {lanes}-lane waves; not run");
+            return;
+        }
+        if devices.iter().all(|&(_, warp)| !warp) {
+            // A case for the hardware adapter alone, on a machine without one.
+            eprintln!("no SM 6.6 hardware device; a hardware-only case not run");
+            return;
+        }
     }
     assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
 }
@@ -385,7 +423,7 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let inputs = cases.map(|(input, _)| input);
     for (wide, opcode) in [0x2c, 0x2d].into_iter().enumerate() {
         let shader = build_valu_cs(&pack_words(opcode));
-        run_cases(&shader, &inputs, |backend, i, _, got| {
+        run_cases_32(&shader, &inputs, |backend, i, _, got| {
             assert_eq!(got, cases[i].1[wide], "{backend}, opcode {opcode:#x}");
         });
     }
@@ -393,7 +431,7 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
         0xBE90_2D00, // s_quadmask_b64 s[16:17], s[0:1]
         vop1(1, 0, sgpr(17)),
     ]);
-    run_cases(&high, &inputs, |backend, _, _, got| {
+    run_cases_32(&high, &inputs, |backend, _, _, got| {
         assert_eq!(got, 0, "{backend}: high dword");
     });
 }
@@ -713,15 +751,21 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
             let shader = build_cs(&body, 32, 0);
             let inputs: Vec<[u32; 4]> = selectors.iter().map(|&(a, b)| [a, b, 0, 0]).collect();
             // Cross-lane code declares WaveSize(32), which WARP's pipeline
-            // creation refuses: hardware only.
-            run_cases_on(&shader, &inputs, &[("hardware", false)], |backend, i, inp, got| {
-                let want = permlane_source(u32::from(read), inp[0], inp[1], cross);
-                assert_eq!(
-                    got, want,
-                    "{backend}: op {op:#x} selectors {:08x?}, lane {read}",
-                    selectors[i]
-                );
-            });
+            // creation refuses: hardware only, and only if it runs 32-lane waves.
+            run_cases_on(
+                &shader,
+                &inputs,
+                &[("hardware", false)],
+                Some(32),
+                |backend, i, inp, got| {
+                    let want = permlane_source(u32::from(read), inp[0], inp[1], cross);
+                    assert_eq!(
+                        got, want,
+                        "{backend}: op {op:#x} selectors {:08x?}, lane {read}",
+                        selectors[i]
+                    );
+                },
+            );
         }
     }
 }
@@ -1846,6 +1890,7 @@ fn ds_min_max_f32_order_floats_and_return_the_old_value() {
                 &shader,
                 &cases,
                 &[("hardware", false)],
+                Some(32),
                 |backend, _, inp, got| {
                     let (old, data) = (f32::from_bits(inp[0]), f32::from_bits(inp[1]));
                     let want = if old_result {
@@ -1890,7 +1935,7 @@ fn ds_min_max_f32_are_atomic_across_waves() {
         body.push(S_BARRIER);
         body.extend(ds(DS_READ_B32, 0, 5, 0));
         let shader = build_cs(&body, 64, 512);
-        run_cases(
+        run_cases_32(
             &shader,
             &[[init.to_bits(), 0, 32, 0]],
             |backend, _, _, got| {
@@ -1946,7 +1991,7 @@ fn lds_subtracts_return_the_old_value_and_subtract() {
         for old_result in [true, false] {
             // (One thread with LDS declares WaveSize(32), which WARP refuses: hardware only, as above.)
             let shader = build_cs(&lds_subtract_body(negated_add, old_result), 1, 512);
-            run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+            run_cases_on(&shader, &cases, &[("hardware", false)], Some(32), |backend, _, inp, got| {
                 let want = if old_result { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
                 assert_eq!(
                     got,
@@ -1980,7 +2025,7 @@ fn lds_subtracts_are_atomic_across_waves() {
         body.extend(ds(DS_READ_B32, 0, 5, 0));
         let shader = build_cs(&body, 64, 512);
         for init in [10_000u32, 5, 0] {
-            run_cases(&shader, &[[init, 0, 0, 0]], |backend, _, _, got| {
+            run_cases_32(&shader, &[[init, 0, 0, 0]], |backend, _, _, got| {
                 let want = init.wrapping_sub((0..64).sum::<u32>());
                 assert_eq!(got, want, "{backend}: 64 threads from {init}: {got}, want {want} (negated add: {negated_add})");
             });
@@ -2294,6 +2339,10 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         let Ok(host) = Host::new(warp) else {
             continue;
         };
+        if !host.takes_waves_of(32) {
+            eprintln!("{label}: the adapter does not run 32-lane waves; skipped");
+            continue;
+        }
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(p) => p,
             // WARP does not support fixed WaveSize(32) on SM 6.6.
@@ -2410,7 +2459,7 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             lower::TEST_RDNA.set(None);
             written.push(shader.dxil.clone());
             let mut all = Vec::new();
-            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            run_cases_on(&shader, &cases, &[("hardware", false)], None, |_, _, _, r| all.push(r));
             got.push(all);
         }
         assert_ne!(written[0], written[1], "{name}: written alike");
@@ -2491,7 +2540,7 @@ fn host_forms_give_what_the_spelled_out_ones_give() {
             let shader = build_valu_cs(&body);
             lower::TEST_RDNA.set(None);
             let mut all = Vec::new();
-            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            run_cases_on(&shader, &cases, &[("hardware", false)], None, |_, _, _, r| all.push(r));
             results.push(all);
         }
         if results[0].is_empty() {
@@ -2543,7 +2592,7 @@ fn legacy_plain_forms_give_what_the_spelled_out_one_gives() {
             lower::TEST_LEGACY_PLAIN.set(None);
             written.push(shader.dxil.clone());
             let mut all = Vec::new();
-            run_cases_on(&shader, &cases, &[("hardware", false), ("warp", true)], |device, _, _, r| {
+            run_cases_on(&shader, &cases, &[("hardware", false), ("warp", true)], None, |device, _, _, r| {
                 all.push((device.to_owned(), r))
             });
             got.push(all);

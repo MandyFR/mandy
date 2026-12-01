@@ -352,6 +352,10 @@ fn a_packed_program_runs_every_console_group_once_with_its_own_ids() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else { return };
+    if !host.takes_waves_of(32) {
+        eprintln!("SKIP: the adapter does not run 32-lane waves");
+        return;
+    }
     for shape in [[32, 1, 1], [8, 4, 1], [4, 8, 1], [4, 4, 2], [2, 2, 8]] {
         let native = program(shape, 0, &[]);
         let plain = translate(&native, 0).expect("translated");
@@ -395,6 +399,10 @@ fn a_packed_program_keeps_each_console_groups_memory_to_itself() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else { return };
+    if !host.takes_waves_of(32) {
+        eprintln!("SKIP: the adapter does not run 32-lane waves");
+        return;
+    }
     // 128 bytes a group: 4 groups take 512 of the 32 KiB, 8 groups 1 KiB
     let native = program([32, 1, 1], 32, &neighbours());
     let plain = translate(&native, 0).expect("translated");
@@ -434,6 +442,10 @@ fn a_grid_past_what_one_dimension_holds_is_folded_and_run_once() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else { return };
+    if !host.takes_waves_of(32) {
+        eprintln!("SKIP: the adapter does not run 32-lane waves");
+        return;
+    }
     let native = program([32, 1, 1], 0, &[]);
     let packed = translate(&native, 2).expect("translated");
     // 131,075 groups: 65,538 host groups, which need a second row
@@ -462,6 +474,10 @@ fn lane_five() -> Vec<u32> {
 fn a_packed_program_reads_the_lanes_of_its_own_console_group() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else { return };
+    if !host.takes_waves_of(32) {
+        eprintln!("SKIP: the adapter does not run 32-lane waves");
+        return;
+    }
     let native = program([32, 1, 1], 0, &lane_five());
     let names: Vec<String> = crate::gfx10::decode(&native.code)
         .unwrap()
@@ -586,6 +602,10 @@ fn packing_times() {
         eprintln!("no hardware device: nothing timed");
         return;
     };
+    if !host.takes_waves_of(32) {
+        eprintln!("SKIP: the adapter does not run 32-lane waves; nothing timed");
+        return;
+    }
     // SAFETY: DXGI calls with valid out values.
     let card = unsafe {
         use windows::Win32::Graphics::Dxgi::*;

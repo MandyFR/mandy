@@ -14,6 +14,17 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+/// The hardware device when it runs 32-lane waves, which these programs lower
+/// for; `Err` otherwise.
+fn host_32() -> Result<Host, String> {
+    let host = Host::new(false)?;
+    if host.takes_waves_of(32) {
+        Ok(host)
+    } else {
+        Err("the adapter does not run 32-lane waves".into())
+    }
+}
+
 /// 64 threads in one console wave. Each thread t holds the bit `1 << (t >> 1)`; the threads
 /// below s0 (a root constant) OR theirs over the wave inside `if (t < s0) { ... }` and store
 /// the result to dword 0 of the raw UAV.
@@ -191,8 +202,8 @@ fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
     let in_a_row = terms.iter().copied().reduce(add).unwrap();
     assert_ne!(tree[0], in_a_row, "these terms tell the tree from another order");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return;
     };
     let (root, pso) = match host.compute_pipeline(&shader) {
@@ -295,8 +306,8 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
 /// device that takes it.
 fn dispatched(shader: &HostShader, constants: &[u32]) -> Option<u32> {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return None;
     };
     let (root, pso) = match host.compute_pipeline(shader) {
@@ -475,8 +486,8 @@ fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
-        let Ok(host) = Host::new(false) else {
-            eprintln!("no SM 6.6 hardware device; not run");
+        let Ok(host) = host_32() else {
+            eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
             return;
         };
         let Ok((root, pso)) = host.compute_pipeline(&shader) else {
@@ -549,8 +560,8 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     // On a GPU that takes waves of 32 (two host waves for the console's one): the OR is of
     // both halves, whichever half's lanes take the branch.
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return;
     };
     let (root, pso) = match host.compute_pipeline(&shader) {
@@ -593,8 +604,8 @@ fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
 
 /// As [`on_the_card`], and gives the first `dwords` dwords of the UAV.
 pub(super) fn whole_uav(shader: &HostShader, constants: [u32; 2], dwords: u32) -> Option<Vec<u32>> {
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return None;
     };
     let Ok((root, pso)) = host.compute_pipeline(shader) else {
@@ -783,8 +794,8 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return;
     };
     let run = |shader: &HostShader| -> Option<Vec<u32>> {
@@ -845,8 +856,8 @@ fn permuted(body: &[u32], wave64: bool) -> Option<Vec<u32>> {
         v.validate(&mut copy).expect("DXIL validation failed (64-lane waves)");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return None;
     };
     let Ok((root, pso)) = host.compute_pipeline(&shader) else {
@@ -1031,10 +1042,6 @@ fn a_branch_that_writes_lds_two_different_values_keeps_64_lanes() {
 
 #[test]
 fn both_host_waves_observe_the_lds_flag_after_the_join() {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
-    };
-
     let native = flag_program(Some(1));
     let p = crate::spill::build(&native).expect("build");
     let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
@@ -1043,24 +1050,10 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
         validator.validate(&mut dxil).expect("validate the split wave shader");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware adapter, skipping flag dispatches");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 adapter that runs 32-lane waves, skipping flag dispatches");
         return;
     };
-    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-    // SAFETY: the output points at a feature structure of the specified size.
-    unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS1,
-            (&raw mut waves).cast(),
-            size_of_val(&waves) as u32,
-        )
-    }
-    .expect("query host wave sizes");
-    if !waves.WaveOps.as_bool() || waves.WaveLaneCountMax != 32 {
-        eprintln!("not a 32-lane host, skipping flag dispatches");
-        return;
-    }
     let (root, pso) = host.compute_pipeline(&shader).expect("create the split wave pipeline");
     for active in [0, 1, 31, 32, 33, 63, 64] {
         // Exercise both sides of the branch's scalar skip.
@@ -1147,10 +1140,6 @@ fn wave_prefix_program(lane_dependent: bool) -> NativeProgram {
 
 #[test]
 fn a_first_lane_read_of_a_wave_alike_sum_under_a_wave_alike_loop() {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
-    };
-
     let native = wave_prefix_program(false);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     assert!(
@@ -1168,23 +1157,10 @@ fn a_first_lane_read_of_a_wave_alike_sum_under_a_wave_alike_loop() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return;
     };
-    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-    // SAFETY: the output has the layout and size required by OPTIONS1.
-    unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS1,
-            (&raw mut waves).cast(),
-            size_of_val(&waves) as u32,
-        )
-    }.expect("query wave capabilities");
-    if !(waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32) {
-        eprintln!("the device does not support wave32; hardware dispatch skipped");
-        return;
-    }
     let (root, pso) = host.compute_pipeline(&shader).expect("wave32 prefix pipeline");
     let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     let out = host
@@ -1246,8 +1222,8 @@ fn the_console_threads_of_an_8_by_8_wave64_group_are_each_given_once() {
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return;
     };
     let (root, pso) = match host.compute_pipeline(&shader) {
@@ -1379,7 +1355,7 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         v.validate(&mut shader.dxil.clone()).unwrap_or_else(|e| panic!("DXIL validation: {e}"));
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else { return };
+    let Ok(host) = host_32() else { return };
     let (root, pso) = host.compute_pipeline(&shader).expect("the host makes the 32-lane pipeline");
     for (count, active, expected_or) in [(45u32, 45usize, 0x007F_FFFFu32), (1, 1, 1), (33, 33, 0x1_FFFF), (0, 64, u32::MAX)] {
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
@@ -1640,7 +1616,7 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
 #[test]
 fn the_console_threads_of_groups_of_other_shapes_are_each_given_once() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let host = Host::new(false);
+    let host = host_32();
     // (the last four are the one-row groups the title's programs of this kind have)
     let shapes = [(8u32, 8u32), (16, 4), (4, 16), (2, 32), (64, 2), (16, 16), (32, 32), (64, 1), (128, 1), (160, 1), (256, 1)];
     for (w, h) in shapes {
@@ -1672,7 +1648,7 @@ fn the_console_threads_of_groups_of_other_shapes_are_each_given_once() {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         let Ok(host) = &host else {
-            eprintln!("no SM 6.6 hardware device; {w} x {h} not run");
+            eprintln!("no SM 6.6 device that runs 32-lane waves; {w} x {h} not run");
             continue;
         };
         let threads = (w * h) as usize;
@@ -1754,8 +1730,8 @@ fn exchanges_that_run_once_meet_once() {
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
+    let Ok(host) = host_32() else {
+        eprintln!("no SM 6.6 device that runs 32-lane waves; not run");
         return;
     };
     for (name, shader) in [("shared pair", &shared), ("own dwords", &own)] {
@@ -1975,7 +1951,7 @@ fn one_d_wave64_group_skips_entry_ticket_barrier_and_keeps_thread_ids() {
     }
 
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
+    let Ok(host) = host_32() else {
         return;
     };
     let want: Vec<u32> = (1..=128).collect();

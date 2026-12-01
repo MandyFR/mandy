@@ -137,6 +137,22 @@ impl Host {
         }
     }
 
+    /// Whether this adapter runs programs of `lanes`-lane waves: the software
+    /// adapter runs 4, so a test that assumes the card's 32 asks first.
+    pub(super) fn takes_waves_of(&self, lanes: u32) -> bool {
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a plain feature query into a structure of its own size.
+        let known = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+        }
+        .is_ok();
+        known && (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&lanes)
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.
