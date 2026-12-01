@@ -26,6 +26,12 @@ pwsh -NoProfile -File scripts\game-gate.ps1 stop -RunDir <run folder>
 - **Reaching the world.** The gate does not drive the menus. Pass key presses with `LEONIDA_KEYS`; they are timed from the start of the process, so allow for the precompile.
 - **The caches.** `-Data` keeps its caches (`cache-2`); only the saves are copied. The first start after a translator change translates every shader again: run once before measuring.
 - **Ending the run.** It stops when the time in the world reaches `-WorldSeconds`, when a `STOP` file appears in the run folder (`stop`), or after `-MaxMinutes` (45).
+- **Memory stop.** It also stops the run, the same clean way and with the reason `memory`, before memory runs out. A memory pile-up has taken a PC's whole Windows down, not only the device. It reads the runtime's memory lines (every 5 s, builds with diagnostics) and stops when:
+  - the game's private bytes pass `-StopPrivateMB` (default: 90 % of this PC's commit limit);
+  - the PC has less than `-StopCommitLeftMB` left to commit for 20 s (default: the larger of 128 MB and 0.25 % of the limit; on a PC with no page file a normal run can leave a few hundred MB);
+  - video memory stays over the system's budget for `-StopOverBudgetSeconds` (60).
+
+  0 turns a limit off. The limits go into `run.json` (`memory_stop`) and the summary (`memory.stop_limits`).
 - **How it stops.** With `WM_SYSCOMMAND`/`SC_CLOSE`, the runtime's own end: the title is suspended and the pipeline cache saved. It kills the game only if it has not ended 60 s later.
 - **Exit code.** 0 PASS, 1 FAIL, 2 ERROR. `start` exits when the detached run is created.
 
@@ -60,7 +66,7 @@ Times are seconds since the run started. The summary holds numbers, switch names
 | `memory` | Peaks over the whole run, from the runtime's memory line and video memory line (every 5 s; builds with diagnostics only, otherwise `source` is null): the process's private bytes and when (`private_max_mb`, `private_max_at_s`), the most of them in physical memory, the least the PC had left to commit and when, the card's video memory in use at its most and when, with the budget the system gave then (`vram_in_use_max_mb`, `vram_max_at_s`, `vram_budget_at_max_mb`), the seconds spent over that budget, and the most of the PC's memory shared with the card in use. The video memory is what the system counts for this process, less than a tool like `nvidia-smi` shows for the whole card |
 | `crash` | `kind` is `none`, `device_lost`, `panic` or `fault`. It also gives the time, the code, the module kind (`runtime`, `title`, `driver`, `system`, `unknown`) and the access (read/write). `title_watchdog` marks a write at address 0 in the title more than 25 s after the last frame line. `count` is the number of crashes |
 | `exit` | The game's exit code, and its kind: `clean`, `device_lost` (0x887A0005), `killed` or `other` |
-| `stop` | Why it was stopped (`target`, `stop_file`, `timeout`, `relaunched`), whether it was killed, whether the cache was saved, whether the suspend was in time |
+| `stop` | Why it was stopped (`target`, `stop_file`, `timeout`, `relaunched`, `memory` with the limit passed in `memory_why`), whether it was killed, whether the cache was saved, whether the suspend was in time |
 | `verdict` | `result`, `reasons`, `warnings`, `min_world_s` |
 
 ## The verdict
@@ -79,6 +85,7 @@ Times are seconds since the run started. The summary holds numbers, switch names
 - `exited_before_stop`;
 - `present_gap`;
 - `world_time_short`: the time limit came first;
+- `memory_stop`: the memory stop ended the run, which was on its way to running out;
 - `not_alive_at_stop`;
 - `world_not_reached`, when the game ended before reaching the world.
 
