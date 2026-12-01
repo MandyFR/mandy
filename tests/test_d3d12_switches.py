@@ -12,6 +12,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -186,6 +187,13 @@ class CommittedPageTest(unittest.TestCase):
             self.assertEqual(ds.main(["--name", "leonida_ab"]), 0)
             self.assertEqual(ds.main(["--name", "NO_SUCH_NAME_HERE"]), 1)
         self.assertIn("| `LEONIDA_AB` |", out.getvalue())
+
+    def test_the_default_path(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            os.makedirs(os.path.join(tmp, "d3d12", "docs"))
+            with mock.patch.object(ds, "gather", return_value={}):
+                self.assertEqual(ds.main(["--root", tmp]), 0)
+            self.assertTrue(os.path.isfile(os.path.join(tmp, *ds.PAGE.split("/"))))
 
     def test_the_default_page_is_current_once_made(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
