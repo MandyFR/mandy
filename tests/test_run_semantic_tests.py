@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import _thread
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +68,33 @@ def run(*argv):
 def cli(*argv, timeout=15):
     return subprocess.run([sys.executable, "-I", os.path.join(ROOT, "scripts", "run_semantic_tests.py"), *argv],
                           capture_output=True, text=True, timeout=timeout)
+
+
+class ShardTest(unittest.TestCase):
+    def parts(self, modules, n):
+        seen = []
+
+        def ran(directory, module, *rest):
+            seen.append(module)
+            return 0, 1, "", True
+        out = []
+        for part in range(1, n + 1):
+            del seen[:]
+            with mock.patch.object(r, "test_modules", return_value=list(modules)), mock.patch.object(r, "run_module", ran), \
+                    mock.patch.object(r, "module_path", return_value=__file__), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(r.main(["suite", "-j", "2", "--shard", f"{part}/{n}"]), 0)
+            out.append(sorted(seen))
+        return out
+
+    def test_the_parts_cover_every_file_once_and_keep_a_package_whole(self):
+        modules = [f"test_{i}" for i in range(7)] + ["pkg.__init__", "pkg.test_x", "pkg.test_y"]
+        parts = self.parts(modules, 3)
+        self.assertEqual(sorted(sum(parts, [])), sorted(modules))
+        self.assertTrue({"pkg.__init__", "pkg.test_x", "pkg.test_y"} <= set(parts[0]))
+
+    def test_serial_runs_take_no_shard(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            r.main(["suite", "-j", "1", "--shard", "1/2"])
 
 
 class RunnerTest(unittest.TestCase):
