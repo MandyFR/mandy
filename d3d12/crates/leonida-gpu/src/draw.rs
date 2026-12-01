@@ -865,10 +865,22 @@ fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
     !builder
         && p.stages.iter().all(|stage| {
             let t = stage.translated();
-            !t.stores
-                || (!(t.stores_past_views || t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES))
-                    && crate::pipeline::stores_bound(&stage.shader, t))
+            stage_declared(
+                t.stores,
+                t.stores_past_views,
+                t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES),
+                || crate::pipeline::stores_bound(&stage.shader, t),
+            )
         })
+}
+
+/// Whether what one stage stores to buffers is all declared at its bind ([`stores_declared`]):
+/// it stores nothing (`stores`: it can); or it stores through buffer views alone (`past_views`:
+/// not), picks no view from the heap (`heap`: it has the root SRV
+/// [`leonida_shader::emit::SLOT_STRIDES`]), and all it stores goes through views bound to it
+/// (`bound`, asked last: [`crate::pipeline::stores_bound`] starts a thread the first time).
+fn stage_declared(stores: bool, past_views: bool, heap: bool, bound: impl FnOnce() -> bool) -> bool {
+    !stores || (!(past_views || heap) && bound())
 }
 
 /// Why [`stores_declared`] says no of a pipeline, as the frame-rate line counts the batches that
@@ -962,27 +974,27 @@ fn undeclared_kind(builder: bool, stages: &[StoringStage]) -> Undeclared {
         return Undeclared::Builder;
     }
     for s in stages {
-        if s.by_address {
-            return Undeclared::ByAddress;
+        if stage_declared(true, s.past_views, s.heap, || s.bound == Some(true)) {
+            continue;
         }
-        if s.past_views {
-            return Undeclared::PastViews;
-        }
-        if s.heap {
+        return if s.by_address {
+            Undeclared::ByAddress
+        } else if s.past_views {
+            Undeclared::PastViews
+        } else if s.heap {
             // (A stage whose stores are all bound stores through no view of the heap.)
-            return match (s.picks, s.bound) {
+            match (s.picks, s.bound) {
                 (Some(true), _) => Undeclared::HeapStores,
                 (_, Some(true)) => Undeclared::HeapReadsBound,
                 (Some(false), Some(false)) => Undeclared::HeapReadsUnbound,
                 (Some(false), None) => Undeclared::HeapReadsNotYet,
                 (None, _) => Undeclared::HeapNotYet,
-            };
-        }
-        match s.bound {
-            Some(true) => {}
-            Some(false) => return Undeclared::NotBound,
-            None => return Undeclared::NotYet,
-        }
+            }
+        } else if s.bound == Some(false) {
+            Undeclared::NotBound
+        } else {
+            Undeclared::NotYet
+        };
     }
     Undeclared::Other
 }
@@ -7095,7 +7107,21 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod batch_tests {
-    use super::batch_stale;
+    use super::{batch_stale, stage_declared};
+
+    /// What a stage that stores needs for a batch to stay open past it
+    /// (`LEONIDA_INDIRECT_BATCH=4`): it stores through buffer views alone, picks no view from the
+    /// heap, and all it stores goes through views bound to it, which is asked last.
+    #[test]
+    fn a_stage_is_declared_when_it_stores_through_its_bound_views_alone() {
+        let not_asked = || -> bool { panic!("stores_bound asked") };
+        assert!(stage_declared(false, true, true, not_asked), "it stores nothing");
+        assert!(!stage_declared(true, true, false, not_asked), "it stores past views");
+        assert!(!stage_declared(true, false, true, not_asked), "it picks views from the heap");
+        assert!(!stage_declared(true, true, true, not_asked));
+        assert!(stage_declared(true, false, false, || true));
+        assert!(!stage_declared(true, false, false, || false), "a store through a view its bind does not declare");
+    }
     use crate::host::Spans;
 
     /// With 3 an execution leaves the open batch only when shaders recorded since its pass may
