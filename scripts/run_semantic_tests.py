@@ -327,6 +327,14 @@ def run_module(directory, module, pattern, verbose, timeout=None):
     return code, count or 0, out, include_children
 
 
+def shard(text):
+    """(I, N) of `I/N`: part I of N."""
+    m = re.fullmatch(r"([1-9]\d{0,2})/([1-9]\d{0,2})", text)
+    if not m or int(m.group(1)) > int(m.group(2)):
+        raise argparse.ArgumentTypeError("shard must be I/N with 1 <= I <= N")
+    return int(m.group(1)), int(m.group(2))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("directory", help="the suite's folder, tests/semantic")
@@ -336,7 +344,11 @@ def main(argv=None):
     ap.add_argument("--timeout", type=positive_seconds, default=None, metavar="SECONDS",
                     help=f"positive finite time limit up to {MAX_TIMEOUT_SECONDS} seconds (24 hours) per module "
                          "subprocess, or for the whole discover subprocess with -j 1 (default: no limit)")
+    ap.add_argument("--shard", type=shard, default=(1, 1), metavar="I/N",
+                    help="run part I of N of the files (default: 1/1, all of them); not with -j 1")
     a = ap.parse_args(argv)
+    if a.jobs <= 1 and a.shard != (1, 1):
+        ap.error("--shard needs -j 2 or more")
     directory = os.path.abspath(a.directory)
     modules = test_modules(directory, a.pattern)
     if not modules:
@@ -346,6 +358,15 @@ def main(argv=None):
         return run_discover(directory, a.pattern, a.verbose, a.timeout)
     # Largest files first: they tend to run longest, and one started last would set the wall time alone.
     modules.sort(key=lambda m: -os.path.getsize(module_path(directory, m)))
+    # Spread the sorted files over the parts; a package stays whole, in part 1, with its initializer.
+    part, parts = a.shard
+    packages = {m.partition(".")[0] for m in modules if "." in m}
+    whole = [m for m in modules if m.partition(".")[0] in packages]
+    single = [m for m in modules if m.partition(".")[0] not in packages]
+    modules = (whole if part == 1 else []) + single[part - 1::parts]
+    if not modules:
+        print(f"no {a.pattern} files for shard {part}/{parts} in {directory}")
+        return 1
     # A package's modules start once its initializer has run and reported no `load_tests` hook of its own.
     children = {}
     for module in modules:

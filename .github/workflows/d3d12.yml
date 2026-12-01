@@ -26,6 +26,11 @@ on:
       - ".github/workflows/d3d12.yml"
   workflow_dispatch:
 
+env:
+  # Line numbers in a failing test's backtrace, without the rest of the debug information: faster to build.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
+
 permissions:
   contents: read
 
@@ -66,23 +71,54 @@ jobs:
             d3d12-windows-cargo-
       - name: Build
         run: cargo build --workspace --all-targets --locked
-      # The features of the executable people run (d3d12/scripts/build-nvidia.ps1, without dlss); no other step builds them.
-      - name: Build as shipped (diagnostics, mimalloc)
-        run: cargo build -p leonida --features diagnostics,mimalloc --locked
       # The software adapter of the runner does not do the depth bounds test as this one expects, and #2663 fixes that
       # in the renderer; drop the --skip with it. A failing test here also stops the crates after leonida-gpu.
       - name: Tests (no GPU, no game data)
         timeout-minutes: 30
         run: cargo test --workspace --exclude xtask --locked -- --skip depth_bounds_pipeline_loads_and_filters_draws
-      # tests/replay.rs is compiled only with the diagnostics feature.
-      - name: Replay test (diagnostics)
-        timeout-minutes: 15
-        run: cargo test -p leonida-gpu --features diagnostics --test replay --locked
       # Report only until host.rs and lower.rs are split under the limit; make it blocking then.
       - name: Asset policy (report)
         continue-on-error: true
+        if: github.event_name != 'pull_request'
         run: cargo test -p xtask --locked
       # Report only until the existing findings are fixed; make it blocking (-D warnings) then.
       - name: Clippy (report)
         continue-on-error: true
+        if: github.event_name != 'pull_request'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  shipped:
+    name: d3d12 shipped (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 70
+    defaults:
+      run:
+        working-directory: d3d12
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's own rustup installs the toolchain pinned in d3d12/rust-toolchain.toml, no third-party action.
+      - name: Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          echo "RUSTC_HASH=$(rustc -vV | tr -d '\r' | awk '/^commit-hash: /{print $2}')" >> "$GITHUB_ENV"
+      - name: Cache Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: d3d12-windows-cargo-${{ env.RUSTC_HASH }}-${{ hashFiles('d3d12/Cargo.lock') }}
+          restore-keys: |
+            d3d12-windows-cargo-${{ env.RUSTC_HASH }}-
+            d3d12-windows-cargo-
+      # The features of the executable people run (d3d12/scripts/build-nvidia.ps1, without dlss); no other step builds them.
+      - name: Build as shipped (diagnostics, mimalloc)
+        run: cargo build -p leonida --features diagnostics,mimalloc --locked
+      # tests/replay.rs is compiled only with the diagnostics feature.
+      - name: Replay test (diagnostics)
+        timeout-minutes: 15
+        run: cargo test -p leonida-gpu --features diagnostics --test replay --locked
