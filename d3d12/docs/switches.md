@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-662 names; 622 have a sentence of a comment below, the others no comment or only a bare list.
+663 names; 623 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -147,7 +147,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_BARRIER_TEST` | see the code |  |  |  | `leonida-gpu/copystat.rs` +2 | Whether an experiment on barriers is on (`LEONIDA_BARRIER_TEST`): bit 0 for `groups` (the title's barrier groups record no wait for earlier shader writes), bit 1 for `indirect` (the pass that bounds an indirect command r... |
 | `LEONIDA_BARRIER_WAITS` | on, `0` turns it off | yes |  | yes | `leonida-gpu/copystat.rs` | `LEONIDA_AB=&lt;s&gt;,LEONIDA_BARRIER_WAITS` (off: both kinds of waits left out, as `both`). |
 | `LEONIDA_BATCH_DESCRIPTORS` | see the code | yes |  | yes | `leonida-gpu/descriptor/host.rs` +2 | ... table instead of one `CopyDescriptorsSimple` call a slot (`LEONIDA_BATCH_DESCRIPTORS=1`, or by turns with `LEONIDA_AB`; off by default).... |
-| `LEONIDA_BATCH_HEAP_READS` | off unless set and not `0` | yes |  |  | `leonida-gpu/draw.rs` +1 | `LEONIDA_BATCH_HEAP_READS=1` (`LEONIDA_AB` can turn it on and off while the title runs): with `LEONIDA_INDIRECT_BATCH=4`, a stage that picks views from the heap no longer ends the open batch for that alone ([`stage_decla... |
+| `LEONIDA_BATCH_HEAP_READS` | on, `0` turns it off | yes |  |  | `leonida-gpu/draw.rs` +1 | A stage that loads views from the heap only to read through them ends none, unless `LEONIDA_BATCH_HEAP_READS=0` ([`batch_heap_reads`]), where every stage that loads views from the heap ends it. |
 | `LEONIDA_BATCH_KEPT` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | (`LEONIDA_BATCH_KEPT`: read once, so that the whole submission goes one way while `LEONIDA_AB` flips it.) |
 | `LEONIDA_BATCH_SCRATCH_POOL` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | Whether the scratch buffers of the batched clamps ([`HostList::batch_place`]) are shared by the lists (`LEONIDA_BATCH_SCRATCH_POOL=0`: a list keeps every one it ever took for as long as it lives, as before; `LEONIDA_AB`... |
 | `LEONIDA_BATCH_TEXTURE_DISPATCHES` | on, `0` turns it off | yes |  |  | `leonida-gpu/draw.rs` | `LEONIDA_BATCH_TEXTURE_DISPATCHES=0`: every dispatch ends the batch, as before (an A/B switch, `LEONIDA_AB`). |
