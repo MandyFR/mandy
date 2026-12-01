@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mandy-index": {
+      "command": "python",
+      "args": ["-I", "scripts/ai_index.py", "mcp"]
+    }
+  }
+}
