@@ -15,9 +15,10 @@
 # -MaxMinutes; it kills the game only if it has not ended 60 s later. Exit code: 0 PASS, 1 FAIL, 2 ERROR.
 # Options: -WorldSeconds (300), -MaxMinutes (45), -More 'LEONIDA_X=1;LEONIDA_Y=2', -PlayArgs '-SeriesS -NoFrameGen'.
 # Memory stop (from the runtime's memory lines, every 5 s, builds with diagnostics): the run is stopped the same
-# clean way, with the reason `memory`, when the game's private bytes pass -StopPrivateMB (90 % of this PC's commit
-# limit), when the PC has less than -StopCommitLeftMB left to commit for 20 s (the larger of 128 MB and 0.25 % of
-# the limit), or when video memory stays over the system's budget for -StopOverBudgetSeconds (60). 0 turns one off.
+# clean way, with the reason `memory`, when the game's private bytes pass -StopPrivateMB (the lower of 90 % of this
+# PC's commit limit and 1.25 x its memory), when the PC has less than -StopCommitLeftMB left to commit for 20 s
+# (the larger of 128 MB and 0.25 % of the limit), or when video memory stays over the system's budget for
+# -StopOverBudgetSeconds (60). 0 turns one off.
 param(
     [Parameter(Mandatory, Position = 0)][ValidateSet('run', 'start', 'stop')][string]$Verb,
     [string]$Game = '',
@@ -124,7 +125,10 @@ $moreText
 # The memory stop's limits, from this PC's commit limit unless given (0 turns one off). On a PC with no page file a
 # normal run can leave a few hundred MB to commit: the floor is low and must hold for 20 s.
 $commitLimitMB = [math]::Floor((Get-CimInstance Win32_OperatingSystem).TotalVirtualMemorySize / 1KB)
-if ($StopPrivateMB -lt 0) { $StopPrivateMB = [int]($commitLimitMB * 0.9) }
+$physicalMB = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
+# With a large page file the commit limit is far above what the PC survives: two Windows crashes (0x10E) came at
+# about 100 GB private on a PC with 64 GB of memory and a 175 GB limit. So also no more than 1.25 x the memory.
+if ($StopPrivateMB -lt 0) { $StopPrivateMB = [int][math]::Min($commitLimitMB * 0.9, $physicalMB * 1.25) }
 if ($StopCommitLeftMB -lt 0) { $StopCommitLeftMB = [int][math]::Max(128, $commitLimitMB * 0.0025) }
 $gpu = Get-CimInstance Win32_VideoController | Sort-Object { [uint64]$_.AdapterRAM } -Descending | Select-Object -First 1
 $builtWith = Join-Path $repo 'd3d12\target\diag\built-with.txt'

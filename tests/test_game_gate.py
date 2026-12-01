@@ -374,6 +374,9 @@ class Script(unittest.TestCase):
             # `start` rebuilds the command line of the detached `run`: a limit left out would be lost there.
             self.assertIn(f"'-{name}'; ${name}", text)
         self.assertIn("memory_stop      = [ordered]@{", text)
+        # The private default follows the PC's memory too, not only its commit limit (a large page file).
+        self.assertIn("TotalPhysicalMemory", text)
+        self.assertIn("[math]::Min($commitLimitMB * 0.9, $physicalMB * 1.25)", text)
         self.assertIn("$stopReason = 'memory'", text)
 
     def test_no_variable_takes_a_parameters_name_in_another_case(self):
