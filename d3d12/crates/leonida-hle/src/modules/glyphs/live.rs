@@ -118,7 +118,7 @@ pub fn counters(memory: &impl Memory, slot: Slot) -> Option<Counters> {
 
 /// Whether a find's counters hold what the code puts there: whole numbers from 0, below a billion.
 pub fn plausible(memory: &impl Memory, slot: Slot) -> bool {
-    let whole = |v: f64| v.is_finite() && v >= 0.0 && v < 1e9 && v.fract() == 0.0;
+    let whole = |v: f64| v.is_finite() && (0.0..1e9).contains(&v) && v.fract() == 0.0;
     counters(memory, slot).is_some_and(|c| whole(c.made) && whole(c.shown))
 }
 
