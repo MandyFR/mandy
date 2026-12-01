@@ -1076,6 +1076,7 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         ID3D12GraphicsCommandList_Vtbl.SetPipelineState = set_pipeline
     );
     set!(t, ID3D12GraphicsCommandList_Vtbl.ResourceBarrier = barrier);
+    set!(t, ID3D12GraphicsCommandList7_Vtbl.Barrier = barrier7);
     set!(
         t,
         ID3D12GraphicsCommandList_Vtbl.SetDescriptorHeaps = set_heaps
@@ -1208,7 +1209,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList4_Vtbl.DispatchRays,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRate,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRateImage,
-        ID3D12GraphicsCommandList7_Vtbl.Barrier,
         ID3D12GraphicsCommandList8_Vtbl.OMSetFrontAndBackStencilRef,
         ID3D12GraphicsCommandList9_Vtbl.RSSetDepthBias,
         ID3D12GraphicsCommandList9_Vtbl.IASetIndexBufferStripCutValue,
@@ -2317,6 +2317,136 @@ unsafe extern "system" fn barrier(this: Ptr, n: u32, all: *const D3D12_RESOURCE_
     }
 }
 
+unsafe extern "system" fn barrier7(this: Ptr, n: u32, all: *const D3D12_BARRIER_GROUP) {
+    // SAFETY: as above; the call's groups are live for the call.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList7_Vtbl.Barrier)(this, n, all);
+        note_change(this, |r| {
+            let groups = if n == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(all, n as usize)
+            };
+            Cmd::Barriers {
+                all: enhanced(groups, r),
+            }
+        });
+    }
+}
+
+/// The legacy state a texture barrier's layout stands for: the wire's
+/// transitions carry states, not the enhanced layouts. The queue-specific
+/// forms stand for the same state as their common form.
+fn layout_state(layout: D3D12_BARRIER_LAYOUT) -> i32 {
+    // A queue-specific layout stands for the same state as its common form.
+    let common = match layout.0 {
+        18 => 0,
+        19 => 1,
+        20 => 3,
+        21 => 6,
+        22 => 7,
+        23 => 8,
+        24 => 0,
+        25 => 1,
+        26 => 3,
+        27 => 6,
+        28 => 7,
+        29 => 8,
+        other => other,
+    };
+    // The layouts' values; the states are `D3D12_RESOURCE_STATES`.
+    match common {
+        -1 | 0 => 0x0,                                // UNDEFINED, COMMON
+        1 => 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800, // GENERIC_READ
+        2 => 0x4,                                     // RENDER_TARGET
+        3 => 0x8,                                     // UNORDERED_ACCESS
+        4 => 0x10,                                    // DEPTH_STENCIL_WRITE
+        5 => 0x20,                                    // DEPTH_STENCIL_READ
+        6 => 0x40 | 0x80,                             // SHADER_RESOURCE
+        7 => 0x800,                                   // COPY_SOURCE
+        8 => 0x400,                                   // COPY_DEST
+        9 => 0x2000,                                  // RESOLVE_SOURCE
+        10 => 0x1000,                                 // RESOLVE_DEST
+        11 => 0x1000000,                              // SHADING_RATE_SOURCE
+        12 => 0x10000,                                // VIDEO_DECODE_READ
+        13 => 0x20000,                                // VIDEO_DECODE_WRITE
+        14 => 0x40000,                                // VIDEO_PROCESS_READ
+        15 => 0x80000,                                // VIDEO_PROCESS_WRITE
+        16 => 0x200000,                               // VIDEO_ENCODE_READ
+        17 => 0x800000,                               // VIDEO_ENCODE_WRITE
+        _ => 0x0,                                     // PRESENT, or unknown
+    }
+}
+
+/// The barriers one enhanced `Barrier` call stands for on the wire: the
+/// legacy barriers the runtime itself issues for the same wait. A global one
+/// is the alias + UAV pair `play::wait_for_all` falls back to, a texture one
+/// a transition between the states its layouts stand for, a buffer one a UAV
+/// barrier on the whole buffer (D3D12 requires offset 0 and the whole size).
+/// The enhanced masks order the same accesses with less; these are the same
+/// waits, never fewer.
+/// shortcut: a texture subresource range that names more than one
+/// subresource is recorded as the whole resource (a legacy transition
+/// carries one subresource); upgrade if a title keeps two subresources of
+/// one texture in different layouts at once.
+unsafe fn enhanced(groups: &[D3D12_BARRIER_GROUP], r: &Recorder) -> Vec<Barrier> {
+    const GLOBAL: i32 = D3D12_BARRIER_TYPE_GLOBAL.0;
+    const TEXTURE: i32 = D3D12_BARRIER_TYPE_TEXTURE.0;
+    const BUFFER: i32 = D3D12_BARRIER_TYPE_BUFFER.0;
+    let mut all = Vec::new();
+    for group in groups {
+        let n = group.NumBarriers as usize;
+        match group.Type.0 {
+            GLOBAL => {
+                // SAFETY: the type says which pointer of the union holds, and
+                // the call's arrays are live.
+                let barriers = unsafe { std::slice::from_raw_parts(group.Anonymous.pGlobalBarriers, n) };
+                for _ in barriers {
+                    all.push(Barrier::Alias {
+                        flags: 0,
+                        before: NONE,
+                        after: NONE,
+                    });
+                    all.push(Barrier::Uav {
+                        flags: 0,
+                        res: NONE,
+                    });
+                }
+            }
+            TEXTURE => {
+                // SAFETY: as above; a texture barrier's resource is live.
+                let barriers = unsafe { std::slice::from_raw_parts(group.Anonymous.pTextureBarriers, n) };
+                for b in barriers {
+                    all.push(Barrier::Transition {
+                        flags: 0,
+                        res: r.resource(unsafe { std::mem::transmute_copy::<_, Ptr>(&b.pResource) }),
+                        sub: if b.Subresources.NumMipLevels == 0 {
+                            // The index is the subresource itself (`0xffffffff`: every one).
+                            b.Subresources.IndexOrFirstMipLevel
+                        } else {
+                            ALL
+                        },
+                        before: layout_state(b.LayoutBefore),
+                        after: layout_state(b.LayoutAfter),
+                    });
+                }
+            }
+            BUFFER => {
+                // SAFETY: as above.
+                let barriers = unsafe { std::slice::from_raw_parts(group.Anonymous.pBufferBarriers, n) };
+                for b in barriers {
+                    all.push(Barrier::Uav {
+                        flags: 0,
+                        res: r.resource(unsafe { std::mem::transmute_copy::<_, Ptr>(&b.pResource) }),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
 unsafe extern "system" fn set_heaps(this: Ptr, n: u32, all: *const Ptr) {
     // SAFETY: as above.
     unsafe {
@@ -2778,5 +2908,42 @@ mod tests {
         h.set(2, &s);
         assert_eq!(h.all(), [Slot::EMPTY, s]);
         assert_eq!(h.get(9), Slot::EMPTY);
+    }
+
+    #[test]
+    fn enhanced_layouts_record_as_the_states_they_stand_for() {
+        // The states a recorded transition carries (D3D12_RESOURCE_STATES).
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_UNDEFINED), 0);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_COMMON), 0);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_RENDER_TARGET), 0x4);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS), 0x8);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE), 0x10);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ), 0x20);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE), 0xC0);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_COPY_SOURCE), 0x800);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_COPY_DEST), 0x400);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE), 0x2000);
+        assert_eq!(layout_state(D3D12_BARRIER_LAYOUT_RESOLVE_DEST), 0x1000);
+        assert_eq!(
+            layout_state(D3D12_BARRIER_LAYOUT_GENERIC_READ),
+            0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800
+        );
+        // A queue-specific form stands for the same state as its common form.
+        for (queue, common) in [
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_COMMON),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ, D3D12_BARRIER_LAYOUT_GENERIC_READ),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_COMMON),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ, D3D12_BARRIER_LAYOUT_GENERIC_READ),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST),
+        ] {
+            assert_eq!(layout_state(queue), layout_state(common));
+        }
     }
 }
