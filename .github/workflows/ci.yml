@@ -69,8 +69,8 @@ jobs:
           # something it can depend on changed, and every day. Anything unclear runs it.
           translator=true
           if git rev-parse --verify -q "${base}^{commit}" >/dev/null 2>&1 &&
-              git diff --quiet --no-renames "$base" "$GITHUB_SHA" -- tools tests/semantic runtime make_game.py \
-                tests/requirements.txt scripts/run_semantic_tests.py .github/workflows/ci.yml; then
+              git diff --quiet --no-renames "$base" "$GITHUB_SHA" -- tools tests scripts runtime make_game.py \
+                .github/workflows/ci.yml; then
             translator=false
           fi
           echo "translator=$translator" >> "$GITHUB_OUTPUT"
