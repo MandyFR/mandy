@@ -2,6 +2,8 @@
 
 [English](../../CONTRIBUTING.md)
 
+On travaille seulement sur `d3d12/` et ce qu'il lui faut ([détail](README.md#ce-quon-fait)). Pas de Vulkan.
+
 La version complète est [CONTRIBUTING.md](../../CONTRIBUTING.md), en anglais. Voici le chemin court.
 
 1. **Réserver.** Cherche l'issue ouverte « Coordinating who works on what », lis les réservations et les PR ouvertes,

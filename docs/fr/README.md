@@ -10,6 +10,13 @@ Copie communautaire francophone, non officielle, partie de [ProjectLeonida/mandy
 - Licence GPL v3, inchangée. Les licences de `third_party/` et de `d3d12/` restent en place.
 - Aucune donnée du jeu, aucune clé, rien en ligne : les règles de `AGENTS.md` et `CONTRIBUTING.md` s'appliquent.
 
+## Ce qu'on fait
+
+**Le programme Direct3D 12 du dossier `d3d12/`, et ce qu'il lui faut** (son lanceur, ses scripts, sa doc, la CI). Rien
+d'autre. L'ancien programme C++ et sa couche Vulkan (`runtime/`), le traducteur SPIR-V et l'export des ressources
+(`make_game.py`, `tools/`, `tests/semantic/`) restent comme ils viennent de Mandy : pas de PR ici, on les envoie à Mandy.
+Les pages de `docs/` qui en parlent sont gardées pour mémoire.
+
 ## Par où commencer
 
 | Je veux | Je lis |

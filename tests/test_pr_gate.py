@@ -54,6 +54,10 @@ class MissingTest(unittest.TestCase):
         self.one("claim", pull(body="Claimed in the coordination issue as: <!-- the item\n ID -->\n\nDepends on: #1"))
         self.one("claim", pull(body=None))
 
+    def test_legacy_paths_are_out_of_scope(self):
+        self.one("runtime/src/vulkan_x.cpp is out of scope", files=["runtime/src/vulkan_x.cpp", "docs/runtime/x.md"])
+        self.assertEqual(len(pg.missing(pull(), ["runtime/%d.cpp" % i for i in range(9)], "success", "c")), 3)
+
     def test_a_bot_claims_nothing(self):
         self.assertEqual(pg.missing(pull(body="", author={"login": "app/dependabot", "is_bot": True}), [], "success", "c"), [])
 

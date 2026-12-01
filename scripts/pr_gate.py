@@ -27,7 +27,8 @@ SENSITIVE = (".github/", ".claude/", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md"
                 "docs/fr/MAINTENEUR.md",
                 "scripts/pr_gate.py")
 D3D12_CHECK = "d3d12 (windows-latest)"
-RENDER = ("d3d12/", "runtime/shims/d3d12_", "runtime/src/vulkan_")
+RENDER = ("d3d12/",)
+LEGACY = ("runtime/", "tests/semantic/")
 MIN_SHA = 9
 FIELDS = ("number,state,isDraft,mergeable,reviewDecision,headRefOid,baseRefName,body,author,statusCheckRollup,comments,"
           "reviews")
@@ -147,6 +148,7 @@ def missing(pr, files, main_ci, viewer, branch="main"):
     out += [f"{w} asked for changes" for w in no]
     if not yes:
         out.append("no approval of this head by another member")
+    out += [f"{f} is out of scope here (docs/mandy_fr.md)" for f in files if f.startswith(LEGACY)][:3]
     if needs_run(files) and not run_reports(pr.get("comments"), head):
         out.append("no comment names a RUN of this head")
     return out

@@ -9,7 +9,7 @@ laisse la PR ouverte et on dit laquelle.
 
 1. **Réservation** : faite par l'auteur de la PR, pour le même travail.
 2. **État** : ni brouillon, ni conflit, ni changement demandé, aucune question sans réponse, chaque `Depends on:` fusionné.
-3. **Périmètre** : un seul sujet, pas déjà dans `main` ni dans une autre PR. On lit tout le diff.
+3. **Périmètre** : `d3d12/` et ce qu'il lui faut, un seul sujet, pas déjà dans `main` ni dans une autre PR. On lit tout le diff.
 4. **Rouge et vert par quelqu'un d'autre**, sur la tête actuelle fusionnée dans `main`. Un verdict sur une ancienne tête
    ne compte pas. La doc, une synchro avec Mandy ou un réglage n'ont pas de rouge : le verdict dit ce qui a été lu et quels
    tests passent.
@@ -49,8 +49,7 @@ Après la fusion, on laisse une trace : tête, `main`, qui a vérifié, run, CI,
 
 ## Le run en jeu
 
-Pour `d3d12/`, `runtime/shims/d3d12_*` et `runtime/src/vulkan_*` : 300 s ou plus dans le monde, zéro perte de carte, zéro
-plantage, sur la tête actuelle (900 s si ça touche la mémoire ou les files). [game_gate.md](../game_gate.md) le fait en
+Pour `d3d12/` : 300 s ou plus dans le monde, zéro perte de carte, zéro plantage, sur la tête actuelle (900 s si ça touche la mémoire ou les files). [game_gate.md](../game_gate.md) le fait en
 une commande.
 
 - Doc, tests et outils n'en ont pas besoin. Le contrôleur ne regarde que les chemins : le reste est à ta charge.

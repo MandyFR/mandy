@@ -12,7 +12,7 @@ nothing of the game in the repository:
 - **`d3d12/` (`leonida.exe`, Rust)** — the playable Direct3D 12 runtime on Windows (and Linux via Wine/Proton +
   VKD3D-Proton), launched via `Launcher.bat`, `scripts/play-d3d12.ps1` or `scripts/play-linux.sh`. Measured notes:
   [d3d12/docs/findings.md](d3d12/docs/findings.md); variables: [d3d12/docs/switches.md](d3d12/docs/switches.md).
-- **`make_game.py` + `runtime/` (`gta6rt.exe`, C++20)** — the offline RDNA2 → SPIR-V shader translator, asset exporter
+- **`make_game.py` + `runtime/` (`gta6rt.exe`, C++20), not worked on in this repository** — the offline RDNA2 → SPIR-V shader translator, asset exporter
   and recompiled PE loader with import shims and a D3D12 → Vulkan layer (`runtime/test/` has CTest and GPU harnesses).
 - **`launcher/` & `mods/`** — web launcher (`index.html`, `serve.py`), optional Rust native launcher
   (`launcher/native/`), `Launcher.bat` (`tools/leonida_launcher.py`), and Lua, camera and archetype-swap mods.
@@ -28,6 +28,9 @@ nothing of the game in the repository:
 - **`game/xbox-1.0.2.1.json`** — package size and SHA-256 manifest (hashes only, no game content).
 - **`tests/semantic/`** — translator regression suite; a new translator rule comes with a small hand-written `.asm`
   fixture there.
+
+Work here is on `d3d12/` and what it needs; the rest is kept as it came from Mandy
+([docs/mandy_fr.md](docs/mandy_fr.md#what-we-work-on)).
 
 ## Hard rules
 
@@ -73,8 +76,7 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
   requests first; if claimed or already open, stop and tell the user rather than duplicating it.
 - Include the item ID and `Depends on: #N` for every pull request yours builds on. Report unworked follow-ups as
   `finding: <one line>` with file, line, impact, and whether game files or specific hardware are needed.
-- For the D3D12 → Vulkan layer (`runtime/shims/d3d12_*`, `runtime/src/vulkan_*`), read
-  [docs/d3d12_vulkan.md](docs/d3d12_vulkan.md) and the open pull requests first.
+- The D3D12 → Vulkan layer (`runtime/shims/d3d12_*`, `runtime/src/vulkan_*`) is not worked on here: stop and tell the user.
 - Never run `gh` against the private `ItsNotRexed/Leonida` repo or cite a pre-23-November-2026 `#N` as readable.
 
 ## Before you guess, look

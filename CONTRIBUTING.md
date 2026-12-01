@@ -11,6 +11,12 @@ Thanks for helping. A few rules keep the project safe to host:
 - Short excerpts needed to explain a format (a few header bytes, one instruction sequence) are fine in docs and
   comments.
 
+## What we work on
+
+The Direct3D 12 runtime in `d3d12/` and what it needs, nothing else
+([docs/mandy_fr.md](docs/mandy_fr.md#what-we-work-on)). Changes to `runtime/`, its Vulkan layer, the SPIR-V translator or the
+asset tools go to [Mandy](https://github.com/ProjectLeonida/mandy).
+
 ## Before you start
 
 Claim the work in [the coordination issue][claims] first: the open issue titled "Coordinating who works on what" (it
@@ -31,7 +37,6 @@ went with it. A `#N` from before that date is an **old** number and links nowher
   pull request here.
 - A GPU test result is a pull request adding a file to [`gpu-test-results/`](gpu-test-results);
   [docs/testing.md](docs/testing.md) covers how to run the suite.
-- The plan and status of the D3D12 → Vulkan layer are in [docs/d3d12_vulkan.md](docs/d3d12_vulkan.md).
 
 [claims]: https://github.com/MandyFR/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
 
