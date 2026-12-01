@@ -2074,7 +2074,10 @@ FALLBACK_FLAGS = (("--no-float-controls", "no_float_controls"), ("--no-ftz32", "
                   ("--texel-offset-fallback", "texel_offset_fallback"), ("--mesh-compute", "mesh_compute"),
                   ("--f16-interp-fallback", "f16_interp_fallback"), ("--pc-tail-ubo", "pc_tail_ubo"),
                   ("--compact-spirv", "compact_spirv"), ("--integer-dot-fallback", "integer_dot_fallback"),
-                  ("--mesh-serial-waves", "mesh_serial_waves"), ("--explicit-lod-bias", "explicit_lod_bias"))
+                  ("--mesh-serial-waves", "mesh_serial_waves"), ("--explicit-lod-bias", "explicit_lod_bias"),
+                  ("--compute-serial-waves", "compute_serial_waves"),
+                  ("--mesh-native-wave32", "mesh_native_wave32"),
+                  ("--spirv-opt", "spirv_opt"))
 
 
 def fallback_flags(a) -> tuple[str, ...]:
@@ -3744,6 +3747,14 @@ def main() -> int:
                          "Only wave64 mesh shaders of more than 64 threads, a multiple of 64, with no LDS "
                          "instruction, store or atomic take that form; the others, and every shader translated "
                          "natively or with --mesh-compute, come out as before. Off by default")
+    ap.add_argument("--compute-serial-waves", action="store_true",
+                    help="with wave64 emulation, serialize multi-wave compute shaders in 64 invocations instead "
+                         "of side-by-side wave emulation (forwards --compute-serial-waves to rdna2spirv.py). Off by default")
+    ap.add_argument("--mesh-native-wave32", action="store_true",
+                    help="forward --mesh-native-wave32 to rdna2spirv.py for eligible mesh shaders. Off by default")
+    ap.add_argument("--spirv-opt", action="store_true",
+                    help="forward --spirv-opt to rdna2spirv.py (runs spirv-opt -O below 512 KiB and safe SSA passes "
+                         "at >= 512 KiB with automatic fallback on validation failure). Off by default")
     ap.add_argument("--native-mesh", action="store_true",
                     help="keep native mesh shaders on Intel's Windows Vulkan driver instead of turning on "
                          "--mesh-compute (for a driver that fixes BUILD-2202's crash)")
