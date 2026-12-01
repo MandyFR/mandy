@@ -963,8 +963,10 @@ pub(crate) fn batch_why_line(frames: f64) {
 
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
-    table: crate::indirect::batch::Table,
-    scratch: ID3D12Resource,
+    /// Its table and scratch buffer; none for a wait alone, recorded for executions the
+    /// amplification stage launches (`crate::indirect::amplify`), which read their records
+    /// themselves: what a pass would have read, they read after that wait as well.
+    clamp: Option<(crate::indirect::batch::Table, ID3D12Resource)>,
     /// Dispatches since, which may have written arguments
     /// (`LEONIDA_INDIRECT_BATCH=2` and `3`).
     wrote: bool,
@@ -1130,6 +1132,9 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// Leonida: the next bind of a mesh pipeline takes its form with the amplification stage
+    /// (`crate::indirect::amplify`).
+    amplified: bool,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1493,13 +1498,25 @@ const PARTS: usize = HEAP_ROUND as usize;
 /// A copy and the span of it that ranges cover.
 type Span<T> = (std::sync::Arc<T>, u64, u64);
 
+/// Of a part's spans ([`SweepRanges`]): a slot of the part that shows the copy, and the span the part's
+/// views of it cover. The copy itself is held by the slots' ranges alone.
+///
+/// Leonida: a part's span held the copy (an `Arc`) as well, so every span made again took a hold on its
+/// copy and every clearing let one go: some 70,000 counts of copies the other threads hold too were
+/// changed a pass (4,400 copies in about all of the 16 parts), and making the spans was 81 % of the time
+/// the pass spent in `heap_buffer_pass` itself, 5 ms a frame (profile `ahead-d201`, the thread that
+/// records the list ahead of each frame).
+type PartSpan = (u32, u64, u64);
+
 /// [`HeapRanges`] of copies, with the spans of each part's ranges kept
 /// beside them ([`sweep_spans`]).
 struct SweepRanges<T> {
     ranges: HeapRanges<std::sync::Arc<T>>,
-    /// Per part and copy (by its address): the copy and the span its views
-    /// in the part cover. Right for the parts that are not `stale`.
-    spans: [crate::host::ByCopy<Span<T>>; PARTS],
+    /// Per part and copy (by its address): a slot of the part that shows the
+    /// copy, and the span its views in the part cover. Right for the parts
+    /// that are not `stale`: a change that could leave the slot showing
+    /// another copy or none makes its part stale ([`SweepRanges::set`]).
+    spans: [crate::host::ByCopy<PartSpan>; PARTS],
     /// How many slots of each part show something.
     views: [u32; PARTS],
     /// The parts whose spans are to be made again from their slots, a bit
@@ -1528,6 +1545,13 @@ fn join_span<T>(spans: &mut crate::host::ByCopy<Span<T>>, (copy, from, to): &Spa
     let span = spans.entry(copy_key(copy)).or_insert_with(|| (copy.clone(), *from, *to));
     span.1 = span.1.min(*from);
     span.2 = span.2.max(*to);
+}
+
+/// Widens the span of the copy at `key` in a part's `spans` by `from..to`, which `slot` shows.
+fn join_part(spans: &mut crate::host::ByCopy<PartSpan>, slot: u32, key: usize, from: u64, to: u64) {
+    let span = spans.entry(key).or_insert((slot, from, to));
+    span.1 = span.1.min(from);
+    span.2 = span.2.max(to);
 }
 
 impl<T> SweepRanges<T> {
@@ -1559,22 +1583,24 @@ impl<T> SweepRanges<T> {
             self.stale |= 1 << p;
             return;
         }
-        let old = self.ranges.replace(slot, range.clone());
+        // (The new range's copy by its address: the range itself goes into the slot, with no other hold.)
+        let new = range.as_ref().map(|(copy, from, to)| (copy_key(copy), *from, *to));
+        let old = self.ranges.replace(slot, range);
         self.views[p] = (self.views[p] + u32::from(now)).saturating_sub(u32::from(old.is_some()));
-        match (old, range) {
+        match (old, new) {
             (None, None) => {}
             // One more range of the copy's.
-            (None, Some(new)) => join_span(&mut self.spans[p], &new),
-            (Some(old), Some(new)) if copy_key(&old.0) == copy_key(&new.0) => {
-                if (old.1, old.2) == (new.1, new.2) {
+            (None, Some((key, from, to))) => join_part(&mut self.spans[p], slot, key, from, to),
+            (Some(old), Some((key, from, to))) if copy_key(&old.0) == key => {
+                if (old.1, old.2) == (from, to) {
                     return;
                 }
                 // The span did not end where the old range did: without it
                 // the span is as it was.
-                match self.spans[p].get_mut(&copy_key(&old.0)) {
+                match self.spans[p].get_mut(&key) {
                     Some(span) if span.1 < old.1 && old.2 < span.2 => {
-                        span.1 = span.1.min(new.1);
-                        span.2 = span.2.max(new.2);
+                        span.1 = span.1.min(from);
+                        span.2 = span.2.max(to);
                     }
                     _ => self.stale |= 1 << p,
                 }
@@ -1603,18 +1629,30 @@ impl<T> SweepRanges<T> {
             let part = &mut self.spans[p];
             part.clear();
             let mut views = 0;
-            for range in self.ranges.part_ranges(p as u32, PARTS as u32) {
+            for (slot, (copy, from, to)) in self.ranges.part_slots(p as u32, PARTS as u32) {
                 views += 1;
-                join_span(part, range);
+                join_part(part, slot, copy_key(copy), *from, *to);
             }
             self.views[p] = views;
         }
         self.stale = 0;
         // (As many as the part with the most, at least.)
         all.reserve(self.spans.iter().map(|part| part.len()).max().unwrap_or(0));
-        for part in &self.spans {
-            for span in part.values() {
-                join_span(&mut all, span);
+        for (p, part) in self.spans.iter().enumerate() {
+            for (&key, &(slot, from, to)) in part {
+                match all.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut span) => {
+                        let span = span.get_mut();
+                        span.1 = span.1.min(from);
+                        span.2 = span.2.max(to);
+                    }
+                    std::collections::hash_map::Entry::Vacant(place) => {
+                        // The one hold a pass takes on each copy.
+                        if let Some(copy) = self.ranges.shown(slot, key, p as u32, PARTS as u32) {
+                            place.insert((copy.clone(), from, to));
+                        }
+                    }
+                }
             }
         }
         (all, self.views.iter().sum())
@@ -1800,8 +1838,30 @@ impl<T> HeapRanges<T> {
         self.0.iter().skip(part as usize).step_by(parts as usize).flatten()
     }
 
+    /// [`HeapRanges::part_ranges`] with their slots.
+    fn part_slots(&self, part: u32, parts: u32) -> impl Iterator<Item = (u32, &(T, u64, u64))> {
+        self.0
+            .iter()
+            .enumerate()
+            .skip(part as usize)
+            .step_by(parts as usize)
+            .filter_map(|(slot, range)| range.as_ref().map(|range| (slot as u32, range)))
+    }
+
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
         self.0.iter().flatten()
+    }
+}
+
+impl<T> HeapRanges<std::sync::Arc<T>> {
+    /// The copy at `key` as slot `slot` shows it; if that slot shows another copy or none (not met: a change
+    /// that could leave it so makes its part stale, [`SweepRanges::set`]), as another slot of part `part`
+    /// of `parts` shows it.
+    fn shown(&self, slot: u32, key: usize, part: u32, parts: u32) -> Option<&std::sync::Arc<T>> {
+        match self.0.get(slot as usize) {
+            Some(Some((copy, _, _))) if copy_key(copy) == key => Some(copy),
+            _ => self.part_ranges(part, parts).map(|(copy, _, _)| copy).find(|copy| copy_key(copy) == key),
+        }
     }
 }
 
@@ -3101,12 +3161,16 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso = match (&p.amplify, self.amplified) {
+            (Some((amplified, _)), true) => amplified,
+            _ => &p.pso,
+        };
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, pso, &p.root);
         }
         let _written_cast_sources = self.begin_written_cast_sources(p, compute);
         for stage in &p.stages {
@@ -6320,13 +6384,13 @@ impl State {
                     *pair = (pair.0 + 1, pair.1.min(bytes), pair.2.max(bytes));
                 }
             }
-            if !stale {
-                if let Some(at) = b.table.place_packed(id, offset, kind, pack) {
+            if !stale && let Some((table, scratch)) = &mut b.clamp {
+                if let Some(at) = table.place_packed(id, offset, kind, pack) {
                     #[cfg(feature = "diagnostics")]
                     if batch_why() {
                         BATCH_WHY[6].fetch_add(1, Ordering::Relaxed);
                     }
-                    return Some((b.scratch.clone(), at));
+                    return Some((scratch.clone(), at));
                 }
                 #[cfg(feature = "diagnostics")]
                 if batch_why() {
@@ -6348,8 +6412,78 @@ impl State {
         if batch_why() {
             BATCH_WHY[0].fetch_add(1, Ordering::Relaxed);
         }
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        self.batch = Some(Batch { clamp: Some((table, scratch.clone())), wrote: false });
         Some((scratch, at))
+    }
+
+    /// Leonida: before an execution the amplification stage launches (`crate::indirect::amplify`):
+    /// a wait for every earlier shader write where [`State::batched`] would open a batch for its
+    /// record (a wait the pass would have begun with), so that the stage reads what the pass
+    /// would have clamped. An open batch, with a pass or without, that is not stale for the
+    /// record has had that wait already.
+    fn amplified_wait(&mut self, list: &HostList, arguments: u64, len: u64) {
+        const BATCH_USE: usize = usize::MAX - 0x78;
+        if list.first_use(BATCH_USE) {
+            self.batch = None;
+        }
+        self.synced();
+        if let Some(b) = &self.batch {
+            let stale =
+                batch_stale(batches(), b.wrote, || list.shaders_wrote(arguments, len), || list.shaders_wrote_since(arguments, len));
+            if !stale {
+                return;
+            }
+        }
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[crate::indirect::full_wait()]) };
+        crate::indirect::amplify::WAITS.fetch_add(1, Ordering::Relaxed);
+        self.waited = true;
+        if batch_spans() {
+            list.batch_opened();
+        }
+        self.batch = Some(Batch { clamp: None, wrote: false });
+    }
+
+    /// Leonida: a mesh execution of the record at `at` in `buffer` (title address and bytes in
+    /// `record`), launched by the amplification stage of `p` with the record's address in the
+    /// root view `root_at` (`crate::indirect::amplify`).
+    fn amplified_mesh(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (buffer, at): (&ID3D12Resource, u64),
+        root_at: u32,
+        (arguments, len): (u64, u64),
+        mode: u8,
+    ) -> bool {
+        self.window = None;
+        self.amplified_wait(list, arguments, len);
+        self.amplified = true;
+        let ran = self.prepare_for(list, false, true);
+        self.amplified = false;
+        if !ran {
+            crate::drops::note(Why::BindFailed);
+            return false;
+        }
+        let Ok(l6) = list.list.cast::<ID3D12GraphicsCommandList6>() else {
+            return false;
+        };
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect kind 10 max 1 at {arguments:#x}, amplified"), false));
+        #[cfg(feature = "diagnostics")]
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, 1, &self.user);
+        self.mesh_scissor(list, true, mode);
+        // SAFETY: an open list with everything set; the record's host copy is kept alive by the
+        // list as for a clamp ([`HostList::bind_pipeline`] keeps the pipeline).
+        unsafe {
+            list.list.SetGraphicsRootShaderResourceView(root_at, buffer.GetGPUVirtualAddress() + at);
+            l6.DispatchMesh(1, 1, 1);
+        }
+        self.mesh_scissor(list, false, mode);
+        crate::indirect::amplify::RUNS.fetch_add(1, Ordering::Relaxed);
+        self.drew(Some(p));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// What came between this indirect execution and the one before it on the list
@@ -6530,6 +6664,23 @@ impl State {
         if alone {
             self.batch = None;
             self.window = None;
+        }
+        // Leonida: a mesh execution of one record launched by the pipeline's amplification stage,
+        // which reads the record itself (`crate::indirect::amplify`): no clamp pass, a wait where
+        // a batch would have opened.
+        if kind == MESH
+            && !alone
+            && batches() > 0
+            && max == 1
+            && count.is_none()
+            && let Some((_, root_at)) = &p.amplify
+            && crate::indirect::amplify::now()
+        {
+            let at = args.offset(arguments);
+            if at % 4 == 0 {
+                args.refresh(list, arguments, len);
+                return self.amplified_mesh(list, p, (&args.buffer, at), *root_at, (arguments, len), mode);
+            }
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {

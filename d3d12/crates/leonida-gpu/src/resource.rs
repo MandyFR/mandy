@@ -1489,6 +1489,27 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Diagnostics: the title textures whose memory overlaps `[at, at + bytes)`: (handle, address, width, height,
+/// format, written by the card as a target or store (not filled from title memory)). For the upscale probe: which
+/// textures share the memory of the upscale's output, through which later passes may read it.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn textures_overlapping(at: u64, bytes: u64) -> Vec<(usize, u64, u64, u32, u32, bool)> {
+    let mut out = Vec::new();
+    // Under the table's lock: a texture leaves it before it is freed.
+    let all = textures();
+    for &t in all.iter() {
+        let r = resource(t as This);
+        let a = r.data() as u64;
+        // SAFETY: the description's 56 bytes in the layout of its words.
+        let words = unsafe { std::ptr::from_ref(&r.desc).cast::<[u32; 14]>().read_unaligned() };
+        let size = placed_bytes(&words).unwrap_or(0).max(1);
+        if a < at.saturating_add(bytes) && at < a.saturating_add(size) {
+            out.push((t, a, r.desc.width, r.desc.height, r.desc.format, !fills(&r.desc)));
+        }
+    }
+    out
+}
+
 /// A title texture held alive ([`alias_of`]): a reference of ours, given
 /// back when this goes.
 #[cfg(windows)]
@@ -2081,6 +2102,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+///
+/// With `LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS` set (0, the default: kept
+/// for the run, as before; 20,000 is the value measured), nothing is kept
+/// once the world's targets are made (half of the reserve or more) and have
+/// not grown by 64 MiB for that many ms: at 1440p the targets level off at
+/// 2.1-2.9 GB, and the rest of the 3,072 MB (990 MB at the first world
+/// frame, 160-640 MB in play) stayed reserved for targets that never came
+/// while thousands of textures waited for room (VIctory-NVIDIA's
+/// 2026-11-26 diag run 16:28, 10:59:54: 8,722 MB in use + 836 MB kept for
+/// targets against a line of 9,527 MB). The reserve comes back when the
+/// targets grow by 64 MiB again (a new scene's), for as long again.
+/// Ported from trustno1-coder/VIctory-NVIDIA 21b040da (readmet3xt-lab),
+/// GPL-3.0; there the setting is on at 20,000, here it is off.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2091,9 +2125,109 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
+    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let settle = *SETTLE.get_or_init(|| {
+        std::env::var("LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    });
     // Every host texture's bytes less those of the copies the title fills.
-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    let targets_now = || HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    if settle == 0 {
+        return targets_kept(most, targets_now(), 0, 0);
+    }
+    // The targets' bytes at their last change of 64 MiB or more, when they
+    // last grew by that much, and whether the reserve is given up: one lock
+    // over reading, computing and storing them, so a caller delayed between
+    // its read and its store cannot put back an older record (merzleckeier,
+    // #2589: a stale store kept 0 MiB where 709 were due). The bytes and the
+    // time are read under the lock for the same reason. Only this opt-in
+    // branch takes it; the default (0) above stays lock-free.
+    static STATE: std::sync::Mutex<(u64, u64, bool)> = std::sync::Mutex::new((0, 0, false));
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = targets_now();
+    let now = crate::host::now_ms();
+    let (last, since) = targets_seen(state.0, state.1, targets, now);
+    let kept = targets_kept(most, targets, now.saturating_sub(since), settle);
+    // One line each time the reserve is given up or taken back, for a run to
+    // show when and how much (none with the setting at 0).
+    let turn = targets_turn(state.2, most, targets, kept);
+    *state = (last, since, turn.unwrap_or(state.2));
+    drop(state);
+    if let Some(given_up) = turn {
+        tracing::info!("{}", targets_line(given_up, most, targets, now));
+    }
+    kept
+}
+
+/// Whether the reserve for render targets turns, and which way: `Some(true)`
+/// when it is given up (nothing kept while the targets leave room under
+/// `most`), `Some(false)` when it is taken back, which needs something kept
+/// again (`kept > 0`): targets that grow from settled straight to `most`
+/// keep nothing either, and a "taken back ... 0 MB kept" line would read as
+/// textures losing room they keep. `None` when it does not turn.
+#[cfg(any(windows, test))]
+fn targets_turn(was_given_up: bool, most: u64, targets: u64, kept: u64) -> Option<bool> {
+    if !was_given_up && kept == 0 && targets < most {
+        Some(true)
+    } else if was_given_up && kept > 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The line [`targets_room_kept`] writes when the reserve for render
+/// targets is given up (`given_up`) or taken back: the targets' bytes and
+/// what is freed or kept, in MB, and the time of the run in seconds.
+#[cfg(any(windows, test))]
+fn targets_line(given_up: bool, most: u64, targets: u64, now_ms: u64) -> String {
+    let mb = |b: u64| b >> 20;
+    let rest = mb(most.saturating_sub(targets));
+    if given_up {
+        format!(
+            "render-target reserve (LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS): given up at {:.1} s, targets {} MB, {} MB freed for textures",
+            now_ms as f64 / 1000.0,
+            mb(targets),
+            rest
+        )
+    } else {
+        format!(
+            "render-target reserve (LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS): taken back at {:.1} s, targets {} MB, {} MB kept",
+            now_ms as f64 / 1000.0,
+            mb(targets),
+            rest
+        )
+    }
+}
+
+/// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
+/// when they last grew by 64 MiB (`since`, ms), with `targets` now: a fall
+/// of 64 MiB lowers the record (so that growing back counts as growth), a
+/// growth of 64 MiB raises it and restarts the clock.
+#[cfg(any(windows, test))]
+fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
+    const STEP: u64 = 64 << 20;
+    if targets >= last.saturating_add(STEP) {
+        (targets, now)
+    } else if targets.saturating_add(STEP) <= last {
+        (targets, since)
+    } else {
+        (last, since)
+    }
+}
+
+/// What [`targets_room_kept`] keeps of `most`: what the targets do not
+/// hold yet, or nothing once they hold half of it or more and have not
+/// grown for `settle` ms (`still_ms`; `settle` 0: always kept).
+#[cfg(any(windows, test))]
+fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+    if settle > 0 && targets >= most / 2 && still_ms >= settle {
+        0
+    } else {
+        most.saturating_sub(targets)
+    }
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -3521,6 +3655,45 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Leonida: `LEONIDA_PLACED_SHARDS` (on unless `0`; `LEONIDA_AB` can switch it): a placed texture found
+/// before ([`texture_at`]) is found again in one of [`PLACED_SHARD_COUNT`] tables read under a shared
+/// lock, in front of [`PLACED_TEXTURES`] and its one lock. The six list threads looked every placed
+/// view of every table up there (69,000 textures, a key of 60 bytes, a tree of some 16 levels): of
+/// their waits for contended locks 55 % were under `placed_texture` (profile `list-d207`, 2026-11-30;
+/// `view_cast_serial` alone 34 %), and the diagnostics-only count of filler twins took a second lock
+/// and a tree's search on most calls besides (with this on, only with `LEONIDA_PLACED_TWINS=1`).
+/// What a table holds is never taken out: [`PLACED_TEXTURES`] keeps its resources for the run.
+#[cfg(windows)]
+fn placed_shards() -> bool {
+    crate::toggled!("LEONIDA_PLACED_SHARDS")
+}
+
+/// The tables in front of [`PLACED_TEXTURES`] ([`placed_shards`]).
+#[cfg(windows)]
+const PLACED_SHARD_COUNT: usize = 64;
+
+#[cfg(windows)]
+type PlacedFound = std::collections::HashMap<(u64, [u32; 14]), usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+#[cfg(windows)]
+static PLACED_FOUND: std::sync::LazyLock<Vec<std::sync::RwLock<PlacedFound>>> =
+    std::sync::LazyLock::new(|| (0..PLACED_SHARD_COUNT).map(|_| Default::default()).collect());
+
+/// The table of [`PLACED_FOUND`] for a placed texture.
+#[cfg(windows)]
+fn placed_shard(address: u64, key: &[u32; 14]) -> &'static std::sync::RwLock<PlacedFound> {
+    // The address and the width, height and format words, mixed; the top bits pick the table.
+    let mixed = (address ^ (u64::from(key[2]) << 40) ^ (u64::from(key[3]) << 20) ^ u64::from(key[8])).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &PLACED_FOUND[(mixed >> 58) as usize % PLACED_SHARD_COUNT]
+}
+
+/// Whether the filler twins are counted with [`placed_shards`] on (`LEONIDA_PLACED_TWINS=1`).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn placed_twins_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PLACED_TWINS").is_some_and(|v| v == "1"))
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
 /// only: nothing outside `copystat` (itself diagnostics-only) consumes
@@ -3631,14 +3804,22 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    // Leonida: found before, found again under a shared lock (`placed_shards`).
+    let shards = placed_shards();
+    if shards
+        && let Some(&r) = placed_shard(address, desc).read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc))
+    {
+        return Some(r as This);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
     // that feature this whole block -- its mutex, its set, and its O(seen
     // so far at this address) scan on every new raw description -- does
-    // not exist, not just "does nothing"; see `PLACED_RAW`.
+    // not exist, not just "does nothing"; see `PLACED_RAW`. With the
+    // tables in front (`placed_shards`), only when asked for.
     #[cfg(feature = "diagnostics")]
-    if raw != key {
+    if raw != key && (!shards || placed_twins_counted()) {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
@@ -3652,7 +3833,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    // (Into the tables in front under the big table's lock: that lock is never taken under theirs.)
+    let found = |r: usize| {
+        if shards {
+            placed_shard(address, desc).write().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), r);
+        }
+    };
     if let Some(&r) = map.get(&(address, *desc)) {
+        found(r);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3674,6 +3862,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    found(out as usize);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -5494,6 +5683,54 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// The room kept for render targets goes once the world's targets are
+    /// made and have stopped growing, and comes back when they grow again.
+    /// Ported from trustno1-coder/VIctory-NVIDIA 21b040da (readmet3xt-lab).
+    #[test]
+    fn room_for_targets_is_given_up_once_they_settle() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // Before the world: kept, however long.
+        assert_eq!(targets_kept(most, 652 * MIB, 60_000, 20_000), 2420 * MIB);
+        // The world's first frames: still growing.
+        assert_eq!(targets_kept(most, 2083 * MIB, 5_000, 20_000), 989 * MIB);
+        // Settled: nothing kept.
+        assert_eq!(targets_kept(most, 2432 * MIB, 20_000, 20_000), 0);
+        // Setting 0 (the default): kept as before, however long.
+        assert_eq!(targets_kept(most, 2432 * MIB, 600_000, 0), 640 * MIB);
+
+        // Growth of 64 MiB restarts the clock; less does not.
+        assert_eq!(targets_seen(2000 * MIB, 1_000, 2050 * MIB, 9_000), (2000 * MIB, 1_000));
+        assert_eq!(targets_seen(2000 * MIB, 1_000, 2064 * MIB, 9_000), (2064 * MIB, 9_000));
+        // A fall lowers the record without restarting it, so growing back
+        // counts as growth.
+        let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
+        assert_eq!((last, since), (1000 * MIB, 1_000));
+        assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+
+        // The run's line says when, and how much is freed or kept again.
+        assert_eq!(
+            targets_line(true, most, 2432 * MIB, 41_300),
+            "render-target reserve (LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS): given up at 41.3 s, targets 2432 MB, 640 MB freed for textures"
+        );
+        assert_eq!(
+            targets_line(false, most, 2496 * MIB, 95_000),
+            "render-target reserve (LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS): taken back at 95.0 s, targets 2496 MB, 576 MB kept"
+        );
+
+        // The reserve turns once each way. Settled at 2432 MiB under a cap
+        // of 3072: given up. Then grown straight to the cap: nothing is
+        // kept, so it is not taken back (no "0 MB kept" line). Grown again
+        // by 64 MiB from below the cap, 576 MiB kept: taken back.
+        assert_eq!(targets_turn(false, most, 2432 * MIB, 0), Some(true));
+        assert_eq!(targets_turn(true, most, 2432 * MIB, 0), None);
+        assert_eq!(targets_turn(true, most, 3072 * MIB, 0), None);
+        assert_eq!(targets_turn(true, most, 2496 * MIB, 576 * MIB), Some(false));
+        assert_eq!(targets_turn(false, most, 2496 * MIB, 576 * MIB), None);
+        // At the cap with nothing kept, the reserve was never given up.
+        assert_eq!(targets_turn(false, most, 3072 * MIB, 0), None);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

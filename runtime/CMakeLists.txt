@@ -696,6 +696,11 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_compile_options(console_registry_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(console_registry_test PRIVATE /OPT:NOREF)
 
+  # Console resource allocation sizing and placement helper unit tests (CPU-only, no GPU or game data).
+  add_executable(xs_alloc_size_test test/xs_alloc_size_test.cpp)
+  target_include_directories(xs_alloc_size_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_compile_definitions(xs_alloc_size_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(xs_alloc_size_test PRIVATE /W4 /permissive- /utf-8)
   # PSM app-notification and WER file registration shims, driven through rt::shims::find.
   add_executable(appnotify_test
     test/appnotify_test.cpp
@@ -1034,6 +1039,9 @@ if(BUILD_TESTING)
   find_package(Threads REQUIRED)
   target_link_libraries(large_module_gate_test PRIVATE Threads::Threads)
   add_test(NAME large_module_gate COMMAND large_module_gate_test)
+  # Submission phase timer parsing and accounting (runtime/src/submit_phases.h): pure stdlib.
+  add_executable(submit_phases_test test/submit_phases_test.cpp)
+  add_test(NAME submit_phases COMMAND submit_phases_test)
   # vk_pipeline_check's isolate summary stage set: pure stdlib, no Vulkan device.
   add_executable(pipeline_summary_test test/pipeline_summary_test.cpp)
   add_test(NAME pipeline_summary COMMAND pipeline_summary_test)
@@ -1685,6 +1693,10 @@ if(BUILD_TESTING)
   endif()
   add_executable(command_list_test test/command_list_test.cpp)
   add_test(NAME command_list COMMAND command_list_test)
+  # BL-3: the console list's inline records replay as the vtable calls they stand for (src/console_list_records.h).
+  add_executable(console_list_records_test test/console_list_records_test.cpp)
+  target_include_directories(console_list_records_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME console_list_records COMMAND console_list_records_test)
   add_executable(gpu_label_memory_test test/gpu_label_memory_test.cpp)
   if(WIN32 AND MSVC)
     target_compile_options(gpu_label_memory_test PRIVATE /W4 /permissive- /utf-8)
@@ -1939,6 +1951,9 @@ if(BUILD_TESTING)
   endif()
   if(WIN32 AND TARGET console_registry_test)
     add_test(NAME console_registry COMMAND console_registry_test)
+  endif()
+  if(WIN32 AND TARGET xs_alloc_size_test)
+    add_test(NAME xs_alloc_size COMMAND xs_alloc_size_test)
   endif()
   if(WIN32 AND TARGET appnotify_test)
     add_test(NAME appnotify COMMAND appnotify_test)
@@ -2208,6 +2223,13 @@ if(NOT TARGET Vulkan::Headers)
     FetchContent_MakeAvailable(VulkanHeaders)
   endif()
 endif()
+# LEONIDA_D3D12=vulkan asked of a runtime with no Vulkan-backed device (shims/d3d12_backend.h). Outside the block
+# below on purpose: a configure without the Vulkan headers is the case it is about.
+add_executable(d3d12_backend_test test/d3d12_backend_test.cpp)
+if(WIN32 AND MSVC)
+  target_compile_options(d3d12_backend_test PRIVATE /W4 /permissive- /utf-8)
+endif()
+add_test(NAME d3d12_backend COMMAND d3d12_backend_test)
 # The Windows runtime's D3D12 layer needs newer headers than the portable Vulkan tools, so only its builds check.
 if(TARGET Vulkan::Headers AND WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/vulkan_headers_version.cmake")
@@ -3232,6 +3254,14 @@ if(TARGET Vulkan::Headers)
     target_compile_options(d3d12_texture1d_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_texture1d COMMAND d3d12_texture1d_test)
     set_tests_properties(d3d12_texture1d PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(d3d12_srv_validation_test test/d3d12_srv_validation_test.cpp)
+    target_link_libraries(d3d12_srv_validation_test PRIVATE gta6rt_d3d12_com)
+    target_compile_definitions(d3d12_srv_validation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(d3d12_srv_validation_test PRIVATE /W4 /permissive- /utf-8)
+    add_test(NAME d3d12_srv_validation COMMAND d3d12_srv_validation_test)
+    set_tests_properties(d3d12_srv_validation PROPERTIES SKIP_RETURN_CODE 77
+                         FAIL_REGULAR_EXPRESSION "Validation Error;VUID-")
 
     # Placed 1D and 3D textures against the host runtime and WARP, and a copy round trip through them.
     add_executable(d3d12_placed_dimensions_test test/d3d12_placed_dimensions_test.cpp)
@@ -5373,6 +5403,12 @@ if(TARGET Vulkan::Headers)
       target_compile_options(title_heap_test PRIVATE /W4 /permissive- /utf-8)
     endif()
     add_test(NAME title_heap COMMAND title_heap_test)
+    # Console value write sink dispatch, guards, and registration (src/value_write_sink.h).
+    add_executable(value_write_sink_test test/value_write_sink_test.cpp)
+    if(WIN32 AND MSVC)
+      target_compile_options(value_write_sink_test PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    add_test(NAME value_write_sink COMMAND value_write_sink_test)
     # Queue construction cleans its Vulkan handles if holder registration runs out of host memory.
     # Which title textures the refresh looks at: only those something says changed (src/title_texture_watch.h).
     add_executable(title_texture_watch_test test/title_texture_watch_test.cpp)
