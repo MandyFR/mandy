@@ -12,7 +12,8 @@ An unofficial French-speaking community copy of [ProjectLeonida/mandy](https://g
 
 **The Direct3D 12 runtime in `d3d12/`, and what it needs** (its launcher, its scripts, its documentation, the CI). Nothing
 else. The old C++ runtime and its Vulkan layer (`runtime/`), the SPIR-V translator and the asset export (`make_game.py`,
-`tools/`, `tests/semantic/`) stay as they came from Mandy: no pull request here, send those to Mandy. The pages about them
+`tools/rdna2spirv.py` and the like, `tests/semantic/`) stay as they came from Mandy: no pull request here other than a sync,
+send those to Mandy. A tool the D3D12 runtime or its launcher uses is in scope. The pages about them
 in `docs/` are kept for the record.
 
 ## Where to start

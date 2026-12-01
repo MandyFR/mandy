@@ -20,7 +20,8 @@ open and say which one.
    maintainer agreed to in writing.
    The checks still apply.
 
-The gate reads GitHub and says what is missing of lines 1, 2, 4, 6, 7 and 9. It does not read the questions in the comments,
+The gate reads GitHub and says what is missing of lines 1, 2, 4, 6, 7 and 9, and the
+old runtime's paths of line 3. It does not read the questions in the comments,
 shows `Depends on:` without following it, and looks only at the `CI` workflow of `main`. It merges nothing:
 
 ```powershell

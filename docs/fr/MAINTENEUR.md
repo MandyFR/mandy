@@ -20,7 +20,8 @@ laisse la PR ouverte et on dit laquelle.
 9. **Pas la sienne.** Exceptions : réparer une régression qu'une fusion vient de causer, ou quelque chose d'important
    avec l'accord écrit d'un autre mainteneur. Les vérifications restent obligatoires.
 
-Le contrôleur lit GitHub et dit ce qui manque des lignes 1, 2, 4, 6, 7 et 9. Il ne lit pas les questions des commentaires,
+Le contrôleur lit GitHub et dit ce qui manque des lignes 1, 2, 4, 6, 7 et 9, et les
+chemins de l'ancien programme de la ligne 3. Il ne lit pas les questions des commentaires,
 montre `Depends on:` sans le suivre, et ne regarde que la CI `CI` de `main`. Il ne fusionne rien :
 
 ```powershell
