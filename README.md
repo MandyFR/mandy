@@ -97,6 +97,9 @@ heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`
    powershell -ExecutionPolicy Bypass -File scripts\play-d3d12.ps1 -Game "D:\path\to\your\package"
    ```
 
+The separate NVIDIA-specific launcher is `d3d12\scripts\play-nvidia.ps1`, under
+`d3d12\` rather than the repository-root `scripts\` folder.
+
 The first start builds the runtime (a few minutes) and translates every shader of the game into a cache before the
 game starts (longer the first time, seconds after). The caches and your saves are kept under
 `%LOCALAPPDATA%\Leonida\d3d12` (`-Data` picks another folder).
