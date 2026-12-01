@@ -32,10 +32,16 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/leonida-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/leonida-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "crates/leonida-gpu/src/indirect/amplify_dxil.rs",
+        "DXC's DXIL output for `amplify.hlsl`, written by `tools/make_amplify_dxil.py` and read as the amplification stage's code: it is a shader container, so `DXBC` in `FORBIDDEN_MAGIC` keeps it out of a `.bin`, and a byte array is the only form it can be built in. It is generated - regenerate it with that tool, never edit it by hand",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
