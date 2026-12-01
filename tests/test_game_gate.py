@@ -1,6 +1,9 @@
 """tools/game_gate.py on synthetic run folders: every log line below is made up by the test, in the runtime's
 formats (no game data). The contract test checks that those formats are still in the runtime's source."""
+import contextlib
+import csv
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -48,8 +51,12 @@ class Fake:
                 self.log.append(f"{stamp(t)}  DEBUG leonida_gpu::frame: present token=1")
                 t += gap
 
-    def memory(self, t, private, used, budget=8000, left=3000, shared=500):
-        """The runtime's video memory line and memory line, as a diagnostics build writes them every 5 s."""
+    def memory(self, t, private, used, budget=8000, left=3000, shared=500, waiting=0, reaper=0):
+        """The runtime's video memory line, census line and memory line, as a diagnostics build writes them every 5 s."""
+        self.log.append(f"{stamp(t)}  INFO leonida_gpu::census: memory, what waits to be let go: {waiting} objects let "
+                        f"go that wait for the submissions that may use them (LEONIDA_BURY_LAG), {reaper} retired "
+                        f"objects, landed host lists and lists' fronts handed to the thread that lets them go and not "
+                        f"let go yet (LEONIDA_REAPER=0: let go by the submitting thread)")
         self.log.append(f"{stamp(t)}  INFO leonida_gpu::host: video memory as the system counts it, with the memory "
                         f"line: the card's own: budget {budget} MB, in use {used} MB, 100 MB could still be reserved, "
                         f"0 MB reserved; the PC's shared with the card: budget 16000 MB, in use {shared} MB, 0 MB could "
@@ -289,12 +296,38 @@ class Measures(unittest.TestCase):
         f.event(83, "game_exited", exit_code=0)
         self.assertEqual(f.summarize()["verdict"]["reasons"], ["memory_stop"])
 
+    def test_the_memory_series_and_a_pile_ups_slope(self):
+        f = passing()
+        for i, t in enumerate(range(10, 390, 5)):
+            # From the world on (70 s) the private bytes grow 10 MB every 5 s and the reaper's queue grows.
+            grown = max(0, t - 70) // 5
+            f.memory(t, 20000 + 10 * grown, 7000, waiting=3, reaper=100 * grown)
+        s = f.summarize()
+        m = s["memory"]
+        self.assertEqual(m["private_mb_per_min_in_world"], 120.0)
+        self.assertEqual((m["reaper_queue_max"], m["reaper_queue_max_at_s"]), (100 * 63, 385.0))
+        self.assertEqual(m["waiting_objects_max"], 3)
+        self.assertEqual(m["series"], "memory.csv")
+        # `summary` writes the series beside summary.json, one row per memory line, numbers only.
+        with contextlib.redirect_stdout(io.StringIO()):
+            game_gate.main(["game_gate.py", "summary", f.dir])
+        with open(os.path.join(f.dir, "memory.csv"), encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(len(rows), 76)
+        self.assertEqual(tuple(rows[0]), game_gate.SERIES_COLUMNS)
+        self.assertEqual(rows[-1]["private_mb"], "20630")
+        self.assertEqual(rows[-1]["reaper_queue"], "6300")
+        self.assertEqual(rows[-1]["vram_in_use_mb"], "7000")
+
     def test_a_build_without_memory_lines_gives_no_memory_peaks(self):
         m = passing().summarize()["memory"]
         self.assertIsNone(m["source"])
         self.assertEqual(m["lines"], 0)
         self.assertIsNone(m["private_max_mb"])
         self.assertIsNone(m["vram_in_use_max_mb"])
+        self.assertIsNone(m["series"])
+        self.assertIsNone(m["reaper_queue_max"])
+        self.assertIsNone(m["private_mb_per_min_in_world"])
 
     def test_without_present_lines_the_frame_lines_give_the_rate(self):
         f = Fake()

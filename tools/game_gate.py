@@ -8,6 +8,7 @@ script's output: the precompile lines), leonida.log (the runtime's log) and data
 numbers, switch names and verdicts only: no path, no user or machine name, nothing the title printed.
 Schema and rules: docs/game_gate.md.
 """
+import csv
 import datetime as dt
 import glob
 import json
@@ -51,6 +52,14 @@ MEMORY = re.compile(r"^memory: (\d+) MB private \((\d+) MB of it in memory; the 
                     r"left to commit\)")
 VIDEO = re.compile(r"^video memory as the system counts it, [^:]*: the card's own: budget (\d+) MB, in use (\d+) MB, "
                    r".*?; the PC's shared with the card: budget (\d+) MB, in use (\d+) MB")
+# The census line with them: objects let go that wait for their submissions, and those handed to the reaper thread
+# and not let go yet (the reaper's queue, the number a pile-up shows first).
+WAITS = re.compile(r"^memory, what waits to be let go: (\d+) objects let go that wait for the submissions that may use "
+                   r"them \(LEONIDA_BURY_LAG\), (\d+) retired objects, landed host lists and lists' fronts handed to the "
+                   r"thread that lets them go")
+SERIES = "memory.csv"
+SERIES_COLUMNS = ("t_s", "private_mb", "in_memory_mb", "pc_free_mb", "pc_commit_left_mb", "vram_budget_mb",
+                  "vram_in_use_mb", "shared_in_use_mb", "waiting_objects", "reaper_queue")
 
 # The runtime's own words this parser reads, and where they are written: tests/test_game_gate.py checks that
 # each is still there, so a reworded line fails the test, not the next gate.
@@ -78,6 +87,11 @@ SOURCES = {
         "d3d12/crates/leonida-gpu/src/host.rs",
     "the PC's shared with the card: budget {} MB, in use {} MB": "d3d12/crates/leonida-gpu/src/host.rs",
     'h.log_video_memory("with the memory line")': "d3d12/crates/leonida-gpu/src/copystat.rs",
+    "memory, what waits to be let go: {waiting} objects let go that wait for the submissions that may use them "
+    "(LEONIDA_BURY_LAG)": "d3d12/crates/leonida-gpu/src/census.rs",
+    "{handed} retired objects, landed host lists and lists' fronts handed to the thread that lets them go":
+        "d3d12/crates/leonida-gpu/src/census.rs",
+    "crate::census::log();": "d3d12/crates/leonida-gpu/src/copystat.rs",
 }
 
 
@@ -126,6 +140,7 @@ class Run:
         self.missed = []        # t of each pipeline not made within its wait
         self.memory = []        # (t, private MB, in memory MB, PC free MB, PC left to commit MB)
         self.video = []         # (t, card budget MB, card in use MB, shared budget MB, shared in use MB)
+        self.waits = []         # (t, objects waiting for their submissions, the reaper's queue)
         self.settings = None    # from the runtime's settings line
         self.suspend = None
         self.ended_at = None
@@ -157,6 +172,8 @@ class Run:
                 self.memory.append((t,) + tuple(int(x) for x in MEMORY.match(text).groups()))
             elif text.startswith("video memory as the system counts it") and VIDEO.match(text):
                 self.video.append((t,) + tuple(int(x) for x in VIDEO.match(text).groups()))
+            elif text.startswith("memory, what waits to be let go") and WAITS.match(text):
+                self.waits.append((t,) + tuple(int(x) for x in WAITS.match(text).groups()))
             elif text.startswith("a pipeline not made within its wait"):
                 self.missed.append(t)
             elif target == "settings":
@@ -368,12 +385,66 @@ def fps_block(run, world, end):
     return out
 
 
-def memory_block(run):
-    """Peaks of the runtime's memory lines over the whole run (none from a build without diagnostics)."""
+def slope_per_min(points):
+    """Least-squares slope of (t in s, value) points, per minute; None under 3 points or with no time spread."""
+    if len(points) < 3:
+        return None
+    mt = sum(t for t, _ in points) / len(points)
+    mv = sum(v for _, v in points) / len(points)
+    spread = sum((t - mt) ** 2 for t, _ in points)
+    if spread == 0:
+        return None
+    return 60.0 * sum((t - mt) * (v - mv) for t, v in points) / spread
+
+
+def near(rows, t, within=2.0):
+    """The row of `rows` (sorted by time) nearest to t, if within `within` seconds."""
+    best = min(rows, key=lambda r: abs(r[0] - t), default=None)
+    return best if best is not None and abs(best[0] - t) <= within else None
+
+
+def memory_rows(run):
+    """One row per memory line, with the video memory and census lines written with it (`memory.csv`)."""
+    rows = []
+    for t, private, in_memory, free, left in run.memory:
+        v = near(run.video, t)
+        w = near(run.waits, t)
+        rows.append({"t_s": round(t, 3), "private_mb": private, "in_memory_mb": in_memory, "pc_free_mb": free,
+                     "pc_commit_left_mb": left, "vram_budget_mb": v[1] if v else None,
+                     "vram_in_use_mb": v[2] if v else None, "shared_in_use_mb": v[4] if v else None,
+                     "waiting_objects": w[1] if w else None, "reaper_queue": w[2] if w else None})
+    return rows
+
+
+def write_series(run, folder):
+    """Writes memory.csv beside summary.json when the run has memory lines; returns its name or None."""
+    rows = memory_rows(run)
+    if not rows:
+        return None
+    with open(os.path.join(folder, SERIES), "w", encoding="utf-8", newline="") as f:
+        out = csv.DictWriter(f, fieldnames=SERIES_COLUMNS, lineterminator="\n")
+        out.writeheader()
+        out.writerows(rows)
+    return SERIES
+
+
+def memory_block(run, world=None):
+    """Peaks of the runtime's memory lines over the whole run (none from a build without diagnostics), the
+    reaper's queue at its longest, and how fast the private bytes grew in the world (a pile-up's slope)."""
     out = {"source": None, "lines": 0, "private_max_mb": None, "private_max_at_s": None, "in_memory_max_mb": None,
            "pc_commit_left_min_mb": None, "pc_commit_left_min_at_s": None, "vram_in_use_max_mb": None,
            "vram_max_at_s": None, "vram_budget_at_max_mb": None, "vram_over_budget_s": None,
-           "shared_in_use_max_mb": None}
+           "shared_in_use_max_mb": None, "reaper_queue_max": None, "reaper_queue_max_at_s": None,
+           "waiting_objects_max": None, "private_mb_per_min_in_world": None, "series": None}
+    if run.waits:
+        t, queue = max(((w[0], w[2]) for w in run.waits), key=lambda x: x[1])
+        out["reaper_queue_max"], out["reaper_queue_max_at_s"] = queue, round(t, 3)
+        out["waiting_objects_max"] = max(w[1] for w in run.waits)
+    if run.memory and world is not None:
+        slope = slope_per_min([(m[0], m[1]) for m in run.memory if m[0] >= world])
+        out["private_mb_per_min_in_world"] = round(slope, 1) if slope is not None else None
+    if run.memory:
+        out["series"] = SERIES
     if run.memory:
         out["source"], out["lines"] = "memory lines", len(run.memory)
         t, private = max(((t, p) for t, p, *_ in run.memory), key=lambda x: x[1])
@@ -473,7 +544,7 @@ def summary(run):
         },
         "fps": fps,
         "pipelines": {"missed_waits": len(run.missed), "making_max": max((m for *_, m in run.frames), default=0)},
-        "memory": dict(memory_block(run), stop_limits=run.meta.get("memory_stop")),
+        "memory": dict(memory_block(run, world), stop_limits=run.meta.get("memory_stop")),
         "crash": {
             "kind": crash_kind,
             "at_s": round(first["at_s"], 3) if first and first["at_s"] is not None else None,
@@ -502,6 +573,7 @@ def main(argv):
         print(json.dumps(state(run)))
         return 0
     out = summary(run)
+    write_series(run, argv[2])
     with open(os.path.join(argv[2], "summary.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(out, f, indent=2)
         f.write("\n")
