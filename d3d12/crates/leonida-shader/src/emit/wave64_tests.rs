@@ -2009,6 +2009,63 @@ fn exchanges_in_a_loop_meet_once_with_double_buffered_banks() {
     }
 }
 
+/// When `double_bank` is active and a late entry-block ballot (`def_block == None`,
+/// `at == self.s.entry`) runs after block 0 already emitted a double-bank exchange
+/// on bank 0 and split `self.s.entry`, `exchange_many` falls back to the
+/// single-bank path targeting bank 0 and must emit a leading barrier so bank 0
+/// is not overwritten before the other half finishes reading it.
+#[test]
+fn double_bank_single_bank_fallback_fences_before_reusing_bank_zero() {
+    let words = vec![
+        0x7E0A_0280, // v_mov_b32 v5, 0 (LDS address)
+        // Exchange 1 (uses fresh pair 0 with sites=1; leaves EXEC untouched):
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0x8012_816A, // s_add_u32 s18, vcc_lo, 1
+        // Exchange 2 (uses double_bank bank 0; leaves EXEC untouched):
+        0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+        0x8013_126A, // s_add_u32 s19, vcc_lo, s18
+        // ds_max_f32 v5, v0: CAS loop splits `self.s.entry` without rewriting `EXEC`.
+        0x36 << 26 | 0x13 << 18,
+        0 << 8 | 5,
+        // Reads unmodified entry EXEC (`def_block == None` -> `at == self.s.entry`,
+        // while `self.cur != self.s.entry` and `self.tail[0] == None`, so `ir == None`).
+        0x8015_137E, // s_add_u32 s21, exec_lo, s19
+        0x7E00_0215, // v_mov_b32 v0, s21
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ];
+
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let lower_with = |sites: u32| {
+        let was_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+        let was_sites = lower::TEST_EXCHANGE_SITES.replace(Some(sites));
+        lower::TEST_GROUP_SYNCS.set(0);
+        let shader = lowered(&native, &p, &HashSet::new());
+        let syncs = lower::TEST_GROUP_SYNCS.get();
+        lower::TEST_EXCHANGE_SITES.set(was_sites);
+        lower::TEST_HOST_WAVE.set(was_wave);
+        (syncs, shader.expect("lower"))
+    };
+    // sites=0: 3 single-bank exchanges (2 syncs each = 6).
+    // sites=1: exchange 1 uses fresh pair (1), exchange 2 uses double_bank bank 0 (1),
+    // late entry ballot falls back to single-bank bank 0 and adds 1 leading fence + 2 syncs (3) => 5.
+    // Without the leading fence on the fallback, on_syncs drops to 4 (racing bank 0).
+    let (off_syncs, off) = lower_with(0);
+    let (on_syncs, on) = lower_with(1);
+    assert_eq!(
+        off_syncs - on_syncs,
+        1,
+        "fallback after double-bank must emit a leading fence (off={off_syncs}, on={on_syncs})"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        for s in [&off, &on] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+}
+
 /// A 1-D wave64 group (`[128, 1, 1]`) on a 32-lane host needs no entry ticket
 /// barrier or LDS atomic: each host wave already has a consecutive run of flat
 /// thread IDs, and every console thread 0..127 writes its own slot.

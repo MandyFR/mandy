@@ -6183,6 +6183,12 @@ impl<'a> Lower<'a> {
             self.bank_cur[ir] = Some(bank);
             return out;
         }
+        if self.double_bank.is_some() && !mine.is_empty() {
+            // A preceding double-bank exchange omits its trailing barrier;
+            // fence before reusing bank 0 in the single-bank fallback so the
+            // other half finishes reading bank 0 before we overwrite it.
+            self.group_sync(at);
+        }
         mine.iter()
             .map(|&m| {
                 // the pair of dwords of this thread's console wave: its half's, then both
