@@ -57,6 +57,10 @@ class BoardTest(unittest.TestCase):
         got = rows(*both, say("releasing: A", hour=3))
         self.assertEqual([(r["who"], r["also"], r["since"]) for r in got], [("bob", ["carol"], T.format(1))])
         self.assertEqual(rows(*both, say("done: A -> #8", hour=3))[0]["who"], "bob")
+        two = both[:2]
+        self.assertEqual(rows(*two, say("releasing: A", "bob", 3), say("done: A -> #8", hour=4)), [])
+        self.assertEqual(rows(*two, say("done: A -> #9", "bob", 3), say("releasing: A", hour=4)), [])
+        self.assertEqual(rows(*two, say("done: A -> #7", "bob", 3), say("releasing: A", hour=4))[0]["pr"], 7)
         got = rows(*both, say("done: A -> #8", hour=3), say("claiming: A w", "dan", 4))
         self.assertEqual([(r["who"], r["also"]) for r in got], [("bob", ["carol", "dan"])])
 

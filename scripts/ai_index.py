@@ -35,9 +35,10 @@ KINDS = {".py": "python", ".rs": "rust", ".ps1": "powershell", ".md": "markdown"
 RUST = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const|extern(?:\s+\"[^\"]*\")?)\s+)*"
                   r"(fn|struct|enum|union|trait|mod|type|const|static(?:\s+mut)?|macro_rules!)\s+([A-Za-z_]\w*)")
 CPP = re.compile(r"^\s*(?:template\s*<.*>\s*)?(class|struct|enum(?:\s+class)?|union|namespace|#define)\s+([A-Za-z_]\w*)")
-CPP_FN = re.compile(r"^\s*(?:[A-Za-z_][\w:<>,*&\[\]]*[\s*&]+)+([A-Za-z_~][\w:~]*)\s*\(([^=;{]|=(?=[^;{]*\)))*"
+CPP_FN = re.compile(r"^\s*(?:[A-Za-z_][\w:<>,\[\]]*(?:\s*[*&]+\s*|\s+))+([A-Za-z_~][\w:~]*)\s*\(([^=;{]|=(?=[^;{]*\)))*"
                     r"(?:$|\{|:)")
-CPP_NOT = re.compile(r"^\s*(?:return|else|if|for|while|switch|case|do|throw|delete|new|goto|using|typedef|co_return)\b")
+CPP_NOT = re.compile(r"^\s*(?:return|else|if|for|while|switch|case|do|throw|delete|new|goto|using|typedef|co_return|std::unique_lock|std::lock_guard|"
+                     r"std::scoped_lock)\b")
 PS = re.compile(r"^\s*function\s+([\w:-]+)", re.I)
 HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 SWITCH_ROW = re.compile(r"^\|\s*`(LEONIDA_\w+)`\s*\|(.*)\|\s*$")

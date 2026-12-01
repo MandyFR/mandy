@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -66,6 +67,13 @@ class IndexTest(unittest.TestCase):
                          [(1, "class"), (4, "fn"), (8, "define"), (9, "struct"), (10, "fn")])
         self.assertEqual(self.names("scripts/p.ps1"), [(1, "function", "function Get-Thing {")])
         self.assertEqual(self.names("docs/n.md"), [(1, "heading", "Title"), (7, "heading", "The heap reads rule")])
+
+    def test_a_long_expression_is_read_quickly(self):
+        start = time.monotonic()
+        list(ai.cpp_symbols(["  " + "ab&&" * 4000 + "c(", "std::unique_lock<M> lock(m);", "int a&b&c&d e(f);"]))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual([x[0] for x in ai.cpp_symbols(["  std::unique_lock lock(m)", "Foo* make(int a) {", "Foo &ref()"])],
+                         ["make", "ref"])
 
     def test_documentation_and_switches(self):
         self.assertEqual(self.ix.symbol("end_batch")[0][4], "Ends the batch early.")

@@ -95,16 +95,20 @@ def board(items, pulls):
         elif verb in ("done", "releasing"):
             key = split_claim(text)[0].upper()
             row = live.get(key)
-            if row is None or row["who"].lower() != who.lower():
+            if row is None:
                 continue
-            if verb == "releasing":
-                if row["also"]:                          # the next one who asked has it now
-                    live[key] = dict(row["also"][0], also=row["also"][1:])
-                else:
-                    del live[key]
+            mine = [r for r in [row] + row["also"] if r["who"].lower() == who.lower()]
+            if not mine:
                 continue
-            m = re.search(r"#(\d+)", text)
-            row["pr"] = int(m.group(1)) if m else row["pr"]
+            if verb == "done":
+                m = re.search(r"#(\d+)", text)
+                mine[0]["pr"] = int(m.group(1)) if m else mine[0]["pr"]
+            elif mine[0] is not row:                     # one who waited gives up
+                row["also"].remove(mine[0])
+            elif row["also"]:                            # the next one who asked has it now
+                live[key] = dict(row["also"][0], also=row["also"][1:])
+            else:
+                del live[key]
     out = []
     for r in live.values():
         while r and r["pr"] is not None and r["pr"] not in pulls:
