@@ -219,8 +219,9 @@ the title's. A panic in our own work stops the work and not the title.
 (what the runtime sees: threads, whether the work ran at once or at the queue's point of rest, the ped, its
 position and forward vector, wanted level, clock, the weather types, the cheat table), `cheat <n>`, `wanted <n>`,
 `time <h> [m [s]]`, `hours <n>`, `pause <0|1>`, `weather <index|NAME|freeze|free>`, `nudge <dx> <dy> <dz>
-[frames]`, `spawn <model name|0x key>` (a vehicle of any model, by the spawn the vehicle cheats call), `god <0|1>`
-and `native <0x hash> [slots]` (below). Everything asked and done is written to `%TEMP%\leonida-actions\log.txt`
+[frames]`, `spawn <model name|0x key>` (a vehicle of any model, by the spawn the vehicle cheats call), `god <0|1>`,
+`action <menu id>` (a menu action done by natives or the title's functions, such as `action weapons.all`) and
+`native <0x hash> [slots]` (below). Everything asked and done is written to `%TEMP%\leonida-actions\log.txt`
 (addresses of the run: not for the repository).
 
 ### Any vehicle, and the natives by their handlers (2026-11-30)

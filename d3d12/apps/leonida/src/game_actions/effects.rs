@@ -135,7 +135,7 @@ static TOGGLES: [Toggle; 11] = [
     },
 ];
 
-static ACTIONS: [Action; 7] = [
+static ACTIONS: [Action; 8] = [
     Action {
         id: "vehicle.tracker",
         natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, TRACKER_QUERY, TRACKER_SET_A, TRACKER_SET_B],
@@ -144,6 +144,7 @@ static ACTIONS: [Action; 7] = [
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
     Action { id: "vehicle.fix_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_FIXED], run: fix_tyres },
     Action { id: "player.cash", natives: &[], run: cash },
+    Action { id: "weapons.all", natives: &[], run: super::weapons::give_all },
     Action { id: "vehicle.parts", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING], run: parts },
     Action { id: "vehicle.clean", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL], run: clean },
     Action {
@@ -180,7 +181,7 @@ pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
     let natives = toggle(id).map(|(_, t)| t.natives).or_else(|| ACTIONS.iter().find(|a| a.id == id).map(|a| a.natives))?;
     let needs_player = natives.contains(&PLAYER_PED_ID);
     // These read or write the title's memory at 1.0.2.1's places: not offered on another build.
-    if matches!(id, "player.cash" | "vehicle.parts") && !known_build(game) {
+    if matches!(id, "player.cash" | "vehicle.parts" | "weapons.all") && !known_build(game) {
         return Some(Err("Not in this executable: the places it uses are 1.0.2.1's.".to_owned()));
     }
     Some(game.ready(&[], needs_player).and_then(|()| {

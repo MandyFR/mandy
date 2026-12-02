@@ -1,0 +1,179 @@
+//! Get all weapons: every weapon item the title defines, added to the player's inventory by the title's own
+//! inventory functions, as a pickup adds one (1.0.2.1 only).
+//!
+//! The give natives cannot be called from the game-actions update: `VI_GIVE_ITEM_TO_PED_ASYNC` wants a task type
+//! of a calling script program and ends the title without one, and `_GIVE_WEAPON_COLLECTION_TO_PED` replaces what
+//! the player carries with a mission loadout. Under those natives the title adds a weapon with four plain functions,
+//! which need no script context: the player's inventory by entity id, the weapon's info by item hash, whether the
+//! inventory can take it (no when that kind is full), and the add, given a request as a pickup fills it.
+//!
+//! The functions' places, the request's layout and the item registry's are kylepelham/El1xr's `modmenu/weapons.rs`
+//! (GPL-3.0), which takes them from VIper's map of 1.0.2.1 (Ancient-Souzou/Whiplash-Contribution, LGPL-2.1). Each
+//! function's first bytes are compared with this build's before it is called.
+
+use crate::player::mem;
+
+use super::Game;
+
+/// The functions called, by their place in the image, and the bytes each starts with on 1.0.2.1.
+const INVENTORY_OF: usize = 0x050A_B0D0;
+const WEAPON_INFO: usize = 0x0008_1790;
+const CAN_ADD: usize = 0x02EC_72C0;
+const ADD: usize = 0x02EE_4C60;
+const PROLOGUES: [(usize, &[u8]); 4] = [
+    (
+        INVENTORY_OF,
+        &[
+            0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0,
+        ],
+    ),
+    (
+        WEAPON_INFO,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28,
+        ],
+    ),
+    (
+        CAN_ADD,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
+        ],
+    ),
+    (
+        ADD,
+        &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xEC, 0xD8,
+        ],
+    ),
+];
+
+/// The local player's ped, and its entity id in the ped.
+const PLAYER_PED: usize = 0x0AB5_6E38;
+const ENTITY_ID: usize = 0x9C;
+/// Where in what [`INVENTORY_OF`] gives the inventory the add functions take is.
+const INVENTORY_PART: usize = 0x190;
+
+/// The item registry (a pointer): its records at +0x58, their count (u16) at +0x60; a record is 104 bytes from +8
+/// on, with the item's hash at +0x08 and its type at +0x10.
+const REGISTRY: usize = 0x0ABB_75A0;
+const RECORDS: usize = 0x58;
+const RECORD_COUNT: usize = 0x60;
+const RECORD_LEN: usize = 104;
+const RECORD_FIRST: usize = 8;
+const RECORD_HASH: usize = 0x08;
+const RECORD_TYPE: usize = 0x10;
+/// joaat("weapon"): the type of a weapon item.
+const WEAPON_TYPE: u32 = 0xE68A_4A98;
+/// Weapon items the title keeps out of the player's reach (El1xr's list).
+const HIDDEN: [u32; 3] = [0x86C4_F67D, 0x0621_0773, 0x3858_6BE1];
+
+/// The add request: 0x88 bytes, the weapon at +0x64, where it comes from at +0x70 (a pickup), its rounds at +0x74
+/// and the slot asked at +0x78 ([`ANY_SLOT`]: the title picks). The add also takes 0x70 bytes for its callbacks.
+const REQUEST_LEN: usize = 0x88;
+const REQUEST_WEAPON: usize = 0x64;
+const REQUEST_SOURCE: usize = 0x70;
+const REQUEST_AMMO: usize = 0x74;
+const REQUEST_SLOT: usize = 0x78;
+const FROM_PICKUP: u32 = 0xBC93_F7C8;
+const ANY_SLOT: u32 = 0xA121_2100;
+const CALLBACKS_LEN: usize = 0x70;
+const AMMO: u32 = 9999;
+
+/// Every weapon item of the registry, in its order.
+fn weapon_items(base: usize) -> Result<Vec<u32>, String> {
+    let ptr = |at: usize| {
+        mem::read_u64(at)
+            .map(|v| v as usize)
+            .filter(|&v| v >= 0x1_0000)
+    };
+    let registry = ptr(base + REGISTRY).ok_or("the item registry is not there yet")?;
+    let records = ptr(registry + RECORDS).ok_or("the item registry has no records")?;
+    let count = mem::read_vec(registry + RECORD_COUNT, 2)
+        .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    let count = count.ok_or("the item registry is unreadable")?;
+    let all = mem::read_vec(records, RECORD_FIRST + count * RECORD_LEN)
+        .ok_or("the item records are unreadable")?;
+    let word = |at: usize| u32::from_le_bytes([all[at], all[at + 1], all[at + 2], all[at + 3]]);
+    Ok((0..count)
+        .map(|i| RECORD_FIRST + i * RECORD_LEN)
+        .filter(|&at| word(at + RECORD_TYPE) == WEAPON_TYPE)
+        .map(|at| word(at + RECORD_HASH))
+        .filter(|hash| !HIDDEN.contains(hash))
+        .collect())
+}
+
+/// Gives the player every weapon the inventory can take, with ammunition.
+///
+/// # Safety
+/// On the title's thread, from the deferred call, on 1.0.2.1 (the caller checks the build).
+pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
+    for (rva, code) in PROLOGUES {
+        if mem::read_vec(game.base + rva, code.len()).as_deref() != Some(code) {
+            return Err(format!(
+                "Not this build: the title's function at +{rva:#x} is not the one expected."
+            ));
+        }
+    }
+    let ped = mem::read_u64(game.base + PLAYER_PED)
+        .map(|v| v as usize)
+        .filter(|&v| v >= 0x1_0000);
+    let ped = ped.ok_or("no player yet")?;
+    let id =
+        mem::read_vec(ped + ENTITY_ID, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let id = id.ok_or("the player's entity id is unreadable")?;
+    let items = weapon_items(game.base)?;
+
+    // SAFETY: the title's functions, checked above, called on its thread as its give natives call them.
+    unsafe {
+        let inventory_of: unsafe extern "win64" fn(u32) -> usize =
+            std::mem::transmute(game.base + INVENTORY_OF);
+        let weapon_info: unsafe extern "win64" fn(u32) -> usize =
+            std::mem::transmute(game.base + WEAPON_INFO);
+        let can_add: unsafe extern "win64" fn(usize, usize, u64) -> u8 =
+            std::mem::transmute(game.base + CAN_ADD);
+        let add: unsafe extern "win64" fn(usize, *mut u32, *const u8, *mut u8) =
+            std::mem::transmute(game.base + ADD);
+
+        let inventory = inventory_of(id);
+        if inventory < 0x1_0000 {
+            return Err(format!("no inventory for the player's entity {id:#x}"));
+        }
+        let inventory = inventory + INVENTORY_PART;
+        let (mut given, mut full) = (0, 0);
+        for hash in &items {
+            let info = weapon_info(*hash);
+            if info == 0 {
+                continue;
+            }
+            if can_add(inventory, info, 0) == 0 {
+                full += 1;
+                continue;
+            }
+            let mut request = [0u8; REQUEST_LEN];
+            for (at, value) in [
+                (REQUEST_WEAPON, *hash),
+                (REQUEST_SOURCE, FROM_PICKUP),
+                (REQUEST_AMMO, AMMO),
+                (REQUEST_SLOT, ANY_SLOT),
+            ] {
+                request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let mut callbacks = [0u8; CALLBACKS_LEN];
+            let mut transaction = 0u32;
+            add(
+                inventory,
+                &mut transaction,
+                request.as_ptr(),
+                callbacks.as_mut_ptr(),
+            );
+            if transaction != 0 {
+                given += 1;
+            }
+        }
+        Ok(format!(
+            "{given} of {} weapons given ({full} not taken: carried, or that kind full)",
+            items.len()
+        ))
+    }
+}

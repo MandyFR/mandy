@@ -38,6 +38,7 @@ use crate::out::{say, say_err};
 use crate::player::mem;
 
 mod effects;
+mod weapons;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
 /// copied into the queue and how the copy is dropped (the pattern of `Site::Defer` fills them in that order).
@@ -350,6 +351,10 @@ fn parse_command(text: &str) -> Result<Command, String> {
         "god" => Request::God(int(0)? != 0),
         "teleport" => Request::Teleport { to: [float(0)?, float(1)?, float(2)?] },
         "lift" => Request::Lift(float(0)?),
+        "action" => {
+            let id = rest.first().copied().unwrap_or("");
+            Request::Effect(effects::action_index(id).ok_or_else(|| format!("action: {id} is not a menu action"))?)
+        }
         "native" => {
             let slot = |word: &str| -> Result<u64, String> {
                 match word.strip_prefix("0x") {
@@ -1393,13 +1398,14 @@ mod tests {
         assert_eq!(parse_command("god 0"), d(Request::God(false)));
         assert_eq!(parse_command("teleport 1 2.5 -3"), d(Request::Teleport { to: [1.0, 2.5, -3.0] }));
         assert_eq!(parse_command("lift 4"), d(Request::Lift(4.0)));
+        assert_eq!(parse_command("action weapons.all"), d(Request::Effect(effects::action_index("weapons.all").unwrap())));
         assert_eq!(parse_command("native 0x6471F11FF69D8A77"), d(Request::Native { hash: 0x6471_F11F_F69D_8A77, args: vec![] }));
         assert_eq!(
             parse_command("native 0x10 1 -1 0xff"),
             d(Request::Native { hash: 0x10, args: vec![1, u64::MAX, 0xff] })
         );
         for wrong in [
-            "", "fly", "cheat", "cheat x", "cheat -1", "wanted", "time", "weather", "nudge 1 2", "nudge 1 2 nan", "spawn",
+            "", "fly", "action", "action weapons.none", "cheat", "cheat x", "cheat -1", "wanted", "time", "weather", "nudge 1 2", "nudge 1 2 nan", "spawn",
             "spawn 0xzz", "god", "native", "native 10", "native 0x10 x", "teleport 1 2", "teleport 1 2 inf",
         ] {
             assert!(parse_command(wrong).is_err(), "{wrong:?}");
