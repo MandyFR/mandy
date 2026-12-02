@@ -100,11 +100,16 @@ jobs:
             d3d12-windows-cargo-
       - name: Build
         run: cargo build --workspace --all-targets --locked
-      # The software adapter of the runner does not do the depth bounds test as this one expects, and #2663 fixes that
-      # in the renderer; drop the --skip with it. A failing test here also stops the crates after leonida-gpu.
+      # The features of the executable people run (d3d12/scripts/build-nvidia.ps1, without dlss); no other step builds them.
+      - name: Build as shipped (diagnostics, mimalloc)
+        run: cargo build -p leonida --features diagnostics,mimalloc --locked
       - name: Tests (no GPU, no game data)
         timeout-minutes: 30
-        run: cargo test --workspace --exclude xtask --locked -- --skip depth_bounds_pipeline_loads_and_filters_draws
+        run: cargo test --workspace --exclude xtask --locked
+      # tests/replay.rs is compiled only with the diagnostics feature.
+      - name: Replay test (diagnostics)
+        timeout-minutes: 15
+        run: cargo test -p leonida-gpu --features diagnostics --test replay --locked
       # Report only until host.rs and lower.rs are split under the limit; make it blocking then.
       - name: Asset policy (report)
         continue-on-error: true
