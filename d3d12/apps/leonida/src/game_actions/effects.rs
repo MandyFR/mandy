@@ -593,7 +593,7 @@ unsafe fn cash(game: &Game) -> Result<String, String> {
 /// player place is elsewhere (or an image too small to hold it) is not this one.
 const BUILD_PLAYER_PED: usize = 0x0AB5_6E38;
 
-fn known_build(game: &Game) -> bool {
+pub(super) fn known_build(game: &Game) -> bool {
     game.sites.get(crate::game_actions::Site::PlayerPed) == Some(BUILD_PLAYER_PED) && game.size >= BUILD_PLAYER_PED + 8
 }
 

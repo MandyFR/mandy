@@ -48,8 +48,7 @@ const PROLOGUES: [(usize, &[u8]); 4] = [
     ),
 ];
 
-/// The local player's ped, and its entity id in the ped.
-const PLAYER_PED: usize = 0x0AB5_6E38;
+/// The player's entity id in its ped.
 const ENTITY_ID: usize = 0x9C;
 /// Where in what [`INVENTORY_OF`] gives the inventory the add functions take is.
 const INVENTORY_PART: usize = 0x190;
@@ -80,6 +79,10 @@ const ANY_SLOT: u32 = 0xA121_2100;
 const CALLBACKS_LEN: usize = 0x70;
 const AMMO: u32 = 9999;
 
+/// A block handed to the title, aligned as its own structures are.
+#[repr(C, align(16))]
+struct Block<const N: usize>([u8; N]);
+
 /// Every weapon item of the registry, in its order.
 fn weapon_items(base: usize) -> Result<Vec<u32>, String> {
     let ptr = |at: usize| {
@@ -106,8 +109,11 @@ fn weapon_items(base: usize) -> Result<Vec<u32>, String> {
 /// Gives the player every weapon the inventory can take, with ammunition.
 ///
 /// # Safety
-/// On the title's thread, from the deferred call, on 1.0.2.1 (the caller checks the build).
+/// On the title's thread, from the deferred call.
 pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
+    if !super::effects::known_build(game) {
+        return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
+    }
     for (rva, code) in PROLOGUES {
         if mem::read_vec(game.base + rva, code.len()).as_deref() != Some(code) {
             return Err(format!(
@@ -115,10 +121,7 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
             ));
         }
     }
-    let ped = mem::read_u64(game.base + PLAYER_PED)
-        .map(|v| v as usize)
-        .filter(|&v| v >= 0x1_0000);
-    let ped = ped.ok_or("no player yet")?;
+    let ped = game.ped().ok_or("no player yet")?;
     let id =
         mem::read_vec(ped + ENTITY_ID, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let id = id.ok_or("the player's entity id is unreadable")?;
@@ -132,8 +135,12 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
             std::mem::transmute(game.base + WEAPON_INFO);
         let can_add: unsafe extern "win64" fn(usize, usize, u64) -> u8 =
             std::mem::transmute(game.base + CAN_ADD);
-        let add: unsafe extern "win64" fn(usize, *mut u32, *const u8, *mut u8) =
-            std::mem::transmute(game.base + ADD);
+        let add: unsafe extern "win64" fn(
+            usize,
+            *mut u64,
+            *mut Block<REQUEST_LEN>,
+            *mut Block<CALLBACKS_LEN>,
+        ) = std::mem::transmute(game.base + ADD);
 
         let inventory = inventory_of(id);
         if inventory < 0x1_0000 {
@@ -150,23 +157,19 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
                 full += 1;
                 continue;
             }
-            let mut request = [0u8; REQUEST_LEN];
+            let mut request = Block([0u8; REQUEST_LEN]);
             for (at, value) in [
                 (REQUEST_WEAPON, *hash),
                 (REQUEST_SOURCE, FROM_PICKUP),
                 (REQUEST_AMMO, AMMO),
                 (REQUEST_SLOT, ANY_SLOT),
             ] {
-                request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                request.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
             }
-            let mut callbacks = [0u8; CALLBACKS_LEN];
-            let mut transaction = 0u32;
-            add(
-                inventory,
-                &mut transaction,
-                request.as_ptr(),
-                callbacks.as_mut_ptr(),
-            );
+            let mut callbacks = Block([0u8; CALLBACKS_LEN]);
+            // Room for a 64-bit value, whatever width the title writes.
+            let mut transaction = 0u64;
+            add(inventory, &mut transaction, &mut request, &mut callbacks);
             if transaction != 0 {
                 given += 1;
             }

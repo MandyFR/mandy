@@ -352,7 +352,7 @@ fn parse_command(text: &str) -> Result<Command, String> {
         "teleport" => Request::Teleport { to: [float(0)?, float(1)?, float(2)?] },
         "lift" => Request::Lift(float(0)?),
         "action" => {
-            let id = rest.first().copied().unwrap_or("");
+            let id = rest.first().ok_or("action: a menu id")?;
             Request::Effect(effects::action_index(id).ok_or_else(|| format!("action: {id} is not a menu action"))?)
         }
         "native" => {
