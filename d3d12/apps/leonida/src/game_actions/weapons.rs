@@ -97,13 +97,18 @@ fn weapon_items(base: usize) -> Result<Vec<u32>, String> {
     let count = count.ok_or("the item registry is unreadable")?;
     let all = mem::read_vec(records, RECORD_FIRST + count * RECORD_LEN)
         .ok_or("the item records are unreadable")?;
+    Ok(weapons_of(&all, count))
+}
+
+/// The weapon items among `count` records read from the registry's records pointer on.
+fn weapons_of(all: &[u8], count: usize) -> Vec<u32> {
     let word = |at: usize| u32::from_le_bytes([all[at], all[at + 1], all[at + 2], all[at + 3]]);
-    Ok((0..count)
+    (0..count)
         .map(|i| RECORD_FIRST + i * RECORD_LEN)
         .filter(|&at| word(at + RECORD_TYPE) == WEAPON_TYPE)
         .map(|at| word(at + RECORD_HASH))
         .filter(|hash| !HIDDEN.contains(hash))
-        .collect())
+        .collect()
 }
 
 /// Gives the player every weapon the inventory can take, with ammunition.
@@ -178,5 +183,33 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
             "{given} of {} weapons given ({full} not taken: carried, or that kind full)",
             items.len()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weapon_type_is_the_hash_of_weapon() {
+        assert_eq!(super::super::joaat("weapon"), WEAPON_TYPE);
+    }
+
+    #[test]
+    fn only_weapons_not_hidden_are_kept_in_order() {
+        let records = [
+            (0x11, WEAPON_TYPE),
+            (0x22, 0x1234),
+            (HIDDEN[0], WEAPON_TYPE),
+            (0x33, WEAPON_TYPE),
+        ];
+        let mut all = vec![0xEEu8; RECORD_FIRST + records.len() * RECORD_LEN];
+        for (i, (hash, kind)) in records.iter().enumerate() {
+            let at = RECORD_FIRST + i * RECORD_LEN;
+            all[at + RECORD_HASH..at + RECORD_HASH + 4].copy_from_slice(&hash.to_le_bytes());
+            all[at + RECORD_TYPE..at + RECORD_TYPE + 4].copy_from_slice(&kind.to_le_bytes());
+        }
+        assert_eq!(weapons_of(&all, records.len()), [0x11, 0x33]);
+        assert_eq!(weapons_of(&all, 0), [] as [u32; 0]);
     }
 }

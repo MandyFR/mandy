@@ -16,7 +16,7 @@
 //!   invincible, through the title's natives found by their handlers: `leonida_loader::natives`),
 //!   `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
 //!   Teleport page goes there too), `lift <metres>` (that far above the player's place in the world),
-//!   and
+//!   `action <menu id>` (a menu action, such as `action weapons.all`) and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
