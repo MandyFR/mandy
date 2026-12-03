@@ -97,6 +97,10 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
 
 ## Test without the game first
 
+**Hard rule while git.leonida.now has no CI runners:** before opening or updating a pull request there, run
+`scripts/run_ci_local.ps1 -Pr <N>`. It posts its result on the pull request (a comment and a `local-ci` commit status
+on the head). Do not ask for a merge while it is red.
+
 None of these need game files. Most run in seconds — the translator suite (over 550 files) takes a few minutes on a
 multi-core machine, and native builds take longer — so run the targeted test file or crate while iterating and the
 relevant full suite once before the pull request:

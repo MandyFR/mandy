@@ -94,6 +94,54 @@ class Summary(unittest.TestCase):
         self.assertIn("no longer", local_ci.post_problem({"state": "open", "head": {"sha": "f" * 40}}, head))
         self.assertEqual(local_ci.post_problem({"message": "not found"}, head), "not a pull request")
 
+    def test_status_payload(self):
+        ok = local_ci.status_payload("PASS", [s for s in self.STEPS if s["status"] != "FAIL"])
+        self.assertEqual((ok["state"], ok["context"]), ("success", "local-ci"))
+        bad = local_ci.status_payload("FAIL", self.STEPS * 20)
+        self.assertEqual(bad["state"], "failure")
+        self.assertLessEqual(len(bad["description"]), 140)
+
+    def test_post_sends_the_comment_then_the_commit_status(self):
+        head = "a" * 40
+        calls = []
+
+        def fake_api(method, path, header, payload=None):
+            calls.append((method, path, header, payload))
+            if path.endswith("/pulls/7"):
+                return {"state": "open", "merged": False, "head": {"sha": head}}
+            if path.endswith("/comments") and method == "GET":
+                return []
+            return {"html_url": "https://git.leonida.now/leonida/mandy/pulls/7#c1"}
+
+        real_api, real_cred = local_ci.api, local_ci.credentials
+        local_ci.api, local_ci.credentials = fake_api, lambda repo: "Basic xyz"
+        try:
+            url = local_ci.post(".", 7, head, "body", local_ci.status_payload("PASS", []))
+        finally:
+            local_ci.api, local_ci.credentials = real_api, real_cred
+        self.assertEqual(url, "https://git.leonida.now/leonida/mandy/pulls/7#c1")
+        status = [c for c in calls if c[1] == f"/repos/leonida/mandy/statuses/{head}"]
+        self.assertEqual(len(status), 1)
+        self.assertEqual(status[0][0], "POST")
+        self.assertEqual(status[0][3]["context"], "local-ci")
+        self.assertEqual(status[0][3]["target_url"], url)
+        self.assertTrue(all(c[2] == "Basic xyz" for c in calls))
+
+    def test_no_post_on_a_wrong_head(self):
+        calls = []
+
+        def fake_api(method, path, header, payload=None):
+            calls.append((method, path))
+            return {"state": "open", "merged": False, "head": {"sha": "b" * 40}}
+
+        real_api, real_cred = local_ci.api, local_ci.credentials
+        local_ci.api, local_ci.credentials = fake_api, lambda repo: "Basic xyz"
+        try:
+            self.assertIsNone(local_ci.post(".", 7, "a" * 40, "body", {"state": "success"}))
+        finally:
+            local_ci.api, local_ci.credentials = real_api, real_cred
+        self.assertEqual([m for m, _ in calls], ["GET"])
+
     def test_tail_keeps_the_last_lines(self):
         text = "\n".join(f"line {i}" for i in range(40))
         self.assertEqual(local_ci.last_lines(text, 3), "line 37\nline 38\nline 39")

@@ -104,6 +104,9 @@ translator suite). It never starts the game. The comment lists each step, the SH
 only on an open pull request whose head is the commit it checked, and updates its earlier comment for the same head.
 A merge without a posted local result is the same as a merge without CI.
 
+Before opening or updating a pull request on git.leonida.now, run `scripts/run_ci_local.ps1 -Pr <N>`: it posts a
+comment and a `local-ci` commit status on the head. Do not ask for a merge while it is red.
+
 ## Maintainer quick guide
 
 How maintainers review and merge pull requests.

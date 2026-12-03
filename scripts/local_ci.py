@@ -109,6 +109,22 @@ def post_problem(pull, head_sha):
     return ""
 
 
+def status_payload(result, steps, target_url=""):
+    """The Forgejo commit status for the checked head: context local-ci, so branch protection can require it."""
+    failed = [s["name"] for s in steps if s["status"] == "FAIL"]
+    if failed:
+        description = "Local CI failed: " + ", ".join(failed)
+    else:
+        description = f"Local CI passed ({sum(1 for s in steps if s['status'] == 'PASS')} steps)"
+    if len(description) > 140:
+        description = description[:139] + "…"
+    payload = {"state": "success" if result == "PASS" else "failure", "context": "local-ci",
+               "description": description}
+    if target_url:
+        payload["target_url"] = target_url
+    return payload
+
+
 def existing_comment(comments, head_sha):
     """The id of this script's earlier comment for `head_sha` (or None)."""
     marker = MARKER.format(sha=head_sha)
@@ -329,7 +345,7 @@ def finish(repo, pr, head, main, run, args):
         f.write(body)
     print(f"PR #{pr}: {result} (summary: {path})", flush=True)
     if not args.no_post:
-        url = post(repo, pr, head, body)
+        url = post(repo, pr, head, body, status_payload(result, run.steps))
         print(f"  posted: {url}" if url else f"  not posted: post {path} on the pull request by hand", flush=True)
     return result == "PASS"
 
@@ -354,7 +370,7 @@ def api(method, path, header, payload=None):
         return json.loads(r.read() or b"null")
 
 
-def post(repo, pr, head, body):
+def post(repo, pr, head, body, status=None):
     header = credentials(repo)
     if not header:
         print("  no credentials for git.leonida.now (push once, or set MANDY_FORGEJO_TOKEN)", flush=True)
@@ -372,7 +388,11 @@ def post(repo, pr, head, body):
             c = api("PATCH", f"{base}/comments/{old}", header, {"body": body})
         else:
             c = api("POST", f"{base}/{pr}/comments", header, {"body": body})
-        return (c or {}).get("html_url") or f"https://{HOST}/{OWNER}/{REPO}/pulls/{pr}"
+        url = (c or {}).get("html_url") or f"https://{HOST}/{OWNER}/{REPO}/pulls/{pr}"
+        if status:
+            # A commit status on the checked head (context local-ci), which branch protection can require.
+            api("POST", f"/repos/{OWNER}/{REPO}/statuses/{head}", header, dict(status, target_url=url))
+        return url
     except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"  posting failed: {scrub(str(exc))}", flush=True)
         return None
