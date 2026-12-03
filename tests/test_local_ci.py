@@ -182,6 +182,98 @@ class Mode(unittest.TestCase):
         path = local_ci.cargo_target_dir({"LOCALAPPDATA": "/lad"})
         self.assertEqual(path.replace("\\", "/"), "/lad/mandy-ci/cargo-target")
 
+    def test_the_work_tree_is_reused_from_the_cache(self):
+        self.assertEqual(local_ci.work_tree_dir({"LOCALAPPDATA": "/lad"}).replace("\\", "/"), "/lad/mandy-ci/work")
+        self.assertEqual(local_ci.work_tree_dir({"XDG_CACHE_HOME": "/xdg"}).replace("\\", "/"), "/xdg/mandy-ci/work")
+
+
+GB = local_ci.GB
+
+
+class Resources(unittest.TestCase):
+    def test_a_big_pc_leaves_two_threads_and_splits_python_and_rust(self):
+        plan = local_ci.plan_jobs(24, 40 * GB)
+        self.assertEqual(plan["usable"], 22)
+        self.assertEqual(plan["python"], 7)
+        self.assertEqual(plan["rust"], 15)
+        self.assertEqual(plan["test_threads"], 15)
+
+    def test_a_small_pc_leaves_one_thread(self):
+        plan = local_ci.plan_jobs(4, 16 * GB)
+        self.assertEqual(plan["usable"], 3)
+        self.assertEqual((plan["python"], plan["rust"]), (1, 2))
+
+    def test_little_free_ram_caps_rust_jobs(self):
+        plan = local_ci.plan_jobs(16, 3 * GB)        # 3 GB / 1.5 GB = 2 jobs at most
+        self.assertEqual(plan["rust"], 2)
+        plan = local_ci.plan_jobs(16, 1 * GB)        # never below one
+        self.assertEqual(plan["rust"], 1)
+
+    def test_python_alone_gets_every_usable_thread(self):
+        plan = local_ci.plan_jobs(12, 32 * GB, rust=False)
+        self.assertEqual((plan["python"], plan["rust"]), (10, 0))
+
+    def test_rust_alone_gets_every_usable_thread_within_ram(self):
+        plan = local_ci.plan_jobs(12, 32 * GB, python=False)
+        self.assertEqual((plan["python"], plan["rust"]), (0, 10))
+
+    def test_jobs_override_and_unknown_values(self):
+        self.assertEqual(local_ci.plan_jobs(24, 40 * GB, override=6)["usable"], 6)
+        plan = local_ci.plan_jobs(None, None)
+        self.assertEqual(plan["usable"], 1)
+        self.assertEqual((plan["python"], plan["rust"]), (1, 1))
+
+
+DIRS = {"leonida-gpu": "d3d12/crates/leonida-gpu", "leonida-shader": "d3d12/crates/leonida-shader",
+        "leonida": "d3d12/apps/leonida", "xtask": "d3d12/xtask"}
+DEPS = {"leonida": ["leonida-gpu", "leonida-shader"], "leonida-gpu": ["leonida-shader"], "leonida-shader": [],
+        "xtask": []}
+
+
+class Scope(unittest.TestCase):
+    def test_docs_and_scripts_need_no_rust(self):
+        self.assertEqual(local_ci.rust_scope(["d3d12/docs/switches.md", "README.md", "d3d12/scripts/play.ps1",
+                                              "tools/leonida_launcher.py"], DIRS, DEPS), ("none", []))
+
+    def test_one_crate_and_its_dependents(self):
+        self.assertEqual(local_ci.rust_scope(["d3d12/crates/leonida-gpu/src/hwrt.rs"], DIRS, DEPS),
+                         ("crates", ["leonida", "leonida-gpu"]))
+        self.assertEqual(local_ci.rust_scope(["d3d12/crates/leonida-shader/src/a.rs"], DIRS, DEPS),
+                         ("crates", ["leonida", "leonida-gpu", "leonida-shader"]))
+
+    def test_cargo_files_and_stray_runtime_files_test_the_workspace(self):
+        for path in ("d3d12/Cargo.lock", "d3d12/Cargo.toml", "d3d12/crates/leonida-gpu/Cargo.toml",
+                     "d3d12/.cargo/config.toml", "d3d12/shaders/x.hlsl", "mods/a/b.rs"):
+            self.assertEqual(local_ci.rust_scope([path], DIRS, DEPS), ("workspace", []), path)
+
+    def test_without_crate_folders_any_runtime_file_is_workspace_wide(self):
+        self.assertEqual(local_ci.rust_scope(["d3d12/crates/leonida-gpu/src/a.rs"], {}), ("workspace", []))
+        self.assertEqual(local_ci.rust_scope(["d3d12/docs/x.md"], {}), ("none", []))
+
+    def test_launcher_only_pull_request(self):
+        changed = ["tools/leonida_launcher.py", "tools/launcher_i18n/fr.json", "tests/test_leonida_launcher.py"]
+        self.assertEqual(local_ci.rust_scope(changed, DIRS, DEPS), ("none", []))
+        self.assertFalse(local_ci.build_needed(changed))
+
+    def test_the_shipped_build_runs_only_for_the_app_build_scripts_or_cargo_files(self):
+        self.assertTrue(local_ci.build_needed(["d3d12/apps/leonida/src/main.rs"]))
+        self.assertTrue(local_ci.build_needed(["d3d12/scripts/build-nvidia.ps1"]))
+        self.assertTrue(local_ci.build_needed(["d3d12/Cargo.lock"]))
+        self.assertFalse(local_ci.build_needed(["d3d12/crates/leonida-gpu/src/a.rs"]))
+        self.assertFalse(local_ci.build_needed(["d3d12/scripts/play-nvidia.ps1"]))
+
+
+class Linker(unittest.TestCase):
+    def test_rust_lld_when_found_and_the_probe_links(self):
+        env = local_ci.linker_env(True, r"C:\rust\rust-lld.exe", True)
+        self.assertEqual(env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"], r"C:\rust\rust-lld.exe")
+        self.assertIn("lld-link", env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"])
+
+    def test_default_linker_otherwise(self):
+        self.assertEqual(local_ci.linker_env(True, None, False), {})
+        self.assertEqual(local_ci.linker_env(True, r"C:\rust\rust-lld.exe", False), {})
+        self.assertEqual(local_ci.linker_env(False, "/usr/bin/rust-lld", True), {})
+
 
 if __name__ == "__main__":
     unittest.main()

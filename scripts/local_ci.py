@@ -173,12 +173,138 @@ def related_tests(changed, tests, read):
     return sorted(picked)
 
 
-def cargo_target_dir(environ=None):
-    """The Rust build cache kept between runs (%LOCALAPPDATA%/mandy-ci/cargo-target),
-    so a run rebuilds only what changed."""
+def cache_base(environ=None):
+    """Where the CI keeps what it reuses between runs: %LOCALAPPDATA%/mandy-ci, else $XDG_CACHE_HOME/mandy-ci."""
     environ = os.environ if environ is None else environ
-    base = environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(base, "mandy-ci", "cargo-target")
+    base = (environ.get("LOCALAPPDATA") or environ.get("XDG_CACHE_HOME")
+            or os.path.join(os.path.expanduser("~"), ".cache"))
+    return os.path.join(base, "mandy-ci")
+
+
+def cargo_target_dir(environ=None):
+    """The Rust build cache kept between runs (<cache>/cargo-target), so a run rebuilds only what changed."""
+    return os.path.join(cache_base(environ), "cargo-target")
+
+
+def work_tree_dir(environ=None):
+    """The one worktree the CI reuses (<cache>/work): checked out again for each run instead of recreated, so the
+    files that did not change keep their times and Rust's incremental build stays valid."""
+    return os.path.join(cache_base(environ), "work")
+
+
+# ---------------------------------------------------------------- how hard this PC can work
+
+GB = 1024 ** 3
+RUST_JOB_BYTES = 1.5 * GB   # what one rustc job may take at its peak on this workspace
+
+
+def free_ram_bytes():
+    """The memory free now (Windows: GlobalMemoryStatusEx, Linux: MemAvailable), or None when unknown."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            status = MemoryStatus()
+            status.dwLength = ctypes.sizeof(MemoryStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullAvailPhys)
+        except (OSError, AttributeError, ValueError):
+            return None
+        return None
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def plan_jobs(cpus, free_bytes, python=True, rust=True, override=None):
+    """How many jobs each group gets on this PC: every logical CPU but one or two left to the user (one on a PC
+    with four or fewer), `override` (--jobs) instead when given. With both groups running at once, Python takes a
+    third and Rust the rest; Rust jobs are capped so that jobs x 1.5 GB fits in the free memory (fewer jobs on a
+    PC short of RAM, at least one). Returns {"cpus", "usable", "python", "rust", "test_threads", "free_gb"}."""
+    cpus = max(1, cpus or 1)
+    usable = max(1, override) if override else max(1, cpus - (1 if cpus <= 4 else 2))
+    ram_cap = max(1, int(free_bytes // RUST_JOB_BYTES)) if free_bytes else usable
+    if python and rust:
+        py_jobs = max(1, usable // 3)
+        rust_jobs = max(1, min(usable - py_jobs, ram_cap))
+    elif rust:
+        py_jobs, rust_jobs = 0, max(1, min(usable, ram_cap))
+    else:
+        py_jobs, rust_jobs = (usable if python else 0), 0
+    return {"cpus": cpus, "usable": usable, "python": py_jobs, "rust": rust_jobs, "test_threads": max(1, rust_jobs),
+            "free_gb": round(free_bytes / GB, 1) if free_bytes else None}
+
+
+# ---------------------------------------------------------------- what the Rust steps cover
+
+RUST_WORKSPACE_FILES = ("d3d12/Cargo.toml", "d3d12/Cargo.lock", "d3d12/.cargo/", "d3d12/rust-toolchain",
+                        "d3d12/clippy.toml", "d3d12/rustfmt.toml")
+BUILD_SCRIPTS = ("d3d12/scripts/build-",)
+LEONIDA_APP = "d3d12/apps/leonida/"
+
+
+def is_docs(path):
+    """A file that only documents: Markdown anywhere, or anything under d3d12/docs/."""
+    return path.endswith(".md") or path.startswith("d3d12/docs/")
+
+
+def rust_scope(changed, package_dirs, dependencies=None):
+    """("none" | "crates" | "workspace", crates). `package_dirs` maps each workspace crate to its folder from the
+    repository root (cargo metadata); `dependencies` maps a crate to the workspace crates it depends on. A change to
+    a crate tests that crate and the workspace crates that depend on it; a Cargo.toml, Cargo.lock or cargo setting,
+    mods/, or any other runtime file outside a crate tests the whole workspace. Docs and d3d12/scripts/ need no
+    Rust."""
+    crates = set()
+    dirs = sorted(((d.rstrip("/") + "/", name) for name, d in package_dirs.items()), key=lambda x: -len(x[0]))
+    for path in changed:
+        if is_docs(path) or path.startswith("d3d12/scripts/"):
+            continue
+        if path.startswith(RUST_WORKSPACE_FILES) or path.endswith("Cargo.toml") or path.startswith("mods/"):
+            return "workspace", []
+        if not path.startswith("d3d12/"):
+            continue
+        owner = next((name for d, name in dirs if path.startswith(d)), None)
+        if owner is None:
+            return "workspace", []
+        crates.add(owner)
+    if not crates:
+        return "none", []
+    if dependencies:
+        grew = True
+        while grew:
+            grew = False
+            for name, deps in dependencies.items():
+                if name not in crates and crates & set(deps):
+                    crates.add(name)
+                    grew = True
+    return "crates", sorted(crates)
+
+
+def build_needed(changed):
+    """Whether the shipped build (leonida with its features) is worth its own build: the app crate, the build
+    scripts or the cargo files changed. Otherwise the tests' build already compiled the code."""
+    return any(p.startswith((LEONIDA_APP,) + BUILD_SCRIPTS + RUST_WORKSPACE_FILES) or
+               (p.startswith("d3d12/") and p.endswith("Cargo.toml")) for p in changed)
+
+
+def linker_env(windows, lld_path, probe_ok):
+    """The environment that links with rust-lld on Windows when it is there and a probe link worked; {} otherwise,
+    which keeps the default linker."""
+    if not (windows and lld_path and probe_ok):
+        return {}
+    return {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": lld_path,
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS": "-Clinker-flavor=lld-link"}
 
 
 def existing_comment(comments, head_sha):
@@ -251,10 +377,58 @@ def game_running():
     return [g for g in GAMES if g in names]
 
 
+def find_rust_lld():
+    """rust-lld.exe from the active Rust toolchain (it ships with rustup), or None."""
+    try:
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True,
+                                 timeout=60).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    path = os.path.join(sysroot, "lib", "rustlib", "x86_64-pc-windows-msvc", "bin", "rust-lld.exe")
+    return path if sysroot and os.path.isfile(path) else None
+
+
+def probe_lld(lld_path, scratch):
+    """Whether rust-lld links a tiny program here (MSVC libraries found): the CI falls back to the default
+    linker when it does not."""
+    try:
+        os.makedirs(scratch, exist_ok=True)
+        src = os.path.join(scratch, "lld_probe.rs")
+        with open(src, "w", encoding="utf-8", newline="\n") as f:
+            f.write("fn main() {}\n")
+        r = subprocess.run(["rustc", "-C", f"linker={lld_path}", "-C", "linker-flavor=lld-link", src, "-o",
+                            os.path.join(scratch, "lld_probe.exe")], capture_output=True, timeout=120)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def workspace_packages(d3d12, repo_root):
+    """({crate: folder from the repository root}, {crate: [workspace crates it depends on]}) from cargo metadata,
+    or ({}, {}) when cargo cannot tell (the scope then falls back to the whole workspace)."""
+    try:
+        r = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=d3d12,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+        meta = json.loads(r.stdout) if r.returncode == 0 else {}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        meta = {}
+    dirs, deps = {}, {}
+    names = {p["name"] for p in meta.get("packages", [])}
+    for p in meta.get("packages", []):
+        folder = os.path.relpath(os.path.dirname(p["manifest_path"]), repo_root).replace("\\", "/")
+        dirs[p["name"]] = folder
+        deps[p["name"]] = sorted({d["name"] for d in p.get("dependencies", []) if d["name"] in names})
+    return dirs, deps
+
+
 class Run:
     def __init__(self, tree, logs, extra_paths):
         self.tree, self.logs, self.extra = tree, logs, extra_paths
         self.steps = []
+
+    def group(self):
+        """A Run for a group of steps that runs alongside another one (its steps are merged back in order)."""
+        return Run(self.tree, self.logs, self.extra)
 
     def step(self, name, cmd, cwd=None, stdin=None, env=None, detail_from=None, report_only=False, timeout=3600):
         start = time.time()
@@ -297,6 +471,25 @@ def cargo_detail(output):
     return f"{passed} passed, {failed} failed" if passed or failed else ""
 
 
+def prepare_tree(repo, tree, main, clean=False):
+    """The reused worktree at `main`: registered once, then checked out again (git checkout --force, git clean
+    without -x so caches stay) instead of recreated. --clean starts it over."""
+    registered = tree.replace("\\", "/").lower() in git(repo, "worktree", "list", "--porcelain",
+                                                         check=False).stdout.replace("\\", "/").lower()
+    if clean or (os.path.exists(tree) and not registered):
+        git(repo, "worktree", "remove", "--force", tree, check=False)
+        shutil.rmtree(tree, ignore_errors=True)
+        git(repo, "worktree", "prune", check=False)
+        registered = False
+    if not registered:
+        os.makedirs(os.path.dirname(tree), exist_ok=True)
+        git(repo, "worktree", "add", "-q", "--detach", tree, main)
+        return
+    git(tree, "merge", "--abort", check=False)
+    git(tree, "checkout", "-q", "--force", "--detach", main)
+    git(tree, "clean", "-q", "-fd")
+
+
 def run_pr(repo, pr, args):
     print(f"PR #{pr}", flush=True)
     base = os.path.join(tempfile.gettempdir(), "mandy-ci")
@@ -310,93 +503,127 @@ def run_pr(repo, pr, args):
         print(f"  #{pr} head is {head[:9]}, not the expected {expected}: wrong pull request number? Nothing run.",
               flush=True)
         return False
-    logs =os.path.join(base, f"{pr}-{head[:9]}")
+    logs = os.path.join(base, f"{pr}-{head[:9]}")
     os.makedirs(logs, exist_ok=True)
-    tree = os.path.join(base, f"wt-{pr}")
-    if os.path.exists(tree):
-        git(repo, "worktree", "remove", "--force", tree, check=False)
-        shutil.rmtree(tree, ignore_errors=True)
-    git(repo, "worktree", "add", "-q", "--detach", tree, main)
-    run = Run(tree, logs, (tree, base, repo, os.path.expanduser("~")))
-    try:
-        merged = git(tree, "-c", "user.name=local-ci", "-c", "user.email=local-ci@invalid", "merge", "--no-ff",
-                     "--no-edit", head, check=False)
-        if merged.returncode:
-            conflicts = git(tree, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
-            run.steps.append({"name": "Merge into main", "status": "FAIL", "seconds": 0,
-                              "detail": f"conflict in {len(conflicts)} file(s)",
-                              "tail": scrub("\n".join(conflicts[:TAIL_LINES]), extra_paths=run.extra)})
-            return finish(repo, pr, head, main, run, args)
-        run.note("Merge into main", "PASS", "clean")
-        changed = git(tree, "diff", "--name-only", main, "HEAD").stdout.split()
-
-        # no-game-data.yml
-        tracked = git(tree, "ls-files").stdout.splitlines()
-        bad = [p for p in tracked if BINARY_EXT.search(p)]
-        if bad:
-            run.steps.append({"name": "No game data tracked", "status": "FAIL", "seconds": 0,
-                              "detail": f"{len(bad)} binary file(s)", "tail": "\n".join(bad[:TAIL_LINES])})
-        else:
-            run.note("No game data tracked", "PASS", f"{len(tracked)} files")
-        run.step("No game data under another name", [sys.executable, "-I", "scripts/check_no_game_data.py"])
-
-        # ci.yml: compile, make_game --help, the standalone tests, the pytest files
-        run.step("Compile Python", [sys.executable, "-m", "compileall", "-q", "make_game.py", "tools", "tests"])
-        run.step("make_game.py --help", [sys.executable, "-I", "make_game.py", "--help"])
-        tests = []
-        for root, dirs, files in os.walk(os.path.join(tree, "tests")):
-            dirs[:] = [d for d in dirs if os.path.join(root, d) != os.path.join(tree, "tests", "semantic")]
-            tests += [os.path.relpath(os.path.join(root, f), tree).replace("\\", "/") for f in files
-                      if f.startswith("test_") and f.endswith(".py")]
-        def read(path):
-            with open(os.path.join(tree, path), encoding="utf-8", errors="replace") as f:
-                return f.read()
-        mode = select_mode(changed, quick=args.quick, full=args.full)
-        run.note("Mode", "INFO", {"quick": f"quick ({'--quick' if args.quick else 'launcher, Setup, scripts or docs only'})",
-                                  "normal": "normal (the CI's checks)", "full": "full (everything)"}[mode])
-        if mode == "quick":
-            tests = related_tests(changed, tests, read)
-        standalone, pytest_files = select_tests(tests, read)
-        run.step("Python tests (standard library)", [sys.executable, "-I", "scripts/run_standalone_tests.py", "-j",
-                 str(max(1, os.cpu_count() or 1))], stdin="\n".join(standalone) + "\n",
-                 detail_from=standalone_detail)
-        if subprocess.run([sys.executable, "-m", "pytest", "--version"], capture_output=True).returncode == 0:
-            run.step("Python tests (pytest)", [sys.executable, "-m", "pytest", "-q", *pytest_files],
-                     detail_from=pytest_detail)
-        else:
-            run.note("Python tests (pytest)", "SKIP",
-                     f"pytest not installed here ({len(pytest_files)} files): pip install -r tests/requirements.txt")
-
-        # d3d12.yml: when the pull request touches the runtime, or with --full
-        touches = any(p.startswith(("d3d12/", "mods/")) for p in changed)
-        if mode == "quick":
-            run.note("D3D12 runtime (Rust)", "SKIP", "quick run")
-        elif not (touches or mode == "full"):
-            run.note("D3D12 runtime (Rust)", "SKIP", "the pull request does not touch d3d12/ or mods/")
-        elif game_running():
-            run.note("D3D12 runtime (Rust)", "FAIL", f"{', '.join(game_running())} is running: close the game first")
-        else:
-            env = dict(os.environ, CARGO_TARGET_DIR=cargo_target_dir())
-            d3d12 = os.path.join(tree, "d3d12")
-            if run.step("Rust build", ["cargo", "build", "--workspace", "--all-targets", "--locked"], cwd=d3d12, env=env):
-                run.step("Rust build as shipped", ["cargo", "build", "-p", "leonida", "--features",
-                         "diagnostics,mimalloc", "--locked"], cwd=d3d12, env=env)
-                run.step("Rust tests", ["cargo", "test", "--workspace", "--exclude", "xtask", "--locked"], cwd=d3d12,
-                         env=env, detail_from=cargo_detail)
-                run.step("Rust replay test", ["cargo", "test", "-p", "leonida-gpu", "--features", "diagnostics",
-                         "--test", "replay", "--locked"], cwd=d3d12, env=env, detail_from=cargo_detail)
-                run.step("Rust asset policy", ["cargo", "test", "-p", "xtask", "--locked"], cwd=d3d12, env=env,
-                         report_only=True, detail_from=cargo_detail)
-                run.step("Clippy -D warnings", ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--",
-                         "-D", "warnings"], cwd=d3d12, env=env, report_only=True)
-
-        if mode == "full":
-            run.step("Translator suite", [sys.executable, "-I", "scripts/run_semantic_tests.py", "tests/semantic"])
+    tree = work_tree_dir()
+    prepare_tree(repo, tree, main, clean=args.clean)
+    run = Run(tree, logs, (tree, base, repo, cache_base(), os.path.expanduser("~")))
+    merged = git(tree, "-c", "user.name=local-ci", "-c", "user.email=local-ci@invalid", "merge", "--no-ff",
+                 "--no-edit", head, check=False)
+    if merged.returncode:
+        conflicts = git(tree, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
+        git(tree, "merge", "--abort", check=False)
+        run.steps.append({"name": "Merge into main", "status": "FAIL", "seconds": 0,
+                          "detail": f"conflict in {len(conflicts)} file(s)",
+                          "tail": scrub("\n".join(conflicts[:TAIL_LINES]), extra_paths=run.extra)})
         return finish(repo, pr, head, main, run, args)
-    finally:
-        git(repo, "worktree", "remove", "--force", tree, check=False)
-        shutil.rmtree(tree, ignore_errors=True)
-        git(repo, "worktree", "prune", check=False)
+    run.note("Merge into main", "PASS", "clean")
+    changed = git(tree, "diff", "--name-only", main, "HEAD").stdout.split()
+
+    # no-game-data.yml
+    tracked = git(tree, "ls-files").stdout.splitlines()
+    bad = [p for p in tracked if BINARY_EXT.search(p)]
+    if bad:
+        run.steps.append({"name": "No game data tracked", "status": "FAIL", "seconds": 0,
+                          "detail": f"{len(bad)} binary file(s)", "tail": "\n".join(bad[:TAIL_LINES])})
+    else:
+        run.note("No game data tracked", "PASS", f"{len(tracked)} files")
+    run.step("No game data under another name", [sys.executable, "-I", "scripts/check_no_game_data.py"])
+
+    tests = []
+    for root, dirs, files in os.walk(os.path.join(tree, "tests")):
+        dirs[:] = [d for d in dirs if os.path.join(root, d) != os.path.join(tree, "tests", "semantic")]
+        tests += [os.path.relpath(os.path.join(root, f), tree).replace("\\", "/") for f in files
+                  if f.startswith("test_") and f.endswith(".py")]
+
+    def read(path):
+        with open(os.path.join(tree, path), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    mode = select_mode(changed, quick=args.quick, full=args.full)
+    run.note("Mode", "INFO", {"quick": f"quick ({'--quick' if args.quick else 'launcher, Setup, scripts or docs only'})",
+                              "normal": "normal (the CI's checks)", "full": "full (everything)"}[mode])
+    if mode == "quick":
+        tests = related_tests(changed, tests, read)
+    standalone, pytest_files = select_tests(tests, read)
+
+    # d3d12.yml: which crates, and whether the shipped build is needed
+    d3d12 = os.path.join(tree, "d3d12")
+    if mode == "quick":
+        scope, crates, rust_note = "none", [], "quick run"
+    elif mode == "full":
+        scope, crates, rust_note = "workspace", [], ""
+    else:
+        # Without crate folders every runtime file counts as workspace-wide, so this first pass only tells whether
+        # any Rust is involved; cargo metadata is asked only then, to narrow it to the changed crates.
+        scope, crates = rust_scope(changed, {})
+        if scope != "none":
+            dirs, deps = workspace_packages(d3d12, tree)
+            if dirs:
+                scope, crates = rust_scope(changed, dirs, deps)
+        rust_note = "" if scope != "none" else "the pull request changes no Rust (docs and scripts need none)"
+    shipped = mode == "full" or (scope != "none" and build_needed(changed))
+    rust = scope != "none" or shipped
+    plan = plan_jobs(os.cpu_count(), free_ram_bytes(), python=True, rust=rust, override=args.jobs)
+    print(f"  this PC: {plan['cpus']} logical CPUs, {plan['free_gb']} GB free; using {plan['usable']}: "
+          f"Python {plan['python']} at a time, Rust {plan['rust']} jobs, {plan['test_threads']} test threads"
+          + (f"; Rust scope {scope}" + (f" ({', '.join(crates)})" if crates else "") if rust else ""), flush=True)
+
+    py, rs = run.group(), run.group()
+
+    def python_group():
+        py.step("Compile Python", [sys.executable, "-m", "compileall", "-q", "make_game.py", "tools", "tests"])
+        py.step("make_game.py --help", [sys.executable, "-I", "make_game.py", "--help"])
+        py.step("Python tests (standard library)", [sys.executable, "-I", "scripts/run_standalone_tests.py", "-j",
+                str(max(1, plan["python"]))], stdin="\n".join(standalone) + "\n", detail_from=standalone_detail)
+        if subprocess.run([sys.executable, "-m", "pytest", "--version"], capture_output=True).returncode == 0:
+            py.step("Python tests (pytest)", [sys.executable, "-m", "pytest", "-q", *pytest_files],
+                    detail_from=pytest_detail)
+        else:
+            py.note("Python tests (pytest)", "SKIP",
+                    f"pytest not installed here ({len(pytest_files)} files): pip install -r tests/requirements.txt")
+        if mode == "full":
+            py.step("Translator suite", [sys.executable, "-I", "scripts/run_semantic_tests.py", "tests/semantic"])
+
+    def rust_group():
+        if not rust:
+            rs.note("D3D12 runtime (Rust)", "SKIP", rust_note)
+            return
+        if game_running():
+            rs.note("D3D12 runtime (Rust)", "FAIL", f"{', '.join(game_running())} is running: close the game first")
+            return
+        env = dict(os.environ, CARGO_TARGET_DIR=cargo_target_dir(), CARGO_BUILD_JOBS=str(plan["rust"]),
+                   RUST_TEST_THREADS=str(plan["test_threads"]))
+        if os.name == "nt":
+            lld = find_rust_lld()
+            extra = linker_env(True, lld, bool(lld) and probe_lld(lld, os.path.join(cache_base(), "lld-probe")))
+            env.update(extra)
+            print(f"  linker: {'rust-lld' if extra else 'default (rust-lld not found or did not link)'}", flush=True)
+        pkgs = ["--workspace", "--exclude", "xtask"] if scope == "workspace" else \
+            [a for c in crates if c != "xtask" for a in ("-p", c)]
+        if scope != "none" and pkgs:
+            rs.step("Rust tests", ["cargo", "test", *pkgs, "--locked"], cwd=d3d12, env=env, detail_from=cargo_detail)
+        if scope == "workspace" or "leonida-gpu" in crates:
+            rs.step("Rust replay test", ["cargo", "test", "-p", "leonida-gpu", "--features", "diagnostics",
+                    "--test", "replay", "--locked"], cwd=d3d12, env=env, detail_from=cargo_detail)
+        if scope == "workspace" or "xtask" in crates:
+            rs.step("Rust asset policy", ["cargo", "test", "-p", "xtask", "--locked"], cwd=d3d12, env=env,
+                    report_only=True, detail_from=cargo_detail)
+        if shipped:
+            rs.step("Rust build as shipped", ["cargo", "build", "-p", "leonida", "--features",
+                    "diagnostics,mimalloc", "--locked"], cwd=d3d12, env=env)
+        if scope != "none":
+            clippy_pkgs = ["--workspace"] if scope == "workspace" else [a for c in crates for a in ("-p", c)]
+            rs.step("Clippy -D warnings", ["cargo", "clippy", *clippy_pkgs, "--all-targets", "--locked", "--", "-D",
+                    "warnings"], cwd=d3d12, env=env, report_only=True)
+
+    import threading
+    threads = [threading.Thread(target=python_group), threading.Thread(target=rust_group)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    run.steps += py.steps + rs.steps
+    return finish(repo, pr, head, main, run, args)
 
 
 def finish(repo, pr, head, main, run, args):
@@ -468,6 +695,9 @@ def main(argv=None):
     parser.add_argument("--full", action="store_true", help="everything: all tests, the Rust steps and the "
                         "translator suite")
     parser.add_argument("--ai-assisted", action="store_true", help="end the comment with an AI-assisted line")
+    parser.add_argument("--jobs", type=int, default=None, help="jobs to use instead of this PC's logical CPUs "
+                        "minus one or two")
+    parser.add_argument("--clean", action="store_true", help="start the reused worktree over")
     parser.add_argument("--expect-head", action="append", default=[], metavar="PR=SHA",
                         help="refuse to run a pull request whose head does not start with SHA (repeatable)")
     args = parser.parse_args(argv)

@@ -6,12 +6,16 @@
 #   .\scripts\run_ci_local.ps1 -Pr 2 -Quick      # quick run: no-game-data, docs checks, tests related to the change
 #                                                 (the default for launcher, Setup, scripts or docs pull requests)
 #   .\scripts\run_ci_local.ps1 -Pr 2 -Full       # everything: all tests, the Rust steps, the translator suite
+#   .\scripts\run_ci_local.ps1 -Pr 2 -Jobs 6     # 6 jobs instead of this PC's logical CPUs minus one or two
+#   .\scripts\run_ci_local.ps1 -Pr 2 -Clean      # start the reused worktree over
 param(
     [Parameter(Mandatory = $true)][int[]]$Pr,
     [switch]$NoPost,
     [switch]$Quick,
     [switch]$Full,
     [switch]$AiAssisted,
+    [int]$Jobs = 0,
+    [switch]$Clean,
     [string[]]$ExpectHead = @()   # PR=SHA: refuse a pull request whose head is not that commit
 )
 $ErrorActionPreference = 'Stop'
@@ -22,6 +26,8 @@ if ($NoPost) { $argsList += '--no-post' }
 if ($Quick) { $argsList += '--quick' }
 if ($Full) { $argsList += '--full' }
 if ($AiAssisted) { $argsList += '--ai-assisted' }
+if ($Jobs -gt 0) { $argsList += @('--jobs', "$Jobs") }
+if ($Clean) { $argsList += '--clean' }
 foreach ($e in $ExpectHead) { $argsList += @('--expect-head', $e) }
 $python = (Get-Command python -ErrorAction SilentlyContinue)
 if (-not $python) { $python = (Get-Command py -ErrorAction SilentlyContinue) }
