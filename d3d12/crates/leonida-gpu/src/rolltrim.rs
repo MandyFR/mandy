@@ -19,6 +19,14 @@
 //! one of which less is there goes again as a whole. One of which nothing is
 //! there costs no call.
 //!
+//! A step is left alone while one of the pages looked at is locked. A locked page
+//! that is not looked at does not keep the rest of its step: the others go, and
+//! it stays where it is.
+//!
+//! What goes also goes below a minimum working set the process asked Windows
+//! for (`SetProcessWorkingSetSizeEx`): the two work against each other, so use
+//! one or the other.
+//!
 //! Off where the pipeline library's file is closed after mapping
 //! (`LEONIDA_LIBRARY_HANDLE=0`): pages of it that left the working set read as
 //! zeros then ([`crate::pipeline`]). It is part of the host's sweep, so with
@@ -58,11 +66,13 @@ enum Left {
     Rests(u8),
 }
 
-/// The seconds of a turn; `None`: off.
+/// The longest turn, in seconds: a day. More would sleep for as long between two bundles of steps.
+const LONGEST: u64 = 24 * 60 * 60;
+
+/// The seconds of a turn, [`LONGEST`] at most; `None`: off.
 fn turn(value: Option<&str>) -> Option<u64> {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let seconds = value?.trim().parse::<u64>().ok()?;
+    (seconds > 0).then_some(if seconds > LONGEST { LONGEST } else { seconds })
 }
 
 /// How long to sleep after a step so that a turn of `steps` takes `seconds`.
@@ -319,6 +329,7 @@ mod tests {
         assert_eq!(turn(Some("0")), None);
         assert_eq!(turn(Some("on")), None);
         assert_eq!(turn(Some(" 120 ")), Some(120));
+        assert_eq!(turn(Some("18446744073709551615")), Some(LONGEST));
     }
 
     #[test]
@@ -482,9 +493,7 @@ mod tests {
             let one = |there: &[(usize, usize)]| {
                 there
                     .iter()
-                    .filter(|&&(base, len)| {
-                        base < at as usize + LEN && at as usize <= base + len - 1
-                    })
+                    .filter(|&&(base, len)| base < at as usize + LEN && (at as usize) < base + len)
                     .count()
             };
             assert_eq!(one(&parts(false)), 1, "read-only pages in the middle");

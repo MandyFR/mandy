@@ -1849,8 +1849,9 @@ a minute in to the end (231 s). With `LEONIDA_ROLL_TRIM=120` / without; one line
   tracing, one pair, no difference. Card memory and textures alive are the same in all pairs.
 - The calls take 1.4 to 5.9 s of a turn of 120 s, on a below-normal thread; of about 90,000 to 103,000 steps of a turn some 17,000 are let go from the third
   turn on, about 14,000 left alone. No error in any run.
-- Steps with locked memory are left alone (a step of which a page looked at is locked: two steps in each run); a lock a call took away all the same is put
-  back. Both are tested with memory locked for the purpose: of a step with some locked pages, the locked ones stay.
+- A step is left alone while one of the pages looked at is locked (two steps in each run). A locked page that is not looked at does not keep the rest of
+  its step: the others go, it stays (tested with memory locked for the purpose). A lock a call took away all the same is put back.
+- It also takes memory below a minimum working set the process asked Windows for (Kal0s-design's test with a hard minimum of 200 MB): use one or the other.
 - The title's write-watched memory: a unit test writes, lets go and asks; what was written before and after is told, what was not is not.
 - Only the working set shrinks. It is not the memory locked for the card, and Windows counts the pages that left as standby or modified, not as used.
 - Not measured: other PCs, driving into new areas, sessions over five minutes (an earlier form ran 15 minutes without errors), memory used by other programs meanwhile. Not probed: memory the OS maps
