@@ -125,6 +125,62 @@ def status_payload(result, steps, target_url=""):
     return payload
 
 
+# Paths a pull request may change and still get the quick run by default: the launcher, the Setup, scripts and docs.
+QUICK_PREFIXES = ("tools/leonida_launcher.py", "tools/launcher_i18n/", "tools/mandy_setup", "tools/mandy_deps.py",
+                  "tools/bug_report_info.py", "tools/leonida_mods.py", "tools/leonida_saves.py", "launcher/",
+                  "packaging/", "scripts/", "docs/", ".github/", "assets/", "Launcher.bat", "tests/test_")
+QUICK_SUFFIXES = (".md",)
+# Always part of a quick run: the docs checks and the checks that every tool follows the repository's conventions.
+QUICK_ALWAYS = ("tests/test_docs_links.py", "tests/test_docs_cli_flags.py", "tests/test_text_write_line_endings.py",
+                "tests/test_tool_stdout_encoding.py", "tests/test_tool_startup.py")
+
+
+def select_mode(changed, quick=False, full=False):
+    """"quick", "normal" or "full". --full wins, then --quick; with neither, a pull request that only changes the
+    launcher, the Setup, scripts or docs gets the quick run, anything else the normal one (the CI's checks)."""
+    if full:
+        return "full"
+    if quick:
+        return "quick"
+    if changed and all(p.startswith(QUICK_PREFIXES) or p.endswith(QUICK_SUFFIXES) for p in changed):
+        return "quick"
+    return "normal"
+
+
+def related_tests(changed, tests, read):
+    """The test files a quick run takes: the changed test files, the ones that name a changed module or script, and
+    QUICK_ALWAYS. `tests` are the repository's test files, `read(path)` their text."""
+    picked = {p for p in changed if p in tests}
+    stems = set()
+    for p in changed:
+        name = p.rsplit("/", 1)[-1]
+        stem = name.rsplit(".", 1)[0]
+        if p.startswith(("tools/", "scripts/")) and name.endswith((".py", ".ps1", ".sh", ".bat")):
+            stems.add(stem)
+        if p.startswith("tools/launcher_i18n/"):
+            stems.add("leonida_launcher")
+        if p.startswith("tools/mandy_setup_i18n/"):
+            stems.add("mandy_setup")
+        if p == "Launcher.bat":
+            stems.add("Launcher")
+    for t in tests:
+        if t in picked:
+            continue
+        text = read(t)
+        if any(re.search(r"\b" + re.escape(stem) + r"\b", text) for stem in stems):
+            picked.add(t)
+    picked.update(t for t in QUICK_ALWAYS if t in tests)
+    return sorted(picked)
+
+
+def cargo_target_dir(environ=None):
+    """The Rust build cache kept between runs (%LOCALAPPDATA%/mandy-ci/cargo-target),
+    so a run rebuilds only what changed."""
+    environ = os.environ if environ is None else environ
+    base = environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "mandy-ci", "cargo-target")
+
+
 def existing_comment(comments, head_sha):
     """The id of this script's earlier comment for `head_sha` (or None)."""
     marker = MARKER.format(sha=head_sha)
@@ -295,9 +351,14 @@ def run_pr(repo, pr, args):
         def read(path):
             with open(os.path.join(tree, path), encoding="utf-8", errors="replace") as f:
                 return f.read()
+        mode = select_mode(changed, quick=args.quick, full=args.full)
+        run.note("Mode", "INFO", {"quick": f"quick ({'--quick' if args.quick else 'launcher, Setup, scripts or docs only'})",
+                                  "normal": "normal (the CI's checks)", "full": "full (everything)"}[mode])
+        if mode == "quick":
+            tests = related_tests(changed, tests, read)
         standalone, pytest_files = select_tests(tests, read)
         run.step("Python tests (standard library)", [sys.executable, "-I", "scripts/run_standalone_tests.py", "-j",
-                 str(max(1, (os.cpu_count() or 2) - 2))], stdin="\n".join(standalone) + "\n",
+                 str(max(1, os.cpu_count() or 1))], stdin="\n".join(standalone) + "\n",
                  detail_from=standalone_detail)
         if subprocess.run([sys.executable, "-m", "pytest", "--version"], capture_output=True).returncode == 0:
             run.step("Python tests (pytest)", [sys.executable, "-m", "pytest", "-q", *pytest_files],
@@ -308,14 +369,14 @@ def run_pr(repo, pr, args):
 
         # d3d12.yml: when the pull request touches the runtime, or with --full
         touches = any(p.startswith(("d3d12/", "mods/")) for p in changed)
-        if args.quick:
-            run.note("D3D12 runtime (Rust)", "SKIP", "--quick")
-        elif not (touches or args.full):
+        if mode == "quick":
+            run.note("D3D12 runtime (Rust)", "SKIP", "quick run")
+        elif not (touches or mode == "full"):
             run.note("D3D12 runtime (Rust)", "SKIP", "the pull request does not touch d3d12/ or mods/")
         elif game_running():
             run.note("D3D12 runtime (Rust)", "FAIL", f"{', '.join(game_running())} is running: close the game first")
         else:
-            env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(base, "cargo-target"))
+            env = dict(os.environ, CARGO_TARGET_DIR=cargo_target_dir())
             d3d12 = os.path.join(tree, "d3d12")
             if run.step("Rust build", ["cargo", "build", "--workspace", "--all-targets", "--locked"], cwd=d3d12, env=env):
                 run.step("Rust build as shipped", ["cargo", "build", "-p", "leonida", "--features",
@@ -329,7 +390,7 @@ def run_pr(repo, pr, args):
                 run.step("Clippy -D warnings", ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--",
                          "-D", "warnings"], cwd=d3d12, env=env, report_only=True)
 
-        if args.full:
+        if mode == "full":
             run.step("Translator suite", [sys.executable, "-I", "scripts/run_semantic_tests.py", "tests/semantic"])
         return finish(repo, pr, head, main, run, args)
     finally:
@@ -402,9 +463,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--pr", type=int, action="append", required=True, help="pull request number (repeatable)")
     parser.add_argument("--no-post", action="store_true", help="write the summary only, do not comment")
-    parser.add_argument("--quick", action="store_true", help="skip the Rust steps")
-    parser.add_argument("--full", action="store_true", help="also the Rust steps when d3d12/ is untouched, and "
-                        "the translator suite")
+    parser.add_argument("--quick", action="store_true", help="quick run: no-game-data, docs checks and the tests "
+                        "related to the changed files (default for launcher, Setup, scripts or docs pull requests)")
+    parser.add_argument("--full", action="store_true", help="everything: all tests, the Rust steps and the "
+                        "translator suite")
     parser.add_argument("--ai-assisted", action="store_true", help="end the comment with an AI-assisted line")
     parser.add_argument("--expect-head", action="append", default=[], metavar="PR=SHA",
                         help="refuse to run a pull request whose head does not start with SHA (repeatable)")

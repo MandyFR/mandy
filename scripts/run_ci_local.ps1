@@ -3,8 +3,9 @@
 #
 #   .\scripts\run_ci_local.ps1 -Pr 2
 #   .\scripts\run_ci_local.ps1 -Pr 2,3 -NoPost
-#   .\scripts\run_ci_local.ps1 -Pr 2 -Quick      # skip the Rust steps
-#   .\scripts\run_ci_local.ps1 -Pr 2 -Full       # Rust steps even if d3d12/ is untouched, and the translator suite
+#   .\scripts\run_ci_local.ps1 -Pr 2 -Quick      # quick run: no-game-data, docs checks, tests related to the change
+#                                                 (the default for launcher, Setup, scripts or docs pull requests)
+#   .\scripts\run_ci_local.ps1 -Pr 2 -Full       # everything: all tests, the Rust steps, the translator suite
 param(
     [Parameter(Mandatory = $true)][int[]]$Pr,
     [switch]$NoPost,

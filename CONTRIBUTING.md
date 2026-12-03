@@ -96,10 +96,13 @@ your own PC and let the script post the result on the pull request:
 .\scripts\run_ci_local.ps1 -Pr 3381 -ExpectHead 3381=069cd9b2a   # refuse if the head is not that commit
 ```
 
-It fetches the pull request, merges it into `main` in a temporary worktree (your checkout is untouched), runs the
-no-game-data checks, the Python tests (`ci.yml`'s split between standalone and pytest files), and the Rust build,
-tests and replay test when the pull request touches `d3d12/` (`-Quick` skips them, `-Full` forces them and adds the
-translator suite). It never starts the game. The comment lists each step, the SHAs and the machine; full logs stay in
+It fetches the pull request, merges it into `main` in a temporary worktree (your checkout is untouched) and runs
+the checks in one of three modes. A pull request that only changes the launcher, the Setup, scripts or docs gets the
+quick run by default: the no-game-data checks, the docs checks and the test files related to the changed files.
+Anything else gets the normal run: every Python test (`ci.yml`'s split between standalone and pytest files, all
+cores at once) and the Rust build, tests and replay test when it touches `d3d12/`. `-Quick` forces the quick run,
+`-Full` runs everything, translator suite included. The Rust build cache stays in `%LOCALAPPDATA%\mandy-ci` between
+runs. It never starts the game. The comment lists each step, the SHAs and the machine; full logs stay in
 `%TEMP%\mandy-ci\`. It posts with the credentials Git already stored for git.leonida.now (else `MANDY_FORGEJO_TOKEN`),
 only on an open pull request whose head is the commit it checked, and updates its earlier comment for the same head.
 A merge without a posted local result is the same as a merge without CI.

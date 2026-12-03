@@ -147,5 +147,41 @@ class Summary(unittest.TestCase):
         self.assertEqual(local_ci.last_lines(text, 3), "line 37\nline 38\nline 39")
 
 
+class Mode(unittest.TestCase):
+    def test_launcher_setup_scripts_docs_get_the_quick_run(self):
+        for changed in (["tools/leonida_launcher.py", "tools/launcher_i18n/fr.json"],
+                        ["tools/mandy_setup.py", "packaging/windows/README.md"],
+                        ["scripts/run_ci_local.ps1", "tests/test_local_ci.py"],
+                        ["docs/launcher.md", "README.md"]):
+            self.assertEqual(local_ci.select_mode(changed), "quick", changed)
+
+    def test_anything_else_gets_the_normal_run(self):
+        self.assertEqual(local_ci.select_mode(["tools/leonida_launcher.py", "d3d12/crates/x/src/lib.rs"]), "normal")
+        self.assertEqual(local_ci.select_mode(["tools/rdna2spirv.py"]), "normal")
+        self.assertEqual(local_ci.select_mode([]), "normal")
+
+    def test_flags_win(self):
+        self.assertEqual(local_ci.select_mode(["d3d12/x.rs"], quick=True), "quick")
+        self.assertEqual(local_ci.select_mode(["docs/a.md"], full=True), "full")
+        self.assertEqual(local_ci.select_mode(["docs/a.md"], quick=True, full=True), "full")
+
+    def test_related_tests(self):
+        texts = {"tests/test_leonida_launcher.py": "import leonida_launcher\n",
+                 "tests/test_mandy_setup.py": "import mandy_setup\n",
+                 "tests/test_other.py": "import something_else\nleonida_launcherx = 1\n",
+                 "tests/test_docs_links.py": "", "tests/test_text_write_line_endings.py": ""}
+        picked = local_ci.related_tests(["tools/launcher_i18n/fr.json"], list(texts), texts.__getitem__)
+        self.assertIn("tests/test_leonida_launcher.py", picked)
+        self.assertNotIn("tests/test_mandy_setup.py", picked)
+        self.assertNotIn("tests/test_other.py", picked)
+        self.assertIn("tests/test_docs_links.py", picked)
+        picked = local_ci.related_tests(["tests/test_other.py"], list(texts), texts.__getitem__)
+        self.assertIn("tests/test_other.py", picked)
+
+    def test_cargo_cache_is_kept_in_local_app_data(self):
+        path = local_ci.cargo_target_dir({"LOCALAPPDATA": "/lad"})
+        self.assertEqual(path.replace("\\", "/"), "/lad/mandy-ci/cargo-target")
+
+
 if __name__ == "__main__":
     unittest.main()
