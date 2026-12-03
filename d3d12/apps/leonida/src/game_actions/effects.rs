@@ -1,7 +1,7 @@
 //! Trainer items done by the title's script natives, called by their hashes ([`Game::native`]): the player's
 //! visibility, ragdoll, stamina and run speed, the current vehicle (repair, wash, set upright, invincible, more
-//! power), the weapon in hand (no reload, ammunition kept full) and the world (traffic, pedestrians, random police,
-//! gravity).
+//! power, its parts, tyres, lights and tracker), the weapon in hand (no reload, ammunition kept full) and the
+//! player's cash and wanted level.
 //!
 //! The hashes, argument cells and confidence levels are modpapi/scripthook-vi's native database for 1.0.2.1 (CC BY
 //! 4.0; "GTA VI NativeDB from ScriptHook VI"); each entry below names its confidence. An entity is a reference of
@@ -386,9 +386,12 @@ unsafe fn never_wanted(game: &Game, on: bool) -> Result<(), String> {
     unsafe { game.on_player(SET_DISABLE_PLAYER_WANTED_LEVEL, &[u64::from(on)]) }?;
     // SAFETY: as above.
     unsafe { game.on_player(SET_POLICE_IGNORE_PLAYER, &[u64::from(on)]) }?;
-    let max = if on { 0 } else { MAX_WANTED_BEFORE.swap(-1, Ordering::Relaxed).max(1) as u64 };
-    // SAFETY: SET_MAX_WANTED_LEVEL takes an int.
-    unsafe { game.native(SET_MAX_WANTED_LEVEL, &[max]) }?;
+    // Off before the most stars were ever read: they were not changed, so they are left as they are.
+    let max = if on { Some(0) } else { u64::try_from(MAX_WANTED_BEFORE.swap(-1, Ordering::Relaxed)).ok() };
+    if let Some(max) = max {
+        // SAFETY: SET_MAX_WANTED_LEVEL takes an int.
+        unsafe { game.native(SET_MAX_WANTED_LEVEL, &[max]) }?;
+    }
     if on && game.natives.find(super::CLEAR_PLAYER_WANTED_LEVEL).is_some() {
         // SAFETY: CLEAR_PLAYER_WANTED_LEVEL takes the player's two slots.
         unsafe { game.on_player(super::CLEAR_PLAYER_WANTED_LEVEL, &[]) }?;
@@ -451,6 +454,10 @@ const TRACKER_EVERY: u64 = 15;
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn spawned(game: &Game, frame: u64) {
+    // The tracker natives' arguments are known on 1.0.2.1 only, as the explicit Remove tracker item's.
+    if !known_build(game) {
+        return;
+    }
     // SAFETY: forwarded from this function's contract.
     let was_in = unsafe { game.vehicle_ref() }.ok();
     *TRACKER_AFTER_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame + TRACKER_WAIT, was_in));

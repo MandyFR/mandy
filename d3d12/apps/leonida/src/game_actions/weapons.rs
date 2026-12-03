@@ -83,6 +83,9 @@ const AMMO: u32 = 9999;
 #[repr(C, align(16))]
 struct Block<const N: usize>([u8; N]);
 
+/// The most records the registry is read for: far above the title's, a bound on one click's read.
+const RECORDS_MOST: usize = 4096;
+
 /// Every weapon item of the registry, in its order.
 fn weapon_items(base: usize) -> Result<Vec<u32>, String> {
     let ptr = |at: usize| {
@@ -95,6 +98,9 @@ fn weapon_items(base: usize) -> Result<Vec<u32>, String> {
     let count = mem::read_vec(registry + RECORD_COUNT, 2)
         .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
     let count = count.ok_or("the item registry is unreadable")?;
+    if count > RECORDS_MOST {
+        return Err(format!("the item registry says {count} records, more than {RECORDS_MOST}"));
+    }
     let all = mem::read_vec(records, RECORD_FIRST + count * RECORD_LEN)
         .ok_or("the item records are unreadable")?;
     Ok(weapons_of(&all, count))
