@@ -85,6 +85,25 @@ output independently:
   push to `main` and hourly). Rebase it on `main` yourself; the label goes within the hour once it merges cleanly.
   Reviews start with the pull requests that do.
 
+### Local CI while there are no runners
+
+The Forgejo at git.leonida.now has no CI runners yet. Until it does, run the checks of the old GitHub workflows on
+your own PC and let the script post the result on the pull request:
+
+```powershell
+.\scripts\run_ci_local.ps1 -Pr 3381                      # one pull request
+.\scripts\run_ci_local.ps1 -Pr 3381,3382 -NoPost         # summary files only
+.\scripts\run_ci_local.ps1 -Pr 3381 -ExpectHead 3381=069cd9b2a   # refuse if the head is not that commit
+```
+
+It fetches the pull request, merges it into `main` in a temporary worktree (your checkout is untouched), runs the
+no-game-data checks, the Python tests (`ci.yml`'s split between standalone and pytest files), and the Rust build,
+tests and replay test when the pull request touches `d3d12/` (`-Quick` skips them, `-Full` forces them and adds the
+translator suite). It never starts the game. The comment lists each step, the SHAs and the machine; full logs stay in
+`%TEMP%\mandy-ci\`. It posts with the credentials Git already stored for git.leonida.now (else `MANDY_FORGEJO_TOKEN`),
+only on an open pull request whose head is the commit it checked, and updates its earlier comment for the same head.
+A merge without a posted local result is the same as a merge without CI.
+
 ## Maintainer quick guide
 
 How maintainers review and merge pull requests.

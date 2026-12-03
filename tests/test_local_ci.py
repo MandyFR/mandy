@@ -1,0 +1,103 @@
+"""scripts/local_ci.py: the summary, the scrub of paths and user names, the test split and the credential header."""
+import base64
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+import local_ci  # noqa: E402
+
+
+class Scrub(unittest.TestCase):
+    def test_windows_and_posix_paths_go(self):
+        text = r"error in C:\Users\alice\Documents\mandy\tools\x.py and /home/alice/mandy/tests/t.py line 3"
+        out = local_ci.scrub(text, user="alice")
+        self.assertNotIn("alice", out)
+        self.assertNotIn("C:\\", out)
+        self.assertNotIn("/home/", out)
+        self.assertIn("line 3", out)
+
+    def test_the_user_name_goes_anywhere(self):
+        self.assertEqual(local_ci.scrub("hello Alice", user="alice"), "hello <user>")
+
+    def test_known_folders_are_replaced_whole(self):
+        out = local_ci.scrub("in /tmp/mandy-ci/wt-2/tests", user="", extra_paths=("/tmp/mandy-ci/wt-2",))
+        self.assertEqual(out, "in <path>/tests")
+
+    def test_relative_paths_stay(self):
+        self.assertEqual(local_ci.scrub("tests/test_x.py failed", user="bob"), "tests/test_x.py failed")
+
+
+class Split(unittest.TestCase):
+    def test_ci_predicate(self):
+        files = {"tests/test_a.py": "import unittest\nif __name__ == '__main__':\n    pass\n",
+                 "tests/test_b.py": "import pytest\n",
+                 "tests/test_c.py": "def test_x():\n    pass\n",
+                 "tests/test_d.py": "HAVE_NUMPY = True\nif __name__ == '__main__':\n    pass\n"}
+        standalone, pytest_files = local_ci.select_tests(files, files.__getitem__)
+        self.assertEqual(standalone, ["tests/test_a.py"])
+        self.assertEqual(pytest_files, ["tests/test_b.py", "tests/test_c.py", "tests/test_d.py"])
+
+
+class Credentials(unittest.TestCase):
+    def test_git_credentials_first(self):
+        user, password = local_ci.parse_credential("protocol=https\nhost=x\nusername=bob\npassword=s3cret\n")
+        header = local_ci.auth_header(user, password, "tok")
+        self.assertEqual(header, "Basic " + base64.b64encode(b"bob:s3cret").decode())
+
+    def test_token_when_git_has_none(self):
+        self.assertEqual(local_ci.auth_header(None, None, "tok"), "token tok")
+
+    def test_nothing_when_neither(self):
+        self.assertIsNone(local_ci.auth_header(None, None, None))
+
+    def test_the_url_never_holds_credentials(self):
+        self.assertNotIn("@", local_ci.REMOTE_URL)
+        self.assertTrue(local_ci.REMOTE_URL.startswith("https://"))
+
+
+class Summary(unittest.TestCase):
+    STEPS = [{"name": "Merge into main", "status": "PASS", "detail": "clean", "seconds": 0, "tail": ""},
+             {"name": "Python tests (standard library)", "status": "FAIL", "detail": "10 files, 1 failed",
+              "seconds": 42, "tail": "FAIL: test_x"},
+             {"name": "Python tests (pytest)", "status": "SKIP", "detail": "pytest not installed", "seconds": 0,
+              "tail": ""}]
+
+    def test_fail_when_one_step_fails(self):
+        body, result = local_ci.format_summary(2, "a" * 40, "b" * 40, "CPU, GPU", self.STEPS)
+        self.assertEqual(result, "FAIL")
+        self.assertIn("Local CI (run_ci_local.ps1): FAIL", body)
+        self.assertIn("`aaaaaaaaa`", body)
+        self.assertIn("`bbbbbbbbb`", body)
+        self.assertIn("| Python tests (standard library) | FAIL | 10 files, 1 failed | 42 s |", body)
+        self.assertIn("FAIL: test_x", body)
+        self.assertNotIn("AI-assisted", body)
+
+    def test_pass_and_ai_line(self):
+        steps = [s for s in self.STEPS if s["status"] != "FAIL"]
+        body, result = local_ci.format_summary(2, "a" * 40, "b" * 40, "m", steps, ai_assisted=True)
+        self.assertEqual(result, "PASS")
+        self.assertTrue(body.rstrip().endswith("AI-assisted (oreofr-agent)"))
+
+    def test_marker_finds_the_earlier_comment(self):
+        body, _ = local_ci.format_summary(2, "c" * 40, "b" * 40, "m", self.STEPS)
+        comments = [{"id": 5, "body": "unrelated"}, {"id": 9, "body": body}]
+        self.assertEqual(local_ci.existing_comment(comments, "c" * 40), 9)
+        self.assertIsNone(local_ci.existing_comment(comments, "d" * 40))
+
+    def test_posts_only_on_an_open_pull_request_at_the_checked_head(self):
+        head = "e" * 40
+        self.assertEqual(local_ci.post_problem({"state": "open", "merged": False, "head": {"sha": head}}, head), "")
+        self.assertIn("merged", local_ci.post_problem({"state": "closed", "merged": True, "head": {"sha": head}},
+                                                      head))
+        self.assertIn("closed", local_ci.post_problem({"state": "closed", "head": {"sha": head}}, head))
+        self.assertIn("no longer", local_ci.post_problem({"state": "open", "head": {"sha": "f" * 40}}, head))
+        self.assertEqual(local_ci.post_problem({"message": "not found"}, head), "not a pull request")
+
+    def test_tail_keeps_the_last_lines(self):
+        text = "\n".join(f"line {i}" for i in range(40))
+        self.assertEqual(local_ci.last_lines(text, 3), "line 37\nline 38\nline 39")
+
+
+if __name__ == "__main__":
+    unittest.main()

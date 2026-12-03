@@ -1,0 +1,410 @@
+"""Run the CI of a git.leonida.now pull request on this PC and post the result on the pull request.
+
+The project's Forgejo has no runners yet, so a contributor runs the checks the GitHub workflows ran
+(.github/workflows/ci.yml, no-game-data.yml, d3d12.yml) on their own machine and posts a short summary:
+
+    python -I scripts/local_ci.py --pr 2 [--pr 3] [--no-post] [--quick] [--full]
+
+(scripts/run_ci_local.ps1 is the same from PowerShell.) Each pull request is fetched from the leonida-now remote,
+merged into main in a temporary worktree under %TEMP%\\mandy-ci (the user's checkout is never touched), checked, and
+the worktree is removed. Full logs stay in %TEMP%\\mandy-ci\\<pr>-<sha>\\; the comment carries the result per step, the
+SHAs, the machine, and for a failing step its last lines after a scrub that removes absolute paths and the user name.
+
+Posting reuses the credentials Git already stored for git.leonida.now (`git credential fill`), else
+MANDY_FORGEJO_TOKEN. They go to that host's API over HTTPS in an Authorization header, never in a URL, a log or a
+file. A second run on the same head updates the earlier comment instead of adding one.
+
+It never starts the game, and refuses the Rust steps while leonida.exe or gta6rt.exe runs.
+"""
+import argparse
+import base64
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HOST = "git.leonida.now"
+OWNER, REPO = "leonida", "mandy"
+REMOTE = "leonida-now"
+REMOTE_URL = f"https://{HOST}/{OWNER}/{REPO}.git"
+MARKER = "<!-- run_ci_local head={sha} -->"
+HEADER = "Local CI (run_ci_local.ps1)"
+TAIL_LINES = 15
+GAMES = ("leonida.exe", "gta6rt.exe")
+# The predicate ci.yml uses to split pytest files from standalone ones.
+PYTEST_MARKERS = re.compile(r"^import pytest|^ *HAVE_NUMPY =", re.M)
+# The tracked-file check no-game-data.yml runs before check_no_game_data.py.
+BINARY_EXT = re.compile(r"\.(rpf|ttpf|xvd|msixvc|dxbc|fssm|spv|spvasm|dds|bk2|awc|r9modeldata|obj|glb|ogg|wav|exe|dll)$",
+                        re.I)
+
+
+# ---------------------------------------------------------------- pure helpers (tested in tests/test_local_ci.py)
+
+def scrub(text, user=None, extra_paths=()):
+    """`text` without absolute paths or the user name, for a comment anyone can read."""
+    user = user if user is not None else (os.environ.get("USERNAME") or os.environ.get("USER") or "")
+    for p in sorted((p for p in extra_paths if p), key=len, reverse=True):
+        for form in {p, p.replace("\\", "/")}:
+            text = text.replace(form, "<path>")
+    text = re.sub(r"[A-Za-z]:[\\/][^\s:'\"<>|]*", "<path>", text)
+    text = re.sub(r"(?<![\w.])/(?:c|d|e|home|Users|tmp|mnt|opt|usr|var)/[^\s:'\"<>|]*", "<path>", text)
+    if user:
+        text = re.sub(re.escape(user), "<user>", text, flags=re.I)
+    return text
+
+
+def last_lines(text, n=TAIL_LINES):
+    lines = [line for line in text.splitlines() if line.strip()]
+    return "\n".join(lines[-n:])
+
+
+def select_tests(paths, read):
+    """(standalone, pytest) test files, split with ci.yml's predicate. `read(path)` returns the file's text."""
+    standalone, pytest_files = [], []
+    for path in sorted(paths):
+        text = read(path)
+        if PYTEST_MARKERS.search(text) or "__main__" not in text:
+            pytest_files.append(path)
+        else:
+            standalone.append(path)
+    return standalone, pytest_files
+
+
+def auth_header(username, password, token):
+    """The Authorization header for the Forgejo API: Git's stored credentials first, else a token."""
+    if username and password:
+        raw = f"{username}:{password}".encode("utf-8")
+        return "Basic " + base64.b64encode(raw).decode("ascii")
+    if token:
+        return "token " + token
+    return None
+
+
+def parse_credential(output):
+    """username and password from `git credential fill` output."""
+    values = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key] = value
+    return values.get("username"), values.get("password")
+
+
+def post_problem(pull, head_sha):
+    """Why a comment must not go on this pull request ("" = it may): it has to be an open pull request whose head is
+    the commit that was checked, so a wrong number or a stale run never lands on someone else's pull request."""
+    if not pull or "head" not in pull:
+        return "not a pull request"
+    if pull.get("state") != "open" or pull.get("merged"):
+        return f"the pull request is {'merged' if pull.get('merged') else pull.get('state')}"
+    if (pull.get("head") or {}).get("sha") != head_sha:
+        return "its head is no longer the commit that was checked"
+    return ""
+
+
+def existing_comment(comments, head_sha):
+    """The id of this script's earlier comment for `head_sha` (or None)."""
+    marker = MARKER.format(sha=head_sha)
+    for comment in comments:
+        if marker in (comment.get("body") or ""):
+            return comment.get("id")
+    return None
+
+
+def format_summary(pr, head_sha, main_sha, machine, steps, ai_assisted=False):
+    """The comment: overall result, one row per step, then the scrubbed tail of each failing step."""
+    failed = [s for s in steps if s["status"] == "FAIL"]
+    result = "FAIL" if failed else "PASS"
+    out = [MARKER.format(sha=head_sha),
+           f"**{HEADER}: {result}**",
+           "",
+           f"- PR head `{head_sha[:9]}` merged into main `{main_sha[:9]}`",
+           f"- Machine: {machine}",
+           "",
+           "| Step | Result | Details | Time |",
+           "|---|---|---|---|"]
+    for s in steps:
+        out.append(f"| {s['name']} | {s['status']} | {s.get('detail', '')} | {s.get('seconds', 0):.0f} s |")
+    for s in failed:
+        if s.get("tail"):
+            out += ["", f"<details><summary>{s['name']}: last lines</summary>", "", "```", s["tail"], "```",
+                    "", "</details>"]
+    out += ["", "Run with `scripts/run_ci_local.ps1` while the Forgejo has no runners; full logs stay on the machine "
+                "that ran it."]
+    if ai_assisted:
+        out += ["", "AI-assisted (oreofr-agent)"]
+    return "\n".join(out) + "\n", result
+
+
+# ---------------------------------------------------------------- the run
+
+def git(repo, *args, check=True, capture=True):
+    return subprocess.run(["git", "-C", repo, *args], check=check, text=True, encoding="utf-8", errors="replace",
+                          stdout=subprocess.PIPE if capture else None, stderr=subprocess.STDOUT if capture else None)
+
+
+def machine_line():
+    def ps(expr):
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", expr], capture_output=True, text=True,
+                               timeout=30, errors="replace")
+            return " / ".join(v.strip() for v in r.stdout.splitlines() if v.strip())
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    if os.name == "nt":
+        cpu = ps("(Get-CimInstance Win32_Processor).Name") or platform.processor()
+        gpu = ps("(Get-CimInstance Win32_VideoController).Name")
+        system = f"Windows {platform.version()}"
+    else:
+        cpu, gpu, system = platform.processor() or platform.machine(), "", f"{platform.system()} {platform.release()}"
+    parts = [p for p in (cpu, gpu, system, f"Python {platform.python_version()}") if p]
+    return scrub(", ".join(parts))
+
+
+def game_running():
+    if os.name != "nt":
+        return []
+    try:
+        r = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, errors="replace")
+    except OSError:
+        return []
+    names = {line.split(",")[0].strip('"').lower() for line in r.stdout.splitlines() if line}
+    return [g for g in GAMES if g in names]
+
+
+class Run:
+    def __init__(self, tree, logs, extra_paths):
+        self.tree, self.logs, self.extra = tree, logs, extra_paths
+        self.steps = []
+
+    def step(self, name, cmd, cwd=None, stdin=None, env=None, detail_from=None, report_only=False, timeout=3600):
+        start = time.time()
+        log = os.path.join(self.logs, re.sub(r"\W+", "_", name).strip("_") + ".log")
+        try:
+            r = subprocess.run(cmd, cwd=cwd or self.tree, input=stdin, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", env=env, timeout=timeout)
+            output, code = (r.stdout or "") + (r.stderr or ""), r.returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            output, code = f"{type(exc).__name__}: {exc}", 1
+        with open(log, "w", encoding="utf-8", newline="\n") as f:
+            f.write(output)
+        status = "PASS" if code == 0 else ("REPORT" if report_only else "FAIL")
+        detail = detail_from(output) if detail_from else ""
+        if report_only and code:
+            detail = (detail + " (report only, as in the GitHub workflow)").strip()
+        self.steps.append({"name": name, "status": status, "detail": detail, "seconds": time.time() - start,
+                           "tail": scrub(last_lines(output), extra_paths=self.extra) if status == "FAIL" else ""})
+        print(f"  {status:6} {name} ({time.time() - start:.0f} s)", flush=True)
+        return code == 0
+
+    def note(self, name, status, detail):
+        self.steps.append({"name": name, "status": status, "detail": detail, "seconds": 0, "tail": ""})
+        print(f"  {status:6} {name}: {detail}", flush=True)
+
+
+def standalone_detail(output):
+    m = re.search(r"(\d+) files, (\d+) files failed", output)
+    return f"{m.group(1)} files, {m.group(2)} failed" if m else ""
+
+
+def pytest_detail(output):
+    m = re.search(r"=+ (.*?) in [\d.]+s", output)
+    return m.group(1) if m else ""
+
+
+def cargo_detail(output):
+    passed = sum(int(n) for n in re.findall(r"test result: \w+\. (\d+) passed", output))
+    failed = sum(int(n) for n in re.findall(r"(\d+) failed;", output))
+    return f"{passed} passed, {failed} failed" if passed or failed else ""
+
+
+def run_pr(repo, pr, args):
+    print(f"PR #{pr}", flush=True)
+    base = os.path.join(tempfile.gettempdir(), "mandy-ci")
+    os.makedirs(base, exist_ok=True)
+    git(repo, "fetch", "-q", REMOTE, f"+refs/pull/{pr}/head:refs/local-ci/pr-{pr}",
+        f"+refs/heads/main:refs/remotes/{REMOTE}/main")
+    head = git(repo, "rev-parse", f"refs/local-ci/pr-{pr}").stdout.strip()
+    main = git(repo, "rev-parse", f"refs/remotes/{REMOTE}/main").stdout.strip()
+    expected = (args.expect_head or {}).get(pr)
+    if expected and not head.startswith(expected):
+        print(f"  #{pr} head is {head[:9]}, not the expected {expected}: wrong pull request number? Nothing run.",
+              flush=True)
+        return False
+    logs =os.path.join(base, f"{pr}-{head[:9]}")
+    os.makedirs(logs, exist_ok=True)
+    tree = os.path.join(base, f"wt-{pr}")
+    if os.path.exists(tree):
+        git(repo, "worktree", "remove", "--force", tree, check=False)
+        shutil.rmtree(tree, ignore_errors=True)
+    git(repo, "worktree", "add", "-q", "--detach", tree, main)
+    run = Run(tree, logs, (tree, base, repo, os.path.expanduser("~")))
+    try:
+        merged = git(tree, "-c", "user.name=local-ci", "-c", "user.email=local-ci@invalid", "merge", "--no-ff",
+                     "--no-edit", head, check=False)
+        if merged.returncode:
+            conflicts = git(tree, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
+            run.steps.append({"name": "Merge into main", "status": "FAIL", "seconds": 0,
+                              "detail": f"conflict in {len(conflicts)} file(s)",
+                              "tail": scrub("\n".join(conflicts[:TAIL_LINES]), extra_paths=run.extra)})
+            return finish(repo, pr, head, main, run, args)
+        run.note("Merge into main", "PASS", "clean")
+        changed = git(tree, "diff", "--name-only", main, "HEAD").stdout.split()
+
+        # no-game-data.yml
+        tracked = git(tree, "ls-files").stdout.splitlines()
+        bad = [p for p in tracked if BINARY_EXT.search(p)]
+        if bad:
+            run.steps.append({"name": "No game data tracked", "status": "FAIL", "seconds": 0,
+                              "detail": f"{len(bad)} binary file(s)", "tail": "\n".join(bad[:TAIL_LINES])})
+        else:
+            run.note("No game data tracked", "PASS", f"{len(tracked)} files")
+        run.step("No game data under another name", [sys.executable, "-I", "scripts/check_no_game_data.py"])
+
+        # ci.yml: compile, make_game --help, the standalone tests, the pytest files
+        run.step("Compile Python", [sys.executable, "-m", "compileall", "-q", "make_game.py", "tools", "tests"])
+        run.step("make_game.py --help", [sys.executable, "-I", "make_game.py", "--help"])
+        tests = []
+        for root, dirs, files in os.walk(os.path.join(tree, "tests")):
+            dirs[:] = [d for d in dirs if os.path.join(root, d) != os.path.join(tree, "tests", "semantic")]
+            tests += [os.path.relpath(os.path.join(root, f), tree).replace("\\", "/") for f in files
+                      if f.startswith("test_") and f.endswith(".py")]
+        def read(path):
+            with open(os.path.join(tree, path), encoding="utf-8", errors="replace") as f:
+                return f.read()
+        standalone, pytest_files = select_tests(tests, read)
+        run.step("Python tests (standard library)", [sys.executable, "-I", "scripts/run_standalone_tests.py", "-j",
+                 str(max(1, (os.cpu_count() or 2) - 2))], stdin="\n".join(standalone) + "\n",
+                 detail_from=standalone_detail)
+        if subprocess.run([sys.executable, "-m", "pytest", "--version"], capture_output=True).returncode == 0:
+            run.step("Python tests (pytest)", [sys.executable, "-m", "pytest", "-q", *pytest_files],
+                     detail_from=pytest_detail)
+        else:
+            run.note("Python tests (pytest)", "SKIP",
+                     f"pytest not installed here ({len(pytest_files)} files): pip install -r tests/requirements.txt")
+
+        # d3d12.yml: when the pull request touches the runtime, or with --full
+        touches = any(p.startswith(("d3d12/", "mods/")) for p in changed)
+        if args.quick:
+            run.note("D3D12 runtime (Rust)", "SKIP", "--quick")
+        elif not (touches or args.full):
+            run.note("D3D12 runtime (Rust)", "SKIP", "the pull request does not touch d3d12/ or mods/")
+        elif game_running():
+            run.note("D3D12 runtime (Rust)", "FAIL", f"{', '.join(game_running())} is running: close the game first")
+        else:
+            env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(base, "cargo-target"))
+            d3d12 = os.path.join(tree, "d3d12")
+            if run.step("Rust build", ["cargo", "build", "--workspace", "--all-targets", "--locked"], cwd=d3d12, env=env):
+                run.step("Rust build as shipped", ["cargo", "build", "-p", "leonida", "--features",
+                         "diagnostics,mimalloc", "--locked"], cwd=d3d12, env=env)
+                run.step("Rust tests", ["cargo", "test", "--workspace", "--exclude", "xtask", "--locked"], cwd=d3d12,
+                         env=env, detail_from=cargo_detail)
+                run.step("Rust replay test", ["cargo", "test", "-p", "leonida-gpu", "--features", "diagnostics",
+                         "--test", "replay", "--locked"], cwd=d3d12, env=env, detail_from=cargo_detail)
+                run.step("Rust asset policy", ["cargo", "test", "-p", "xtask", "--locked"], cwd=d3d12, env=env,
+                         report_only=True, detail_from=cargo_detail)
+                run.step("Clippy -D warnings", ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--",
+                         "-D", "warnings"], cwd=d3d12, env=env, report_only=True)
+
+        if args.full:
+            run.step("Translator suite", [sys.executable, "-I", "scripts/run_semantic_tests.py", "tests/semantic"])
+        return finish(repo, pr, head, main, run, args)
+    finally:
+        git(repo, "worktree", "remove", "--force", tree, check=False)
+        shutil.rmtree(tree, ignore_errors=True)
+        git(repo, "worktree", "prune", check=False)
+
+
+def finish(repo, pr, head, main, run, args):
+    body, result = format_summary(pr, head, main, machine_line(), run.steps, ai_assisted=args.ai_assisted)
+    path = os.path.join(run.logs, "summary.md")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(body)
+    print(f"PR #{pr}: {result} (summary: {path})", flush=True)
+    if not args.no_post:
+        url = post(repo, pr, head, body)
+        print(f"  posted: {url}" if url else f"  not posted: post {path} on the pull request by hand", flush=True)
+    return result == "PASS"
+
+
+def credentials(repo):
+    try:
+        r = subprocess.run(["git", "-C", repo, "credential", "fill"], input=f"protocol=https\nhost={HOST}\n\n",
+                           capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        user, password = parse_credential(r.stdout) if r.returncode == 0 else (None, None)
+    except (OSError, subprocess.SubprocessError):
+        user, password = None, None
+    return auth_header(user, password, os.environ.get("MANDY_FORGEJO_TOKEN"))
+
+
+def api(method, path, header, payload=None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(f"https://{HOST}/api/v1{path}", data=data, method=method,
+                                 headers={"Authorization": header, "Content-Type": "application/json",
+                                          "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read() or b"null")
+
+
+def post(repo, pr, head, body):
+    header = credentials(repo)
+    if not header:
+        print("  no credentials for git.leonida.now (push once, or set MANDY_FORGEJO_TOKEN)", flush=True)
+        return None
+    base = f"/repos/{OWNER}/{REPO}/issues"
+    try:
+        pull = api("GET", f"/repos/{OWNER}/{REPO}/pulls/{pr}", header) or {}
+        problem = post_problem(pull, head)
+        if problem:
+            print(f"  not posting on #{pr}: {problem}", flush=True)
+            return None
+        comments = api("GET", f"{base}/{pr}/comments", header) or []
+        old = existing_comment(comments, head)
+        if old:
+            c = api("PATCH", f"{base}/comments/{old}", header, {"body": body})
+        else:
+            c = api("POST", f"{base}/{pr}/comments", header, {"body": body})
+        return (c or {}).get("html_url") or f"https://{HOST}/{OWNER}/{REPO}/pulls/{pr}"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"  posting failed: {scrub(str(exc))}", flush=True)
+        return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--pr", type=int, action="append", required=True, help="pull request number (repeatable)")
+    parser.add_argument("--no-post", action="store_true", help="write the summary only, do not comment")
+    parser.add_argument("--quick", action="store_true", help="skip the Rust steps")
+    parser.add_argument("--full", action="store_true", help="also the Rust steps when d3d12/ is untouched, and "
+                        "the translator suite")
+    parser.add_argument("--ai-assisted", action="store_true", help="end the comment with an AI-assisted line")
+    parser.add_argument("--expect-head", action="append", default=[], metavar="PR=SHA",
+                        help="refuse to run a pull request whose head does not start with SHA (repeatable)")
+    args = parser.parse_args(argv)
+    try:
+        args.expect_head = {int(k): v.lower() for k, v in (item.split("=", 1) for item in args.expect_head)}
+    except ValueError:
+        parser.error("--expect-head takes PR=SHA")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    remotes = git(repo, "remote").stdout.split()
+    if REMOTE not in remotes:
+        git(repo, "remote", "add", REMOTE, REMOTE_URL)
+    ok = True
+    for pr in args.pr:
+        ok = run_pr(repo, pr, args) and ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
+    sys.exit(main())

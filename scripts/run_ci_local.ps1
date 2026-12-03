@@ -1,0 +1,29 @@
+# Run the CI of git.leonida.now pull requests on this PC and post the result on each pull request, while the
+# project's Forgejo has no runners. Same as `python -I scripts/local_ci.py`, see that file.
+#
+#   .\scripts\run_ci_local.ps1 -Pr 2
+#   .\scripts\run_ci_local.ps1 -Pr 2,3 -NoPost
+#   .\scripts\run_ci_local.ps1 -Pr 2 -Quick      # skip the Rust steps
+#   .\scripts\run_ci_local.ps1 -Pr 2 -Full       # Rust steps even if d3d12/ is untouched, and the translator suite
+param(
+    [Parameter(Mandatory = $true)][int[]]$Pr,
+    [switch]$NoPost,
+    [switch]$Quick,
+    [switch]$Full,
+    [switch]$AiAssisted,
+    [string[]]$ExpectHead = @()   # PR=SHA: refuse a pull request whose head is not that commit
+)
+$ErrorActionPreference = 'Stop'
+$script = Join-Path $PSScriptRoot 'local_ci.py'
+$argsList = @('-I', $script)
+foreach ($n in $Pr) { $argsList += @('--pr', "$n") }
+if ($NoPost) { $argsList += '--no-post' }
+if ($Quick) { $argsList += '--quick' }
+if ($Full) { $argsList += '--full' }
+if ($AiAssisted) { $argsList += '--ai-assisted' }
+foreach ($e in $ExpectHead) { $argsList += @('--expect-head', $e) }
+$python = (Get-Command python -ErrorAction SilentlyContinue)
+if (-not $python) { $python = (Get-Command py -ErrorAction SilentlyContinue) }
+if (-not $python) { Write-Host 'Python 3 is needed (python or py on PATH).'; exit 1 }
+& $python.Source @argsList
+exit $LASTEXITCODE
