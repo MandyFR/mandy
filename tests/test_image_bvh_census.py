@@ -302,6 +302,34 @@ class SummaryTests(unittest.TestCase):
         self.assertIn((2, "raw_integer", "all"), [e[1:4] for e in site["reads"]])
         self.assertEqual([p[1:] for p in site["product_reads"]], [("v_cmpx_gt_i32 with 0", "all")])
 
+    def test_three_operand_co_ci_does_not_clobber_sgpr_source(self):
+        # 3-operand VOP2 carry forms (`v_{add,sub,subrev}_co_ci_u32 vD, src0, src1`) use implicit VCC for carry-out
+        # and carry-in: `a[1]` is `src0` (read, not written), so descriptor literals and saved EXEC masks survive.
+        for op in ("v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32"):
+            (site,) = analyse(
+                *DESC_LITERALS,
+                f"{op} v1, s9, v0",
+                CALL32,
+                "s_mov_b32 s41, exec_lo",
+                "v_cmpx_eq_u32_e32 vcc_lo, v31",
+                f"{op} v2, s41, v30",
+                "v_mov_b32_e32 v6, 0",
+                "s_andn2_wrexec_b32 s42, s41",
+                "v_cmp_eq_u32_e32 vcc_lo, v32, v6",
+                "s_mov_b32 exec_lo, s41",
+                "s_endpgm",
+            )
+            self.assertEqual(site["desc"][1], 0x7F800000, op)
+            self.assertIn((2, "raw_integer", "all"), [e[1:4] for e in site["reads"]], op)
+
+        # Explicit carry-out forms (4+ operands: VOP3b) still clobber `a[1]` (the carry destination SGPR).
+        for ins_line in (
+            "v_add_co_ci_u32_e64 v1, s9, v0, v2, vcc_lo",
+            "v_add_co_u32_e64 v1, s9, v0, v2",
+        ):
+            (site,) = analyse(*DESC_LITERALS, ins_line, CALL32, "s_endpgm")
+            self.assertIsNone(site["desc"][1], ins_line)
+
     def test_modified_v_rcp_f32_does_not_tag_ratio_reciprocal(self):
         for rcp in (
             "v_rcp_f32_e64 v20, |v5|",

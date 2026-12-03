@@ -325,11 +325,7 @@ def sgpr_step(sg, ins):
     """Update the SGPR literal map for one instruction (written SGPRs lose their value unless set from a literal)."""
     op, a = ins["op"], ins["args"]
     bop = rdna2spirv.base_op(op)
-    written = []
-    if a and not op.startswith(SALU_NO_DST) and not (bop.startswith("v_cmpx") and len(a) <= 2):
-        written += sregs(a[0])              # SALU destinations, v_cmp_*_e64 / v_readlane_b32 SGPR destinations
-    if len(a) > 1 and ("_co_" in bop or bop.startswith("v_div_scale")):
-        written += sregs(a[1])              # the carry / scale SGPR of a VOP3b op
+    written = mask_writes(ins)
     value = {}
     if bop in ("s_mov_b32", "s_movk_i32", "s_brev_b32") and len(a) == 2 and len(sregs(a[0])) == 1:
         v = imm32(a[1])
@@ -471,7 +467,9 @@ def mask_writes(ins):
     out = []
     if a and not op.startswith(SALU_NO_DST) and not (bop.startswith("v_cmpx") and len(a) <= 2):
         out += sregs(a[0])
-    if len(a) > 1 and ("_co_" in bop or bop.startswith("v_div_scale")):
+    # Explicit carry/scale destination (VOP3b, 4+ operands: vD, sdst, src0, src1[, src2]);
+    # 3-operand VOP2 carry forms (`v_*_co_ci_u32 vD, src0, src1`) use implicit VCC and read a[1].
+    if len(a) >= 4 and ("_co_" in bop or bop.startswith("v_div_scale")):
         out += sregs(a[1])
     return out
 
