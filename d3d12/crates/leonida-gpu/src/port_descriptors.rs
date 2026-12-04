@@ -32,7 +32,9 @@
 //! before; a slot found with a new view record that no mark told of is made
 //! (so it is right from then on) and counted, with the place in the title's
 //! code that last faulted on its 64 KiB block when the guards saw one
-//! ([`faulted`]): a writer the patches miss shows in the log. Records that
+//! ([`faulted`]): a writer the patches miss shows in the log, named by the
+//! module it is in (`GetModuleHandleExW`; `title+0x…` for the title's own),
+//! since most misses come from code outside the title. Records that
 //! are not views (the allocator's other data) are made as before and counted
 //! apart.
 //!
@@ -412,6 +414,38 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
     out
 }
 
+/// How a writer is named in the log, by the fault rip last seen on its 64 KiB
+/// block: `title+0x…` inside the title's image, else `module.dll+0x…` for the
+/// module that holds it, else the raw address. A writer outside the title used
+/// to print as a bare address, which left most of the reported misses unnamed.
+fn writer_name(rip: usize) -> String {
+    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
+    if rip >= base && rip < base + size {
+        return format!("title+{:#x}", rip - base);
+    }
+    if rip == 0 {
+        return "not known (no fault on its block)".into();
+    }
+    if let Some(name) = WRITER_MODULES.lock().unwrap_or_else(|e| e.into_inner()).get(&rip) {
+        return name.clone();
+    }
+    let name = match crate::titlewrite::place(rip) {
+        Some((file, offset)) => format!("{file}+{offset:#x}"),
+        None => format!("{rip:#x} (module not found)"),
+    };
+    let mut known = WRITER_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    if known.len() >= 4096 {
+        known.clear();
+    }
+    known.insert(rip, name.clone());
+    name
+}
+
+/// The names of writers outside the title, by fault rip: one module lookup per
+/// distinct address, not one per missed record.
+static WRITER_MODULES: std::sync::Mutex<std::collections::BTreeMap<usize, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// The fallback found slot `index` (at `handle`) with a new record: a view
 /// record that no mark told of is counted and said.
 pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
@@ -433,8 +467,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     let n = CHECKED[1].fetch_add(1, Relaxed);
     MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
-    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-    let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
+    let writer = writer_name(rip);
     {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
@@ -453,8 +486,10 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
 /// before ([`import`]).
 static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
-/// Since the last line: the title's copies into the marked heap, records they marked.
-static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last line: the title's copies into the marked heap, records they
+/// marked, and of those copies, the ones whose bytes held a view record's tag
+/// somewhere other than a slot's first word.
+static COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What the title's import of `name` (bound to `address`, which may be
 /// `titlewrite`'s) is bound to: with the switch asked for, its `memcpy` and
@@ -484,6 +519,12 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
     unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
 }
 
+/// Whether `bytes` holds a view record's tag at any 4-byte offset: a record
+/// copied to a place that is not a slot's start still shows here.
+fn contains_view_tag(bytes: &[u8]) -> bool {
+    bytes.chunks_exact(4).any(|w| u32::from_ne_bytes([w[0], w[1], w[2], w[3]]) == crate::descriptor::VIEW_TAG)
+}
+
 /// # Safety
 /// `real` copies as `memcpy` does; the rest are the title's.
 #[inline]
@@ -509,6 +550,18 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
                     marked += 1;
                 }
                 slot += 1;
+            }
+            if marked == 0 && hi - lo >= 4 {
+                // The records may land off the heap's 32-byte grid; look for a
+                // tag at any 4-byte offset in the start of the copy, so the log
+                // can say whether a copy carried views at all.
+                let at = lo as *const u8;
+                let len = ((hi - lo) as usize).min(256);
+                // SAFETY: just written by the copy, inside the heap.
+                let bytes = unsafe { std::slice::from_raw_parts(at, len) };
+                if contains_view_tag(bytes) {
+                    COPIES[2].fetch_add(1, Relaxed);
+                }
             }
             COPIES[1].fetch_add(marked, Relaxed);
         }
@@ -539,7 +592,7 @@ pub(crate) fn line(frames: f64) {
     let [taken, takings, ns] = [0, 1, 2].map(|i| TAKEN[i].swap(0, Relaxed));
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let [pages, missed, other, pending, tabled] = [0, 1, 2, 3, 4].map(|i| CHECKED[i].swap(0, Relaxed));
-    let copies = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
+    let copies = [0, 1, 2].map(|i| COPIES[i].swap(0, Relaxed));
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
@@ -558,7 +611,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (LEONIDA_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet; \
+         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked, {:.0} of them carried a view's tag off the slot grid; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -567,6 +620,7 @@ pub(crate) fn line(frames: f64) {
         ns as f64 / 1e6 / frames,
         copies[0] as f64 / frames,
         copies[1] as f64 / frames,
+        copies[2] as f64 / frames,
         pages as f64 / frames,
         missed as f64 / frames,
         tabled as f64 / frames,
@@ -730,5 +784,27 @@ mod tests {
             assert_eq!(was_taken(&taken, index), yes, "{index}");
         }
         assert!(!was_taken(&[], 0));
+    }
+
+    #[test]
+    fn a_view_record_is_found_off_the_slot_grid() {
+        let mut bytes = [0u8; 12];
+        bytes[4..8].copy_from_slice(&crate::descriptor::VIEW_TAG.to_ne_bytes());
+        assert!(contains_view_tag(&bytes), "a tag one word in is still a tag");
+        bytes.copy_within(4..8, 0);
+        assert!(contains_view_tag(&bytes));
+        assert!(!contains_view_tag(&[0u8; 12]));
+        assert!(!contains_view_tag(&[0u8; 2]));
+    }
+
+    #[test]
+    fn an_outside_writer_is_named_by_its_module() {
+        // This test binary is a module too: a writer outside the title's image
+        // must be named by the file it is in, not printed as a bare address.
+        let here = an_outside_writer_is_named_by_its_module as fn() as usize;
+        let name = writer_name(here);
+        assert!(name.contains('+'), "no offset in {name}");
+        assert!(!name.contains("(module not found)"), "{name}");
+        assert!(!name.contains("not known"), "{name}");
     }
 }
