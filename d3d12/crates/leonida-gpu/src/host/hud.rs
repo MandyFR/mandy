@@ -90,6 +90,7 @@ pub(super) fn show_pill(on: bool) {
 }
 
 /// F3 was pressed since the last call, with one of our windows in front.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(super) fn f3_pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
     // SAFETY: a plain query.
@@ -101,6 +102,13 @@ pub(super) fn f3_pressed() -> bool {
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// F3 was pressed (in the launcher's look): the next level. The settings
+/// menu's key thread (`super::menu`) sees the press, every 10 ms: asked once
+/// a frame, a short press fell between two frames at 10 frames a second.
+pub(super) fn cycle() {
+    set_level(level().next(PANEL_AVAILABLE));
 }
 
 /// Lines from the top the overlay of F3 takes (for the trainer menu below it).
@@ -259,9 +267,6 @@ impl Hud {
             return;
         }
         let began = Instant::now();
-        if f3_pressed() {
-            set_level(level().next(PANEL_AVAILABLE));
-        }
         let level = level();
         facts::want_upscale(level != Level::Off);
         if level != self.shown {

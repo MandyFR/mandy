@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -300,7 +300,8 @@ fn keys() -> &'static Mutex<Vec<Press>> {
     static KEYS: OnceLock<Mutex<Vec<Press>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 8] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_TAB];
+            // (F3 for `super::hud`, in the launcher's look; the classic panel asks for it itself.)
+            const WATCHED: [u16; 9] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_F3];
             let (mut board, mut pad) = (Presses::default(), Presses::default());
             let mut pads = leonida_menu::poll::Pads::default();
             let mut bumper = settings_pad::Bumper::default();
@@ -790,6 +791,12 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let styled = self.styled();
         for Press { vk, pad } in pressed {
+            if vk == VK_F3 {
+                if !hud::classic() {
+                    hud::cycle();
+                }
+                continue;
+            }
             let device = if pad { Device::Pad } else { Device::Keyboard };
             if device != self.device {
                 self.device = device;
