@@ -28,6 +28,8 @@ pub mod font;
 #[cfg(windows)]
 pub mod gdi;
 pub mod hud;
+pub mod i18n;
+mod i18n_table;
 pub mod input;
 pub mod knobs;
 pub mod model;

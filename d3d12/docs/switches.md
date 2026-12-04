@@ -714,6 +714,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
+| `LEONIDA_LANGUAGE` | see the code |  |  |  | `leonida-menu/examples/hud_preview.rs` +1 | `LEONIDA_LANGUAGE` (`en`, `fr`, `es`, `pt`, `de`; the launcher passes its "language" setting there) wins; unset or empty, the Windows display language (`GetUserDefaultUILanguage`, its primary language by the launcher's `... |
 | `LEONIDA_MENU_OPEN` | see the code |  |  |  | `leonida-menu/app.rs` +1 | `LEONIDA_MENU_OPEN=1` starts it open, for a test with no keyboard. |
 | `LEONIDA_SCREENSHOTS` | see the code |  |  |  | `leonida-menu/knobs.rs` | `LEONIDA_SCREENSHOTS`, else `screenshots` beside the runtime. |
 

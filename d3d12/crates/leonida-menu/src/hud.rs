@@ -7,6 +7,7 @@
 //! pixels out.
 
 use crate::font::Face;
+use crate::i18n::{Lang, tr_in};
 use crate::paint::Layers;
 use crate::style::{Canvas, Rect, Rgba, Type, baseline, colour, fit};
 
@@ -149,7 +150,8 @@ pub enum Chip {
 /// The badges after the frame rate: the upscaler (`DLSS 4`), frame
 /// generation with its family's version (`DLSS 4 · FG 2x`, `FSR 3 · FG`; one
 /// badge when the upscaler is of the same family), or why it is off.
-pub fn badges(upscaler: Option<&Tech>, fg: &Fg) -> Vec<(String, Chip)> {
+/// The words in `lang` ("FG off", the reason); the technical ones as they are.
+pub fn badges(upscaler: Option<&Tech>, fg: &Fg, lang: Lang) -> Vec<(String, Chip)> {
     let mut out = Vec::new();
     let generator = match &fg.running {
         FgRun::Off => None,
@@ -164,16 +166,16 @@ pub fn badges(upscaler: Option<&Tech>, fg: &Fg) -> Vec<(String, Chip)> {
     if let Some((_, text)) = generator {
         out.push((text, Chip::Fg));
     } else if let Some(reason) = &fg.off_reason {
-        out.push((format!("FG off: {reason}"), Chip::Warn));
+        out.push((tr_in(lang, "FG off: {reason}").replace("{reason}", tr_in(lang, reason)), Chip::Warn));
     }
     out
 }
 
 /// The frame-rate text: frames shown and, with frame generation, those
 /// rendered (`64 fps`, `· 32 real`).
-pub fn fps_text(rendered: f64, per: u32) -> (String, Option<String>) {
+pub fn fps_text(rendered: f64, per: u32, lang: Lang) -> (String, Option<String>) {
     if per > 1 {
-        (format!("{:.0}", rendered * f64::from(per)), Some(format!("\u{b7} {rendered:.0} real")))
+        (format!("{:.0}", rendered * f64::from(per)), Some(format!("\u{b7} {}", tr_in(lang, "{n} real").replace("{n}", &format!("{rendered:.0}")))))
     } else {
         (format!("{rendered:.0}"), None)
     }
@@ -189,6 +191,7 @@ pub struct PillData {
     pub badges: Vec<(String, Chip)>,
     /// Host pipelines still being made (0: none).
     pub shaders_left: u64,
+    pub lang: Lang,
 }
 
 /// Sizes at a 1080-line picture.
@@ -240,10 +243,10 @@ pub fn paint_pill(data: &PillData, height: u32, fonts: &mut Type) -> Canvas {
     let px = |v: f32| (v * s).round() as u32;
     let [number, text, chip] =
         fonts.atlases([(Face::Bold, px(PILL_NUMBER_PX)), (Face::Body, px(PILL_TEXT_PX)), (Face::Bold, px(CHIP_PX))]);
-    let (shown, real) = fps_text(data.fps, data.per);
+    let (shown, real) = fps_text(data.fps, data.per, data.lang);
     let mut badges = data.badges.clone();
     if data.shaders_left > 0 {
-        badges.push((format!("shaders {} left", data.shaders_left), Chip::Warn));
+        badges.push((tr_in(data.lang, "shaders {n} left").replace("{n}", &data.shaders_left.to_string()), Chip::Warn));
     }
     // Widths first.
     let gap = PILL_GAP * s;
@@ -327,6 +330,8 @@ pub struct PanelData {
     pub hardware: Vec<String>,
     /// Every number of the classic panel, as label and value.
     pub details: Vec<(String, String)>,
+    /// The language of the panel's own words (the data comes translated).
+    pub lang: Lang,
 }
 
 /// Panel sizes at a 1080-line picture.
@@ -516,7 +521,7 @@ pub fn paint_panel(data: &PanelData, height: u32, fonts: &mut Type) -> Canvas {
     if !data.details.is_empty() {
         rule(&mut c, y);
         y += (1.0 + SECTION_PAD) * s;
-        c.text(head, left, baseline(head, y, HEAD_ROW * s), "Details", colour::MUTED);
+        c.text(head, left, baseline(head, y, HEAD_ROW * s), tr_in(data.lang, "Details"), colour::MUTED);
         y += HEAD_ROW * s;
         let half = (right - left - 16.0 * s) / 2.0;
         for pair in data.details.chunks(2) {
@@ -605,36 +610,39 @@ mod tests {
     fn the_badges_say_what_runs() {
         let up = dlss([310, 9, 16, 0]);
         let off = Fg { running: FgRun::Off, off_reason: None };
-        assert_eq!(badges(Some(&up), &off), [("DLSS 4".to_owned(), Chip::Plain)]);
-        assert!(badges(None, &off).is_empty());
+        assert_eq!(badges(Some(&up), &off, Lang::En), [("DLSS 4".to_owned(), Chip::Plain)]);
+        assert!(badges(None, &off, Lang::En).is_empty());
         // DLSS frame generation with the DLSS upscaler: one badge.
         let two = Fg { running: FgRun::Dlss(2, dlss([310, 9, 16, 0])), off_reason: None };
-        assert_eq!(badges(Some(&up), &two), [("DLSS 4 \u{b7} FG 2x".to_owned(), Chip::Fg)]);
+        assert_eq!(badges(Some(&up), &two, Lang::En), [("DLSS 4 \u{b7} FG 2x".to_owned(), Chip::Fg)]);
         // FSR frame generation beside DLSS: both.
         let f = Fg { running: FgRun::Fsr(fsr([3, 1, 5, 0])), off_reason: None };
         assert_eq!(
-            badges(Some(&up), &f),
+            badges(Some(&up), &f, Lang::En),
             [("DLSS 4".to_owned(), Chip::Plain), ("FSR 3 \u{b7} FG".to_owned(), Chip::Fg)]
         );
-        assert_eq!(badges(None, &f), [("FSR 3 \u{b7} FG".to_owned(), Chip::Fg)]);
+        assert_eq!(badges(None, &f, Lang::En), [("FSR 3 \u{b7} FG".to_owned(), Chip::Fg)]);
         // Asked for and not running.
         let rt = Fg { running: FgRun::Off, off_reason: Some("RT".into()) };
         assert_eq!(
-            badges(Some(&up), &rt),
+            badges(Some(&up), &rt, Lang::En),
             [("DLSS 4".to_owned(), Chip::Plain), ("FG off: RT".to_owned(), Chip::Warn)]
         );
     }
 
     #[test]
     fn the_rate_shows_frames_shown_then_rendered() {
-        assert_eq!(fps_text(32.0, 2), ("64".to_owned(), Some("\u{b7} 32 real".to_owned())));
-        assert_eq!(fps_text(32.4, 1), ("32".to_owned(), None));
+        assert_eq!(fps_text(32.0, 2, Lang::En), ("64".to_owned(), Some("\u{b7} 32 real".to_owned())));
+        assert_eq!(fps_text(32.4, 1, Lang::En), ("32".to_owned(), None));
+        assert_eq!(fps_text(32.0, 2, Lang::Fr).1.as_deref(), Some("\u{b7} 32 r\u{e9}elles"));
+        let rt = Fg { running: FgRun::Off, off_reason: Some("not started".into()) };
+        assert_eq!(badges(None, &rt, Lang::De)[0].0, "FG aus: nicht gestartet");
     }
 
     #[test]
     fn the_pill_is_small_and_grows_with_its_badges() {
         let mut fonts = Type::new(Box::new(Dots));
-        let plain = PillData { fps: 32.0, per: 1, badges: Vec::new(), shaders_left: 0 };
+        let plain = PillData { fps: 32.0, per: 1, badges: Vec::new(), shaders_left: 0, lang: Lang::En };
         let a = paint_pill(&plain, 1080, &mut fonts);
         let with = PillData { badges: vec![("DLSS 4 \u{b7} FG 2x".into(), Chip::Fg)], per: 2, ..plain.clone() };
         let b = paint_pill(&with, 1080, &mut fonts);
@@ -668,6 +676,7 @@ mod tests {
             graphs: vec![Graph { label: "FPS".into(), values: vec![1.0, 2.0], colour: colour::OK, range: None }],
             hardware: vec!["A card".into()],
             details: vec![("SUBMIT BUSY".into(), "1.0".into()); 3],
+            lang: Lang::En,
         };
         let c = paint_panel(&data, 1080, &mut fonts);
         assert_eq!(c.h as f32, panel_height(&data, 1.0));

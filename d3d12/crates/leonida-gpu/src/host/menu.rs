@@ -34,6 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 use leonida_menu::input::settings_pad::{self, PREVIOUS_PAGE};
 use leonida_menu::input::{PAD_RB, PAD_RIGHT};
+use leonida_menu::i18n::{tr, trf};
 use leonida_menu::settings::{Device, Entry, Mark, MenuView, Setting};
 
 use super::font::{colours, glyph};
@@ -534,7 +535,7 @@ impl Menu {
             let item = &ITEMS[i];
             if item.group != group {
                 group = item.group;
-                entries.push(Entry::Group(group.to_owned()));
+                entries.push(Entry::Group(tr(group).to_owned()));
             }
             if n == self.row {
                 selected = Some(entries.len());
@@ -542,35 +543,37 @@ impl Menu {
             entries.push(Entry::Setting(setting_card(item, &self.values[i], &self.started[i])));
         }
         if page == Page::Controls {
-            entries.push(Entry::Group("Keys and buttons".into()));
+            entries.push(Entry::Group(tr("Keys and buttons").to_owned()));
             for (label, help, keys) in CONTROLS {
                 entries.push(Entry::Setting(Setting {
-                    label: label.into(),
-                    help: help.into(),
+                    label: tr(label).to_owned(),
+                    help: tr(help).to_owned(),
                     values: Vec::new(),
                     chosen: None,
-                    shown: keys.into(),
+                    shown: tr(keys).to_owned(),
                     mark: Mark::Info,
                     changed: false,
                 }));
             }
         }
-        let mut lead = PAGES[self.page.min(PAGES.len() - 1)].2.to_owned();
+        let mut lead = tr(PAGES[self.page.min(PAGES.len() - 1)].2).to_owned();
         match self.waiting() {
             0 => {}
-            1 => lead.push_str(" \u{b7} 1 change waiting"),
-            n => lead.push_str(&format!(" \u{b7} {n} changes waiting")),
+            1 => lead.push_str(&format!(" \u{b7} {}", tr("1 change waiting"))),
+            n => lead.push_str(&format!(" \u{b7} {}", trf("{n} changes waiting", &[("n", &n.to_string())]))),
         }
         MenuView {
-            pages: PAGES.iter().map(|(_, name, _)| (*name).to_owned()).collect(),
+            pages: PAGES.iter().map(|(_, name, _)| tr(name).to_owned()).collect(),
             page: self.page,
             lead,
-            note: (!self.note.is_empty()).then(|| (self.note.clone(), self.note.starts_with("Saved") || self.note.starts_with("Reset"))),
+            note: (!self.note.is_empty())
+                .then(|| (tr(&self.note).to_owned(), self.note.starts_with("Saved") || self.note.starts_with("Reset"))),
             entries,
             selected,
-            buttons: BUTTONS.iter().map(|(t, k)| ((*t).to_owned(), *k)).collect(),
+            buttons: BUTTONS.iter().map(|(t, k)| (tr(t).to_owned(), *k)).collect(),
             button: self.row.checked_sub(items.len()),
             device: self.device,
+            lang: leonida_menu::i18n::current(),
         }
     }
 
@@ -922,15 +925,24 @@ impl Menu {
     }
 }
 
-/// The card of `item` set to `value` (`started`: at the start).
+/// Whether `item`'s name is translated: the Advanced page's are the
+/// renderer's switches, named as the code and the support know them.
+fn label_translated(item: &Item) -> bool {
+    item.page != Page::Advanced
+}
+
+/// The card of `item` set to `value` (`started`: at the start), in this run's language (`leonida_menu::i18n`).
 fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
     let chosen = index_of(item, value);
     Setting {
-        label: item.label.to_owned(),
-        help: item.help.to_owned(),
-        values: item.values.iter().map(|(_, name)| (*name).to_owned()).collect(),
+        label: if label_translated(item) { tr(item.label) } else { item.label }.to_owned(),
+        help: tr(item.help).to_owned(),
+        values: item.values.iter().map(|(_, name)| tr(name).to_owned()).collect(),
         chosen,
-        shown: chosen.map_or_else(|| if value.is_empty() { "Default".to_owned() } else { value.to_owned() }, |i| item.values[i].1.to_owned()),
+        shown: chosen.map_or_else(
+            || if value.is_empty() { tr("Default").to_owned() } else { value.to_owned() },
+            |i| tr(item.values[i].1).to_owned(),
+        ),
         mark: if live(item) { Mark::Live } else { Mark::Restart },
         changed: value != started,
     }
@@ -1012,12 +1024,49 @@ mod tests {
         assert_eq!((cap.mark, cap.chosen, cap.changed), (Mark::Live, Some(1), true));
         let shape = setting_card(by_var("LEONIDA_ASPECT"), "", "");
         assert_eq!((shape.mark, shape.chosen, shape.shown.as_str()), (Mark::Restart, Some(0), "16:9"));
+        assert_eq!(shape.label, tr("Window shape"), "in this run's language");
         // A value the menu does not list is shown as it is.
         let odd = setting_card(by_var("LEONIDA_RENDER_SCALE"), "0.42", "0.42");
         assert_eq!((odd.chosen, odd.shown.as_str(), odd.changed), (None, "0.42", false));
         for item in ITEMS.iter().filter(|i| i.live) {
             assert_eq!(setting_card(item, "", "").mark, Mark::Live, "{}", item.var);
         }
+    }
+
+    #[test]
+    fn every_text_of_the_menu_is_translated() {
+        use leonida_menu::i18n::known;
+        // What has letters to translate (not `2x`, `0.25`, `16:9`); the Advanced page's names are the switches'.
+        let words = |s: &str| s.chars().filter(|c| c.is_alphabetic()).count() > 1;
+        let mut texts: Vec<&str> = Vec::new();
+        for item in ITEMS {
+            if label_translated(item) {
+                texts.push(item.label);
+            }
+            texts.push(item.help);
+            texts.push(item.group);
+            texts.extend(item.values.iter().map(|(_, name)| *name));
+        }
+        for (_, name, lead) in PAGES {
+            texts.extend([name, lead]);
+        }
+        for (label, help, keys) in CONTROLS {
+            texts.extend([label, help, keys]);
+        }
+        texts.extend(BUTTONS.iter().map(|(t, _)| *t));
+        texts.extend(["Keys and buttons", "Default", "1 change waiting", "{n} changes waiting"]);
+        texts.extend([
+            "No settings file: start the game with play.ps1",
+            "Saved. Applies at the next start",
+            "Could not save the settings file",
+            "Saved. Restart play.ps1 yourself",
+            "Saved, but the restart failed",
+            "Reset. Play defaults at the next start",
+        ]);
+        // Names that stay as they are in every language.
+        const TOKENS: [&str; 4] = ["DLSS", "Series S", "Series X", "Alt+Enter"];
+        let missing: Vec<&&str> = texts.iter().filter(|t| words(t) && !TOKENS.contains(t) && !known(t)).collect();
+        assert!(missing.is_empty(), "not in leonida_menu's i18n table: {missing:?}");
     }
 
     #[test]
@@ -1051,7 +1100,7 @@ mod tests {
         let upscale = ITEMS.iter().position(|i| i.var == "LEONIDA_UPSCALE").unwrap();
         menu.values[upscale] = "stretch".into();
         assert_eq!(menu.waiting(), 1);
-        assert!(menu.view().lead.ends_with("1 change waiting"), "{}", menu.view().lead);
+        assert!(menu.view().lead.ends_with(tr("1 change waiting")), "{}", menu.view().lead);
     }
 
     #[test]

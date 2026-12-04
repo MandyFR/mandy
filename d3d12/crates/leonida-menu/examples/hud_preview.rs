@@ -45,25 +45,28 @@ fn main() {
     let height: u32 = args.next().and_then(|h| h.parse().ok()).unwrap_or(1080);
     let width = height * 16 / 9;
     let mut fonts = Type::new(Box::new(leonida_menu::gdi::GdiSmooth));
+    // `LEONIDA_LANGUAGE` as in the game.
+    let lang = leonida_menu::i18n::current();
+    let t = |s: &str| leonida_menu::i18n::tr(s).to_owned();
     let mut rgb = backdrop(width, height);
-    let pill = PillData { fps: 32.0, per: 2, badges: vec![("DLSS 4 \u{b7} FG 2x".into(), Chip::Fg)], shaders_left: 0 };
+    let pill = PillData { fps: 32.0, per: 2, badges: vec![("DLSS 4 \u{b7} FG 2x".into(), Chip::Fg)], shaders_left: 0, lang };
     let p = hud::paint_pill(&pill, height, &mut fonts);
     lay(&mut rgb, width, &p, hud::pill_origin(height));
-    let warn = PillData { fps: 28.0, per: 1, badges: vec![("DLSS 4".into(), Chip::Plain), ("FG off: RT".into(), Chip::Warn)], shaders_left: 120 };
+    let warn = PillData { fps: 28.0, per: 1, badges: vec![("DLSS 4".into(), Chip::Plain), ("FG off: RT".into(), Chip::Warn)], shaders_left: 120, lang };
     let p = hud::paint_pill(&warn, height, &mut fonts);
     lay(&mut rgb, width, &p, (hud::pill_origin(height).0, hud::pill_origin(height).1 + p.h + 10));
-    let row = |l: &str, v: &str, c| Line::Row(l.into(), vec![(v.into(), c)]);
+    let row = |l: &str, v: &str, c| Line::Row(t(l), vec![(t(v), c)]);
     let data = PanelData {
         title: "Mandy".into(),
         build: "F3 \u{b7} main 30c6830".into(),
         tiles: vec![
             Tile { value: "32.4".into(), unit: "fps".into(), label: "30.8 ms \u{b7} worst 49 ms".into(), colour: colour::OK },
-            Tile { value: "30.6".into(), unit: "ms".into(), label: "GPU busy".into(), colour: colour::TEXT },
-            Tile { value: "0.0".into(), unit: "ms".into(), label: "waits for GPU".into(), colour: colour::TEXT },
+            Tile { value: "30.6".into(), unit: "ms".into(), label: t("GPU busy"), colour: colour::TEXT },
+            Tile { value: "0.0".into(), unit: "ms".into(), label: t("waits for GPU"), colour: colour::TEXT },
         ],
         sections: vec![
             Section {
-                title: "Picture".into(),
+                title: t("Picture"),
                 lines: vec![
                     row("Console", "Series S", colour::TEXT),
                     row("Scene \u{2192} output", "1280\u{d7}720 \u{2192} 1920\u{d7}1080", colour::TEXT),
@@ -73,7 +76,7 @@ fn main() {
                 ],
             },
             Section {
-                title: "Memory".into(),
+                title: t("Memory"),
                 lines: vec![
                     row("VRAM", "11.1 / 13.1 GB", colour::WARN),
                     Line::Bar(0.85, colour::WARN),
@@ -82,7 +85,7 @@ fn main() {
                 ],
             },
             Section {
-                title: "CPU and shaders".into(),
+                title: t("CPU and shaders"),
                 lines: vec![row("CPU game \u{b7} PC", "76% \u{b7} 93%", colour::TEXT), row("Shaders", "ready", colour::OK)],
             },
         ],
@@ -101,6 +104,7 @@ fn main() {
             .iter()
             .map(|k| ((*k).into(), "1.2".into()))
             .collect(),
+        lang,
     };
     let started = std::time::Instant::now();
     let c = hud::paint_panel(&data, height, &mut fonts);
@@ -112,11 +116,11 @@ fn main() {
     let mut rgb2 = backdrop(width, height);
     let card = |label: &str, help: &str, values: &[&str], chosen: usize, mark| {
         Entry::Setting(Setting {
-            label: label.into(),
-            help: help.into(),
-            values: values.iter().map(|v| (*v).to_owned()).collect(),
+            label: t(label),
+            help: t(help),
+            values: values.iter().map(|v| t(v)).collect(),
             chosen: Some(chosen),
-            shown: values[chosen].into(),
+            shown: t(values[chosen]),
             mark,
             changed: false,
         })
@@ -125,28 +129,29 @@ fn main() {
     let view = MenuView {
         pages: ["Picture", "Lighting", "Memory", "Frame generation", "Display", "Stats panel", "Controls", "Tools", "Advanced"]
             .iter()
-            .map(|p| (*p).to_owned())
+            .map(|p| t(p))
             .collect(),
         page: 4,
-        lead: "Rows marked Live change the picture now. The others apply at the next start \u{b7} 1 change waiting".into(),
+        lead: format!("{} \u{b7} {}", t("Rows marked Live change the picture now. The others apply at the next start."), t("1 change waiting")),
         note: None,
         entries: vec![
-            Entry::Group("Window".into()),
+            Entry::Group(t("Window")),
             card("Window shape", "The game draws 16:9; wider windows get bars or a stretch", &["16:9", "21:9", "32:9", "Screen"], 0, Mark::Restart),
             card("Picture in another shape", "How the 16:9 picture fills a wider window", &["Auto", "Bars", "Stretch"], 1, Mark::Live),
             card("Fullscreen (no border)", "Alt+Enter switches while the game runs", &["Off", "On"], 0, Mark::Restart),
-            Entry::Group("Frame rate".into()),
+            Entry::Group(t("Frame rate")),
             card("Frame rate cap", "The game's own pace is 60", &["Game", "30", "60", "120", "None"], 0, Mark::Live),
             card("DLSS model", "The transformer model DLSS uses", &["Default (K)", "K transformer", "J transformer", "M transformer", "L transformer"], 0, Mark::Restart),
         ],
         selected: Some(2),
         buttons: vec![
-            ("Reset".into(), ButtonKind::Warn),
-            ("Save for next start".into(), ButtonKind::Ghost),
-            ("Save and restart now".into(), ButtonKind::Primary),
+            (t("Reset"), ButtonKind::Warn),
+            (t("Save for next start"), ButtonKind::Ghost),
+            (t("Save and restart now"), ButtonKind::Primary),
         ],
         button: None,
         device: if pad { Device::Pad } else { Device::Keyboard },
+        lang,
     };
     let started = std::time::Instant::now();
     let m = leonida_menu::settings::paint(&view, height, &mut fonts);

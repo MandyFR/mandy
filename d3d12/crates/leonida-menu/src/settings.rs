@@ -7,6 +7,7 @@
 //! pixels out: what the settings are and what the keys do is `host/menu.rs`'s.
 
 use crate::font::{Atlas, Face};
+use crate::i18n::{Lang, tr_in};
 use crate::style::{Canvas, Rect, Type, baseline, colour, fit, mix, wrap};
 
 /// When a change applies.
@@ -75,6 +76,18 @@ pub struct MenuView {
     pub buttons: Vec<(String, ButtonKind)>,
     pub button: Option<usize>,
     pub device: Device,
+    /// The language of the menu's own words (the view's texts come translated).
+    pub lang: Lang,
+}
+
+/// Where the bar along the bottom put its parts: the hints' end and the
+/// buttons' left edge (for the tests: they must not meet).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Footer {
+    pub hints_end: f32,
+    pub buttons_left: f32,
+    /// Whether the key that closes the menu is among the hints.
+    pub close_shown: bool,
 }
 
 /// Sizes at a 1000-line picture (the menu is scaled with the picture's height).
@@ -167,6 +180,15 @@ struct Fonts<'a> {
     key: &'a Atlas,
     hint: &'a Atlas,
     button: &'a Atlas,
+    lang: Lang,
+    /// The width of the Live / Restart column, by the longer of the two.
+    mark: f32,
+}
+
+impl Fonts<'_> {
+    fn tr<'s>(&self, english: &'s str) -> &'s str {
+        tr_in(self.lang, english)
+    }
 }
 
 /// The height of an entry (with the gap after it) for a main column `width` wide.
@@ -228,50 +250,94 @@ fn dpad(c: &mut Canvas, s: f32, x: f32, top: f32, right: bool) -> f32 {
     x + h
 }
 
-/// The bar of hints: keys or pad buttons, each with what it does, up to
-/// `limit` (the buttons' left edge); where it ends.
+/// A part of the bar of hints.
+enum Hint<'a> {
+    Key(&'a str),
+    Pad(&'a str),
+    Dpad(bool),
+    Label(&'a str),
+    Dim(&'a str),
+}
+
+/// The width of a hint's part.
+fn hint_width(f: &Fonts, s: f32, part: &Hint) -> f32 {
+    let h = size::KEY * s;
+    match part {
+        Hint::Key(t) => (f.key.measure(t) as f32 + 12.0 * s).max(h) + 4.0 * s,
+        Hint::Pad(t) if t.len() == 1 => h + 4.0 * s,
+        Hint::Pad(t) => f.key.measure(t) as f32 + 16.0 * s + 4.0 * s,
+        Hint::Dpad(_) => h + 4.0 * s,
+        Hint::Label(t) => f.hint.measure(t) as f32 + 1.0 * s + 14.0 * s,
+        Hint::Dim(t) => f.hint.measure(t) as f32 + 3.0 * s,
+    }
+}
+
+/// The bar of hints: keys or pad buttons, each with what it does, as many
+/// groups as fit before `limit` (the buttons' left edge); where it ends.
 #[allow(clippy::too_many_arguments)]
-fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, top: f32, h: f32, device: Device, limit: f32) -> f32 {
+fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, top: f32, h: f32, device: Device, limit: f32) -> (f32, bool) {
     let key_top = top + (h - size::KEY * s) / 2.0;
     let base = baseline(f.hint, top, h);
-    let gap = 4.0 * s;
-    let label = |c: &mut Canvas, x: f32, text: &str| c.text(f.hint, x + 5.0 * s, base, text, colour::MUTED) + 14.0 * s;
-    match device {
-        Device::Keyboard => {
-            for (keys, what) in [
-                (&["\u{2191}", "\u{2193}"][..], "Choose"),
-                (&["\u{2190}", "\u{2192}"][..], "Change"),
-                (&["Tab"][..], "Page"),
-                (&["Enter"][..], "Confirm"),
-                (&["Esc"][..], "Close"),
-            ] {
-                for k in keys {
-                    x = keycap(c, f, s, x, key_top, k) + gap;
-                }
-                x = label(c, x - gap, what);
-            }
-        }
-        Device::Pad => {
-            x = dpad(c, s, x, key_top, false);
-            x = label(c, x, "Choose \u{b7} change");
-            x = pad_button(c, f, s, x, key_top, "LB") + gap;
-            x = pad_button(c, f, s, x, key_top, "RB");
-            x = label(c, x, "Page");
-            x = pad_button(c, f, s, x, key_top, "A");
-            x = label(c, x, "Confirm");
-            x = pad_button(c, f, s, x, key_top, "B");
-            x = label(c, x, "Close");
-            // The combination that opens it, dim, where there is room.
-            let dim = colour::with_alpha(colour::MUTED, 150);
-            let need = f.hint.measure("RB + ") as f32 + size::KEY * s + f.hint.measure(" opens") as f32;
-            if x + need < limit {
-                x = c.text(f.hint, x, base, "RB + ", dim);
-                x = dpad(c, s, x, key_top, true);
-                x = c.text(f.hint, x + 3.0 * s, base, "opens", dim);
-            }
+    let groups: Vec<Vec<Hint>> = match device {
+        Device::Keyboard => vec![
+            vec![Hint::Key("\u{2191}"), Hint::Key("\u{2193}"), Hint::Label(f.tr("Choose"))],
+            vec![Hint::Key("\u{2190}"), Hint::Key("\u{2192}"), Hint::Label(f.tr("Change"))],
+            vec![Hint::Key("Tab"), Hint::Label(f.tr("Page"))],
+            vec![Hint::Key("Enter"), Hint::Label(f.tr("Confirm"))],
+            vec![Hint::Key("Esc"), Hint::Label(f.tr("Close"))],
+        ],
+        Device::Pad => vec![
+            vec![Hint::Dpad(false), Hint::Label(f.tr("Choose \u{b7} change"))],
+            vec![Hint::Pad("LB"), Hint::Pad("RB"), Hint::Label(f.tr("Page"))],
+            vec![Hint::Pad("A"), Hint::Label(f.tr("Confirm"))],
+            vec![Hint::Pad("B"), Hint::Label(f.tr("Close"))],
+            vec![Hint::Dim("RB +"), Hint::Dpad(true), Hint::Dim(f.tr("opens"))],
+        ],
+    };
+    let dim = colour::with_alpha(colour::MUTED, 150);
+    // Short of room, the groups are kept by how much they are needed (move, change, close, confirm, page, the
+    // opening combination) and shown in their order.
+    let need: [usize; 5] = match device {
+        Device::Keyboard => [0, 1, 4, 3, 2],
+        Device::Pad => [0, 3, 2, 1, 4],
+    };
+    let widths: Vec<f32> = groups.iter().map(|g| g.iter().map(|p| hint_width(f, s, p)).sum()).collect();
+    let mut kept = [false; 5];
+    let mut used = x;
+    for i in need {
+        if i < widths.len() && used + widths[i] <= limit {
+            kept[i] = true;
+            used += widths[i];
         }
     }
-    x
+    for (i, group) in groups.into_iter().enumerate() {
+        if !kept[i] {
+            continue;
+        }
+        for part in &group {
+            let end = x + hint_width(f, s, part);
+            match part {
+                Hint::Key(t) => {
+                    keycap(c, f, s, x, key_top, t);
+                }
+                Hint::Pad(t) => {
+                    pad_button(c, f, s, x, key_top, t);
+                }
+                Hint::Dpad(right) => {
+                    dpad(c, s, x, key_top, *right);
+                }
+                Hint::Label(t) => {
+                    c.text(f.hint, x + 1.0 * s, base, t, colour::MUTED);
+                }
+                Hint::Dim(t) => {
+                    c.text(f.hint, x, base, t, dim);
+                }
+            }
+            x = end;
+        }
+    }
+    let close = if device == Device::Keyboard { kept[4] } else { kept[3] };
+    (x, close)
 }
 
 /// A button; `focused` gets the violet ring.
@@ -302,6 +368,11 @@ fn button(c: &mut Canvas, f: &Fonts, s: f32, right: f32, top: f32, text: &str, k
 
 /// Paints the menu for a picture `height` lines high.
 pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
+    paint_laid_out(view, height, fonts).0
+}
+
+/// [`paint`], and where the bar along the bottom put its parts.
+pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas, Footer) {
     use size::*;
     let s = scale(height);
     let px = |v: f32| (v * s).round() as u32;
@@ -319,7 +390,12 @@ pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
         (Face::Body, px(HINT_PX)),
         (Face::Body, px(BUTTON_PX)),
     ]);
-    let f = Fonts { brand, title, lead, group, label, help, seg, seg_on, rail, key, hint, button: button_font };
+    let lang = view.lang;
+    let mark = [tr_in(lang, "Restart"), tr_in(lang, "Live")]
+        .iter()
+        .map(|t| help.measure(t) as f32 + 14.0 * s)
+        .fold(MARK * s, f32::max);
+    let f = Fonts { brand, title, lead, group, label, help, seg, seg_on, rail, key, hint, button: button_font, lang, mark };
     let (w, h) = ((WIDTH * s).round(), (HEIGHT * s).round());
     let mut c = Canvas::new(w as u32, h as u32);
     let all = Rect::new(0.0, 0.0, w, h);
@@ -334,7 +410,7 @@ pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
     // Brand and pages.
     let x = 20.0 * s;
     c.text(f.brand, x, (BAR + 40.0) * s, "Mandy", colour::TEXT);
-    c.text(f.help, x, (BAR + 58.0) * s, "Settings \u{b7} F1", colour::MUTED);
+    c.text(f.help, x, (BAR + 58.0) * s, &fit(f.help, f.tr("Settings \u{b7} F1"), rail_w - x - 8.0 * s), colour::MUTED);
     let mut y = (BAR + 82.0) * s;
     for (i, name) in view.pages.iter().enumerate() {
         let row = Rect::new(0.0, y, rail_w, (RAIL_ROW - 2.0) * s);
@@ -343,7 +419,8 @@ pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
             c.rect(row, colour::SURFACE);
             c.rect(Rect::new(0.0, row.y0, (3.0 * s).round().max(2.0), row.h()), colour::PINK);
         }
-        c.text(f.rail, x + 3.0 * s, baseline(f.rail, row.y0, row.h()), name, if on { colour::TEXT } else { colour::MUTED });
+        let name = fit(f.rail, name, rail_w - x - 12.0 * s);
+        c.text(f.rail, x + 3.0 * s, baseline(f.rail, row.y0, row.h()), &name, if on { colour::TEXT } else { colour::MUTED });
         y += RAIL_ROW * s;
     }
     // The page.
@@ -351,7 +428,7 @@ pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
     let right = w - MAIN_PAD_X * s;
     let mut y = (BAR + MAIN_PAD_TOP) * s;
     let page = view.pages.get(view.page).cloned().unwrap_or_default();
-    c.text(f.title, left, y + f.title.ascent as f32, &page, colour::TEXT);
+    c.text(f.title, left, y + f.title.ascent as f32, &fit(f.title, &page, right - left), colour::TEXT);
     y += f.title.height() as f32 + 4.0 * s;
     let lead_base = y + f.lead.ascent as f32;
     let end = c.text(f.lead, left, lead_base, &fit(f.lead, &view.lead, right - left), colour::MUTED);
@@ -365,13 +442,13 @@ pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
     let heights: Vec<f32> = view.entries.iter().map(|e| entry_height(e, &f, s, right - left)).collect();
     let (first, last) = window(&heights, view.selected, room);
     if first > 0 {
-        c.text_right(f.help, right, y - 2.0 * s, "\u{2191} more", colour::MUTED);
+        c.text_right(f.help, right, y - 2.0 * s, f.tr("\u{2191} more"), colour::MUTED);
     }
     for (i, entry) in view.entries.iter().enumerate().take(last).skip(first) {
         let eh = heights[i];
         match entry {
             Entry::Group(name) => {
-                c.text(f.group, left, y + eh - 9.0 * s, name, colour::MUTED);
+                c.text(f.group, left, y + eh - 9.0 * s, &fit(f.group, name, right - left), colour::MUTED);
             }
             Entry::Setting(setting) => {
                 let card = Rect::new(left, y, right - left, eh - ROW_GAP * s);
@@ -384,18 +461,21 @@ pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
         y += eh;
     }
     if last < view.entries.len() {
-        c.text_right(f.help, right, footer_top - 4.0 * s, "\u{2193} more", colour::MUTED);
+        c.text_right(f.help, right, footer_top - 4.0 * s, f.tr("\u{2193} more"), colour::MUTED);
     }
     // The bar along the bottom.
     c.rect(Rect::new(0.0, footer_top, w, 1.0), colour::HAIRLINE);
     let fh = h - footer_top;
     let mut bx = w - MAIN_PAD_X * s;
     let btop = footer_top + (fh - BUTTON * s) / 2.0;
+    // The buttons share at most half the bar, the keys the rest; a longer label is cut.
+    let most = (w - 2.0 * MAIN_PAD_X * s) / 2.0 / view.buttons.len().max(1) as f32 - 8.0 * s;
     for (i, (text, kind)) in view.buttons.iter().enumerate().rev() {
-        bx = button(&mut c, &f, s, bx, btop, text, *kind, view.button == Some(i)) - 8.0 * s;
+        let text = fit(f.button, text, most - 24.0 * s);
+        bx = button(&mut c, &f, s, bx, btop, &text, *kind, view.button == Some(i)) - 8.0 * s;
     }
-    hints(&mut c, &f, s, MAIN_PAD_X * s, footer_top, fh, view.device, bx - 8.0 * s);
-    c
+    let (hints_end, close_shown) = hints(&mut c, &f, s, MAIN_PAD_X * s, footer_top, fh, view.device, bx - 8.0 * s);
+    (c, Footer { hints_end, buttons_left: bx + 8.0 * s, close_shown })
 }
 
 /// A setting's card: label and help on the left; the choices and the mark on the right.
@@ -403,17 +483,19 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
     use size::*;
     let (left, right) = (card.x0 + ROW_PAD_X * s, card.x1 - ROW_PAD_X * s);
     // The mark.
-    let mark_left = right - MARK * s;
+    let mark_left = right - f.mark;
     let mid = card.y0 + card.h() / 2.0;
     let mark_base = baseline(f.help, mid - 10.0 * s, 20.0 * s);
     match setting.mark {
         Mark::Live => {
-            let w = f.help.measure("Live") as f32;
-            c.text_right(f.help, right, mark_base, "Live", colour::OK);
+            let live = f.tr("Live");
+            let w = f.help.measure(live) as f32;
+            c.text_right(f.help, right, mark_base, live, colour::OK);
             c.dot(right - w - 8.0 * s, mid, 3.0 * s, colour::OK);
         }
         Mark::Restart => {
-            c.text_right(f.help, right, mark_base, "Restart", if setting.changed { colour::WARN } else { colour::MUTED });
+            let ink = if setting.changed { colour::WARN } else { colour::MUTED };
+            c.text_right(f.help, right, mark_base, f.tr("Restart"), ink);
         }
         Mark::Info => {}
     }
@@ -522,6 +604,7 @@ mod tests {
             buttons: vec![("Save for next start".into(), ButtonKind::Ghost), ("Save and restart now".into(), ButtonKind::Primary)],
             button: None,
             device: Device::Keyboard,
+            lang: Lang::En,
         };
         let mut fonts = Type::new(Box::new(Dots));
         let c = paint(&view, 1000, &mut fonts);
@@ -536,5 +619,59 @@ mod tests {
     fn the_menu_stands_in_the_middle() {
         assert_eq!(origin(1920, 1080, (972, 842)), (474, 119));
         assert_eq!(origin(800, 600, (972, 842)), (0, 0));
+    }
+
+    #[test]
+    fn every_language_fits_the_bar_and_the_cards() {
+        use crate::i18n::{LANGS, tr_in};
+        for lang in LANGS {
+            for device in [Device::Keyboard, Device::Pad] {
+                let t = |s: &str| tr_in(lang, s).to_owned();
+                let card = |label: &str, help: &str, values: &[&str], mark| {
+                    Entry::Setting(Setting {
+                        label: t(label),
+                        help: t(help),
+                        values: values.iter().map(|v| t(v)).collect(),
+                        chosen: Some(0),
+                        shown: t(values[0]),
+                        mark,
+                        changed: true,
+                    })
+                };
+                let view = MenuView {
+                    pages: ["Picture", "Lighting", "Memory", "Frame generation", "Display", "Stats panel", "Controls", "Tools", "Advanced"]
+                        .iter()
+                        .map(|p| t(p))
+                        .collect(),
+                    page: 3,
+                    lead: t("Rows marked Live change the picture now. The others apply at the next start."),
+                    note: Some((t("Reset. Play defaults at the next start"), true)),
+                    entries: vec![
+                        Entry::Group(t("DLSS frame generation")),
+                        card("Frame gen (not with ray tr.)", "Live between 2x and 6x once it runs; turning it on needs a restart", &["Off", "2x", "3x", "4x", "5x", "6x"], Mark::Restart),
+                        card("Picture in another shape", "How the 16:9 picture fills a wider window", &["Auto", "Bars", "Stretch"], Mark::Live),
+                        card("Texture recheck (oil test)", "", &["Off", "Every 60 frames", "Every 15 frames"], Mark::Restart),
+                    ],
+                    selected: Some(1),
+                    buttons: vec![
+                        (t("Reset"), ButtonKind::Warn),
+                        (t("Save for next start"), ButtonKind::Ghost),
+                        (t("Save and restart now"), ButtonKind::Primary),
+                    ],
+                    button: None,
+                    device,
+                    lang,
+                };
+                for height in [720, 1080, 2160] {
+                    let mut fonts = Type::new(Box::new(Dots));
+                    let (c, footer) = paint_laid_out(&view, height, &mut fonts);
+                    let s = scale(height);
+                    assert!(footer.hints_end <= footer.buttons_left, "{lang:?} {device:?} {height}: {footer:?}");
+                    assert!(footer.buttons_left >= size::MAIN_PAD_X * s, "{lang:?} {height}: buttons off the menu");
+                    assert!(footer.close_shown, "{lang:?} {device:?} {height}: the key that closes it is shown");
+                    assert_eq!(c.w as f32, (size::WIDTH * s).round());
+                }
+            }
+        }
     }
 }

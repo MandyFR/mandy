@@ -12,7 +12,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, TEXTMETRICW,
 };
 
-use crate::font::{Atlas, EXTRA, Face, FontSource, Glyph};
+use crate::font::{Atlas, Face, FontSource, Glyph, extra_chars};
 
 /// GDI's error return.
 const GDI_ERROR: u32 = u32::MAX;
@@ -169,17 +169,17 @@ fn made(name: &str, weight: i32, px: u32, k: u32) -> Option<Atlas> {
         };
         let glyphs: Vec<Glyph> = (32u32..=126).map(|c| smaller(glyph(c).unwrap_or_default(), k)).collect();
         // Leonida: the characters past ASCII the font really has (not its empty box).
-        let extra = EXTRA
-            .iter()
-            .filter(|&&c| {
+        let mut extra: Vec<(char, Glyph)> = extra_chars()
+            .filter(|&c| {
                 let mut unit = [0u16; 2];
                 let text = c.encode_utf16(&mut unit);
                 let mut index = 0u16;
                 GetGlyphIndicesW(dc, text.as_ptr(), 1, &mut index, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR
                     && index != 0xFFFF
             })
-            .filter_map(|&c| glyph(c as u32).map(|g| (c, smaller(g, k))))
+            .filter_map(|c| glyph(c as u32).map(|g| (c, smaller(g, k))))
             .collect();
+        extra.sort_by_key(|(c, _)| *c);
         SelectObject(dc, old);
         DeleteObject(font);
         DeleteDC(dc);

@@ -280,8 +280,9 @@ impl Hud {
                 let data = PillData {
                     fps,
                     per: crate::fg::shown_per_frame(),
-                    badges: hud::badges(upscaler().as_ref(), &frame_generation()),
+                    badges: hud::badges(upscaler().as_ref(), &frame_generation(), leonida_menu::i18n::current()),
                     shaders_left: crate::pipeline::making(),
+                    lang: leonida_menu::i18n::current(),
                 };
                 self.painter.submit(Box::new(move |fonts| hud::layers(hud::paint_pill(&data, height, fonts), hud::scale(height))));
             }

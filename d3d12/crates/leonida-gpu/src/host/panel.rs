@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use leonida_menu::hud::{self as look, Graph, Line, PanelData, Section, Tile};
+use leonida_menu::i18n::{tr, trf};
 use leonida_menu::style::colour;
 
 use super::font::{colours, glyph};
@@ -187,10 +188,10 @@ impl History {
 fn dlss_mode_name(render: u32, output: u32) -> &'static str {
     match crate::list::dlss_mode(render, output) {
         2 if render >= output => "DLAA",
-        2 => "Quality",
-        1 => "Balanced",
-        0 => "Performance",
-        _ => "Ultra performance",
+        2 => tr("Quality"),
+        1 => tr("Balanced"),
+        0 => tr("Performance"),
+        _ => tr("Ultra performance"),
     }
 }
 
@@ -229,21 +230,21 @@ fn styled(
     let fps = 1e3 / ms.max(0.001);
     let per = crate::fg::shown_per_frame();
     let stalls = super::frametime::LAST.lock().ok().and_then(|last| *last);
-    let row = |label: &str, value: String, ink| Line::Row(label.to_owned(), vec![(value, ink)]);
+    let row = |label: &str, value: String, ink| Line::Row(tr(label).to_owned(), vec![(value, ink)]);
     let (t, m) = (colour::TEXT, colour::MUTED);
 
     let mut tiles = vec![Tile {
         value: format!("{fps:.1}"),
         unit: "fps".into(),
         label: if per > 1 {
-            format!("{:.0} shown \u{b7} worst {worst:.0} ms", fps * f64::from(per))
+            trf("{n} shown \u{b7} worst {worst} ms", &[("n", &format!("{:.0}", fps * f64::from(per))), ("worst", &format!("{worst:.0}"))])
         } else {
-            format!("{ms:.1} ms \u{b7} worst {worst:.0} ms")
+            trf("{ms} ms \u{b7} worst {worst} ms", &[("ms", &format!("{ms:.1}")), ("worst", &format!("{worst:.0}"))])
         },
         colour: look::fps_colour(fps),
     }];
-    tiles.push(Tile { value: format!("{:.1}", ms - idle), unit: "ms".into(), label: "GPU busy".into(), colour: t });
-    tiles.push(Tile { value: format!("{:.1}", c[3] / 1e3), unit: "ms".into(), label: "waits for GPU".into(), colour: t });
+    tiles.push(Tile { value: format!("{:.1}", ms - idle), unit: "ms".into(), label: tr("GPU busy").into(), colour: t });
+    tiles.push(Tile { value: format!("{:.1}", c[3] / 1e3), unit: "ms".into(), label: tr("waits for GPU").into(), colour: t });
 
     // Picture.
     let console = match crate::console::current() {
@@ -258,36 +259,36 @@ fn styled(
         None => row("Output", size([output.0, output.1]), t),
     });
     let fg = hud::frame_generation();
-    let badges = look::badges(hud::upscaler().as_ref(), &fg);
+    let badges = look::badges(hud::upscaler().as_ref(), &fg, leonida_menu::i18n::current());
     let upscaler = match upscale {
         Some((true, scene, out)) => {
             let preset = std::env::var("LEONIDA_DLSS_PRESET").ok().filter(|p| !p.trim().is_empty());
-            let preset = preset.map_or_else(|| "default model".to_owned(), |p| format!("preset {}", p.trim()));
+            let preset = preset.map_or_else(|| tr("default model").to_owned(), |p| trf("preset {p}", &[("p", p.trim())]));
             row(
                 "Upscaler",
                 format!("{} \u{b7} {} \u{b7} {preset}", facts::dlss().badge(), dlss_mode_name(scene[1], out[1])),
                 colour::PINK,
             )
         }
-        Some((false, ..)) => row("Upscaler", "stretch".into(), t),
-        None => row("Upscaler", "the game's own".into(), m),
+        Some((false, ..)) => row("Upscaler", tr("stretch").into(), t),
+        None => row("Upscaler", tr("the game's own").into(), m),
     };
     picture.push(upscaler);
     let fg_text = match &fg.running {
         look::FgRun::Dlss(per, tech) => (format!("{} {per}x", tech.badge()), colour::TEXT),
         look::FgRun::Fsr(tech) => (format!("{} 2x", tech.badge()), colour::TEXT),
         look::FgRun::Off => match &fg.off_reason {
-            Some(r) => (format!("off: {r}"), colour::WARN),
-            None => ("off".to_owned(), colour::TEXT),
+            Some(r) => (trf("off: {reason}", &[("reason", tr(r))]), colour::WARN),
+            None => (tr("off").to_owned(), colour::TEXT),
         },
     };
     let on = |var: &str| std::env::var_os(var).is_some_and(|v| v == "1");
     let rt = if on("LEONIDA_HW_RT") {
-        "hardware"
+        tr("hardware")
     } else if on("LEONIDA_BVH_BUILDER") {
-        "on"
+        tr("on")
     } else {
-        "off"
+        tr("off")
     };
     picture.push(Line::Row("Frame gen \u{b7} ray tracing".into(), vec![fg_text, (format!(" \u{b7} {rt}"), t)]));
     if !badges.is_empty() {
@@ -319,8 +320,8 @@ fn styled(
         cpu_lines.push(row("CPU game \u{b7} PC", format!("{:.0}% \u{b7} {:.0}%", ours * 100.0, all * 100.0), t));
     }
     cpu_lines.push(match crate::pipeline::making() {
-        0 => row("Shaders", "ready".into(), colour::OK),
-        n => row("Shaders", format!("{n} compiling"), colour::WARN),
+        0 => row("Shaders", tr("ready").into(), colour::OK),
+        n => row("Shaders", trf("{n} compiling", &[("n", &n.to_string())]), colour::WARN),
     });
 
     history.push([fps as f32, cpu.map_or(0.0, |c| c.0 as f32 * 100.0), gb(private) as f32, vram as f32]);
@@ -339,7 +340,7 @@ fn styled(
 
     let mut hardware = Vec::new();
     if let Some((name, threads)) = facts::processor() {
-        hardware.push(format!("{name} \u{b7} {threads} threads"));
+        hardware.push(format!("{name} \u{b7} {}", trf("{n} threads", &[("n", &threads.to_string())])));
     }
     let ram = facts::memory().map(|[total, ..]| format!("{:.0} GB RAM", gb(total)));
     let card = host.adapter_name().map(|(name, mem)| format!("{name} {:.0} GB", gb(mem)));
@@ -383,13 +384,14 @@ fn styled(
         build: format!("F3 \u{b7} {}", facts::build()),
         tiles,
         sections: vec![
-            Section { title: "Picture".into(), lines: picture },
-            Section { title: "Memory".into(), lines: memory },
-            Section { title: "CPU and shaders".into(), lines: cpu_lines },
+            Section { title: tr("Picture").into(), lines: picture },
+            Section { title: tr("Memory").into(), lines: memory },
+            Section { title: tr("CPU and shaders").into(), lines: cpu_lines },
         ],
         graphs,
         hardware,
         details,
+        lang: leonida_menu::i18n::current(),
     }
 }
 
