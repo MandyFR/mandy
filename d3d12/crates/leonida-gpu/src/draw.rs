@@ -2489,22 +2489,24 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_TEXTURE_PASSES: AtomicU64 = AtomicU64::new(0);
 
-/// Due slots a pass found with some of their memory mapped after a look found
-/// none (class 1 then), since the start (diagnostics).
+/// Due slots a pass first found with some of their memory mapped, after a
+/// look found none and before any upload (class 1's never-uploaded kind),
+/// since the start (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) static HEAP_TEXTURES_ARRIVED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_TEXTURES_FIRST_ARRIVALS: AtomicU64 = AtomicU64::new(0);
 
 /// The queue's class 1 at the last slow look ([`crate::descriptor::host::TextureQueue::census_split`]):
 /// never uploaded, uploaded whole and waiting for a re-look (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_TEXTURES_CLASS_ONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Slots held for lack of card room at that look (diagnostics).
+/// Slots still held for lack of card room at that look, by their current
+/// write (diagnostics; these overlap the class 1 split).
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_TEXTURES_HELD: AtomicU64 = AtomicU64::new(0);
 
-/// The last pass's `room` (`crate::resource::room`), 1: the card had room
-/// (diagnostics).
+/// The last pass's `room` (`crate::resource::room`), 1: the card had room;
+/// 0 before the first pass, and when it had none (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_TEXTURES_ROOM: AtomicU64 = AtomicU64::new(0);
 
@@ -4949,8 +4951,8 @@ impl State {
                     continue;
                 }
                 #[cfg(feature = "diagnostics")]
-                if host.texture_slot_waiting_for_memory(index, write) {
-                    HEAP_TEXTURES_ARRIVED.fetch_add(1, Ordering::Relaxed);
+                if host.texture_slot_waiting_for_first_memory(index, write) {
+                    HEAP_TEXTURES_FIRST_ARRIVALS.fetch_add(1, Ordering::Relaxed);
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
