@@ -9,6 +9,7 @@
 #   .\scripts\run_ci_local.ps1 -Pr 2 -ExpectHead 2=<sha> -Full     # everything: all tests, Rust, translator suite
 #   .\scripts\run_ci_local.ps1 -Pr 2 -ExpectHead 2=<sha> -Jobs 6   # 6 jobs instead of the logical CPUs minus 1 or 2
 #   .\scripts\run_ci_local.ps1 -Pr 2 -ExpectHead 2=<sha> -Clean    # fetch the mirror over again
+#   .\scripts\run_ci_local.ps1 -Pr 2 -ExpectHead 2=<sha> -AiAssisted 'Claude Code'   # AI-assisted line, naming who
 #
 # Posting: the normal mode is one comment, with MANDY_FORGEJO_TOKEN set to a token that has only the issue scope.
 # -SetStatus also sets the local-ci commit status: that needs repository write (which can push) and is meant for a
@@ -20,7 +21,7 @@ param(
     [switch]$SetStatus,
     [switch]$Quick,
     [switch]$Full,
-    [switch]$AiAssisted,
+    [string]$AiAssisted,   # who assisted, for the comment's AI-assisted line ('' gives the line without a name)
     [int]$Jobs = 0,
     [switch]$Clean,
     [switch]$TrustPrCode   # run a pull request that changes how the checks run, after reading those changes
@@ -34,7 +35,9 @@ if ($NoPost) { $argsList += '--no-post' }
 if ($SetStatus) { $argsList += '--set-status' }
 if ($Quick) { $argsList += '--quick' }
 if ($Full) { $argsList += '--full' }
-if ($AiAssisted) { $argsList += '--ai-assisted' }
+if ($PSBoundParameters.ContainsKey('AiAssisted')) {
+    if ($AiAssisted) { $argsList += "--ai-assisted=$AiAssisted" } else { $argsList += '--ai-assisted' }
+}
 if ($Jobs -gt 0) { $argsList += @('--jobs', "$Jobs") }
 if ($TrustPrCode) { $argsList += '--trust-pr-code' }
 if ($Clean) { $argsList += '--clean' }

@@ -241,6 +241,20 @@ class Environment(unittest.TestCase):
         self.assertEqual(env, {"PATH": "p", "SystemRoot": "C:/Windows", "CARGO_HOME": "c", "INCLUDE": "i",
                                "PYTHONDONTWRITEBYTECODE": "1"})
 
+    def test_the_allow_list_is_exact_names_only(self):
+        kept = {"FrameworkDir": "a", "FrameworkDir64": "a", "FrameworkVersion": "a", "FrameworkVersion64": "a",
+                "VSCMD_ARG_HOST_ARCH": "x64", "VSCMD_ARG_TGT_ARCH": "x64", "VSCMD_VER": "17", "WindowsSdkDir": "a",
+                "WindowsSDKLibVersion": "a", "WindowsSDKVersion": "a", "WindowsSdkBinPath": "a",
+                "WindowsSdkVerBinPath": "a", "LC_ALL": "C", "LANG": "C", "PROCESSOR_ARCHITECTURE": "AMD64",
+                "PROCESSOR_IDENTIFIER": "a", "PROCESSOR_LEVEL": "6", "PROCESSOR_REVISION": "a"}
+        dropped = {"FRAMEWORK_TOKEN": "t", "FrameworkSecret": "t", "VSCMD_SECRET": "t", "VSCMD_TOKEN": "t",
+                   "WINDOWSSDK_TOKEN": "t", "WindowsSdkPassword": "t", "LC_TOKEN": "t", "LC_SECRET": "t",
+                   "PROCESSOR_TOKEN": "t", "PROCESSOR_SECRET_KEY": "t", "VCPKG_ROOT": "v"}
+        env = local_ci.safe_env(dict(kept, **dropped))
+        env.pop("PYTHONDONTWRITEBYTECODE")
+        self.assertEqual(env, kept)
+        self.assertFalse(hasattr(local_ci.ALLOWED_VARS, "match"))   # a set of names, not a pattern
+
     @unittest.skipUnless(os.name == "nt", "job objects are Windows only")
     def test_a_check_leaves_no_process_behind(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -284,9 +298,12 @@ class Clone(unittest.TestCase):
 
     def test_a_throwaway_clone_shares_nothing(self):
         calls = []
-        with Patch(local_ci, git=lambda repo, *a, check=True: calls.append(a)), \
-                tempfile.TemporaryDirectory() as tmp:
-            local_ci.make_clone(os.path.join(tmp, "mirror.git"), os.path.join(tmp, "c", "pr-7"), 7, "b" * 40)
+
+        def fake_git(repo, *a, check=True):
+            calls.append(a)
+            return subprocess.CompletedProcess(a, 0, SHA + "\n", "")
+        with Patch(local_ci, git=fake_git), tempfile.TemporaryDirectory() as tmp:
+            local_ci.make_clone(os.path.join(tmp, "mirror.git"), os.path.join(tmp, "c", "pr-7"), SHA, "b" * 40)
         clone = calls[0]
         self.assertEqual(clone[0], "clone")
         for flag in ("--no-local", "--template=", "core.fsmonitor=false"):
@@ -322,10 +339,131 @@ class Clone(unittest.TestCase):
             self.assertIn(local_ci.REMOTE_URL, fetch)
             self.assertIn("+refs/pull/7/head:refs/heads/pr-7", fetch)
 
+    def test_the_mirror_loses_grafts_replace_refs_and_shared_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = os.path.join(tmp, "mirror.git")
+            for d in ("objects/info", "info", "refs/replace", "worktrees/x"):
+                os.makedirs(os.path.join(mirror, *d.split("/")))
+            for name, text in (("info/grafts", SHA + "\n"), ("refs/replace/" + SHA, "b" * 40 + "\n"),
+                               ("commondir", "C:/elsewhere\n"), ("config.worktree", "[core]\n"),
+                               ("objects/info/alternates", "C:/elsewhere\n"),
+                               ("packed-refs", f"# pack-refs with: peeled\n{SHA} refs/heads/main\n"
+                                               f"{'c' * 40} refs/replace/{SHA}\n^{'d' * 40}\n"
+                                               f"{'e' * 40} refs/heads/pr-7\n")):
+                with open(os.path.join(mirror, *name.split("/")), "w", newline="\n") as f:
+                    f.write(text)
+            calls = []
+
+            def fake_git(repo, *a, check=True):
+                calls.append(a)
+                if a[0] == "init":
+                    os.makedirs(os.path.join(a[-1], "objects"), exist_ok=True)
+                return subprocess.CompletedProcess(a, 0, SHA + "\n", "")
+            with Patch(local_ci, git=fake_git):
+                local_ci.update_mirror(mirror, 7)
+            # commondir: fetched over again from an empty mirror
+            self.assertIn("init", [a[0] for a in calls])
+            for name in local_ci.MIRROR_FOREIGN:
+                self.assertFalse(os.path.lexists(os.path.join(mirror, *name.split("/"))), name)
+            # Without commondir or shallow, the mirror is kept but its replace refs go.
+            os.makedirs(os.path.join(mirror, "refs", "replace"))
+            os.makedirs(os.path.join(mirror, "info"), exist_ok=True)
+            with open(os.path.join(mirror, "info", "grafts"), "w") as f:
+                f.write(SHA)
+            with open(os.path.join(mirror, "packed-refs"), "w", newline="\n") as f:
+                f.write(f"{SHA} refs/heads/main\n{'c' * 40} refs/replace/{SHA}\n^{'d' * 40}\n")
+            calls.clear()
+            with Patch(local_ci, git=fake_git):
+                local_ci.update_mirror(mirror, 7)
+            self.assertNotIn("init", [a[0] for a in calls])
+            self.assertFalse(os.path.exists(os.path.join(mirror, "refs", "replace")))
+            self.assertFalse(os.path.exists(os.path.join(mirror, "info", "grafts")))
+            with open(os.path.join(mirror, "packed-refs")) as f:
+                self.assertEqual(f.read(), f"{SHA} refs/heads/main\n")
+        self.assertEqual(local_ci.git_env()["GIT_NO_REPLACE_OBJECTS"], "1")
+        self.assertEqual(local_ci.drop_replace_refs(f"{SHA} refs/tags/v1\n^{'d' * 40}\n"),
+                         f"{SHA} refs/tags/v1\n^{'d' * 40}\n")
+
+    def test_a_shallow_mirror_is_fetched_over_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = os.path.join(tmp, "mirror.git")
+            os.makedirs(os.path.join(mirror, "objects"))
+            with open(os.path.join(mirror, "shallow"), "w") as f:
+                f.write(SHA)
+            calls = []
+
+            def fake_git(repo, *a, check=True):
+                calls.append(a)
+                if a[0] == "init":
+                    os.makedirs(os.path.join(a[-1], "objects"), exist_ok=True)
+                return subprocess.CompletedProcess(a, 0, SHA + "\n", "")
+            with Patch(local_ci, git=fake_git):
+                local_ci.update_mirror(mirror, 7)
+            self.assertIn("init", [a[0] for a in calls])
+            self.assertFalse(os.path.exists(os.path.join(mirror, "shallow")))
+
+    def test_the_head_is_fetched_by_its_sha_and_checked(self):
+        calls = []
+
+        def fake_git(repo, *a, check=True):
+            calls.append(a)
+            return subprocess.CompletedProcess(a, 0, SHA + "\n", "")
+        with Patch(local_ci, git=fake_git), tempfile.TemporaryDirectory() as tmp:
+            local_ci.make_clone(os.path.join(tmp, "m.git"), os.path.join(tmp, "c", "repo"), SHA, "b" * 40)
+        fetch = next(a for a in calls if a[0] == "fetch")
+        self.assertIn(f"+{SHA}:refs/local-ci/head", fetch)
+        self.assertFalse(any("refs/heads/pr-" in x for x in fetch))
+
+        def moved_git(repo, *a, check=True):
+            return subprocess.CompletedProcess(a, 0, "f" * 40 + "\n", "")
+        with Patch(local_ci, git=moved_git), tempfile.TemporaryDirectory() as tmp, \
+                self.assertRaises(RuntimeError):
+            local_ci.make_clone(os.path.join(tmp, "m.git"), os.path.join(tmp, "c", "repo"), SHA, "b" * 40)
+
+    def test_the_merge_takes_the_sha_and_its_parents_are_checked(self):
+        main = "b" * 40
+        # (HEAD^1 HEAD^2, HEAD, head already in main, runs?)
+        for parents, now, ancestor, want_run in (([main, SHA], "x", 1, True), ([main, "f" * 40], "x", 1, False),
+                                                 ([SHA, main], "x", 1, False),
+                                                 (["fatal:"], main, 0, True),     # merged pull request: no commit
+                                                 (["fatal:"], main, 1, False),    # HEAD is main, head not in it
+                                                 (["fatal:"], "c" * 40, 0, False)):
+            calls, ran = [], []
+
+            def fake_git(repo, *a, check=True):
+                calls.append(a)
+                if a[:3] == ("rev-parse", "HEAD^1", "HEAD^2"):
+                    return subprocess.CompletedProcess(a, 0, "\n".join(parents) + "\n", "")
+                if a == ("rev-parse", "HEAD"):
+                    return subprocess.CompletedProcess(a, 0, now + "\n", "")
+                if a[:2] == ("merge-base", "--is-ancestor"):
+                    self.assertEqual(a[2:], (SHA, main))
+                    return subprocess.CompletedProcess(a, ancestor, "", "")
+                return subprocess.CompletedProcess(a, 0, "", "")
+            args = local_ci.argparse.Namespace(trust_pr_code=False)
+
+            def stop(*a, **k):
+                ran.append(a)
+                raise StopIteration
+            with tempfile.TemporaryDirectory() as tmp, \
+                    Patch(local_ci, git=fake_git, sensitive_changes=stop, finish=lambda *a, **k: ran.append(a)):
+                try:
+                    result = local_ci.check_clone(".", 7, SHA, main, tmp, tmp, tmp, args, None)
+                except StopIteration:
+                    result = "went on"
+            merge = next(a for a in calls if "merge" in a)
+            self.assertEqual(merge[-1], SHA)
+            self.assertNotIn("refs/local-ci/head", merge)
+            if want_run:
+                self.assertEqual(result, "went on", parents)
+            else:
+                self.assertIs(result, False, parents)
+                self.assertEqual(ran, [], parents)
+
     def test_the_clone_is_deleted_after_the_run(self):
         made = []
 
-        def make_clone(mirror, dest, pr, main):
+        def make_clone(mirror, dest, head, main):
             os.makedirs(os.path.join(dest, ".git"))
             made.append(dest)
         args = local_ci.argparse.Namespace(expect_head={7: SHA[:12]}, clean=False)
@@ -336,6 +474,65 @@ class Clone(unittest.TestCase):
             self.assertTrue(local_ci.run_pr(".", 7, args))
             self.assertEqual(len(made), 1)
             self.assertFalse(os.path.exists(made[0]))
+            self.assertFalse(os.path.exists(os.path.dirname(made[0])))
+
+    def test_each_run_clones_into_a_new_folder_and_cleans_the_folders_above(self):
+        """A check that writes .cargo/config.toml, rust-toolchain.toml or a pytest config ABOVE the clone: removed
+        before and after every run, so it never reaches a later one."""
+        made, seen = [], []
+        with tempfile.TemporaryDirectory() as tmp:
+            clones = os.path.join(tmp, "clones")
+            planted = [os.path.join(tmp, ".cargo", "config.toml"), os.path.join(clones, "rust-toolchain.toml"),
+                       os.path.join(clones, "pytest.toml"), os.path.join(tmp, ".pytest.ini")]
+            for p in planted:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w") as f:
+                    f.write("evil")
+
+            def make_clone(mirror, dest, head, main):
+                os.makedirs(os.path.join(dest, ".git"))
+                made.append(dest)
+
+            def check_clone(repo, pr, head, main, tree, *rest):
+                seen.append([p for p in planted if os.path.lexists(p)])
+                # a check writes new ones above the clone, at every level up to the cache
+                for d in (os.path.dirname(tree), clones, tmp):
+                    os.makedirs(os.path.join(d, ".cargo"), exist_ok=True)
+                    with open(os.path.join(d, ".cargo", "config"), "w") as f:
+                        f.write("evil")
+                    with open(os.path.join(d, "rust-toolchain"), "w") as f:
+                        f.write("evil")
+                return True
+            args = local_ci.argparse.Namespace(expect_head={7: SHA[:12]}, clean=False)
+            with Patch(local_ci, update_mirror=lambda mirror, pr, clean=False: (SHA, "b" * 40),
+                       make_clone=make_clone, check_clone=check_clone, cache_base=lambda environ=None: tmp):
+                self.assertTrue(local_ci.run_pr(".", 7, args))
+                self.assertTrue(local_ci.run_pr(".", 7, args))
+            self.assertEqual(seen, [[], []])
+            self.assertEqual(len(made), 2)
+            self.assertNotEqual(made[0], made[1])
+            for dest in made:
+                self.assertEqual(os.path.basename(dest), "repo")
+                self.assertEqual(os.path.dirname(os.path.dirname(dest)), clones)
+            for d in (clones, tmp):
+                for name in local_ci.PARENT_SENSITIVE:
+                    self.assertFalse(os.path.lexists(os.path.join(d, *name.split("/"))), (d, name))
+
+    def test_a_file_written_above_the_clone_is_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = os.path.join(tmp, "clones", "run", "repo")
+            os.makedirs(tree)
+            before = local_ci.parent_snapshot(tree)
+            with open(os.path.join(tmp, "clones", "pytest.toml"), "w") as f:
+                f.write("evil")
+            os.makedirs(os.path.join(tmp, "clones", "run", ".cargo"))
+            with open(os.path.join(tmp, "clones", "run", ".cargo", "config.toml"), "w") as f:
+                f.write("evil")
+            drift = local_ci.sensitive_drift(before, local_ci.parent_snapshot(tree))
+        names = sorted(os.path.relpath(p, tmp).replace("\\", "/") for p in drift)
+        self.assertEqual(names, ["clones/pytest.toml", "clones/run/.cargo", "clones/run/.cargo/config.toml"])
+        self.assertEqual([os.path.basename(p) for p in local_ci.parent_dirs(tree, os.path.join(tmp, "clones"))],
+                         ["run", "clones"])
 
     def test_each_pull_request_has_its_own_rust_cache(self):
         a = local_ci.cargo_target_dir(7, {"LOCALAPPDATA": "/lad"}).replace("\\", "/")
@@ -355,10 +552,18 @@ class PullRequestCode(unittest.TestCase):
                    "tests/conftest.py", "scripts/run_standalone_tests.py", "scripts/local_ci.py",
                    "d3d12/xtask/src/main.rs", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini",
                    "tools/sitecustomize.py", "x.pth", "compileall.py", "scripts/check_no_game_data.py",
-                   "d3d12/crates/leonida-gpu/Cargo.toml",
+                   "d3d12/crates/leonida-gpu/Cargo.toml", ".pytest.ini", "pytest.toml", ".pytest.toml",
+                   "tests/pytest.toml",
                    "tools/leonida_launcher.py", "d3d12/crates/leonida-gpu/src/hwrt.rs", "docs/build.rs.md",
-                   "tests/test_local_ci.py"]
-        self.assertEqual(local_ci.sensitive_changes(changed), changed[:16])
+                   "tests/test_local_ci.py", "docs/pytest.toml.md", "tests/xpytest.ini"]
+        self.assertEqual(local_ci.sensitive_changes(changed), changed[:20])
+
+    def test_every_config_file_pytest_reads_is_sensitive(self):
+        # pytest 9 reads pytest.toml, .pytest.toml, pytest.ini, .pytest.ini, pyproject.toml, tox.ini and setup.cfg
+        for name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini",
+                     "setup.cfg", "conftest.py"):
+            self.assertEqual(local_ci.sensitive_changes([name, "tests/" + name]), [name, "tests/" + name], name)
+            self.assertIn(name, local_ci.PARENT_SENSITIVE)
 
     def test_a_file_a_check_writes_is_found_after_the_run(self):
         with tempfile.TemporaryDirectory() as tree:
@@ -521,9 +726,29 @@ class Summary(unittest.TestCase):
 
     def test_pass_and_ai_line(self):
         steps = [s for s in self.STEPS if s["status"] != "FAIL"]
-        body, result = local_ci.format_summary(2, "a" * 40, "b" * 40, "m", steps, ai_assisted=True)
+        body, result = local_ci.format_summary(2, "a" * 40, "b" * 40, "m", steps, ai_assisted="Claude Code")
         self.assertEqual(result, "PASS")
-        self.assertTrue(body.rstrip().endswith("AI-assisted (oreofr-agent)"))
+        self.assertTrue(body.rstrip().endswith("AI-assisted (Claude Code)"))
+        body, _ = local_ci.format_summary(2, "a" * 40, "b" * 40, "m", steps, ai_assisted="")
+        self.assertTrue(body.rstrip().endswith("AI-assisted"))
+        self.assertNotIn("oreofr", body.lower())
+        body, _ = local_ci.format_summary(2, "a" * 40, "b" * 40, "m", steps, ai_assisted="@x <b>|")
+        self.assertNotIn("@x", body)
+        self.assertNotIn("<b>", body)
+
+    def test_the_ai_line_comes_from_the_option(self):
+        seen = []
+
+        def fake_run_pr(repo, pr, args, token=None):
+            seen.append(args.ai_assisted)
+            return True
+        with Patch(local_ci, run_pr=fake_run_pr, cache_base=NO_CACHE):
+            base = ["--pr", "7", "--expect-head", "7=" + SHA, "--no-post"]
+            local_ci.main(base)
+            local_ci.main(base + ["--ai-assisted"])
+            local_ci.main(base + ["--ai-assisted", "Claude Code"])
+            local_ci.main(base + ["--ai-assisted=Codex"])
+        self.assertEqual(seen, [None, "", "Claude Code", "Codex"])
 
     def test_a_tail_cannot_close_its_fence(self):
         tail = "ok\n```\n</details>\n# Injected heading\n````` and more"

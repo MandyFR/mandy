@@ -128,20 +128,30 @@ token for the local CI. Git's stored password is never used. The script never fo
 open pull request whose head is the commit it checked, sends the token only to write, removes it from any text it
 quotes, and never edits a comment someone else wrote.
 
-It runs the pull request's code with your rights, so **read the diff first**. Hostile code could still read what your
-account can read on this PC, Git's stored credentials included, and the token wherever you keep it (a user
-environment variable is in the registry). What the script does against that: the token is taken out of its own
-environment when it starts and used only after every check has ended; each check runs in a Windows job object that is
-killed when it ends, with a short allowed list of environment variables (no token, password, proxy or game folder);
-every git call runs with hooks and `core.fsmonitor` off; Python runs isolated and writes no bytecode; and a pull
-request that changes how the checks run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py, pytest.ini,
-pyproject.toml, setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file at the top of the repository, the test
-runners, `scripts/check_no_game_data.py`, the CI script, xtask) is refused unless you add `-TrustPrCode` after
-reading those changes. Those files are compared again after the checks: if a check created or changed one, the run
-fails and nothing is posted.
+It runs the pull request's code with your rights, so **read the diff first**: that is the only real barrier. Hostile
+code can read what your account can read on this PC, Git's stored credentials included, and the token wherever you
+keep it (a user environment variable is in the registry). It can also **write** what your account can write, so that
+it lasts after the run: a Run key that starts it at the next logon, a hook in one of your checkouts' `.git/hooks`,
+`scripts/local_ci.py` itself. What the script does against that: the token is taken out of its own environment when it
+starts, used only after every check has ended and dropped right after the last comment; each check runs in a Windows
+job object that is killed when it ends, with a short allowed list of environment variables (exact names: no token,
+password, proxy or game folder); every git call runs with hooks, `core.fsmonitor` and replace refs off, and the
+mirror loses its hooks, alternates, grafts and replace refs on every run; the clone is made in a folder of its own,
+new for each run, and the head is fetched by its SHA; Python runs isolated and writes no bytecode; and a pull request
+that changes how the checks run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py, pytest.ini,
+.pytest.ini, pytest.toml, .pytest.toml, pyproject.toml, setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file
+at the top of the repository, the test runners, `scripts/check_no_game_data.py`, the CI script, xtask) is refused
+unless you add `-TrustPrCode` after reading those changes. Those files are compared again after the checks, in the
+clone and in every folder above it (`.cargo/config.toml`, `rust-toolchain.toml` and the pytest config files there): if
+a check created or changed one, the run fails and nothing is posted. The ones above the clone, up to
+`%LOCALAPPDATA%\mandy-ci`, are also deleted before and after each run.
 
-Before opening or updating a pull request on git.leonida.now, run `scripts/run_ci_local.ps1` on it: it posts a
-comment on the head. Do not ask for a merge while it is red. Whoever merges a pull request runs the local CI
+Limits only a separate Windows account for the CI would close: the token stays in the script's memory until the last
+comment is posted and, as a user variable, in the registry, where the checks can read it; and a process a check starts
+through WMI or a scheduled task is not its child, so it escapes the job object and can outlive the check.
+
+After opening (or updating) a pull request on git.leonida.now, run `scripts/run_ci_local.ps1` on it (it needs the
+pull request's number): it posts a comment on the head. Do not ask for a merge while it is red. Whoever merges a pull request runs the local CI
 themselves on its current head merged into current `main` (`run_ci_local.ps1 -Pr <N> -ExpectHead <N>=<full head
 sha>`) right before merging, and merges only if that run passes; a contributor's posted run is useful information
 but never replaces it.

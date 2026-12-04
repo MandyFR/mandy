@@ -4,13 +4,16 @@ The project's Forgejo has no runners yet, so a contributor runs the checks the G
 (.github/workflows/ci.yml, no-game-data.yml, d3d12.yml) on their own machine and posts a short summary:
 
     python -I scripts/local_ci.py --pr 2 --expect-head 2=<head sha, 12+ hex> [--no-post] [--quick] [--full]
+                                  [--ai-assisted "<who>"]
 
 (scripts/run_ci_local.ps1 is the same from PowerShell.) --expect-head is required for every pull request: the head
 you read is the head that runs, nothing else. The script keeps a bare mirror of the project under
-%LOCALAPPDATA%\\mandy-ci (fetched from the project's URL; your checkout is never touched), makes a throwaway clone of it
-for each pull request (git clone --no-local: no object or config is shared), merges the head into main there, runs
-the checks and deletes the clone. Every git call runs with hooks off (core.hooksPath set to a new empty folder) and
-core.fsmonitor=false. Full logs stay in %TEMP%\\mandy-ci\\<pr>-<sha>\\; the comment carries the result per step, the
+%LOCALAPPDATA%\\mandy-ci (fetched from the project's URL; your checkout is never touched; hooks, alternates, grafts,
+replace refs and the like are deleted from it on every run), makes a throwaway clone of it for each pull request in a
+folder made fresh for that run (<cache>\\clones\\<run id>\\repo; git clone --no-local: no object or config is shared),
+fetches the verified head there by its SHA, merges it into main, checks the merge's parents, runs the checks and
+deletes the clone. Every git call runs with hooks off (core.hooksPath set to a new empty folder), core.fsmonitor=false
+and replace refs off. Full logs stay in %TEMP%\\mandy-ci\\<pr>-<sha>\\; the comment carries the result per step, the
 SHAs, the machine, and for a failing step its last lines after a scrub that removes absolute paths and the user name.
 
 Posting: by default one comment, with MANDY_FORGEJO_TOKEN, a token with only the *issue* scope (read and write; *user*
@@ -21,16 +24,24 @@ taken out of this process's environment at start, so no check ever sees it, and 
 ended; it goes to that host's API over HTTPS in an Authorization header, never in a URL, a log or a file, never
 follows a redirect, and is removed from any text the comment quotes.
 
-The checks run the pull request's own code (its scripts, tests, build.rs files) with your user's rights. Hostile
-code could still read what this account can read, the token included wherever it is stored (the registry, a file):
-read the diff before running it. Each check runs in a Windows job object (a process group elsewhere) that is killed
-when the check ends, gets only a short allowed list of environment variables (no token, password, proxy or game
-folder), Python runs isolated (-I) and writes no bytecode, each pull request gets its own Rust build cache, and a
-pull request that changes how the checks run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py,
-pytest.ini, pyproject.toml, setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file at the top of the
+The checks run the pull request's own code (its scripts, tests, build.rs files) with your user's rights: reading the
+diff before running it is the only real barrier. Hostile code can read what this account can read, Git's stored
+credentials and the token included wherever they are stored (the registry, a file), and it can WRITE what this account
+can write, so that it lasts: a Run key, a hook in one of your checkouts' .git/hooks, this script itself. Each check
+runs in a Windows job object (a process group elsewhere) that is killed when the check ends, gets only a short allowed
+list of environment variables (exact names: no token, password, proxy or game folder), Python runs isolated (-I) and
+writes no bytecode, each pull request gets its own Rust build cache, and a pull request that changes how the checks
+run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py, pytest.ini, .pytest.ini, pytest.toml,
+.pytest.toml, pyproject.toml, setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file at the top of the
 repository, the test runners, scripts/check_no_game_data.py, this script, xtask) is refused unless --trust-pr-code is
-given. Such files are compared again after the checks: one a check created or changed fails the run and nothing is
-posted.
+given. Such files are compared again after the checks, in the clone and in every folder above it (.cargo/config,
+rust-toolchain and the pytest config files there): one a check created or changed fails the run and nothing is
+posted. Those above the clone, up to %LOCALAPPDATA%\\mandy-ci, are also deleted before and after each run.
+
+Remaining limits, which only a separate Windows account for the CI would close: the token stays in this process's
+memory until the last comment is posted (the variable is dropped right after, but Python cannot wipe a string) and,
+when it is a user variable, in the registry, where the checks can read it; and a process a check starts through WMI
+(Win32_Process.Create) or a scheduled task is not its child, so it escapes the job object and can outlive the check.
 
 It never starts the game, and refuses the Rust steps while leonida.exe or gta6rt.exe runs.
 """
@@ -131,28 +142,38 @@ def head_matches(head, expected):
 
 
 # The only variables the pull request's code gets: what Windows, Python, Rust and the C++ tools need to run. No
-# token, password, proxy, Git configuration or game folder (an allow list: a new secret name is never let through).
-ALLOWED_VARS = re.compile(r"^(PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|"
-                          r"HOMEDRIVE|HOMEPATH|USERNAME|USER|LOCALAPPDATA|APPDATA|PROGRAMDATA|ALLUSERSPROFILE|"
-                          r"PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432|COMMONPROGRAMFILES|COMMONPROGRAMFILES\(X86\)|"
-                          r"COMMONPROGRAMW6432|NUMBER_OF_PROCESSORS|PROCESSOR_\w+|OS|LANG|LC_\w+|TERM|"
-                          r"CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN|INCLUDE|LIB|LIBPATH|EXTERNAL_INCLUDE|"
-                          r"VCINSTALLDIR|VCTOOLSINSTALLDIR|VCTOOLSVERSION|VCTOOLSREDISTDIR|VSINSTALLDIR|VSCMD_\w+|"
-                          r"VISUALSTUDIOVERSION|WINDOWSSDK\w*|WINDOWSLIBPATH|UCRTVERSION|UNIVERSALCRTSDKDIR|"
-                          r"DEVENVDIR|PLATFORM|FRAMEWORK\w*|PYTHONIOENCODING|PYTHONUTF8)$", re.I)
+# token, password, proxy, Git configuration or game folder (an allow list of exact names, no pattern: a new secret
+# name is never let through). The MSVC and Windows SDK names are the ones VsDevCmd.bat -arch=amd64 of Visual Studio
+# 2022 Build Tools adds (measured on Windows 11, December 2026), VCPKG_ROOT left out.
+ALLOWED_VARS = frozenset(name.upper() for name in (
+    "PATH", "PATHEXT", "SystemRoot", "SystemDrive", "windir", "ComSpec", "TEMP", "TMP", "TMPDIR", "HOME",
+    "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USER", "LOCALAPPDATA", "APPDATA", "ProgramData",
+    "ALLUSERSPROFILE", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
+    "CommonProgramFiles(x86)", "CommonProgramW6432", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_ARCHITEW6432", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "OS", "LANG", "LC_ALL",
+    "LC_CTYPE", "TERM", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+    # MSVC and the Windows SDK (Developer PowerShell / VsDevCmd.bat)
+    "INCLUDE", "LIB", "LIBPATH", "EXTERNAL_INCLUDE", "CommandPromptType", "DevEnvDir", "ExtensionSdkDir",
+    "Framework40Version", "FrameworkDir", "FrameworkDir64", "FrameworkVersion", "FrameworkVersion64", "Platform",
+    "UCRTVersion", "UniversalCRTSdkDir", "VCIDEInstallDir", "VCINSTALLDIR", "VCToolsInstallDir", "VCToolsRedistDir",
+    "VCToolsVersion", "VisualStudioVersion", "VS170COMNTOOLS", "VSCMD_ARG_app_plat", "VSCMD_ARG_HOST_ARCH",
+    "VSCMD_ARG_TGT_ARCH", "VSCMD_VER", "VSINSTALLDIR", "WindowsLibPath", "WindowsSdkBinPath", "WindowsSdkDir",
+    "WindowsSDKLibVersion", "WindowsSdkVerBinPath", "WindowsSDKVersion",
+    "PYTHONIOENCODING", "PYTHONUTF8"))
 
 
 def safe_env(environ=None):
     """The environment the checks run in: the allowed variables of this one, Python without bytecode files."""
     environ = os.environ if environ is None else environ
-    env = {k: v for k, v in environ.items() if ALLOWED_VARS.match(k)}
+    env = {k: v for k, v in environ.items() if k.upper() in ALLOWED_VARS}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
 # Files that change how the checks themselves run: a pull request touching one is run only with --trust-pr-code.
 SENSITIVE = re.compile(r"(^|/)build\.rs$|(^|/)Cargo\.toml$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/|"
-                       r"(^|/)conftest\.py$|(^|/)pytest\.ini$|(^|/)pyproject\.toml$|(^|/)setup\.cfg$|(^|/)tox\.ini$|"
+                       r"(^|/)conftest\.py$|(^|/)\.?pytest\.(ini|toml)$|(^|/)pyproject\.toml$|(^|/)setup\.cfg$|"
+                       r"(^|/)tox\.ini$|"
                        r"(^|/)(site|user)customize\.py$|\.pth$|^[^/]+\.py$|^scripts/run_standalone_tests\.py$|"
                        r"^scripts/run_semantic_tests\.py$|^scripts/check_no_game_data\.py$|^scripts/local_ci\.py$|"
                        r"^scripts/run_ci_local\.ps1$|^d3d12/xtask/", re.I)
@@ -204,6 +225,64 @@ def sensitive_snapshot(tree):
 def sensitive_drift(before, after):
     """The sensitive paths a check created, changed or removed (sorted)."""
     return sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+
+
+# Files cargo and pytest also read from the folders ABOVE the clone (cargo: every parent's .cargo/config[.toml] and
+# rust-toolchain[.toml]; pytest: the first config file up from the tests' common folder, and conftest.py files). A
+# check could write one there, outside the clone, and it would last into later runs.
+PARENT_SENSITIVE = (".cargo/config.toml", ".cargo/config", ".cargo", "rust-toolchain.toml", "rust-toolchain",
+                    "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini",
+                    "setup.cfg", "conftest.py")
+
+
+def parent_dirs(tree, stop=None):
+    """The folders above `tree`, nearest first, up to `stop` included (to the drive root without one)."""
+    out = []
+    here = os.path.abspath(tree)
+    stop = os.path.normcase(os.path.abspath(stop)) if stop else None
+    while True:
+        up = os.path.dirname(here)
+        if up == here:
+            return out
+        out.append(up)
+        if stop and os.path.normcase(up) == stop:
+            return out
+        here = up
+
+
+def parent_snapshot(tree):
+    """{path: sha256 | "dir" | "link"} of the PARENT_SENSITIVE entries in every folder above `tree`."""
+    import hashlib
+    found = {}
+    for folder in parent_dirs(tree):
+        for name in PARENT_SENSITIVE:
+            p = os.path.join(folder, *name.split("/"))
+            if not os.path.lexists(p):
+                continue
+            if os.path.islink(p) or (hasattr(os.path, "isjunction") and os.path.isjunction(p)):
+                found[p] = "link"
+            elif os.path.isdir(p):
+                found[p] = "dir"
+            else:
+                try:
+                    with open(p, "rb") as f:
+                        found[p] = hashlib.sha256(f.read()).hexdigest()
+                except OSError:
+                    found[p] = "unreadable"
+    return found
+
+
+def clean_parents(tree, stop):
+    """Delete the PARENT_SENSITIVE entries in the folders above `tree` up to `stop` (the CI's own folders: nothing
+    of the user's is there). Returns what was deleted."""
+    removed = []
+    for folder in parent_dirs(tree, stop):
+        for name in PARENT_SENSITIVE:
+            p = os.path.join(folder, *name.split("/"))
+            if os.path.lexists(p):
+                remove_tree(p)
+                removed.append(p)
+    return removed
 
 
 def post_problem(pull, head_sha):
@@ -453,7 +532,16 @@ def cell(text):
         .replace("@", "&#64;").replace("`", "&#96;")
 
 
-def format_summary(pr, head_sha, main_sha, machine, steps, ai_assisted=False):
+def ai_line(ai_assisted):
+    """The comment's last line: None (no --ai-assisted) gives none, "" gives "AI-assisted", a name (who or what
+    assisted, from --ai-assisted) gives "AI-assisted (<name>)" with the name made safe for Markdown."""
+    if ai_assisted is None or ai_assisted is False:
+        return None
+    who = cell(ai_assisted) if isinstance(ai_assisted, str) else ""
+    return f"AI-assisted ({who})" if who else "AI-assisted"
+
+
+def format_summary(pr, head_sha, main_sha, machine, steps, ai_assisted=None):
     """The comment: overall result, one row per step, then the scrubbed tail of each failing step."""
     failed = [s for s in steps if s["status"] == "FAIL"]
     result = "FAIL" if failed else "PASS"
@@ -473,8 +561,9 @@ def format_summary(pr, head_sha, main_sha, machine, steps, ai_assisted=False):
                     "", "</details>"]
     out += ["", "Run with `scripts/run_ci_local.ps1` while the Forgejo has no runners; full logs stay on the machine "
                 "that ran it."]
-    if ai_assisted:
-        out += ["", "AI-assisted (oreofr-agent)"]
+    line = ai_line(ai_assisted)
+    if line:
+        out += ["", line]
     return "\n".join(out) + "\n", result
 
 
@@ -487,7 +576,8 @@ GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "credential.helper=")
 
 
 def git_env():
-    return dict(safe_env(), GIT_TERMINAL_PROMPT="0")
+    # GIT_NO_REPLACE_OBJECTS: a refs/replace/ ref (in the mirror or a clone) never swaps the commits that are checked.
+    return dict(safe_env(), GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
 
 
 def git(repo, *args, check=True):
@@ -757,22 +847,56 @@ def remove_tree(path):
         os.remove(path)
 
 
+# What git reads in a repository besides its objects and refs, and a pull request's code could have written in the
+# mirror on an earlier run: deleted on every run. A mirror with `shallow` or `commondir` is fetched over again.
+MIRROR_FOREIGN = ("hooks", "info/attributes", "info/grafts", "objects/info/alternates",
+                  "objects/info/http-alternates", "commondir", "shallow", "refs/replace", "config.worktree",
+                  "worktrees")
+MIRROR_REFETCH = ("shallow", "commondir")
+
+
+def drop_replace_refs(packed_refs):
+    """packed-refs text without its refs/replace/ entries (and their peeled ^ lines)."""
+    out, dropped = [], False
+    for line in packed_refs.splitlines(keepends=True):
+        if line.startswith("^"):
+            if not dropped:
+                out.append(line)
+            continue
+        dropped = " refs/replace/" in line
+        if not dropped:
+            out.append(line)
+    return "".join(out)
+
+
+def clean_mirror(mirror):
+    """Write the mirror's config again and delete MIRROR_FOREIGN, so nothing a pull request's code wrote there
+    earlier is read."""
+    with open(os.path.join(mirror, "config"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(MIRROR_CONFIG)
+    for name in MIRROR_FOREIGN:
+        remove_tree(os.path.join(mirror, *name.split("/")))
+    packed = os.path.join(mirror, "packed-refs")
+    if os.path.isfile(packed):
+        with open(packed, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            text = f.read()
+        kept = drop_replace_refs(text)
+        if kept != text:
+            with open(packed, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                f.write(kept)
+
+
 def update_mirror(mirror, pr, clean=False):
     """The bare mirror with main and the pull request's head fetched from the project's URL. Its config is written
-    again and its hooks removed on every run, so nothing a pull request's code wrote there earlier is kept."""
-    if clean:
+    again and what git would read besides objects and refs (hooks, alternates, grafts, replace refs...) removed on
+    every run, so nothing a pull request's code wrote there earlier is kept."""
+    if clean or any(os.path.lexists(os.path.join(mirror, n)) for n in MIRROR_REFETCH):
         remove_tree(mirror)
     if not os.path.isdir(os.path.join(mirror, "objects")):
         remove_tree(mirror)
         os.makedirs(os.path.dirname(mirror), exist_ok=True)
         git(os.path.dirname(mirror), "init", "-q", "--bare", "--template=", mirror)
-    with open(os.path.join(mirror, "config"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(MIRROR_CONFIG)
-    remove_tree(os.path.join(mirror, "hooks"))
-    for name in ("info/attributes", "objects/info/alternates", "objects/info/http-alternates"):
-        p = os.path.join(mirror, *name.split("/"))
-        if os.path.lexists(p):
-            os.remove(p)
+    clean_mirror(mirror)
     git(mirror, "fetch", "-q", "--no-tags", "--no-write-fetch-head", REMOTE_URL,
         "+refs/heads/main:refs/heads/main", f"+refs/pull/{pr}/head:refs/heads/pr-{pr}")
     head = git(mirror, "rev-parse", f"refs/heads/pr-{pr}").stdout.strip()
@@ -780,16 +904,31 @@ def update_mirror(mirror, pr, clean=False):
     return head, main
 
 
-def make_clone(mirror, dest, pr, main):
+def make_clone(mirror, dest, head, main):
     """A throwaway clone of the mirror at `main` (git clone --no-local: its own objects and config, nothing shared
-    with the mirror or the user's checkout), with the pull request's head fetched as refs/local-ci/head."""
+    with the mirror or the user's checkout), with the verified head fetched BY ITS SHA as refs/local-ci/head (a ref
+    name could have moved in the mirror since it was read). Raises RuntimeError if what was fetched is not it."""
     remove_tree(dest)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     git(os.path.dirname(dest), "clone", "-q", "--no-local", "--no-checkout", "--template=", "--single-branch",
         "--branch", "main", "--config", "core.fsmonitor=false", "--config", "core.hooksPath=" + os.devnull,
         mirror, dest)
-    git(dest, "fetch", "-q", "--no-tags", "origin", f"+refs/heads/pr-{pr}:refs/local-ci/head")
+    git(dest, "fetch", "-q", "--no-tags", "origin", f"+{head}:refs/local-ci/head")
+    got = git(dest, "rev-parse", "--verify", "refs/local-ci/head^{commit}").stdout.strip()
+    if got != head:
+        raise RuntimeError(f"the clone fetched {got} for the head {head}")
     git(dest, "checkout", "-q", "--force", "--detach", main)
+
+
+def merge_parents_ok(tree, head, main):
+    """Whether the merge commit at HEAD has `main` as first parent and the checked head as second: the code that
+    runs is the head that was verified, merged into the main that was read. A head main already contains (a merged
+    pull request) makes no merge commit: HEAD must then be that main."""
+    parents = git(tree, "rev-parse", "HEAD^1", "HEAD^2", check=False).stdout.split()
+    if parents == [main, head]:
+        return True
+    return (git(tree, "rev-parse", "HEAD", check=False).stdout.strip() == main
+            and git(tree, "merge-base", "--is-ancestor", head, main, check=False).returncode == 0)
 
 
 def prune_targets(root):
@@ -815,12 +954,20 @@ def run_pr(repo, pr, args, token=None):
         return False
     logs = os.path.join(base, f"{pr}-{head[:9]}")
     os.makedirs(logs, exist_ok=True)
-    tree = os.path.join(cache_base(), "clones", f"pr-{pr}-{head[:9]}")
+    # Each run clones into a folder of its own made fresh here (<cache>/clones/<run id>/repo), and the files cargo
+    # and pytest would read from a folder above the clone are deleted up to <cache> before the run and after it.
+    clones = os.path.join(cache_base(), "clones")
+    os.makedirs(clones, exist_ok=True)
+    run_dir = tempfile.mkdtemp(prefix=f"pr-{pr}-{head[:9]}-", dir=clones)
+    tree = os.path.join(run_dir, "repo")
+    for p in clean_parents(tree, cache_base()):
+        print(f"  removed {scrub(p)} (left above the clones by an earlier run)", flush=True)
     try:
-        make_clone(mirror_dir(), tree, pr, main)
+        make_clone(mirror_dir(), tree, head, main)
         return check_clone(repo, pr, head, main, tree, logs, base, args, token)
     finally:
-        remove_tree(tree)
+        remove_tree(run_dir)
+        clean_parents(tree, cache_base())
 
 
 SENSITIVE_STEP = "Sensitive files unchanged by the checks"
@@ -829,13 +976,17 @@ SENSITIVE_STEP = "Sensitive files unchanged by the checks"
 def check_clone(repo, pr, head, main, tree, logs, base, args, token):
     run = Run(tree, logs, (tree, base, repo, cache_base(), os.path.expanduser("~")))
     merged = git(tree, "-c", "user.name=local-ci", "-c", "user.email=local-ci@invalid", "merge", "--no-ff",
-                 "--no-edit", "refs/local-ci/head", check=False)
+                 "--no-edit", head, check=False)
     if merged.returncode:
         conflicts = git(tree, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
         run.steps.append({"name": "Merge into main", "status": "FAIL", "seconds": 0,
                           "detail": f"conflict in {len(conflicts)} file(s)",
                           "tail": scrub("\n".join(conflicts[:TAIL_LINES]), extra_paths=run.extra)})
         return finish(pr, head, main, run, args, token)
+    if not merge_parents_ok(tree, head, main):
+        print(f"  #{pr}: the merge's parents are not main {main[:12]} and the head {head[:12]}. Nothing run, "
+              "nothing posted.", flush=True)
+        return False
     run.note("Merge into main", "PASS", "clean")
     changed = git(tree, "diff", "--name-only", main, "HEAD").stdout.split()
     print("  runs this pull request's code with your rights (no token or game folder in its environment): "
@@ -847,6 +998,7 @@ def check_clone(repo, pr, head, main, tree, logs, base, args, token):
         return False
     tracked = git(tree, "ls-files").stdout.splitlines()
     before = sensitive_snapshot(tree)
+    parents_before = parent_snapshot(tree)
 
     # no-game-data.yml
     bad = [p for p in tracked if BINARY_EXT.search(p)]
@@ -956,8 +1108,10 @@ def check_clone(repo, pr, head, main, tree, logs, base, args, token):
         t.join()
     run.steps += py.steps + rs.steps
     # Every check has ended and every process it started is gone (each ran in its own job). A check could still have
-    # written a file that changes how checks run (conftest.py, .cargo/config.toml...): compare them again.
+    # written a file that changes how checks run (conftest.py, .cargo/config.toml...), in the clone or in a folder
+    # above it: compare them again.
     drift = sensitive_drift(before, sensitive_snapshot(tree))
+    drift += [scrub(p, extra_paths=run.extra) for p in sensitive_drift(parents_before, parent_snapshot(tree))]
     if drift:
         run.note(SENSITIVE_STEP, "FAIL", f"{len(drift)} created or changed during the run: not posted",
                  tail=scrub("\n".join(drift[:TAIL_LINES]), extra_paths=run.extra))
@@ -978,6 +1132,7 @@ def finish(pr, head, main, run, args, token=None):
     elif not args.no_post:
         status = status_payload(result, run.steps) if args.set_status else None
         url = post(pr, head, body, token, status)
+        token = None   # this frame's reference goes now; main() drops the last one after the last pull request
         print(f"  posted: {url}" if url else f"  not posted: post {path} on the pull request by hand", flush=True)
     return result == "PASS"
 
@@ -1072,7 +1227,9 @@ def main(argv=None):
                         "related to the changed files (default for launcher, Setup, scripts or docs pull requests)")
     parser.add_argument("--full", action="store_true", help="everything: all tests, the Rust steps and the "
                         "translator suite")
-    parser.add_argument("--ai-assisted", action="store_true", help="end the comment with an AI-assisted line")
+    parser.add_argument("--ai-assisted", nargs="?", const="", default=None, metavar="WHO",
+                        help="end the comment with an AI-assisted line, naming WHO assisted when given (for example "
+                        "--ai-assisted \"Claude Code\")")
     parser.add_argument("--jobs", type=int, default=None, help="jobs to use instead of this PC's logical CPUs "
                         "minus one or two")
     parser.add_argument("--clean", action="store_true", help="fetch the mirror over again")
@@ -1095,8 +1252,13 @@ def main(argv=None):
         remove_tree(old_tree)
         git(repo, "worktree", "prune", check=False)
     ok = True
-    for pr in args.pr:
-        ok = run_pr(repo, pr, args, token=token) and ok
+    try:
+        for pr in args.pr:
+            ok = run_pr(repo, pr, args, token=token) and ok
+    finally:
+        # The last reference this script holds goes right after the last post(). Python cannot wipe a string's
+        # memory, and a user variable stays in the registry: see the remaining limits in the docstring.
+        del token
     return 0 if ok else 1
 
 
