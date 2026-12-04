@@ -28,10 +28,20 @@ def stamp(seconds):
     return (START + dt.timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
 
 
+def crash_entry(t, text):
+    """A crashes.log entry in the runtime's format: the unix time and process, then what it said."""
+    return f"unix time {int((START + dt.timedelta(seconds=t)).timestamp())}, process 4242\n{text}\n"
+
+
 def frame_line(t, fps, draws, making=0, dropped=0):
     return (f"{stamp(t)}  INFO leonida_gpu::host: {fps:.1f} fps, {1000.0 / fps:.1f} ms/frame (1.0 preparing: copies 0.1 ms "
             f"0.1 MB, textures 0.1 ms 0.1 MB; 5.0 on the GPU; 0.0 copying back 0.0 MB), {draws} draws/frame, dropped "
             f"{dropped} without a host pipeline ({making} being made) and 0 indirect, of both per frame: none")
+
+
+def gate_line(t, text):
+    """A line the gate driver mod writes (mods/gate_driver, docs/lua-modding.md)."""
+    return f'{stamp(t)}  INFO lua: {text} mod_name="Gate driver"'
 
 
 class Fake:
@@ -150,6 +160,24 @@ class Verdicts(unittest.TestCase):
         self.assertEqual((s["crash"]["kind"], s["crash"]["count"]), ("fault", 1))
         self.assertIn("fault_after_stop", s["verdict"]["warnings"])
 
+    def test_a_crash_log_entry_written_during_the_run_still_fails(self):
+        f = passing()
+        self.addCleanup(shutil.rmtree, f.dir)
+        f.crashes.append(crash_entry(200, "Leonida: host GPU failure: the card was removed"))
+        s = f.summarize()
+        self.assertEqual(s["verdict"]["result"], "FAIL")
+        self.assertIn("device_lost", s["verdict"]["reasons"])
+        self.assertEqual(s["crash"]["kind"], "device_lost")
+
+    def test_a_real_device_loss_after_the_stop_still_fails(self):
+        # docs/game_gate.md: a crash after the stop is a warning, except a device loss or a panic.
+        f = passing()
+        self.addCleanup(shutil.rmtree, f.dir)
+        f.crashes.append(crash_entry(391, "Leonida: host GPU failure: the card was removed"))
+        s = f.summarize()
+        self.assertEqual(s["verdict"]["result"], "FAIL")
+        self.assertIn("device_lost", s["verdict"]["reasons"])
+
     def test_an_out_of_memory_list_close_counts_as_a_lost_device(self):
         f = passing()
         f.log.append(f"{stamp(200)}  ERROR leonida_gpu::host: a host command list did not close (0x8007000E): "
@@ -174,6 +202,68 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(s["verdict"]["result"], "ERROR")
         self.assertIn("world_not_reached", s["verdict"]["reasons"])
         self.assertIsNone(s["times"]["world_at_s"])
+
+    def test_the_drivers_control_is_the_world(self):
+        # The driver pressed through the menu into the opening scene; only its GATE CONTROL line is gameplay.
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.log.append(gate_line(2, "GATE loaded mode=roam"))
+        f.frames(10, 70, 60.0, 13)
+        f.frames(70, 70 + 330, 50.0, 4800)
+        f.log.append(gate_line(70, "GATE CONTROL t=70.0 frame=1 moved=7.7 mode=roam"))
+        f.clean_stop(400)
+        s = f.summarize()
+        self.assertEqual(s["times"]["world_source"], "gate_control")
+        self.assertAlmostEqual(s["times"]["world_at_s"], 70.0, places=3)
+        self.assertAlmostEqual(s["times"]["menu_s"], 70.0, places=3)
+        self.assertEqual(s["fps"]["basis"], "world+60s")
+        self.assertEqual(s["verdict"]["result"], "PASS", s["verdict"])
+
+    def test_a_menu_or_opening_scene_is_not_the_world(self):
+        # Thousands of draws a frame with no GATE CONTROL: the opening scene, not control. The draw threshold is
+        # the menu's end (times.menu_s) and the fps basis says menu, never world.
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.log.append(gate_line(2, "GATE loaded mode=roam"))
+        f.frames(10, 70, 60.0, 13)
+        f.frames(70, 400, 30.0, 4800)
+        f.event(400, "stop_requested", reason="timeout")
+        f.event(401, "game_exited", exit_code=0)
+        s = f.summarize()
+        self.assertEqual(s["times"]["world_source"], "draws")
+        self.assertIsNone(s["times"]["world_at_s"])
+        self.assertAlmostEqual(s["times"]["menu_s"], 70.0, places=3)
+        self.assertEqual(s["fps"]["basis"], "menu+60s")
+        self.assertEqual(s["fps"]["source"], "presents")
+        self.assertEqual(s["verdict"]["result"], "ERROR")
+        self.assertIn("world_not_reached", s["verdict"]["reasons"])
+        st = game_gate.state(game_gate.Run(f.dir))
+        self.assertIsNone(st["world_at_s"])
+        self.assertAlmostEqual(st["menu_at_s"], 70.0, places=3)
+
+    def test_no_control_and_no_3d_frame_is_no_world(self):
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.log.append(gate_line(2, "GATE loaded mode=idle"))
+        f.frames(10, 400, 60.0, 13)
+        f.event(400, "stop_requested", reason="timeout")
+        f.event(401, "game_exited", exit_code=0)
+        s = f.summarize()
+        self.assertIsNone(s["times"]["world_source"])
+        self.assertIsNone(s["times"]["world_at_s"])
+        self.assertIsNone(s["times"]["menu_s"])
+        self.assertEqual(s["fps"]["basis"], "menu+60s")
+        self.assertEqual(s["verdict"]["result"], "ERROR")
+        self.assertIn("world_not_reached", s["verdict"]["reasons"])
+
+    def test_an_older_run_without_the_driver_keeps_the_draw_threshold(self):
+        f = passing()
+        s = f.summarize()
+        self.assertEqual(s["times"]["world_source"], "draws")
+        self.assertAlmostEqual(s["times"]["world_at_s"], 70.0, places=3)
+        self.assertAlmostEqual(s["times"]["menu_s"], 70.0, places=3)
+        self.assertEqual(s["fps"]["basis"], "menu+60s")
+        self.assertEqual(s["verdict"]["result"], "PASS", s["verdict"])
 
     def test_a_stop_file_before_the_world_time_is_an_error(self):
         f = Fake()
@@ -569,6 +659,73 @@ class Command(unittest.TestCase):
         self.assertGreaterEqual(state["world_s"], 300)
 
 
+class Retry(unittest.TestCase):
+    """The startup retry: a run that never started and never drew may start once more, and no other run may."""
+
+    def decision(self, f, **kw):
+        self.addCleanup(shutil.rmtree, f.dir)
+        s = f.summarize()
+        return game_gate.retry_reason(game_gate.Run(f.dir), s, **kw)
+
+    def early(self, at=2.5, code=23):
+        f = Fake()
+        f.event(at, "launcher_exited", exit_code=code)
+        return f
+
+    def test_an_early_not_started_retries_once(self):
+        self.assertEqual(self.decision(self.early()), "not_started")
+        # Attempt 2 is the last one: its own early failure is not tried again.
+        self.assertIsNone(self.decision(self.early(), attempt=2))
+        self.assertEqual(game_gate.RETRY_ATTEMPTS, 2)
+
+    def test_an_early_device_loss_retries(self):
+        self.assertEqual(self.decision(self.early(3.0, 0x887A0005)), "device_lost")
+
+    def test_one_present_at_startup_does_not_block_the_retry(self):
+        # The real 0x887A0005 startup losses had exactly this shape: a single present at frame 2, no frame line.
+        f = self.early(3.0, 0x887A0005)
+        f.log.append(f"{stamp(2.5)}  DEBUG leonida_gpu::frame: present token=1")
+        self.assertEqual(self.decision(f), "device_lost")
+
+    def test_a_late_device_loss_is_a_real_failure(self):
+        self.assertIsNone(self.decision(self.early(45.0, 0x887A0005)))
+
+    def test_a_run_that_reached_the_world_never_retries(self):
+        self.assertIsNone(self.decision(passing()))
+
+    def test_a_run_that_drew_menus_never_retries(self):
+        # No world, but the log has frame lines: real work, not a launch that never started.
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(2, 5, 60.0, 13)
+        f.event(6, "game_exited", exit_code=0x887A0005)
+        self.assertIsNone(self.decision(f))
+
+    def test_two_early_failures_stop_after_two(self):
+        self.assertEqual(self.decision(self.early(), attempt=1), "not_started")
+        self.assertIsNone(self.decision(self.early(), attempt=2))
+
+    def test_the_attempt_and_the_preflight_are_in_the_summary(self):
+        f = passing()
+        f.meta.update(attempt=2, display_awake=False, video_idle_ac=120, video_idle_dc=120,
+                      standby_idle_ac=0, standby_idle_dc=600, idle_s=300.5, keep_awake=True)
+        s = f.summarize()
+        self.assertEqual(s["run"]["attempt"], 2)
+        self.assertFalse(s["run"]["display_awake"])
+        self.assertEqual((s["run"]["video_idle_ac"], s["run"]["standby_idle_ac"]), (120, 0))
+        self.assertTrue(s["run"]["keep_awake"])
+
+    def test_the_retry_command_tells_the_gate_the_attempt(self):
+        f = self.early()
+        f.summarize()
+        self.addCleanup(shutil.rmtree, f.dir)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = game_gate.main(["game_gate.py", "retry", f.dir, "30", "1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue()), {"retry": True, "why": "not_started", "attempt": 1, "within_s": 30.0})
+
+
 class Script(unittest.TestCase):
     def test_it_needs_powershell_7(self):
         # Under Windows PowerShell 5.1 it failed in about 2 s without saying why: it now says so before running.
@@ -586,6 +743,143 @@ class Script(unittest.TestCase):
         # The private default follows the PC's memory too, not only its commit limit (a large page file).
         self.assertIn("TotalPhysicalMemory", text)
         self.assertIn("[math]::Min($commitLimitMB * 0.9, $physicalMB * 1.25)", text)
+
+    def test_the_copied_crashes_log_is_emptied_and_its_template_recorded(self):
+        # A template's crashes.log is an earlier run's. The copy is emptied after the template is copied and before
+        # the game starts, and what the template held goes into run.json, so no clock comparison is needed.
+        path = os.path.join(ROOT, "scripts", "game-gate.ps1")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        copied = text.index("Copy-Item -Path (Join-Path $DataTemplate '*')")
+        emptied = text.index("$crashLogs = @(Reset-CrashLogs (Join-Path $RunDir 'data'))")
+        self.assertLess(copied, emptied)
+        self.assertLess(emptied, text.index("$launcher = Start-Process"))
+        self.assertIn("crash_log_template = @($crashLogs)", text)
+
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("no PowerShell 7 here")
+        data = tempfile.mkdtemp(prefix="gate-data-")
+        self.addCleanup(shutil.rmtree, data)
+        os.makedirs(os.path.join(data, "TITLE"))
+        stale = ("unix time 1796268165, process 19296\n"
+                 "Leonida: host GPU failure: the card was removed\n")
+        with open(os.path.join(data, "TITLE", "crashes.log"), "w", encoding="utf-8", newline="") as f:
+            f.write(stale)
+        script = ("$ErrorActionPreference = 'Stop'; "
+                  "$language = 'System.Management.Automation.Language'; "
+                  "$ast = ($language + '.Parser' -as [type])::ParseFile($env:GATE_SCRIPT, [ref]$null, [ref]$null); "
+                  "$fn = $ast.Find({ $args[0].GetType().Name -eq 'FunctionDefinitionAst' -and "
+                  "$args[0].Name -eq 'Reset-CrashLogs' }, $true); "
+                  "if (-not $fn) { throw 'the gate has no Reset-CrashLogs' }; "
+                  ". ([scriptblock]::Create($fn.Extent.Text)); "
+                  "$r = @(Reset-CrashLogs -Root $env:GATE_DATA); "
+                  "ConvertTo-Json -InputObject $r -Compress")
+        env = dict(os.environ, GATE_SCRIPT=path, GATE_DATA=data)
+        done = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                              text=True, timeout=120, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        records = json.loads(done.stdout)
+        if isinstance(records, dict):
+            records = [records]
+        encoded = stale.encode()
+        self.assertEqual(records, [{"path": "TITLE/crashes.log", "size": len(encoded),
+                                    "sha256": hashlib.sha256(encoded).hexdigest()}])
+        self.assertEqual(os.path.getsize(os.path.join(data, "TITLE", "crashes.log")), 0)
+
+    def test_each_attempt_empties_and_records_its_own_crashes_log(self):
+        # The reset and the run.json that records it live inside Invoke-GateAttempt, before the archive move: the
+        # first attempt's record goes to <folder>-attempt1 as it was, and the retry writes its own from its fresh copy.
+        with open(os.path.join(ROOT, "scripts", "game-gate.ps1"), encoding="utf-8") as f:
+            text = f.read()
+        attempt = text.index("function Invoke-GateAttempt")
+        reset = text.index("$crashLogs = @(Reset-CrashLogs (Join-Path $RunDir 'data'))")
+        recorded = text.index("crash_log_template = @($crashLogs)")
+        written = text.index("Set-Content (Join-Path $RunDir 'run.json')")
+        archived = text.index("Move-Item -LiteralPath $attemptDir -Destination $archive")
+        self.assertLess(attempt, reset)
+        self.assertLess(reset, recorded)
+        self.assertLess(recorded, written)
+        self.assertLess(written, archived)
+
+    def test_the_display_preflight_is_recorded_and_held_for_the_run(self):
+        with open(os.path.join(ROOT, "scripts", "game-gate.ps1"), encoding="utf-8") as f:
+            text = f.read()
+        # kernel32's call, as the machine needs it (the user32.dll import has no such entry point).
+        self.assertIn('DllImport("kernel32.dll", SetLastError = true)] public static extern uint SetThreadExecutionState',
+                      text)
+        self.assertIn("ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED", text)
+        self.assertIn("$preflight = Invoke-DisplayPreflight", text)
+        self.assertIn("Add-Event $events 'preflight' @{ attempt = $Attempt; display = $preflight }", text)
+        # Informational in run.json, and the peek at the plan leaves the plan alone.
+        for field in ("display_awake", "video_idle_ac", "video_idle_dc", "standby_idle_ac", "standby_idle_dc", "idle_s"):
+            self.assertIn(f"        {field}", text)
+        self.assertNotIn("powercfg /change", text)
+        # The keep-awake is held around both attempts, and let go however the gate ends.
+        self.assertIn("$result = Invoke-KeptAwake {", text)
+
+    def test_the_keep_awake_is_released_on_both_paths(self):
+        # Invoke-KeptAwake's own calls are parameters: the function is put to PowerShell 7 with counters, once for
+        # a body that returns and once for one that throws, and both must let the keep-awake go.
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("no PowerShell 7 here")
+        script = ("$ErrorActionPreference = 'Stop'; "
+                  "$language = 'System.Management.Automation.Language'; "
+                  "$ast = ($language + '.Parser' -as [type])::ParseFile($env:GATE_SCRIPT, [ref]$null, [ref]$null); "
+                  "$fn = $ast.Find({ $args[0].GetType().Name -eq 'FunctionDefinitionAst' -and "
+                  "$args[0].Name -eq 'Invoke-KeptAwake' }, $true); "
+                  "if (-not $fn) { throw 'the gate has no Invoke-KeptAwake' }; "
+                  ". ([scriptblock]::Create($fn.Extent.Text)); "
+                  "$script:calls = [System.Collections.Generic.List[string]]::new(); "
+                  "$keep = { $script:calls.Add('keep') }; $release = { $script:calls.Add('release') }; "
+                  "$ok = Invoke-KeptAwake -Body { 'done' } -KeepAwake $keep -Release $release; "
+                  "\"ok=$ok calls=$($script:calls -join ',')\"; "
+                  "$script:calls.Clear(); "
+                  "try { Invoke-KeptAwake -Body { throw 'boom' } -KeepAwake $keep -Release $release } "
+                  "catch { $why = $_.Exception.Message }; "
+                  "\"threw=$why calls=$($script:calls -join ',')\"")
+        env = dict(os.environ, GATE_SCRIPT=os.path.join(ROOT, "scripts", "game-gate.ps1"))
+        done = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                              text=True, timeout=120, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.split(), ["ok=done", "calls=keep,release", "threw=boom", "calls=keep,release"])
+
+    def test_the_retry_limits_reach_the_run_and_its_detached_start(self):
+        with open(os.path.join(ROOT, "scripts", "game-gate.ps1"), encoding="utf-8") as f:
+            text = f.read()
+        for name in ("StartRetrySeconds", "RetryCooldownSeconds"):
+            self.assertIn(f"[int]${name} = ", text)
+            # `start` rebuilds the command line of the detached `run`: a limit left out would be lost there.
+            self.assertIn(f"'-{name}'; ${name}", text)
+        self.assertIn("$Attempts = 2", text)
+        self.assertIn("if (-not $done.Retry -or $attempt -ge $Attempts) { return $done }", text)
+        self.assertIn("Invoke-GateAttempt -AttemptDir $attemptDir -Attempt $attempt", text)
+        self.assertIn("Move-Item -LiteralPath $attemptDir -Destination $archive", text)
+        self.assertIn("attempt          = $Attempt", text)
+        self.assertIn("Add-Event $events 'retry'", text)
+
+    def test_the_display_awake_test_follows_the_plan_timeouts(self):
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("no PowerShell 7 here")
+        cases = [([200, 120, 0], False), ([100, 120, 0], True), ([200, 0, 0], True), ([700, 0, 600], False),
+                 ([500, 0, 600], True)]
+        script = ("$ErrorActionPreference = 'Stop'; "
+                  "$language = 'System.Management.Automation.Language'; "
+                  "$ast = ($language + '.Parser' -as [type])::ParseFile($env:GATE_SCRIPT, [ref]$null, [ref]$null); "
+                  "$fn = $ast.Find({ $args[0].GetType().Name -eq 'FunctionDefinitionAst' -and "
+                  "$args[0].Name -eq 'Test-DisplayAwake' }, $true); "
+                  "if (-not $fn) { throw 'the gate has no Test-DisplayAwake' }; "
+                  ". ([scriptblock]::Create($fn.Extent.Text)); "
+                  "foreach ($c in ($env:GATE_CASES | ConvertFrom-Json)) "
+                  "{ [string](Test-DisplayAwake $c[0] $c[1] $c[2]) }")
+        env = dict(os.environ, GATE_SCRIPT=os.path.join(ROOT, "scripts", "game-gate.ps1"),
+                   GATE_CASES=json.dumps([c for c, _ in cases]))
+        done = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                              text=True, timeout=120, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.split(), [str(want) for _, want in cases])
 
     # What one poll of the supervisor reads (`game_gate.py state`, a STOP file, the minutes since the start) and the
     # reason it stops the run for, with -WorldSeconds 300 and -MaxMinutes 45.
