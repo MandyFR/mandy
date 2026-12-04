@@ -1080,7 +1080,7 @@ fn mapped_windows(most: u64, supported: impl FnOnce() -> bool) -> MappedWindows 
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let most = window_mapped_most(&host);
+    let most = window_mapped_most(host);
     match mapped_windows(most, || host.mapped_card_memory()) {
         MappedWindows::Off => return None,
         MappedWindows::Unsupported => {
