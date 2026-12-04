@@ -41,6 +41,9 @@
 //! The title's `memcpy` and `memmove` imports are wrapped too ([`import`]) and
 //! mark the view records they copy into the heap (the fork's fallback found
 //! ~250 view records a frame the six stores had not told of, copied that way).
+//! One copy in [`CALLER_EVERY`] into the heap also names its caller outside
+//! our own image: a writer the patches miss is often `VCRUNTIME140`'s copy, and
+//! the caller is what the fallback cannot see.
 //!
 //! Assumption: a slot whose view record the title overwrote with other data
 //! (not a view) and no mark told of keeps showing its old view on the host
@@ -527,6 +530,42 @@ fn contains_view_tag(bytes: &[u8]) -> bool {
     bytes.chunks_exact(4).any(|w| u32::from_ne_bytes([w[0], w[1], w[2], w[3]]) == crate::descriptor::VIEW_TAG)
 }
 
+/// The file name of our own image, so a caller sample can skip our frames.
+fn our_module() -> &'static str {
+    static OURS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OURS.get_or_init(|| crate::titlewrite::place(copied as *const () as usize).map_or_else(String::new, |(file, _)| file))
+}
+
+/// Since the start: the callers of the copies into the heap, sampled.
+static COPY_CALLERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A sampled copy into the heap, counted per caller (one in `CALLER_EVERY`).
+static SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// Every this many copies into the heap, walk the stack and name the caller
+/// that is not in our own image: the title's code, or a module beside it.
+const CALLER_EVERY: u64 = 64;
+
+/// Names the first caller frame outside our own image (a sample).
+fn sample_caller() {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 6];
+    // SAFETY: room for the frames; the walk is this thread's own.
+    let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let ours = our_module();
+    let chosen = frames[..n].iter().find_map(|&frame| {
+        let (file, offset) = crate::titlewrite::place(frame as usize)?;
+        (file != ours).then(|| format!("{file}+{offset:#x}"))
+    });
+    let Some(name) = chosen else { return };
+    let mut by = COPY_CALLERS.lock().unwrap_or_else(|e| e.into_inner());
+    if by.len() >= 4096 {
+        by.clear();
+    }
+    *by.entry(name).or_default() += 1;
+}
+
 /// # Safety
 /// `real` copies as `memcpy` does; the rest are the title's.
 #[inline]
@@ -541,6 +580,9 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
         if lo < hi {
             COPIES[0].fetch_add(1, Relaxed);
+            if SAMPLES.fetch_add(1, Relaxed).is_multiple_of(CALLER_EVERY) {
+                sample_caller();
+            }
             // Each slot whose first word now lies in the copy and is a view's.
             let mut slot = (lo - start).div_ceil(32);
             let mut marked = 0;
@@ -612,10 +654,16 @@ pub(crate) fn line(frames: f64) {
         v.sort_by(|a, b| b.1.cmp(a.1));
         v.iter().take(6).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
     };
+    let callers = {
+        let by = COPY_CALLERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<(&String, &u64)> = by.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        v.iter().take(4).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
+    };
     tracing::info!(
         "renderer port 2 (LEONIDA_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
          of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked, {:.0} of those copies carried a view's tag off the slot grid; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet; \
-         since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
+         since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}; of every {} copies into the heap, one sampled, its callers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
         IMAGE[2].load(Relaxed),
@@ -633,7 +681,9 @@ pub(crate) fn line(frames: f64) {
         ALL[1].load(Relaxed),
         ALL[2].load(Relaxed),
         MISSED_ALL.load(Relaxed),
-        if writers.is_empty() { "none".into() } else { writers }
+        if writers.is_empty() { "none".into() } else { writers },
+        CALLER_EVERY,
+        if callers.is_empty() { "none yet".into() } else { callers }
     );
 }
 
