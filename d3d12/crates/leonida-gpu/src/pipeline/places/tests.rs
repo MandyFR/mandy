@@ -700,6 +700,11 @@ fn a_run() {
             other => panic!("no step {other}"),
         }
     }
+    println!(
+        "PLACES counters made={} loaded={}",
+        library::MADE.load(Ordering::Relaxed),
+        library::LOADED.load(Ordering::Relaxed)
+    );
     let places = PLACES.get().and_then(Option::as_ref);
     println!(
         "PLACES places={}",
@@ -739,6 +744,9 @@ struct Ran {
     nvidia: bool,
     /// Of the check: `none` (no places kept), `unasked`, `same`, `differ`.
     places: String,
+    /// The process's [`library::MADE`] and [`library::LOADED`] at its end.
+    made: u64,
+    loaded: u64,
     pipes: Vec<Pipe>,
 }
 
@@ -746,6 +754,14 @@ struct Ran {
 /// `dir` and `LEONIDA_LIBRARY_STATIC_SAMPLERS` as `mode` (unset for none).
 /// `None`: no card here.
 fn run(dir: &Path, mode: Option<&str>, steps: &str) -> Option<Ran> {
+    run_with(dir, mode, steps, &[])
+}
+
+/// [`run`], with `env` set in the child as well. The parent's
+/// `LEONIDA_LIBRARY_PLAY_SAVE_MB` is removed for every child run (not only
+/// when `env` sets it), so a test sets it itself when only an explicit
+/// `save` should write.
+fn run_with(dir: &Path, mode: Option<&str>, steps: &str, env: &[(&str, &str)]) -> Option<Ran> {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -759,7 +775,12 @@ fn run(dir: &Path, mode: Option<&str>, steps: &str) -> Option<Ran> {
         // The device of the steps before `host` and the host's are one: the
         // default card's.
         .env_remove("LEONIDA_ADAPTER")
-        .env_remove("LEONIDA_D3D12_WARP");
+        .env_remove("LEONIDA_D3D12_WARP")
+        // What a run of the title has set stays out of the test's runs.
+        .env_remove("LEONIDA_LIBRARY_PLAY_SAVE_MB");
+    for (key, value) in env {
+        command.env(key, value);
+    }
     match mode {
         Some(mode) => command.env("LEONIDA_LIBRARY_STATIC_SAMPLERS", mode),
         None => command.env_remove("LEONIDA_LIBRARY_STATIC_SAMPLERS"),
@@ -774,6 +795,8 @@ fn run(dir: &Path, mode: Option<&str>, steps: &str) -> Option<Ran> {
     let mut ran = Ran {
         nvidia: false,
         places: String::new(),
+        made: 0,
+        loaded: 0,
         pipes: Vec::new(),
     };
     let mut card = false;
@@ -790,6 +813,10 @@ fn run(dir: &Path, mode: Option<&str>, steps: &str) -> Option<Ran> {
                 read: words[6].split(',').map(|k| k.parse().unwrap()).collect(),
                 asked: words[7].parse().unwrap(),
             }),
+            "counters" => {
+                ran.made = words[1].strip_prefix("made=").unwrap().parse().unwrap();
+                ran.loaded = words[2].strip_prefix("loaded=").unwrap().parse().unwrap();
+            }
             "debug" => panic!("the debug layer, in the run of {steps}: {line}"),
             word => match word.split_once('=') {
                 Some(("vendor", vendor)) => {
@@ -874,6 +901,108 @@ fn a_stored_pipeline_reads_through_the_places_of_the_run_that_stored_it() {
             .all(|p| p.usage == "skip" && !p.loaded && p.wrong == 0)
     );
     assert_eq!(skipped.places, "none");
+}
+
+/// The save-and-reload path across a restart, which the pipeline library
+/// exists for: a run makes a synthetic pipeline by name and leaves through
+/// the end-of-run save; a fresh process on the same folder loads that name
+/// from the library instead of making it again. #3103's second ask, and the
+/// falsifier for "the save/reload path actually works" (the first finding
+/// was `warm`-precompiled pipelines still compiled in play). Needs a card,
+/// like the tests around it.
+///
+/// The `!` is a test-only bypass: on NVIDIA `library::allows_static_samplers`
+/// is false, so the title does not store a pipeline with static samplers
+/// under its plain name (the driver would restore it with the places of the
+/// process that stored it). It is safe here because `Places::learn` writes
+/// `1,2p,3w` to the list and makes them at the places the next run's list
+/// gives them, so the plainly named pipeline reads through its own samplers
+/// in the second run too. The save/load itself is vendor-neutral, so this
+/// test has no `nvidia` guard.
+///
+/// `LEONIDA_LIBRARY_PLAY_SAVE_MB=0`: [`library::save`] with `now` false
+/// (the in-play save) writes the library only while it is no larger than
+/// `in_play_most`; at 0 every in-play write of `host-pipelines.bin` is
+/// refused and only the end-of-run save ([`library::save`] with `now` true,
+/// [`crate::pipeline::save_pipeline_cache`]) can write it. The first run's
+/// `save` step is that call, so nothing writes it before the `save` step.
+/// (`save(true)` itself returns early when `!USED_CHANGED && added == 0`;
+/// here the named `StorePipeline` makes `added == 1`.)
+///
+/// The child returns after `library::save(true)`, while the title calls the
+/// same function from `lifecycle::end` (`lifecycle.rs:540-548`) before
+/// `TerminateProcess`; this test does not exercise the window/device
+/// lifecycle, `known::flush_on_exit`, the pipeline worker pool, or an
+/// in-play save.
+///
+/// Once #3103's first-use report lands, the second run's `warmed loaded`
+/// line is the same evidence in log form.
+#[test]
+#[ignore = "on the card, in processes of its own; see the module's notes"]
+fn a_stored_pipeline_is_loaded_by_the_next_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = ("LEONIDA_LIBRARY_PLAY_SAVE_MB", "0");
+    // One synthetic pipeline, stored under its plain name (`!`) so that the
+    // library's file, not the driver's own cache, is what a later process
+    // can have it from. `save` is the end of the run.
+    let steps = "host;pipe=c!:1,2p,3w;save";
+    let Some(stored) = run_with(dir.path(), None, steps, &[gate]) else {
+        return;
+    };
+    println!("stored: {stored:?}");
+    // The end-of-run save wrote it; this run made the pipeline and loaded none.
+    let file = dir.path().join(library::LIBRARY_FILE);
+    let bytes = std::fs::metadata(&file)
+        .expect("the library written at the end of the run")
+        .len();
+    assert!(bytes > 0, "the library's file is empty");
+    assert_eq!(stored.pipes.len(), 1, "one `pipe` step, one line: {stored:?}");
+    let first = &stored.pipes[0];
+    assert!(
+        !first.loaded && first.wrong == 0,
+        "the first run made its pipeline: {stored:?}"
+    );
+    assert_eq!(stored.loaded, 0);
+    // A fresh process, the same folder and library file: the same name is
+    // found there. `LOADED` rises by one, and `MADE` by one less than in
+    // the first run (the unnamed pipeline each run makes for comparison).
+    let Some(loaded) = run_with(dir.path(), None, "host;pipe=c!:1,2p,3w", &[gate]) else {
+        panic!("the card did not come back for the second run");
+    };
+    println!("loaded: {loaded:?}");
+    let second = loaded.pipes.first().expect("the second run's pipe line");
+    assert!(
+        second.loaded,
+        "the second run made the pipeline again: {loaded:?}"
+    );
+    assert_eq!(loaded.loaded, stored.loaded + 1, "LOADED rose for the name");
+    assert_eq!(
+        stored.made,
+        loaded.made + 1,
+        "MADE rose in the first run only"
+    );
+    assert_eq!(second.wrong, 0, "{loaded:?}");
+    assert_eq!(read(&loaded), [&[1, 2, 3][..]]);
+    // The control: delete only the library's file (not skip `save`, which
+    // would take the producer away as well) and ask for the same name. It
+    // must be made now: `LOADED` stays 0 and `MADE` is what the first run's
+    // was.
+    std::fs::remove_file(&file).expect("the library file to delete");
+    let _ = std::fs::remove_file(dir.path().join(library::NEXT_FILE));
+    let Some(made_again) = run_with(dir.path(), None, "host;pipe=c!:1,2p,3w", &[gate]) else {
+        panic!("the card did not come back for the control run");
+    };
+    println!("made again without the library: {made_again:?}");
+    assert_eq!(made_again.loaded, 0, "nothing loaded: {made_again:?}");
+    assert_eq!(
+        made_again.made, stored.made,
+        "made as the first run did: {made_again:?}"
+    );
+    assert_eq!(made_again.pipes.len(), 1);
+    assert!(
+        !made_again.pipes[0].loaded,
+        "made again: {made_again:?}"
+    );
 }
 
 /// How the driver gives out places, read through a stored pipeline whose
