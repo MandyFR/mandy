@@ -25,7 +25,7 @@ pwsh -NoProfile -File scripts\game-gate.ps1 stop -RunDir <run folder>
 ```
 
 - **The play script's switches.** `-PlayArgs` passes them on as they are, for example `-SeriesS -NoFrameGen`.
-- **Reaching the world.** The gate does not drive the menus. Pass key presses with `LEONIDA_KEYS`; they are timed from the start of the process, so allow for the precompile.
+- **Reaching the world.** The gate does not drive the menus. Pass key presses with `LEONIDA_KEYS`; they are timed from the start of the process, so allow for the precompile. With the gate driver (`mods/gate_driver`), the world clock starts at its `GATE CONTROL`, not at the menu or the opening scene, so `-WorldSeconds` counts gameplay; a run that never logs it goes to `-MaxMinutes` and ends `ERROR world_not_reached`.
 - **The caches.** `-Data` keeps its caches (`cache-2`); only the saves are copied. The first start after a translator change translates every shader again: run once before measuring.
 - **Ending the run.** It stops when the time in the world reaches `-WorldSeconds`, when a `STOP` file appears in the run folder (`stop`), or after `-MaxMinutes` (45). It checks every 5 s. When two reasons come at the same check, the first of these wins: the title relaunched, the world time (`target`), the memory stop (below), the `STOP` file, the time limit. So a `STOP` file and the world time at the same check give `target`.
 - **Memory stop.** It also stops the run, the same clean way and with the reason `memory`, before memory runs out. A memory pile-up has taken a PC's whole Windows down, not only the device. It reads the runtime's memory lines (every 5 s, builds with diagnostics) and stops when:
@@ -35,20 +35,22 @@ pwsh -NoProfile -File scripts\game-gate.ps1 stop -RunDir <run folder>
 
   0 turns a limit off. The limits go into `run.json` (`memory_stop`) and the summary (`memory.stop_limits`). A run that reaches `-WorldSeconds` at the same check as a limit stops with `target`: it is a measurement, and its memory peaks are in the summary all the same.
 - **How it stops.** With `WM_SYSCOMMAND`/`SC_CLOSE`, the runtime's own end: the title is suspended and the pipeline cache saved. It kills the game only if it has not ended 60 s later.
+- **The display.** A long run should not have the PC sleep or the display go off under it. Before each launch the gate calls kernel32's `SetThreadExecutionState` with `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED` and holds it for the whole run (the cooldown and any retry included). It records what the power plan and the last input say (`display_awake`, `idle_s`, `video_idle_ac`, `video_idle_dc`, `standby_idle_ac`, `standby_idle_dc`, `keep_awake`) in `run.json` and a `preflight` event. These fields are informational: the gate never changes the power plan (the timeouts are recorded, not set), and a display that looks asleep is not a verdict on the build.
+- **The startup retry.** If a launch never started and never drew a frame line and ended `not_started` or `device_lost` within `-StartRetrySeconds` (30), the gate waits `-RetryCooldownSeconds` (60) and starts **one** retry in a fresh run folder; there are never more than two attempts. A run that reached the world, or whose log has any frame line, is never retried: a real failure is not hidden. The attempt number is in `run.json` (`attempt`) and in `events.jsonl` (`attempt`, and `retry` with the reason and cooldown in the first attempt's folder). The first attempt's folder is moved beside the caller's path as `<folder>-attempt1`; the path the caller was given (what `start` printed, or `game-abba.ps1`'s `-RunDir`) holds the attempt that counts. `-StartRetrySeconds 0` turns the retry off.
 - **Exit code.** 0 PASS, 1 FAIL, 2 ERROR. `start` exits when the detached run is created.
 
 The run folder (under `-RunRoot`, by default `<Data>\gate-runs`, refused inside a checkout) holds:
 
 | File | What |
 | --- | --- |
-| `run.json` | Name, start time, commit, exe hash, build features, card, driver, options |
+| `run.json` | Name, start time, commit, exe hash, build features, card, driver, options, `attempt`, the display preflight (`display_awake`, `idle_s`, `video_idle_ac`, `video_idle_dc`, `standby_idle_ac`, `standby_idle_dc`, `keep_awake`), and `crash_log_template` (the relative path, size and SHA-256 of each `crashes.log` the template held, before the run's copy was emptied) |
 | `launch.ps1` | How the game was started |
 | `settings.txt` | The play script's `-DryRun` |
 | `leonida-settings.txt` | The F1 menu file, when there was one (it changes every run, so the summary warns) |
 | `launcher.txt` | The play script's output, with the precompile lines |
 | `leonida.log` | The runtime's log, with `LEONIDA_LOG=info,leonida_gpu::frame=debug` (one line per present) |
 | `events.jsonl` | What the gate did and saw: the game found, the stop asked for and why, a kill, the exit code |
-| `data\` | The run's copy of the template, and the runtime's `crashes.log` |
+| `data\` | The run's copy of the template, and the runtime's `crashes.log`: every `crashes.log` copied from the template is emptied before the game starts (what it held is in `run.json`) |
 | `summary.json` | The result, below |
 | `memory.csv` | One row per runtime memory line (every 5 s, builds with diagnostics): time, private bytes, of them in physical memory, the PC's memory free and left to commit, the card's video memory budget and in use, the shared memory in use, the objects let go that wait for their submissions, and the reaper thread's queue. Its header is `t_s,private_mb,in_memory_mb,pc_free_mb,pc_commit_left_mb,vram_budget_mb,vram_in_use_mb,shared_in_use_mb,waiting_objects,reaper_queue`. The video memory columns come from the video memory line nearest the memory line, and the last two from the census line nearest it, each within 2 s; a cell is empty when there is none. Only when the run has memory lines: a summary made again from a log without them removes an older `memory.csv` |
 
@@ -71,14 +73,16 @@ and play arguments. Fault records identify the kind of module involved.
 
 | Field | Meaning |
 | --- | --- |
-| `run` | Name, start time, commit, `dirty` (a tracked file changed), `untracked` (how many files git does not track), exe hash (16 hex), build features, card, driver, play arguments, `world_seconds` |
+| `run` | Name, start time, commit, `dirty` (a tracked file changed), `untracked` (how many files git does not track), exe hash (16 hex), build features, card, driver, play arguments, `world_seconds`, `attempt` and the display preflight (`display_awake`, `video_idle_ac`, `video_idle_dc`, `standby_idle_ac`, `standby_idle_dc`, `idle_s`, `keep_awake`; null from a gate before the preflight) |
 | `settings` | The `LEONIDA_*` settings from the runtime's `settings` line, as it shows them (folders hidden). Empty, with a warning, from a runtime without that line |
 | `precompile` | From the launcher: shaders in the cache and the seconds that took, pipelines known, made before, to make, made, their seconds and median ms |
-| `times.world_at_s` | The world: the first of two frame lines in a row with 500 draws a frame or more. Cutscenes count: a save that opens on one is in the world. Like every time here, it counts from the gate's start, so the precompile is in it (its seconds are `precompile.shaders_s` and `precompile.made_s`) |
-| `times.warm_at_s` | From then on, 60 s in the world with no pipeline being made and no wait for one that ran out. Draws dropped for a pipeline the host never has go on all run long and do not count |
-| `times.world_s` | Seconds from `world_at_s` to the stop request |
+| `times.menu_s` | When the title's menu ended: the first of two frame lines in a row with 500 draws a frame or more. The opening scene draws thousands a frame too, so this is **not** gameplay; it is the point a menu-based fps measurement would start from. Null when the log never leaves the menu's few draws |
+| `times.world_at_s` | Gameplay: the gate driver's `GATE CONTROL`, the first walk it proved after `probe_rounds` walks. In a run with the driver but no `GATE CONTROL` it is null (the run is still in the menu or its opening scene), and `world_source` is `draws` only to name the fallback that saw the scene. In a run without the driver (an older run) it is the draw threshold itself, as before. Like every time here, it counts from the gate's start, so the precompile is in it (its seconds are `precompile.shaders_s` and `precompile.made_s`) |
+| `times.world_source` | `gate_control` (the driver proved the player moves), `draws` (the draw threshold: the world in an older run without the driver, otherwise only inferred), or null (neither) |
+| `times.warm_at_s` | From `world_at_s` on, 60 s in the world with no pipeline being made and no wait for one that ran out. Draws dropped for a pipeline the host never has go on all run long and do not count |
+| `times.world_s` | Seconds from `world_at_s` to the stop request; 0 without a real world |
 | `times.exit_at_s` | When the game exited. If the gate never saw a game process exit, the time and exit code come from the recorded launcher exit when available |
-| `fps` | From the presents, after the first 60 s in the world: frames, median, p5, frame p95 (ms), median of the last 60 s (`end_median`), the first second with fewer than 2 frames, from 60 s in the world on too (`under_2_at_s`), the longest gap with no frame presented from the world on (`longest_present_gap_s`, `longest_gap_at_s`; on purpose from the world on: a freeze on pipeline compiles comes right after arrival, and 10 s with no frame is what a player sees), draws a frame. Without the present lines (a build without diagnostics), the median and p5 come from the frame lines, with a warning |
+| `fps` | From the presents, after the first 60 s in the world: frames, median, p5, frame p95 (ms), median of the last 60 s (`end_median`), the first second with fewer than 2 frames, from 60 s in the world on too (`under_2_at_s`), the longest gap with no frame presented from the world on (`longest_present_gap_s`, `longest_gap_at_s`; on purpose from the world on: a freeze on pipeline compiles comes right after arrival, and 10 s with no frame is what a player sees), draws a frame. `basis` says what the window starts from: `world+60s` only when `world_source` is `gate_control`; otherwise `menu+60s`, from `times.menu_s`, and the numbers are a menu's or an opening scene's, not the world's. Without the present lines (a build without diagnostics), the median and p5 come from the frame lines, with a warning |
 | `pipelines` | Waits that ran out (`missed_waits`), the most pipelines being made at once |
 | `memory` | Peaks over the whole run, from the runtime's memory line and video memory line (every 5 s; builds with diagnostics only, otherwise `source` is null): the process's private bytes and when (`private_max_mb`, `private_max_at_s`), the most of them in physical memory, the least the PC had left to commit and when, the card's video memory in use at its most and when, with the budget the system gave then (`vram_in_use_max_mb`, `vram_max_at_s`, `vram_budget_at_max_mb`), the seconds spent over that budget, and the most of the PC's memory shared with the card in use. The video memory is what the system counts for this process, less than a tool like `nvidia-smi` shows for the whole card. `stop_limits` holds the memory stop's limits from `run.json` (null from a gate without the memory stop). Also, from the runtime's census line, the reaper thread's queue at its longest and when (`reaper_queue_max`, `reaper_queue_max_at_s`) and the most objects let go that wait for their submissions (`waiting_objects_max`); how fast the private bytes grew in the world in MB a minute (`private_mb_per_min_in_world`, a least-squares slope over the memory lines from `world_at_s` to the stop request: on a short run it is the loading's climb, on a long one a pile-up's slope; null with fewer than 3 lines there); and `series`, the name of `memory.csv` (null without memory lines, or when the file could not be written, for example open in another program: `game_gate.py` says so on stderr and writes `summary.json` all the same). The video memory peak and the time over the budget count every video memory line: the one written with each memory line, and the ones the runtime writes right before and after it makes the swap chain, right after the swap chain's buffers are made again for another size or format, and right after the system changes the card's budget by 256 MB or more. `memory.csv` has only the one nearest each memory line, so the summary's peak can come from a line with no row there |
 | `crash` | `kind` is `none`, `device_lost`, `panic` or `fault`. It also gives the time, the code, the module kind (`runtime`, `title`, `driver`, `system`, `unknown`) and the access (read/write). `title_watchdog` marks a write at address 0 in the title more than 25 s after the last frame line. `count` is the number of crashes |
@@ -104,15 +108,17 @@ and play arguments. Fault records identify the kind of module involved.
 - `world_time_short`: the time limit came first;
 - `memory_stop`: the memory stop ended the run, which was on its way to running out. `world_time_short` and `world_not_reached` are not added to it: the stop is why the run was short;
 - `not_alive_at_stop`;
-- `world_not_reached`, when the game ended before reaching the world.
+- `world_not_reached`, when the game ended before reaching the world. With the driver, a run that left the menu for
+  the opening scene but never logged `GATE CONTROL` is still here: a cutscene is not the world.
 
 **ERROR** means the gate could not judge the build:
 - `not_started`;
 - `relaunched`: the title restarted itself;
 - `stopped_early`: a STOP file before the time;
-- `world_not_reached`, when the game was still in the menus at the time limit.
+- `world_not_reached`, when the game was still in the menus, or in the opening scene before control, at the time
+  limit.
 
-A crash after the stop request is a warning, except a device loss or a panic, which stay FAIL. A kill, a cache not saved and a late suspend are warnings too.
+A crash after the stop request is a warning, except a device loss or a panic, which stay FAIL. A kill, a cache not saved and a late suspend are warnings too. `crashes.log` keeps its entries across runs in the same data folder; the gate empties the copies before it starts the game, and as a second line of defence an entry whose header says it was written before the run started is an earlier run's, not this one's.
 
 ## Comparing two builds: `scripts/bench_compare.py`
 

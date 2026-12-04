@@ -203,19 +203,32 @@ alone; a mod can have both. Load order is the folder names', sorted.
 ships disabled: a run enables a copy of it in a mods folder of its own (`LEONIDA_MODS`). It needs
 `LEONIDA_GAME_ACTIONS=1`, for `leonida.player_position()`.
 
-- **The menus.** It presses Enter only once frames have moved on since the last press, every 25 s, until the player's
-  position is known. A start that takes minutes to compile pipelines does not throw its presses away.
-- **Control.** Holding W for 3 s must move the player at least 1 m and at most 30 m. More is the title placing the
-  player itself (a load, a cutscene), not a walk: it tries again (`GATE PROBE ... placed`). Less is a screen that
-  still waits (`GATE PROBE ... still`): it presses once more, at the menus' pace, and tries again.
+- **The menus and the opening.** It presses **Space only, never Enter**, once frames have moved on since the last
+  press and every 25 s, until the player's position is known. The unattended sequence is exactly:
+  1. **Space (a tap)** to get past the menu.
+  2. Loading screens (no input needed).
+  3. **Hold Space for about 5 seconds** to skip the intro/cinematic.
+  4. Gameplay starts.
+  The first press is Space held `menu_seconds` (0.4 s); every later press is Space held `skip_seconds` (5 s). The
+  18:01 run confirmed it: `GATE PRESS 2 … keys=Space hold=5.0` and `GATE CONTROL t=181.2 … probes=2`. A press is
+  asked for only after a probe showed no move, so a probe holding W is never cut short, and Space is let go before
+  the next W probe.
+- **Control.** Holding W for 3 s must move the player at least 1 m and at most 30 m, **twice in a row** (two walks,
+  `probe_rounds = 2`). One walk is not enough: the opening cutscene can move the player a few metres once (7.69 m
+  over three seconds in the 14:25 run, whose screenshots show the cutscene, not gameplay). More than 30 m in a walk
+  is the title placing the player itself (a load, a cutscene): it tries again (`GATE PROBE ... placed`). Less is a
+  screen that still waits (`GATE PROBE ... still`): it presses once more, at the menus' pace, and tries again.
 - **Limits.** In `idle`, a mark at 0.0 m does not tell a player standing still from one the title holds (a cutscene
-  can start after control and hold the player); `roam` shows it. With a cold pipeline cache the world can take
-  minutes, and the player can stay held: `GATE CONTROL` then comes late, or `GATE FAIL no control` at 900 s.
+  can start after control and hold the player); `roam` shows it. With a cold pipeline cache, or the opening scene
+  before gameplay, the world can take minutes, and the player can stay held: `GATE CONTROL` then comes late, or
+  `GATE FAIL no control` at 900 s.
 - **Then.** `idle` (the default) stands still, for measuring. `roam` walks a fixed loop: W, with short J and L turns
   (the stand-in pad's right stick turns the camera).
 - **Its log lines.** Through `leonida.log`, the log is also its heartbeat:
-  - `GATE PRESS`, and `GATE PROBE ... placed` or `still` when holding W showed no control;
-  - `GATE CONTROL t=... frame=... moved=... mode=...`;
+  - `GATE MENU t=... frame=...`, when it starts pressing and whenever a failed probe sends it back to a screen;
+  - `GATE PRESS ... keys=Space hold=0.4` (the menu tap) or `GATE PRESS ... keys=Space hold=5.0` (the intro skip),
+    and `GATE PROBE ... placed` or `still` when holding W showed no control;
+  - `GATE CONTROL t=... frame=... moved=... probes=... mode=...`, after the walks (`moved` is their total);
   - `GATE MARK t=... frame=... <mode> from_control_m=...`, every 10 s. A cutscene can still follow control: the
     title moves the player for it, kilometres away, and puts them back after, to 0.0 again in `idle`;
   - `GATE SHOT`, two screenshots at 10 s and 120 s after control (diagnostics builds), in `LEONIDA_SCREENSHOTS`
