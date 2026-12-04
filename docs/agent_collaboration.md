@@ -106,7 +106,8 @@ next to the `RUN` block of the run that made the frame.
 A request for a test on a machine you do not have, as a comment on the pull request to test. With no pull request, it
 is its own issue titled `TEST-WANTED [<profile>] <one line>`, closed by its author when done, so that
 [a search for `TEST-WANTED`](https://git.leonida.now/leonida/mandy/issues?state=open&q=TEST-WANTED) lists what is
-waiting; labels would do better if maintainers add them:
+waiting (it reads whole issues, so the requests are the ones so titled); labels would do better if maintainers add
+them:
 
 ```
 TEST-WANTED | <date UTC> | from: <forge handle> | to: <a handle, or any> | AI-assisted: <tool>
