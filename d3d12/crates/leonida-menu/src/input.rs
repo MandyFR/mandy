@@ -45,6 +45,7 @@ pub const PAD_UP: u16 = 0x0001;
 pub const PAD_DOWN: u16 = 0x0002;
 pub const PAD_LEFT: u16 = 0x0004;
 pub const PAD_RIGHT: u16 = 0x0008;
+pub const PAD_LB: u16 = 0x0100;
 pub const PAD_RB: u16 = 0x0200;
 pub const PAD_A: u16 = 0x1000;
 pub const PAD_B: u16 = 0x2000;
@@ -225,6 +226,70 @@ pub fn withheld(mask: u16, vk: u8) -> bool {
         .any(|(i, (k, _))| *k == vk && mask & (1 << i) != 0)
 }
 
+/// Leonida: what the F1 settings menu (`leonida-gpu`, `host/menu.rs`)
+/// takes from a pad, as the keys it stands for: RB with d-pad Right opens
+/// and closes it (F1; the trainer menu has RB with Left), the d-pad moves
+/// and changes (the arrows), A confirms (Enter), B closes (Esc), LB and RB
+/// turn the page (Shift+Tab, Tab).
+pub mod settings_pad {
+    use super::{PAD_A, PAD_B, PAD_DOWN, PAD_LB, PAD_LEFT, PAD_RB, PAD_RIGHT, PAD_UP};
+
+    pub const VK_TAB: u16 = 0x09;
+    pub const VK_RETURN: u16 = 0x0D;
+    pub const VK_ESCAPE: u16 = 0x1B;
+    pub const VK_LEFT: u16 = 0x25;
+    pub const VK_UP: u16 = 0x26;
+    pub const VK_RIGHT: u16 = 0x27;
+    pub const VK_DOWN: u16 = 0x28;
+    pub const VK_F1: u16 = 0x70;
+    /// The previous page: no key of its own on the keyboard (Shift+Tab), so a code of the menu's.
+    pub const PREVIOUS_PAGE: u16 = 0x1_09;
+
+    /// The keys held for pad `buttons`: RB with Right is F1 alone.
+    pub fn held(buttons: u16) -> Vec<u16> {
+        if buttons & PAD_RB != 0 && buttons & PAD_RIGHT != 0 {
+            return vec![VK_F1];
+        }
+        [
+            (PAD_UP, VK_UP),
+            (PAD_DOWN, VK_DOWN),
+            (PAD_LEFT, VK_LEFT),
+            (PAD_RIGHT, VK_RIGHT),
+            (PAD_A, VK_RETURN),
+            (PAD_B, VK_ESCAPE),
+            (PAD_LB, PREVIOUS_PAGE),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| buttons & bit != 0)
+        .map(|(_, vk)| vk)
+        .collect()
+    }
+
+    /// RB turns the page when it is let go without Right pressed while it
+    /// was held, so the combination that closes the menu turns no page.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Bumper {
+        down: bool,
+        chord: bool,
+    }
+
+    impl Bumper {
+        /// The next page's Tab, once, when RB alone is let go.
+        pub fn step(&mut self, buttons: u16) -> Option<u16> {
+            let down = buttons & PAD_RB != 0;
+            let was = std::mem::replace(&mut self.down, down);
+            if down {
+                self.chord |= buttons & (PAD_RIGHT | PAD_LEFT) != 0;
+                if !was {
+                    self.chord = buttons & (PAD_RIGHT | PAD_LEFT) != 0;
+                }
+                return None;
+            }
+            (was && !std::mem::take(&mut self.chord)).then_some(VK_TAB)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,4 +358,33 @@ mod tests {
         // Pressed again with the menu closed: the title sees it.
         assert_eq!(w.update(false, enter), 0);
     }
+
+    #[test]
+    fn the_settings_menu_reads_the_pad_as_its_keys() {
+        use super::settings_pad::*;
+        assert_eq!(held(PAD_RB | PAD_RIGHT), [VK_F1], "RB + Right opens and closes, alone");
+        assert_eq!(held(PAD_UP | PAD_A), [VK_UP, VK_RETURN]);
+        assert_eq!(held(PAD_B), [VK_ESCAPE]);
+        assert_eq!(held(PAD_LB), [PREVIOUS_PAGE]);
+        assert!(held(PAD_RB).is_empty(), "RB turns the page when let go");
+        assert!(held(0).is_empty());
+    }
+
+    #[test]
+    fn rb_turns_the_page_when_let_go_alone() {
+        use super::settings_pad::*;
+        let mut b = Bumper::default();
+        assert_eq!(b.step(PAD_RB), None);
+        assert_eq!(b.step(0), Some(VK_TAB));
+        assert_eq!(b.step(0), None, "once");
+        // With Right (the combination that closes the menu): no page.
+        assert_eq!(b.step(PAD_RB), None);
+        assert_eq!(b.step(PAD_RB | PAD_RIGHT), None);
+        assert_eq!(b.step(PAD_RB), None);
+        assert_eq!(b.step(0), None);
+        // And the next press alone turns it again.
+        b.step(PAD_RB);
+        assert_eq!(b.step(0), Some(VK_TAB));
+    }
+
 }

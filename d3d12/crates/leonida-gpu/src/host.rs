@@ -6188,6 +6188,11 @@ mod panel;
 mod frametime;
 // Leonida: the F1 settings menu and the frame-rate line, in every build.
 mod menu;
+// Leonida: F3 in the launcher's look (the fps pill, the panel's level) and what it reads of the system.
+// (Read by the full panel, a diagnostics part, beside the pill.)
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) mod facts;
+mod hud;
 // Leonida: the trainer menu laid over the picture (`leonida-menu`, F4).
 mod trainer;
 mod place;
@@ -13505,6 +13510,8 @@ struct Presenter {
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
     menu: menu::Menu,
+    /// Leonida: F3's fps pill (`hud`).
+    hud: hud::Hud,
     /// Leonida: the trainer menu (`trainer`).
     trainer: trainer::Overlay,
     /// What the Lua mods draw (`leonida-lua`): the same overlay, with a place of its own.
@@ -14397,6 +14404,7 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, shown, format);
+            p.hud.draw(self, copy, &back, shown, format);
             p.menu.draw(self, copy, &back, shown, format);
             // Leonida: what the Lua mods draw, then the trainer menu, where the
             // panel and the F1 menu are put (so frame generation sees all alike).
@@ -14494,6 +14502,7 @@ impl Host {
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
+            p.hud.frame(p.height);
             p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
@@ -14584,6 +14593,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
                 menu: menu::Menu::new(),
+                hud: hud::Hud::new(),
                 trainer: trainer::Overlay::new(height),
                 lua: trainer::Overlay::idle(),
                 tearing,
@@ -14655,6 +14665,15 @@ impl Host {
     pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
         // SAFETY: a plain query on the adapter kept with this device.
         unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.VendorId)
+    }
+
+    /// Leonida: the name and dedicated memory (bytes) of the card running the host device, for the F3 panel.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) fn adapter_name(&self) -> Option<(String, u64)> {
+        // SAFETY: a plain query on the adapter kept with this device.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.DedicatedVideoMemory as u64))
     }
 
     /// The card's memory as the system accounts it to this process, in

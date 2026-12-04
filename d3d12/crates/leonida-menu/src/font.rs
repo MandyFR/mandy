@@ -12,6 +12,30 @@ pub enum Face {
     Body,
     /// The caption bar: a heavier body face.
     Bold,
+    /// Leonida: build ids and other fixed-width text (the F3 panel's header).
+    Mono,
+}
+
+/// Characters past ASCII the styled F1 menu and F3 panel use (separators,
+/// arrows, keycaps), rasterised with the ASCII ones.
+pub const EXTRA: [char; 13] = [
+    '\u{b7}', '\u{2192}', '\u{d7}', '\u{2039}', '\u{203a}', '\u{2190}', '\u{2191}', '\u{2193}', '\u{2026}', '\u{2264}',
+    '\u{2715}', '\u{25cf}', '\u{271a}',
+];
+
+/// The ASCII stand-in of an [`EXTRA`] character, for a font that lacks it
+/// (the dot font).
+pub fn stand_in(c: char) -> char {
+    match c {
+        '\u{b7}' | '\u{25cf}' | '\u{2026}' => '.',
+        '\u{2192}' | '\u{203a}' => '>',
+        '\u{2190}' | '\u{2039}' | '\u{2264}' => '<',
+        '\u{d7}' | '\u{2715}' => 'x',
+        '\u{2191}' => '^',
+        '\u{2193}' => 'v',
+        '\u{271a}' => '+',
+        c => c,
+    }
 }
 
 /// One character's picture: `alpha` is `width * height` coverage bytes
@@ -35,12 +59,20 @@ pub struct Atlas {
     /// Above and below the baseline, in pixels.
     pub ascent: i32,
     pub descent: i32,
+    /// Leonida: the [`EXTRA`] characters the font has.
+    pub extra: Vec<(char, Glyph)>,
 }
 
 impl Atlas {
-    /// The glyph of `c`; `?` for one it does not have.
+    /// The glyph of `c`; its ASCII stand-in, or `?`, for one it does not have.
     pub fn glyph(&self, c: char) -> Option<&Glyph> {
         let at = |c: u32| c.checked_sub(32).and_then(|i| self.glyphs.get(i as usize));
+        if (c as u32) > 126 {
+            if let Some((_, g)) = self.extra.iter().find(|(e, _)| *e == c) {
+                return Some(g);
+            }
+            return at(stand_in(c) as u32).or_else(|| at(u32::from(b'?')));
+        }
         at(c as u32).or_else(|| at(u32::from(b'?')))
     }
 
@@ -110,6 +142,7 @@ impl FontSource for Dots {
             glyphs,
             ascent: 8 * dot as i32,
             descent: 2 * dot as i32,
+            extra: Vec::new(),
         }
     }
 }
@@ -194,5 +227,15 @@ mod tests {
         );
         // Bold is wider.
         assert!(Dots.atlas(Face::Bold, 20).measure("A") > a.measure("A"));
+    }
+
+    #[test]
+    fn extra_characters_fall_back_to_their_stand_ins() {
+        let a = Dots.atlas(Face::Body, 20);
+        assert_eq!(a.glyph('\u{2192}').unwrap().alpha, a.glyph('>').unwrap().alpha);
+        assert_eq!(a.glyph('\u{b7}').unwrap().alpha, a.glyph('.').unwrap().alpha);
+        for c in EXTRA {
+            assert_ne!(stand_in(c), c, "{c} has a stand-in");
+        }
     }
 }

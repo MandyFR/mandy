@@ -377,6 +377,36 @@ impl Overlay {
         self.draw_frame(host, list, back, size, format, frame, false);
     }
 
+    /// Leonida: records a picture of the F3 overlay or the F1 menu
+    /// (`super::hud`, `super::panel`, `super::menu`; one layer, no rows)
+    /// onto `back` with its top left corner at `origin`, as the mods'
+    /// drawings are. False once it cannot be drawn (the caller falls back
+    /// to its classic look).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_picture(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+        version: u64,
+        layers: std::sync::Arc<leonida_menu::paint::Layers>,
+        origin: (i32, i32),
+    ) -> bool {
+        if self.failed {
+            return false;
+        }
+        let frame = leonida_menu::Frame { version, layers, origin: Some(origin) };
+        self.draw_frame(host, list, back, size, format, frame, false);
+        !self.failed
+    }
+
+    /// Whether it could not be drawn and stays off.
+    pub(super) fn failed(&self) -> bool {
+        self.failed
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_frame(
         &mut self,
@@ -396,7 +426,7 @@ impl Overlay {
         let under = if is_menu { super::panel::lines_taken(height) } else { 0 };
         #[cfg(not(feature = "diagnostics"))]
         let under = {
-            let _ = is_menu;
+            let _ = (is_menu, height);
             0
         };
         let target = host.rtv(Some(back), None);
@@ -710,9 +740,9 @@ fn provide() {
         {
             use std::sync::atomic::Ordering::Relaxed;
             knobs::PANEL.provide(
-                || super::panel::shown().load(Relaxed),
+                super::hud::panel_shown,
                 |on| {
-                    super::panel::shown().store(on, Relaxed);
+                    super::hud::show_panel(on);
                     Ok(())
                 },
             );

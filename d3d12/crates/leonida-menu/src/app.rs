@@ -56,7 +56,25 @@ pub fn withheld_key(vk: u8) -> bool {
 
 /// The XInput buttons the title must not see now.
 pub fn withheld_pad() -> u16 {
-    WITHHELD_PAD.load(Ordering::Relaxed)
+    WITHHELD_PAD.load(Ordering::Relaxed) | SETTINGS_PAD.load(Ordering::Relaxed)
+}
+
+/// Leonida: the pad buttons the F1 settings menu (`leonida-gpu`) keeps from
+/// the title, and whether it takes the whole pad (open: sticks and triggers
+/// too).
+static SETTINGS_PAD: AtomicU16 = AtomicU16::new(0);
+static SETTINGS_TAKES_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Told by the F1 settings menu: the buttons it keeps (its opening
+/// combination until let go) and whether it takes the whole pad.
+pub fn set_settings_pad(buttons: u16, whole: bool) {
+    SETTINGS_PAD.store(buttons, Ordering::Relaxed);
+    SETTINGS_TAKES_PAD.store(whole, Ordering::Relaxed);
+}
+
+/// Whether the title must see no pad at all (the F1 settings menu is open).
+pub fn pad_taken() -> bool {
+    SETTINGS_TAKES_PAD.load(Ordering::Relaxed)
 }
 
 /// What a present draws.
