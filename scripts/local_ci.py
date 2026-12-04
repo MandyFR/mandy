@@ -10,14 +10,19 @@ merged into main in a temporary worktree under %TEMP%\\mandy-ci (the user's chec
 the worktree is removed. Full logs stay in %TEMP%\\mandy-ci\\<pr>-<sha>\\; the comment carries the result per step, the
 SHAs, the machine, and for a failing step its last lines after a scrub that removes absolute paths and the user name.
 
-Posting uses MANDY_FORGEJO_TOKEN, else the credentials Git already stored for git.leonida.now (`git credential
-fill`, never interactive). They go to that host's API over HTTPS in an Authorization header, never in a URL, a log or
-a file, and never follow a redirect. A second run on the same head updates the earlier comment instead of adding one.
+Posting needs MANDY_FORGEJO_TOKEN: a token limited to commenting and setting commit statuses (CONTRIBUTING.md
+says which scopes). It goes to that host's API over HTTPS in an Authorization header, never in a URL, a log or a
+file, never follows a redirect, and is removed from any text the comment quotes. A second run on the same head
+updates the earlier comment instead of adding one.
 
-The checks run the pull request's own code (its scripts, tests, build.rs files) with your user's rights: read the
-diff before running it. Its steps get an environment without MANDY_FORGEJO_TOKEN, LEONIDA_GAME_DIR or any other
-token, password or secret variable, and a pull request that changes how the checks themselves run (build.rs,
-rust-toolchain, .cargo/config, conftest.py, the test runners, this script) is refused unless --trust-pr-code is given.
+The checks run the pull request's own code (its scripts, tests, build.rs files) with your user's rights. Hostile
+code could still read what this account can read, Git's stored credentials included: read the diff before running
+it. Its steps get only a short allowed list of environment variables (no token, password, proxy or game folder),
+Python runs isolated (-I) and writes no bytecode, the reused worktree is cleaned of every untracked file, and a pull
+request that changes how the checks run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py, pytest.ini,
+pyproject.toml, setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file at the top of the repository, the
+test runners, scripts/check_no_game_data.py, this script, xtask) is refused unless --trust-pr-code is given together
+with --expect-head for it.
 
 It never starts the game, and refuses the Rust steps while leonida.exe or gta6rt.exe runs.
 """
@@ -62,6 +67,10 @@ def scrub(text, user=None, extra_paths=()):
     text = re.sub(r"(?<![\w.])/(?:c|d|e|home|Users|tmp|mnt|opt|usr|var)/[^\s:'\"<>|]*", "<path>", text)
     if user:
         text = re.sub(re.escape(user), "<user>", text, flags=re.I)
+    token = os.environ.get("MANDY_FORGEJO_TOKEN")
+    if token and len(token) >= 8:
+        text = text.replace(token, "<token>")
+    text = re.sub(r"\b[0-9a-f]{40}\b(?=[^\n]*(token|password|authorization))", "<token>", text, flags=re.I)
     return text
 
 
@@ -93,21 +102,32 @@ def auth_header(username, password, token):
     return None
 
 
-# Variables the pull request's code never sees: what posts on the account, and where the game is.
-SECRET_VARS = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_?KEY|^LEONIDA_GAME_DIR$|"
-                         r"^LEONIDA_MOVIE$|^GCM_|^GIT_ASKPASS$|^SSH_AUTH_SOCK$", re.I)
+# The only variables the pull request's code gets: what Windows, Python, Rust and the C++ tools need to run. No
+# token, password, proxy, Git configuration or game folder (an allow list: a new secret name is never let through).
+ALLOWED_VARS = re.compile(r"^(PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|"
+                          r"HOMEDRIVE|HOMEPATH|USERNAME|USER|LOCALAPPDATA|APPDATA|PROGRAMDATA|ALLUSERSPROFILE|"
+                          r"PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432|COMMONPROGRAMFILES|COMMONPROGRAMFILES\(X86\)|"
+                          r"COMMONPROGRAMW6432|NUMBER_OF_PROCESSORS|PROCESSOR_\w+|OS|LANG|LC_\w+|TERM|"
+                          r"CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN|INCLUDE|LIB|LIBPATH|EXTERNAL_INCLUDE|"
+                          r"VCINSTALLDIR|VCTOOLSINSTALLDIR|VCTOOLSVERSION|VCTOOLSREDISTDIR|VSINSTALLDIR|VSCMD_\w+|"
+                          r"VISUALSTUDIOVERSION|WINDOWSSDK\w*|WINDOWSLIBPATH|UCRTVERSION|UNIVERSALCRTSDKDIR|"
+                          r"DEVENVDIR|PLATFORM|FRAMEWORK\w*|PYTHONIOENCODING|PYTHONUTF8)$", re.I)
 
 
 def safe_env(environ=None):
-    """The environment the checks run in: this one without tokens, passwords, secrets or the game's folder."""
+    """The environment the checks run in: the allowed variables of this one, Python without bytecode files."""
     environ = os.environ if environ is None else environ
-    return {k: v for k, v in environ.items() if not SECRET_VARS.search(k)}
+    env = {k: v for k, v in environ.items() if ALLOWED_VARS.match(k)}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
 
 
 # Files that change how the checks themselves run: a pull request touching one is run only with --trust-pr-code.
-SENSITIVE = re.compile(r"(^|/)build\.rs$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/config(\.toml)?$|"
-                       r"(^|/)conftest\.py$|^scripts/run_standalone_tests\.py$|^scripts/run_semantic_tests\.py$|"
-                       r"^scripts/local_ci\.py$|^scripts/run_ci_local\.ps1$|^d3d12/xtask/|(^|/)\.cargo/")
+SENSITIVE = re.compile(r"(^|/)build\.rs$|(^|/)Cargo\.toml$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/|"
+                       r"(^|/)conftest\.py$|(^|/)pytest\.ini$|(^|/)pyproject\.toml$|(^|/)setup\.cfg$|(^|/)tox\.ini$|"
+                       r"(^|/)(site|user)customize\.py$|\.pth$|^[^/]+\.py$|^scripts/run_standalone_tests\.py$|"
+                       r"^scripts/run_semantic_tests\.py$|^scripts/check_no_game_data\.py$|^scripts/local_ci\.py$|"
+                       r"^scripts/run_ci_local\.ps1$|^d3d12/xtask/", re.I)
 
 
 def sensitive_changes(changed):
@@ -501,8 +521,9 @@ def cargo_detail(output):
 
 
 def prepare_tree(repo, tree, main, clean=False):
-    """The reused worktree at `main`: registered once, then checked out again (git checkout --force, git clean
-    without -x so caches stay) instead of recreated. --clean starts it over."""
+    """The reused worktree at `main`: registered once, then checked out again (git checkout --force, git clean -x:
+    no file a pull request left, ignored ones included, survives into the next) instead of recreated. The Rust
+    build cache lives outside it (CARGO_TARGET_DIR). --clean starts it over."""
     registered = tree.replace("\\", "/").lower() in git(repo, "worktree", "list", "--porcelain",
                                                          check=False).stdout.replace("\\", "/").lower()
     if clean or (os.path.exists(tree) and not registered):
@@ -516,7 +537,20 @@ def prepare_tree(repo, tree, main, clean=False):
         return
     git(tree, "merge", "--abort", check=False)
     git(tree, "checkout", "-q", "--force", "--detach", main)
-    git(tree, "clean", "-q", "-fd")
+    git(tree, "clean", "-q", "-fdx")
+
+
+def pick_remote(repo, run_git=None):
+    """The remote that already points at the project (any name, .git or not), else a new `leonida-now` one."""
+    run_git = run_git or git
+    lines = run_git(repo, "remote", "-v").stdout.splitlines()
+    want = REMOTE_URL.rstrip("/").removesuffix(".git").lower()
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].rstrip("/").removesuffix(".git").lower() == want:
+            return parts[0]
+    run_git(repo, "remote", "add", "leonida-now", REMOTE_URL)
+    return "leonida-now"
 
 
 def run_pr(repo, pr, args):
@@ -551,7 +585,7 @@ def run_pr(repo, pr, args):
     print("  runs this pull request's code with your rights (no tokens or game folder in its environment): "
           "read its diff first", flush=True)
     risky = sensitive_changes(changed)
-    if risky and not args.trust_pr_code:
+    if risky and not (args.trust_pr_code and expected):
         print(f"  #{pr} changes how the checks run ({', '.join(risky[:5])}): read them, then run again with "
               "--trust-pr-code. Nothing run, nothing posted.", flush=True)
         return False
@@ -607,12 +641,15 @@ def run_pr(repo, pr, args):
     py, rs = run.group(), run.group()
 
     def python_group():
-        py.step("Compile Python", [sys.executable, "-m", "compileall", "-q", "make_game.py", "tools", "tests"])
+        py.step("Compile Python", [sys.executable, "-I", "-B", "-m", "compileall", "-q", "make_game.py", "tools",
+                "tests"])
         py.step("make_game.py --help", [sys.executable, "-I", "make_game.py", "--help"])
         py.step("Python tests (standard library)", [sys.executable, "-I", "scripts/run_standalone_tests.py", "-j",
                 str(max(1, plan["python"]))], stdin="\n".join(standalone) + "\n", detail_from=standalone_detail)
-        if subprocess.run([sys.executable, "-m", "pytest", "--version"], capture_output=True).returncode == 0:
-            py.step("Python tests (pytest)", [sys.executable, "-m", "pytest", "-q", *pytest_files],
+        if subprocess.run([sys.executable, "-I", "-m", "pytest", "--version"], capture_output=True,
+                          env=safe_env()).returncode == 0:
+            py.step("Python tests (pytest)", [sys.executable, "-I", "-B", "-m", "pytest", "-q", "-p",
+                    "no:cacheprovider", *pytest_files],
                     detail_from=pytest_detail)
         else:
             py.note("Python tests (pytest)", "SKIP",
@@ -675,20 +712,10 @@ def finish(repo, pr, head, main, run, args):
 
 
 def credentials(repo, environ=None, run=subprocess.run):
-    """MANDY_FORGEJO_TOKEN when set (Git's store is then not asked at all), else Git's stored credentials for the
-    host, asked without any prompt or window (GIT_TERMINAL_PROMPT=0, GCM_INTERACTIVE=never)."""
+    """The header from MANDY_FORGEJO_TOKEN, a token limited to comments and commit statuses; None without one. Git's
+    stored credentials are never used: they are the account's password, with every right on every repository."""
     environ = os.environ if environ is None else environ
-    token = environ.get("MANDY_FORGEJO_TOKEN")
-    if token:
-        return auth_header(None, None, token)
-    try:
-        r = run(["git", "-C", repo, "credential", "fill"], input=f"protocol=https\nhost={HOST}\n\n",
-                capture_output=True, text=True, timeout=60,
-                env=dict(environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never"))
-        user, password = parse_credential(r.stdout) if r.returncode == 0 else (None, None)
-    except (OSError, subprocess.SubprocessError):
-        user, password = None, None
-    return auth_header(user, password, None)
+    return auth_header(None, None, environ.get("MANDY_FORGEJO_TOKEN"))
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -713,7 +740,8 @@ def api(method, path, header, payload=None):
 def post(repo, pr, head, body, status=None):
     header = credentials(repo)
     if not header:
-        print("  no credentials for git.leonida.now (push once, or set MANDY_FORGEJO_TOKEN)", flush=True)
+        print("  not posted: set MANDY_FORGEJO_TOKEN to a token limited to comments and commit statuses "
+              "(CONTRIBUTING.md)", flush=True)
         return None
     base = f"/repos/{OWNER}/{REPO}/issues"
     try:
@@ -756,14 +784,15 @@ def main(argv=None):
     parser.add_argument("--expect-head", action="append", default=[], metavar="PR=SHA",
                         help="refuse to run a pull request whose head does not start with SHA (repeatable)")
     args = parser.parse_args(argv)
+    if args.trust_pr_code and not args.expect_head:
+        parser.error("--trust-pr-code needs --expect-head PR=SHA: the head you read is the head that runs")
     try:
         args.expect_head = {int(k): v.lower() for k, v in (item.split("=", 1) for item in args.expect_head)}
     except ValueError:
         parser.error("--expect-head takes PR=SHA")
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    remotes = git(repo, "remote").stdout.split()
-    if REMOTE not in remotes:
-        git(repo, "remote", "add", REMOTE, REMOTE_URL)
+    global REMOTE
+    REMOTE = pick_remote(repo)
     ok = True
     for pr in args.pr:
         ok = run_pr(repo, pr, args) and ok

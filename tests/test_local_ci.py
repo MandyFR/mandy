@@ -59,15 +59,10 @@ class Credentials(unittest.TestCase):
         self.assertEqual(header, "token tok")
         self.assertEqual(calls, [])
 
-    def test_git_is_asked_without_any_prompt_or_window(self):
-        seen = {}
-
-        def run(cmd, **kw):
-            seen.update(kw["env"])
-            return subprocess.CompletedProcess(cmd, 0, "username=bob\npassword=pw\n", "")
-        self.assertTrue(local_ci.credentials("repo", {"PATH": "x"}, run=run).startswith("Basic "))
-        self.assertEqual(seen.get("GIT_TERMINAL_PROMPT"), "0")
-        self.assertEqual(seen.get("GCM_INTERACTIVE"), "never")
+    def test_without_a_token_nothing_and_git_is_never_asked(self):
+        calls = []
+        self.assertIsNone(local_ci.credentials("repo", {"PATH": "x"}, run=lambda *a, **k: calls.append(a)))
+        self.assertEqual(calls, [])
 
     def test_token_when_git_has_none(self):
         self.assertEqual(local_ci.auth_header(None, None, "tok"), "token tok")
@@ -95,15 +90,47 @@ class PullRequestCode(unittest.TestCase):
     def test_its_environment_has_no_token_password_or_game_folder(self):
         env = local_ci.safe_env({"PATH": "p", "MANDY_FORGEJO_TOKEN": "t", "GITHUB_TOKEN": "g", "GH_TOKEN": "h",
                                  "LEONIDA_GAME_DIR": "D:/game", "LEONIDA_MOVIE": "m", "SOME_PASSWORD": "x",
-                                 "GCM_INTERACTIVE": "never", "LEONIDA_LOG": "1", "CARGO_HOME": "c"})
-        self.assertEqual(env, {"PATH": "p", "LEONIDA_LOG": "1", "CARGO_HOME": "c"})
+                                 "GCM_INTERACTIVE": "never", "FORGEJO_PAT": "f", "GITEA_PAT": "g",
+                                 "AWS_SECRET_ACCESS_KEY": "a", "HTTPS_PROXY": "http://u:p@proxy",
+                                 "GIT_CONFIG_PARAMETERS": "x", "SystemRoot": "C:/Windows", "CARGO_HOME": "c",
+                                 "INCLUDE": "i", "LEONIDA_LOG": "1"})
+        self.assertEqual(env, {"PATH": "p", "SystemRoot": "C:/Windows", "CARGO_HOME": "c", "INCLUDE": "i",
+                               "PYTHONDONTWRITEBYTECODE": "1"})
 
     def test_changes_to_how_the_checks_run_are_found(self):
         changed = ["d3d12/crates/leonida-gpu/build.rs", "rust-toolchain.toml", "d3d12/.cargo/config.toml",
                    "tests/conftest.py", "scripts/run_standalone_tests.py", "scripts/local_ci.py",
-                   "d3d12/xtask/src/main.rs", "tools/leonida_launcher.py", "d3d12/crates/leonida-gpu/src/hwrt.rs",
-                   "docs/build.rs.md"]
-        self.assertEqual(local_ci.sensitive_changes(changed), changed[:7])
+                   "d3d12/xtask/src/main.rs", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini",
+                   "tools/sitecustomize.py", "x.pth", "compileall.py", "scripts/check_no_game_data.py",
+                   "d3d12/crates/leonida-gpu/Cargo.toml",
+                   "tools/leonida_launcher.py", "d3d12/crates/leonida-gpu/src/hwrt.rs", "docs/build.rs.md",
+                   "tests/test_local_ci.py"]
+        self.assertEqual(local_ci.sensitive_changes(changed), changed[:16])
+
+    def test_trust_needs_the_head_that_was_read(self):
+        with self.assertRaises(SystemExit):
+            local_ci.main(["--pr", "1", "--trust-pr-code"])
+
+    def test_the_token_never_reaches_a_comment(self):
+        old = os.environ.get("MANDY_FORGEJO_TOKEN")
+        os.environ["MANDY_FORGEJO_TOKEN"] = "abcdef0123456789"
+        try:
+            self.assertEqual(local_ci.scrub("leaked abcdef0123456789 here", user=""), "leaked <token> here")
+        finally:
+            if old is None:
+                os.environ.pop("MANDY_FORGEJO_TOKEN", None)
+            else:
+                os.environ["MANDY_FORGEJO_TOKEN"] = old
+
+    def test_an_existing_remote_for_the_project_is_reused(self):
+        calls = []
+
+        def run_git(repo, *args):
+            calls.append(args)
+            out = "leonidanow\thttps://git.leonida.now/leonida/mandy (fetch)\n" if args == ("remote", "-v") else ""
+            return subprocess.CompletedProcess(args, 0, out, "")
+        self.assertEqual(local_ci.pick_remote("repo", run_git), "leonidanow")
+        self.assertEqual(calls, [("remote", "-v")])
 
     def test_steps_run_in_the_safe_environment_by_default(self):
         seen = {}
