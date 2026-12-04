@@ -16,6 +16,7 @@ param(
     [switch]$AiAssisted,
     [int]$Jobs = 0,
     [switch]$Clean,
+    [switch]$TrustPrCode,   # run a pull request that changes how the checks run, after reading those changes
     [string[]]$ExpectHead = @()   # PR=SHA: refuse a pull request whose head is not that commit
 )
 $ErrorActionPreference = 'Stop'
@@ -27,6 +28,7 @@ if ($Quick) { $argsList += '--quick' }
 if ($Full) { $argsList += '--full' }
 if ($AiAssisted) { $argsList += '--ai-assisted' }
 if ($Jobs -gt 0) { $argsList += @('--jobs', "$Jobs") }
+if ($TrustPrCode) { $argsList += '--trust-pr-code' }
 if ($Clean) { $argsList += '--clean' }
 foreach ($e in $ExpectHead) { $argsList += @('--expect-head', $e) }
 $python = (Get-Command python -ErrorAction SilentlyContinue)

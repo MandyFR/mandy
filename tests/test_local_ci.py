@@ -1,8 +1,12 @@
 """scripts/local_ci.py: the summary, the scrub of paths and user names, the test split and the credential header."""
 import base64
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 import local_ci  # noqa: E402
@@ -40,10 +44,30 @@ class Split(unittest.TestCase):
 
 
 class Credentials(unittest.TestCase):
-    def test_git_credentials_first(self):
+    def test_the_token_first(self):
         user, password = local_ci.parse_credential("protocol=https\nhost=x\nusername=bob\npassword=s3cret\n")
-        header = local_ci.auth_header(user, password, "tok")
+        self.assertEqual(local_ci.auth_header(user, password, "tok"), "token tok")
+
+    def test_git_credentials_when_there_is_no_token(self):
+        user, password = local_ci.parse_credential("protocol=https\nhost=x\nusername=bob\npassword=s3cret\n")
+        header = local_ci.auth_header(user, password, None)
         self.assertEqual(header, "Basic " + base64.b64encode(b"bob:s3cret").decode())
+
+    def test_with_a_token_git_is_never_asked(self):
+        calls = []
+        header = local_ci.credentials("repo", {"MANDY_FORGEJO_TOKEN": "tok"}, run=lambda *a, **k: calls.append(a))
+        self.assertEqual(header, "token tok")
+        self.assertEqual(calls, [])
+
+    def test_git_is_asked_without_any_prompt_or_window(self):
+        seen = {}
+
+        def run(cmd, **kw):
+            seen.update(kw["env"])
+            return subprocess.CompletedProcess(cmd, 0, "username=bob\npassword=pw\n", "")
+        self.assertTrue(local_ci.credentials("repo", {"PATH": "x"}, run=run).startswith("Basic "))
+        self.assertEqual(seen.get("GIT_TERMINAL_PROMPT"), "0")
+        self.assertEqual(seen.get("GCM_INTERACTIVE"), "never")
 
     def test_token_when_git_has_none(self):
         self.assertEqual(local_ci.auth_header(None, None, "tok"), "token tok")
@@ -54,6 +78,53 @@ class Credentials(unittest.TestCase):
     def test_the_url_never_holds_credentials(self):
         self.assertNotIn("@", local_ci.REMOTE_URL)
         self.assertTrue(local_ci.REMOTE_URL.startswith("https://"))
+
+
+class Redirects(unittest.TestCase):
+    def test_a_redirect_is_refused_so_the_header_never_leaves_the_host(self):
+        req = urllib.request.Request("https://git.leonida.now/api/v1/x", headers={"Authorization": "token tok"})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            local_ci.NoRedirect().redirect_request(req, None, 302, "Found", {}, "https://elsewhere.example/x")
+        self.assertEqual(ctx.exception.code, 302)
+
+    def test_the_api_opener_carries_the_refusing_handler(self):
+        self.assertTrue(any(isinstance(h, local_ci.NoRedirect) for h in local_ci.OPENER.handlers))
+
+
+class PullRequestCode(unittest.TestCase):
+    def test_its_environment_has_no_token_password_or_game_folder(self):
+        env = local_ci.safe_env({"PATH": "p", "MANDY_FORGEJO_TOKEN": "t", "GITHUB_TOKEN": "g", "GH_TOKEN": "h",
+                                 "LEONIDA_GAME_DIR": "D:/game", "LEONIDA_MOVIE": "m", "SOME_PASSWORD": "x",
+                                 "GCM_INTERACTIVE": "never", "LEONIDA_LOG": "1", "CARGO_HOME": "c"})
+        self.assertEqual(env, {"PATH": "p", "LEONIDA_LOG": "1", "CARGO_HOME": "c"})
+
+    def test_changes_to_how_the_checks_run_are_found(self):
+        changed = ["d3d12/crates/leonida-gpu/build.rs", "rust-toolchain.toml", "d3d12/.cargo/config.toml",
+                   "tests/conftest.py", "scripts/run_standalone_tests.py", "scripts/local_ci.py",
+                   "d3d12/xtask/src/main.rs", "tools/leonida_launcher.py", "d3d12/crates/leonida-gpu/src/hwrt.rs",
+                   "docs/build.rs.md"]
+        self.assertEqual(local_ci.sensitive_changes(changed), changed[:7])
+
+    def test_steps_run_in_the_safe_environment_by_default(self):
+        seen = {}
+        real = local_ci.subprocess.run
+
+        def run(cmd, **kw):
+            seen.update(kw["env"])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        old = os.environ.get("MANDY_FORGEJO_TOKEN")
+        os.environ["MANDY_FORGEJO_TOKEN"] = "secret-for-test"
+        local_ci.subprocess.run = run
+        try:
+            with tempfile.TemporaryDirectory() as logs:
+                local_ci.Run(logs, logs, ()).step("x", ["x"])
+        finally:
+            local_ci.subprocess.run = real
+            if old is None:
+                os.environ.pop("MANDY_FORGEJO_TOKEN", None)
+            else:
+                os.environ["MANDY_FORGEJO_TOKEN"] = old
+        self.assertNotIn("MANDY_FORGEJO_TOKEN", seen)
 
 
 class Summary(unittest.TestCase):

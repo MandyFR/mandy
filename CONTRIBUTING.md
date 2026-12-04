@@ -109,8 +109,12 @@ It uses the whole PC: every logical CPU but one or two, Python tests and Rust st
 by the free memory (about 1.5 GB each), rust-lld as the linker on Windows when it links here. It prints what it picked
 at the start; `-Jobs N` sets the number instead. The worktree and the Rust build cache stay in `%LOCALAPPDATA%\mandy-ci`
 between runs, so a second run rebuilds only what changed; `-Clean` starts the worktree over. It never starts the game. The comment lists each step, the SHAs and the machine; full logs stay in
-`%TEMP%\mandy-ci\`. It posts with the credentials Git already stored for git.leonida.now (else `MANDY_FORGEJO_TOKEN`),
-only on an open pull request whose head is the commit it checked, and updates its earlier comment for the same head.
+`%TEMP%\mandy-ci\`. It posts with `MANDY_FORGEJO_TOKEN` (else the credentials Git already stored for git.leonida.now,
+asked without any prompt), never follows a redirect, only on an open pull request whose head is the commit it checked,
+and updates its earlier comment for the same head. It runs the pull request's code with your rights: read the diff
+first. That code gets no token, password or game folder in its environment, and a pull request that changes how the
+checks run (build.rs, rust-toolchain, .cargo/config, conftest.py, the test runners, the CI script) is refused unless
+you add `-TrustPrCode` after reading those changes.
 A merge without a posted local result is the same as a merge without CI.
 
 Before opening or updating a pull request on git.leonida.now, run `scripts/run_ci_local.ps1 -Pr <N>`: it posts a

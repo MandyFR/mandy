@@ -10,9 +10,14 @@ merged into main in a temporary worktree under %TEMP%\\mandy-ci (the user's chec
 the worktree is removed. Full logs stay in %TEMP%\\mandy-ci\\<pr>-<sha>\\; the comment carries the result per step, the
 SHAs, the machine, and for a failing step its last lines after a scrub that removes absolute paths and the user name.
 
-Posting reuses the credentials Git already stored for git.leonida.now (`git credential fill`), else
-MANDY_FORGEJO_TOKEN. They go to that host's API over HTTPS in an Authorization header, never in a URL, a log or a
-file. A second run on the same head updates the earlier comment instead of adding one.
+Posting uses MANDY_FORGEJO_TOKEN, else the credentials Git already stored for git.leonida.now (`git credential
+fill`, never interactive). They go to that host's API over HTTPS in an Authorization header, never in a URL, a log or
+a file, and never follow a redirect. A second run on the same head updates the earlier comment instead of adding one.
+
+The checks run the pull request's own code (its scripts, tests, build.rs files) with your user's rights: read the
+diff before running it. Its steps get an environment without MANDY_FORGEJO_TOKEN, LEONIDA_GAME_DIR or any other
+token, password or secret variable, and a pull request that changes how the checks themselves run (build.rs,
+rust-toolchain, .cargo/config, conftest.py, the test runners, this script) is refused unless --trust-pr-code is given.
 
 It never starts the game, and refuses the Rust steps while leonida.exe or gta6rt.exe runs.
 """
@@ -78,13 +83,36 @@ def select_tests(paths, read):
 
 
 def auth_header(username, password, token):
-    """The Authorization header for the Forgejo API: Git's stored credentials first, else a token."""
+    """The Authorization header for the Forgejo API: the token first (scoped, revocable), else Git's stored
+    credentials (the account's password: full rights)."""
+    if token:
+        return "token " + token
     if username and password:
         raw = f"{username}:{password}".encode("utf-8")
         return "Basic " + base64.b64encode(raw).decode("ascii")
-    if token:
-        return "token " + token
     return None
+
+
+# Variables the pull request's code never sees: what posts on the account, and where the game is.
+SECRET_VARS = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_?KEY|^LEONIDA_GAME_DIR$|"
+                         r"^LEONIDA_MOVIE$|^GCM_|^GIT_ASKPASS$|^SSH_AUTH_SOCK$", re.I)
+
+
+def safe_env(environ=None):
+    """The environment the checks run in: this one without tokens, passwords, secrets or the game's folder."""
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in environ.items() if not SECRET_VARS.search(k)}
+
+
+# Files that change how the checks themselves run: a pull request touching one is run only with --trust-pr-code.
+SENSITIVE = re.compile(r"(^|/)build\.rs$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/config(\.toml)?$|"
+                       r"(^|/)conftest\.py$|^scripts/run_standalone_tests\.py$|^scripts/run_semantic_tests\.py$|"
+                       r"^scripts/local_ci\.py$|^scripts/run_ci_local\.ps1$|^d3d12/xtask/|(^|/)\.cargo/")
+
+
+def sensitive_changes(changed):
+    """The changed paths that alter how the checks run (build scripts, toolchain, test runners, this script)."""
+    return [p for p in changed if SENSITIVE.search(p.replace("\\", "/"))]
 
 
 def parse_credential(output):
@@ -435,7 +463,8 @@ class Run:
         log = os.path.join(self.logs, re.sub(r"\W+", "_", name).strip("_") + ".log")
         try:
             r = subprocess.run(cmd, cwd=cwd or self.tree, input=stdin, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", env=env, timeout=timeout)
+                               encoding="utf-8", errors="replace", env=env if env is not None else safe_env(),
+                               timeout=timeout)
             output, code = (r.stdout or "") + (r.stderr or ""), r.returncode
         except (OSError, subprocess.TimeoutExpired) as exc:
             output, code = f"{type(exc).__name__}: {exc}", 1
@@ -519,6 +548,13 @@ def run_pr(repo, pr, args):
         return finish(repo, pr, head, main, run, args)
     run.note("Merge into main", "PASS", "clean")
     changed = git(tree, "diff", "--name-only", main, "HEAD").stdout.split()
+    print("  runs this pull request's code with your rights (no tokens or game folder in its environment): "
+          "read its diff first", flush=True)
+    risky = sensitive_changes(changed)
+    if risky and not args.trust_pr_code:
+        print(f"  #{pr} changes how the checks run ({', '.join(risky[:5])}): read them, then run again with "
+              "--trust-pr-code. Nothing run, nothing posted.", flush=True)
+        return False
 
     # no-game-data.yml
     tracked = git(tree, "ls-files").stdout.splitlines()
@@ -591,7 +627,7 @@ def run_pr(repo, pr, args):
         if game_running():
             rs.note("D3D12 runtime (Rust)", "FAIL", f"{', '.join(game_running())} is running: close the game first")
             return
-        env = dict(os.environ, CARGO_TARGET_DIR=cargo_target_dir(), CARGO_BUILD_JOBS=str(plan["rust"]),
+        env = dict(safe_env(), CARGO_TARGET_DIR=cargo_target_dir(), CARGO_BUILD_JOBS=str(plan["rust"]),
                    RUST_TEST_THREADS=str(plan["test_threads"]))
         if os.name == "nt":
             lld = find_rust_lld()
@@ -638,15 +674,31 @@ def finish(repo, pr, head, main, run, args):
     return result == "PASS"
 
 
-def credentials(repo):
+def credentials(repo, environ=None, run=subprocess.run):
+    """MANDY_FORGEJO_TOKEN when set (Git's store is then not asked at all), else Git's stored credentials for the
+    host, asked without any prompt or window (GIT_TERMINAL_PROMPT=0, GCM_INTERACTIVE=never)."""
+    environ = os.environ if environ is None else environ
+    token = environ.get("MANDY_FORGEJO_TOKEN")
+    if token:
+        return auth_header(None, None, token)
     try:
-        r = subprocess.run(["git", "-C", repo, "credential", "fill"], input=f"protocol=https\nhost={HOST}\n\n",
-                           capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        r = run(["git", "-C", repo, "credential", "fill"], input=f"protocol=https\nhost={HOST}\n\n",
+                capture_output=True, text=True, timeout=60,
+                env=dict(environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never"))
         user, password = parse_credential(r.stdout) if r.returncode == 0 else (None, None)
     except (OSError, subprocess.SubprocessError):
         user, password = None, None
-    return auth_header(user, password, os.environ.get("MANDY_FORGEJO_TOKEN"))
+    return auth_header(user, password, None)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect: urllib would otherwise send the Authorization header on to the new address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused (to {newurl})", headers, fp)
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def api(method, path, header, payload=None):
@@ -654,7 +706,7 @@ def api(method, path, header, payload=None):
     req = urllib.request.Request(f"https://{HOST}/api/v1{path}", data=data, method=method,
                                  headers={"Authorization": header, "Content-Type": "application/json",
                                           "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with OPENER.open(req, timeout=60) as r:
         return json.loads(r.read() or b"null")
 
 
@@ -698,6 +750,9 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=None, help="jobs to use instead of this PC's logical CPUs "
                         "minus one or two")
     parser.add_argument("--clean", action="store_true", help="start the reused worktree over")
+    parser.add_argument("--trust-pr-code", action="store_true", help="run a pull request that changes how the "
+                        "checks run (build.rs, rust-toolchain, .cargo/config, conftest.py, the test runners, this "
+                        "script), after reading those changes")
     parser.add_argument("--expect-head", action="append", default=[], metavar="PR=SHA",
                         help="refuse to run a pull request whose head does not start with SHA (repeatable)")
     args = parser.parse_args(argv)
