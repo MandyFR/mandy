@@ -267,7 +267,7 @@ impl Game {
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
-    unsafe fn player_ref(&self) -> Result<[u64; 2], String> {
+    pub(super) unsafe fn player_ref(&self) -> Result<[u64; 2], String> {
         // SAFETY: forwarded from this function's contract; PLAYER_PED_ID takes no arguments.
         let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
         if me[0] == 0 {

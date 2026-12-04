@@ -3,9 +3,14 @@
 //!
 //! The give natives cannot be called from the game-actions update: `VI_GIVE_ITEM_TO_PED_ASYNC` wants a task type
 //! of a calling script program and ends the title without one, and `_GIVE_WEAPON_COLLECTION_TO_PED` replaces what
-//! the player carries with a mission loadout. Under those natives the title adds a weapon with four plain functions,
+//! the player carries with a mission loadout. Under those natives the title adds a weapon with plain functions,
 //! which need no script context: the player's inventory by entity id, the weapon's info by item hash, whether the
-//! inventory can take it (no when that kind is full), and the add, given a request as a pickup fills it.
+//! inventory can take it (no when that kind is full), and its give of an item to a ped, given a request as a pickup
+//! fills it. The give is the add and what the title does after it: the add only opens an inventory transaction, and
+//! the give hands the transaction to the inventory's owner to be finished. Weapons added without that step were
+//! reported carried but not usable, later adds failing (Pooldead's runs on #3391); with the give the title shows its
+//! pickup notice for each weapon. The give's place, its arguments and the title's id of no transaction were read
+//! from this build's code (the add's callers), not from El1xr's map.
 //!
 //! The functions' places, the request's layout and the item registry's are kylepelham/El1xr's `modmenu/weapons.rs`
 //! (GPL-3.0), which takes them from VIper's map of 1.0.2.1 (Ancient-Souzou/Whiplash-Contribution, LGPL-2.1). Each
@@ -19,7 +24,7 @@ use super::Game;
 const INVENTORY_OF: usize = 0x050A_B0D0;
 const WEAPON_INFO: usize = 0x0008_1790;
 const CAN_ADD: usize = 0x02EC_72C0;
-const ADD: usize = 0x02EE_4C60;
+const GIVE: usize = 0x0192_D2A0;
 const PROLOGUES: [(usize, &[u8]); 4] = [
     (
         INVENTORY_OF,
@@ -40,13 +45,15 @@ const PROLOGUES: [(usize, &[u8]); 4] = [
         ],
     ),
     (
-        ADD,
+        GIVE,
         &[
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
-            0xEC, 0xD8,
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00,
         ],
     ),
 ];
+
+/// The title's id of no transaction (a u32 it sets at start), which the give leaves when nothing was added.
+const NO_TRANSACTION: usize = 0x0AB3_CD80;
 
 /// The player's entity id in its ped.
 const ENTITY_ID: usize = 0x9C;
@@ -68,7 +75,7 @@ const WEAPON_TYPE: u32 = 0xE68A_4A98;
 const HIDDEN: [u32; 3] = [0x86C4_F67D, 0x0621_0773, 0x3858_6BE1];
 
 /// The add request: 0x88 bytes, the weapon at +0x64, where it comes from at +0x70 (a pickup), its rounds at +0x74
-/// and the slot asked at +0x78 ([`ANY_SLOT`]: the title picks). The add also takes 0x70 bytes for its callbacks.
+/// and the slot asked at +0x78 ([`ANY_SLOT`]: the title picks).
 const REQUEST_LEN: usize = 0x88;
 const REQUEST_WEAPON: usize = 0x64;
 const REQUEST_SOURCE: usize = 0x70;
@@ -76,7 +83,6 @@ const REQUEST_AMMO: usize = 0x74;
 const REQUEST_SLOT: usize = 0x78;
 const FROM_PICKUP: u32 = 0xBC93_F7C8;
 const ANY_SLOT: u32 = 0xA121_2100;
-const CALLBACKS_LEN: usize = 0x70;
 const AMMO: u32 = 9999;
 
 /// A block handed to the title, aligned as its own structures are.
@@ -127,6 +133,8 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
         }
     }
     let ped = game.ped().ok_or("no player yet")?;
+    // SAFETY: forwarded from this function's contract.
+    let player = unsafe { game.player_ref() }?;
     let id =
         mem::read_vec(ped + ENTITY_ID, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let id = id.ok_or("the player's entity id is unreadable")?;
@@ -140,12 +148,17 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
             std::mem::transmute(game.base + WEAPON_INFO);
         let can_add: unsafe extern "win64" fn(usize, usize, u64) -> u8 =
             std::mem::transmute(game.base + CAN_ADD);
-        let add: unsafe extern "win64" fn(
-            usize,
-            *mut u64,
+        // The transaction's id out, the ped's reference (two slots, as PLAYER_PED_ID gives it), a u32
+        // out, the request.
+        let give: unsafe extern "win64" fn(
+            *mut u32,
+            *const [u64; 2],
+            *mut u32,
             *mut Block<REQUEST_LEN>,
-            *mut Block<CALLBACKS_LEN>,
-        ) = std::mem::transmute(game.base + ADD);
+        ) = std::mem::transmute(game.base + GIVE);
+        let none = mem::read_vec(game.base + NO_TRANSACTION, 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or("the title's id of no transaction is unreadable")?;
 
         let inventory = inventory_of(id);
         if inventory < 0x1_0000 {
@@ -171,11 +184,9 @@ pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
             ] {
                 request.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
             }
-            let mut callbacks = Block([0u8; CALLBACKS_LEN]);
-            // Room for a 64-bit value, whatever width the title writes.
-            let mut transaction = 0u64;
-            add(inventory, &mut transaction, &mut request, &mut callbacks);
-            if transaction != 0 {
+            let (mut transaction, mut owner) = (none, 0u32);
+            give(&mut transaction, &player, &mut owner, &mut request);
+            if transaction != none {
                 given += 1;
             }
         }
