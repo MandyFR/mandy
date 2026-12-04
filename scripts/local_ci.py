@@ -3,31 +3,38 @@
 The project's Forgejo has no runners yet, so a contributor runs the checks the GitHub workflows ran
 (.github/workflows/ci.yml, no-game-data.yml, d3d12.yml) on their own machine and posts a short summary:
 
-    python -I scripts/local_ci.py --pr 2 [--pr 3] [--no-post] [--quick] [--full]
+    python -I scripts/local_ci.py --pr 2 --expect-head 2=<head sha, 12+ hex> [--no-post] [--quick] [--full]
 
-(scripts/run_ci_local.ps1 is the same from PowerShell.) Each pull request is fetched from the leonida-now remote,
-merged into main in a temporary worktree under %TEMP%\\mandy-ci (the user's checkout is never touched), checked, and
-the worktree is removed. Full logs stay in %TEMP%\\mandy-ci\\<pr>-<sha>\\; the comment carries the result per step, the
+(scripts/run_ci_local.ps1 is the same from PowerShell.) --expect-head is required for every pull request: the head
+you read is the head that runs, nothing else. The script keeps a bare mirror of the project under
+%LOCALAPPDATA%\\mandy-ci (fetched from the project's URL; your checkout is never touched), makes a throwaway clone of it
+for each pull request (git clone --no-local: no object or config is shared), merges the head into main there, runs
+the checks and deletes the clone. Every git call runs with hooks off (core.hooksPath set to a new empty folder) and
+core.fsmonitor=false. Full logs stay in %TEMP%\\mandy-ci\\<pr>-<sha>\\; the comment carries the result per step, the
 SHAs, the machine, and for a failing step its last lines after a scrub that removes absolute paths and the user name.
 
-Posting needs MANDY_FORGEJO_TOKEN: a token limited to commenting and setting commit statuses (CONTRIBUTING.md
-says which scopes). It goes to that host's API over HTTPS in an Authorization header, never in a URL, a log or a
-file, never follows a redirect, and is removed from any text the comment quotes. A second run on the same head
-updates the earlier comment instead of adding one.
+Posting: by default one comment, with MANDY_FORGEJO_TOKEN, a token with only the *issue* scope (read and write; *user*
+read as well lets it update its own earlier comment for the same head instead of adding one). --set-status also sets
+the commit status local-ci on the head: on Forgejo that needs *repository* write, which can also push, so it is
+meant for a future runner server with a bot account the admins manage, not for contributors' PCs. The token is
+taken out of this process's environment at start, so no check ever sees it, and is used only after every check has
+ended; it goes to that host's API over HTTPS in an Authorization header, never in a URL, a log or a file, never
+follows a redirect, and is removed from any text the comment quotes.
 
 The checks run the pull request's own code (its scripts, tests, build.rs files) with your user's rights. Hostile
-code could still read what this account can read, Git's stored credentials included: read the diff before running
-it. Its steps get only a short allowed list of environment variables (no token, password, proxy or game folder),
-Python runs isolated (-I) and writes no bytecode, the reused worktree is cleaned of every untracked file, and a pull
-request that changes how the checks run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py, pytest.ini,
-pyproject.toml, setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file at the top of the repository, the
-test runners, scripts/check_no_game_data.py, this script, xtask) is refused unless --trust-pr-code is given together
-with --expect-head for it.
+code could still read what this account can read, the token included wherever it is stored (the registry, a file):
+read the diff before running it. Each check runs in a Windows job object (a process group elsewhere) that is killed
+when the check ends, gets only a short allowed list of environment variables (no token, password, proxy or game
+folder), Python runs isolated (-I) and writes no bytecode, each pull request gets its own Rust build cache, and a
+pull request that changes how the checks run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py,
+pytest.ini, pyproject.toml, setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file at the top of the
+repository, the test runners, scripts/check_no_game_data.py, this script, xtask) is refused unless --trust-pr-code is
+given. Such files are compared again after the checks: one a check created or changed fails the run and nothing is
+posted.
 
 It never starts the game, and refuses the Rust steps while leonida.exe or gta6rt.exe runs.
 """
 import argparse
-import base64
 import json
 import os
 import platform
@@ -57,8 +64,8 @@ BINARY_EXT = re.compile(r"\.(rpf|ttpf|xvd|msixvc|dxbc|fssm|spv|spvasm|dds|bk2|aw
 
 # ---------------------------------------------------------------- pure helpers (tested in tests/test_local_ci.py)
 
-def scrub(text, user=None, extra_paths=()):
-    """`text` without absolute paths or the user name, for a comment anyone can read."""
+def scrub(text, user=None, extra_paths=(), token=None):
+    """`text` without absolute paths, the user name or `token`, for a comment anyone can read."""
     user = user if user is not None else (os.environ.get("USERNAME") or os.environ.get("USER") or "")
     for p in sorted((p for p in extra_paths if p), key=len, reverse=True):
         for form in {p, p.replace("\\", "/")}:
@@ -67,7 +74,6 @@ def scrub(text, user=None, extra_paths=()):
     text = re.sub(r"(?<![\w.])/(?:c|d|e|home|Users|tmp|mnt|opt|usr|var)/[^\s:'\"<>|]*", "<path>", text)
     if user:
         text = re.sub(re.escape(user), "<user>", text, flags=re.I)
-    token = os.environ.get("MANDY_FORGEJO_TOKEN")
     if token and len(token) >= 8:
         text = text.replace(token, "<token>")
     text = re.sub(r"\b[0-9a-f]{40}\b(?=[^\n]*(token|password|authorization))", "<token>", text, flags=re.I)
@@ -91,15 +97,37 @@ def select_tests(paths, read):
     return standalone, pytest_files
 
 
-def auth_header(username, password, token):
-    """The Authorization header for the Forgejo API: the token first (scoped, revocable), else Git's stored
-    credentials (the account's password: full rights)."""
-    if token:
-        return "token " + token
-    if username and password:
-        raw = f"{username}:{password}".encode("utf-8")
-        return "Basic " + base64.b64encode(raw).decode("ascii")
-    return None
+def auth_header(token):
+    """The Authorization header for the Forgejo API from MANDY_FORGEJO_TOKEN (None without one). Git's stored
+    credentials are never used: they are the account's password, with every right on every repository."""
+    return "token " + token if token else None
+
+
+HEX = re.compile(r"^[0-9a-f]{12,40}$")
+
+
+def parse_expect_head(items, prs):
+    """{pr: sha prefix} from the --expect-head PR=SHA items, or raises ValueError: every pull request run needs one,
+    of 12 to 40 hex characters (a short prefix could match a commit the reader never saw)."""
+    expected = {}
+    for item in items:
+        pr, sep, sha = item.partition("=")
+        if not sep or not pr.strip().isdigit():
+            raise ValueError(f"--expect-head takes PR=SHA, not {item!r}")
+        sha = sha.strip().lower()
+        if not HEX.match(sha):
+            raise ValueError(f"--expect-head {item}: the SHA must be 12 to 40 hex characters")
+        expected[int(pr)] = sha
+    missing = [pr for pr in prs if pr not in expected]
+    if missing:
+        raise ValueError("every pull request needs --expect-head PR=SHA (the head you read): missing for "
+                         + ", ".join(f"#{pr}" for pr in missing))
+    return expected
+
+
+def head_matches(head, expected):
+    """Whether the fetched full head SHA starts with the expected prefix (12+ hex characters)."""
+    return bool(expected and HEX.match(expected) and head.lower().startswith(expected))
 
 
 # The only variables the pull request's code gets: what Windows, Python, Rust and the C++ tools need to run. No
@@ -135,14 +163,47 @@ def sensitive_changes(changed):
     return [p for p in changed if SENSITIVE.search(p.replace("\\", "/"))]
 
 
-def parse_credential(output):
-    """username and password from `git credential fill` output."""
-    values = {}
-    for line in output.splitlines():
-        key, sep, value = line.partition("=")
-        if sep:
-            values[key] = value
-    return values.get("username"), values.get("password")
+def sensitive_snapshot(tree):
+    """{path: sha256} of every file under `tree` (.git left out) that SENSITIVE matches, ignored files included.
+    Symbolic links and junctions are recorded as such, never followed."""
+    import hashlib
+    found = {}
+    stack = [""]
+    while stack:
+        rel = stack.pop()
+        try:
+            entries = list(os.scandir(os.path.join(tree, rel) if rel else tree))
+        except OSError:
+            continue
+        for entry in entries:
+            path = f"{rel}/{entry.name}" if rel else entry.name
+            if not rel and entry.name == ".git":
+                continue
+            link = entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction())
+            if not link and entry.is_dir(follow_symlinks=False):
+                stack.append(path)
+                if SENSITIVE.search(path + "/"):
+                    found.setdefault(path + "/", "dir")
+                continue
+            if not SENSITIVE.search(path):
+                continue
+            if link:
+                found[path] = "link"
+                continue
+            digest = hashlib.sha256()
+            try:
+                with open(entry.path, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        digest.update(chunk)
+                found[path] = digest.hexdigest()
+            except OSError:
+                found[path] = "unreadable"
+    return found
+
+
+def sensitive_drift(before, after):
+    """The sensitive paths a check created, changed or removed (sorted)."""
+    return sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
 
 
 def post_problem(pull, head_sha):
@@ -229,15 +290,25 @@ def cache_base(environ=None):
     return os.path.join(base, "mandy-ci")
 
 
-def cargo_target_dir(environ=None):
-    """The Rust build cache kept between runs (<cache>/cargo-target), so a run rebuilds only what changed."""
-    return os.path.join(cache_base(environ), "cargo-target")
+def cargo_target_dir(pr, environ=None):
+    """The Rust build cache of one pull request (<cache>/cargo-target/pr-<N>), kept between its runs: no build output
+    (a build script's above all) of one pull request ever reaches another."""
+    return os.path.join(cache_base(environ), "cargo-target", f"pr-{int(pr)}")
 
 
-def work_tree_dir(environ=None):
-    """The one worktree the CI reuses (<cache>/work): checked out again for each run instead of recreated, so the
-    files that did not change keep their times and Rust's incremental build stays valid."""
-    return os.path.join(cache_base(environ), "work")
+def mirror_dir(environ=None):
+    """The bare mirror of the project the throwaway clones are made from (<cache>/mirror.git)."""
+    return os.path.join(cache_base(environ), "mirror.git")
+
+
+TARGET_KEEP_DAYS = 14
+
+
+def stale_targets(now, names_times, keep_days=TARGET_KEEP_DAYS):
+    """The entries of <cache>/cargo-target to delete: anything not a pr-<N> folder (the cache shared by every pull
+    request before), and pr-<N> folders unused for `keep_days`. `names_times` is [(name, mtime)]."""
+    return sorted(name for name, mtime in names_times
+                  if not re.fullmatch(r"pr-\d+", name) or now - mtime > keep_days * 86400)
 
 
 # ---------------------------------------------------------------- how hard this PC can work
@@ -355,13 +426,31 @@ def linker_env(windows, lld_path, probe_ok):
             "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS": "-Clinker-flavor=lld-link"}
 
 
-def existing_comment(comments, head_sha):
-    """The id of this script's earlier comment for `head_sha` (or None)."""
+def existing_comment(comments, head_sha, login):
+    """The id of this script's earlier comment for `head_sha` written by `login` (the token's own user), or None:
+    anyone can paste the marker, so a comment by someone else is never edited."""
+    if not login:
+        return None
     marker = MARKER.format(sha=head_sha)
     for comment in comments:
-        if marker in (comment.get("body") or ""):
+        author = ((comment.get("user") or {}).get("login") or "").lower()
+        if author == login.lower() and marker in (comment.get("body") or ""):
             return comment.get("id")
     return None
+
+
+def code_block(text):
+    """`text` in a fenced block that it cannot close: the fence is longer than any backtick run in it."""
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}text\n{text}\n{fence}"
+
+
+def cell(text):
+    """`text` safe in one cell of a Markdown table: no line break, pipe, HTML or mention."""
+    text = re.sub(r"\s+", " ", str(text)).strip()
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|") \
+        .replace("@", "&#64;").replace("`", "&#96;")
 
 
 def format_summary(pr, head_sha, main_sha, machine, steps, ai_assisted=False):
@@ -372,15 +461,15 @@ def format_summary(pr, head_sha, main_sha, machine, steps, ai_assisted=False):
            f"**{HEADER}: {result}**",
            "",
            f"- PR head `{head_sha[:9]}` merged into main `{main_sha[:9]}`",
-           f"- Machine: {machine}",
+           f"- Machine: {cell(machine)}",
            "",
            "| Step | Result | Details | Time |",
            "|---|---|---|---|"]
     for s in steps:
-        out.append(f"| {s['name']} | {s['status']} | {s.get('detail', '')} | {s.get('seconds', 0):.0f} s |")
+        out.append(f"| {cell(s['name'])} | {s['status']} | {cell(s.get('detail', ''))} | {s.get('seconds', 0):.0f} s |")
     for s in failed:
         if s.get("tail"):
-            out += ["", f"<details><summary>{s['name']}: last lines</summary>", "", "```", s["tail"], "```",
+            out += ["", f"<details><summary>{cell(s['name'])}: last lines</summary>", "", code_block(s["tail"]),
                     "", "</details>"]
     out += ["", "Run with `scripts/run_ci_local.ps1` while the Forgejo has no runners; full logs stay on the machine "
                 "that ran it."]
@@ -391,16 +480,28 @@ def format_summary(pr, head_sha, main_sha, machine, steps, ai_assisted=False):
 
 # ---------------------------------------------------------------- the run
 
-def git(repo, *args, check=True, capture=True):
-    return subprocess.run(["git", "-C", repo, *args], check=check, text=True, encoding="utf-8", errors="replace",
-                          stdout=subprocess.PIPE if capture else None, stderr=subprocess.STDOUT if capture else None)
+# Every git call: hooks read from a new empty folder (none run), no fsmonitor command, no credential helper, no
+# prompt, and the allowed environment only. A pull request's code can write a hook or core.fsmonitor into a clone's
+# .git while its checks run; none of that is ever read.
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "credential.helper=")
+
+
+def git_env():
+    return dict(safe_env(), GIT_TERMINAL_PROMPT="0")
+
+
+def git(repo, *args, check=True):
+    with tempfile.TemporaryDirectory(prefix="mandy-ci-nohooks-") as hooks:
+        return subprocess.run(["git", "-c", f"core.hooksPath={hooks}", *GIT_SAFE, "-C", repo, *args], check=check,
+                              text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, env=git_env())
 
 
 def machine_line():
     def ps(expr):
         try:
             r = subprocess.run(["powershell", "-NoProfile", "-Command", expr], capture_output=True, text=True,
-                               timeout=30, errors="replace")
+                               timeout=30, errors="replace", env=safe_env())
             return " / ".join(v.strip() for v in r.stdout.splitlines() if v.strip())
         except (OSError, subprocess.SubprocessError):
             return ""
@@ -418,18 +519,21 @@ def game_running():
     if os.name != "nt":
         return []
     try:
-        r = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, errors="replace")
+        r = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, errors="replace",
+                           env=safe_env())
     except OSError:
         return []
     names = {line.split(",")[0].strip('"').lower() for line in r.stdout.splitlines() if line}
     return [g for g in GAMES if g in names]
 
 
-def find_rust_lld():
-    """rust-lld.exe from the active Rust toolchain (it ships with rustup), or None."""
+def find_rust_lld(scratch):
+    """rust-lld.exe from the default Rust toolchain (it ships with rustup), or None. Asked from `scratch`, so no
+    rust-toolchain file of a pull request picks the toolchain."""
     try:
-        sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True,
-                                 timeout=60).stdout.strip()
+        os.makedirs(scratch, exist_ok=True)
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, cwd=scratch,
+                                 timeout=60, env=safe_env()).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
     path = os.path.join(sysroot, "lib", "rustlib", "x86_64-pc-windows-msvc", "bin", "rust-lld.exe")
@@ -445,20 +549,133 @@ def probe_lld(lld_path, scratch):
         with open(src, "w", encoding="utf-8", newline="\n") as f:
             f.write("fn main() {}\n")
         r = subprocess.run(["rustc", "-C", f"linker={lld_path}", "-C", "linker-flavor=lld-link", src, "-o",
-                            os.path.join(scratch, "lld_probe.exe")], capture_output=True, timeout=120)
+                            os.path.join(scratch, "lld_probe.exe")], capture_output=True, cwd=scratch, timeout=120,
+                           env=safe_env())
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def workspace_packages(d3d12, repo_root):
+# ---------------------------------------------------------------- running the pull request's code, contained
+
+class _WindowsJob:
+    """A job object that kills every process in it when closed: a check's leftover children (a server a test
+    started, a detached process) never outlive the check, so none is alive when the result is posted."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.ctypes = ctypes
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.ntdll = ctypes.WinDLL("ntdll")
+
+        class Io(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rt", "wt", "ot")]
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("Basic", Basic), ("Io", Io), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+        k32 = self.k32
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        self.job = k32.CreateJobObjectW(None, None)
+        if not self.job:
+            raise OSError(ctypes.get_last_error(), "CreateJobObject failed")
+        info = Extended()
+        info.Basic.LimitFlags = 0x2000   # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, no breakaway allowed
+        if not k32.SetInformationJobObject(self.job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(self.job)
+            raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")
+
+    def start(self, cmd, **kw):
+        """Popen `cmd` suspended, put it in the job, then let it run: it cannot start a child outside the job."""
+        proc = subprocess.Popen(cmd, creationflags=0x4, **kw)   # CREATE_SUSPENDED
+        handle = int(proc._handle)
+        if not self.k32.AssignProcessToJobObject(self.job, handle):
+            error = self.ctypes.get_last_error()
+            self.k32.TerminateProcess(handle, 1)
+            proc.wait()
+            raise OSError(error, "could not put the check in a job object; nothing of it ran")
+        self.ntdll.NtResumeProcess(handle)
+        return proc
+
+    def close(self):
+        self.k32.TerminateJobObject(self.job, 1)
+        self.k32.CloseHandle(self.job)
+
+
+def run_contained(cmd, cwd, env, log_path, stdin_text=None, timeout=3600):
+    """Run `cmd` (the pull request's code) with its output to `log_path`; when it ends, every process it started is
+    killed (a Windows job object, a process group elsewhere). Returns the exit code (1 on a timeout or an error,
+    written to the log)."""
+    if env is None:
+        raise ValueError("the pull request's code runs only with an explicit environment (safe_env)")
+    stdin_path = None
+    if stdin_text is not None:
+        stdin_path = log_path + ".stdin"
+        with open(stdin_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(stdin_text)
+    job = proc = None
+    with open(log_path, "w", encoding="utf-8", newline="\n") as log, \
+            open(stdin_path or os.devnull, "r", encoding="utf-8") as stdin:
+        kw = dict(cwd=cwd, env=env, stdin=stdin, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            if os.name == "nt":
+                job = _WindowsJob()
+                proc = job.start(cmd, **kw)
+            else:
+                proc = subprocess.Popen(cmd, start_new_session=True, **kw)
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                log.flush()
+                log.write(f"\nlocal_ci: timed out after {timeout} s, killed\n")
+                code = 1
+        except OSError as exc:
+            log.write(f"\nlocal_ci: {type(exc).__name__}: {exc}\n")
+            code = 1
+        finally:
+            if job is not None:
+                job.close()
+            elif proc is not None:
+                import signal
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if proc is not None:
+                proc.wait()
+    return code
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def workspace_packages(d3d12, repo_root, logs):
     """({crate: folder from the repository root}, {crate: [workspace crates it depends on]}) from cargo metadata,
     or ({}, {}) when cargo cannot tell (the scope then falls back to the whole workspace)."""
+    out = os.path.join(logs, "cargo_metadata.json")
+    code = run_contained(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked", "-q"], d3d12,
+                         safe_env(), out, timeout=300)
     try:
-        r = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=d3d12,
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
-        meta = json.loads(r.stdout) if r.returncode == 0 else {}
-    except (OSError, subprocess.SubprocessError, ValueError):
+        meta = json.loads(read_text(out)) if code == 0 else {}
+    except ValueError:
         meta = {}
     dirs, deps = {}, {}
     names = {p["name"] for p in meta.get("packages", [])}
@@ -481,15 +698,9 @@ class Run:
     def step(self, name, cmd, cwd=None, stdin=None, env=None, detail_from=None, report_only=False, timeout=3600):
         start = time.time()
         log = os.path.join(self.logs, re.sub(r"\W+", "_", name).strip("_") + ".log")
-        try:
-            r = subprocess.run(cmd, cwd=cwd or self.tree, input=stdin, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", env=env if env is not None else safe_env(),
-                               timeout=timeout)
-            output, code = (r.stdout or "") + (r.stderr or ""), r.returncode
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            output, code = f"{type(exc).__name__}: {exc}", 1
-        with open(log, "w", encoding="utf-8", newline="\n") as f:
-            f.write(output)
+        code = run_contained(cmd, cwd or self.tree, env if env is not None else safe_env(), log, stdin_text=stdin,
+                             timeout=timeout)
+        output = read_text(log)
         status = "PASS" if code == 0 else ("REPORT" if report_only else "FAIL")
         detail = detail_from(output) if detail_from else ""
         if report_only and code:
@@ -499,8 +710,8 @@ class Run:
         print(f"  {status:6} {name} ({time.time() - start:.0f} s)", flush=True)
         return code == 0
 
-    def note(self, name, status, detail):
-        self.steps.append({"name": name, "status": status, "detail": detail, "seconds": 0, "tail": ""})
+    def note(self, name, status, detail, tail=""):
+        self.steps.append({"name": name, "status": status, "detail": detail, "seconds": 0, "tail": tail})
         print(f"  {status:6} {name}: {detail}", flush=True)
 
 
@@ -520,78 +731,124 @@ def cargo_detail(output):
     return f"{passed} passed, {failed} failed" if passed or failed else ""
 
 
-def prepare_tree(repo, tree, main, clean=False):
-    """The reused worktree at `main`: registered once, then checked out again (git checkout --force, git clean -x:
-    no file a pull request left, ignored ones included, survives into the next) instead of recreated. The Rust
-    build cache lives outside it (CARGO_TARGET_DIR). --clean starts it over."""
-    registered = tree.replace("\\", "/").lower() in git(repo, "worktree", "list", "--porcelain",
-                                                         check=False).stdout.replace("\\", "/").lower()
-    if clean or (os.path.exists(tree) and not registered):
-        git(repo, "worktree", "remove", "--force", tree, check=False)
-        shutil.rmtree(tree, ignore_errors=True)
-        git(repo, "worktree", "prune", check=False)
-        registered = False
-    if not registered:
-        os.makedirs(os.path.dirname(tree), exist_ok=True)
-        git(repo, "worktree", "add", "-q", "--detach", tree, main)
+# ---------------------------------------------------------------- the mirror and the throwaway clones
+
+MIRROR_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = true\n\tfsmonitor = false\n"
+
+
+def remove_tree(path):
+    """Delete a folder git wrote (read-only pack files included); a link is removed, never followed."""
+    import stat
+
+    def onexc(func, p, exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except OSError:
+            pass
+    if os.path.islink(path) or (os.name == "nt" and hasattr(os.path, "isjunction") and os.path.isjunction(path)):
+        os.unlink(path) if os.path.islink(path) else os.rmdir(path)
+    elif os.path.isdir(path):
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=onexc)
+        else:
+            shutil.rmtree(path, onerror=lambda f, p, e: onexc(f, p, e))
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def update_mirror(mirror, pr, clean=False):
+    """The bare mirror with main and the pull request's head fetched from the project's URL. Its config is written
+    again and its hooks removed on every run, so nothing a pull request's code wrote there earlier is kept."""
+    if clean:
+        remove_tree(mirror)
+    if not os.path.isdir(os.path.join(mirror, "objects")):
+        remove_tree(mirror)
+        os.makedirs(os.path.dirname(mirror), exist_ok=True)
+        git(os.path.dirname(mirror), "init", "-q", "--bare", "--template=", mirror)
+    with open(os.path.join(mirror, "config"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(MIRROR_CONFIG)
+    remove_tree(os.path.join(mirror, "hooks"))
+    for name in ("info/attributes", "objects/info/alternates", "objects/info/http-alternates"):
+        p = os.path.join(mirror, *name.split("/"))
+        if os.path.lexists(p):
+            os.remove(p)
+    git(mirror, "fetch", "-q", "--no-tags", "--no-write-fetch-head", REMOTE_URL,
+        "+refs/heads/main:refs/heads/main", f"+refs/pull/{pr}/head:refs/heads/pr-{pr}")
+    head = git(mirror, "rev-parse", f"refs/heads/pr-{pr}").stdout.strip()
+    main = git(mirror, "rev-parse", "refs/heads/main").stdout.strip()
+    return head, main
+
+
+def make_clone(mirror, dest, pr, main):
+    """A throwaway clone of the mirror at `main` (git clone --no-local: its own objects and config, nothing shared
+    with the mirror or the user's checkout), with the pull request's head fetched as refs/local-ci/head."""
+    remove_tree(dest)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    git(os.path.dirname(dest), "clone", "-q", "--no-local", "--no-checkout", "--template=", "--single-branch",
+        "--branch", "main", "--config", "core.fsmonitor=false", "--config", "core.hooksPath=" + os.devnull,
+        mirror, dest)
+    git(dest, "fetch", "-q", "--no-tags", "origin", f"+refs/heads/pr-{pr}:refs/local-ci/head")
+    git(dest, "checkout", "-q", "--force", "--detach", main)
+
+
+def prune_targets(root):
+    """Delete the Rust cache earlier versions shared between pull requests, and per-PR caches unused for
+    TARGET_KEEP_DAYS days."""
+    try:
+        entries = [(e.name, e.stat(follow_symlinks=False).st_mtime) for e in os.scandir(root)]
+    except OSError:
         return
-    git(tree, "merge", "--abort", check=False)
-    git(tree, "checkout", "-q", "--force", "--detach", main)
-    git(tree, "clean", "-q", "-fdx")
+    for name in stale_targets(time.time(), entries):
+        remove_tree(os.path.join(root, name))
 
 
-def pick_remote(repo, run_git=None):
-    """The remote that already points at the project (any name, .git or not), else a new `leonida-now` one."""
-    run_git = run_git or git
-    lines = run_git(repo, "remote", "-v").stdout.splitlines()
-    want = REMOTE_URL.rstrip("/").removesuffix(".git").lower()
-    for line in lines:
-        parts = line.split()
-        if len(parts) >= 2 and parts[1].rstrip("/").removesuffix(".git").lower() == want:
-            return parts[0]
-    run_git(repo, "remote", "add", "leonida-now", REMOTE_URL)
-    return "leonida-now"
-
-
-def run_pr(repo, pr, args):
+def run_pr(repo, pr, args, token=None):
     print(f"PR #{pr}", flush=True)
     base = os.path.join(tempfile.gettempdir(), "mandy-ci")
     os.makedirs(base, exist_ok=True)
-    git(repo, "fetch", "-q", REMOTE, f"+refs/pull/{pr}/head:refs/local-ci/pr-{pr}",
-        f"+refs/heads/main:refs/remotes/{REMOTE}/main")
-    head = git(repo, "rev-parse", f"refs/local-ci/pr-{pr}").stdout.strip()
-    main = git(repo, "rev-parse", f"refs/remotes/{REMOTE}/main").stdout.strip()
-    expected = (args.expect_head or {}).get(pr)
-    if expected and not head.startswith(expected):
-        print(f"  #{pr} head is {head[:9]}, not the expected {expected}: wrong pull request number? Nothing run.",
-              flush=True)
+    expected = args.expect_head[pr]
+    head, main = update_mirror(mirror_dir(), pr, clean=args.clean)
+    if not head_matches(head, expected):
+        print(f"  #{pr} head is {head}, not the expected {expected}: wrong pull request number, or it moved since "
+              "you read it? Nothing run.", flush=True)
         return False
     logs = os.path.join(base, f"{pr}-{head[:9]}")
     os.makedirs(logs, exist_ok=True)
-    tree = work_tree_dir()
-    prepare_tree(repo, tree, main, clean=args.clean)
+    tree = os.path.join(cache_base(), "clones", f"pr-{pr}-{head[:9]}")
+    try:
+        make_clone(mirror_dir(), tree, pr, main)
+        return check_clone(repo, pr, head, main, tree, logs, base, args, token)
+    finally:
+        remove_tree(tree)
+
+
+SENSITIVE_STEP = "Sensitive files unchanged by the checks"
+
+
+def check_clone(repo, pr, head, main, tree, logs, base, args, token):
     run = Run(tree, logs, (tree, base, repo, cache_base(), os.path.expanduser("~")))
     merged = git(tree, "-c", "user.name=local-ci", "-c", "user.email=local-ci@invalid", "merge", "--no-ff",
-                 "--no-edit", head, check=False)
+                 "--no-edit", "refs/local-ci/head", check=False)
     if merged.returncode:
         conflicts = git(tree, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
-        git(tree, "merge", "--abort", check=False)
         run.steps.append({"name": "Merge into main", "status": "FAIL", "seconds": 0,
                           "detail": f"conflict in {len(conflicts)} file(s)",
                           "tail": scrub("\n".join(conflicts[:TAIL_LINES]), extra_paths=run.extra)})
-        return finish(repo, pr, head, main, run, args)
+        return finish(pr, head, main, run, args, token)
     run.note("Merge into main", "PASS", "clean")
     changed = git(tree, "diff", "--name-only", main, "HEAD").stdout.split()
-    print("  runs this pull request's code with your rights (no tokens or game folder in its environment): "
+    print("  runs this pull request's code with your rights (no token or game folder in its environment): "
           "read its diff first", flush=True)
     risky = sensitive_changes(changed)
-    if risky and not (args.trust_pr_code and expected):
+    if risky and not args.trust_pr_code:
         print(f"  #{pr} changes how the checks run ({', '.join(risky[:5])}): read them, then run again with "
               "--trust-pr-code. Nothing run, nothing posted.", flush=True)
         return False
+    tracked = git(tree, "ls-files").stdout.splitlines()
+    before = sensitive_snapshot(tree)
 
     # no-game-data.yml
-    tracked = git(tree, "ls-files").stdout.splitlines()
     bad = [p for p in tracked if BINARY_EXT.search(p)]
     if bad:
         run.steps.append({"name": "No game data tracked", "status": "FAIL", "seconds": 0,
@@ -607,8 +864,7 @@ def run_pr(repo, pr, args):
                   if f.startswith("test_") and f.endswith(".py")]
 
     def read(path):
-        with open(os.path.join(tree, path), encoding="utf-8", errors="replace") as f:
-            return f.read()
+        return read_text(os.path.join(tree, path))
     mode = select_mode(changed, quick=args.quick, full=args.full)
     run.note("Mode", "INFO", {"quick": f"quick ({'--quick' if args.quick else 'launcher, Setup, scripts or docs only'})",
                               "normal": "normal (the CI's checks)", "full": "full (everything)"}[mode])
@@ -627,7 +883,7 @@ def run_pr(repo, pr, args):
         # any Rust is involved; cargo metadata is asked only then, to narrow it to the changed crates.
         scope, crates = rust_scope(changed, {})
         if scope != "none":
-            dirs, deps = workspace_packages(d3d12, tree)
+            dirs, deps = workspace_packages(d3d12, tree, logs)
             if dirs:
                 scope, crates = rust_scope(changed, dirs, deps)
         rust_note = "" if scope != "none" else "the pull request changes no Rust (docs and scripts need none)"
@@ -647,7 +903,7 @@ def run_pr(repo, pr, args):
         py.step("Python tests (standard library)", [sys.executable, "-I", "scripts/run_standalone_tests.py", "-j",
                 str(max(1, plan["python"]))], stdin="\n".join(standalone) + "\n", detail_from=standalone_detail)
         if subprocess.run([sys.executable, "-I", "-m", "pytest", "--version"], capture_output=True,
-                          env=safe_env()).returncode == 0:
+                          cwd=logs, env=safe_env()).returncode == 0:
             py.step("Python tests (pytest)", [sys.executable, "-I", "-B", "-m", "pytest", "-q", "-p",
                     "no:cacheprovider", *pytest_files],
                     detail_from=pytest_detail)
@@ -664,11 +920,14 @@ def run_pr(repo, pr, args):
         if game_running():
             rs.note("D3D12 runtime (Rust)", "FAIL", f"{', '.join(game_running())} is running: close the game first")
             return
-        env = dict(safe_env(), CARGO_TARGET_DIR=cargo_target_dir(), CARGO_BUILD_JOBS=str(plan["rust"]),
+        target = cargo_target_dir(pr)
+        prune_targets(os.path.dirname(target))
+        env = dict(safe_env(), CARGO_TARGET_DIR=target, CARGO_BUILD_JOBS=str(plan["rust"]),
                    RUST_TEST_THREADS=str(plan["test_threads"]))
         if os.name == "nt":
-            lld = find_rust_lld()
-            extra = linker_env(True, lld, bool(lld) and probe_lld(lld, os.path.join(cache_base(), "lld-probe")))
+            scratch = os.path.join(cache_base(), "lld-probe")
+            lld = find_rust_lld(scratch)
+            extra = linker_env(True, lld, bool(lld) and probe_lld(lld, scratch))
             env.update(extra)
             print(f"  linker: {'rust-lld' if extra else 'default (rust-lld not found or did not link)'}", flush=True)
         pkgs = ["--workspace", "--exclude", "xtask"] if scope == "workspace" else \
@@ -696,26 +955,46 @@ def run_pr(repo, pr, args):
     for t in threads:
         t.join()
     run.steps += py.steps + rs.steps
-    return finish(repo, pr, head, main, run, args)
+    # Every check has ended and every process it started is gone (each ran in its own job). A check could still have
+    # written a file that changes how checks run (conftest.py, .cargo/config.toml...): compare them again.
+    drift = sensitive_drift(before, sensitive_snapshot(tree))
+    if drift:
+        run.note(SENSITIVE_STEP, "FAIL", f"{len(drift)} created or changed during the run: not posted",
+                 tail=scrub("\n".join(drift[:TAIL_LINES]), extra_paths=run.extra))
+    else:
+        run.note(SENSITIVE_STEP, "PASS", f"{len(before)} checked")
+    return finish(pr, head, main, run, args, token)
 
 
-def finish(repo, pr, head, main, run, args):
+def finish(pr, head, main, run, args, token=None):
     body, result = format_summary(pr, head, main, machine_line(), run.steps, ai_assisted=args.ai_assisted)
     path = os.path.join(run.logs, "summary.md")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(body)
     print(f"PR #{pr}: {result} (summary: {path})", flush=True)
-    if not args.no_post:
-        url = post(repo, pr, head, body, status_payload(result, run.steps))
+    if any(s["name"] == SENSITIVE_STEP and s["status"] == "FAIL" for s in run.steps):
+        print("  not posted: a check created or changed a file that changes how checks run (listed in the summary)",
+              flush=True)
+    elif not args.no_post:
+        status = status_payload(result, run.steps) if args.set_status else None
+        url = post(pr, head, body, token, status)
         print(f"  posted: {url}" if url else f"  not posted: post {path} on the pull request by hand", flush=True)
     return result == "PASS"
 
 
-def credentials(repo, environ=None, run=subprocess.run):
-    """The header from MANDY_FORGEJO_TOKEN, a token limited to comments and commit statuses; None without one. Git's
-    stored credentials are never used: they are the account's password, with every right on every repository."""
+def read_token(environ=None, registry=True):
+    """MANDY_FORGEJO_TOKEN, taken OUT of `environ` (os.environ by default) so that no process started afterwards
+    inherits it; with `registry`, on Windows, the user variable in HKCU\\Environment when `environ` has none."""
     environ = os.environ if environ is None else environ
-    return auth_header(None, None, environ.get("MANDY_FORGEJO_TOKEN"))
+    token = environ.pop("MANDY_FORGEJO_TOKEN", None)
+    if not token and registry and os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+                token = winreg.QueryValueEx(key, "MANDY_FORGEJO_TOKEN")[0]
+        except OSError:
+            token = None
+    return token or None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -728,48 +1007,67 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect)
 
 
-def api(method, path, header, payload=None):
+def api(method, path, header=None, payload=None):
+    """One Forgejo API call; `header` None makes it anonymous (the reads: the repository is public)."""
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(f"https://{HOST}/api/v1{path}", data=data, method=method,
-                                 headers={"Authorization": header, "Content-Type": "application/json",
-                                          "Accept": "application/json"})
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if header:
+        headers["Authorization"] = header
+    req = urllib.request.Request(f"https://{HOST}/api/v1{path}", data=data, method=method, headers=headers)
     with OPENER.open(req, timeout=60) as r:
         return json.loads(r.read() or b"null")
 
 
-def post(repo, pr, head, body, status=None):
-    header = credentials(repo)
+def post(pr, head, body, token, status=None):
+    """Comment on the pull request and, only with `status` (--set-status), set the local-ci commit status on its
+    head. Reads are anonymous; the token is sent only to write and to ask whose it is (GET /user): an earlier comment
+    for the same head is updated only when the token's own user wrote it, else a new one is added."""
+    header = auth_header(token)
     if not header:
-        print("  not posted: set MANDY_FORGEJO_TOKEN to a token limited to comments and commit statuses "
-              "(CONTRIBUTING.md)", flush=True)
+        print("  not posted: set MANDY_FORGEJO_TOKEN to a token with only the issue scope (CONTRIBUTING.md)",
+              flush=True)
         return None
+    body = scrub(body, user="", token=token)
     base = f"/repos/{OWNER}/{REPO}/issues"
     try:
-        pull = api("GET", f"/repos/{OWNER}/{REPO}/pulls/{pr}", header) or {}
+        pull = api("GET", f"/repos/{OWNER}/{REPO}/pulls/{pr}") or {}
         problem = post_problem(pull, head)
         if problem:
             print(f"  not posting on #{pr}: {problem}", flush=True)
             return None
-        comments = api("GET", f"{base}/{pr}/comments", header) or []
-        old = existing_comment(comments, head)
+        try:
+            login = (api("GET", "/user", header) or {}).get("login")
+        except urllib.error.HTTPError:
+            login = None   # a token without the user scope: never edit, add a comment
+        comments = api("GET", f"{base}/{pr}/comments") or []
+        old = existing_comment(comments, head, login)
         if old:
             c = api("PATCH", f"{base}/comments/{old}", header, {"body": body})
         else:
             c = api("POST", f"{base}/{pr}/comments", header, {"body": body})
         url = (c or {}).get("html_url") or f"https://{HOST}/{OWNER}/{REPO}/pulls/{pr}"
         if status:
-            # A commit status on the checked head (context local-ci), which branch protection can require.
+            # Only with --set-status: Forgejo wants repository write for it, which can also push.
             api("POST", f"/repos/{OWNER}/{REPO}/statuses/{head}", header, dict(status, target_url=url))
         return url
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        print(f"  posting failed: {scrub(str(exc))}", flush=True)
+        print(f"  posting failed: {scrub(str(exc), token=token)}", flush=True)
         return None
 
 
 def main(argv=None):
+    # Taken out of the environment before anything else runs: no git, cargo, rustc or Python process started below
+    # inherits it, whatever env= it is given. Only post() gets it, after every check has ended.
+    token = read_token(registry=False)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--pr", type=int, action="append", required=True, help="pull request number (repeatable)")
+    parser.add_argument("--expect-head", action="append", default=[], metavar="PR=SHA",
+                        help="required for each --pr: run it only if its head starts with SHA (12 to 40 hex "
+                        "characters: the head you read)")
     parser.add_argument("--no-post", action="store_true", help="write the summary only, do not comment")
+    parser.add_argument("--set-status", action="store_true", help="also set the local-ci commit status on the head: "
+                        "needs a token with repository write (which can push); meant for a runner server with a bot "
+                        "account the admins manage, not for contributors' PCs")
     parser.add_argument("--quick", action="store_true", help="quick run: no-game-data, docs checks and the tests "
                         "related to the changed files (default for launcher, Setup, scripts or docs pull requests)")
     parser.add_argument("--full", action="store_true", help="everything: all tests, the Rust steps and the "
@@ -777,25 +1075,28 @@ def main(argv=None):
     parser.add_argument("--ai-assisted", action="store_true", help="end the comment with an AI-assisted line")
     parser.add_argument("--jobs", type=int, default=None, help="jobs to use instead of this PC's logical CPUs "
                         "minus one or two")
-    parser.add_argument("--clean", action="store_true", help="start the reused worktree over")
+    parser.add_argument("--clean", action="store_true", help="fetch the mirror over again")
     parser.add_argument("--trust-pr-code", action="store_true", help="run a pull request that changes how the "
                         "checks run (build.rs, rust-toolchain, .cargo/config, conftest.py, the test runners, this "
                         "script), after reading those changes")
-    parser.add_argument("--expect-head", action="append", default=[], metavar="PR=SHA",
-                        help="refuse to run a pull request whose head does not start with SHA (repeatable)")
     args = parser.parse_args(argv)
-    if args.trust_pr_code and not args.expect_head:
-        parser.error("--trust-pr-code needs --expect-head PR=SHA: the head you read is the head that runs")
     try:
-        args.expect_head = {int(k): v.lower() for k, v in (item.split("=", 1) for item in args.expect_head)}
-    except ValueError:
-        parser.error("--expect-head takes PR=SHA")
+        args.expect_head = parse_expect_head(args.expect_head, args.pr)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.no_post:
+        token = None
+    elif not token:
+        token = read_token(environ={}, registry=True)
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    global REMOTE
-    REMOTE = pick_remote(repo)
+    old_tree = os.path.join(cache_base(), "work")
+    if os.path.isdir(old_tree):
+        # The worktree of the user's repository that earlier versions reused: not used any more, not trusted.
+        remove_tree(old_tree)
+        git(repo, "worktree", "prune", check=False)
     ok = True
     for pr in args.pr:
-        ok = run_pr(repo, pr, args) and ok
+        ok = run_pr(repo, pr, args, token=token) and ok
     return 0 if ok else 1
 
 

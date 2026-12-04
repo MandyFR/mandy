@@ -91,42 +91,60 @@ The Forgejo at git.leonida.now has no CI runners yet. Until it does, run the che
 your own PC and let the script post the result on the pull request:
 
 ```powershell
-.\scripts\run_ci_local.ps1 -Pr 3381                      # one pull request
-.\scripts\run_ci_local.ps1 -Pr 3381,3382 -NoPost         # summary files only
-.\scripts\run_ci_local.ps1 -Pr 3381 -ExpectHead 3381=069cd9b2a   # refuse if the head is not that commit
+.\scripts\run_ci_local.ps1 -Pr 3381 -ExpectHead 3381=<head sha>                 # one pull request
+.\scripts\run_ci_local.ps1 -Pr 3381,3382 -ExpectHead 3381=<sha>,3382=<sha> -NoPost   # summary files only
 ```
 
-It fetches the pull request, merges it into `main` in a worktree it reuses from run to run (`%LOCALAPPDATA%\mandy-ci\work`,
-your checkout is untouched) and runs the checks in one of three modes. A pull request that only changes the launcher,
-the Setup, scripts or docs gets the quick run by default: the no-game-data checks, the docs checks and the test files
-related to the changed files. Anything else gets the normal run: every Python test (`ci.yml`'s split between
-standalone and pytest files) and, when it changes Rust, `cargo test` and clippy for the changed crates and the crates
-that depend on them (the whole workspace for a `Cargo.toml`, `Cargo.lock` or other runtime file outside a crate; none
-for `d3d12/docs/` or `d3d12/scripts/`). The shipped build of `leonida` runs only when the app crate, a build script or
-a cargo file changed. `-Quick` forces the quick run, `-Full` runs everything, translator suite included.
+`-ExpectHead <PR>=<sha>` is required for every pull request: 12 to 40 hex characters of the head you read (the
+full SHA is best). A pull request whose head does not start with it is not run, so the code that runs is the code you
+read.
+
+It keeps a bare mirror of the project in `%LOCALAPPDATA%\mandy-ci` (your checkout is never touched), makes a
+throwaway clone of it for each pull request, merges the head into `main` there, runs the checks and deletes the clone.
+A pull request that only changes the launcher, the Setup, scripts or docs gets the quick run by default: the
+no-game-data checks, the docs checks and the test files related to the changed files. Anything else gets the normal
+run: every Python test (`ci.yml`'s split between standalone and pytest files) and, when it changes Rust, `cargo test`
+and clippy for the changed crates and the crates that depend on them (the whole workspace for a `Cargo.toml`,
+`Cargo.lock` or other runtime file outside a crate; none for `d3d12/docs/` or `d3d12/scripts/`). The shipped build of
+`leonida` runs only when the app crate, a build script or a cargo file changed. `-Quick` forces the quick run, `-Full`
+runs everything, translator suite included.
 
 It uses the whole PC: every logical CPU but one or two, Python tests and Rust steps at the same time, Rust jobs capped
 by the free memory (about 1.5 GB each), rust-lld as the linker on Windows when it links here. It prints what it picked
-at the start; `-Jobs N` sets the number instead. The worktree and the Rust build cache stay in `%LOCALAPPDATA%\mandy-ci`
-between runs, so a second run rebuilds only what changed; `-Clean` starts the worktree over. It never starts the game. The comment lists each step, the SHAs and the machine; full logs stay in
-`%TEMP%\mandy-ci\`. It posts only with `MANDY_FORGEJO_TOKEN`: make a token in git.leonida.now (Settings >
-Applications) with only the *issue* scope set to read and write and the *repository* scope set to read and write (commit
-statuses need it), nothing else; Git's stored password is never used. It never follows a redirect, posts only on an
-open pull request whose head is the commit it checked, removes the token from any text it quotes, and updates its
-earlier comment for the same head.
+at the start; `-Jobs N` sets the number instead. Each pull request has its own Rust build cache
+(`%LOCALAPPDATA%\mandy-ci\cargo-target\pr-<N>`, deleted after 14 days unused), so no build output of one pull request
+reaches another; the price is that a pull request's first Rust run builds its dependencies from scratch
+(on an Intel Core Ultra 7 155H, 14 jobs: whole-workspace `cargo test` 831 s on a new cache; a later head of the same
+pull request rebuilt the workspace crates in 97 s). `-Clean` fetches the mirror over again. It never starts the game. The comment lists each step, the SHAs
+and the machine; full logs stay in `%TEMP%\mandy-ci\`.
 
-It runs the pull request's code with your rights, so **read the diff first**: hostile code could still read what
-your account can read on this PC, Git's stored credentials and that token included. To limit that, the checks get
-only a short allowed list of environment variables (no token, password, proxy or game folder), Python runs isolated
-and writes no bytecode, the reused worktree is cleaned of every untracked file, and a pull request that changes how
-the checks run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py, pytest.ini, pyproject.toml,
-setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file at the top of the repository, the test runners,
-`scripts/check_no_game_data.py`, the CI script, xtask) is refused unless you add `-TrustPrCode` together with
-`-ExpectHead <PR>=<sha>` after reading those changes.
-A merge without a posted local result is the same as a merge without CI.
+**Posting.** The normal mode is one comment on the pull request, nothing else. It needs `MANDY_FORGEJO_TOKEN`: in
+git.leonida.now (Settings > Applications) make a token with only the *issue* scope set to read and write. Adding the
+*user* scope set to read lets it update its own earlier comment for the same head instead of adding one. `-SetStatus`
+also sets a `local-ci` commit status on the head; on Forgejo that needs the *repository* scope set to write, and a
+token with repository write can also push to every repository its account can write to. That mode is meant for a
+future runner server with a bot account the admins manage, not for contributors' PCs: do not make a repository-write
+token for the local CI. Git's stored password is never used. The script never follows a redirect, posts only on an
+open pull request whose head is the commit it checked, sends the token only to write, removes it from any text it
+quotes, and never edits a comment someone else wrote.
 
-Before opening or updating a pull request on git.leonida.now, run `scripts/run_ci_local.ps1 -Pr <N>`: it posts a
-comment and a `local-ci` commit status on the head. Do not ask for a merge while it is red.
+It runs the pull request's code with your rights, so **read the diff first**. Hostile code could still read what your
+account can read on this PC, Git's stored credentials included, and the token wherever you keep it (a user
+environment variable is in the registry). What the script does against that: the token is taken out of its own
+environment when it starts and used only after every check has ended; each check runs in a Windows job object that is
+killed when it ends, with a short allowed list of environment variables (no token, password, proxy or game folder);
+every git call runs with hooks and `core.fsmonitor` off; Python runs isolated and writes no bytecode; and a pull
+request that changes how the checks run (build.rs, any Cargo.toml, rust-toolchain, .cargo/, conftest.py, pytest.ini,
+pyproject.toml, setup.cfg, tox.ini, sitecustomize.py, a .pth file, a .py file at the top of the repository, the test
+runners, `scripts/check_no_game_data.py`, the CI script, xtask) is refused unless you add `-TrustPrCode` after
+reading those changes. Those files are compared again after the checks: if a check created or changed one, the run
+fails and nothing is posted.
+
+Before opening or updating a pull request on git.leonida.now, run `scripts/run_ci_local.ps1` on it: it posts a
+comment on the head. Do not ask for a merge while it is red. Whoever merges a pull request runs the local CI
+themselves on its current head merged into current `main` (`run_ci_local.ps1 -Pr <N> -ExpectHead <N>=<full head
+sha>`) right before merging, and merges only if that run passes; a contributor's posted run is useful information
+but never replaces it.
 
 ## Maintainer quick guide
 
