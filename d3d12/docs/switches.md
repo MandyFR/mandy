@@ -375,7 +375,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_LIBRARY_HANDLE` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_HANDLE=0`: closed, as before. |
 | `LEONIDA_LIBRARY_LOCK` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_LOCK=1`: one call at a time, as before. |
 | `LEONIDA_LIBRARY_MAP` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_MAP=0`: read and written through buffers, as before. |
-| `LEONIDA_LIBRARY_PLAY_SAVE_MB` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | The largest library ([`save`]) written while the title runs, in bytes (`LEONIDA_LIBRARY_PLAY_SAVE_MB`, 256 when unset; a large value writes it whatever its size, as before). |
+| `LEONIDA_LIBRARY_PLAY_SAVE_MB` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` +1 | The largest library ([`save`]) written while the title runs, in bytes (`LEONIDA_LIBRARY_PLAY_SAVE_MB`, 256 when unset; a large value writes it whatever its size, as before). |
 | `LEONIDA_LIBRARY_STATIC_SAMPLERS` | see the code |  |  | yes | `leonida-gpu/pipeline/library.rs` +2 | `LEONIDA_LIBRARY_STATIC_SAMPLERS=1`: under their plain names on NVIDIA too, for comparison. |
 | `LEONIDA_LIBRARY_TRIM` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_TRIM=0`: the pages stay until Windows takes them. |
 | `LEONIDA_LIGHT_REFRESH` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | Whether the refreshes of host copies go the light way (`LEONIDA_LIGHT_REFRESH=0`: as before): view memory nothing wrote since it was last asked about is known by its bits ([`PUBLISHED`]), a copy nothing of whose range ch... |
