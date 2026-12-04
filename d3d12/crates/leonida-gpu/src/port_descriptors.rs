@@ -34,7 +34,7 @@
 //! code that last faulted on its 64 KiB block when the guards saw one
 //! ([`faulted`]): a writer the patches miss shows in the log, named by the
 //! module it is in (`GetModuleHandleExW`; `title+0x…` for the title's own),
-//! since most misses come from code outside the title. Records that
+//! since a writer outside it used to print as a bare address. Records that
 //! are not views (the allocator's other data) are made as before and counted
 //! apart.
 //!
@@ -431,7 +431,8 @@ fn writer_name(rip: usize) -> String {
     }
     let name = match crate::titlewrite::place(rip) {
         Some((file, offset)) => format!("{file}+{offset:#x}"),
-        None => format!("{rip:#x} (module not found)"),
+        // A failure (a module mid-load, say) is not cached: it may resolve later.
+        None => return format!("{rip:#x} (module not found)"),
     };
     let mut known = WRITER_MODULES.lock().unwrap_or_else(|e| e.into_inner());
     if known.len() >= 4096 {
@@ -487,8 +488,9 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
 static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 /// Since the last line: the title's copies into the marked heap, records they
-/// marked, and of those copies, the ones whose bytes held a view record's tag
-/// somewhere other than a slot's first word.
+/// marked, and of those copies, the ones that held a view record's tag at no
+/// slot start in their first 256 bytes (a lower bound: a copy that also has a
+/// tag at a slot start, or one past the first 256 bytes, is not counted).
 static COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What the title's import of `name` (bound to `address`, which may be
@@ -554,7 +556,8 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
             if marked == 0 && hi - lo >= 4 {
                 // The records may land off the heap's 32-byte grid; look for a
                 // tag at any 4-byte offset in the start of the copy, so the log
-                // can say whether a copy carried views at all.
+                // can say whether a copy carried views at all. Counted per copy,
+                // and only when no slot start held one: a floor, not an exact set.
                 let at = lo as *const u8;
                 let len = ((hi - lo) as usize).min(256);
                 // SAFETY: just written by the copy, inside the heap.
@@ -611,7 +614,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (LEONIDA_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked, {:.0} of them carried a view's tag off the slot grid; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet; \
+         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked, {:.0} of those copies carried a view's tag off the slot grid; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -688,6 +691,10 @@ mod tests {
             // A copy that begins inside a record leaves it to the copy that wrote its first word.
             copy(heap.as_mut_ptr().add(100 * 32 + 8), records.as_ptr(), 24);
         }
+        // The first copy marked slots 40 and 42; the second put the tag 8 bytes
+        // into slot 100, so no slot start held it: counted apart, as a floor.
+        assert_eq!(COPIES[1].load(Relaxed), 2);
+        assert_eq!(COPIES[2].load(Relaxed), 1);
         assert_eq!(take(base).unwrap_or_default(), []);
         MARKS.start.store(start, Release);
         assert_eq!(&heap[40 * 32..40 * 32 + 4], &crate::descriptor::VIEW_TAG.to_le_bytes());
@@ -801,10 +808,12 @@ mod tests {
     fn an_outside_writer_is_named_by_its_module() {
         // This test binary is a module too: a writer outside the title's image
         // must be named by the file it is in, not printed as a bare address.
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.file_name().unwrap().to_string_lossy().into_owned();
         let here = an_outside_writer_is_named_by_its_module as fn() as usize;
         let name = writer_name(here);
+        assert!(name.starts_with(&exe), "{name} is not named by {exe}");
         assert!(name.contains('+'), "no offset in {name}");
-        assert!(!name.contains("(module not found)"), "{name}");
-        assert!(!name.contains("not known"), "{name}");
+        assert_eq!(writer_name(0), "not known (no fault on its block)");
     }
 }
