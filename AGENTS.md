@@ -66,10 +66,12 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
 - Look up the active coordination issue before starting (never hardcode an old number):
 
   ```sh
-  gh issue list -R ProjectLeonida/mandy --state open --search "Coordinating who works on what in:title"
+  curl -s "https://git.leonida.now/api/v1/repos/leonida/mandy/issues?state=open&type=issues&q=Coordinating%20who%20works%20on%20what"
   ```
 
-  If you lack `gh` auth, tell the user instead of guessing an item is unclaimed. Check its tables and open pull
+  The repository lives at [git.leonida.now/leonida/mandy](https://git.leonida.now/leonida/mandy) (a Gitea forge;
+  `gh` does not reach it). Reading needs no account; posting a claim needs one, with a token for the API. If you
+  cannot reach the forge, tell the user instead of guessing an item is unclaimed. Check its tables and open pull
   requests first; if claimed or already open, stop and tell the user rather than duplicating it.
 - Include the item ID and `Depends on: #N` for every pull request yours builds on. Report unworked follow-ups as
   `finding: <one line>` with file, line, impact, and whether game files or specific hardware are needed.
