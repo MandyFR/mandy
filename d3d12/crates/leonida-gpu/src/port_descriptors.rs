@@ -42,8 +42,9 @@
 //! mark the view records they copy into the heap (the fork's fallback found
 //! ~250 view records a frame the six stores had not told of, copied that way).
 //! One copy in [`CALLER_EVERY`] into the heap also names its caller outside
-//! our own image: a writer the patches miss is often `VCRUNTIME140`'s copy, and
-//! the caller is what the fallback cannot see.
+//! our own image, as the writers list names a writer (`title+0x…` in the
+//! title's image, else `module.dll+0x…`): a writer the patches miss is often
+//! `VCRUNTIME140`'s copy, and the caller is what the fallback cannot see.
 //!
 //! Assumption: a slot whose view record the title overwrote with other data
 //! (not a view) and no mark told of keeps showing its old view on the host
@@ -547,7 +548,9 @@ static SAMPLES: AtomicU64 = AtomicU64::new(0);
 /// that is not in our own image: the title's code, or a module beside it.
 const CALLER_EVERY: u64 = 64;
 
-/// Names the first caller frame outside our own image (a sample).
+/// Names the first caller frame outside our own image (a sample), as the
+/// writers list names a writer: `title+0x…` in the title's image, else
+/// `module.dll+0x…`.
 fn sample_caller() {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     let mut frames = [std::ptr::null_mut(); 6];
@@ -555,8 +558,16 @@ fn sample_caller() {
     let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
     let ours = our_module();
     let chosen = frames[..n].iter().find_map(|&frame| {
-        let (file, offset) = crate::titlewrite::place(frame as usize)?;
-        (file != ours).then(|| format!("{file}+{offset:#x}"))
+        let address = frame as usize;
+        // Our own frames are not the writer; what is left is the title's code
+        // or a module beside it.
+        if crate::titlewrite::place(address).is_none_or(|(file, _)| file == ours) {
+            return None;
+        }
+        let name = writer_name(address);
+        // Neither a block no fault named nor a module that would not resolve
+        // names the caller.
+        (name != "not known (no fault on its block)" && !name.ends_with(" (module not found)")).then_some(name)
     });
     let Some(name) = chosen else { return };
     let mut by = COPY_CALLERS.lock().unwrap_or_else(|e| e.into_inner());
