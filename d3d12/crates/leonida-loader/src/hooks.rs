@@ -10,6 +10,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+mod native_sdr;
+
 /// First 16 hex digits of the BLAKE3 of the Series X 1.0.2.1 executable.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 
@@ -91,13 +93,11 @@ pub(crate) const OWN_UPSCALER_ENV: &str = "LEONIDA_OWN_UPSCALER";
 /// lines). A valid [`RENDER_SCALE_ENV`] wins over it.
 pub(crate) const RENDER_SCALE_MIN_ENV: &str = "LEONIDA_RENDER_SCALE_MIN";
 
-/// Leonida: environment variable that tops the title's output modes at 2560x1440 (Series X: the 3840x2160 row
-/// of its mode table becomes 2560x1440, so it never finds a 4K mode and presents 1440p): [`OUTPUT_ENV`] with
-/// `2560x1440`.
+/// A 2560x1440 output, equivalent to [`OUTPUT_ENV`] with `2560x1440`.
 pub(crate) const OUTPUT_1440_ENV: &str = "LEONIDA_OUTPUT_1440";
 
-/// Leonida: environment variable that sets the size of the title's largest output mode, `WIDTHxHEIGHT` (Series X:
-/// `2560x1440`, or a wide one such as `5040x2160` or `3440x1440`). EXPERIMENTAL, not run yet: three places change
+/// The title's output, `WIDTHxHEIGHT`. Series X at `1920x1080` or `2560x1440` uses the title's settings and a
+/// 4K UI canvas ([`native_sdr`]). Other non-stock sizes such as `5040x2160` or `3440x1440` are experimental: three places change
 /// together ([`output_patches`], after VIctory's native 1440p profile as `runtime/src/display_profile.h` records
 /// it). Alone, the mode row made the title stop at its own check at rva 0x247af2d a second after its window came
 /// up (2026-11-27 runs, render scale 0.75 and 1.0 alike): what is left of the memory reserved for its scanout
@@ -500,7 +500,7 @@ fn parse_scale(text: &str) -> Option<f32> {
 ///
 /// # Safety
 /// As `disarm_watchdog`.
-pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usize {
+pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash, series_x: bool) -> usize {
     let levers = Levers::from_env();
     if levers.is_empty() {
         return 0;
@@ -512,7 +512,7 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
         return 0;
     }
     // SAFETY: forwarded from this function's contract.
-    unsafe { apply_levers(base, &levers) }
+    unsafe { apply_levers(base, &levers, series_x) }
 }
 
 /// The resolution levers the environment asks for, as [`resolution_levers`] reads them.
@@ -548,7 +548,7 @@ impl Levers {
 ///
 /// # Safety
 /// As `disarm_watchdog`.
-unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
+unsafe fn apply_levers(base: usize, levers: &Levers, series_x: bool) -> usize {
     let Levers { scale, min, own, fsr, output } = levers;
     let (own, fsr) = (*own, *fsr);
     let pinned_scale = scale.as_deref().and_then(parse_scale);
@@ -558,6 +558,10 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
         match parse_output(text) {
             // The title's own output.
             Some((3840, 2160)) => {}
+            Some(size @ ((1920, 1080) | (2560, 1440))) if series_x => {
+                // SAFETY: forwarded from this function's contract.
+                applied += unsafe { native_sdr::apply(base, size) };
+            }
             Some((width, height)) => {
                 tracing::warn!(width, height, "{OUTPUT_ENV}: experimental, the title's largest output mode is changed");
                 // SAFETY: forwarded from this function's contract.
@@ -938,7 +942,7 @@ mod tests {
                 bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
             }
             // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
-            unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) };
+            unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers, false) };
             SERIES_S_LARGER.iter().all(|p| bytes[p.rva..p.rva + p.new.len()] == *p.new)
         };
         let s = |v: &str| Some(v.to_owned());
@@ -997,7 +1001,7 @@ mod tests {
                 bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
             }
             // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
-            unsafe { resolution_levers(bytes.as_mut_ptr() as usize, hash) };
+            unsafe { resolution_levers(bytes.as_mut_ptr() as usize, hash, false) };
             SERIES_S_LARGER.iter().all(|p| bytes[p.rva..p.rva + p.new.len()] == *p.new)
         };
         // -Resolution 1080 on Series S, as the launcher sets it.

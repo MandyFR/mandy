@@ -67,7 +67,10 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = leonida_loader::load(&prepared, &images)?;
+    let image = match console {
+        Console::SeriesX => leonida_loader::load_series_x(&prepared, &images),
+        Console::SeriesS => leonida_loader::load(&prepared, &images),
+    }?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
