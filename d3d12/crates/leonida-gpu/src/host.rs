@@ -13802,6 +13802,30 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                let [never, recheck] =
+                    [0, 1].map(|i| crate::draw::HEAP_TEXTURES_CLASS_ONE[i].load(Ordering::Relaxed));
+                let [budget, used] = crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .map_or([0, 0], |[budget, used, ..]| [budget, used]);
+                tracing::info!(
+                    passes = crate::draw::HEAP_TEXTURE_PASSES.load(Ordering::Relaxed),
+                    arrived = crate::draw::HEAP_TEXTURES_ARRIVED.load(Ordering::Relaxed),
+                    full = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed),
+                    reuploaded_full = crate::draw::HEAP_TEXTURES_REUPLOADED_FULL.load(Ordering::Relaxed),
+                    never_uploaded = never,
+                    recheck,
+                    held = crate::draw::HEAP_TEXTURES_HELD.load(Ordering::Relaxed),
+                    room = crate::draw::HEAP_TEXTURES_ROOM.load(Ordering::Relaxed) != 0,
+                    used_mb = used >> 20,
+                    budget_mb = budget >> 20,
+                    title_textures_mb = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                    tiles_mb = crate::tiles::given_total() >> 20,
+                    pool_texture_room_mb = crate::pool::texture_room() >> 20,
+                    "textures picked by index, the pass: since the start, memory arrivals, full-card refusals, and class 1 split, with the card's room at the last look"
+                );
+            }
             tracing::info!(
                 "slot writes past the lock of placed texture views (LEONIDA_SPANS_QUICK), since the start: {} of {}; \
                  notes that left the texture queue's lock alone (LEONIDA_QUEUE_MARKS): {} slot records, {} table reads, \

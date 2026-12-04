@@ -1870,6 +1870,13 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
+    /// Whether slot `index` is still the write `write` and of [`waiting_kind`]
+    /// 1: looked at, nothing uploaded (diagnostics, [`TextureQueue::census_split`]).
+    #[cfg(feature = "diagnostics")]
+    fn waiting_for_memory(&self, index: u32, write: u64) -> bool {
+        self.slots.get(&index).is_some_and(|w| w.write == write && waiting_kind(w) == 1)
+    }
+
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
@@ -1881,6 +1888,20 @@ impl TextureQueue {
             c[4] = c[4].max(frame.saturating_sub(w.written));
         }
         c
+    }
+
+    /// [`TextureQueue::census`]'s class 1 (looked at, nothing uploaded), split
+    /// into the slots never uploaded and the ones uploaded whole and waiting
+    /// for a re-look ([`TextureQueue::recheck`]), then the slots held for card
+    /// room ([`TextureQueue::hold`], whichever kind they are). Diagnostics:
+    /// walks every slot, so read it on a slow beat, not every pass.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn census_split(&self) -> [u64; 3] {
+        let mut split = [0, 0, self.held.len() as u64];
+        for w in self.slots.values().filter(|w| w.mapped == 0 && w.looks > 0) {
+            split[usize::from(w.checked.2 != 0)] += 1;
+        }
+        split
     }
 }
 
@@ -2896,6 +2917,21 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+    }
+
+    /// [`TextureQueue::census_split`] for the diagnostics line: the queue's
+    /// class 1 split into never uploaded and waiting for a re-look, and the
+    /// slots held for card room.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_queue_census_split(&self) -> [u64; 3] {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).census_split()
+    }
+
+    /// Whether title slot `index`, as handed out with `write`, is still
+    /// waiting for its memory (looked at, nothing uploaded): diagnostics.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slot_waiting_for_memory(&self, index: u32, write: u64) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).waiting_for_memory(index, write)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -8185,6 +8221,51 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// A slot looked at with none of its memory mapped is due again from the
+    /// frame alone: no remap, write or other event has to wake it.
+    #[test]
+    fn a_slot_looked_at_without_memory_is_due_again_without_a_mapping_event() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 0, false);
+        let write = q.due(1, 100).iter().find(|d| d.0 == 7).unwrap().1;
+        q.later(7, write, 1, 16);
+        assert!(!q.due(1, 100).iter().any(|d| d.0 == 7), "not due before its frame");
+        // Nothing told the queue anything since `later`: the frame alone.
+        assert!(q.due(2, 100).iter().any(|d| d.0 == 7), "due again at its frame");
+        assert_eq!(q.census(2)[2], 1, "looked at, nothing uploaded: class 1");
+        let write = q.due(2, 100).iter().find(|d| d.0 == 7).unwrap().1;
+        q.later(7, write, 2, 16);
+        assert!(q.due(4, 100).iter().any(|d| d.0 == 7), "and again, still without an event");
+    }
+
+    /// A slot uploaded whole and waiting for a re-look is class 1, as a slot
+    /// looked at and never uploaded is: the two populations are told apart.
+    #[test]
+    fn an_uploaded_slot_waiting_for_a_re_look_counts_in_class_one() {
+        let mut q = TextureQueue::default();
+        q.written(3, 1, 0, false);
+        let write = q.due(1, 100).iter().find(|d| d.0 == 3).unwrap().1;
+        q.recheck(3, write, 25, (0x1000, 0x2000), 0xabc, 1, 10);
+        assert_eq!(q.census(24), [1, 0, 1, 0, 0], "class 1 while it waits for its re-look");
+        assert_eq!(q.census_split(), [0, 1, 0], "the uploaded kind of class 1");
+        assert!(q.due(25, 100).iter().any(|d| d.0 == 3));
+    }
+
+    /// A slot held for lack of card room keeps the look that made it class 1:
+    /// `hold` does not reset `looks`.
+    #[test]
+    fn a_held_slot_that_was_looked_at_before_stays_in_class_one() {
+        let mut q = TextureQueue::default();
+        q.written(5, 1, 0, false);
+        let write = q.due(1, 100).iter().find(|d| d.0 == 5).unwrap().1;
+        q.later(5, write, 1, 16);
+        q.hold(5, write, 50);
+        assert_eq!(q.census(49)[2], 1, "held, but still looked at and not uploaded");
+        assert_eq!(q.census_split(), [1, 0, 1], "never uploaded, and one held");
+        assert!(!q.due(49, 100).iter().any(|d| d.0 == 5), "held until its frame");
+        assert!(q.due(50, 100).iter().any(|d| d.0 == 5));
     }
 
     #[test]
