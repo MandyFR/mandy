@@ -1,6 +1,7 @@
 """CPU-only tests of the CI standalone-file runner."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
