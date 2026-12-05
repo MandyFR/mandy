@@ -2996,7 +2996,8 @@ int check_concurrent_writes(ID3D12Device* device, bool write_watched) {
 // committed (so the pages are not imported and a shadow answers) and with each cache attribute, by what a GPU copy reads
 // after each step compared byte for byte with what the CPU wrote:
 //   1. a pattern after the shadow exists: one fault per block, which makes it hot; read-write from then on, and a
-//      submission with nothing written finds no page written and queries only the reserved half;
+//      submission with nothing written finds no page written and queries none (the reserved half is passed over
+//      until a commit over it is journaled);
 //   2. a title write to a hot page reaches the GPU at the next submission, with no fault;
 //   3. a plain ReadFile (no file shim) into a hot page succeeds, and its bytes reach the GPU;
 //   4. an overlapped read through the file shims (the page pinned while it may be in flight) reaches it too;
@@ -3059,7 +3060,7 @@ int check_write_watched(ID3D12Device* device, ID3D12Device* second, DWORD modifi
         clean = rt::d3d12::title_shadow_watch(device);
         clean_queries = rt::d3d12::title_shadow_refresh_queries(device);
         EXPECT(clean.asks == 1 && clean.written == 0);
-        EXPECT(clean_queries == 1);  // the reserved half
+        EXPECT(clean_queries == 0);  // the hot pages are clean and the reserved half is kZero: both passed over
         hot_faults = faults(device);
 
         // Step 2.
