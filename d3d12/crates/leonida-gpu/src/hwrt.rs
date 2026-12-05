@@ -392,9 +392,90 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
 
+/// `LEONIDA_HWRT_READABLE_PROBE=1` (off by default; a trial): [`readable_len`]
+/// reads one byte of each 4 KiB page ([`readable_len_probed`]) instead of
+/// asking `VirtualQuery` ([`readable_len_queried`], unset or `0`, as before).
+/// After Darner (TrustNo1/Darner, GPL-3.0-or-later) #115.
+fn readable_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HWRT_READABLE_PROBE").is_some_and(|v| v == "1"))
+}
+
+/// [`readable_len`] since the last report line: 0 calls, 1 of them probed,
+/// 2 pages probed, 3 `VirtualQuery` calls, 4 microseconds in it.
+static READABLE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// Returns how many contiguous committed, CPU-readable bytes exist starting at
-/// `addr` (capped at `max_bytes`).
+/// `addr` (capped at `max_bytes`): [`readable_len_probed`] with
+/// `LEONIDA_HWRT_READABLE_PROBE=1` ([`readable_probe`]), otherwise
+/// [`readable_len_queried`]. Both give the same length.
 fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+    let began = std::time::Instant::now();
+    let probed = readable_probe();
+    let (len, asked) = if probed {
+        readable_len_probed(addr, max_bytes, crate::safecopy::on())
+    } else {
+        readable_len_queried(addr, max_bytes)
+    };
+    READABLE[0].fetch_add(1, Ordering::Relaxed);
+    READABLE[if probed { 2 } else { 3 }].fetch_add(asked, Ordering::Relaxed);
+    if probed {
+        READABLE[1].fetch_add(1, Ordering::Relaxed);
+    }
+    READABLE[4].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    len
+}
+
+/// [`readable_len`] by reading one byte of each 4 KiB page, to the start of
+/// the first that cannot be read, with a copy that fails instead of faulting
+/// ([`crate::safecopy`], which keeps a guard page a guard page; with `safe`
+/// false, as `LEONIDA_SAFE_COPY=0`, the kernel's read). Also how many pages
+/// were read.
+///
+/// `VirtualQuery` walks the page tables to the end of the region under the
+/// process's address-space lock, which in the title's big pools takes
+/// milliseconds a call: Darner saw structure rehydrates keep title threads
+/// in it for whole seconds while the submitting thread waited for the lock
+/// behind them (`WrPushLock`, xperf, RTX 4080; frames of 200 ms to 2.5 s in
+/// BLAS bursts). After Darner (TrustNo1/Darner, GPL-3.0-or-later) #115.
+fn readable_len_probed(addr: u64, max_bytes: u64, safe: bool) -> (u64, u64) {
+    fn page_readable(at: u64, safe: bool) -> bool {
+        let mut byte = 0u8;
+        if safe {
+            // SAFETY: the destination is our byte; an unreadable source page
+            // fails the copy. `safecopy::on()` was asked by the caller.
+            return unsafe { crate::safecopy::copy(&mut byte, at as *const u8, 1) };
+        }
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: the kernel checks the source and writes only our byte.
+        unsafe {
+            ReadProcessMemory(GetCurrentProcess(), at as _, (&raw mut byte).cast(), 1, std::ptr::null_mut()) != 0
+        }
+    }
+
+    if addr == 0 || max_bytes == 0 {
+        return (0, 0);
+    }
+    // As the walk: a range past the end of all addresses ends there.
+    let end = addr.saturating_add(max_bytes);
+    let (mut page, mut pages) = (addr, 0);
+    while page < end {
+        pages += 1;
+        if !page_readable(page, safe) {
+            return (page - addr, pages);
+        }
+        match (page | 0xFFF).checked_add(1) {
+            Some(next) => page = next,
+            None => break,
+        }
+    }
+    (end - addr, pages)
+}
+
+/// [`readable_len`] by asking `VirtualQuery` region by region, as it always
+/// did. Also how many times it was asked.
+fn readable_len_queried(addr: u64, max_bytes: u64) -> (u64, u64) {
     #[repr(C)]
     #[derive(Default)]
     struct MemBasicInfo {
@@ -421,7 +502,7 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     const PAGE_GUARD: u32 = 0x100;
 
     if addr == 0 || max_bytes == 0 {
-        return 0;
+        return (0, 0);
     }
     // Views the runtime keeps in its books alone (`LEONIDA_SOFT_VIEWS`) are
     // placeholders to Windows until something touches them: make them
@@ -432,8 +513,10 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     // (mandy maps every view at once: nothing to make real here.)
     let mut cur = addr;
     let end = addr.saturating_add(max_bytes);
+    let mut asked = 0;
     while cur < end {
         let mut mbi = MemBasicInfo::default();
+        asked += 1;
         // SAFETY: plain VirtualQuery on a process VA.
         let got = unsafe { VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
         if got == 0 || mbi.state != MEM_COMMIT {
@@ -448,7 +531,7 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
         }
         cur = next.min(end);
     }
-    cur.saturating_sub(addr)
+    (cur.saturating_sub(addr), asked)
 }
 
 fn title_readable(addr: u64, len: u64) -> bool {
@@ -2227,11 +2310,13 @@ pub(crate) fn report_line(frames: f64) {
         walks[2],
     );
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
+    // Since the last line (`LEONIDA_HWRT_READABLE_PROBE`).
+    let r = |i: usize| READABLE[i].swap(0, Ordering::Relaxed);
     let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
     tracing::info!(
         "hardware RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {}, geometries \
          given inactive in their place {}, with indices past their vertex count {}; build memory pieces made {} \
-         ({} MB), spare {} MB",
+         ({} MB), spare {} MB; readable_len: {} calls ({} probed), {} probes, {} VirtualQuery calls, {} us",
         z(0),
         z(1),
         z(2),
@@ -2239,6 +2324,11 @@ pub(crate) fn report_line(frames: f64) {
         z(4),
         z(5) >> 20,
         spare >> 20,
+        r(0),
+        r(1),
+        r(2),
+        r(3),
+        r(4),
     );
     let waiting = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len();
     // The card's count of instances masked for a BLAS not built yet, as of
@@ -4955,6 +5045,131 @@ mod tests {
         decode_meshlet_from, decode_quant24_from, decode_title_meshlet_ib_mapped, decode_title_quant24_vb_mapped,
         max_index_of,
     };
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+        PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    };
+
+    const PAGE: u64 = 4096;
+
+    /// Ten pages reserved: 0-1 read-write, 2-3 read-only (another region,
+    /// readable), 4 a guard page, 5 read-write, 6 no access, 7 read-write,
+    /// 8 reserved only, 9 read-write.
+    struct Layout(u64);
+
+    impl Layout {
+        fn new() -> Layout {
+            // SAFETY: plain allocation, freed on drop.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), 10 * PAGE as usize, MEM_RESERVE, PAGE_READWRITE) } as u64;
+            assert_ne!(base, 0);
+            let commit = |page: u64, n: u64, protect: u32| {
+                // SAFETY: inside our reservation.
+                let at = unsafe { VirtualAlloc((base + page * PAGE) as _, (n * PAGE) as usize, MEM_COMMIT, protect) };
+                assert!(!at.is_null(), "page {page}");
+            };
+            commit(0, 2, PAGE_READWRITE);
+            commit(2, 2, PAGE_READONLY);
+            commit(4, 1, PAGE_READWRITE | PAGE_GUARD);
+            commit(5, 1, PAGE_READWRITE);
+            commit(6, 1, PAGE_NOACCESS);
+            commit(7, 1, PAGE_READWRITE);
+            commit(9, 1, PAGE_READWRITE);
+            Layout(base)
+        }
+        fn at(&self, page: u64, offset: u64) -> u64 {
+            self.0 + page * PAGE + offset
+        }
+        fn guarded(&self, page: u64) -> bool {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: a valid out pointer of the right size.
+            assert_ne!(unsafe { VirtualQuery(self.at(page, 0) as _, &mut info, size_of_val(&info)) }, 0);
+            info.Protect & PAGE_GUARD != 0
+        }
+        fn guard_again(&self, page: u64) {
+            let mut old = 0;
+            // SAFETY: a page of our reservation.
+            let ok = unsafe { VirtualProtect(self.at(page, 0) as _, PAGE as usize, PAGE_READWRITE | PAGE_GUARD, &mut old) };
+            assert_ne!(ok, 0);
+        }
+    }
+
+    impl Drop for Layout {
+        fn drop(&mut self) {
+            // SAFETY: our reservation.
+            unsafe { VirtualFree(self.0 as _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// (start, max_bytes, readable bytes) over [`Layout`].
+    fn readable_cases(m: &Layout) -> Vec<(u64, u64, u64)> {
+        vec![
+            // Clamped to max_bytes inside one page and across two.
+            (m.at(0, 100), 50, 50),
+            (m.at(0, 4000), 200, 200),
+            // Across the read-write/read-only region boundary, to the guard page.
+            (m.at(0, 100), 10 * PAGE, 4 * PAGE - 100),
+            (m.at(1, 8), 2 * PAGE, 2 * PAGE),
+            (m.at(3, 0), PAGE + 1, PAGE),
+            // The guard page, the no-access page and the reserved-only page.
+            (m.at(4, 0), 16, 0),
+            (m.at(4, 4095), 1, 0),
+            (m.at(5, 12), PAGE, PAGE - 12),
+            (m.at(6, 0), 16, 0),
+            (m.at(7, 0), 3 * PAGE, PAGE),
+            (m.at(8, 0), 16, 0),
+            (m.at(9, 4000), 96, 96),
+            // A max_bytes past the end of all addresses.
+            (m.at(7, 100), u64::MAX, PAGE - 100),
+            // Nothing asked; nothing there.
+            (m.at(0, 0), 0, 0),
+            (0, 64, 0),
+            (u64::MAX, 48, 0),
+            (0xFFFF_8000_0000_0000, 48, 0),
+            (0x8000_0000_0000_0000, 48, 0),
+        ]
+    }
+
+    /// The probe (`LEONIDA_HWRT_READABLE_PROBE=1`, Darner #115) gives the
+    /// lengths `VirtualQuery` gives, and leaves a guard page a guard page.
+    #[test]
+    fn probing_the_pages_gives_the_lengths_virtual_query_gives() {
+        assert!(crate::safecopy::on());
+        let m = Layout::new();
+        for (at, max, want) in readable_cases(&m) {
+            let (queried, _) = super::readable_len_queried(at, max);
+            assert_eq!(queried, want, "VirtualQuery at {at:#x} for {max:#x}");
+            let (probed, pages) = super::readable_len_probed(at, max, true);
+            assert_eq!(probed, want, "probe at {at:#x} for {max:#x}");
+            assert!(pages <= max.div_ceil(PAGE) + 1, "{pages} pages probed for {max:#x} bytes");
+            assert!(m.guarded(4), "the probe at {at:#x} consumed the guard page");
+        }
+        // Four regions walked from page 0 to the guard page; five pages read.
+        assert_eq!(super::readable_len_queried(m.at(0, 0), 10 * PAGE), (4 * PAGE, 3));
+        assert_eq!(super::readable_len_probed(m.at(0, 0), 10 * PAGE, true), (4 * PAGE, 5));
+    }
+
+    /// With `LEONIDA_SAFE_COPY=0` the probe reads through the kernel, and gives the same lengths.
+    #[test]
+    fn probing_through_the_kernel_gives_the_same_lengths() {
+        let m = Layout::new();
+        for (at, max, want) in readable_cases(&m) {
+            m.guard_again(4);
+            assert_eq!(super::readable_len_probed(at, max, false).0, want, "kernel probe at {at:#x} for {max:#x}");
+        }
+    }
+
+    /// The switch off (as in tests), `readable_len` asks `VirtualQuery` and counts it.
+    #[test]
+    fn readable_len_without_the_switch_asks_virtual_query() {
+        assert!(!super::readable_probe());
+        let m = Layout::new();
+        let asked = super::READABLE[3].load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::readable_len(m.at(0, 100), 10 * PAGE), 4 * PAGE - 100);
+        assert!(super::title_readable(m.at(1, 4000), 200));
+        assert!(!super::title_readable(m.at(5, 4000), 200), "into the no-access page");
+        assert!(super::READABLE[3].load(std::sync::atomic::Ordering::Relaxed) >= asked + 3);
+    }
 
     #[test]
     fn a_postbuild_write_leaves_the_shadow_in_common_state() {
