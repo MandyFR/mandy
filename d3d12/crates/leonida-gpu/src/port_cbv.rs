@@ -53,7 +53,7 @@ pub(crate) fn in_place_on() -> bool {
 /// copied as before because not in place, because not on 16 bytes; title
 /// slots' constant buffers whose twin is a raw view; tables with a constant buffer left in place
 /// ([`tables_in_place`]); such tables that stayed fresh because a constant buffer was not readable in place.
-static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
@@ -65,6 +65,18 @@ pub(crate) fn in_place(size: u32) {
 /// is in place but not on 16 bytes.
 pub(crate) fn copied(aligned: bool) {
     STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
+}
+
+/// `n` shadows held in place were let go because the title's memory changed, or a title slot's constant buffer
+/// was made again to show the shadow found now (`remade`): counted for the line of [`tables_in_place`] without
+/// `LEONIDA_INPLACE`.
+pub(crate) fn let_go(n: u64, remade: u64) {
+    if n != 0 {
+        STATS[7].fetch_add(n, Relaxed);
+    }
+    if remade != 0 {
+        STATS[8].fetch_add(remade, Relaxed);
+    }
 }
 
 /// A table with constant buffers was left in place (`placed`) or stayed fresh.
@@ -133,9 +145,12 @@ pub(crate) fn log(frames: f64) {
     if tables_in_place() {
         tracing::info!(
             "renderer port 5, tables in place (LEONIDA_TABLES_IN_PLACE=1) per frame: {:.0} tables with constant buffers left to the title's own slots, \
-             {:.0} made afresh all the same (a constant buffer not readable in place)",
+             {:.0} made afresh all the same (a constant buffer not readable in place); \
+             {:.1} shadows in place let go because their memory changed, {:.1} title slots' constant buffers made again for the shadow found now",
             s[5],
             s[6],
+            s[7],
+            s[8],
         );
     }
 }

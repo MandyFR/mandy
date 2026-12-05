@@ -4425,7 +4425,11 @@ impl HostHeap {
             return true;
         }
         let _held = self.made.lock(index);
-        self.constant_raw_at(index, buffer, gpu, size)
+        let made = self.constant_raw_at(index, buffer, gpu, size);
+        if made {
+            crate::port_cbv::let_go(0, 1);
+        }
+        made
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes

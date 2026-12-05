@@ -7339,6 +7339,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    crate::port_cbv::let_go(n, 0);
     for shadow in gone {
         crate::host::retire(shadow);
     }
