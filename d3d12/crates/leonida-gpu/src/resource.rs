@@ -2172,7 +2172,8 @@ fn texture_budget_bytes() -> Option<u64> {
     })
 }
 
-/// Leonida: `LEONIDA_HOST_COPY_CAP_MB=<n>` (unset or 0: no cap, as before): a ceiling of `n` megabytes on the
+/// Leonida: `LEONIDA_HOST_COPY_CAP_MB=<n>` (unset or 0: no cap, as before; ignored while
+/// `LEONIDA_TEXTURE_BUDGET_MB` is set, whose own limit answers in [`room`]): a ceiling of `n` megabytes on the
 /// bytes of host copies of textures the title fills that are kept alive. Over it [`room`] makes no new copy
 /// and [`let_go_idle`] lets go of the longest idle ones ([`cap_keep`]) whatever room the card has, where the
 /// card's rule alone keeps them ten minutes while it is under 88 % of its budget: on a card of 32 GB they
@@ -2193,12 +2194,12 @@ fn host_copy_cap_bytes() -> Option<u64> {
 
 /// The keep rule of [`host_copy_cap`] for `filled` bytes of host copies under a cap of `cap` bytes, as
 /// [`crate::host::vram_keep`] gives its own: the idle time and the bytes that go at most. Nothing goes while
-/// `filled` is within the cap; over it, copies idle for [`CAP_IDLE_MS`] go, the longest idle first, down to
+/// `filled` is under the cap (at it, as [`room`] refuses at it, copies go); over it, copies idle for [`CAP_IDLE_MS`] go, the longest idle first, down to
 /// 95 % of the cap (so that the next copies do not put it over again at once).
 #[cfg(any(windows, test))]
 fn cap_keep(cap: u64, filled: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
-    if filled <= cap {
+    if filled < cap {
         (KEPT_MS, u64::MAX)
     } else {
         (CAP_IDLE_MS, filled - cap / 100 * 95)
@@ -2744,14 +2745,16 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
-    // `LEONIDA_SWEEP_COPIED` (on unless `0`): only the textures with a host copy are looked through ([`COPIED`]);
-    // `all` stays held for the sweep, so none is freed under it.
+    // `LEONIDA_SWEEP_COPIED` (on unless `0`): only the textures with a host copy are looked through ([`COPIED`]),
+    // copied out of that table at once. `all` is held for the whole sweep, and a texture leaves both tables
+    // under it (`Drop for Resource`), so no address looked at here is freed under the sweep. With it off,
+    // `all` is walked in place, as before.
     let by_copies = crate::toggled!("LEONIDA_SWEEP_COPIED");
-    let everything = || -> Vec<usize> {
+    let everything = || -> Box<dyn Iterator<Item = usize> + '_> {
         if by_copies {
-            copied().iter().copied().collect()
+            Box::new(copied().iter().copied().collect::<Vec<_>>().into_iter())
         } else {
-            all.iter().copied().collect()
+            Box::new(all.iter().copied())
         }
     };
     // With a limit, the longest idle first.
@@ -2794,12 +2797,12 @@ pub(crate) fn let_go_idle() {
         let_go_of(unsafe { &*(at as *const Resource) }, ms, frames)
     };
     let wrap = crate::toggled!("LEONIDA_SWEEP_WRAP");
-    let batch: Vec<usize> = if by_copies {
-        sweep_batch(&copied(), from, part, wrap).collect()
+    let batch: Box<dyn Iterator<Item = usize> + '_> = if by_copies {
+        Box::new(sweep_batch(&copied(), from, part, wrap).collect::<Vec<_>>().into_iter())
     } else {
-        sweep_batch(&all, from, part, wrap).collect()
+        Box::new(sweep_batch(&all, from, part, wrap))
     };
-    for at in batch.into_iter().chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in batch.chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
@@ -3649,13 +3652,17 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
-        // Out of the table of textures first: the sweep looks at the ones
-        // in it, under its lock.
+        // Out of the tables of textures first: the sweep looks at the ones
+        // in them, under the lock of the first, which is held until both are done (the sweep copies
+        // addresses out of the second under it).
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
-            textures().remove(&address);
-            copied().remove(&address);
+            {
+                let mut all = textures();
+                all.remove(&address);
+                copied().remove(&address);
+            }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -6539,7 +6546,8 @@ mod host_copy_cap_tests {
     #[test]
     fn nothing_goes_within_the_cap_and_the_idle_ones_go_over_it() {
         let cap = 1000 << 20;
-        assert_eq!(cap_keep(cap, cap).1, u64::MAX);
+        assert_eq!(cap_keep(cap, cap - 1).1, u64::MAX);
+        assert_eq!(cap_keep(cap, cap).1, 50 << 20, "at the cap, as room refuses there, copies go");
         assert_eq!(cap_keep(cap, cap / 2).1, u64::MAX);
         let (ms, most) = cap_keep(cap, cap + (300 << 20));
         assert_eq!(ms, CAP_IDLE_MS);
@@ -6552,7 +6560,7 @@ mod host_copy_cap_tests {
         let card_with_room = (600_000, u64::MAX);
         let cap = 1000 << 20;
         // Within the cap, the card's own rule stands; over it, the cap's.
-        assert_eq!(tighter_keep(card_with_room, cap_keep(cap, cap)), card_with_room);
+        assert_eq!(tighter_keep(card_with_room, cap_keep(cap, cap - 1)), card_with_room);
         assert_eq!(tighter_keep(card_with_room, cap_keep(cap, cap + (10 << 20))), (CAP_IDLE_MS, 60 << 20));
         // With a card rule that trims more, that stays.
         let pressed = (1_500, 900 << 20);

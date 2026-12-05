@@ -14187,7 +14187,8 @@ impl Meter {
                      levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                      {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
                      out as the host copy held those bytes (LEONIDA_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
-                     {} looks for textures to let go, {:.2} ms each, the longest {:.1}; the tables of that look                      (LEONIDA_SWEEP_COPIED={}): {} textures, {} with a host copy, {} placed ones never taken out",
+                     {} looks for textures to let go, {:.2} ms each, the longest {:.1}; the tables of that look \
+                     (LEONIDA_SWEEP_COPIED={}): {} textures, {} with a host copy, {} placed ones never taken out",
                     bytes >> 20,
                     whole >> 20,
                     crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
