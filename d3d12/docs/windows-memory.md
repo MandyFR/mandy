@@ -81,9 +81,12 @@ the command line or pinned in `-More`.
 .\d3d12\scripts\play-nvidia.ps1 -Exe <path of your copy's executable> -Resolution 540 -NoFrameGen -NoSmoothMotion -More @{LEONIDA_FPS_CAP='30'}
 ```
 
-To cap pipeline compilation threads or lower the VRAM reserve kept for future
-render targets (default `3072` MiB), add `LEONIDA_PIPELINE_WORKERS='2'` or
-`LEONIDA_CARD_ROOM_FOR_TARGETS_MB='1536'` in `-More @{...}`. On PCs with under
+To cap pipeline compilation threads, add `LEONIDA_PIPELINE_WORKERS='2'` in
+`-More @{...}`. The VRAM reserve kept for future render targets is sized by the
+most they have held (1.5 times their peak, at least 256 MiB, at most 2,560 MiB
+on 8 GB cards and 3,072 MiB above; `LEONIDA_TARGETS_ROOM_FROM_PEAK='0'` gives
+back the flat 3,072 MiB); `LEONIDA_CARD_ROOM_FOR_TARGETS_MB='1536'` sets a flat
+reserve by hand. On PCs with under
 48 GB of RAM and at least 6 GB of VRAM, the launcher also sets
 `LEONIDA_WINDOWS_BAR_MB=3072` by default (`-WindowsBarMB 0` or
 `LEONIDA_WINDOWS_BAR_MB='0'` in `-More` turns it off).

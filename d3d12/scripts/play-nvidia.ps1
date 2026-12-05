@@ -956,6 +956,22 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') {
         }
     }
 }
+# Begin of the frame generation room block.
+# Leonida: frame generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures.
+# With frame generation on from the start (DLSS's, LEONIDA_FRAME_GEN 2 to 6, or FSR 3's) they are left a fifth of the
+# budget (LEONIDA_TEXTURE_ROOM_PERCENT=80, as Darner's play.rs), unless a share is set. The runtime's
+# LEONIDA_ROOM_LINE_FG (on unless 0) goes with it: idle textures are let go from 2 % under that line instead of from
+# 88 %, so that new ones are not refused between 80 and 88 % with their slots null (black surfaces, plants gone: #3206
+# took the 80 % off FSR 3's for that), and on cards with a budget of 13 GB or more the line goes up once frames are
+# generated, since the generation's memory is then in the use the line is weighed against
+# (crates/leonida-gpu/src/resource.rs, room_line_for). -More @{LEONIDA_ROOM_LINE_FG='0'} keeps the 80 % with the
+# rules from before, for an A/B.
+$fgAtStart = ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -notin '0', '1') -or
+    $settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto'
+if ($fgAtStart -and -not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) {
+    $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80'
+}
+# End of the frame generation room block.
 # Leonida: AMD's FSR 4 upscaler (-More @{LEONIDA_UPSCALE='fsr4'}), after Darner's: its DLL is looked for where FSR 3's
 # are. The layer checks its signature and that the card is AMD's; without either it stretches, as said here.
 if ($settings.LEONIDA_UPSCALE -eq 'fsr4') {

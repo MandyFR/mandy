@@ -916,7 +916,7 @@ Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -
         self.assertNotEqual(skips[0], skips[2])
 
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
-    def test_fsr_framegen_leaves_default_texture_room_and_honors_override(self) -> None:
+    def test_fsr_framegen_keeps_its_texture_room_with_the_line_rule_and_honors_override(self) -> None:
         command = r"""
 $ErrorActionPreference = 'Stop'
 function Get-CimInstance {
@@ -974,8 +974,11 @@ $options = @{
             for line in explicit_part.splitlines()
             if line.startswith("LEONIDA_") and "=" in line
         )
+        # The frame generation room block: a fifth of the budget left to its buffers (the runtime's
+        # LEONIDA_ROOM_LINE_FG, on by default, lets idle textures go under that line instead of from 88 % only).
         self.assertEqual(default_settings.get("LEONIDA_FSR_FRAMEGEN"), "1")
-        self.assertNotIn("LEONIDA_TEXTURE_ROOM_PERCENT", default_settings)
+        self.assertEqual(default_settings.get("LEONIDA_TEXTURE_ROOM_PERCENT"), "80")
+        # A share set by hand stays.
         self.assertEqual(explicit_settings.get("LEONIDA_FSR_FRAMEGEN"), "1")
         self.assertEqual(explicit_settings.get("LEONIDA_TEXTURE_ROOM_PERCENT"), "75")
 
