@@ -1636,6 +1636,13 @@ fn first_new_slot(slot: usize, method: &str) {
 
 /// Slot 9 (0x48): `GetErrorEvent()`. A handle of the queue's error event, a new one at every call (the
 /// title closes what it is given): set when a request fails, reset when the error record is read.
+///
+/// Why a duplicate each time, not the lane's own handle again: the behaviour note this was written from
+/// says the title closes what it is given, and a handle handed out twice and closed once would leave the
+/// title (or the next caller) holding a closed, possibly reused, handle value; the same handle also could
+/// not be closed by the title without closing the lane's own event, which `SetEvent` and `ResetEvent`
+/// still use. A title that never closes it leaks one handle per call; that is the cost kept over the risk of
+/// a dangling handle (not measured: how often the title calls it is not known).
 extern "system" fn get_error_event(this: QueueRef) -> *mut c_void {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
