@@ -3885,14 +3885,20 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
         // ray queries (no longer loops) nor blocks inside them (a callback's
         // own loops get their counters in `emit_ray_query`).
+        // With `LEONIDA_COUNTED_LOOPS=1` not those of loops that count to a literal either
+        // (`super::counted`, ported from CNF-Larp, GPL-3.0-or-later): they end by what the code states.
+        let mut counted = None;
         for &b in &order {
             if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
                 continue;
             }
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+            let header = p.blocks[b].preds.iter().any(|&q| back(q))
+                && (!super::counted_loops()
+                    || counted
+                        .get_or_insert_with(|| super::counted::Counted::new(p))
+                        .passes(b, back)
+                        .is_none());
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);

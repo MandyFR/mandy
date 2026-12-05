@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod counted;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -117,6 +118,8 @@ mod paired_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
+#[cfg(test)]
+mod counted_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
@@ -403,6 +406,34 @@ pub fn ray_guards() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_RAY_GUARDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`counted_loops`], for its thread only.
+    pub(crate) static TEST_COUNTED_LOOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_COUNTED_LOOPS=1` (off by default; unset or any other value: every loop keeps its
+/// iteration counter and limit, byte for byte as before): a loop that counts to a literal
+/// (`counted`: one back edge on `s_cmp` of a counter that starts at a constant and steps by a
+/// constant) ends after the passes the code states, so it gets no counter and no
+/// [`lower::LOOP_LIMIT`] (pixel 2^7, vertex and mesh 2^8, compute 2^12 passes). CNF-Larp found
+/// three pixel programs of 1,024 samples a pixel cut at 128 by it. A loop the module does not
+/// recognise keeps its counter.
+///
+/// Ported from CNF-Larp (GPL-3.0-or-later), `crates/larp-shader/src/emit/counted.rs` (the file) and
+/// `emit/lower.rs` (the test at the loop headers).
+///
+/// Part of the translation: the shader cache keys on it (every `LEONIDA_*` name the translator
+/// reads joins the key, [`translation_fingerprint`]).
+pub fn counted_loops() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COUNTED_LOOPS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_COUNTED_LOOPS").is_some_and(|v| v == "1"))
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
