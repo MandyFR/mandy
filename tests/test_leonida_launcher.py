@@ -3279,6 +3279,17 @@ class DesktopShortcutTests(unittest.TestCase):
                 launcher.deps.create_shortcut(lnk, "x", "", "", "", "x")
 
 
+class NvCacheRefreshTests(unittest.TestCase):
+    """The NVIDIA shader-cache probe runs on a thread; its result is scheduled on the Tk root."""
+
+    def test_the_probe_schedules_its_result_on_the_root(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        start = source.index("def read():\n                value, ink = nv_cache_status")
+        block = source[start:start + 500]
+        self.assertIn("self.root.after(0, lambda: (self.nv_cache_var.set(value)", block)
+        self.assertNotIn("self.after(0, lambda:", block)
+
+
 class GamePathTests(unittest.TestCase):
     """A repository made with make_game.py names the game in game_path.txt: the installed app starts from it."""
 
