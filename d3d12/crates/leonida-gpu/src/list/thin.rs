@@ -393,15 +393,41 @@ fn take_ready(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
 /// against all of them. They leave the cores to the title's threads, which wait for a core on the frame's chain (a
 /// timeline standing, run d59: 3.2 ms a frame "woken, not running yet"), while the eight stand idle 39 % of the time
 /// (profile `list-d58`). A parked thread polls the switch and never waits for work, so no wake-up is taken by one that
-/// would not work.
+/// would not work. None is parked where that would leave none (as many threads as it parks, or fewer).
 fn parked(i: usize, threads: usize) -> bool {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let n = *N.get_or_init(|| std::env::var("LEONIDA_THIN_PARK_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2usize));
     n > 0 && n < threads && i + n >= threads && crate::asked!("LEONIDA_THIN_PARK")
 }
 
+/// How many threads translate lists ([`start`]): `LEONIDA_THIN_THREADS` (1 to 32) when it is a number, else half
+/// the logical processors, 4 to 8 (`asked`: the variable; `logical`: the processors; [`default_threads`]).
+fn thread_count(asked: Option<&str>, logical: Option<usize>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| default_threads(logical)).clamp(1, 32)
+}
+
+/// Half the `logical` processors, 4 to 8 (4 where their count is not known). More threads than the cores can run beside
+/// the title's take cores from its threads; fewer leave lists waiting.
+///
+/// On an i9-13900K (32 logical) and an RTX 3090, by in-run A/B standing at a save's spawn point (DLSS Quality at
+/// 2560x1440, no frame generation; 2026-12-05): 8 threads against 6, +1.08 frames a second [+0.81, +1.36] over 23 pairs
+/// of 30 s phases (two runs), and 10 against 8 no more (8 came out +0.20 [+0.01, +0.40] ahead over 13 cycles with the
+/// drift taken out, +0.34 [-0.08, +0.77] without; 95 % intervals, Student's t over the pairs' differences). On a Ryzen
+/// 5 7600X (12 logical) and an RTX 4060 Ti, 6 against 8 by parking two of them: the frame's median -0.83 and -0.94 ms
+/// (2026-11-29; the launcher's 6 since). On a Core Ultra 7 155H (22 logical), 6 against 8 by whole runs in turn: no
+/// difference seen (27.6 and 27.55 frames a second).
+///
+/// This is TrustNo1/Darner's `DARNER_THIN_THREADS` default, half the logical processors
+/// (<https://git.gtahub.st/TrustNo1/Darner>, darner-gpu list/thin.rs as of a3c19c865, GPL-3.0-or-later), with its floor
+/// raised from 2 to 4: below 12 logical processors nothing is measured here, and the one deeper cut that is, 3 threads
+/// against 8 on the 7600X, made the frame some 4 ms slower on the mean (docs/findings.md).
+fn default_threads(logical: Option<usize>) -> usize {
+    logical.map_or(4, |n| (n / 2).clamp(4, 8))
+}
+
 fn start() {
-    let threads = std::env::var("LEONIDA_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let logical = std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get);
+    let threads = thread_count(std::env::var("LEONIDA_THIN_THREADS").ok().as_deref(), logical);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("leonida-list");
@@ -434,7 +460,11 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (LEONIDA_THIN=1)");
+    tracing::info!(
+        threads,
+        logical = logical.unwrap_or(0),
+        "list calls are written down and translated by threads of ours (LEONIDA_THIN=1)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -1110,5 +1140,23 @@ mod tests {
         let order: Vec<Arc<Recording>> = std::iter::from_fn(|| take_ready(&mut ready)).collect();
         let at = |r: &Arc<Recording>| order.iter().position(|o| Arc::ptr_eq(o, r));
         assert_eq!([at(&waited), at(&first), at(&second)], [Some(0), Some(1), Some(2)]);
+    }
+
+    /// Without `LEONIDA_THIN_THREADS`, half the logical processors translate lists, 4 to 8; the variable wins,
+    /// held to 1 to 32, and one that is not a number counts as not given.
+    #[test]
+    fn list_threads_are_half_the_logical_processors_from_4_to_8_unless_asked() {
+        let by = |logical| thread_count(None, Some(logical));
+        assert_eq!([4, 6, 8, 10, 12, 14, 16, 20, 22, 24, 32].map(by), [4, 4, 4, 5, 6, 7, 8, 8, 8, 8, 8]);
+        assert_eq!([1, 2, 3, 5, 9, 11, 64].map(by), [4, 4, 4, 4, 4, 5, 8]);
+        assert_eq!(thread_count(None, None), 4, "their count not known");
+        assert_eq!(thread_count(Some(" 6 "), Some(32)), 6);
+        assert_eq!(thread_count(Some("10"), Some(12)), 10);
+        assert_eq!(thread_count(Some("0"), Some(32)), 1);
+        assert_eq!(thread_count(Some("99"), Some(32)), 32);
+        assert_eq!(thread_count(Some("many"), Some(12)), 6, "not a number");
+        assert_eq!(thread_count(Some("-1"), Some(32)), 8, "not a count");
+        assert_eq!(thread_count(Some(""), Some(32)), 8, "empty");
+        assert_eq!(thread_count(Some("2"), Some(32)), 2, "fewer than the floor when asked");
     }
 }

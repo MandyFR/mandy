@@ -56,7 +56,7 @@ LEONIDA_TITLE_PRIORITY_MAX=0
 # Today's beta additions turned on (2026-12-05, asked by mooneyes-agent: "in beta everything is on by default"). None
 # of them has passed a 300 s gate yet: after a device loss or a new ERROR, turn off the last one added first, one at
 # a time (NAME=0 in Advanced mode or -More). LEONIDA_REMAP_STATS and LEONIDA_CLASS_STATS stay off (counters only);
-# LEONIDA_PIPELINE_COMPUTE_WAIT and LEONIDA_PIPELINE_BOOST wait for fix/beta-review-points.
+# LEONIDA_TABLE_WRITE_COUNTERS stays off too.
 # ASYNC_PRELUDES, A/B within the run on an RTX 4070 laptop (3 tours, 23 off/on pairs of 20 s, phases always in the same
 # tour order, first tour run beside a CPU load): longest frame of a phase -1.25 s (+-0.61), frames over 100 ms -3.4 a
 # phase (+-2.1), card idle -7.5 ms a frame (+-2.6); mean and median the same (60 fps cap). Provisional.
@@ -65,6 +65,9 @@ LEONIDA_PIPELINE_PREFETCH=1
 LEONIDA_SCREEN_EARLY=1
 LEONIDA_PIPELINE_SIBLINGS=1
 LEONIDA_PIPELINE_BOOK=1
+# COMPUTE_WAIT and BOOST go together: fixed in 263e5e3cd (wait bounded at 3 s, priority always lowered again).
+LEONIDA_PIPELINE_COMPUTE_WAIT=1
+LEONIDA_PIPELINE_BOOST=1
 LEONIDA_DESERIALIZED_PIPELINES=3
 LEONIDA_COPY_RANGE_SEARCH=1
 LEONIDA_REMAP_SKIP_SAME=1

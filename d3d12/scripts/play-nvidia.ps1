@@ -330,12 +330,9 @@ $settings = @{
     # removed device that needs the command it stopped at.
     LEONIDA_SHOW_AFTER = '1'; LEONIDA_AMBIENT = '0.8'; LEONIDA_AMBIENT_MOST = '2'; LEONIDA_D3D12_DRED = 'faults'
     LEONIDA_THIN = '1'; LEONIDA_JOIN_PARTS = '8'; LEONIDA_UPLOAD_AHEAD = '1'
-    # Leonida: six threads translate the title's lists, not eight (list\thin.rs). The eight stood idle 39 % of their
-    # time while the title's threads waited for a core on the frame's chain (3.2 ms a frame "woken, not running yet").
-    # Two of the eight parked by turns of 4 s (LEONIDA_THIN_PARK), standing at one save, Series X, 1440p, RTX 4060 Ti,
-    # Ryzen 5 7600X (2026-11-29), two runs: the frame's median -0.83 ms (+-0.16) and -0.94 (+-0.52), the submitting
-    # thread -0.49 (+-0.12) and -0.74 (+-0.62). '8' in -More: eight, as before.
-    LEONIDA_THIN_THREADS = '6'
+    # Leonida: how many threads translate the title's lists is left to the runtime (list\thin.rs default_threads,
+    # 2026-12-05): half the logical processors, 4 to 8 (6 on a 12-thread Ryzen 5 7600X, 8 on an i9-13900K; the
+    # measurements are in d3d12\docs\findings.md "List threads"). LEONIDA_THIN_THREADS in -More still sets a number.
     # Leonida: a texture whose bytes hashed the same four turns running is hashed one turn in 16 (texture.rs). By
     # turns of 4 s standing, same PC and save (2026-11-29, runs d118): the frame's median -1.67 (+-0.81) and -0.76
     # (+-0.82) ms, the submitting thread -2.88 (+-0.50) and -2.62 (+-0.49); a tour with it on (d121) showed no texture

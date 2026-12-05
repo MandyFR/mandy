@@ -1217,6 +1217,19 @@ the card's own 55 ms.
   the frame's median -0.83 +-0.16 ms (run d69) and -0.94 +-0.52 (d73), the submitting thread -0.49 +-0.12 and
   -0.74 +-0.62, the card's busy time -0.76 +-0.20 and -0.07 +-0.44. The launcher starts six
   (`LEONIDA_THIN_THREADS=6`); four against six is not measured yet.
+- **List threads: half the logical processors, 4 to 8** (2026-12-05, after Darner's `DARNER_THIN_THREADS` default).
+  On an i9-13900K (32 logical) and an RTX 3090, by in-run A/B standing at a save's spawn point (DLSS Quality at
+  2560x1440, no frame generation): 8 threads against 6 (two parked by turns, `LEONIDA_THIN_PARK`), +1.08 frames a
+  second [+0.81, +1.36] over 23 pairs of 30 s phases (two runs, the first second of each phase left out); with 6
+  the six stood 81 to 87 % busy, with 8 the eight 69 to 74 %. 10 against 8 gave nothing more: 8 came out +0.20
+  [+0.01, +0.40] ahead over 13 cycles with the drift taken out (the off phase interpolated to the on phase's time),
+  +0.34 [-0.08, +0.77] without. The intervals are 95 %, Student's t over the pairs' differences. On a
+  Core Ultra 7 155H (22 logical), 6 against 8 by whole runs in turn showed no difference: 27.6 against 27.55 frames
+  a second, p99 90 against 91.5 ms. With the 7600X result above (12 logical, 6 better than 8), half the logical
+  processors fits all four results, and the runtime starts that many unless `LEONIDA_THIN_THREADS` says: 4 to 8,
+  Darner's rule with its floor raised from 2 to 4, as below 12 logical nothing is measured and the one deeper cut
+  that is (3 against 8 on the 7600X, below) made the frame some 4 ms slower on the mean. Of the three machines only
+  the 7600X changes (8 to 6). `play-nvidia.ps1` still sets 6: starts through it keep six until that line goes.
 - **What a frame rate is measured against: the PC's own load.** After a power cut and restart (2026-11-29,
   16:55) the same build that stood at 16.2 to 17.3 frames a second at the waterside save (runs d62 to d69, 15:07)
   stood at 12.8 (d73, 17:06, no change of the layer in between): the process's CPU time 559 ms a frame against
@@ -1587,7 +1600,8 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   90 s), two runs each in turns (d248 to d251): eight threads mean 79.4 and 77.2 ms, median 77.3 and 74.1, p99 129.4
   and 134.7, frames over 150 ms 9 and 8; three threads mean 83.8 and 80.1, median 84.2 and 78.0, p99 115.5 and
   131.0, over 150 ms 2 and 5 (over 100 ms 99 and 85 against 112 and 58). Some 4 ms a frame slower for fewer spikes
-  past 150 ms at this frame rate: `LEONIDA_THIN_THREADS` stays at eight.
+  past 150 ms at this frame rate: `LEONIDA_THIN_THREADS` stays at eight. (Since 2026-12-05: half the logical
+  processors, 4 to 8, see "List threads" above.)
 - **DLSS on Series X, the black world, where the upscale's output goes** (runs d246, d247, `-SeriesX -Dlss quality`):
   the title's FidelityFX output is a title texture of R9G9B9E5 (format 67, 3840x2160, 33.4 MB at its address), its
   host copy 16-bit float, and at the first upscales no other title texture lies in that memory (the new log line
