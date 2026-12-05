@@ -878,6 +878,7 @@ Read by test code alone, or made up by it, one per line:
 
 Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 
+- `LEONIDA_ALIAS_POOL`
 - `LEONIDA_BVH_SIZE_ANSWER`
 - `LEONIDA_PLAYER_PROBE_MAX`
 - `LEONIDA_READ_WATCH`

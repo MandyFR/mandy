@@ -35,6 +35,9 @@ pub mod detour;
 pub mod texture_detail;
 #[cfg(windows)]
 pub mod wcdemand;
+// Leonida: LEONIDA_ALIAS_POOL, after CNF-Larp's alias pool (the pool's size, uncommitted pages, shared host copies).
+#[cfg(windows)]
+pub mod alias_pool;
 // Leonida: the game patches after VI-Patch (60 fps always, the others by `LEONIDA_VIPATCH_*`); docs/vi_patch.md.
 mod vipatch;
 // Leonida: where the title's own cheat system is, and the once-a-frame hook the trainer menu's game actions
