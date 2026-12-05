@@ -971,7 +971,7 @@ pub(crate) fn compiling() -> u64 {
     LAST.load(Relaxed).max(count.saturating_sub(COUNT_AT.load(Relaxed)))
 }
 
-/// Made and to make of the book's pipelines while the title is held at its menu (`LEONIDA_PRECOMPILE_ALL=1`).
+/// Made and to make of the book's pipelines while the title is held at its menu (the precompilation switch).
 #[cfg(windows)]
 pub(crate) fn precompile_progress() -> Option<(u64, u64)> {
     make::precompile_progress()

@@ -679,11 +679,18 @@ impl Hub {
 
 /// What the title is handed while the book of pipelines is made at its menu (`held`): every connected pad at rest, no
 /// keys, no mouse look. Not held: as read.
-fn held_at_menu(held: bool, pads: [Option<PadState>; PADS], keys: Vec<KeyState>, look: (f32, f32)) -> ([Option<PadState>; PADS], Vec<KeyState>, (f32, f32)) {
+fn held_at_menu(
+    held: bool,
+    pads: [Option<PadState>; PADS],
+    keys: Vec<KeyState>,
+    look: (f32, f32),
+    mouse: Option<MouseState>,
+) -> ([Option<PadState>; PADS], Vec<KeyState>, (f32, f32), Option<MouseState>) {
     if held {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), (0.0, 0.0))
+        // (A mouse that is there stays there, at rest.)
+        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), (0.0, 0.0), mouse.map(|_| MouseState::default()))
     } else {
-        (pads, keys, look)
+        (pads, keys, look, mouse)
     }
 }
 
@@ -701,7 +708,7 @@ impl State {
         // Leonida: while the book of pipelines is made at the menu the title gets pads at rest and no keys, and
         // the mouse does not turn the camera. Ported from CNF-Larp crates/larp-hle/src/modules/gameinput.rs:325
         // (`held_at_menu`), GPL-3.0-or-later.
-        let (pads, keys, look) = held_at_menu(leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed), pads, keys, look);
+        let (pads, keys, look, mouse) = held_at_menu(leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed), pads, keys, look, mouse);
         // Leonida: mouse look turns the camera through the right stick of the pad the title plays with.
         let look = PadState { right_x: look.0, right_y: look.1, ..Default::default() };
         let mut pads = pads;
@@ -2053,12 +2060,15 @@ mod tests {
     fn the_title_is_held_at_rest_while_the_book_is_made() {
         let pressed = PadState { buttons: 1, ..Default::default() };
         let pads = [Some(pressed), None, None, None];
-        let (held, keys, look) = held_at_menu(true, pads, Vec::new(), (0.5, 0.5));
+        let moved = Some(MouseState { buttons: 1, position_x: 5, ..Default::default() });
+        let (held, keys, look, mouse) = held_at_menu(true, pads, Vec::new(), (0.5, 0.5), moved);
+        assert_eq!(mouse, Some(MouseState::default()), "the mouse stays, at rest");
         assert_eq!(held[0], Some(PadState::default()), "a connected pad stays connected, at rest");
         assert!(held[1].is_none(), "an absent pad stays absent");
         assert!(keys.is_empty());
         assert_eq!(look, (0.0, 0.0));
-        let (free, _, look) = held_at_menu(false, pads, Vec::new(), (0.5, 0.5));
+        let (free, _, look, mouse) = held_at_menu(false, pads, Vec::new(), (0.5, 0.5), moved);
+        assert_eq!(mouse, moved);
         assert_eq!(free[0], Some(pressed));
         assert_eq!(look, (0.5, 0.5));
     }

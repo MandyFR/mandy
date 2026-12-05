@@ -57,7 +57,7 @@ mod book;
 #[cfg(windows)]
 mod host;
 
-/// Leonida: the pipelines of the book are being made at the title's menu (`LEONIDA_PRECOMPILE_ALL=1`): the title is
+/// Leonida: the pipelines of the book are being made at the title's menu (the precompilation switch): the title is
 /// handed pads at rest and no keys until they are made (leonida-hle `gameinput`). Off unless that switch is on.
 /// Ported from CNF-Larp crates/larp-hle/src/modules/gameinput.rs:325 (`held_at_menu`), GPL-3.0-or-later.
 pub static PIPELINES_HOLD_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
