@@ -4267,6 +4267,12 @@ impl HostHeap {
     }
 
     /// Where the raw twin of slot `index` is made.
+    /// Whether slot `index` has a raw twin to make (a heap without twins gives a constant buffer view's bytes to
+    /// no shader: `LEONIDA_TABLES_IN_PLACE` leaves such a heap's tables fresh).
+    pub(crate) fn has_twin(&self, index: u32) -> bool {
+        index < self.twins.len() as u32
+    }
+
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
     }
@@ -6071,7 +6077,7 @@ fn twin_uav(
 /// whole 256s, and at most the 64 KiB a shader can index. The host removes
 /// the device for a larger view, and the title's heap holds such sizes in
 /// slots it does not use.
-fn constant_bytes(size: u32) -> u32 {
+pub(crate) fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
 }

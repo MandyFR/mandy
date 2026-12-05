@@ -51,8 +51,9 @@ pub(crate) fn in_place_on() -> bool {
 
 /// Since the last line: tables' constant buffers given in place, their bytes;
 /// copied as before because not in place, because not on 16 bytes; title
-/// slots' constant buffers whose twin is a raw view.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// slots' constant buffers whose twin is a raw view; tables with a constant buffer left in place
+/// ([`tables_in_place`]); such tables that stayed fresh because a constant buffer was not readable in place.
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
@@ -66,9 +67,46 @@ pub(crate) fn copied(aligned: bool) {
     STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
 }
 
+/// A table with constant buffers was left in place (`placed`) or stayed fresh.
+pub(crate) fn table_placed(placed: bool) {
+    STATS[if placed { 5 } else { 6 }].fetch_add(1, Relaxed);
+}
+
 /// A title slot's constant buffer view got a raw twin.
 pub(crate) fn twinned() {
     STATS[4].fetch_add(1, Relaxed);
+}
+
+/// Whether the tables that hold constant buffers are no longer made afresh when every one of them is readable in
+/// place (`LEONIDA_TABLES_IN_PLACE=1`, off by default; needs [`in_place_on`]). Step E1 of the plan to read
+/// descriptor tables through index lists: the title's own slots of such a table are made by `mirror` (the raw twin
+/// of a constant buffer view, `constant_twinned`) as the slots of any other table are, and nothing is recorded or
+/// copied per draw. Under `LEONIDA_AB` on and off while the title runs.
+pub(crate) fn tables_in_place() -> bool {
+    in_place_on() && crate::asked!("LEONIDA_TABLES_IN_PLACE")
+}
+
+/// Whether the constant buffer a table entry holds (`view`) reads the same through the title's own slot as through
+/// a slot made afresh with [`crate::descriptor::host`]'s `constant_raw_at`: a non-null view on 16 bytes, in the
+/// memory of a shadow held in place, which `find(address, size)` gives as the offset of the bytes in the buffer and
+/// the buffer's width, with at least four bytes of raw view left (a view that overruns its buffer is cut, and one
+/// cut to nothing is made by neither). Anything else: `false`, and the table is made afresh as before.
+pub(crate) fn readable_in_place(
+    view: Option<&crate::descriptor::View>,
+    find: impl FnOnce(u64, u32) -> Option<(u64, u64)>,
+) -> bool {
+    let Some(&crate::descriptor::View::Constant(address, size)) = view else {
+        return false;
+    };
+    if address == 0 || size == 0 || !raw_ok(address) {
+        return false;
+    }
+    let Some((offset, width)) = find(address, size) else {
+        return false;
+    };
+    offset < width
+        && raw_ok(offset)
+        && u64::from(crate::descriptor::host::constant_bytes(size)).min(width - offset) & !3 != 0
 }
 
 /// Whether a constant buffer at host address `gpu` can be a raw view of
@@ -92,11 +130,65 @@ pub(crate) fn log(frames: f64) {
         s[3],
         s[4],
     );
+    if tables_in_place() {
+        tracing::info!(
+            "renderer port 5, tables in place (LEONIDA_TABLES_IN_PLACE=1) per frame: {:.0} tables with constant buffers left to the title's own slots,              {:.0} made afresh all the same (a constant buffer not readable in place)",
+            s[5],
+            s[6],
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::descriptor::View;
+
+    fn found(offset: u64, width: u64) -> impl FnOnce(u64, u32) -> Option<(u64, u64)> {
+        move |_, _| Some((offset, width))
+    }
+
+    #[test]
+    fn an_aligned_constant_buffer_in_place_is_readable() {
+        let v = View::Constant(0x3500_0010, 64);
+        assert!(readable_in_place(Some(&v), found(0x10, 4096)));
+        // Cut by the end of its buffer, still four bytes or more.
+        assert!(readable_in_place(Some(&v), found(4096 - 16, 4096)));
+    }
+
+    #[test]
+    fn an_unaligned_constant_buffer_is_not() {
+        let v = View::Constant(0x3500_0008, 64);
+        assert!(!readable_in_place(Some(&v), found(0x10, 4096)));
+        // Aligned in title memory, not in its buffer.
+        let v = View::Constant(0x3500_0010, 64);
+        assert!(!readable_in_place(Some(&v), found(0x8, 4096)));
+    }
+
+    #[test]
+    fn a_missing_shadow_or_one_not_in_place_is_not() {
+        let v = View::Constant(0x3500_0010, 64);
+        assert!(!readable_in_place(Some(&v), |_, _| None));
+    }
+
+    #[test]
+    fn an_overrun_cut_to_nothing_is_not() {
+        let v = View::Constant(0x3500_0010, 64);
+        // At the end of its buffer, or past it.
+        assert!(!readable_in_place(Some(&v), found(4096, 4096)));
+        assert!(!readable_in_place(Some(&v), found(8192, 4096)));
+        // Less than a word left.
+        assert!(!readable_in_place(Some(&v), found(4092 & !15, 4092 & !15 | 2)));
+    }
+
+    #[test]
+    fn null_empty_and_other_views_are_not() {
+        assert!(!readable_in_place(Some(&View::Constant(0, 64)), found(0, 4096)));
+        assert!(!readable_in_place(Some(&View::Constant(0x3500_0010, 0)), found(0x10, 4096)));
+        assert!(!readable_in_place(Some(&View::Shader(1, None)), found(0x10, 4096)));
+        assert!(!readable_in_place(None, found(0x10, 4096)));
+    }
 
     #[test]
     fn raw_views_need_sixteen_bytes() {
