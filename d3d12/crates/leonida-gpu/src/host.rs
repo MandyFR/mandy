@@ -14963,8 +14963,10 @@ impl Host {
                 list.ResourceBarrier(&post);
             }
             // Leonida: FSR 3 frame generation's prepare dispatch and configuration for this present (crate::fsr),
-            // last on the list before `Present`. Series S's base plane is the colour without the interface.
+            // last on the list before `Present`. Series S's base plane is the colour without the interface; Series
+            // X's one plane, without bars, has its copy taken in front of the interface composite (crate::fg).
             let hudless = (composed && whole).then_some((texture, state_u32));
+            let one_plane = (!composed && whole).then_some(texture);
             crate::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
@@ -14972,6 +14974,7 @@ impl Host {
                 [placed.width, placed.height],
                 format,
                 hudless,
+                one_plane,
                 &|t: &ID3D12Resource| copy.keep(t),
             );
             copy.close();

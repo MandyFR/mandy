@@ -22,7 +22,10 @@
 //! a warning in the log. The title gives no camera: as for DLSS Frame Generation, a 60 degree field of view, the
 //! upscale's near and far and its render size. On Series S the base plane is the colour without the interface (the
 //! interface is the overlay plane composed over it), which FidelityFX uses to keep the interface from moving with
-//! the scene; elsewhere no such colour is handed over.
+//! the scene. On Series X (one plane, the interface drawn into it) the copy DLSS Frame Generation takes in front of
+//! the title's interface composite ([`crate::fg::hudless_for_fsr`]) is taken while FidelityFX generates and given
+//! as the colour without the interface (`LEONIDA_FSR_FRAMEGEN_HUDLESS`, on; `0` off; not with bars around the
+//! picture, where the copy is not the back buffer's size). As Darner (trustno1-coder, GPL-3.0-or-later) does in its `streamline/fsr.rs` `before_present`.
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
@@ -455,6 +458,27 @@ fn wanted_now() -> bool {
     WANTED.load(Relaxed)
 }
 
+/// `LEONIDA_FSR_FRAMEGEN_HUDLESS` (on; `0` off): on Series X, the copy of the one presented plane taken in front of
+/// the title's interface composite (`crate::fg`, as for DLSS Frame Generation) is FidelityFX's colour without the
+/// interface, so that the interface is not moved with the scene in the generated frames (#3338).
+fn series_x_hudless_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| series_x_hudless_on(std::env::var("LEONIDA_FSR_FRAMEGEN_HUDLESS").ok().as_deref()))
+}
+
+/// [`series_x_hudless_switch`] from its value: on unless it says `0`.
+fn series_x_hudless_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether the draws are armed for Series X's copy at this present: the switch, generation wanted and on at the
+/// last present (nothing is copied while it does not generate), and one plane presented whole (`one_plane`: not
+/// two planes, where the base plane is the colour without the interface, and no bars, where the copy is not the
+/// back buffer's size and FidelityFX compares the two pixel by pixel).
+fn arms_series_x_hudless(switch: bool, wanted: bool, generated: bool, one_plane: bool) -> bool {
+    switch && wanted && generated && one_plane
+}
+
 /// The providers FSR 4 frame generation is made with: their ids, as `ffxQuery` gave them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fsr4Providers {
@@ -833,7 +857,10 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// Into `list` (the presenter's last list before `Present`, on the swap chain's queue): with a fresh upscale, the
 /// frame's prepare dispatch from its depth and motion vectors, then the frame's configuration (generation on or
 /// off) for the back buffer of `size` and `format`. `hudless` is the colour without the interface and its state
-/// (Series S's base plane), if there is one. `keep` holds a texture until `list` has run.
+/// (Series S's base plane), if there is one; `one_plane` the plane presented when it is the only one and fills the
+/// back buffer (Series X without bars), whose copy without the interface stands for it with
+/// `LEONIDA_FSR_FRAMEGEN_HUDLESS` (on; `0` off). `keep` holds a texture until `list` has run.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
@@ -841,6 +868,7 @@ pub(crate) fn before_present(
     size: [u32; 2],
     format: DXGI_FORMAT,
     hudless: Option<(&ID3D12Resource, u32)>,
+    one_plane: Option<&ID3D12Resource>,
     keep: &dyn Fn(&ID3D12Resource),
 ) {
     if !SWAP_CHAIN.load(Acquire) {
@@ -848,6 +876,16 @@ pub(crate) fn before_present(
     }
     let Some(ffx) = FFX.get() else { return };
     let wanted = wanted_now();
+    // Series X: the copy taken in front of the title's interface composite since this plane's last present, always
+    // a copy's destination. Taken at every present (with the draws disarmed, none is and older ones go).
+    let switch = series_x_hudless_switch();
+    let armed = arms_series_x_hudless(switch, wanted, ON.load(Relaxed), one_plane.is_some());
+    if armed {
+        once!(info, "FSR 3 frame generation: the colour without the interface is copied in front of the title's interface composite (LEONIDA_FSR_FRAMEGEN_HUDLESS=0: not)");
+    }
+    let copied = if switch { crate::fg::hudless_for_fsr(armed, one_plane) } else { None };
+    const COPY_DEST: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+    let hudless = hudless.or(copied.as_ref().map(|(t, _)| (t, COPY_DEST)));
     // Of the back buffer's size only (FidelityFX compares the two pixel by pixel).
     let hudless = hudless.filter(|(t, _)| {
         // SAFETY: a live texture.
@@ -875,7 +913,7 @@ pub(crate) fn before_present(
         // A context made for other sizes or formats goes first (a frame without its colour without the
         // interface keeps the context as it is).
         let stale = live.framegen.as_ref().is_some_and(|(_, (s, r, f, fl, h))| {
-            *s != size || r[0] < render[0] || r[1] < render[1] || *f != format || *fl != flags || (hudless_format != DXGI_FORMAT_UNKNOWN && *h != hudless_format)
+            *s != size || r[0] < render[0] || r[1] < render[1] || *f != format || *fl != flags || other_hudless_format(*f, *h, hudless_format)
         });
         if stale {
             // Everything sent so far is waited for: what was recorded with the old context has run.
@@ -1040,6 +1078,15 @@ pub(crate) fn before_present(
             "FSR 3 frame generation: presents with it on and off, failed prepares and presents given the colour without the interface, since the last line"
         );
     }
+}
+
+/// Whether a colour without the interface of format `now` (unknown: none this frame) needs another context than
+/// one made for back buffer format `back` and colour format `made` (unknown: none named, so the back buffer's is
+/// assumed, [`create_context`]): Series X's copy arrives a few frames after the context was made, in the back
+/// buffer's format, and needs none.
+fn other_hudless_format(back: DXGI_FORMAT, made: DXGI_FORMAT, now: DXGI_FORMAT) -> bool {
+    let made = if made == DXGI_FORMAT_UNKNOWN { back } else { made };
+    now != DXGI_FORMAT_UNKNOWN && now != made
 }
 
 fn create_context(
@@ -1232,6 +1279,44 @@ mod tests {
         }
         assert_eq!(kind_of(Some("auto"), || true), Kind::Fsr4);
         assert_eq!(kind_of(Some("AUTO"), || false), Kind::Fsr3);
+    }
+
+    /// `LEONIDA_FSR_FRAMEGEN_HUDLESS` is on unless it says `0`.
+    #[test]
+    fn series_x_hudless_is_on_unless_zero() {
+        for on in [None, Some(""), Some("1"), Some(" 1 ")] {
+            assert!(series_x_hudless_on(on), "{on:?}");
+        }
+        assert!(!series_x_hudless_on(Some("0")));
+        assert!(!series_x_hudless_on(Some(" 0 ")));
+    }
+
+    /// Series X's copy without the interface is armed only with the switch, generation wanted and on, and one
+    /// plane filling the back buffer (two planes have their base plane; bars a copy of another size).
+    #[test]
+    fn series_x_hudless_is_armed_only_while_generating_one_whole_plane() {
+        assert!(arms_series_x_hudless(true, true, true, true));
+        for (switch, wanted, generated, one_plane) in [
+            (false, true, true, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, false),
+        ] {
+            assert!(!arms_series_x_hudless(switch, wanted, generated, one_plane), "{switch} {wanted} {generated} {one_plane}");
+        }
+    }
+
+    /// A context made without a colour format named takes the back buffer's: a copy in that format later keeps
+    /// it; another format, or another one than named, makes it again; a frame without one keeps it.
+    #[test]
+    fn a_hudless_copy_in_the_back_buffer_format_keeps_the_context() {
+        let (back, other) = (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM);
+        assert!(!other_hudless_format(back, DXGI_FORMAT_UNKNOWN, back));
+        assert!(!other_hudless_format(back, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN));
+        assert!(!other_hudless_format(back, other, other));
+        assert!(!other_hudless_format(back, other, DXGI_FORMAT_UNKNOWN));
+        assert!(other_hudless_format(back, DXGI_FORMAT_UNKNOWN, other));
+        assert!(other_hudless_format(back, other, back));
     }
 
     fn offer(list: &[(u64, &str)]) -> Vec<(u64, String)> {
