@@ -1807,12 +1807,15 @@ fn suspends() -> bool {
     }
 }
 
-/// What a missing slot of the newer layout does: the generic logged `E_NOTIMPL`.
-fn still_missing(slot: usize) -> HRESULT {
-    let missing = object::missing_table::<QUEUE, QUEUE_SLOTS>()[slot];
-    // SAFETY: the generic missing method takes nothing and returns an HRESULT.
-    let missing = unsafe { std::mem::transmute::<*const (), extern "system" fn() -> HRESULT>(missing) };
-    missing()
+/// What a switched-off `SuspendX` or `ResumeX` does: what a missing slot does (E_NOTIMPL, logged once),
+/// with the caller in the title as the address it is logged by. Called by the method itself, so that
+/// the caller found is the title's.
+fn still_missing(slot: usize, caller: String) -> HRESULT {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_or(1 << slot, Ordering::Relaxed) & (1 << slot) == 0 {
+        tracing::warn!(object = "command queue", slot = format_args!("{:#x}", slot * 8), caller, "method not implemented");
+    }
+    object::E_NOTIMPL
 }
 
 /// Slot 14 (0x70), `InsertGpuMarker(opcode, data, size)`: only profilers read it.
@@ -1852,7 +1855,7 @@ extern "system" fn pix_end_capture_unsupported(_: This) -> HRESULT {
 /// direct queue suspends. What the queue holds is let go, then it is marked suspended.
 extern "system" fn suspend_x(this: This, flags: u32) -> HRESULT {
     if !suspends() {
-        return still_missing(23);
+        return still_missing(23, object::caller());
     }
     first_call(23, "SuspendX");
     if flags != 0 {
@@ -1872,7 +1875,7 @@ extern "system" fn suspend_x(this: This, flags: u32) -> HRESULT {
 /// Slot 24 (0xc0), `ResumeX()`.
 extern "system" fn resume_x(this: This) -> HRESULT {
     if !suspends() {
-        return still_missing(24);
+        return still_missing(24, object::caller());
     }
     first_call(24, "ResumeX");
     if !this.is_null() {
@@ -2083,7 +2086,8 @@ mod tests {
                 .env("LEONIDA_QUEUE_SUSPEND", "1")
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{said}");
             return;
         }
         let (suspend, resume): (extern "system" fn(This, u32) -> HRESULT, extern "system" fn(This) -> HRESULT) =

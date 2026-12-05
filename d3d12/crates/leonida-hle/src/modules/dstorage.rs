@@ -233,7 +233,7 @@ extern "system" fn create_queue(
                 id,
                 source_type: desc.source_type,
                 priority: desc.priority,
-                name: std::ffi::CString::new(name).unwrap_or_default(),
+                name: (!desc.name.is_null()).then(|| std::ffi::CString::new(name).unwrap_or_default()),
                 option: desc.unknown,
             },
         ),
@@ -538,7 +538,7 @@ struct Queue {
     source_type: u64,
     priority: i8,
     /// A copy of the name, which lives as long as the queue.
-    name: std::ffi::CString,
+    name: Option<std::ffi::CString>,
     option: u64,
 }
 
@@ -752,10 +752,19 @@ fn scheduler() -> Option<&'static Scheduler> {
     Some(scheduler)
 }
 
+/// Markers made ready and not yet taken, over all queues.
+static DUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Lanes {
     /// The markers whose turn has come, of all queues.
     fn take_due(&mut self) -> Vec<Marker> {
-        self.lanes.values_mut().flat_map(|l| std::mem::take(&mut l.due)).collect()
+        // Nothing ready (every request that is not followed by a marker): no walk over the queues.
+        if DUE.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let due: Vec<Marker> = self.lanes.values_mut().flat_map(|l| std::mem::take(&mut l.due)).collect();
+        DUE.fetch_sub(due.len(), Ordering::Relaxed);
+        due
     }
 }
 
@@ -1139,6 +1148,7 @@ impl Lane {
             }
             if let Some((_, marker)) = self.markers.pop_front() {
                 self.due.push(marker);
+                DUE.fetch_add(1, Ordering::Relaxed);
             }
         }
         while let Some(&(seq, _)) = self.statuses.front() {
@@ -1765,7 +1775,7 @@ fn fill_queue_info(this: QueueRef, info: *mut u8, with_option: bool) {
     out[0..8].copy_from_slice(&queue.source_type.to_le_bytes());
     out[8..10].copy_from_slice(&(capacity.min(0xffff) as u16).to_le_bytes());
     out[10] = queue.priority as u8;
-    out[16..24].copy_from_slice(&(queue.name.as_ptr() as u64).to_le_bytes());
+    out[16..24].copy_from_slice(&(queue.name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()) as u64).to_le_bytes());
     let size = if with_option {
         out[24..32].copy_from_slice(&queue.option.to_le_bytes());
         out[32..34].copy_from_slice(&free.to_le_bytes());
