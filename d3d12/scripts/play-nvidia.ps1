@@ -68,7 +68,9 @@
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
-#                  3072 on PCs with under 48 GB of RAM, unless the card has under 6 GB, else 0; -WindowsBarMB 0 turns it off).
+#                  3072 on PCs with under 48 GB of RAM, unless every card has under 6 GB, else 0; the runtime keeps
+#                  them off the card it takes when that has under 6 GB of its own, or under 11.5 GB on a PC of 20 GB
+#                  or more; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
 # -PcGlyphs        a folder of your own pictures for the keyboard-and-mouse button prompts (docs/prompt_glyphs.md)
 #                  instead of the built-in key caps
@@ -409,7 +411,9 @@ $settings = @{
     LEONIDA_SECTION_MB = '16'
 }
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
-# AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown.
+# AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown. Not the card -Adapter names: the driver keys do
+# not say which card the runtime takes, so the rules on the card's memory below are the runtime's
+# (LEONIDA_WINDOWS_BAR_CARD_MIN_MB); this one sizes what every card gets.
 $vram = 0
 # A size is an integer (REG_QWORD, REG_DWORD) or exactly eight little-endian bytes (REG_BINARY, as some drivers write
 # it), the launcher's card_memory too: anything else (a shorter or longer array, a string) is no size. Each adapter is
@@ -591,12 +595,27 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     # Under 48 GB since 2026-11-27: on a 32 GB PC the layer held 28 GB (19 of it in memory), the PC had 745 MB
     # free and read 100-200 pages a second from the page file; with the windows in the card's memory it held 24.7
     # GB and the PC had 3 GB free. The frame took as long either way.
+    # Not on a card of under 12 GB when the PC has 20 GB or more (2026-12-02, RTX 3080 10 GB, 32 GB, Series X, 300 s
+    # in the world from one save, two runs without them against seven with): there the windows' 2 GB of the card are
+    # what the textures lack. With them, 1.3-1.4 GB of textures alive, 28,000-30,000 made again and 600-1,000 texture
+    # passes turned down for room; without, 2.6-2.8 GB alive, 13,000 made again, 40-89 turned down; frames 23.8-23.9
+    # against 23.5-25.2 a second, and the layer's private bytes 1.1 GB more (26.8-26.9 GB at most, with shared command
+    # allocators, #3031). With -HardwareRT (main 5b1fff821) the card stayed over its budget for 190 of 300 s with the
+    # windows and for none without them. Measured on a 10 GB card only; the rule covers every card from 6 to 11.5 GB,
+    # whose textures are shorter still of room on 6-8 GB cards. Under 20 GB the PC's memory runs out first, and the
+    # windows stay on cards of 6 GB or more (the small-card rule above). The card is judged by the runtime, on the card
+    # it takes (LEONIDA_WINDOWS_BAR_CARD_MIN_MB, MiB of its own memory): -Adapter may name several, `#N` is its own
+    # order, and Windows' default card is not always the largest; guessed here, the rules missed cards (ecox982745,
+    # merzleckeier on #3035). (Cards and PCs report a little under what they are sold as: a 12 GB card has some 12,280
+    # MiB, a PC sold as 20 GB some 19.6 GiB, hence 11,776 MiB and 19 GiB.)
     $ram = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory } catch { 0 }
     if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard) {
         $settings.LEONIDA_WINDOWS_BAR_MB = '3072'
+        $settings.LEONIDA_WINDOWS_BAR_CARD_MIN_MB = if ($ram -ge 19GB) { '11776' } else { '6144' }
         # Only a card with GPU upload heaps (resizable BAR, and a Windows and driver that offer it) has that memory;
         # without them the runtime says so once and the cap does nothing.
-        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR (-WindowsBarMB 0 turns this off)"
+        $card = if ($ram -ge 19GB) { ' and 11.5 GB or more of its own memory' } else { ' and 6 GB or more of its own memory' }
+        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR$card (-WindowsBarMB 0 turns this off)"
     }
 }
 
