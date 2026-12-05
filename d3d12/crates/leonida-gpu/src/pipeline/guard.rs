@@ -130,6 +130,21 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
     });
 }
 
+/// The workers of a slot made only for the hold on the title (`LEONIDA_PRECOMPILE_ALL_CORES`).
+static EXTRA: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+
+/// Marks the worker at `slot` as an extra one or not; the worker that replaces a lost one is marked as it was.
+pub(super) fn set_extra(slot: usize, extra: bool) {
+    if slot < MAX_SLOTS {
+        EXTRA[slot].store(extra, Ordering::Relaxed);
+    }
+}
+
+/// Whether the worker at `slot` is an extra one.
+pub(super) fn is_extra(slot: usize) -> bool {
+    slot < MAX_SLOTS && EXTRA[slot].load(Ordering::Relaxed)
+}
+
 /// The next worker's slot, for [`attach`].
 pub(super) fn next_slot() -> usize {
     NEXT_SLOT.fetch_add(1, Ordering::Relaxed)

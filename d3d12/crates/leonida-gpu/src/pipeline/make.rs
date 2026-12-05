@@ -2141,6 +2141,28 @@ fn next(screens_only: bool) -> Arc<Pending> {
     }
 }
 
+/// As [`next`], for a worker that may have no work any more: an `extra` worker (`precompile_all_cores`) gives up,
+/// with nothing taken, as soon as the hold on the title is over (checked under the queue's lock before each take, and
+/// every 200 ms while it waits).
+fn next_for(screens_only: bool, extra: bool) -> Option<Arc<Pending>> {
+    if !extra {
+        return Some(next(screens_only));
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if !precompiling() {
+            return None;
+        }
+        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+            return Some(p);
+        }
+        queue = AVAILABLE
+            .wait_timeout(queue, Duration::from_millis(200))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
 /// Stack of each pipeline worker: room for the driver's shader compiler,
 /// which runs on it. On Windows this is reserved address space, committed
 /// only as used; Wine commits the whole of it (see [`pipeline_stack`]).
@@ -2197,7 +2219,8 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
 /// `LEONIDA_PRECOMPILE_ALL_CORES=1` (off by default, with `LEONIDA_PRECOMPILE_ALL=1`): while the title is held for the
 /// precompilation of the book, every processor makes pipelines (workers beyond the usual count, idle outside the hold)
 /// and the workers run at normal priority instead of below it. After the hold they go back. A worker the compiler's crash
-/// replaces ([`worker_lost`]) is an ordinary one.
+/// replaces ([`worker_lost`]) is an extra one too (the flag is kept by slot, [`guard::is_extra`]). With
+/// `LEONIDA_PIPELINE_BOOST=1` the priority is set at every pipeline: the hold's normal priority is given there too.
 ///
 /// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-gpu/src/pipeline/make.rs (`workers`, `holding_input`),
 /// itself based on CNF-Larp.
@@ -2250,6 +2273,7 @@ fn workers() -> bool {
 /// others. The guard gives it a slot, and another worker takes its place if
 /// the driver's compiler crashes under it ([`worker_lost`]).
 fn spawn_worker(slot: usize, screens_only: bool, extra: bool) -> bool {
+    guard::set_extra(slot, extra);
     let spawned = worker_builder(slot)
         .spawn(move || {
             guard::attach(slot);
@@ -2280,16 +2304,9 @@ fn spawn_worker(slot: usize, screens_only: bool, extra: bool) -> bool {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
-                if all_cores && !boosting() && held_up != precompiling() {
-                    held_up = precompiling();
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if held_up { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                }
-                let p = next(screens_only);
+                let Some(p) = next_for(screens_only, extra) else { continue };
+                // Judged after the take, which may have waited through the end of the hold.
+                let held = all_cores && precompiling();
                 if boosting() {
                     // Set at every pipeline: a waiting draw may have raised this thread during the last one.
                     // (Under the order of the waits: a draw begins to wait before or after this, not
@@ -2303,19 +2320,23 @@ fn spawn_worker(slot: usize, screens_only: bool, extra: bool) -> bool {
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
-                        let priority = if waited { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
+                        // (The boost sets the priority at every pipeline, so the hold's normal priority is given here too.)
+                        let priority = if waited || held { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
+                    held_up = held;
                     raised = true;
-                } else if raised {
+                } else if raised || held_up != held {
                     // BOOST was cut (LEONIDA_AB) after a boost: a draw that was waiting when it
                     // went off never lowers this thread (`wait_ends` is not called without it),
-                    // so the lowering always happens here.
+                    // so the lowering always happens here. Also where the hold's priority begins or ends.
                     raised = false;
+                    held_up = held;
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(base_priority(screens_only)));
+                        let priority = if held { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
+                        let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
                 }
                 {
@@ -2397,7 +2418,7 @@ fn worker_lost(slot: usize, p: Arc<Pending>, screens_only: bool) {
     WAITING.fetch_sub(1, Ordering::Relaxed);
     // (No save here: the library's locks may be the parked worker's, and the
     // next pipeline made saves anyway.)
-    if !spawn_worker(slot, screens_only, false) {
+    if !spawn_worker(slot, screens_only, guard::is_extra(slot)) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }
@@ -3209,6 +3230,18 @@ mod tests {
         assert!(!is_stuck(0, Duration::from_secs(200), after), "nothing left is the normal end");
         assert!(!is_stuck(STUCK_LEFT + 1, Duration::from_secs(200), after), "many left: still working");
         assert!(!is_stuck(3, Duration::from_secs(89), after));
+    }
+
+    /// An extra worker takes nothing once the hold is over, and its flag passes to the worker that replaces it.
+    #[test]
+    fn an_extra_worker_takes_nothing_outside_the_hold_and_its_replacement_is_extra() {
+        assert!(!precompiling());
+        assert!(next_for(false, true).is_none());
+        assert!(next_for(true, true).is_none());
+        guard::set_extra(100, true);
+        assert!(guard::is_extra(100));
+        guard::set_extra(100, false);
+        assert!(!guard::is_extra(100));
     }
 
     #[test]
