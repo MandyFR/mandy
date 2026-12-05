@@ -380,8 +380,37 @@ mod follow_tests {
 
 /// `LEONIDA_FG_REFLEX=0`: Reflex left off and its sleep not taken (to tell its cost from the rest).
 fn reflex_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_FG_REFLEX").is_none_or(|v| v != "0"))
+    reflex_mode() != sl::ReflexMode::eOff
+}
+
+/// Reflex's mode from `LEONIDA_FG_REFLEX`: `0` off; `boost` On + Boost (`eLowLatencyWithBoost`: the card keeps
+/// its clocks up when the CPU is the bottleneck, at some power); anything else or unset On (`eLowLatency`).
+/// Only with DLSS frame generation, as before. Read once.
+fn reflex_mode() -> sl::ReflexMode {
+    static MODE: OnceLock<sl::ReflexMode> = OnceLock::new();
+    *MODE.get_or_init(|| reflex_mode_for(std::env::var("LEONIDA_FG_REFLEX").ok().as_deref()))
+}
+
+fn reflex_mode_for(value: Option<&str>) -> sl::ReflexMode {
+    match value.map(str::trim) {
+        Some("0") => sl::ReflexMode::eOff,
+        Some(v) if v.eq_ignore_ascii_case("boost") => sl::ReflexMode::eLowLatencyWithBoost,
+        _ => sl::ReflexMode::eLowLatency,
+    }
+}
+
+#[cfg(test)]
+mod reflex_mode_tests {
+    use super::{reflex_mode_for, sl::ReflexMode};
+
+    #[test]
+    fn the_switch_picks_off_on_or_boost() {
+        assert_eq!(reflex_mode_for(None), ReflexMode::eLowLatency);
+        assert_eq!(reflex_mode_for(Some("1")), ReflexMode::eLowLatency);
+        assert_eq!(reflex_mode_for(Some("0")), ReflexMode::eOff);
+        assert_eq!(reflex_mode_for(Some("boost")), ReflexMode::eLowLatencyWithBoost);
+        assert_eq!(reflex_mode_for(Some(" Boost ")), ReflexMode::eLowLatencyWithBoost);
+    }
 }
 
 /// Streamline, and what only the presenter reads and changes (behind its own lock): the title's
@@ -897,7 +926,7 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
     s.resolve_feature_functions()?;
     let limit = limit_us();
     let reflex = sl::ReflexOptions {
-        mode: if reflex_on() { sl::ReflexMode::eLowLatency } else { sl::ReflexMode::eOff },
+        mode: reflex_mode(),
         frameLimitUs: if reflex_on() { limit } else { 0 },
         ..Default::default()
     };
@@ -1367,7 +1396,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
         let moved = if generating == 0 {
             // Turned off (the F1 menu): the last followed limit is taken off Reflex, once.
             if s.follow.limit != 0 {
-                let off = sl::ReflexOptions { mode: sl::ReflexMode::eLowLatency, frameLimitUs: 0, ..Default::default() };
+                let off = sl::ReflexOptions { mode: reflex_mode(), frameLimitUs: 0, ..Default::default() };
                 let r = fg.sl.reflex_set_options(&off);
                 tracing::info!(result = %r, "frame generation: off, the followed frame limit is taken off Reflex");
             }
@@ -1383,7 +1412,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
         if let Some(rendered_us) = moved.or(again) {
             s.follow.sent_shown = shown;
             let reflex = sl::ReflexOptions {
-                mode: sl::ReflexMode::eLowLatency,
+                mode: reflex_mode(),
                 frameLimitUs: rendered_us / shown,
                 ..Default::default()
             };

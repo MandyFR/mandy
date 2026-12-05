@@ -107,6 +107,10 @@ not set before the start. `scripts/play-linux.sh` does not read the file.
   the card's vendor and the DLL's signature, and stretches without them. **Untested on AMD so far:** if the picture is
   wrong (smeared, shaking, too dark or too bright), try `LEONIDA_FSR4_FLAGS=0x68` and report it; `LEONIDA_UPSCALE=stretch`
   turns FSR 4 off.
+- **Reflex On + Boost (beta only, 2026-12-05, asked by a player):** `LEONIDA_FG_REFLEX=boost` (Launcher > Settings >
+  Advanced) asks NVIDIA Reflex for On + Boost (`eLowLatencyWithBoost`: the card keeps its clocks up when the CPU holds
+  the frame back) instead of On. Like Reflex itself here, it only acts with DLSS frame generation on; without it, the
+  setting does nothing. Off by default (Reflex stays On); `LEONIDA_FG_REFLEX=0` still turns Reflex off. Not run in game yet.
 
 ### Heap twin (#3399): a caution
 
