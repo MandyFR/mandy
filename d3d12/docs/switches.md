@@ -349,6 +349,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_HW_RT` | see the code |  | yes |  | `leonida-gpu/descriptor/host.rs` +20 | Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via `ID3D12Device5` / `ID3D12GraphicsCommandList4` and SM 6.6 `RayQuery` execution on the host GPU's RT cores). Gated behind `LEONIDA_HW_RT=1`. |
 | `LEONIDA_HW_RT_COPY_BACK` | see the code |  |  |  | `leonida-gpu/shadow.rs` | With hardware ray tracing and `LEONIDA_HW_RT_COPY_BACK=1`: off, every shader write is copied back (trustno1-coder/VIctory-NVIDIA 9a427c14 did so always: with writes left on the card its lighting swapped between two state... |
 | `LEONIDA_HW_RT_REFIT` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled (on by default when `LEONIDA_HW_RT=1`; set `LEONIDA_HW_RT_REFIT=0` to force full BLAS rebuilds). |
+| `LEONIDA_HW_RT_REFIT_BUILT` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_REFIT_BUILT=1` (off by default; a trial): a refit reads only a source whose build has been submitted. |
 | `LEONIDA_INDEX_HEAP_SPANS` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 |  |
 | `LEONIDA_INDIRECT_BATCH_2` | see the code | yes |  |  | `leonida-gpu/draw.rs` | (`LEONIDA_AB=&lt;s&gt;,LEONIDA_INDIRECT_BATCH_2`, `..._3` or `..._4`: that setting while the switch is on, so that one run measures it against the setting in one scene.) |
 | `LEONIDA_INDIRECT_BATCH_3` | see the code | yes |  |  | `leonida-gpu/draw.rs` |  |

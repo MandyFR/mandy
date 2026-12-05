@@ -2077,6 +2077,12 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// Set when the list that records a build into it is submitted
+    /// ([`HostList::defer_host`] in `emit_blas_wave`, with the switch of
+    /// [`refit_sources_built`] on); until then no refit reads it as its
+    /// source. An `Arc` of its own, so that the submission step does not
+    /// count as a holder of the entry (`Arc::strong_count` decides reuse).
+    built: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2097,6 +2103,58 @@ impl Drop for HostAs {
             retire(refs);
         }
     }
+}
+
+/// `LEONIDA_HW_RT_REFIT_BUILT=1` (off by default; a trial): a refit reads
+/// only a source whose build has been submitted. Unset or `0`: any source in
+/// the map, as before.
+///
+/// An entry is in `as_map` from when its build is recorded
+/// (`alloc_or_reuse_as`), but lists are recorded on several threads and
+/// submitted in the title's order, so a refit could name a source whose build
+/// was in a list submitted after the refit's, or in one never submitted. The
+/// refit then read whatever the source's memory held (zeros in a new buffer),
+/// which can give a bad structure or hang the card. Such a request is built
+/// anew instead, as one that matches no source.
+///
+/// After Darner (TrustNo1/Darner, GPL-3.0-or-later) #446
+/// (`DARNER_HW_RT_REFIT_BUILT`, on by default there).
+fn refit_sources_built() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LEONIDA_HW_RT_REFIT_BUILT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("hwrt: refits only from sources whose build was submitted (LEONIDA_HW_RT_REFIT_BUILT=1)");
+        }
+        on
+    })
+}
+
+/// Whether a refit may read a source whose build-submitted flag is `built`,
+/// with the switch `on` ([`refit_sources_built`]): off, any source.
+fn refit_may_read(on: bool, built: &std::sync::atomic::AtomicBool) -> bool {
+    !on || built.load(Ordering::Acquire)
+}
+
+/// Refits built anew because their source's build was not submitted yet
+/// ([`refit_sources_built`]), since the start.
+static REFIT_UNBUILT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a refit may read `src` ([`refit_may_read`]). Counts the refits
+/// built anew instead, and logs the first eight and then every power of two.
+fn source_built(src: &HostAs) -> bool {
+    if refit_may_read(refit_sources_built(), &src.built) {
+        return true;
+    }
+    let n = REFIT_UNBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            refits = n,
+            source = format_args!("{:#x}", src.gpu_va),
+            "hwrt: a refit's source not built yet (its build not submitted): built anew instead (LEONIDA_HW_RT_REFIT_BUILT)"
+        );
+    }
+    false
 }
 
 struct ScratchPool {
@@ -2259,8 +2317,14 @@ pub(crate) fn report_line(frames: f64) {
         map.values().fold((0u32, 0u32), |(b, t), e| if e.kind == AsKind::Blas { (b + 1, t) } else { (b, t + 1) })
     };
     let s = |i: usize| STATS[i].load(Ordering::Relaxed);
+    // With `LEONIDA_HW_RT_REFIT_BUILT=1` only: the line as before without it.
+    let unsent = if refit_sources_built() {
+        format!(", refit of an unsubmitted source->build {}", REFIT_UNBUILT.load(Ordering::Relaxed))
+    } else {
+        String::new()
+    };
     tracing::info!(
-        "hardware RT: BLAS live {blas} (built {}, refit {}, refit->rebuild {}, rehydrated {}), TLAS live {tlas} \
+        "hardware RT: BLAS live {blas} (built {}, refit {}, refit->rebuild {}{unsent}, rehydrated {}), TLAS live {tlas} \
          (builds {}), TLAS asked {} found / {} misses (console TLAS with no host one), copies {}, evicted {}, \
          quant24 VB {} / meshlet IB {} decoded ({} MB), BLAS prep {} ms, TLAS prep {} ms, AS memory {} MB",
         s(0),
@@ -2655,6 +2719,8 @@ impl HwRtManager {
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
+            // Built above, and waited for.
+            built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }))
     }
 
@@ -2930,6 +2996,7 @@ impl HwRtManager {
             num_descs,
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3123,6 +3190,15 @@ impl HwRtManager {
         // SAFETY: open list.
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
+        if refit_sources_built() {
+            let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
+                wave.iter().map(|r| r.dest_as.built.clone()).collect();
+            list.defer_host(move || {
+                for b in &built {
+                    b.store(true, Ordering::Release);
+                }
+            });
+        }
 
         let mut builds = 0u64;
         let mut refits = 0u64;
@@ -3284,6 +3360,7 @@ impl HwRtManager {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
                         && src_entry.kind == AsKind::Blas
+                        && source_built(src_entry)
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
@@ -5849,5 +5926,41 @@ mod tests {
         assert_eq!(max_index_of(&[1, 0, 0, 0, 5, 0, 1, 0], false), 0x1_0005_u32.min(0x0001_0005));
         assert_eq!(max_index_of(&[9, 0, 7], true), 9, "a tail short of an index is left out");
         assert_eq!(max_index_of(&[], false), 0);
+    }
+
+    /// `LEONIDA_HW_RT_REFIT_BUILT` off (unset or `0`): every source may be
+    /// refitted from, built or not, as before.
+    #[test]
+    fn with_the_switch_off_a_refit_reads_any_source() {
+        use std::sync::atomic::AtomicBool;
+        assert!(super::refit_may_read(false, &AtomicBool::new(false)));
+        assert!(super::refit_may_read(false, &AtomicBool::new(true)));
+    }
+
+    /// On: a source whose build has not been submitted is built anew; once
+    /// the submission step of its list has run, it may be refitted from.
+    #[test]
+    fn with_the_switch_on_a_refit_reads_only_a_submitted_source() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let built = Arc::new(AtomicBool::new(false));
+        assert!(!super::refit_may_read(true, &built));
+        // What `emit_blas_wave` hands to the list's submission.
+        let at_submit = {
+            let flags = vec![built.clone()];
+            move || {
+                for b in &flags {
+                    b.store(true, Ordering::Release);
+                }
+            }
+        };
+        assert!(!super::refit_may_read(true, &built), "recorded, not submitted");
+        at_submit();
+        assert!(super::refit_may_read(true, &built));
+        // The step holds a flag of its own, not the structure: the entry's
+        // holders (`Arc::strong_count`, which decides reuse) are unchanged.
+        assert_eq!(Arc::strong_count(&built), 2);
+        drop(at_submit);
+        assert_eq!(Arc::strong_count(&built), 1);
     }
 }
