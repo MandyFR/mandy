@@ -53,6 +53,26 @@ fn refresh_dirty() -> bool {
     crate::toggled!("LEONIDA_REFRESH_DIRTY")
 }
 
+/// Whether a page that a refresh holds only in part keeps which of its
+/// 4 KiB parts were taken, and after which asking, so that the next refresh
+/// of the range leaves them alone unless they were written
+/// (`LEONIDA_PARTIAL_PAGES=1`; off by default: such a page is copied again at
+/// every refresh, as before; `LEONIDA_AB` can name it).
+///
+/// Why: `pages` notes a page only when a refresh holds all of it. The ends
+/// of a range that cut pages (the heap's buffer views, the vertex and
+/// constant pools) stay at 0 and are copied again at every refresh, written
+/// or not, unless the range is one of the two `ranged` slots, which hundreds
+/// of ranges of one copy take in turn; and `nothing_new` says no for them
+/// without looking.
+fn partial_pages() -> bool {
+    crate::asked!("LEONIDA_PARTIAL_PAGES")
+}
+
+/// The 4 KiB parts of a page.
+const PAGE_PARTS: usize = 16;
+const PAGE_PART: usize = PAGE / PAGE_PARTS;
+
 /// Of a [`Shadow`], under one lock that those who only read share
 /// (`Shadow::nothing_new` took two locks, one inside the other, for each
 /// refresh): per page of title memory the asking after which it was last
@@ -72,7 +92,16 @@ struct CopiedState {
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `pages`.
     ranged: [(usize, usize, u64); 2],
+    /// [`partial_pages`]: of pages never taken whole (by index, as `pages`),
+    /// per 4 KiB part the asking after which it was taken whole (0: never).
+    /// Only raised, as `pages`; a page that `pages` notes is not looked up.
+    parts: std::collections::HashMap<usize, [u64; PAGE_PARTS]>,
 }
+
+/// The end pages of a range that it holds in part and that were never taken
+/// whole, whose parts it touches were all taken: (page index, those parts,
+/// the oldest asking they were taken after). At most two.
+type Edges = [Option<(usize, u16, u64)>; 2];
 
 /// What [`CopiedState::plan_stale`] plans: the coalesced byte runs
 /// `(from, to, known)`, and `(page, taken)` of the pages taken before and
@@ -86,7 +115,118 @@ impl CopiedState {
         if !pages.is_multiple_of(64) {
             uncopied_bits[words - 1] = (1u64 << (pages % 64)) - 1;
         }
-        Self { pages: vec![0; pages], uncopied_bits, uncopied: pages, ranged: Default::default() }
+        Self { pages: vec![0; pages], uncopied_bits, uncopied: pages, ranged: Default::default(), parts: Default::default() }
+    }
+
+    /// Of page index `idx` (`base`'s page is 0), the 4 KiB parts that
+    /// `[from, to)` cut to the copy `[start, end)` touches (`whole: false`),
+    /// or holds whole (`whole: true`).
+    fn parts_of(base: usize, start: usize, end: usize, idx: usize, from: usize, to: usize, whole: bool) -> u16 {
+        let page = (base + idx) * PAGE;
+        let (from, to) = (from.max(start), to.min(end));
+        let mut mask = 0u16;
+        for k in 0..PAGE_PARTS {
+            // The part, cut to the copy.
+            let (a, e) = ((page + k * PAGE_PART).max(start), (page + (k + 1) * PAGE_PART).min(end));
+            if a >= e {
+                continue;
+            }
+            let hit = if whole { from <= a && e <= to } else { from < e && a < to };
+            if hit {
+                mask |= 1 << k;
+            }
+        }
+        mask
+    }
+
+    /// Whether page index `idx` is held by `[from, to)` cut to the copy only
+    /// in part.
+    fn held_in_part(base: usize, start: usize, end: usize, idx: usize, from: usize, to: usize) -> bool {
+        let page = base + idx;
+        !((page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to)
+    }
+
+    /// [`Edges`] of `[from, to)` (inside the copy, not empty).
+    fn edges(&self, base: usize, start: usize, end: usize, from: usize, to: usize) -> Edges {
+        let (lo, hi) = (from / PAGE - base, (to - 1) / PAGE - base);
+        let edge = |idx: usize| {
+            if self.pages.get(idx).is_none_or(|&at| at != 0) || !Self::held_in_part(base, start, end, idx, from, to) {
+                return None;
+            }
+            let parts = self.parts.get(&idx)?;
+            let mask = Self::parts_of(base, start, end, idx, from, to, false);
+            let taken = (0..PAGE_PARTS).filter(|k| mask >> k & 1 != 0).map(|k| parts[k]).min()?;
+            (taken != 0).then_some((idx, mask, taken))
+        };
+        [edge(lo), if hi != lo { edge(hi) } else { None }]
+    }
+
+    /// Whether every page of `lo..=hi` was taken whole, or is one of `edges`.
+    fn all_taken(&self, lo: usize, hi: usize, edges: &Edges) -> bool {
+        let mut at = lo;
+        while let Some(u) = self.next_uncopied(at, hi) {
+            if !edges.iter().flatten().any(|e| e.0 == u) {
+                return false;
+            }
+            at = u + 1;
+        }
+        true
+    }
+
+    /// `[from, to)` without its end pages that `edges` holds and that were not
+    /// written since (`written`: last writes by page; `parts_since`: the parts
+    /// of a page written after an asking). Empty if nothing is left.
+    fn trim_edges(
+        base: usize,
+        from: usize,
+        to: usize,
+        edges: &Edges,
+        written: &[(usize, u64)],
+        parts_since: impl Fn(usize, u64) -> u16,
+    ) -> (usize, usize) {
+        let clean = |&(idx, mask, taken): &(usize, u16, u64)| {
+            let page = base + idx;
+            let write = written.binary_search_by_key(&page, |&(p, _)| p).map_or(0, |i| written[i].1);
+            write <= taken || parts_since(page, taken) & mask == 0
+        };
+        let (mut from, mut to) = (from, to);
+        for edge in edges.iter().flatten().filter(|e| clean(e)) {
+            let page = (base + edge.0) * PAGE;
+            if page <= from {
+                from = (page + PAGE).min(to);
+            }
+            if page + PAGE >= to {
+                to = page.max(from);
+            }
+        }
+        (from, to)
+    }
+
+    /// After `[from, to)` (inside the copy) was copied at asking `now`: the
+    /// parts of its end pages that it holds whole and that `pages` does not
+    /// note are noted. A page all of whose parts are is noted in `pages` at
+    /// the oldest of them.
+    fn note_parts(&mut self, base: usize, start: usize, end: usize, from: usize, to: usize, now: u64) {
+        if from >= to {
+            return;
+        }
+        let (lo, hi) = (from / PAGE - base, (to - 1) / PAGE - base);
+        for idx in [lo, hi] {
+            if self.pages.get(idx).is_none_or(|&at| at != 0) || !Self::held_in_part(base, start, end, idx, from, to) {
+                continue;
+            }
+            let held = Self::parts_of(base, start, end, idx, from, to, true);
+            let all = Self::parts_of(base, start, end, idx, 0, usize::MAX, false);
+            let parts = self.parts.entry(idx).or_insert([0; PAGE_PARTS]);
+            for k in (0..PAGE_PARTS).filter(|k| held >> k & 1 != 0) {
+                parts[k] = parts[k].max(now);
+            }
+            let oldest = (0..PAGE_PARTS).filter(|k| all >> k & 1 != 0).map(|k| parts[k]).min().unwrap_or(0);
+            if oldest != 0 {
+                self.parts.remove(&idx);
+                self.set(idx, oldest);
+            }
+        }
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -2978,6 +3118,12 @@ fn take_blocks() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the last frame-rate line, of the end pages refreshes hold only in
+/// part and that were never taken whole: bytes copied, and bytes left out
+/// because their parts were in the copy and not written since
+/// ([`partial_pages`]).
+pub(crate) static PARTIAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 // Write-combined title memory without write-back (`LEONIDA_WC_NO_BACK`). Ported from
 // trustno1-coder/VIctory-NVIDIA 50c15a1 and 2f81d0c (readmet3xt-lab, the foxhound base; GPL-3.0, as
 // this); its mapped-copy half (VICTORY_WC_BAR) is not ported.
@@ -5838,10 +5984,19 @@ impl Shadow {
         let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
         let ranged = copied.ranged(from, to);
         let base = start / PAGE;
+        // [`partial_pages`]: an end held in part counts as taken after the
+        // oldest of the parts it touches.
+        let edges = if ranged == 0 && partial_pages() { copied.edges(base, start, end, from, to) } else { [None; 2] };
+        let (lo, hi) = (from / PAGE - base, (to - 1) / PAGE - base);
+        let (mut taken_edges, mut n) = ([(0usize, 0u64); 2], 0);
+        for &(idx, _, taken) in edges.iter().flatten() {
+            taken_edges[n] = (base + idx, taken);
+            n += 1;
+        }
         // A page never copied says no, and the bitmask finds one without
         // `watch::nothing_new` looking at every page.
-        let same = (!refresh_dirty() || ranged != 0 || copied.range_all_copied(from / PAGE - base, (to - 1) / PAGE - base))
-            && crate::watch::nothing_new(from, to, base, &copied.pages, ranged);
+        let same = (!refresh_dirty() || ranged != 0 || copied.range_all_copied(lo, hi) || n != 0 && copied.all_taken(lo, hi, &edges))
+            && crate::watch::nothing_new(from, to, base, &copied.pages, ranged, &taken_edges[..n]);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -5954,7 +6109,37 @@ impl Shadow {
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { copied.ranged(from, to) } else { 0 };
-        let (runs, again_at) = if refresh_dirty() {
+        // The range as asked: `ranged` notes it whole below.
+        let asked = (from, to);
+        // [`partial_pages`]: the ends held in part whose parts are in the copy
+        // and were not written since are left out.
+        let partial = partial_pages() && ranged == 0;
+        let (from, to) = if partial {
+            let edges = copied.edges(base, start, end, from, to);
+            CopiedState::trim_edges(base, from, to, &edges, written, |page, taken| crate::watch::parts_written(&[(page, taken)])[0])
+        } else {
+            (from, to)
+        };
+        if (from, to) != asked {
+            PARTIAL[1].fetch_add(((asked.1 - asked.0) - (to - from)) as u64, Ordering::Relaxed);
+        }
+        if from < to && ranged == 0 {
+            // The ends held in part and never taken whole: copied below.
+            let (lo, hi) = (from / PAGE - base, (to - 1) / PAGE - base);
+            let mut edge_bytes = 0;
+            for idx in [lo, hi].into_iter().take(if lo == hi { 1 } else { 2 }) {
+                if copied.pages.get(idx).is_some_and(|&at| at == 0) && CopiedState::held_in_part(base, start, end, idx, from, to) {
+                    let page = (base + idx) * PAGE;
+                    edge_bytes += to.min(page + PAGE) - from.max(page);
+                }
+            }
+            if edge_bytes != 0 {
+                PARTIAL[0].fetch_add(edge_bytes as u64, Ordering::Relaxed);
+            }
+        }
+        let (runs, again_at) = if from >= to {
+            (Vec::new(), Vec::new())
+        } else if refresh_dirty() {
             // The pages never copied and those written, not every page.
             copied.plan_stale(base, start, end, from, to, now, ranged, written)
         } else {
@@ -6005,9 +6190,14 @@ impl Shadow {
         } else {
             by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
         };
+        if partial {
+            copied.note_parts(base, start, end, from, to, now);
+        }
         let bytes = self.take_all(runs);
         if crate::watch::light() {
-            // All of the range is in the copy as of this asking.
+            // All of the range is in the copy as of this asking (the ends left
+            // out were, and were not written since).
+            let (from, to) = asked;
             copied.ranged[0] = (from, to, now);
             if to - from >= copied.ranged[1].1 - copied.ranged[1].0 {
                 copied.ranged[1] = (from, to, now);
@@ -8480,18 +8670,48 @@ mod partial_pages_tests {
         (BASE * PAGE, (BASE + PAGES) * PAGE)
     }
 
-    /// A refresh of `[from, to)` as `Shadow::copy_stale` plans it. `ranged`
-    /// is 0: with more than two ranges of one copy refreshed in turn, its
-    /// two slots hold others when a range comes again.
-    fn refresh(cp: &mut CopiedState, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> Plan {
+    /// A refresh of `[from, to)` as `Shadow::copy_stale` plans it with
+    /// [`partial_pages`] on (`partial: true`) or off, in the same order: the
+    /// ends left out, the plan, the parts noted. `ranged` is 0: with more
+    /// than two ranges of one copy refreshed in turn, its two slots hold
+    /// others when a range comes again. `parts_since`: the parts of a page
+    /// written after an asking, as the journal says.
+    fn refresh_with(
+        cp: &mut CopiedState,
+        partial: bool,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        parts_since: impl Fn(usize, u64) -> u16,
+    ) -> Plan {
         let (start, end) = bounds();
-        cp.plan_stale(BASE, start, end, from, to, now, 0, written)
+        let (from, to) = if partial {
+            let edges = cp.edges(BASE, start, end, from, to);
+            CopiedState::trim_edges(BASE, from, to, &edges, written, parts_since)
+        } else {
+            (from, to)
+        };
+        if from >= to {
+            return (Vec::new(), Vec::new());
+        }
+        let plan = cp.plan_stale(BASE, start, end, from, to, now, 0, written);
+        if partial {
+            cp.note_parts(BASE, start, end, from, to, now);
+        }
+        plan
+    }
+
+    fn refresh(cp: &mut CopiedState, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> Plan {
+        refresh_with(cp, true, from, to, now, written, |_, _| u16::MAX)
     }
 
     /// Whether every page of `[from, to)` is known to be in the copy, as
     /// `Shadow::nothing_new` asks before it looks at the journal.
     fn known_whole(cp: &CopiedState, from: usize, to: usize) -> bool {
-        cp.range_all_copied(from / PAGE - BASE, (to - 1) / PAGE - BASE)
+        let (start, end) = bounds();
+        let (lo, hi) = (from / PAGE - BASE, (to - 1) / PAGE - BASE);
+        cp.range_all_copied(lo, hi) || cp.all_taken(lo, hi, &cp.edges(BASE, start, end, from, to))
     }
 
     fn bytes(plan: &Plan) -> usize {
@@ -8502,12 +8722,11 @@ mod partial_pages_tests {
     /// each refreshed twice with nothing written between: the second time
     /// nothing is copied, and every range is known to be in the copy.
     ///
-    /// Ignored: on main a page a range holds only in part is never noted in
-    /// `CopiedState::pages` (`plan_stale`: "it stays stale for the rest"),
-    /// so it is copied again at every refresh, written or not, and
-    /// `nothing_new` says no without looking. This test shows it.
+    /// On main (and with the switch off) a page a range holds only in part
+    /// is never noted in `CopiedState::pages` (`plan_stale`: "it stays stale
+    /// for the rest"), so it is copied again at every refresh, written or
+    /// not, and `nothing_new` says no without looking.
     #[test]
-    #[ignore = "fails on main: pages held in part are copied again at every refresh (LEONIDA_PARTIAL_PAGES)"]
     fn ranges_cutting_pages_copy_nothing_the_second_time() {
         let ranges = [
             // Pages 0 and 1 in part.
@@ -8526,6 +8745,68 @@ mod partial_pages_tests {
             assert_eq!(bytes(&plan), 0, "[{from:#x}..{to:#x}) copied again with nothing written: {:x?}", plan.0);
             assert!(known_whole(&cp, from, to), "[{from:#x}..{to:#x}) is not known to be in the copy");
         }
+    }
+
+    /// Switch off: as main, the ends held in part are copied at every
+    /// refresh, and no part is noted.
+    #[test]
+    fn off_copies_the_ends_again_as_main() {
+        let (from, to) = (at(0, 1), at(1, 3));
+        let mut cp = CopiedState::new(PAGES);
+        for now in 1..=3 {
+            let plan = refresh_with(&mut cp, false, from, to, now, &[], |_, _| u16::MAX);
+            assert_eq!(plan.0, [(from, to, false)], "refresh {now}");
+            assert!(!known_whole(&cp, from, to));
+        }
+        assert!(cp.parts.is_empty());
+        assert_eq!(cp.copied_count(), 0);
+    }
+
+    /// A write after the parts were taken is never missed: the end whose
+    /// parts were written is copied again, the other range's end on the same
+    /// page is not.
+    #[test]
+    fn a_written_part_is_copied_again() {
+        let (a, b) = ((at(0, 1), at(1, 3)), (at(1, 8), at(3, 2)));
+        let mut cp = CopiedState::new(PAGES);
+        refresh(&mut cp, a.0, a.1, 1, &[]);
+        refresh(&mut cp, b.0, b.1, 2, &[]);
+        // Page 1, part 2 (A's), written at asking 5.
+        let written = [(BASE + 1, 5)];
+        let parts_since = |page: usize, taken: u64| if page == BASE + 1 && taken < 5 { 1 << 2 } else { 0 };
+        let plan_b = refresh_with(&mut cp, true, b.0, b.1, 6, &written, parts_since);
+        assert_eq!(bytes(&plan_b), 0, "B's parts of page 1 were not written: {:x?}", plan_b.0);
+        let plan_a = refresh_with(&mut cp, true, a.0, a.1, 7, &written, parts_since);
+        assert_eq!(plan_a.0, [(at(1, 0), a.1, false)], "A's end on page 1 is copied again, its end on page 0 is not");
+        // Taken again after the write: nothing the next time.
+        let plan_a = refresh_with(&mut cp, true, a.0, a.1, 8, &written, parts_since);
+        assert_eq!(bytes(&plan_a), 0, "{:x?}", plan_a.0);
+    }
+
+    /// A page whose every part was taken by ranges in part is noted in
+    /// `pages`, at the oldest of them.
+    #[test]
+    fn a_page_taken_by_parts_is_noted_whole() {
+        let mut cp = CopiedState::new(PAGES);
+        refresh(&mut cp, at(2, 0) + PART, at(3, 0), 4, &[]);
+        assert_eq!(cp.pages[2], 0);
+        refresh(&mut cp, at(1, 15), at(2, 1), 6, &[]);
+        assert_eq!(cp.pages[2], 4);
+        assert!(!cp.parts.contains_key(&2));
+    }
+
+    /// A 4 KiB part a range holds only in part is not noted: it is copied
+    /// again, as the whole page was before (what is left of the waste).
+    #[test]
+    fn a_part_held_in_part_is_copied_again() {
+        let (from, to) = (at(4, 2) + 256, at(4, 5));
+        let mut cp = CopiedState::new(PAGES);
+        refresh(&mut cp, from, to, 1, &[]);
+        let plan = refresh(&mut cp, from, to, 2, &[]);
+        assert_eq!(plan.0, [(from, to, false)]);
+        // Once a range holds that part whole, it is known.
+        refresh(&mut cp, at(4, 2), at(4, 3), 3, &[]);
+        assert_eq!(bytes(&refresh(&mut cp, from, to, 4, &[])), 0);
     }
 }
 

@@ -52,6 +52,12 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
     tracing::info!(
+        "ends of refreshed ranges held in part, never taken whole, per frame (LEONIDA_PARTIAL_PAGES): {:.1} MB copied, \
+         {:.1} MB known in the copy and left",
+        mb(crate::shadow::PARTIAL[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
+        mb(crate::shadow::PARTIAL[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
+    );
+    tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
          ({:.1} of copies nothing was sent up to), {} copies; the most:",
         mb(sum(UP)),

@@ -1413,8 +1413,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// and `ranged` (the asking after which a range that holds this one was
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+/// by their bits. `false` if something would have to be asked. `edges`
+/// (page, asking): pages the range holds in part whose parts it touches were
+/// taken after that asking, though `copied` says never (`shadow`'s
+/// `partial_pages`).
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, edges: &[(usize, u64)]) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1429,13 +1432,18 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    let taken_at = |page: usize| match taken[page - first] {
+        0 => edges.iter().find(|e| e.0 == page).map_or(0, |e| e.1),
+        at => at,
+    };
     // A note at or under the oldest taking (or the whole range's) is covered
     // by every page's own, so a part with nothing newer is not looked at.
     let floor = if ranged != 0 {
         ranged
     } else {
         let mut oldest = u64::MAX;
-        for &at in taken {
+        for page in first..last {
+            let at = taken_at(page);
             if at == 0 {
                 return false;
             }
@@ -1443,7 +1451,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         }
         oldest
     };
-    j.notes.all_newer(first, last, floor, |page, write| write <= taken[page - first].max(ranged))
+    j.notes.all_newer(first, last, floor, |page, write| write <= taken_at(page).max(ranged))
 }
 
 impl Tracked {
