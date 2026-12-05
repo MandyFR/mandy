@@ -2049,10 +2049,12 @@ runs are small: read them as this PC's, not as a rule.
     bullet shows why: the steady frame does not wait on these faults, it waits on the runtime's frame fence.
   - **Other switches.** `LEONIDA_GUARD_HOT=24`: the steady frame +0.25 +-0.13 and +0.20 +-0.15 ms (a little slower, as
     the fork measured). `LEONIDA_COPY_BESIDE`: -0.13 +-0.18 and -0.00 +-0.12 ms.
-- **What the steady frame waits for: the runtime's frame fence.** A timeline of the steady scene puts about half of
-  the frame's chain in the title's own threads, outside the runtime's spans (18.5 of about 36 ms a frame, over 15
-  frames; no runtime part above about 2 ms), led by one thread. The leading thread's part of it is a wait, not the
-  title's work.
+- **What the steady frame waits for: the runtime's frame fence.** The same wait was found first on a Ryzen 7 9800X3D
+  with an RTX 5070 Ti (#2707, #2940; in #2940 that PC was submit-bound, and a patch that let the title have three
+  frames under way instead of two broke both runs, so the limit cannot simply be raised). Here: a timeline of the
+  steady scene puts about half of the frame's chain in the title's own threads, outside the runtime's spans (18.5 of
+  about 36 ms a frame, over 15 frames; no runtime part above about 2 ms), led by one thread. The leading thread's part
+  of it is a wait, not the title's work.
   - **What that thread runs.** In a run with the thread census and the timelines together, the title's busiest thread
     was the one that led the chain. Windows' own CPU profile (`wpr`, 20 s of the steady scene, sampled user and kernel
     stacks, some events lost; another run) has 9,988 samples of the title's busiest thread. 82 % of them are inside
