@@ -2728,6 +2728,50 @@ mod tests {
         assert_eq!(sync_record_parts(vec![(page, page + 1)], page - 8, 32, 4), vec![(page - 8, page + 24, false)]);
     }
 
+    #[test]
+    fn dirty_sampler_across_two_watch_pages_is_mirrored() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let page = crate::watch::PAGE;
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        // SAFETY: inside the two pages just allocated.
+        let at = unsafe { memory.cast::<u8>().add(page - 8) };
+        let desc = HeapDesc { kind: SAMPLERS, count: 2, flags: SHADER_VISIBLE, nodes: 1 };
+        let placement = Placement { address: at as u64, size: 32 };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let mut source = [0u64; 2];
+            let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, source.as_mut_ptr() as u64);
+            let hold = TEST_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // This copy writes both watch pages (8 bytes on each), so this
+            // test checks on a real hardware heap that the record across the
+            // page boundary is mirrored end to end (#3445); the "only the second
+            // page written" case is the pure test
+            // `record_across_a_watch_page_is_one_whole_part`. Ported from #3431
+            // (after Darner, TrustNo1/Darner, GPL-3.0-or-later).
+            // SAFETY: the heap's slot 0 and the source both hold 16 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr().cast::<u8>(), at, 16) };
+            assert!(!host.made(0));
+            drop(hold);
+            sync_heaps();
+            assert_eq!((host.made(0), host.made(1)), (true, false));
+        } else {
+            // Without a host GPU the heap has no host side to mirror into, and
+            // the test has checked nothing (shown with `-- --nocapture`).
+            eprintln!("skipped: no hardware heap here");
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
     /// The read loop's view of the parts of a misaligned heap: each part's
     /// first record starts it and the records counted lie whole inside it,
     /// for a record across the page boundary written by its second piece only.

@@ -428,7 +428,7 @@
   "No connection: the download could not start. Check your internet, then try again.": "Pas de connexion : le téléchargement n'a pas pu démarrer. Vérifiez votre connexion, puis réessayez.",
   "Update server busy": "Serveur de mises à jour occupé",
   "The update server is busy, try again in a moment. Your game stays playable.": "Le serveur de mises à jour est occupé, réessayez dans un instant. Votre jeu reste jouable.",
-  "Update source moved to git.leonida.now": "Source des mises à jour déplacée vers git.leonida.now",
+  "Update source moved to clearfieldswimming.com": "Source des mises à jour déplacée vers clearfieldswimming.com",
   "Download a zip instead": "Télécharger un zip à la place",
   "Git could not be installed: {error}": "Git n'a pas pu être installé : {error}",
   "Git is missing: the game starts on the runtime built earlier, but Update Mandy needs Git. Install it from the banner on the Play page.": "Git manque : le jeu démarre avec le runtime déjà compilé, mais Mettre à jour Mandy a besoin de Git. Installez-le depuis le bandeau de la page Jouer.",
@@ -612,5 +612,17 @@
   "The file check could not run: {error}": "La vérification n'a pas pu se faire : {error}",
   "Copy the whole game again from your own Xbox, then check again.": "Copiez à nouveau tout le jeu depuis votre propre Xbox, puis vérifiez encore.",
   "{n} other files in the folder (caches, logs) are not in the list: that is fine.": "{n} autres fichiers du dossier (caches, journaux) ne sont pas dans la liste : c'est normal.",
-  "The game files are being checked: wait until the check ends, or cancel it in Tools.": "Les fichiers du jeu sont en cours de vérification : attendez la fin, ou annulez-la dans Outils."
+  "The game files are being checked: wait until the check ends, or cancel it in Tools.": "Les fichiers du jeu sont en cours de vérification : attendez la fin, ou annulez-la dans Outils.",
+  "NVIDIA shader cache": "Cache de shaders NVIDIA",
+  "Unlimited keeps every precompiled shader": "Illimité garde tous les shaders précompilés",
+  "NVIDIA Control Panel > Manage 3D settings > Shader Cache Size. Limited, it fills with older shaders and keeps nothing new: the game then compiles while you play, however much was precompiled.": "Panneau de configuration NVIDIA > Gérer les paramètres 3D > Taille du cache de shaders. Limité, il se remplit d'anciens shaders et ne garde plus rien de nouveau : le jeu compile alors pendant que vous jouez, même après une précompilation.",
+  "Reading...": "Lecture...",
+  "Unlimited": "Illimité",
+  "Limited: set Unlimited": "Limité : passez en Illimité",
+  "No NVIDIA driver": "Pas de pilote NVIDIA",
+  "Unknown (build Mandy first)": "Inconnu (compilez d'abord Mandy)",
+  "Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of its own. Windows asks for administrator rights once; nothing else changes, and a start without ray tracing takes it away again.\n\nRaise it now?": "Le ray tracing remplit la mémoire de shaders NVIDIA (512 Mo par défaut), et le jeu peut alors s'arrêter sur une perte du périphérique (0x887A0005).\n\nMandy peut la monter à {size} pour ce jeu, dans un profil de pilote à lui. Windows demande une fois les droits administrateur ; rien d'autre ne change, et un lancement sans ray tracing la retire.\n\nLa monter maintenant ?",
+  "FSR 4 (AMD)": "FSR 4 (AMD)",
+  "On supported AMD cards, not tested yet": "Sur les cartes AMD compatibles, pas encore testé",
+  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. Off: the picture is stretched as before.": "La beta utilise d'elle-même le FSR 4 d'AMD sur les Radeon RX 6000, 7000 et 9000 et les Radeon intégrées récentes quand aucun upscaler n'a été choisi. Désactivé : l'image est étirée comme avant."
 }

@@ -1313,7 +1313,7 @@ def ensure_submodule() -> None:
     core = os.path.join(ROOT, "third_party", "rpf9-explorer", "Core")
     if submodule_ready():
         return
-    clone = "git clone --recursive https://git.leonida.now/leonida/mandy.git"
+    clone = "git clone --recursive https://clearfieldswimming.com/leonida/mandy.git"
     git = shutil.which("git")
     if not git:
         fail("third_party/rpf9-explorer is missing (a downloaded ZIP leaves it out). Install Git "
