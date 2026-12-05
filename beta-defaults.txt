@@ -65,9 +65,9 @@ LEONIDA_PIPELINE_PREFETCH=1
 LEONIDA_SCREEN_EARLY=1
 LEONIDA_PIPELINE_SIBLINGS=1
 LEONIDA_PIPELINE_BOOK=1
-# COMPUTE_WAIT and BOOST go together: fixed in 263e5e3cd (wait bounded at 3 s, priority always lowered again).
-LEONIDA_PIPELINE_COMPUTE_WAIT=1
-LEONIDA_PIPELINE_BOOST=1
+# LEONIDA_PIPELINE_COMPUTE_WAIT and LEONIDA_PIPELINE_BOOST stay off: on an RTX 4060 (300 s gate, beta a953a7c71)
+# dispatches waited for their compute pipeline 256 times for 351 s in all, and presents stalled 2 to 6.6 s in the
+# first half minute in the world (2026-12-05, MoonEyes). Still there with -More for complete dispatches at that price.
 # LEONIDA_DESERIALIZED_PIPELINES stays off: with =3 a tester's RTX 5090 showed a grey world with only the HUD
 # (8 190 of 8 192 graphics pipelines rebuilt from the cache, 2026-12-05). Back only after a 300 s gate with the
 # picture checked.
