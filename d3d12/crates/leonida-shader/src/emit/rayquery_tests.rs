@@ -399,3 +399,143 @@ fn the_ray_query_opcodes_are_dxils() {
         assert_eq!(ours, dxil, "entry {i}");
     }
 }
+
+/// `LEONIDA_RAY_GUARDS` set for the scope (as `LEONIDA_RAY_GUARDS=1`).
+struct Guards(Option<bool>);
+
+impl Guards {
+    fn on(on: Option<bool>) -> Self {
+        Self(super::TEST_RAY_GUARDS.replace(on))
+    }
+}
+
+impl Drop for Guards {
+    fn drop(&mut self) {
+        super::TEST_RAY_GUARDS.set(self.0);
+    }
+}
+
+/// With the guards off (the default, or `0`) a lowered program is what it was before the switch
+/// existed: asking for the guards off and not asking give the same bytes, for the programs the
+/// lifting does and does not take. With them on, a program with no lifted loop is unchanged too.
+#[test]
+fn with_ray_guards_off_the_lowered_program_is_the_one_before() {
+    for wide in [true, false] {
+        let words = program(wide, WHOLE);
+        let _hw = HwRt::on(true);
+        let unset = {
+            let _g = Guards::on(None);
+            lowered(&words).0
+        };
+        let off = {
+            let _g = Guards::on(Some(false));
+            lowered(&words).0
+        };
+        let on = {
+            let _g = Guards::on(Some(true));
+            lowered(&words).0
+        };
+        assert_eq!(unset, off, "wide={wide}: off is unset");
+        assert_eq!(unset, on, "wide={wide}: no lifted loop, nothing to guard");
+    }
+}
+
+/// The switch is read by the translator, so its value joins the shader cache key
+/// (`translation_fingerprint`, from the build script's list of `LEONIDA_*` names).
+#[test]
+fn the_shader_cache_key_holds_the_ray_guards_switch() {
+    assert!(env!("LEONIDA_SHADER_SWITCHES").split(',').any(|n| n == "LEONIDA_RAY_GUARDS"));
+}
+
+/// The rays [`ray_valid`](super::lower::rayquery::ray_valid) tells: (origin, direction, tmin, tmax, valid).
+const RAYS: [([f32; 3], [f32; 3], f32, f32, bool); 17] = [
+    ([0.25, 0.25, -2.0], [0.0, 0.0, 1.0], 0.001, 100.0, true),
+    ([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], 0.0, 1.0e30, true),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0, 5.0, true),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0e-30], 0.0, 1.0, true),
+    ([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, 1.0, false),
+    ([0.0, f32::INFINITY, 0.0], [0.0, 0.0, 1.0], 0.0, 1.0, false),
+    ([0.0, 0.0, f32::NEG_INFINITY], [0.0, 0.0, 1.0], 0.0, 1.0, false),
+    ([0.0, 0.0, 0.0], [f32::NAN, 0.0, 1.0], 0.0, 1.0, false),
+    ([0.0, 0.0, 0.0], [0.0, f32::INFINITY, 1.0], 0.0, 1.0, false),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0, 1.0, false),
+    ([0.0, 0.0, 0.0], [-0.0, -0.0, -0.0], 0.0, 1.0, false),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], -0.5, 1.0, false),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], f32::NAN, 1.0, false),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0, 1.0, false),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, f32::NAN, false),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, f32::INFINITY, false),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, f32::MAX, true),
+];
+
+/// A compute program that tells each of [`RAYS`] with the guard's own test and stores 1 or 0.
+fn ray_valid_program() -> HostShader {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let entry = s.entry;
+    let uav = s.root_uav_handle(0);
+    let (i32t, void) = (s.t.i32, s.t.void);
+    let (mask4, align) = (s.m.i8(15), s.m.i32(4));
+    let (one, zero) = (s.m.i32(1), s.m.i32(0));
+    for (n, &(o, d, tmin, tmax, _)) in RAYS.iter().enumerate() {
+        let f = |s: &mut Shader, x: f32| s.m.f32(x.to_bits());
+        let origin = o.map(|x| f(&mut s, x));
+        let dir = d.map(|x| f(&mut s, x));
+        let (tmin, tmax) = (f(&mut s, tmin), f(&mut s, tmax));
+        let valid = super::lower::rayquery::ray_valid(&mut s, entry, tmin, tmax, origin, dir);
+        let word = s.m.select(entry, valid, one, zero);
+        let at = s.m.i32(16 * n as u32);
+        let undef = s.m.undef(i32t);
+        s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at, undef, word, word, word, word, mask4, align]);
+    }
+    s.m.terminate(entry, Term::Ret);
+    HostShader {
+        half_views: Vec::new(),
+        mesh_out: None,
+        stage: HwStage::Cs,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: vec![0],
+        root_indexed_views: Vec::new(),
+        ray_queries: Default::default(),
+    }
+}
+
+/// The guard's test says what [`RAYS`] says it should, run on WARP (and the hardware adapter).
+#[test]
+fn the_ray_guard_tells_the_rays_dxr_does_not_define() {
+    use super::host::{Dispatch, Host, Root};
+    let mut shader = ray_valid_program();
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(&mut shader.dxil).expect("dxil.dll accepts the guard's program"),
+        Err(e) => {
+            eprintln!("no dxil.dll ({e}): the guard's program is not signed, not run");
+            return;
+        }
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch { roots: vec![(0, Root::Constants(vec![0])), (1, Root::Uav(4 * RAYS.len() as u32))], views: &[], samplers: &[], groups: [1, 1, 1] },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for (n, &(o, d, tmin, tmax, valid)) in RAYS.iter().enumerate() {
+            assert_eq!(out[0][4 * n], u32::from(valid), "{label}: ray {n}: {o:?} {d:?} tmin {tmin} tmax {tmax}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}

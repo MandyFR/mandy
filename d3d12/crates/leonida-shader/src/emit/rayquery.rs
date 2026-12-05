@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::{Bin, Cast, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -41,6 +41,40 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+}
+
+/// Whether the ray is one DXR defines (`LEONIDA_RAY_GUARDS=1`), in `block`: origin and direction
+/// finite, direction not all zero, `TMax` finite, `0 <= TMin <= TMax`. Ported from CNF-Larp
+/// (GPL-3.0-or-later), crates/larp-shader/src/emit/rayquery.rs (`ray_valid`: ordered inputs and
+/// `tmin <= tmax`); finiteness is tested on the bits, so no float mode can fold it away.
+pub(crate) fn ray_valid(
+    s: &mut super::super::shader::Shader,
+    block: usize,
+    tmin: V,
+    tmax: V,
+    origin: [V; 3],
+    dir: [V; 3],
+) -> V {
+    let i32t = s.t.i32;
+    let zero_f = s.m.f32(0.0f32.to_bits());
+    let mut valid = s.m.cmp(block, pred::OLE, tmin, tmax);
+    let tmin_ok = s.m.cmp(block, pred::OGE, tmin, zero_f);
+    valid = s.m.bin(block, Bin::And, valid, tmin_ok);
+    let k_abs = s.m.i32(0x7fff_ffff);
+    let k_inf = s.m.i32(0x7f80_0000);
+    let k0 = s.m.i32(0);
+    let mut any_dir = k0;
+    for (i, &v) in origin.iter().chain(&dir).chain(std::iter::once(&tmax)).enumerate() {
+        let bits = s.m.cast(block, Cast::Bitcast, v, i32t);
+        let mag = s.m.bin(block, Bin::And, bits, k_abs);
+        let finite = s.m.cmp(block, pred::IULT, mag, k_inf);
+        valid = s.m.bin(block, Bin::And, valid, finite);
+        if (3..6).contains(&i) {
+            any_dir = s.m.bin(block, Bin::Or, any_dir, mag);
+        }
+    }
+    let moving = s.m.cmp(block, pred::NE, any_dir, k0);
+    s.m.bin(block, Bin::And, valid, moving)
 }
 
 /// Whether diagnostic lifting logs are enabled (`LEONIDA_HW_RT_WHY=1`).
@@ -6865,14 +6899,25 @@ impl<'a> Lower<'a> {
         //     skip `TraceRayInline` + `Proceed` for lanes whose bit in `s_active` is 0,
         //     preserving their pre-loop initial values in `merge_blk`!).
         let zero = self.s.m.i32(0);
-        let active_guard = if let Some(mask_v) = q.active_mask
+        let active_cond = if let Some(mask_v) = q.active_mask
             && let Some(&b_node) = self.x.st.masks.get(&mask_v)
             && self.x.st.bools.meet_seen(
                 &[(self.x.st.reach[header_block], true), (b_node, false)],
                 &mut crate::structure::Meets::default(),
             )
         {
-            let active_cond = self.boolean(b_node, entry_blk).map_err(fail)?;
+            Some(self.boolean(b_node, entry_blk).map_err(fail)?)
+        } else {
+            None
+        };
+        // 3c. `LEONIDA_RAY_GUARDS=1`: a ray DXR does not define is not traced (the lane misses).
+        //     Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-shader/src/emit/rayquery.rs.
+        let valid = super::super::ray_guards().then(|| self.ray_valid(entry_blk, tmin, tmax, origin, dir));
+        let guard_cond = match (active_cond, valid) {
+            (Some(a), Some(v)) => Some(self.s.m.bin(entry_blk, Bin::And, a, v)),
+            (a, v) => a.or(v),
+        };
+        let active_guard = if let Some(guard_cond) = guard_cond {
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
             for &(_, kind, init_phi) in &q.live_outs {
@@ -6884,13 +6929,30 @@ impl<'a> Lower<'a> {
                         .and_then(|hp| self.i32_of(hp).ok())
                         .unwrap_or(zero),
                 };
+                // A lane the guard turned away (active, ray undefined) is a clean miss: no hit,
+                // t and barycentrics 0, never the registers' stale or undefined words.
+                let iv = if valid.is_some()
+                    && matches!(
+                        kind,
+                        LiveOutKind::CommittedRayT
+                            | LiveOutKind::CommittedHitSentinel
+                            | LiveOutKind::CommittedBaryU
+                            | LiveOutKind::CommittedBaryV
+                    ) {
+                    match active_cond {
+                        Some(a) => self.s.m.select(entry_blk, a, zero, iv),
+                        None => zero,
+                    }
+                } else {
+                    iv
+                };
                 live_inits.push(iv);
             }
             let trace_blk = self.s.m.new_block();
             let merge_blk = self.s.m.new_block();
             self.s
                 .m
-                .terminate(entry_blk, Term::CondBr(active_cond, trace_blk, merge_blk));
+                .terminate(entry_blk, Term::CondBr(guard_cond, trace_blk, merge_blk));
             self.cur = trace_blk;
             Some((trace_blk, merge_blk, live_inits))
         } else {
@@ -7322,6 +7384,11 @@ impl<'a> Lower<'a> {
         let exit_dxil = self.block[q.exit].expect("reachable exit");
         self.s.m.terminate(final_blk, Term::Br(exit_dxil));
         Ok(())
+    }
+
+    /// Whether the ray is one DXR defines (`LEONIDA_RAY_GUARDS=1`), in `block` ([`ray_valid`]).
+    fn ray_valid(&mut self, block: usize, tmin: V, tmax: V, origin: [V; 3], dir: [V; 3]) -> V {
+        ray_valid(&mut self.s, block, tmin, tmax, origin, dir)
     }
 
     /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` in `self.cur`,

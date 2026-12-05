@@ -376,6 +376,35 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("LEONIDA_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_guards`], for its thread only.
+    pub(crate) static TEST_RAY_GUARDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RAY_GUARDS=1` (off by default; unset or any other value: the lifted ray queries are
+/// emitted as before, byte for byte): with [`hw_rt`], a lifted `TraceRayInline` runs only for a ray
+/// DXR defines, else the lane misses (no hit, no t, no barycentrics) as a lane `Proceed` never
+/// reaches. A ray is undefined when its origin or direction is NaN or infinite, its direction is
+/// all zero, `TMin` is negative or NaN, `TMax` is NaN or infinite, or `TMin > TMax`. NVIDIA's
+/// driver tolerates them; nothing says AMD's does (the floor's bugs on a RX 9070 XT, hypothesis 1).
+///
+/// Ported from CNF-Larp (GPL-3.0-or-later), `crates/larp-shader/src/emit/rayquery.rs` (`ray_valid`
+/// and `ray_query`: the ray is traced only if every input is ordered and `tmin <= tmax`, else the
+/// query ends in a miss with t 0). The infinity, zero-direction and negative `TMin` tests are
+/// Leonida's.
+///
+/// Part of the translation: the shader cache keys on it (every `LEONIDA_*` name the translator
+/// reads joins the key, [`translation_fingerprint`]).
+pub fn ray_guards() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_GUARDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_RAY_GUARDS").is_some_and(|v| v == "1"))
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {
