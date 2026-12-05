@@ -149,6 +149,47 @@ fn list_holds(list: &str, at_least: usize) -> bool {
     list.lines().filter(|line| !line.trim().is_empty()).take(at_least).count() >= at_least
 }
 
+/// `LEONIDA_PRELOAD_SCHEDULE=1` (off by default): within the pipelines earlier runs drew with and
+/// within the others, those a pass found slow (`slow-pipelines.txt`, `<key> <ms>`, 1 s or more)
+/// are made first, the longest first, the unknown ones after them in their old order. The
+/// processes take chunks of 40 as they are free, so the last chunks are the quick ones and the
+/// precompile does not end with one process alone on a pipeline of several seconds. Off: by key,
+/// as before.
+///
+/// Ported from Darner (commit 75441c1, apps/darner/src/warm/schedule.rs, `DARNER_PRELOAD_SCHEDULE`;
+/// its chunks handed out as threads free up are already what this precompile does), GPL-3.0.
+fn schedule_on() -> bool {
+    std::env::var_os("LEONIDA_PRELOAD_SCHEDULE").is_some_and(|v| v == "1")
+}
+
+/// The milliseconds `slow-pipelines.txt` (`text`) holds for each key (the file is appended to by
+/// every pass, so the longest of a key's lines counts). Lines that do not read are left out.
+fn recorded_ms(text: &str) -> std::collections::HashMap<&str, f64> {
+    let mut ms = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(key), Some(value)) = (words.next(), words.next()) else { continue };
+        let Ok(value) = value.parse::<f64>() else { continue };
+        if value.is_finite() {
+            let at = ms.entry(key).or_insert(value);
+            *at = at.max(value);
+        }
+    }
+    ms
+}
+
+/// Puts the items with a recorded time first, the longest first; the others keep their order after
+/// them, and so do items of the same time (the sort is stable). How many have a time.
+fn slow_first<T>(items: &mut [T], ms: impl Fn(&T) -> Option<f64>) -> usize {
+    items.sort_by(|a, b| match (ms(a), ms(b)) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    items.iter().take_while(|item| ms(item).is_some()).count()
+}
+
 /// Most passes `LEONIDA_WARM_ROUNDS` may ask for.
 const ROUNDS_MOST: usize = 5;
 
@@ -239,6 +280,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if schedule_on() {
+        let text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+        let ms = recorded_ms(&text);
+        let split = all.partition_point(|&n| early.contains(keys[n].as_str()));
+        let (head, tail) = all.split_at_mut(split);
+        let a = slow_first(head, |&n| ms.get(keys[n].as_str()).copied());
+        let b = slow_first(tail, |&n| ms.get(keys[n].as_str()).copied());
+        say!("LEONIDA_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     // Leonida: the marks above follow the whole translation, so a change of the translator made every pipeline
@@ -1116,6 +1166,28 @@ abc fp=00000000000000aa
         assert!(!auto_used("a
 b
 ", Some("1")));
+    }
+
+    #[test]
+    fn the_slowest_known_pipelines_go_first_and_the_unknown_keep_their_order() {
+        let text = "
+b 1500
+a 4000
+b 2500
+broken
+c nan
+d x
+";
+        let ms = recorded_ms(text);
+        // The longest of a key's lines counts; lines that do not read are left out.
+        assert_eq!(ms.get("b"), Some(&2500.0));
+        assert_eq!(ms.get("a"), Some(&4000.0));
+        assert!(!ms.contains_key("c") && !ms.contains_key("d") && !ms.contains_key("broken"));
+        let mut items = ["x", "b", "y", "a", "z"];
+        let known = slow_first(&mut items, |k| ms.get(k).copied());
+        assert_eq!(known, 2);
+        assert_eq!(items, ["a", "b", "x", "y", "z"]);
+        assert_eq!(slow_first(&mut Vec::<&str>::new(), |_| None), 0);
     }
 
     #[test]
