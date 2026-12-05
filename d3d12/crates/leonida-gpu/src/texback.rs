@@ -344,6 +344,57 @@ fn light() -> bool {
     crate::toggled!("LEONIDA_TEXBACK_LIGHT")
 }
 
+/// Whether a read-back's write waits only for changes of mapping that touch
+/// its own texture's memory (`LEONIDA_TEXBACK_RANGE_LOCK=1`, or by turns with
+/// `LEONIDA_AB`; off by default).
+///
+/// [`write`] reads the whole texture out of title memory and writes it back,
+/// all inside `[ticket.at, ticket.end)`, yet it took the lock against every
+/// change of mapping ([`crate::watch::title_memory_reading`]); while the title
+/// streams the world it remaps all the time, and the writer stood behind
+/// changes of memory that was not the texture's. With this, it names its
+/// range ([`crate::watch::title_memory_reading_range`], which is the whole
+/// lock again under `LEONIDA_REMAP_SPANS=0`). The range is the one
+/// `read_into` and `copy_mapped` touch in [`write`]: `size = end - at` bytes
+/// from `at`, and nothing outside it. [`Target::make`] keeps the whole lock:
+/// the texture's range is only known after it.
+///
+/// Same idea as Darner PR #341 (https://git.gtahub.st/TrustNo1/Darner/pulls/341,
+/// GPL-3.0); written for Mandy, no code copied.
+fn range_lock() -> bool {
+    crate::asked!("LEONIDA_TEXBACK_RANGE_LOCK")
+}
+
+/// Since the start: read-backs written under a range lock ([`range_lock`]) and
+/// the microseconds they waited for it.
+static RANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What [`write`] holds against changes of mapping while it reads and writes
+/// `[at, end)` of title memory.
+enum Hold {
+    Whole(#[allow(dead_code)] crate::watch::Reading),
+    Range(#[allow(dead_code)] crate::watch::RangeReading),
+}
+
+fn reading_for(at: usize, end: usize) -> Hold {
+    if !range_lock() {
+        return Hold::Whole(crate::watch::title_memory_reading());
+    }
+    let asked = std::time::Instant::now();
+    let held = crate::watch::title_memory_reading_range(at, end.saturating_sub(at));
+    let waited = asked.elapsed().as_micros() as u64;
+    let count = RANGED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total = RANGED[1].fetch_add(waited, Ordering::Relaxed) + waited;
+    if count.is_power_of_two() || count.is_multiple_of(1024) {
+        tracing::info!(
+            count,
+            waited_ms = total as f64 / 1000.0,
+            "texture read-backs written under a range lock, and the time they waited for it (LEONIDA_TEXBACK_RANGE_LOCK=1)"
+        );
+    }
+    Hold::Range(held)
+}
+
 /// Of read-backs with these ranges and subresources, in order: those that
 /// are landed, the last of each ([`light`]). A later read-back of the same
 /// subresources of a texture leaves nothing of an earlier one.
@@ -438,7 +489,7 @@ fn write(landing: &Landing) {
     const KEPT: usize = 32 << 20;
     let asked = std::time::Instant::now();
     let light = light();
-    let _mapping = crate::watch::title_memory_reading();
+    let _mapping = reading_for(landing.ticket.at, landing.ticket.end);
     let _ticket_guard = (!light).then(|| TICKETS.lock().unwrap_or_else(|e| e.into_inner()));
     let working = spent(stat::TB_WAIT, asked);
     if !landing.ticket.valid.load(Ordering::Acquire) {
