@@ -42,7 +42,7 @@ class StandaloneRunnerTest(unittest.TestCase):
                     for i, path in enumerate(paths):
                         self.assertIn(f"== {path}\nstdout-{i}\nstderr-{i}\n", result.stdout)
                     annotations = [line for line in result.stdout.splitlines() if line.startswith("::error")]
-                    self.assertEqual(annotations, [f"::error file={p}::{p} failed" for p in (paths[0], paths[2])])
+                    self.assertEqual(annotations, [f"::error file={p}::{p} failed (exit 1)" for p in (paths[0], paths[2])])
                     self.assertIn("3 files, 2 files failed", result.stdout)
 
             result = self.run_cli(tmp, [paths[1]], 2)
@@ -60,7 +60,7 @@ class StandaloneRunnerTest(unittest.TestCase):
                                     cwd=tmp, input=(name + "\n").encode(), capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(f"== {name}".encode(), result.stdout.splitlines())
-        self.assertIn(f"::error file={name}::{name} failed".encode(), result.stdout.splitlines())
+        self.assertIn(f"::error file={name}::{name} failed (exit 1)".encode(), result.stdout.splitlines())
 
     def test_only_newlines_separate_test_paths(self):
         names = ["test_before\u2028after.py", "test_before\u0085after.py"]
@@ -136,7 +136,16 @@ class StandaloneRunnerTest(unittest.TestCase):
                 self.assertEqual(runner.run_tests(["test_a.py", "test_b.py"], 2), 1)
         for path in ("test_a.py", "test_b.py"):
             self.assertIn(f"== {path}\nCould not start test: unavailable", out.getvalue())
-            self.assertIn(f"::error file={path}::{path} failed", out.getvalue())
+            self.assertIn(f"::error file={path}::{path} failed (exit 1)", out.getvalue())
+
+
+    def test_windows_status_is_printed_in_hex(self):
+        for code, shown in ((0x80070057, "0x80070057"), (-1073741819, "0xC0000005")):
+            with self.subTest(code=code):
+                with mock.patch.object(runner, "run_file", return_value=(code, "")), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(runner.run_tests(["test_a.py"], 1), 1)
+                self.assertIn(f"::error file=test_a.py::test_a.py failed (exit {shown})", out.getvalue())
 
 
 if __name__ == "__main__":
