@@ -2292,12 +2292,13 @@ MOVED_LINE = "Update source moved to clearfieldswimming.com"
 
 
 def plain_repo(url: str) -> str:
-    """`url` without spaces, a trailing slash or .git, lower-cased host: two spellings of one repository compare equal."""
+    """`url` without spaces, a trailing slash or .git, lower-cased scheme and host: two spellings of one repository
+    compare equal."""
     url = (url or "").strip().rstrip("/")
     if url.endswith(".git"):
         url = url[:-4]
-    m = re.match(r"^([a-z]+://)([^/]+)(.*)$", url)
-    return (m.group(1) + m.group(2).lower() + m.group(3)) if m else url
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/]+)(.*)$", url)
+    return (m.group(1).lower() + m.group(2).lower() + m.group(3)) if m else url
 
 
 def is_default_repo(url: str) -> bool:

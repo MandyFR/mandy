@@ -4225,6 +4225,16 @@ class NewDefaultSourceTests(unittest.TestCase):
             self.assertEqual(launcher.source_url({"repo_url": old}), launcher.REPO_URL)
         self.assertFalse(launcher.is_old_default("https://codeberg.org/team/mandy"))
 
+    def test_a_scheme_in_any_case_names_the_same_repository(self):
+        # GCM and browsers hand back `HTTPS://`; a pasted one used to slip past the host's lower-casing.
+        for spelling in ("HTTPS://git.leonida.now/leonida/mandy", "Https://Git.Leonida.Now/leonida/mandy.git",
+                         "HTTPS://github.com/ProjectLeonida/mandy/", "https://CLEARFIELDSWIMMING.com/leonida/mandy"):
+            self.assertTrue(launcher.is_old_default(spelling) or launcher.plain_repo(spelling) == launcher.DEFAULT_REPO,
+                            spelling)
+            self.assertTrue(launcher.plain_repo(spelling).startswith("https://"), spelling)
+        self.assertTrue(launcher.is_default_repo("HTTPS://git.leonida.now/leonida/mandy"))
+        self.assertEqual(launcher.source_url({"repo_url": "HTTPS://git.leonida.now/leonida/mandy"}), launcher.REPO_URL)
+
     def _git(self, origin):
         calls = []
 
