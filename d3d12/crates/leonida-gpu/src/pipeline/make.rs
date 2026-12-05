@@ -63,6 +63,8 @@ pub(crate) struct Pending {
     /// LOCAL: how long draws have waited for it so far, counted once over
     /// the threads that waited for it together ([`wait_once`]).
     waits: Mutex<Waited>,
+    /// A [`wait_for_all`] on it reached its bound: later draws wait as without the switch.
+    gave_up: AtomicBool,
     /// LOCAL (fxceless a35c557393): the formats its state declares (zeros
     /// without a graphics state), and the same shaders and state for other
     /// formats bound at a draw ([`for_formats`]): a chain, one link per set.
@@ -267,6 +269,7 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waits: Mutex::new(Waited::new()),
+            gave_up: AtomicBool::new(false),
         }
     }
 
@@ -636,7 +639,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         let frame = crate::frame::current();
         // (The switch and the kind first: `compute_left` takes a global lock.)
-        if let Some(left) = (p.graphics.is_none() && compute_waits()).then(|| compute_left(frame)).flatten() {
+        if wait_all() && !p.gave_up.load(Ordering::Relaxed) {
+            wait_for_all(p, wait_all_most());
+            if p.made.get().is_none() {
+                // The bound was reached: the ordinary budgets, as without the switch.
+                wait(p, frame);
+            }
+        } else if let Some(left) = (p.graphics.is_none() && compute_waits()).then(|| compute_left(frame)).flatten() {
             wait_for_compute(p, frame, left);
         } else {
             wait(p, frame);
@@ -745,6 +754,74 @@ fn compute_spent(frame: u64, took: Duration) {
 fn wait_for_compute(p: &Arc<Pending>, frame: u64, left: Duration) {
     let took = until_made(p, left, &QUEUE);
     compute_spent(frame, took);
+}
+
+/// `LEONIDA_PIPELINE_WAIT_ALL=1` (off by default): a draw or dispatch whose host pipeline is not made waits for it
+/// as long as it takes, and is never dropped for want of it (the per-frame budgets, [`wait_budget`], the passes over
+/// the screen and `LEONIDA_PIPELINE_COMPUTE_WAIT` do not apply). Dropped passes that run once (hair, sky, light
+/// caches) stayed wrong for minutes in CNF-Larp's cold runs. The title's watchdog needs no feeding: the loader
+/// skips its call (`leonida_loader::hooks`, "watchdog: skip the call"). The wait is bounded all the same, by
+/// `LEONIDA_PIPELINE_WAIT_ALL_MAX_MS` (20000) for each pipeline: past it the pipeline is let go of by this switch
+/// (`gave_up`), the draw waits as without it, and a stuck worker never freezes the game. The wait holds no lock but
+/// the condition's own, released while sleeping, and the pipeline is moved forward in the queue ([`until_made`]);
+/// it is never built on the title's thread.
+///
+/// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:352 (`waits_for_all`), GPL-3.0-or-later; the bound,
+/// the counters and not feeding the watchdog (already disarmed by the loader) differ.
+fn wait_all() -> bool {
+    crate::asked!("LEONIDA_PIPELINE_WAIT_ALL")
+}
+
+fn wait_all_most() -> Duration {
+    static MOST: OnceLock<Duration> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let ms = std::env::var("LEONIDA_PIPELINE_WAIT_ALL_MAX_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20_000);
+        Duration::from_millis(ms)
+    })
+}
+
+/// Waits of [`wait_for_all`], the milliseconds they took, the longest one, and those that reached the bound.
+static ALL_WAITED: AtomicU64 = AtomicU64::new(0);
+static ALL_WAITED_MS: AtomicU64 = AtomicU64::new(0);
+static ALL_LONGEST_MS: AtomicU64 = AtomicU64::new(0);
+static ALL_CAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The counts of the waits for every pipeline: waits, total ms, longest ms, waits that fell back on the bound.
+fn wait_all_counts() -> (u64, u64, u64, u64) {
+    (
+        ALL_WAITED.load(Ordering::Relaxed),
+        ALL_WAITED_MS.load(Ordering::Relaxed),
+        ALL_LONGEST_MS.load(Ordering::Relaxed),
+        ALL_CAPPED.load(Ordering::Relaxed),
+    )
+}
+
+/// Waits up to `most` for `p` to be made; whether it is. If not, `p` is marked so that it is not waited for again
+/// this way, and the caller takes the ordinary path.
+fn wait_for_all(p: &Arc<Pending>, most: Duration) -> bool {
+    let took = until_made(p, most, &QUEUE);
+    let ms = took.as_millis() as u64;
+    let waited = ALL_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_ms = ALL_WAITED_MS.fetch_add(ms, Ordering::Relaxed) + ms;
+    let longest_ms = ALL_LONGEST_MS.fetch_max(ms, Ordering::Relaxed).max(ms);
+    let made = p.made.get().is_some();
+    if !made {
+        p.gave_up.store(true, Ordering::Relaxed);
+        let capped = ALL_CAPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(
+            waited,
+            total_ms,
+            longest_ms,
+            capped,
+            max_ms = most.as_millis() as u64,
+            shaders = ?p.shaders,
+            "a pipeline not made within LEONIDA_PIPELINE_WAIT_ALL_MAX_MS: draws wait as without LEONIDA_PIPELINE_WAIT_ALL for it"
+        );
+    } else if waited.is_power_of_two() || ms >= 1000 {
+        let capped = ALL_CAPPED.load(Ordering::Relaxed);
+        tracing::info!(waited, total_ms, longest_ms, capped, "draws waited for their host pipeline until it was made (LEONIDA_PIPELINE_WAIT_ALL)");
+    }
+    made
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -2338,6 +2415,10 @@ fn drained() {
         } else {
             tracing::info!(made, loaded, started_early, "host pipelines all made");
         }
+        if wait_all() {
+            let (waits, total_ms, longest_ms, capped) = wait_all_counts();
+            tracing::info!(waits, total_ms, longest_ms, capped, "waits for every pipeline (LEONIDA_PIPELINE_WAIT_ALL)");
+        }
     }
     super::library::save(false);
 }
@@ -3591,6 +3672,40 @@ mod tests {
         assert!(p.made.get().is_some());
         assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
         assert!(COMPUTE_WAITED.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn a_wait_for_all_ends_when_the_pipeline_is_made() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let before = ALL_WAITED.load(Ordering::Relaxed);
+        let maker = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                p.make();
+                notify_done();
+            })
+        };
+        assert!(wait_for_all(&p, Duration::from_secs(30)));
+        maker.join().unwrap();
+        assert!(!p.gave_up.load(Ordering::Relaxed));
+        assert!(ALL_WAITED.load(Ordering::Relaxed) > before);
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_wait_for_all_gives_up_at_its_bound_and_marks_the_pipeline() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let (before, capped) = (ALL_WAITED.load(Ordering::Relaxed), ALL_CAPPED.load(Ordering::Relaxed));
+        let began = Instant::now();
+        assert!(!wait_for_all(&p, Duration::from_millis(100)));
+        assert!(began.elapsed() >= Duration::from_millis(100));
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(p.made.get().is_none());
+        assert!(p.gave_up.load(Ordering::Relaxed), "later draws take the ordinary path");
+        assert!(ALL_WAITED.load(Ordering::Relaxed) > before);
+        assert!(ALL_CAPPED.load(Ordering::Relaxed) > capped);
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
     }
 
     #[test]
