@@ -99,6 +99,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_WARM_BY_CONTENT` | see the code |  |  |  | `leonida/warm.rs` | After Darner's marks by name (TrustNo1/Darner, GPL-3.0); here only the pipelines this translation has not made are named, so a start with nothing new names nothing. `LEONIDA_WARM_BY_CONTENT=0`: as before. |
 | `LEONIDA_WARM_DONE_ALL` | see the code |  |  |  | `leonida/warm.rs` | `LEONIDA_WARM_DONE_ALL=1`, as before; unset or `0` (the default): only those that have one are done. |
 | `LEONIDA_WARM_LIBRARY` | see the code |  |  | yes | `leonida/warm.rs` | Leonida: whether the precompile puts what it made into the pipeline library (`LEONIDA_WARM_LIBRARY`, on unless `0`). |
+| `LEONIDA_WARM_ROUNDS` | see the code |  |  |  | `leonida/warm.rs` | Most passes `LEONIDA_WARM_ROUNDS` may ask for. |
 | `LEONIDA_WARM_SECONDS` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_WARM_SECONDS=&lt;n&gt;`: stop taking new shaders after n seconds (what is done stays in the cache; the next warm-up goes on from there). |
 | `LEONIDA_WARM_START_RETRY` | see the code |  |  |  | `leonida/warm.rs` | `LEONIDA_WARM_START_RETRY=1` (off by default): a process that ends before it began a pipeline (no `at N` line) is not blamed on the first pipeline left: that one is not put in `warm-bad.txt` for good, and the process is... |
 | `LEONIDA_WATCH` | see the code |  |  |  | `leonida/run.rs` | `LEONIDA_WATCH=&lt;rva&gt;,...` (hex) logs the u32 at each title+rva whenever it changes, polled every 5 ms (an engine's state, say). |

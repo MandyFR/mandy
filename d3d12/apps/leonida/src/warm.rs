@@ -73,6 +73,45 @@ fn pause(tries: u32) -> Duration {
     Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
 }
 
+/// Most passes `LEONIDA_WARM_ROUNDS` may ask for.
+const ROUNDS_MOST: usize = 5;
+
+/// Passes of one precompile over the pipelines a pass left unanswered
+/// (`LEONIDA_WARM_ROUNDS=<n>`, 1 to 5; unset, `0`, `1` or anything else: one pass, as before). A
+/// process that ended before it answered for all of its pipelines (or never started) left them to
+/// the game; they go round again here, until each is answered (made, refused by the driver, or
+/// noted bad) or a pass answers none. Best with `LEONIDA_WARM_START_RETRY=1`.
+///
+/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `ROUNDS`; its discussion #3217:
+/// "I had to run the precompilation 2-3 times"), GPL-3.0.
+fn rounds_from(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |n| n.clamp(1, ROUNDS_MOST))
+}
+
+/// What follows a pass: [`next_round`].
+#[derive(Debug, PartialEq)]
+enum Round {
+    /// Every pipeline of the pass was answered.
+    Done,
+    /// The pass answered none of those left: another would do the same.
+    Stuck,
+    /// Some were not answered; `todo` holds them.
+    Again,
+}
+
+/// Leaves in `todo` the pipelines of the pass not in `answered`.
+fn next_round(todo: &mut Vec<usize>, answered: &HashSet<usize>) -> Round {
+    let before = todo.len();
+    todo.retain(|n| !answered.contains(n));
+    if todo.is_empty() {
+        Round::Done
+    } else if todo.len() == before {
+        Round::Stuck
+    } else {
+        Round::Again
+    }
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = leonida_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -172,86 +211,111 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
-    let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     let done_all = done_all();
-    std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
-            s.spawn(|| {
-                'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut rest = chunk;
-                    let mut failed_starts = 0;
-                    while !rest.is_empty() {
-                        let (made, ended, at) = child(rest, None, |n, ms, there| {
-                            if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
-                            }
-                            let mut state = lock(&state);
-                            state.0.push(ms);
-                            state.1 += usize::from(!there);
-                            let count = state.0.len();
-                            if count.is_multiple_of(1000) {
-                                say!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-                            }
-                            drop(state);
-                            if there || done_all {
-                                let mut out = lock(&done_out);
-                                let _ = writeln!(out, "{mark} {}", keys[n]);
-                                if there && let Some(name) = names.get(&n) {
-                                    let _ = writeln!(out, "{by_content} {name}");
+    // Rounds (`LEONIDA_WARM_ROUNDS`): the pipelines a pass left unanswered go round again.
+    let rounds = rounds_from(std::env::var("LEONIDA_WARM_ROUNDS").ok().as_deref());
+    let answered = Mutex::new(HashSet::<usize>::new());
+    let mut todo = all.clone();
+    for round in 1..=rounds {
+        let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..jobs.min(chunks.len()) {
+                s.spawn(|| {
+                    'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let mut rest = chunk;
+                        let mut failed_starts = 0;
+                        while !rest.is_empty() {
+                            let (made, ended, at) = child(rest, None, |n, ms, there| {
+                                if ms >= SLOW_MS {
+                                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
+                                lock(&answered).insert(n);
+                                let mut state = lock(&state);
+                                state.0.push(ms);
+                                state.1 += usize::from(!there);
+                                let count = state.0.len();
+                                if count.is_multiple_of(1000) {
+                                    say!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                }
+                                drop(state);
+                                if there || done_all {
+                                    let mut out = lock(&done_out);
+                                    let _ = writeln!(out, "{mark} {}", keys[n]);
+                                    if there && let Some(name) = names.get(&n) {
+                                        let _ = writeln!(out, "{by_content} {name}");
+                                    }
+                                }
+                            });
+                            rest = &rest[made.min(rest.len())..];
+                            if start_retry_on() {
+                                match after(rest, ended.is_some(), at) {
+                                    After::Done => break,
+                                    After::Blame(i) => {
+                                        let n = rest[i];
+                                        let why = ended.unwrap_or_default();
+                                        say!("pipeline {n} {}: {why}", keys[n]);
+                                        let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                        lock(&answered).insert(n);
+                                        lock(&state).2 += 1;
+                                        rest = &rest[i + 1..];
+                                        failed_starts = 0;
+                                    }
+                                    After::Again => {
+                                        failed_starts = failed_in_a_row(failed_starts, made);
+                                        if failed_starts == 0 {
+                                            continue;
+                                        }
+                                        let why = ended.unwrap_or_default();
+                                        if failed_starts >= STARTS {
+                                            say!("a process to make pipelines ended {STARTS} times before it began one ({why}): this worker stops");
+                                            break 'chunks;
+                                        }
+                                        let delay = pause(failed_starts);
+                                        say!("a process to make pipelines ended before it began one ({why}); again in {} s", delay.as_secs());
+                                        std::thread::sleep(delay);
+                                    }
+                                }
+                                continue;
                             }
-                        });
-                        rest = &rest[made.min(rest.len())..];
-                        if start_retry_on() {
-                            match after(rest, ended.is_some(), at) {
-                                After::Done => break,
-                                After::Blame(i) => {
-                                    let n = rest[i];
-                                    let why = ended.unwrap_or_default();
+                            match (ended, rest.split_first()) {
+                                (Some(why), Some((&n, after))) => {
+                                    // The one it was at.
                                     say!("pipeline {n} {}: {why}", keys[n]);
                                     let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                    lock(&answered).insert(n);
                                     lock(&state).2 += 1;
-                                    rest = &rest[i + 1..];
-                                    failed_starts = 0;
+                                    rest = after;
                                 }
-                                After::Again => {
-                                    failed_starts = failed_in_a_row(failed_starts, made);
-                                    if failed_starts == 0 {
-                                        continue;
-                                    }
-                                    let why = ended.unwrap_or_default();
-                                    if failed_starts >= STARTS {
-                                        say!("a process to make pipelines ended {STARTS} times before it began one ({why}): this worker stops");
-                                        break 'chunks;
-                                    }
-                                    let delay = pause(failed_starts);
-                                    say!("a process to make pipelines ended before it began one ({why}); again in {} s", delay.as_secs());
-                                    std::thread::sleep(delay);
-                                }
+                                _ => break,
                             }
-                            continue;
-                        }
-                        match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
-                                // The one it was at.
-                                say!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
-                                lock(&state).2 += 1;
-                                rest = after;
-                            }
-                            _ => break,
                         }
                     }
-                }
-            });
+                });
+            }
+        });
+        if round == rounds {
+            break;
         }
-    });
+        let before = todo.len();
+        match next_round(&mut todo, &lock(&answered)) {
+            Round::Done => break,
+            Round::Stuck => {
+                say!("{before} pipelines were not made (their processes ended early); the next precompile tries them again");
+                break;
+            }
+            Round::Again => say!(
+                "{} pipelines were not made (their processes ended early); making them again, round {} of {rounds}",
+                todo.len(),
+                round + 1
+            ),
+        }
+    }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -884,6 +948,30 @@ cccc k3
         assert!(!into_library(true, false, false, true, true));
         // Neither made nor kept: nothing to store.
         assert!(!into_library(false, false, true, false, true));
+    }
+
+    #[test]
+    fn rounds_are_one_unless_asked_and_at_most_five() {
+        assert_eq!(rounds_from(None), 1);
+        assert_eq!(rounds_from(Some("")), 1);
+        assert_eq!(rounds_from(Some("0")), 1);
+        assert_eq!(rounds_from(Some("many")), 1);
+        assert_eq!(rounds_from(Some(" 3 ")), 3);
+        assert_eq!(rounds_from(Some("99")), 5);
+    }
+
+    #[test]
+    fn a_round_keeps_what_was_not_answered() {
+        let answered: HashSet<usize> = [1, 3].into_iter().collect();
+        let mut todo = vec![1, 2, 3, 4];
+        assert_eq!(next_round(&mut todo, &answered), Round::Again);
+        assert_eq!(todo, [2, 4]);
+        // Nothing of what is left was answered: another pass would do the same.
+        assert_eq!(next_round(&mut todo, &answered), Round::Stuck);
+        assert_eq!(todo, [2, 4]);
+        let all: HashSet<usize> = [2, 4].into_iter().collect();
+        assert_eq!(next_round(&mut todo, &all), Round::Done);
+        assert!(todo.is_empty());
     }
 
     #[test]
