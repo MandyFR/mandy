@@ -24,7 +24,7 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,11 @@ pub(crate) struct Pending {
     /// from the siblings' list ([`Queue::siblings`]).
     sibling: AtomicBool,
     was_sibling: AtomicBool,
+    /// The worker thread making it now (its Windows thread id, and `1 << 32`
+    /// for a worker of passes over the screen alone; 0: none), and how many
+    /// draws are waiting for it this moment ([`boost`]).
+    maker: AtomicU64,
+    waiters: AtomicU32,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -239,6 +244,8 @@ impl Pending {
             family,
             sibling: AtomicBool::new(false),
             was_sibling: AtomicBool::new(false),
+            maker: AtomicU64::new(0),
+            waiters: AtomicU32::new(0),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -1218,6 +1225,11 @@ fn until_made(p: &Pending, left: Duration, queue: &Mutex<Queue>) -> Duration {
     if await_first() {
         promote_in(queue, p);
     }
+    // The worker making it runs at the title's priority meanwhile ([`boost`]).
+    let boosted = boosting();
+    if boosted && p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -1228,7 +1240,78 @@ fn until_made(p: &Pending, left: Duration, queue: &Mutex<Queue>) -> Duration {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    if boosted && p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        boost(p, false);
+    }
     started.elapsed()
+}
+
+/// Workers raised to the title's priority for a waiting draw, since the start.
+static BOOSTED: AtomicU64 = AtomicU64::new(0);
+
+/// `LEONIDA_PIPELINE_BOOST=1` (off by default): the worker making a pipeline
+/// a draw waits for runs at the title's own priority while the draw waits.
+/// Workers run at the lowest priority (`LEONIDA_PIPELINE_LOWEST`), below every
+/// title thread: at world entry the title keeps every core busy, and a
+/// recording thread waiting for a pipeline (up to `LEONIDA_PIPELINE_WAIT_MS`
+/// of its frame) can stall behind a starved worker for what a library load
+/// does in milliseconds. The waiting thread does nothing meanwhile, so the
+/// worker takes its share; the priority goes back when the wait ends, or at
+/// the worker's next pipeline.
+fn boosting() -> bool {
+    crate::asked!("LEONIDA_PIPELINE_BOOST")
+}
+
+/// A worker's own priority between boosts.
+fn base_priority(screens_only: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
+    let lowest = !screens_only && std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+    if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
+}
+
+/// Sets the priority of the worker making `p`, if one is, when [`boosting`]:
+/// the title's own (`up`) or the worker's base again.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
+/// crates/darner-gpu/src/pipeline/make.rs: `boost`), GPL-3.0-or-later.
+fn boost(p: &Pending, up: bool) {
+    if boosting() {
+        set_maker_priority(p, up);
+    }
+}
+
+fn set_maker_priority(p: &Pending, up: bool) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
+    };
+    let maker = p.maker.load(Ordering::SeqCst);
+    if maker == 0 {
+        return;
+    }
+    let (id, screens_only) = (maker as u32, maker >> 32 != 0);
+    // SAFETY: a thread of this process by id; the handle is closed here. A
+    // worker that moved on meanwhile takes its base again at its next
+    // pipeline.
+    unsafe {
+        // The full right: Wine refuses a priority change through a handle
+        // with only the limited one, which Windows accepts.
+        let thread = OpenThread(THREAD_SET_INFORMATION, 0, id);
+        if thread.is_null() {
+            return;
+        }
+        let priority = if up { THREAD_PRIORITY_NORMAL } else { base_priority(screens_only) };
+        if SetThreadPriority(thread, priority) != 0 && up {
+            let raised = BOOSTED.fetch_add(1, Ordering::Relaxed) + 1;
+            if raised.is_power_of_two() {
+                tracing::info!(
+                    raised,
+                    "workers raised to the title's priority for a draw waiting on their pipeline (LEONIDA_PIPELINE_BOOST)"
+                );
+            }
+        }
+        CloseHandle(thread);
+    }
 }
 
 /// Whether a pipeline a frame waits for goes before the others asked for
@@ -1553,14 +1636,35 @@ fn spawn_worker(slot: usize, screens_only: bool) -> bool {
                 let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
+            // The thread's id for [`Pending::maker`], and its own priority between boosts.
+            let me = {
+                use windows::Win32::System::Threading::GetCurrentThreadId;
+                // SAFETY: a plain call.
+                u64::from(unsafe { GetCurrentThreadId() }) | (u64::from(screens_only) << 32)
+            };
             loop {
                 let p = next(screens_only);
+                if boosting() {
+                    // Set at every pipeline: a waiting draw may have raised this thread during the last one.
+                    p.maker.store(me, Ordering::SeqCst);
+                    let waited = p.waiters.load(Ordering::SeqCst) > 0;
+                    if waited {
+                        BOOSTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let priority = if waited { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
+                        let _ = SetThreadPriority(GetCurrentThread(), priority);
+                    }
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `worker_lost` does what follows for it.)
                     let _compile = guard::Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
+                p.maker.store(0, Ordering::SeqCst);
                 let (slow, sibling) = (p.was_slow.load(Ordering::Relaxed), p.was_sibling.swap(false, Ordering::Relaxed));
                 if slow || sibling {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2690,5 +2794,43 @@ mod tests {
         assert_eq!(siblings_most_from(Some("x")), 0);
         assert_eq!(siblings_most_from(Some(" 8 ")), 8);
         assert_eq!(siblings_most_from(Some("500")), 64);
+    }
+
+    /// A draw waiting for a pipeline raises the worker making it to normal
+    /// priority, and the end of the wait lowers it again.
+    #[test]
+    fn a_waiting_draw_raises_the_worker_making_its_pipeline() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let (to_test, from_worker) = std::sync::mpsc::channel::<i32>();
+        let (to_worker, from_test) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: plain calls on this thread.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                to_test.send(GetCurrentThreadId() as i32).unwrap();
+                for () in from_test {
+                    to_test.send(GetThreadPriority(GetCurrentThread())).unwrap();
+                }
+            }
+        });
+        let id = from_worker.recv().unwrap() as u32;
+        let ask = || {
+            to_worker.send(()).unwrap();
+            from_worker.recv().unwrap()
+        };
+        // No worker making it: nothing changes.
+        set_maker_priority(&p, true);
+        assert_eq!(ask(), THREAD_PRIORITY_LOWEST);
+        p.maker.store(u64::from(id), Ordering::SeqCst);
+        set_maker_priority(&p, true);
+        assert_eq!(ask(), THREAD_PRIORITY_NORMAL, "raised while a draw waits");
+        set_maker_priority(&p, false);
+        assert_eq!(ask(), base_priority(false), "its own again after the wait");
+        drop(to_worker);
+        worker.join().unwrap();
     }
 }
