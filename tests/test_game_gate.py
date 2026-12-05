@@ -860,19 +860,95 @@ class ArchiveTests(unittest.TestCase):
             names = ("frame-samples.csv", "presents.csv", "memory.csv")
             self.assertCountEqual(archive.namelist(), (*names, "SHA256SUMS"))
             self.assertTrue(all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist()))
-            checksums = []
+            checksums = {}
             for name in sorted(names):
                 payload = archive.read(name)
-                checksums.append(f"{hashlib.sha256(payload).hexdigest()}  {name}\n")
+                checksums[name] = hashlib.sha256(payload).hexdigest()
                 self.assertNotIn(b"synthetic-private", payload)
                 self.assertGreater(len(payload.splitlines()), 1)
-            self.assertEqual(archive.read("SHA256SUMS").decode("ascii"), "".join(checksums))
+            expected = "".join(f"{digest}  {name}\n" for name, digest in checksums.items())
+            self.assertEqual(archive.read("SHA256SUMS").decode("ascii"), expected)
             self.assertEqual(archive.read("presents.csv").splitlines()[:2], [b"t_s", b"1.0"])
             self.assertIn(b"2.0,1000,500,15000,3000,8000,2000,500,0,0", archive.read("memory.csv"))
+        game_gate.verify_run_archive(self.folder / "run.zip", checksums)
         first_zip = (self.folder / "run.zip").read_bytes()
         second = subprocess.run(cmd + ["--archive"], capture_output=True, text=True)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual((self.folder / "run.zip").read_bytes(), first_zip)
+
+    def test_summary_cli_archives_and_hashes_parsed_walls(self):
+        f = passing()
+        folder = Path(f.dir)
+        self.addCleanup(shutil.rmtree, folder)
+        f.walls(129, 130, idle=10.0, busy=75, behind=1.0)
+        f.walls(130, 131, idle=2.0, busy=90, behind=1.0, stood=0.4, worked=37.0, at_presents=11.0)
+        f.walls(131, 132, idle=10.0, busy=80, behind=5.0)
+        f.summarize()
+        cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "game_gate.py"), "summary", f.dir]
+        plain = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        summary = (folder / "summary.json").read_bytes()
+        archived = subprocess.run(cmd + ["--archive"], capture_output=True, text=True)
+        self.assertEqual(archived.returncode, 0, archived.stderr)
+        self.assertEqual((folder / "summary.json").read_bytes(), summary)
+        walls = json.loads(summary)["walls"]
+        self.assertEqual((walls["series"], walls["lines"], walls["seconds"]),
+                         ("walls.csv", 2, {"card": 1, "submit": 1, "title": 0}))
+        loose = folder / "walls.csv"
+        path = folder / "run.zip"
+        with zipfile.ZipFile(path) as archive:
+            self.assertCountEqual(archive.namelist(),
+                                  ("frame-samples.csv", "presents.csv", "memory.csv", "walls.csv", "SHA256SUMS"))
+            payload = archive.read("walls.csv")
+            self.assertEqual(payload, loose.read_bytes())
+            self.assertEqual(payload.splitlines()[1:], [
+                b"129.002,10.0,75,1.0,9.0,0.0,,,title",
+                b"130.002,2.0,90,1.0,1.0,0.4,37.0,11.0,card",
+                b"131.002,10.0,80,5.0,5.0,0.0,,,submit",
+            ])
+            self.assertIn(f"{hashlib.sha256(payload).hexdigest()}  walls.csv\n".encode(), archive.read("SHA256SUMS"))
+        first = path.read_bytes()
+        loose.write_bytes(b"synthetic-private-old-sidecar")
+        game_gate.write_run_archive(game_gate.Run(f.dir), folder)
+        self.assertEqual(path.read_bytes(), first)
+
+    def test_empty_capture_omits_walls_and_removes_a_stale_sidecar(self):
+        self.fake.log.clear()
+        self.fake.events.clear()
+        self.fake.summarize()
+        loose = self.folder / "walls.csv"
+        loose.write_bytes(b"synthetic-private-old-sidecar")
+        cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "game_gate.py"),
+               "summary", self.fake.dir, "--archive"]
+        empty = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(empty.returncode, 2, empty.stderr)
+        self.assertFalse(loose.exists())
+        summary = json.loads((self.folder / "summary.json").read_bytes())
+        self.assertEqual((summary["walls"]["series"], summary["walls"]["lines"]), (None, 0))
+        with zipfile.ZipFile(self.folder / "run.zip") as archive:
+            names = ("frame-samples.csv", "presents.csv", "memory.csv")
+            self.assertCountEqual(archive.namelist(), (*names, "SHA256SUMS"))
+            for name in names:
+                self.assertEqual(len(archive.read(name).splitlines()), 1)
+
+    def test_modified_walls_is_rejected_by_the_archive_checksum(self):
+        self.fake.walls(1, 2, idle=10.0, busy=75, behind=9.0)
+        self.fake.summarize()
+        path = self.folder / "run.zip"
+        game_gate.write_run_archive(game_gate.Run(self.fake.dir), self.folder)
+        with zipfile.ZipFile(path) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        checksums = {name: hashlib.sha256(payload).hexdigest()
+                     for name, payload in entries.items() if name != "SHA256SUMS"}
+        valid = entries["walls.csv"]
+        entries["walls.csv"] = valid.replace(b",75,", b",74,", 1)
+        self.assertNotEqual(entries["walls.csv"], valid)
+        damaged = self.folder / "damaged.zip"
+        with zipfile.ZipFile(damaged, "w") as archive:
+            for name, payload in entries.items():
+                archive.writestr(name, payload)
+        with self.assertRaisesRegex(ValueError, "checksum differs for walls.csv"):
+            game_gate.verify_run_archive(damaged, checksums)
 
     def test_summary_survives_archive_publish_error(self):
         (self.folder / "run.zip").mkdir()

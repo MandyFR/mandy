@@ -58,8 +58,9 @@ The run folder (under `-RunRoot`, by default `<Data>\gate-runs`, refused inside 
 Run `python -I tools/game_gate.py summary <run dir> --archive` to write a verified `run.zip` beside the local
 `summary.json`. The archive contains `frame-samples.csv` (time, FPS, draws, drops and pipelines being made),
 `presents.csv` (one time per present), `memory.csv` (the sidecar's columns, with a header even when empty) and
-`SHA256SUMS`. CSV times are relative to the run start. The ZIP entries are built from parsed numbers and fixed
-column names.
+`SHA256SUMS`. Runs with card clock lines also include `walls.csv` and its SHA-256 in the manifest. CSV times are
+relative to the run start. The ZIP entries are built from parsed numbers, fixed column names and the wall labels
+`card`, `submit` and `title`.
 
 The tool stages the ZIP in the run folder, reads the entries back to verify their SHA-256 checksums, and replaces
 `run.zip` only after successful verification. An archive error returns code 2 and keeps the written summary and
