@@ -895,7 +895,7 @@ fn cancel_bulk() -> u64 {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let mut cancelled = 0;
     let q = &mut *queue;
-    for list in [&mut q.early, &mut q.slow] {
+    for list in [&mut q.early, &mut q.slow, &mut q.screen] {
         list.retain(|p| {
             if p.bulk.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == EARLY {
                 p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -910,6 +910,21 @@ fn cancel_bulk() -> u64 {
     drop(queue);
     let _ = WAITING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(cancelled)));
     cancelled
+}
+
+/// Runs `write` on a thread of its own (`leonida-library-save`) and waits for it until `until` at most. A write that
+/// is not done by then goes on in the background (or never ends: a worker the driver's compiler parked can hold the
+/// library's lock for good), and the title is not held for it. Whether it ended in time.
+fn write_within(write: fn(), until: Instant) -> bool {
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().name("leonida-library-save".into()).spawn(move || {
+        write();
+        let _ = done.send(());
+    });
+    if spawned.is_err() {
+        return false;
+    }
+    ended.recv_timeout(until.saturating_duration_since(Instant::now())).is_ok()
 }
 
 /// The precompilation of the whole book, on the thread of the prefetch. `armed`: when the hold began (the bound
@@ -973,8 +988,9 @@ fn precompile(dir: &std::path::Path, armed: Instant, hold: &Hold) {
     // load for its length, as `library::save` says); past the bound the end of the run writes the library.
     let cancelled = if stopped { cancel_bulk() } else { 0 };
     if !stopped {
-        super::library::save(true);
+        write_within(super::library::save_now, until);
     }
+    // Whatever came of the write.
     hold.give_input();
     let (let_go, kept, private_mb) = kept_counts();
     tracing::info!(
@@ -3142,6 +3158,19 @@ mod tests {
         let mut queue = QUEUE.lock().unwrap();
         assert!(!queue.early.iter().any(|p| Arc::ptr_eq(p, &waiting)));
         queue.requested.retain(|p| !Arc::ptr_eq(p, &asked));
+    }
+
+    /// A library write that does not end leaves the title its input at the bound.
+    #[test]
+    fn a_write_that_does_not_end_does_not_keep_the_title_held() {
+        fn blocked() {
+            std::thread::sleep(ms(5000));
+        }
+        let began = Instant::now();
+        assert!(!write_within(blocked, began + ms(100)));
+        assert!(began.elapsed() < ms(2000), "the wait is the bound's, not the write's");
+        fn quick() {}
+        assert!(write_within(quick, Instant::now() + ms(5000)));
     }
 
     #[test]

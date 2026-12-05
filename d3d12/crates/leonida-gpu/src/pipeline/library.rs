@@ -733,6 +733,11 @@ fn in_play_most() -> u64 {
 /// added, or the library is left to the end of the run), 1 the library was written, 2 a write failed.
 pub(crate) static SAVE_OUTCOME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// [`save`] now, whatever the time since the last.
+pub(crate) fn save_now() {
+    save(true);
+}
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
