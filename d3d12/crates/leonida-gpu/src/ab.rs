@@ -144,19 +144,27 @@ pub(crate) fn load<const N: usize>(total: &[AtomicU64; N]) -> [u64; N] {
 }
 
 /// The frame lines' counters a phase reports, in the order of [`names`]: asking about title memory
-/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`) and the
-/// submitting thread's preparing (`crate::host::split_totals`).
+/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`), the
+/// submitting thread's preparing (`crate::host::split_totals`) and the texture passes skipped or
+/// cut short (`crate::draw::texture_cut_totals`).
 fn snapshot() -> Vec<u64> {
     let mut all = Vec::new();
     all.extend(crate::watch::ask_totals());
     all.extend(crate::watch::fault_totals());
     all.extend(crate::host::split_totals());
+    all.extend(crate::draw::texture_cut_totals());
     all
 }
 
 /// Their names: those ending in `_ns` are nanoseconds.
 fn names() -> Vec<&'static str> {
-    crate::watch::ASK_NAMES.iter().chain(&crate::watch::FAULT_NAMES).chain(&crate::host::SPLIT_NAMES).copied().collect()
+    crate::watch::ASK_NAMES
+        .iter()
+        .chain(&crate::watch::FAULT_NAMES)
+        .chain(&crate::host::SPLIT_NAMES)
+        .chain(&crate::draw::TEXTURE_CUT_NAMES)
+        .copied()
+        .collect()
 }
 
 /// A phase's counters line: each counter that moved between the snapshots `from` and `to`, per

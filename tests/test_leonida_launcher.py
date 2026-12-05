@@ -29,15 +29,23 @@ import leonida_launcher as launcher  # noqa: E402
 # throw-away APPDATA, LOCALAPPDATA and XDG_CONFIG_HOME.
 _HOME = tempfile.mkdtemp(prefix="leonida-test-home-")
 _SAVED_ENV = {}
+# Windows' shell folder API ignores APPDATA, so a test that opens the real window could still write the
+# "Mandy" shortcut to the desktop of whoever ran the suite. Point the module's default desktop at the
+# throw-away home; the shortcut tests that need a desktop already pass their own temporary one.
+_DESKTOP = os.path.join(_HOME, "Desktop")
+_SAVED_DESKTOP_DIR = launcher.deps.desktop_dir
 
 
 def setUpModule():
     for name in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"):
         _SAVED_ENV[name] = os.environ.get(name)
         os.environ[name] = os.path.join(_HOME, name)
+    os.makedirs(_DESKTOP, exist_ok=True)
+    launcher.deps.desktop_dir = lambda: _DESKTOP
 
 
 def tearDownModule():
+    launcher.deps.desktop_dir = _SAVED_DESKTOP_DIR
     for name, value in _SAVED_ENV.items():
         if value is None:
             os.environ.pop(name, None)
@@ -3426,6 +3434,15 @@ class GitForUpdateTests(unittest.TestCase):
 class DesktopShortcutTests(unittest.TestCase):
     """From source (Launcher.bat), the "Mandy" desktop shortcut: offered once, never over an existing one, never in
     the installed app (Mandy Setup made its own), and Tools can make it later."""
+
+    def test_the_default_desktop_is_temporary(self):
+        self.assertEqual(launcher.deps.desktop_dir(), _DESKTOP)
+
+    def test_the_default_shortcut_uses_the_temporary_desktop(self):
+        made = []
+        lnk = launcher.make_desktop_shortcut(create=lambda *a: made.append(a), icon=lambda _r: "I.ico")
+        self.assertEqual(lnk, os.path.join(_DESKTOP, "Mandy.lnk"))
+        self.assertEqual(made[0][0], lnk)
 
     def test_offered_once_from_source_only(self):
         settings = launcher.normalise({})

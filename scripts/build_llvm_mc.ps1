@@ -6,6 +6,10 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\build_llvm_mc.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\build_llvm_mc.ps1 -Dest D:\tools\llvm-mc -NoEnv
+#   powershell -ExecutionPolicy Bypass -File scripts\build_llvm_mc.ps1 -BuildJobs 4
+#
+# -BuildJobs caps the compile's -j; 0 (the default) uses half the logical processors. Use it when the
+# LLVM build's memory use is too much for the machine.
 #
 # -Version defaults to 23.1.5, the release the shader corpus was measured with. LLVM 21.1.8's gfx1013 decoder
 # cannot decode 840 of the 2,684 pipeline-library compute programs: their listings carry 79,490 undecodable words and
@@ -21,7 +25,8 @@ param(
     [string]$Dest = (Join-Path $env:USERPROFILE ".leonida\llvm-mc"),
     [string]$Temp = (Join-Path $env:TEMP "leonida-llvm-mc"),
     [switch]$NoEnv,   # don't set LLVM_MC for the current user
-    [switch]$Keep     # keep the sources and build folder (faster rebuilds)
+    [switch]$Keep,    # keep the sources and build folder (faster rebuilds)
+    [ValidateRange(0, 2147483647)][int]$BuildJobs = 0  # 0: half the logical processors
 )
 $ErrorActionPreference = "Stop"
 
@@ -57,7 +62,12 @@ $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.
 if (-not $vs) { throw "Visual Studio with the C++ x64 tools wasn't found." }
 $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) { throw "Visual Studio vcvars64.bat wasn't found at '$vcvars'." }
-$jobs = [Math]::Max(1, [int]([Environment]::ProcessorCount / 2))
+function Get-BuildJobs([int]$Requested) {
+    if ($Requested -lt 0) { throw "-BuildJobs must be 0 or positive." }
+    if ($Requested -gt 0) { return $Requested }
+    return [Math]::Max(1, [int]([Environment]::ProcessorCount / 2))
+}
+$jobs = Get-BuildJobs -Requested $BuildJobs
 
 $cmakeDir = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake"
 $cmake = Join-Path $cmakeDir "CMake\bin\cmake.exe"
