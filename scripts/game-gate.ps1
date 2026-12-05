@@ -15,6 +15,10 @@
 # saved) when -WorldSeconds were spent in the world, when a STOP file appears in the run folder, or after
 # -MaxMinutes; it kills the game only if it has not ended 60 s later. Exit code: 0 PASS, 1 FAIL, 2 ERROR.
 # Options: -WorldSeconds (300), -MaxMinutes (45), -More 'LEONIDA_X=1;LEONIDA_Y=2', -PlayArgs '-SeriesS -NoFrameGen'.
+# -Build diag|release: which build runs, d3d12\target\diag (the default) or d3d12\target\release, passed to the play
+# script as its -Build; run.json and the summary name that exe (`build`, `exe`, its hash and built-with.txt). The gate
+# builds neither: a release build is made first, by hand. A release build writes no memory lines (they are
+# diagnostics), so its run has no memory stop and no memory peaks.
 # Memory stop (from the runtime's memory lines, every 5 s, builds with diagnostics): the run is stopped the same
 # clean way, with the reason `memory`, when the game's private bytes pass -StopPrivateMB (the lower of 90 % of this
 # PC's commit limit and 1.25 x its memory), when the PC has less than -StopCommitLeftMB left to commit for 20 s
@@ -32,6 +36,7 @@ param(
     [int]$MaxMinutes = 45,
     [string]$More = '',
     [string]$PlayArgs = '',
+    [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [string]$Python = '',
     [int]$StopPrivateMB = -1,
     [int]$StopCommitLeftMB = -1,
@@ -41,7 +46,9 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $tool = Join-Path $repo 'tools\game_gate.py'
 $play = Join-Path $repo 'scripts\play-d3d12.ps1'
-$exe = Join-Path $repo 'd3d12\target\diag\leonida.exe'
+# The exe this run starts, by the play script's -Build, which the launch line below passes on.
+$exeName = "d3d12\target\$Build\leonida.exe"
+$exe = Join-Path $repo $exeName
 $menuFile = Join-Path $repo 'd3d12\leonida-settings.txt'
 if (-not $Python) { $Python = (Get-Command python -ErrorAction Stop).Source }
 
@@ -63,7 +70,10 @@ New-Item -ItemType Directory -Force $RunRoot | Out-Null
 $RunRoot = (Resolve-Path $RunRoot).Path
 # A run writes gigabytes of logs and a copy of the saves: never into a checkout.
 if (($RunRoot + '\').StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "-RunRoot is inside the checkout: $RunRoot" }
-if (-not (Test-Path $exe)) { throw "no ${exe}: build it first (d3d12\scripts\build-nvidia.ps1), the play script would build it inside the run" }
+if (-not (Test-Path $exe)) {
+    if ($Build -eq 'release') { throw "no ${exe}: build it first (in d3d12: cargo build --release --locked -p leonida --features mimalloc); neither the gate nor the play script builds a release" }
+    throw "no ${exe}: build it first (d3d12\scripts\build-nvidia.ps1), the play script would build it inside the run"
+}
 # The play script also makes a build noted as made without DLSS again once NVIDIA's SDK is there, whatever the start's
 # switches ask for (d3d12\scripts\play-nvidia.ps1; not with -NoDlss, and not without cargo): that build too would be
 # made inside the run, after the exe's hash and what it was built with were written down below.
@@ -80,9 +90,22 @@ function Test-NoDlssBound([string]$PlayScript, [string]$Arguments) {
         [bool]@(& ([scriptblock]::Create("& `$args[0] -Game x -Data x -More @{} $Arguments")) $probe)[0]
     } catch { "$_" }
 }
-$builtWith = Join-Path $repo 'd3d12\target\diag\built-with.txt'
+# Whether -PlayArgs name the play script's -Build too: the launch line passes the gate's own, and a second one would
+# not bind (asked of PowerShell the same way as -NoDlss above).
+function Test-BuildBound([string]$PlayScript, [string]$Arguments) {
+    try {
+        $params = [System.Management.Automation.Language.Parser]::ParseFile($PlayScript, [ref]$null, [ref]$null).ParamBlock.Extent.Text
+        $probe = [scriptblock]::Create("$params`n`$PSBoundParameters.ContainsKey('Build')")
+        [bool]@(& ([scriptblock]::Create("& `$args[0] -Game x -Data x -More @{} $Arguments")) $probe)[0]
+    } catch { "$_" }
+}
+if ($PlayArgs -and (Test-BuildBound $play $PlayArgs) -eq $true) {
+    throw "-PlayArgs name -Build: give it to the gate (-Build $Build here), which hashes the exe it starts and passes -Build on"
+}
+$builtWith = Join-Path $repo "d3d12\target\$Build\built-with.txt"
 $dlssSdk = Join-Path $repo 'd3d12\nvidia-sdk\DLSS\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'
-if ((Test-Path $builtWith) -and (Get-Content $builtWith -Raw) -notmatch 'dlss' -and (Test-Path $dlssSdk) -and
+# Only the diag build is made again so (play-nvidia.ps1's $stale): a release build is started as it is.
+if ($Build -eq 'diag' -and (Test-Path $builtWith) -and (Get-Content $builtWith -Raw) -notmatch 'dlss' -and (Test-Path $dlssSdk) -and
     (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $noDlss = Test-NoDlssBound $play $PlayArgs
     if ($noDlss -ne $true) {
@@ -106,7 +129,7 @@ if ($Verb -eq 'start') {
     $line = @(& $quote $pwsh; '-NoProfile'; '-ExecutionPolicy'; 'Bypass'; '-File'; & $quote $PSCommandPath; 'run'
         '-Game'; & $quote $Game; '-Data'; & $quote $Data; '-DataTemplate'; & $quote $DataTemplate; '-Name'; & $quote $Name
         '-RunRoot'; & $quote $RunRoot; '-RunDir'; & $quote $RunDir; '-WorldSeconds'; $WorldSeconds; '-MaxMinutes'; $MaxMinutes
-        '-More'; & $quote $More; '-PlayArgs'; & $quote $PlayArgs; '-Python'; & $quote $Python
+        '-More'; & $quote $More; '-PlayArgs'; & $quote $PlayArgs; '-Build'; $Build; '-Python'; & $quote $Python
         '-StopPrivateMB'; $StopPrivateMB; '-StopCommitLeftMB'; $StopCommitLeftMB; '-StopOverBudgetSeconds'; $StopOverBudgetSeconds) -join ' '
     # Created by Windows, not as a child of this shell: an agent's or a console's end does not end the run.
     $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
@@ -151,7 +174,7 @@ Set-Location $(ConvertTo-Quoted $repo)
 `$settings = @{
 $moreText
 }
-& $(ConvertTo-Quoted $play) -Game $(ConvertTo-Quoted $Game) -Data $(ConvertTo-Quoted $Data) -More `$settings $PlayArgs @args
+& $(ConvertTo-Quoted $play) -Game $(ConvertTo-Quoted $Game) -Data $(ConvertTo-Quoted $Data) -More `$settings -Build $Build $PlayArgs @args
 exit `$LASTEXITCODE
 "@
 # UTF-8 with its mark: pwsh runs launch.ps1, and Windows PowerShell's Set-Content would write the code page, which has
@@ -173,6 +196,8 @@ $gpu = Get-CimInstance Win32_VideoController | Sort-Object { [uint64]$_.AdapterR
     commit           = (git -C $repo rev-parse --short HEAD)
     dirty            = [bool](git -C $repo status --porcelain --untracked-files=no)
     untracked        = @(git -C $repo status --porcelain --untracked-files=normal | Where-Object { $_.StartsWith('??') }).Count
+    build            = $Build
+    exe              = $exeName
     exe_sha16        = (Get-FileHash $exe -Algorithm SHA256).Hash.Substring(0, 16).ToLower()
     built_with       = if (Test-Path $builtWith) { (Get-Content $builtWith -Raw).Trim() } else { $null }
     gpu              = $gpu.Name

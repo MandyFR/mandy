@@ -42,6 +42,8 @@
 #                The first full warm-up can take an hour or more and use gigabytes of driver cache.
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Leonida\logs
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
+# -Build         diag (the default: d3d12\target\diag, the build measurements are of) or release (d3d12\target\release,
+#                made by hand first: cargo build --release --locked -p leonida --features mimalloc; never built here)
 # -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
 #                caps (docs/prompt_glyphs.md; both prompt movies are built before the start when missing)
 #
@@ -78,6 +80,7 @@ param(
     [switch]$Log,
     [switch]$DryRun,
     [string]$PcGlyphs = '',
+    [ValidateSet('diag', 'release')][string]$Build = 'diag',
     # Launcher.bat: the switches of this start whose value changed since its last PLAY, comma-separated (`none`).
     # Only those count as typed for the F1 menu: the launcher passes every option at every start.
     [string]$Chosen,
@@ -91,10 +94,12 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $repo "d3d12"
-$exe = Join-Path $runtime "target\diag\leonida.exe"
+$exe = Join-Path $runtime "target\$Build\leonida.exe"
 $title = Join-Path $Game "game_scarlett_master.exe"
 if (-not (Test-Path $title)) { throw "missing: $title" }
-if (-not $DryRun -and ($Rebuild -or -not (Test-Path $exe))) {
+# build-nvidia.ps1 makes the diag build only; a release start runs the release build that is there.
+if ($Build -ne 'diag' -and $Rebuild) { throw "-Rebuild makes the diag build: build the release by hand (in d3d12: cargo build --release --locked -p leonida --features mimalloc)" }
+if (-not $DryRun -and $Build -eq 'diag' -and ($Rebuild -or -not (Test-Path $exe))) {
     & (Join-Path $runtime "scripts\build-nvidia.ps1")
     if ($LASTEXITCODE -ne 0) { throw "building leonida.exe failed ($LASTEXITCODE): the lines above say why" }
 }
@@ -106,7 +111,7 @@ $env:LEONIDA_DATA_DIR = Join-Path $Data "data"
 
 # Leonida: Smooth Motion only with -SmoothMotion (it was the default for one start, which the title did not
 # survive; -NoSmoothMotion is kept and means the same as leaving -SmoothMotion out).
-$launch = @{ Exe = $title; Build = 'diag'; NoSmoothMotion = (-not $SmoothMotion); More = $More }
+$launch = @{ Exe = $title; Build = $Build; NoSmoothMotion = (-not $SmoothMotion); More = $More }
 # Leonida: the Series X profile is the default (the user's call: 1080p-1440p as on the bigger consoles).
 if (-not $SeriesS) {
     $launch.SeriesX = $true

@@ -10,6 +10,8 @@ It needs PowerShell 7 (`pwsh`). Windows PowerShell 5.1 (`powershell.exe`) refuse
 
 Build the runtime first (`d3d12\scripts\build-nvidia.ps1`). The gate refuses to start without `d3d12\target\diag\leonida.exe`, because the play script would build it inside the timed run. For the same reason it refuses a build noted as made without DLSS (`built-with.txt`) once NVIDIA's SDK is in `d3d12\nvidia-sdk`: the play script makes that build again with DLSS at its next start (not with `-NoDlss` in `-PlayArgs`, and not without cargo).
 
+`-Build release` runs `d3d12\target\release\leonida.exe` instead: the gate passes `-Build` to `scripts\play-d3d12.ps1`, which hands it to `d3d12\scripts\play-nvidia.ps1`. Give it to the gate, not in `-PlayArgs` (the gate refuses that). Nothing builds a release for the run: make it first, in `d3d12`, with `cargo build --release --locked -p leonida --features mimalloc`. `run.json` and the summary then name that exe (`build`, `exe`), its hash and its `built-with.txt` (null when the build wrote none). A release build writes no memory lines, so its run has no memory stop and no memory peaks.
+
 Make a data template once:
 1. Play to the place the runs should start from.
 2. Let the title save, and close the game cleanly.
@@ -41,7 +43,7 @@ The run folder (under `-RunRoot`, by default `<Data>\gate-runs`, refused inside 
 
 | File | What |
 | --- | --- |
-| `run.json` | Name, start time, commit, exe hash, build features, card, driver, options |
+| `run.json` | Name, start time, commit, `build` (diag or release) and `exe` (the path under the checkout of the exe started), exe hash, build features, card, driver, options |
 | `launch.ps1` | How the game was started |
 | `settings.txt` | The play script's `-DryRun` |
 | `leonida-settings.txt` | The F1 menu file, when there was one (it changes every run, so the summary warns) |
@@ -71,7 +73,7 @@ and play arguments. Fault records identify the kind of module involved.
 
 | Field | Meaning |
 | --- | --- |
-| `run` | Name, start time, commit, `dirty` (a tracked file changed), `untracked` (how many files git does not track), exe hash (16 hex), build features, card, driver, play arguments, `world_seconds` |
+| `run` | Name, start time, commit, `dirty` (a tracked file changed), `untracked` (how many files git does not track), `build` and `exe` (which build ran: `d3d12\target\diag\leonida.exe` or `d3d12\target\release\leonida.exe`; null from a gate before `-Build`), exe hash (16 hex) and build features of that exe, card, driver, play arguments, `world_seconds` |
 | `settings` | The `LEONIDA_*` settings from the runtime's `settings` line, as it shows them (folders hidden). Empty, with a warning, from a runtime without that line |
 | `precompile` | From the launcher: shaders in the cache and the seconds that took, pipelines known, made before, to make, made, their seconds and median ms |
 | `times.world_at_s` | The world: the first of two frame lines in a row with 500 draws a frame or more. Cutscenes count: a save that opens on one is in the world. Like every time here, it counts from the gate's start, so the precompile is in it (its seconds are `precompile.shaders_s` and `precompile.made_s`) |
