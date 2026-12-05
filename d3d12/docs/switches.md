@@ -655,6 +655,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_TRAIL` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_TRAIL=0`: nothing is kept and nothing is said. |
 | `LEONIDA_TRANSLATOR` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` |  |
 | `LEONIDA_TWIN_BIAS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_TWIN_BIAS=0`: null, as before (programs then add a bias of 0). |
+| `LEONIDA_TYPED_STORE_CHECK` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_TYPED_STORE_CHECK=0` makes every such view as before. |
 | `LEONIDA_UNDER_THREADS` | see the code |  |  | yes | `leonida-gpu/land.rs` | [`Pool::each`] on threads kept for the title's bytes under flights' writes (`LEONIDA_UNDER_THREADS`, 6 with this one). |
 | `LEONIDA_UNDER_WIDE` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` +1 | Whether the pages of [`Shadow::merge_under_writes`] are compared on several threads (`LEONIDA_UNDER_WIDE=0`: on the submitting one). |
 | `LEONIDA_UNDER_WORDS` | see the code |  |  |  | `leonida-gpu/host/send.rs` | Whether the title's bytes that go in under flights' writes (`Shadow::merge_under_writes`) go in by whole words (`LEONIDA_UNDER_WORDS=0`: by the bytes that changed, as before). |
@@ -674,6 +675,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_VIEW_EXTENT` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` +1 | `LEONIDA_VIEW_EXTENT=0` looks the copy up by the view's range alone, as before. |
 | `LEONIDA_VIEW_GUARD` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_VIEW_GUARD=0`: each address for itself, as before. |
 | `LEONIDA_VIEW_INLINE` | see the code |  |  |  | `leonida-gpu/descriptor.rs` +1 | `LEONIDA_VIEW_INLINE=0`: every view is an entry, as before. |
+| `LEONIDA_VIEW_RANGE_CHECK` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_VIEW_RANGE_CHECK=0` makes every such view as before. |
 | `LEONIDA_VIEW_SLOT_RETURN` | off unless set and not `0` |  |  |  | `leonida-gpu/commit_breakdown.rs` +6 | A view slot the title frees is given back by the host too (`LEONIDA_VIEW_SLOT_RETURN=1`, off by default). |
 | `LEONIDA_VIEW_THREADS` | see the code |  |  |  | `leonida-gpu/land.rs` | Calls `f` with every number below `count`, on this thread and on threads kept for making descriptors (`LEONIDA_VIEW_THREADS`, 4 with this one, 6 for records; 1: on this one alone). |
 | `LEONIDA_VIEW_THREADS_WIDE` | see the code | yes |  | yes | `leonida-gpu/land.rs` | Threads of the pool for the views picked by index ([`each_view`]): as before, and with `LEONIDA_VIEW_THREADS_WIDE=1`. |
