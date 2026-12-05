@@ -422,10 +422,11 @@ pub extern "system" fn XMemVirtualAlloc(
         // SAFETY: plain thread state, set last so nothing above changes it.
         unsafe { SetLastError(code) };
     }
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
-        if let Some(memory) = counting() {
-            memory.commit(at as usize, size);
-        }
+    if !at.is_null()
+        && kind & MEM_COMMIT != 0
+        && let Some(memory) = counting()
+    {
+        memory.commit(at as usize, size);
     }
     at
 }
@@ -3452,10 +3453,11 @@ fn virtual_alloc_in(
     }
     // SAFETY: the title's own arguments.
     let at = unsafe { VirtualAlloc(base, size, kind, protect) };
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
-        if let Some(memory) = counting() {
-            memory.commit(at as usize, size);
-        }
+    if !at.is_null()
+        && kind & MEM_COMMIT != 0
+        && let Some(memory) = counting()
+    {
+        memory.commit(at as usize, size);
     }
     at
 }
