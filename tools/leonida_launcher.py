@@ -138,6 +138,7 @@ DEFAULTS: dict = {
     "dlss": True,            # off = -NoDlss
     "ray_tracing": False,    # -RayTracing
     "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
+    "fsr4": True,            # beta, AMD cards fsr4_card names: off = LEONIDA_UPSCALE=stretch (no FSR 4)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
     "precompile_all": True, # off = -PrecompileUsed
@@ -2988,6 +2989,50 @@ msvc_present = deps.msvc_present
 def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
     """Whether this PC can build the runtime: cargo and the C++ build tools."""
     return bool(cargo()) and msvc()
+
+
+# NVIDIA's driver settings that `leonida nv-profile` reads and sets (#3519): the shader cache size (the panel's
+# Shader Cache Size, Unlimited or not) and the shader heap ray tracing fills (0x887A0005 when it is full).
+NV_PROFILE_SET, NV_PROFILE_NOT_SET, NV_PROFILE_NO_NVIDIA = 0, 1, 2
+
+
+def nv_profile_answer(repo: str, flag: str, run=subprocess.run) -> int | None:
+    """What `leonida nv-profile <flag>` (`--cache` or `--check`) answers with its exit code: NV_PROFILE_SET (0),
+    NV_PROFILE_NOT_SET (1) or NV_PROFILE_NO_NVIDIA (2); None without a runtime built here, on a runtime too old to
+    know the command, or when it could not be asked. Reads the driver's settings only (no rights needed)."""
+    exe = os.path.join(repo, "d3d12", "target", "diag", "leonida.exe")
+    if not WINDOWS or not os.path.isfile(exe):
+        return None
+    try:
+        done = run([exe, "nv-profile", flag], capture_output=True, text=True, timeout=10,
+                   creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.returncode if done.returncode in (NV_PROFILE_SET, NV_PROFILE_NOT_SET, NV_PROFILE_NO_NVIDIA) else None
+
+
+def nv_cache_status(answer: int | None) -> tuple[str, str]:
+    """The NVIDIA shader cache row's value and its colour key ("ok", "warn" or "muted") for `nv_profile_answer`'s
+    `--cache` answer."""
+    if answer == NV_PROFILE_SET:
+        return t("Unlimited"), "ok"
+    if answer == NV_PROFILE_NOT_SET:
+        return t("Limited: set Unlimited"), "warn"
+    if answer == NV_PROFILE_NO_NVIDIA:
+        return t("No NVIDIA driver"), "muted"
+    return t("Unknown (build Mandy first)"), "muted"
+
+
+def fsr4_card(name: str) -> bool:
+    """Whether the beta's play-nvidia.ps1 would give `name` AMD's FSR 4 upscaler (its Test-BetaFsr4Card, #3404's
+    list): a Radeon RX 6000, 7000 or 9000, an integrated Radeon 680M/780M/890M-style (6x0M-8x0M) or 80x0S."""
+    lower = name.lower()
+    if "radeon" not in lower and not lower.startswith("amd "):
+        return False
+    words = re.sub(r"[^A-Z0-9]", " ", name.upper()).split()
+    if any(a == "RX" and re.fullmatch(r"[679][0-9]{3}", b) for a, b in zip(words, words[1:])):
+        return True
+    return any(re.fullmatch(r"80[0-9]{2}S", w) or re.fullmatch(r"[678][0-9]{2}M", w) for w in words)
 
 
 def runtime_built(repo: str = REPO) -> bool:
@@ -7543,6 +7588,13 @@ def run_gui() -> int:
             if diagnostic:
                 settings["log"] = True
                 extra = {"LEONIDA_D3D12_DRED": "1"}
+            # Beta, an AMD card FSR 4 is made for, and the FSR 4 switch off: the picture stretched as before.
+            if CHANNEL == "beta" and not settings.get("fsr4", True) and any(fsr4_card(n) for n in card.get("names") or []):
+                extra = {**(extra or {}), "LEONIDA_UPSCALE": "stretch"}
+            # Ray tracing on an NVIDIA card: why its shader heap matters, asked before the script's own prompt.
+            heap = self.ask_shader_heap(settings, card)
+            if heap:
+                extra = {**(extra or {}), **heap}
             # -Chosen compares the player's own switches with the last PLAY's (both before the card's filter, as
             # last_switches keeps them): the card's output (for_card, -CardMask) is not a change of theirs.
             own = dict(self.settings, log=True) if diagnostic else dict(self.settings)
@@ -8035,6 +8087,63 @@ def run_gui() -> int:
 
         def d3d12_label(self, value):
             return next((c["label"] for c in self.d3d12_choices if c["value"] == value), value)
+
+        def build_nv_cache_row(self, card):
+            """NVIDIA's shader cache size as the driver has it (NVIDIA Control Panel > Shader Cache Size), read in
+            the background with `leonida nv-profile --cache`: limited, it fills with older shaders and keeps nothing
+            new, and the game compiles while it runs however much was precompiled."""
+            if not WINDOWS:
+                return
+            self.nv_cache_var = tk.StringVar(value=t("Reading..."))
+
+            def make(parent):
+                self.nv_cache_label = tk.Label(parent, textvariable=self.nv_cache_var, bg=PANEL, fg=MUTED,
+                                               font=("Segoe UI", 10))
+                return self.nv_cache_label
+            self.option(card, t("NVIDIA shader cache"), t("Unlimited keeps every precompiled shader"), make,
+                        tip=t("NVIDIA Control Panel > Manage 3D settings > Shader Cache Size. Limited, it fills with "
+                              "older shaders and keeps nothing new: the game then compiles while you play, however "
+                              "much was precompiled."))
+            repo = REPO
+
+            def read():
+                value, ink = nv_cache_status(nv_profile_answer(repo, "--cache"))
+                colours = {"ok": OK, "warn": WARN, "muted": MUTED}
+                self.after(0, lambda: (self.nv_cache_var.set(value), self.nv_cache_label.configure(fg=colours[ink])))
+            threading.Thread(target=read, daemon=True).start()
+
+        def build_beta_auto_rows(self, card):
+            """On the beta copy only (CHANNEL "beta"; BETA.md, #3404/#3465): AMD's FSR 4 upscaler, which the beta's
+            play-nvidia.ps1 turns on by itself on the AMD cards it is made for (fsr4_card), as a switch shown only on
+            such a card: on by default, off gives LEONIDA_UPSCALE=stretch (play). Not tested yet, it says so. Here and
+            not in the beta's own launcher: the installed app runs the main copy's launcher on either channel
+            (repo_launcher). HDR10 is not listed: the beta has it on by default, and it acts only with Windows HDR."""
+            names = self.card_now().get("names") or []
+            if not any(fsr4_card(n) for n in names):
+                return
+            self.toggle(card, "fsr4", t("FSR 4 (AMD)"), t("On supported AMD cards, not tested yet"),
+                        tip=t("The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon "
+                              "graphics when no upscaler was chosen. Off: the picture is stretched as before."))
+
+        def ask_shader_heap(self, settings, card):
+            """PLAY with ray tracing on an NVIDIA card whose shader heap is still the driver's 512 MiB: says why it
+            matters and asks. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
+            rights to raise it (`leonida nv-profile --mb`). No: this start goes on without asking (LEONIDA_NV_PROFILE=0).
+            The extra variables for the start (None: nothing to add)."""
+            if not WINDOWS or not (settings.get("hardware_rt") or settings.get("ray_tracing")):
+                return None
+            if card.get("known") and not card.get("nvidia"):
+                return None
+            if nv_profile_answer(REPO, "--check") != NV_PROFILE_NOT_SET:
+                return None
+            size = "2 GB" if (card.get("vram") or 0) > 8 * 1024 ** 3 else "1 GB"
+            yes = messagebox.askyesno(
+                t("Ray tracing"),
+                t("Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a "
+                  "lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of "
+                  "its own. Windows asks for administrator rights once; nothing else changes, and a start without "
+                  "ray tracing takes it away again.\n\nRaise it now?", size=size))
+            return None if yes else {"LEONIDA_NV_PROFILE": "0"}
 
         def build_d3d12_row(self, card):
             px = self.px
@@ -8790,7 +8899,9 @@ def run_gui() -> int:
             card.next_row += 1
             tk.Label(line, text=t("Mandy repository (update source)"), bg=PANEL, fg=TEXT, font=("Segoe UI", 10),
                      padx=0).pack(side="left")
-            var = self.vars["repo_url"] = tk.StringVar(value=self.settings.get("repo_url") or DEFAULT_REPO)
+            # A saved earlier home (git.leonida.now, GitHub) is the default by now (is_old_default): shown as today's.
+            saved_url = self.settings.get("repo_url") or ""
+            var = self.vars["repo_url"] = tk.StringVar(value=DEFAULT_REPO if is_default_repo(saved_url) else saved_url)
             branch = self.vars["repo_branch"] = tk.StringVar(value=self.settings.get("repo_branch") or REPO_BRANCH)
 
             def reset():
@@ -9005,6 +9116,9 @@ def run_gui() -> int:
             # with ray tracing is not: the script's 20 GB rule reads the largest card of the registry (card_facts).
             self.vars["adapter"].trace_add("write", lambda *_: self.apply_rules())
             self.build_d3d12_row(diag)   # the Direct3D 12 runtime of this copy (LAUNCHER-D3D12-RUNTIME)
+            self.build_nv_cache_row(diag)   # NVIDIA's shader cache size, Unlimited or not (LAUNCHER-NV-CACHE)
+            if CHANNEL == "beta":   # on the beta copy: what the beta turns on by itself (FSR 4, HDR10), untested
+                self.build_beta_auto_rows(diag)
             self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
             self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Names what the GPU was doing when it stopped"),
                         t("When the graphics card stops the game, the log says what it was doing."))
