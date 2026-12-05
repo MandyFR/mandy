@@ -750,6 +750,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_RELAUNCHED_FROM` | see the code |  |  |  | `leonida-hle/modules/lifecycle.rs` |  |
 | `LEONIDA_REMAP_SKIP_SAME` | see the code | yes |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_REMAP_SKIP_SAME=1`: a call of [`XMemMapPhysicalPages`] that maps what is mapped already (every page, same address) unmaps and maps nothing; off unless set (`LEONIDA_AB` can name it). |
 | `LEONIDA_REMAP_STATS` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_REMAP_STATS=1`: [`XMemMapPhysicalPages`] counts its calls by [`RemapClass`] and says the counts of each 10 seconds; off unless set. |
+| `LEONIDA_RUMBLE_THREAD` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` | Leonida: the same, as a job that needs no access to the source, to run after its lock is let go (the driver call of `LEONIDA_RUMBLE_THREAD`). |
 | `LEONIDA_SECTION_WINDOW` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_SECTION_WINDOW=0`: a view for each write, as before. |
 | `LEONIDA_STREAM_NOTICE` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_STREAM_NOTICE=0`: not told; what is then done is `LEONIDA_PAGE_WRITES`' to say (`leonida_gpu::title_memory_written`). |
 | `LEONIDA_STREAM_PRIORITY` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | Called where that thread maps and submits: lifts a thread that is below normal to above it (`LEONIDA_STREAM_PRIORITY=0`: left as the title set it). |

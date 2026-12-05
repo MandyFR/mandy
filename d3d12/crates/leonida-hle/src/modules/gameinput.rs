@@ -14,8 +14,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -264,6 +264,11 @@ trait Source: Send {
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Leonida: the same, as a job that needs no access to the source, to run after its lock is let go (the
+    /// driver call of `LEONIDA_RUMBLE_THREAD`). None: the source needs itself for it, `rumble` is called.
+    fn rumble_job(&mut self, _slot: usize, _low: u16, _high: u16) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
     /// Leonida: start of a poll, before the pads are read.
     fn begin(&mut self) {}
     /// Leonida: end of a poll, with the keys and the mouse look stick it read: where the kind of input in use is
@@ -275,6 +280,18 @@ trait Source: Send {
         false
     }
 }
+
+/// Leonida: whether the title's `SetRumble` only leaves the motor levels (an atomic per pad) for a thread of
+/// our own to set on the host (`LEONIDA_RUMBLE_THREAD=1`; off by default: the call sets them itself, under the
+/// source's lock the poll thread takes every millisecond, and the driver call can hold the title's thread up).
+/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-hle/src/modules/gameinput.rs.
+fn rumble_thread() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LEONIDA_RUMBLE_THREAD").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// A level asked for and not yet set: [`RUMBLE_SET`], the low motor's level << 16, the high motor's.
+const RUMBLE_SET: u64 = 1 << 32;
 
 /// How often the pads are looked at between polls ([`pad_quick`]).
 const PAD_LOOK: Duration = Duration::from_millis(1);
@@ -546,6 +563,12 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// Leonida: `SetRumble` leaves its levels in `rumble_wanted` ([`rumble_thread`]).
+    rumble_deferred: AtomicBool,
+    /// Leonida: per host pad, then (the last) every host pad of the one pad: the newest levels not set yet.
+    rumble_wanted: [AtomicU64; PADS + 1],
+    /// Leonida: the thread that sets them, woken by `SetRumble`.
+    rumble_thread: OnceLock<std::thread::Thread>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -585,6 +608,9 @@ impl Hub {
                 polled: 0,
             }),
             returned: Condvar::new(),
+            rumble_deferred: AtomicBool::new(rumble_thread()),
+            rumble_wanted: [const { AtomicU64::new(0) }; PADS + 1],
+            rumble_thread: OnceLock::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -601,6 +627,15 @@ impl Hub {
         let hub = Hub::with(source, one_pad(), kbm::Config::from_env());
         hub.state().tape = tape::Tape::from_env();
         hub.poll();
+        if hub.rumble_deferred.load(Ordering::Relaxed) {
+            let thread = std::thread::spawn(move || {
+                loop {
+                    std::thread::park();
+                    hub.apply_rumble();
+                }
+            });
+            let _ = hub.rumble_thread.set(thread.thread().clone());
+        }
         std::thread::spawn(move || {
             if !pad_quick() {
                 loop {
@@ -619,6 +654,39 @@ impl Hub {
             }
         });
         hub
+    }
+
+    /// Leonida: sets on the host the levels `SetRumble` left (the newest of each pad, once). What a job can do
+    /// without the source runs after its lock is let go.
+    fn apply_rumble(&self) {
+        for (index, wanted) in self.rumble_wanted.iter().enumerate() {
+            let wanted = wanted.swap(0, Ordering::Relaxed);
+            if wanted & RUMBLE_SET == 0 {
+                continue;
+            }
+            let (low, high) = ((wanted >> 16) as u16, wanted as u16);
+            let mut jobs = Vec::new();
+            {
+                let mut source = lock(&self.source);
+                let mut set = |source: &mut Box<dyn Source>, slot: usize| match source.rumble_job(slot, low, high) {
+                    Some(job) => jobs.push(job),
+                    None => source.rumble(slot, low, high),
+                };
+                if index == PADS {
+                    // The one pad is every host pad.
+                    for slot in 0..PADS {
+                        if source.pad(slot).is_some() {
+                            set(&mut source, slot);
+                        }
+                    }
+                } else {
+                    set(&mut source, index);
+                }
+            }
+            for job in jobs {
+                job();
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1225,6 +1293,16 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    let hub = device.hub();
+    if hub.rumble_deferred.load(Ordering::Relaxed) {
+        // Leonida: only the levels are left, the newest wins; our thread sets them on the host.
+        let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
+        hub.rumble_wanted[if one_pad { PADS } else { device.index }].store(wanted, Ordering::Relaxed);
+        if let Some(thread) = hub.rumble_thread.get() {
+            thread.unpark();
+        }
+        return;
+    }
     let mut source = lock(&device.hub().source);
     if one_pad {
         // The one pad is every host pad.
@@ -1861,18 +1939,29 @@ mod host {
             self.stick
         }
 
+        fn rumble_job(&mut self, slot: usize, low: u16, high: u16) -> Option<Box<dyn FnOnce() + Send>> {
+            if self.sony_slot() == Some(slot) {
+                return None;
+            }
+            Some(Box::new(move || xinput_rumble(slot, low, high)))
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             if self.sony_slot() == Some(slot) {
                 self.sony.rumble(low, high);
                 return;
             }
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            xinput_rumble(slot, low, high);
         }
+    }
+
+    fn xinput_rumble(slot: usize, low: u16, high: u16) {
+        let speeds = XINPUT_VIBRATION {
+            wLeftMotorSpeed: low,
+            wRightMotorSpeed: high,
+        };
+        // SAFETY: a valid vibration; an empty slot just fails.
+        unsafe { XInputSetState(slot as u32, &speeds) };
     }
 
     /// Debugging aid: `LEONIDA_KEYS=<seconds>:<key>,...` holds each key for
@@ -2504,6 +2593,24 @@ mod tests {
         if let Some(Value::Keys(k)) = &state.slots[KEYBOARD].history.back().map(|r| &r.value) {
             assert!(k.iter().all(|k| k.virtual_key == b'D'));
         }
+    }
+
+    #[test]
+    fn deferred_rumble_is_set_once_and_the_newest_wins() {
+        let (hub, host) = fake();
+        let device: *const Device = &hub.devices[1];
+        // Off: the call sets it itself.
+        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(host.lock().unwrap().rumble, [(1, u16::MAX, 0)]);
+        host.lock().unwrap().rumble.clear();
+        // On: nothing reaches the host until the thread's turn, then only the last levels, once.
+        hub.rumble_deferred.store(true, Ordering::Relaxed);
+        set_rumble(device, &[1.0, 1.0, 0.0, 0.0]);
+        set_rumble(device, &[0.0, 1.0, 0.0, 0.0]);
+        assert!(host.lock().unwrap().rumble.is_empty());
+        hub.apply_rumble();
+        hub.apply_rumble();
+        assert_eq!(host.lock().unwrap().rumble, [(1, 0, u16::MAX)]);
     }
 
     #[test]
