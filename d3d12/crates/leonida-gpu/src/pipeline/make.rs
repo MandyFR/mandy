@@ -581,8 +581,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         let frame = crate::frame::current();
-        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-            wait_for_compute(p, frame);
+        if let Some(left) = compute_left(frame).filter(|_| p.graphics.is_none() && compute_waits()) {
+            wait_for_compute(p, frame, left);
         } else {
             wait(p, frame);
         }
@@ -638,11 +638,15 @@ fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Durati
 
 /// Whether a dispatch of `frame` may still wait for its compute pipeline
 /// until it is made: after completed waits reach [`compute_waits_most`], later
-/// dispatches use the ordinary budget. An inline call can still run over the
-/// remaining time.
-fn compute_room(frame: u64) -> bool {
+/// dispatches use the ordinary budget. The wait itself is bounded too
+/// ([`wait_for_compute`]).
+/// What a dispatch of `frame` may still wait for its compute pipeline: the
+/// frame's most ([`compute_waits_most`]) less what was waited, `None` once
+/// nothing is left.
+fn compute_left(frame: u64) -> Option<Duration> {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
+    let time = *time_for_frame(&mut spent, frame)?;
+    compute_waits_most().checked_sub(time).filter(|left| !left.is_zero())
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
@@ -668,25 +672,19 @@ fn compute_spent(frame: u64, took: Duration) {
     }
 }
 
-/// Makes `p` here or waits for the worker making it, until it is made; the
-/// worker runs at the title's priority meanwhile ([`boost`]): the dispatch's
-/// thread waits on the build's claim, and a worker at the lowest priority
-/// behind a title that keeps every core busy kept it there for seconds.
+/// Waits up to `left` for the worker making `p` (queued first, and run at the
+/// title's priority meanwhile, [`boost`]). Never builds it on this thread: an
+/// inline build cannot be given up once begun, and the title's own watchdog
+/// ends the game when its frames stop for 30 s. Past `left` the pipeline is
+/// not there and the dispatch takes the ordinary path (dropped, as without
+/// `LEONIDA_PIPELINE_COMPUTE_WAIT`); the workers go on making it.
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
 /// crates/darner-gpu/src/pipeline/make.rs: `ready`, compute_room, compute_spent),
-/// GPL-3.0-or-later.
-fn wait_for_compute(p: &Arc<Pending>, frame: u64) {
-    let began = Instant::now();
-    let boosted = boosting();
-    if boosted {
-        wait_begins(p, set_maker_priority);
-    }
-    p.make();
-    if boosted {
-        wait_ends(p, set_maker_priority);
-    }
-    compute_spent(frame, began.elapsed());
+/// GPL-3.0-or-later; the bound on the wait is ours.
+fn wait_for_compute(p: &Arc<Pending>, frame: u64, left: Duration) {
+    let took = until_made(p, left, &QUEUE);
+    compute_spent(frame, took);
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -3075,11 +3073,21 @@ mod tests {
     }
 
     #[test]
-    fn a_compute_pipeline_is_made_by_the_dispatch_waiting_for_it() {
+    fn a_compute_pipeline_made_meanwhile_ends_the_dispatch_wait() {
         let p = Arc::new(Pending::new(Vec::new(), None));
         assert!(p.graphics.is_none());
         let before = COMPUTE_WAITED.load(Ordering::Relaxed);
-        wait_for_compute(&p, 1_000_000);
+        // Made by a worker meanwhile: the wait ends as soon as it is.
+        let maker = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                p.make();
+                notify_done();
+            })
+        };
+        wait_for_compute(&p, 1_000_000, Duration::from_secs(30));
+        maker.join().unwrap();
         assert!(p.made.get().is_some());
         assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
         assert!(COMPUTE_WAITED.load(Ordering::Relaxed) > before);
@@ -3104,6 +3112,16 @@ mod tests {
         // Asked for later while queued: promoted without a second entry.
         assert_eq!(queue.push_as_screen(&other, EARLY, false, true), Some(true));
         assert_eq!(queue.push_as_screen(&other, REQUESTED, false, true), Some(false));
+    #[test]
+    fn a_compute_wait_ends_at_its_bound_with_the_pipeline_not_made() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let began = Instant::now();
+        wait_for_compute(&p, 1_000_001, Duration::from_millis(100));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(p.made.get().is_none(), "not built on the waiting thread");
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
+    }
+
         assert!(queue.promote(&other));
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &other));
         assert!(queue.pop(true, 1).is_none());
