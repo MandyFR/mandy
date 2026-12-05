@@ -8464,6 +8464,72 @@ mod refresh_dirty_tests {
 }
 
 #[cfg(test)]
+mod partial_pages_tests {
+    use super::*;
+
+    const BASE: usize = 0x300;
+    const PAGES: usize = 8;
+    const PART: usize = PAGE / 16;
+
+    fn at(page: usize, part: usize) -> usize {
+        (BASE + page) * PAGE + part * PART
+    }
+
+    /// The bounds of the copy: pages `BASE..BASE + PAGES`, whole.
+    fn bounds() -> (usize, usize) {
+        (BASE * PAGE, (BASE + PAGES) * PAGE)
+    }
+
+    /// A refresh of `[from, to)` as `Shadow::copy_stale` plans it. `ranged`
+    /// is 0: with more than two ranges of one copy refreshed in turn, its
+    /// two slots hold others when a range comes again.
+    fn refresh(cp: &mut CopiedState, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> Plan {
+        let (start, end) = bounds();
+        cp.plan_stale(BASE, start, end, from, to, now, 0, written)
+    }
+
+    /// Whether every page of `[from, to)` is known to be in the copy, as
+    /// `Shadow::nothing_new` asks before it looks at the journal.
+    fn known_whole(cp: &CopiedState, from: usize, to: usize) -> bool {
+        cp.range_all_copied(from / PAGE - BASE, (to - 1) / PAGE - BASE)
+    }
+
+    fn bytes(plan: &Plan) -> usize {
+        plan.0.iter().map(|r| r.1 - r.0).sum()
+    }
+
+    /// Disjoint ranges of one copy that cut pages (the heap's buffer views),
+    /// each refreshed twice with nothing written between: the second time
+    /// nothing is copied, and every range is known to be in the copy.
+    ///
+    /// Ignored: on main a page a range holds only in part is never noted in
+    /// `CopiedState::pages` (`plan_stale`: "it stays stale for the rest"),
+    /// so it is copied again at every refresh, written or not, and
+    /// `nothing_new` says no without looking. This test shows it.
+    #[test]
+    #[ignore = "fails on main: pages held in part are copied again at every refresh (LEONIDA_PARTIAL_PAGES)"]
+    fn ranges_cutting_pages_copy_nothing_the_second_time() {
+        let ranges = [
+            // Pages 0 and 1 in part.
+            (at(0, 1), at(1, 3)),
+            // Page 1 in part (other parts), 2 whole, 3 in part.
+            (at(1, 8), at(3, 2)),
+            // Page 5 in part, one page.
+            (at(5, 4), at(5, 6)),
+        ];
+        let mut cp = CopiedState::new(PAGES);
+        for &(from, to) in &ranges {
+            assert_eq!(bytes(&refresh(&mut cp, from, to, 1, &[])), to - from, "the first refresh copies all of [{from:#x}..{to:#x})");
+        }
+        for &(from, to) in &ranges {
+            let plan = refresh(&mut cp, from, to, 2, &[]);
+            assert_eq!(bytes(&plan), 0, "[{from:#x}..{to:#x}) copied again with nothing written: {:x?}", plan.0);
+            assert!(known_whole(&cp, from, to), "[{from:#x}..{to:#x}) is not known to be in the copy");
+        }
+    }
+}
+
+#[cfg(test)]
 mod mapped_windows_tests {
     use super::{MappedWindows, mapped_windows};
 
