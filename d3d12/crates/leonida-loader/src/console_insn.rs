@@ -359,6 +359,21 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     Some(to.min(end))
 }
 
+/// Whether `code` (the bytes at the faulting address) is one of the replacements this file
+/// writes: a wait's no-op or `pause`, a `clwb`'s short jump, a `clzero` loop's `jmp` to its stub.
+/// None of them can raise an illegal instruction. (The `jmp` only where it goes into the stubs.)
+fn replaced(rip: usize, code: &[u8]) -> bool {
+    match code {
+        [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, 0x90, ..] => true,
+        &[0xe9, a, b, c, d, ..] => {
+            let to = (rip as i64 + 5).wrapping_add(i64::from(i32::from_le_bytes([a, b, c, d]))) as usize;
+            let stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+            stubs.is_some_and(|(place, _)| (place..place + STUBS_LEN).contains(&to))
+        }
+        _ => false,
+    }
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -387,7 +402,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Another thread may have replaced the instruction between this thread's fault and now
+        // (a rare race on the first faults of a site): the new code runs, it cannot fault.
+        return if replaced(rip, code) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -599,6 +618,15 @@ mod tests {
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    /// A thread that faulted on an instruction another thread has replaced since goes on.
+    #[test]
+    fn a_replaced_instruction_is_not_a_crash() {
+        assert!(replaced(0x1000, &[0x0f, 0x1f, 0x00]));
+        assert!(replaced(0x1000, &[0xf3, 0x90, 0x90]));
+        assert!(!replaced(0x1000, &[0x0f, 0x0b]));
+        assert!(!replaced(0x1000, &[0xe9, 0, 0, 0, 0]), "a jump that goes nowhere near the stubs");
     }
 
     /// `clzero` loops run as plain stores: the lines they name are zero and no other byte,
