@@ -20,6 +20,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -33,17 +34,41 @@ fn convolve_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_DSP_CONVOLVE").is_none_or(|v| v != "0"))
 }
 
-/// What the computed convolutions are scaled by: `LEONIDA_DSP_GAIN`, else 2.
+/// What the computed convolutions are scaled by: `LEONIDA_DSP_GAIN`, else 1.
 /// The hardware's own scaling is not known. With the textbook 1/2048 of the
 /// inverse FFT, TVs and phone calls sounded quiet next to the rest of the
-/// mix; twice that sounded right by ear.
-const GAIN: f32 = 2.0;
+/// mix; twice that was the default for a while but crackled, so GIMZZY larp's
+/// default of 1 is used (an explicit value still wins).
+const GAIN: f32 = 1.0;
 
 fn gain() -> f32 {
     static GAIN_SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *GAIN_SET.get_or_init(|| {
         std::env::var("LEONIDA_DSP_GAIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(GAIN)
     })
+}
+
+/// Whether a command's two gains are a ramp over the block (`LEONIDA_DSP_RAMP=1`)
+/// instead of the first one held for the whole block (the default).
+fn ramp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_DSP_RAMP").is_some_and(|v| v == "1"))
+}
+
+// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-hle/src/modules/dsp.rs
+// (`ramp`), itself based on CNF-Larp.
+/// `XDspCommand`'s scales: frame `i` of the block is multiplied by
+/// `begin + i * (end - begin) / frames` (both 1.0: unchanged).
+fn ramp(output: &mut [f32], frames: u32, channels: u32, [begin, end]: [f32; 2]) {
+    if (begin, end) == (1.0, 1.0) || frames == 0 {
+        return;
+    }
+    let step = (end - begin) / frames as f32;
+    let channels = channels.max(1) as usize;
+    for (i, frame) in output.chunks_mut(channels).enumerate() {
+        let scale = begin + i as f32 * step;
+        frame.iter_mut().for_each(|s| *s *= scale);
+    }
 }
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
@@ -73,19 +98,38 @@ pub struct StreamDesc {
 /// The status block a stream's owner polls.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
-    reserved: u32,
-    result: HRESULT,
+    submitted: AtomicU32,
+    completed: AtomicU32,
+    reserved: AtomicU32,
+    result: AtomicI32,
+}
+
+// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-hle/src/modules/dsp.rs,
+// itself based on CNF-Larp: atomic status words and a submission lock.
+const _: () = {
+    assert!(size_of::<Status>() == 16);
+    assert!(align_of::<Status>() == 4);
+    assert!(std::mem::offset_of!(Status, submitted) == 0);
+    assert!(std::mem::offset_of!(Status, completed) == 4);
+    assert!(std::mem::offset_of!(Status, reserved) == 8);
+    assert!(std::mem::offset_of!(Status, result) == 12);
+};
+
+struct SubmitState {
+    last: u32,
+    /// Set for a stream whose convolution is computed.
+    convolver: Option<convolve::Convolver>,
 }
 
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    /// Serializes submissions so tickets advance monotonically, convolution
+    /// state is never raced, and each output buffer finishes before
+    /// `status.completed` publishes it.
+    submit: Mutex<SubmitState>,
     status: Box<Status>,
-    /// Set for a stream whose convolution is computed.
-    convolver: Option<convolve::Convolver>,
 }
 
 /// One block of work.
@@ -201,18 +245,21 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
+        submit: Mutex::new(SubmitState { last: 0, convolver }),
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            result: AtomicI32::new(S_OK),
         }),
-        convolver,
     });
-    // SAFETY: checked non-null.
+    let raw = Box::into_raw(new);
+    // SAFETY: checked non-null; `raw` stays heap-allocated until
+    // `XDspDeactivate`, and `status` is derived from `raw` after releasing
+    // `Box` ownership so concurrent reads never alias a unique borrow.
     unsafe {
-        status.write(&*new.status);
-        stream.write(Box::into_raw(new));
+        status.write(std::ptr::from_ref(&*(*raw).status));
+        stream.write(raw);
     }
     S_OK
 }
@@ -239,27 +286,34 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    // SAFETY: a stream from `XDspActivate`, the title's command; a shared
+    // borrow avoids aliasing the `Status` block polled on other threads.
+    let (stream, command) = unsafe { (&*stream, &*command) };
+    let mut submit = stream.submit.lock().unwrap_or_else(|e| e.into_inner());
+    let next = submit.last.wrapping_add(1);
+    submit.last = next;
+    stream.status.submitted.store(next, Ordering::Release);
     let samples = (stream.frames * stream.channels) as usize;
-    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = stream.convolver.as_mut() {
+    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = submit.convolver.as_mut() {
         // SAFETY: the title's input and output buffers each hold one block of the stream.
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
-        convolver.process(input, output, command.gains[0] * gain());
+        if ramp_on() {
+            convolver.process(input, output, gain());
+            ramp(output, stream.frames, stream.channels, command.gains);
+        } else {
+            convolver.process(input, output, command.gains[0] * gain());
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    stream.status.result.store(S_OK, Ordering::Relaxed);
+    // Release-pairs with title threads polling `completed` so the output
+    // block and `result` are visible before `next` is observed.
+    stream.status.completed.store(next, Ordering::Release);
+    drop(submit);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -323,7 +377,7 @@ mod tests {
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
         // SAFETY: the stream's status block.
-        let (completed, result) = unsafe { ((*status).completed, (*status).result) };
+        let (completed, result) = unsafe { ((*status).completed.load(Ordering::Acquire), (*status).result.load(Ordering::Acquire)) };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
@@ -351,6 +405,27 @@ mod tests {
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn the_default_gain_is_one() {
+        assert_eq!(GAIN, 1.0);
+    }
+
+    #[test]
+    fn ramp_scales_each_frame_from_begin_towards_end() {
+        let mut block = vec![1f32; 4];
+        ramp(&mut block, 4, 1, [0.0, 1.0]);
+        assert_eq!(block, [0.0, 0.25, 0.5, 0.75]);
+        // stereo: both channels of a frame share a scale
+        let mut stereo = vec![2f32; 8];
+        ramp(&mut stereo, 4, 2, [1.0, 0.0]);
+        assert_eq!(stereo, [2.0, 2.0, 1.5, 1.5, 1.0, 1.0, 0.5, 0.5]);
+        // unity gains leave the block as it was, bit for bit
+        let mut same = vec![0.1f32, -0.7, 3.0];
+        let before = same.clone();
+        ramp(&mut same, 3, 1, [1.0, 1.0]);
+        assert_eq!(same, before);
     }
 
     #[test]

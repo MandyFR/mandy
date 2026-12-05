@@ -1003,6 +1003,12 @@ pub(crate) fn precompile_progress() -> Option<(u64, u64)> {
     make::precompile_progress()
 }
 
+/// Graphics pipelines kept after they were made (`LEONIDA_COMMIT_BREAKDOWN`).
+#[cfg(windows)]
+pub(crate) fn kept_graphics_count() -> u64 {
+    make::kept_graphics()
+}
+
 /// Host pipelines created or loaded from the library since the start.
 #[cfg(windows)]
 pub(crate) fn made() -> u64 {

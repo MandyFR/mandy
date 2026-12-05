@@ -690,7 +690,9 @@ mod tests {
         let (vs_print, ps_print) = ([0x73; 16], [0x74; 16]);
         known_container("vertex", vs_print, None, 9);
         known_container("pixel", ps_print, None, 10);
-        let words = pieces(false, Some(ps_print), vs_print).words();
+        // The pieces own the buffers the words point at: they must outlive the call.
+        let p = pieces(false, Some(ps_print), vs_print);
+        let words = p.words();
         let mut out = 0x10 as This;
         let hr = make_with(words.as_ptr() as usize, iid(), &mut out, &|_| panic!("translator bug"));
         assert_eq!(hr, E_NOTIMPL);

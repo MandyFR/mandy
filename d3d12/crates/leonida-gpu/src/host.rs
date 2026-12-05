@@ -6490,6 +6490,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::heap_twin::log(frames);
     crate::port_cbv::log(frames);
+    crate::fresh_stats::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -14084,6 +14085,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         crate::classes::presented();
+        crate::fresh_stats::presented();
         self.stalls.presented(std::time::Instant::now());
         // A frame shown restarts the freeze report's clock (`LEONIDA_STALL_REPORT`).
         crate::stall::presented();
@@ -14107,6 +14109,8 @@ impl Meter {
         let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
         if five {
             self.logged = std::time::Instant::now();
+            // `LEONIDA_COMMIT_BREAKDOWN=1`: the thread of the 10 s line (once; nothing while off).
+            crate::commit_breakdown::start();
             // (Here: the frame times are this meter's.)
             self.stalls.line(
                 crate::pipeline::making(),

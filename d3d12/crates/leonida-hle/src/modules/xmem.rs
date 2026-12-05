@@ -959,6 +959,10 @@ impl Drop for PoolClaim {
     }
 }
 
+/// Bytes of the physical-page sections committed now (`LEONIDA_COMMIT_BREAKDOWN`): a page counts once, when its
+/// bit is first set, and goes with its section.
+static SECTION_COMMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Section {
     handle: HANDLE,
     pages: usize,
@@ -1015,7 +1019,7 @@ impl Section {
                 return None;
             }
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                self.mark_committed(p);
             }
             page += run;
         }
@@ -1024,6 +1028,15 @@ impl Section {
 }
 
 impl Section {
+    /// Page `p` is committed: its bit is set and, the first time, [`SECTION_COMMITTED`] grows by a page.
+    fn mark_committed(&self, p: usize) {
+        use std::sync::atomic::Ordering;
+        let bit = 1 << (p % 64);
+        if self.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+            SECTION_COMMITTED.fetch_add(PAGE as u64, Ordering::Relaxed);
+        }
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
@@ -1049,8 +1062,7 @@ impl Section {
             return false;
         }
         for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            self.mark_committed(p);
         }
         true
     }
@@ -1064,6 +1076,8 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        let pages: u64 = self.committed.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum();
+        SECTION_COMMITTED.fetch_sub(pages * PAGE as u64, Ordering::Relaxed);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -3542,7 +3556,30 @@ fn virtual_alloc_in(
     at
 }
 
+/// The title's memory as owners of the process's commit (`LEONIDA_COMMIT_BREAKDOWN=1`, `leonida_gpu::commit_breakdown`).
+fn register_commit_posts() {
+    use leonida_gpu::commit_breakdown::{Class, register};
+    if !leonida_gpu::commit_breakdown::enabled() {
+        return;
+    }
+    // Committed by the title's own allocations of virtual memory (a range counts once).
+    register("title_virtual_commit", Class::Commit, || title_memory().committed.load(Ordering::Relaxed) as u64);
+    // The host heap behind `XMemAlloc`.
+    register("title_host_heap", Class::Commit, || title_memory().heap.load(Ordering::Relaxed) as u64);
+    // Pages of physical-page sections committed (views of them are not counted again).
+    register("physical_page_sections", Class::Commit, || SECTION_COMMITTED.load(Ordering::Relaxed));
+    // The graphics heap kept as private memory, committed whole at its making.
+    register("private_graphics_heap", Class::Commit, || {
+        (PRIVATE_HEAP[1].load(Ordering::Relaxed).saturating_sub(PRIVATE_HEAP[0].load(Ordering::Relaxed))) as u64
+    });
+    // The alias pool's pages, 4 KiB each, committed when touched.
+    register("alias_pool_touched", Class::Commit, || super::xmem_alias::touched() * 0x1000);
+    // The write-combined heap committed on demand (`leonida_loader::wcdemand`).
+    register("wc_on_demand", Class::Commit, leonida_loader::wcdemand::committed_bytes);
+}
+
 pub(crate) fn module() -> HleModule {
+    register_commit_posts();
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

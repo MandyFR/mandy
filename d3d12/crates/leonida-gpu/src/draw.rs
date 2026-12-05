@@ -6186,19 +6186,24 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
+        // (`LEONIDA_FRESH_TABLE_STATS`: what made each table fresh, by its root parameter; none otherwise.)
+        let mut why = crate::fresh_stats::on().then(|| [0u8; 256]);
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
+            let snapshot = match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
                             .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
                     }),
                     _ => false,
                 };
-            if needs_snapshot {
+            if group.has_cbv || snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                if let Some(why) = why.as_mut() {
+                    why[usize::from(slot)] |= if group.has_cbv { crate::fresh_stats::WHY_CBV } else { 0 }
+                        | if snapshot { crate::fresh_stats::WHY_OTHER } else { 0 };
+                }
             }
         }
         // LOCAL (faces): the view shown in place of the title's at dword `at`
@@ -6222,6 +6227,9 @@ impl State {
             };
             if crate::descriptor::host::half_view(&view).is_some() {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                if let Some(why) = why.as_mut() {
+                    why[usize::from(slot)] |= crate::fresh_stats::WHY_HALF;
+                }
             } else if let Some(format) = crate::descriptor::host::half_inexact(&view) {
                 once!(
                     format,
@@ -6258,6 +6266,9 @@ impl State {
                         && cast_conflict(handle)
                     {
                         fresh[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
+                        if let Some(why) = why.as_mut() {
+                            why[usize::from(group.slot)] |= crate::fresh_stats::WHY_CAST;
+                        }
                     }
                 }
             }
@@ -6280,6 +6291,9 @@ impl State {
                             && cast_conflict(handle)
                         {
                             fresh[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
+                            if let Some(why) = why.as_mut() {
+                                why[usize::from(group.slot)] |= crate::fresh_stats::WHY_CAST;
+                            }
                             break;
                         }
                     }
@@ -6347,6 +6361,9 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                if why.is_some() {
+                    crate::fresh_stats::overflow();
+                }
                 self.views_untold |= untold;
                 continue;
             }
@@ -6413,6 +6430,9 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                if why.is_some() {
+                    crate::fresh_stats::found(n);
+                }
                 let first = known.first;
                 // The same table at another place of the title's heap ([`content_tables`]): its own slots there
                 // are a table's as well, as those of the place it was made for were made so below.
@@ -6500,6 +6520,11 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
+            if let Some(why) = &why {
+                crate::fresh_stats::built(n, why[usize::from(slot)]);
+                // (Counts a table another list of the frame built already.)
+                let _ = crate::fresh_stats::built_elsewhere(key);
+            }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), aliased: false, title: title_first });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
@@ -6600,6 +6625,9 @@ impl State {
                                 Some(shadow) => {
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
                                         crate::port_cbv::in_place(size);
+                                        if why.is_some() {
+                                            crate::fresh_stats::cbv(true);
+                                        }
                                         continue;
                                     }
                                     crate::port_cbv::copied(false);
@@ -6613,6 +6641,10 @@ impl State {
                             host.make_null(index);
                             continue;
                         };
+                        if why.is_some() {
+                            crate::fresh_stats::cbv(false);
+                            crate::fresh_stats::submit_copy();
+                        }
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {

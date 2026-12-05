@@ -21,6 +21,7 @@
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+pub mod commit_breakdown;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -95,6 +96,7 @@ mod port_journal;
 mod port;
 #[cfg(windows)]
 mod heap_twin;
+mod fresh_stats;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
