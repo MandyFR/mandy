@@ -2045,12 +2045,34 @@ runs are small: read them as this PC's, not as a rule.
   - **Whole runs A B B A for the scene changes** (B with the switch). Frame p90: 112.3 to 88.9 in the first pair, but
     88.5 to 93.5 in the second. The wait for the list ahead: 25.5 to 22.8 and 18.6 to 16.6 ms. The steady median: 40.8
     and 40.1 ms without the switch, against 40.6 and 41.6 with it.
-  - **Result.** The wait goes, but the frame does not change in a way these runs can see; no pull request. A timeline
-    of the steady scene is consistent with this. It puts about half of the frame's chain in the title's own threads,
-    outside the runtime's spans: 18.5 of about 36 ms a frame, over 15 frames. No runtime part takes more than about 2
-    ms.
+  - **Result.** The wait goes, but the frame does not change in a way these runs can see; no pull request. The next
+    bullet shows why: the steady frame does not wait on these faults, it waits on the runtime's frame fence.
   - **Other switches.** `LEONIDA_GUARD_HOT=24`: the steady frame +0.25 +-0.13 and +0.20 +-0.15 ms (a little slower, as
     the fork measured). `LEONIDA_COPY_BESIDE`: -0.13 +-0.18 and -0.00 +-0.12 ms.
+- **What the steady frame waits for: the runtime's frame fence.** A timeline of the steady scene puts about half of
+  the frame's chain in the title's own threads, outside the runtime's spans (18.5 of about 36 ms a frame, over 15
+  frames; no runtime part above about 2 ms), led by one thread. The leading thread's part of it is a wait, not the
+  title's work.
+  - **What that thread runs.** In a run with the thread census and the timelines together, the title's busiest thread
+    was the one that led the chain. Windows' own CPU profile (`wpr`, 20 s of the steady scene, sampled user and kernel
+    stacks, some events lost; another run) has 9,988 samples of the title's busiest thread. 82 % of them are inside
+    one wait loop of the title's, 69 % on a single instruction of it. The loop reads a 64-bit value with
+    `monitorx`/`mwaitx` and sleeps between tries. Only 8.6 % of the samples are in the kernel, about half of that the
+    recorder's own stack walks. The census's 27 % kernel share for the same thread (from `GetThreadTimes`, charged by
+    clock tick) overstates a thread that sleeps this often; few of its kernel samples are faults.
+  - **What it waits for.** The loop is the title's limit on frames in flight. After it hands in frame N's token, it
+    waits until the previous frame's token is reached. A token is a queue and a fence value. The value is read through
+    the fence's slot 0x60, which on leonida's fence (a console method) is `gpu_address`: the address of the fence's
+    own value.
+  - **Measured from outside** (one run, a reader in another process reading the title's two tokens, its counts and the
+    fence's value about every millisecond; 1,158 frames in the steady scene). The fence is leonida's. In 98 % of
+    frames the wait ends within about 1 ms of the fence reaching the token. A token is reached 63.8 ms after it is
+    handed in (median; p10 56.3, p90 73.3), 1.5 frames. The thread stands a median 21.4 ms a frame waiting (p10 13.6,
+    p90 29.7), and zero in only one frame of 1,153. The frame's median is 42.5 ms.
+  - **So** on this PC the steady frame is paced by the frame fence: with two frames in flight, the thread that leads
+    the chain works about half of each frame and waits the other half for the fence to reach the previous frame's
+    token, about 64 ms (1.5 frames) after it was handed in. Relief elsewhere (the faults' lock wait above, the
+    submitting thread's work) did not move the frame.
 - **The texture passes' time caps in the scene changes.** In the scene changes the submitting thread waits for the
   list ahead of the frame (its texture half, `State::heap_textures`) about 20 ms a frame on average. Against the
   default: `LEONIDA_TEXTURE_STAGE_MS=8` with `LEONIDA_TEXTURE_CATCHUP=0`, two pairs, that wait 20.7 and 19.1 ms
