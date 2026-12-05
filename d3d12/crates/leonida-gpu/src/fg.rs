@@ -933,7 +933,15 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
     let r = s.reflex_set_options(&reflex);
     if !r.is_ok() {
         tracing::warn!(result = %r, "frame generation: Reflex not set");
-    } else if limit != 0 && reflex_on() {
+    } else {
+        let mode = match reflex_mode() {
+            sl::ReflexMode::eOff => "off",
+            sl::ReflexMode::eLowLatencyWithBoost => "on + boost",
+            _ => "on",
+        };
+        tracing::info!("frame generation: Reflex {mode} (LEONIDA_FG_REFLEX: 0 off, boost on + boost)");
+    }
+    if r.is_ok() && limit != 0 && reflex_on() {
         tracing::info!(
             rendered_fps = 1_000_000.0 / f64::from(limit),
             "frame generation: Reflex paces the rendered frames to this rate (LEONIDA_FG_LIMIT_FPS)"
