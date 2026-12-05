@@ -101,6 +101,19 @@ None of these need game files. Most run in seconds — the translator suite (ove
 multi-core machine, and native builds take longer — so run the targeted test file or crate while iterating and the
 relevant full suite once before the pull request:
 
+### Pick the suite and the Python
+
+- **Python 3.12+** is required for `make_game.py`, `tests/` and the documentation checks. Only
+  `scripts/run_gpu_tests.py` is documented to run on 3.10+. On 3.10 or 3.11 the tools stop with
+  `Python 3.12 or newer is needed`; treat that and the failures that follow it as an environment problem, not a
+  regression. Check with `python --version` before a batch.
+- **Targeted while iterating, one full suite before the PR**: one test file or `-p <crate>` first, then the suite
+  that owns the change. Do not run every suite for a documentation-only change.
+- **Say what ran and what did not**: a targeted file, a full suite, a subset with `--disasm-dir`, or a GPU run are
+  different evidence. A skipped test is not a pass; CMake omits tests when `llvm-mc`, `spirv-as` or
+  `glslangValidator` is missing, so run `ctest -N` before claiming they ran.
+- **CI has no GPU.** llvmpipe and WARP catch regressions, but they are not a result from a physical card.
+
 ```powershell
 python -I scripts/check_no_game_data.py            # every tracked file (or pass explicit paths)
 python -m compileall -q make_game.py tools tests
