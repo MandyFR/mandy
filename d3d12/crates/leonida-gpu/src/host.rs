@@ -1747,11 +1747,13 @@ fn create() -> windows::core::Result<Host> {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
-        } else if let Some(adapter) = chosen_adapter() {
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            crate::tdr::log();
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            // The card chosen (named, or the high-performance one) may not take a
+            // 12_0 device while Windows' default card does: that one is then used.
+            with_default_card_after_refusal(chosen_adapter(), |adapter| {
+                let unknown = adapter.and_then(|a| a.cast::<windows::core::IUnknown>().ok());
+                D3D12CreateDevice(unknown.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)
+            })?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1878,7 +1880,7 @@ impl Host {
 /// LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one.
 /// The value is part of the card's name, any case (`5060`, `RTX 5070`), or
 /// its index in DXGI's order (`#1`). Unset: the high-performance card. A value
-/// that matches no hardware card is logged with the list and ignored.
+/// that matches no hardware card is logged with the list, and the high-performance card is used.
 fn chosen_adapter() -> Option<IDXGIAdapter1> {
     chosen_adapter_logged(true)
 }
@@ -1899,6 +1901,22 @@ pub(crate) fn host_card_vendor() -> Option<u32> {
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()).ok().map(|d| d.VendorId)
+    }
+}
+
+/// Makes with the chosen card; if it refuses (a card that does not take the
+/// feature level while Windows' default card does), says so and makes with
+/// `None`, the default card, as before the choice was made here.
+fn with_default_card_after_refusal<A, T>(
+    chosen: Option<A>,
+    mut make: impl FnMut(Option<&A>) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    match chosen {
+        Some(adapter) => make(Some(&adapter)).or_else(|e| {
+            tracing::warn!(error = %e, "the chosen card refused the host device; Windows' default card is used");
+            make(None)
+        }),
+        None => make(None),
     }
 }
 
@@ -1965,14 +1983,14 @@ fn chosen_adapter_logged(log: bool) -> Option<IDXGIAdapter1> {
             seen.push(format!("#{i} {name}"));
         }
         if !log {
-            return None;
+            return high_performance_adapter(false);
         }
         tracing::warn!(
             want,
             cards = %seen.join(", "),
-            "LEONIDA_ADAPTER names no hardware card; Windows' default card is used"
+            "LEONIDA_ADAPTER names no hardware card; the high-performance card is used"
         );
-        None
+        high_performance_adapter(log)
     }
 }
 
@@ -4873,6 +4891,34 @@ mod relay_tests {
         assert_eq!(super::planes_format(false, true, false), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(super::planes_format(true, false, false), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(super::planes_format(true, true, true), DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    /// A card that refuses the device is replaced by the default card; one that
+    /// works, or no choice, is not.
+    #[test]
+    fn a_refusing_chosen_card_gives_way_to_the_default_card() {
+        use windows::Win32::Foundation::E_FAIL;
+        let mut asked = Vec::new();
+        let made = super::with_default_card_after_refusal(Some(7), |a| {
+            asked.push(a.copied());
+            if a.is_some() { Err(E_FAIL.into()) } else { Ok("default") }
+        });
+        assert_eq!(made.unwrap(), "default");
+        assert_eq!(asked, [Some(7), None]);
+        asked.clear();
+        let made = super::with_default_card_after_refusal(Some(7), |a| {
+            asked.push(a.copied());
+            Ok("chosen")
+        });
+        assert_eq!(made.unwrap(), "chosen");
+        assert_eq!(asked, [Some(7)]);
+        asked.clear();
+        let made: windows::core::Result<()> = super::with_default_card_after_refusal(None::<u8>, |a| {
+            asked.push(a.copied().map(i32::from));
+            Err(E_FAIL.into())
+        });
+        assert!(made.is_err());
+        assert_eq!(asked, [None]);
     }
 
     /// A removed device's fence value is not a value reached.
