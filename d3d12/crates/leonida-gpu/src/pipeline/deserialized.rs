@@ -340,9 +340,22 @@ mod tests {
         }
     }
 
+    /// The nine words of a description, tied by lifetime to the [`Pieces`] they point into.
+    struct Description<'a> {
+        w: [u64; WORDS],
+        _pieces: std::marker::PhantomData<&'a Pieces>,
+    }
+
+    impl std::ops::Deref for Description<'_> {
+        type Target = [u64; WORDS];
+        fn deref(&self) -> &[u64; WORDS] {
+            &self.w
+        }
+    }
+
     /// The nine words for `p`, pointing at its vectors.
-    fn description(p: &Pieces) -> [u64; WORDS] {
-        [
+    fn description(p: &Pieces) -> Description<'_> {
+        let w = [
             0,
             p.packet.as_ptr() as u64,
             p.packet.len() as u64,
@@ -352,7 +365,8 @@ mod tests {
             p.code.len() as u64,
             p.shader.as_ptr() as u64,
             p.shader.len() as u64,
-        ]
+        ];
+        Description { w, _pieces: std::marker::PhantomData }
     }
 
     fn container_of(words: &[u64; WORDS]) -> Result<Vec<u8>, Refusal> {
@@ -444,7 +458,7 @@ mod tests {
         let p = pieces();
         let good = description(&p);
         let refuse = |edit: &dyn Fn(&mut [u64; WORDS]), why: Refusal| {
-            let mut words = good;
+            let mut words = *good;
             edit(&mut words);
             assert_eq!(container_of(&words), Err(why));
         };
@@ -469,7 +483,7 @@ mod tests {
         assert_eq!(read_description(0x1000), Err(Refusal::Unreadable));
 
         // The refused call itself: error code, out null.
-        let mut bad = good;
+        let mut bad = *good;
         bad[5] = 0;
         let mut out = 0x10 as This;
         assert_eq!(body(&bad, &mut out), E_INVALIDARG);

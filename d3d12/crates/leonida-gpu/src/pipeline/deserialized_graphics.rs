@@ -616,7 +616,8 @@ mod tests {
     }
 
     impl Pieces {
-        fn words(&self) -> [u64; 33] {
+        /// The words, borrowing `self`: they hold raw pointers into its vectors, so they cannot outlive it.
+        fn words(&self) -> Words<'_> {
             let mut w = [0u64; 33];
             w[1] = self.a.as_ptr() as u64;
             w[2] = self.a.len() as u64;
@@ -630,7 +631,26 @@ mod tests {
                     w[8 + 4 * k] = m.len() as u64;
                 }
             }
-            w
+            Words { w, _pieces: std::marker::PhantomData }
+        }
+    }
+
+    /// The description words of a [`Pieces`], tied to it by lifetime.
+    struct Words<'a> {
+        w: [u64; 33],
+        _pieces: std::marker::PhantomData<&'a Pieces>,
+    }
+
+    impl std::ops::Deref for Words<'_> {
+        type Target = [u64; 33];
+        fn deref(&self) -> &[u64; 33] {
+            &self.w
+        }
+    }
+
+    impl std::ops::DerefMut for Words<'_> {
+        fn deref_mut(&mut self) -> &mut [u64; 33] {
+            &mut self.w
         }
     }
 
@@ -810,10 +830,10 @@ mod tests {
         known_container("vertex", print, None, 8);
         let good = pieces(false, None, print);
         assert_eq!(call(&good).0, S_OK);
-        let refused = |edit: &dyn Fn(&mut Pieces, &mut [u64; 33])| {
-            let mut p = pieces(false, None, print);
+        let refused = |edit: &dyn Fn(&mut [u64; 33])| {
+            let p = pieces(false, None, print);
             let mut w = p.words();
-            edit(&mut p, &mut w);
+            edit(&mut w);
             // Edits to the pieces move nothing: rebuild the words after, then apply the word edits.
             let mut out = 0x10 as This;
             let hr = make(w.as_ptr() as usize, iid(), &mut out);
@@ -821,17 +841,17 @@ mod tests {
             hr
         };
         // A block of the fetch stage; a hull stage.
-        assert_eq!(refused(&|_, w| { w[29] = 0x1000; w[30] = 8; w[31] = 0x1000; w[32] = 0x30; }), E_INVALIDARG);
-        assert_eq!(refused(&|_, w| { w[17] = 0x1000; w[18] = 8; }), E_INVALIDARG);
+        assert_eq!(refused(&|w| { w[29] = 0x1000; w[30] = 8; w[31] = 0x1000; w[32] = 0x30; }), E_INVALIDARG);
+        assert_eq!(refused(&|w| { w[17] = 0x1000; w[18] = 8; }), E_INVALIDARG);
         // The packet: null, too short, too long.
-        assert_eq!(refused(&|_, w| w[1] = 0), E_INVALIDARG);
-        assert_eq!(refused(&|_, w| w[2] = 379), E_INVALIDARG);
-        assert_eq!(refused(&|_, w| w[2] = 521), E_INVALIDARG);
+        assert_eq!(refused(&|w| w[1] = 0), E_INVALIDARG);
+        assert_eq!(refused(&|w| w[2] = 379), E_INVALIDARG);
+        assert_eq!(refused(&|w| w[2] = 521), E_INVALIDARG);
         // The metadata: null, shorter than its header.
-        assert_eq!(refused(&|_, w| w[3] = 0), E_INVALIDARG);
-        assert_eq!(refused(&|_, w| w[4] = 0x4f), E_INVALIDARG);
+        assert_eq!(refused(&|w| w[3] = 0), E_INVALIDARG);
+        assert_eq!(refused(&|w| w[4] = 0x4f), E_INVALIDARG);
         // The vertex stage's metadata: smaller than a head and a fingerprint.
-        assert_eq!(refused(&|_, w| w[8 + 4] = 0x20), E_INVALIDARG);
+        assert_eq!(refused(&|w| w[8 + 4] = 0x20), E_INVALIDARG);
         // The description itself.
         let mut out = 0x10 as This;
         assert_eq!(make(0, iid(), &mut out), E_INVALIDARG);
@@ -854,7 +874,7 @@ mod tests {
         assert_eq!(call(&bad).0, E_INVALIDARG);
         // A page nobody maps.
         #[cfg(windows)]
-        assert_eq!(refused(&|_, w| w[3] = 0x1000), E_INVALIDARG);
+        assert_eq!(refused(&|w| w[3] = 0x1000), E_INVALIDARG);
     }
 
     #[test]

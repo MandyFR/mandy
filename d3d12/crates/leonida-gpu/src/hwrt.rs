@@ -5923,7 +5923,7 @@ mod tests {
     #[test]
     fn the_largest_index_of_either_size() {
         assert_eq!(max_index_of(&[1, 0, 0xFF, 0xFF, 3, 0], true), 0xFFFF);
-        assert_eq!(max_index_of(&[1, 0, 0, 0, 5, 0, 1, 0], false), 0x1_0005_u32.min(0x0001_0005));
+        assert_eq!(max_index_of(&[1, 0, 0, 0, 5, 0, 1, 0], false), 0x1_0005);
         assert_eq!(max_index_of(&[9, 0, 7], true), 9, "a tail short of an index is left out");
         assert_eq!(max_index_of(&[], false), 0);
     }
