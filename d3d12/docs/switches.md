@@ -847,5 +847,6 @@ Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 - `LEONIDA_BVH_SIZE_ANSWER`
 - `LEONIDA_PLAYER_PROBE_MAX`
 - `LEONIDA_READ_WATCH`
+- `LEONIDA_REFLEX`
 - `LEONIDA_REFRESH_NEXT`
 - `LEONIDA_SOFT_VIEWS`
