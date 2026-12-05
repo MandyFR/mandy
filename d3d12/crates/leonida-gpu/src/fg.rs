@@ -2051,8 +2051,7 @@ pub(crate) fn hudless_submitted(id: u64) {
 /// are composed), and the copy that belongs to this present, if any.
 fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> Option<Held> {
     let on = generating && hudless_switch();
-    let was = HUDLESS_ON.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if on && !HUDLESS_ON.load(Ordering::Relaxed) {
         static TOLD: AtomicBool = AtomicBool::new(false);
         if !TOLD.swap(true, Ordering::Relaxed) {
             tracing::info!(
@@ -2060,6 +2059,20 @@ fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> O
             );
         }
     }
+    hudless_copy_at_present(on, presented)
+}
+
+/// Leonida: the same copy for FSR 3 frame generation (`crate::fsr`, whose presents have no Streamline state and so
+/// never reach [`present_start`]'s share): `on` arms the draws (FidelityFX generates and
+/// `LEONIDA_FSR_FRAMEGEN_HUDLESS`, on unless `0`), and the copy of `presented` (Series X's one plane)
+/// that belongs to this present comes back with its size, always a copy's destination.
+pub(crate) fn hudless_for_fsr(on: bool, presented: Option<&ID3D12Resource>) -> Option<(ID3D12Resource, [u32; 2])> {
+    hudless_copy_at_present(on, presented).map(|held| (held.texture, held.size))
+}
+
+/// [`hudless_at_present`] once its switch is read: draws looked at from now on (`on`) or not, and the copy.
+fn hudless_copy_at_present(on: bool, presented: Option<&ID3D12Resource>) -> Option<Held> {
+    let was = HUDLESS_ON.swap(on, Ordering::Relaxed);
     if !on {
         if was {
             // Generation went off: nothing older stands for a frame when it comes on again. (The
