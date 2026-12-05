@@ -140,6 +140,7 @@ mod shadow;
 mod tiles;
 pub mod signature;
 mod switch;
+mod card_budget;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
