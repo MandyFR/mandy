@@ -1484,6 +1484,25 @@ pub(crate) fn dispatch_sizes_line(frames: f64) {
     }
 }
 
+/// Since the last frame-rate line: draws not recorded for a sample mask that keeps no pixel
+/// ([`State::masked_out`]).
+static MASKED_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// For the frame-rate line: the draws [`State::masked_out`] left out (`LEONIDA_SKIP_MASKED_OUT=1`).
+pub(crate) fn masked_line(frames: f64) {
+    let n = MASKED_OUT.swap(0, Ordering::Relaxed) as f64 / frames;
+    if n > 0.0 {
+        tracing::info!("draws left out per frame for a sample mask that keeps no pixel (LEONIDA_SKIP_MASKED_OUT=1): {n:.1}");
+    }
+}
+
+/// [`State::masked_out`]'s decision, once the mask keeps no pixel: `compute` a compute pipeline,
+/// `stages` its stage count (a pixel stage follows the first), `first_writes` whether the first
+/// stage can write through unordered access (`None`: no stage). Pure, for testing.
+fn masked_out_for(compute: bool, stages: usize, first_writes: Option<bool>) -> bool {
+    !compute && stages >= 2 && first_writes == Some(false)
+}
+
 /// Whether a title's wait for every shader write is recorded: `waited`, its
 /// list has had one and nothing since that can write through unordered
 /// access; `merge`, [`barrier_merge`].
@@ -2921,6 +2940,28 @@ impl State {
     /// quad it keeps (`leonida_shader::emit::quad_pixels`; a list's reset keeps every pixel).
     pub(crate) fn set_sample_mask(&mut self, mask: u64) {
         self.pixel_mask = leonida_shader::emit::quad_pixels(mask);
+    }
+
+    /// A draw under a sample mask that keeps no pixel of any quad, with a pixel shader and a first
+    /// stage that writes nothing but its outputs: nothing of it exists, so it is not recorded
+    /// (`LEONIDA_SKIP_MASKED_OUT=1`; the level-of-detail fades draw such a mask). Counted in
+    /// [`masked_line`]. Never a draw whose first stage can store to buffers or textures
+    /// (`Translated::writes`; true when its code is not known), nor one without a pixel stage
+    /// (a depth-only draw is not masked), nor a compute dispatch.
+    ///
+    /// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/draw.rs (`masked_out`).
+    fn masked_out(&self) -> bool {
+        if self.pixel_mask != Some(0) || !crate::asked!("LEONIDA_SKIP_MASKED_OUT") {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        let out = masked_out_for(p.compute, p.stages.len(), p.stages.first().map(|s| s.translated().writes));
+        if out {
+            MASKED_OUT.fetch_add(1, Ordering::Relaxed);
+        }
+        out
     }
 
     /// The host pipeline for a graphics draw: the one for the bound formats
@@ -5930,6 +5971,9 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        if self.masked_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         // (A test of the mesh programs leaves some out on purpose.)
@@ -6763,6 +6807,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.masked_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::fg::hudless_wanted() {
@@ -6900,6 +6947,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.masked_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -7316,6 +7366,10 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        // (done: nothing of it exists)
+        if kind != DISPATCH && self.masked_out() {
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -7979,6 +8033,27 @@ mod sample_mask_tests {
         s.set_sample_mask(0x0000_ffff_ffff_0000);
         s.reset(std::ptr::null());
         assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+    }
+
+    /// A draw is left out only for a graphics pipeline with a pixel stage whose first stage cannot
+    /// write through unordered access (or whose code is not known: `writes` is then true).
+    #[test]
+    fn a_masked_out_draw_is_left_out_only_when_nothing_of_it_is_seen() {
+        assert!(masked_out_for(false, 2, Some(false)));
+        assert!(!masked_out_for(false, 2, Some(true)), "a first stage that stores is recorded");
+        assert!(!masked_out_for(false, 1, Some(false)), "a depth-only draw is not masked");
+        assert!(!masked_out_for(true, 2, Some(false)), "a compute pipeline");
+        assert!(!masked_out_for(false, 0, None));
+    }
+
+    /// The mask keeps no pixel only after `set_sample_mask(0)`; the switch is off by default, so
+    /// the state alone never leaves a draw out.
+    #[test]
+    fn the_switch_is_off_by_default() {
+        let mut s = State::default();
+        s.set_sample_mask(0);
+        assert_eq!(s.pixel_mask, Some(0));
+        assert!(!s.masked_out());
     }
 }
 
