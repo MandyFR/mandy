@@ -1816,6 +1816,9 @@ extern "system" fn query_queue1(this: QueueRef, info: *mut u8) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
+/// The decoder's version, for the BCPack cache's keys.
+static BCPACK_VERSION: OnceLock<[u8; 16]> = OnceLock::new();
+
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
@@ -1865,23 +1868,50 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let _reading = leonida_gpu::timeline::span("streaming: reading the source");
         read_source(request).map_err(|hr| fail(hr, "reading the source"))?
     };
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let _inflating = leonida_gpu::timeline::span("streaming: inflating");
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
+    // Leonida (ported from CNF-Larp `larp-hle/src/modules/dstorage/store.rs`): with
+    // `LEONIDA_BCPACK_CACHE=1`, what this request's compressed bytes decoded to on an earlier run.
+    let cache = if bc != 0 { super::bcpack_cache::global() } else { None };
+    let cache_key = cache.map(|_| {
+        let version = BCPACK_VERSION.get_or_init(super::bcpack_cache::decoder_version);
+        super::bcpack_cache::key(
+            version,
+            options & (ZLIB | BCPACK),
+            request.intermediate_size,
+            request.destination_size,
+            &source,
+        )
+    });
+    // The console's order: zlib first, then BCPack. (Only when the cache has no answer.)
+    let mut unpacked: Option<Vec<u8>> = None;
     into_destination(request, size, |out| match tables {
         Some(tables) => {
+            if let (Some(cache), Some(key)) = (cache, &cache_key) {
+                let _reading = leonida_gpu::timeline::span("streaming: BCPack cache read");
+                if cache.get(key, out) {
+                    return Ok(out.len());
+                }
+            }
+            let packed: &[u8] = if options & ZLIB != 0 {
+                if unpacked.is_none() {
+                    let _inflating = leonida_gpu::timeline::span("streaming: inflating");
+                    let mut packed = vec![0; request.intermediate_size as usize];
+                    let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+                    packed.truncate(n);
+                    unpacked = Some(packed);
+                }
+                unpacked.as_deref().unwrap_or_default()
+            } else {
+                &source
+            };
             let _unpacking = leonida_gpu::timeline::span("streaming: unpacking BCPack");
-            bcpack_dump(bc, &source, out.len());
-            bcpack::decode(bc, &source, out, tables)
-                .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            bcpack_dump(bc, packed, out.len());
+            bcpack::decode(bc, packed, out, tables)
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+            // Queued for a thread of the cache's own, which writes it.
+            if let (Some(cache), Some(key)) = (cache, &cache_key) {
+                cache.put(key, out);
+            }
+            Ok(out.len())
         }
         None => {
             let _inflating = leonida_gpu::timeline::span("streaming: inflating");

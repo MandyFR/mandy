@@ -116,7 +116,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 |---|---|---|---|---|---|---|
 | `LEONIDA_CACHE_DIR` | see the code |  | yes |  | `leonida-core/config.rs` +2 |  |
 | `LEONIDA_CONFIG` | see the code |  |  |  | `leonida-core/config.rs` +2 | Resolution order for each value: environment variable, then the config file (`LEONIDA_CONFIG`, else `./leonida.toml`), then the default. |
-| `LEONIDA_DATA_DIR` | see the code |  |  |  | `leonida-core/config.rs` +2 |  |
+| `LEONIDA_DATA_DIR` | see the code |  |  |  | `leonida-core/config.rs` +3 | The folder is `bcpack-cache` under the player's data folder (`LEONIDA_DATA_DIR`), in a subfolder named for the decoder's version: another decoder ignores the old entries and deletes that subfolder. |
 | `LEONIDA_LOG` | see the code |  | yes |  | `leonida-core/logging.rs` +2 | Filter with `LEONIDA_LOG` (falls back to `RUST_LOG`), e.g. |
 | `LEONIDA_TEST_TITLES` | see the code |  |  |  | `leonida-core/config.rs` |  |
 
@@ -696,6 +696,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_ALIAS_CHUNK` | see the code | yes |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_ALIAS_CHUNK=&lt;pages&gt;`, 16 unless set; 0: the whole range at once, as before. |
 | `LEONIDA_ALIAS_SAME` | see the code | yes |  |  | `leonida-hle/modules/xmem.rs` | Whether [`map_alias`] leaves a page mapped that shows the page it is to show already (`LEONIDA_ALIAS_SAME=0`: unmapped and mapped again, as before). |
 | `LEONIDA_AUDIO_CAPTURE_OF` | see the code |  |  |  | `leonida-hle/modules/audio/capture.rs` |  |
+| `LEONIDA_BCPACK_CACHE` | see the code |  |  |  | `leonida-hle/modules/bcpack_cache.rs` +1 | ...ries go first when the folder is over its size. Off unless `LEONIDA_BCPACK_CACHE=1`.... |
+| `LEONIDA_BCPACK_CACHE_GB` | see the code |  |  |  | `leonida-hle/modules/bcpack_cache.rs` | `LEONIDA_BCPACK_CACHE_GB=&lt;n&gt;` bounds the size (8 by default). |
 | `LEONIDA_BCPACK_DUMP` | see the code |  |  | yes | `leonida-hle/modules/dstorage.rs` | Leonida: with `LEONIDA_BCPACK_DUMP=&lt;folder&gt;`, the first 400 BCPack streams of each BC format are written there as they come (`bc&lt;n&gt;-&lt;k&gt;.bin`: the format and the unpacked size as two little-endian u32, then the stream), t... |
 | `LEONIDA_DSP_CONVOLVE` | see the code |  |  |  | `leonida-hle/modules/dsp.rs` | `LEONIDA_DSP_CONVOLVE=0` turns that off. shortcut: stereo and 512-frame convolutions and the other block transforms are not computed; their outputs are zeros. |
 | `LEONIDA_DSP_GAIN` | see the code |  |  |  | `leonida-hle/modules/dsp.rs` | What the computed convolutions are scaled by: `LEONIDA_DSP_GAIN`, else 2. |
