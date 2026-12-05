@@ -1472,8 +1472,8 @@ fn base_priority(screens_only: bool) -> i32 {
     if !screens_only && lowest_workers() { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
 }
 
-/// `LEONIDA_PIPELINE_LOWEST` (on unless `0`), read once: [`base_priority`] runs at every
-/// lowering of a boosted worker.
+/// Whether workers run at the lowest priority (the switch of [`spawn_worker`]), read once:
+/// [`base_priority`] runs at every lowering of a boosted worker.
 fn lowest_workers() -> bool {
     static LOWEST: OnceLock<bool> = OnceLock::new();
     *LOWEST.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0"))
