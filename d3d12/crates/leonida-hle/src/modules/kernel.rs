@@ -379,7 +379,7 @@ unsafe impl Sync for TitleArgv {}
 /// A title argument in the ANSI code page, as Windows' narrow `argv` gives
 /// it. `None` for one with a NUL in it: a C string cannot hold the rest.
 fn narrow_arg(a: &str) -> Option<std::ffi::CString> {
-    if a.contains(' ') {
+    if a.contains('\0') {
         return None;
     }
     Some(host::ansi(&a.encode_utf16().chain(Some(0)).collect::<Vec<_>>()))
