@@ -68,6 +68,13 @@ pub(crate) struct Pending {
     /// formats bound at a draw ([`for_formats`]): a chain, one link per set.
     pub(crate) formats: TargetFormats,
     variant: OnceLock<Arc<Pending>>,
+    /// Its shaders without the state ([`family_of`]): the title's pipelines of
+    /// one family differ only in their state ([`warm_siblings`]).
+    family: u64,
+    /// Queued ahead as a sibling ([`warm_siblings`]), and taken by a worker
+    /// from the siblings' list ([`Queue::siblings`]).
+    sibling: AtomicBool,
+    was_sibling: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -216,6 +223,7 @@ impl Pending {
                 key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
             }
         }
+        let family = family_of(&key);
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
@@ -228,6 +236,9 @@ impl Pending {
             left_out,
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
+            family,
+            sibling: AtomicBool::new(false),
+            was_sibling: AtomicBool::new(false),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -523,9 +534,24 @@ pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Opti
     p.made.get()?.as_ref()
 }
 
-fn note_use(p: &Pending) {
+fn note_use(p: &Arc<Pending>) {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
+        first_use(p);
+    }
+}
+
+/// A draw or dispatch asked for `p` for the first time: noted for the next
+/// launch's early list, and, when it is new to that list and not made yet,
+/// its siblings are queued ahead ([`warm_siblings`]).
+fn first_use(p: &Arc<Pending>) {
+    if p.sibling.load(Ordering::Relaxed) {
+        SIBLINGS_ASKED.fetch_add(1, Ordering::Relaxed);
+        if p.made.get().is_some() {
+            SIBLINGS_READY.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if super::library::note_used(&p.key) && p.made.get().is_none() {
+        warm_siblings(p);
     }
 }
 
@@ -595,15 +621,20 @@ pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
 /// [`adopt`]; `by_title`: the title created it (the prefetch's own are not counted as found).
 fn adopt_from(p: Pending, by_title: bool) -> Arc<Pending> {
     let keep = prefetch_on() && !p.shaders.is_empty() && super::library::listed(&p.key);
-    adopt_in(&PREFETCHED, p, by_title, keep)
+    let (p, new) = adopt_in(&PREFETCHED, p, by_title, keep);
+    if new {
+        note_family(&p);
+    }
+    p
 }
 
 type Prefetched = Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>>;
 
 /// [`adopt_from`] with the map and whether `p` is one to keep for its key.
-fn adopt_in(map: &Prefetched, p: Pending, by_title: bool, keep: bool) -> Arc<Pending> {
+/// The pipeline, and whether it is new (not one made ready before).
+fn adopt_in(map: &Prefetched, p: Pending, by_title: bool, keep: bool) -> (Arc<Pending>, bool) {
     if !keep {
-        return Arc::new(p);
+        return (Arc::new(p), true);
     }
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
     match map.get_or_insert_default().entry(p.key.clone()) {
@@ -611,7 +642,7 @@ fn adopt_in(map: &Prefetched, p: Pending, by_title: bool, keep: bool) -> Arc<Pen
             let ready = made_ready.get().clone();
             drop(map);
             if !by_title {
-                return ready;
+                return (ready, false);
             }
             let (adopted, made) = adopted(ready.made.get().is_some());
             if adopted.is_power_of_two() {
@@ -623,9 +654,9 @@ fn adopt_in(map: &Prefetched, p: Pending, by_title: bool, keep: bool) -> Arc<Pen
                     "title pipelines found made ready by the prefetch (LEONIDA_PIPELINE_PREFETCH)"
                 );
             }
-            ready
+            (ready, false)
         }
-        std::collections::hash_map::Entry::Vacant(new) => new.insert(Arc::new(p)).clone(),
+        std::collections::hash_map::Entry::Vacant(new) => (new.insert(Arc::new(p)).clone(), true),
     }
 }
 
@@ -634,6 +665,117 @@ fn adopt_in(map: &Prefetched, p: Pending, by_title: bool, keep: bool) -> Arc<Pen
 fn adopted(made: bool) -> (u64, u64) {
     let made_now = if made { PREFETCH_ADOPTED_MADE.fetch_add(1, Ordering::Relaxed) + 1 } else { PREFETCH_ADOPTED_MADE.load(Ordering::Relaxed) };
     (PREFETCH_ADOPTED.fetch_add(1, Ordering::Relaxed) + 1, made_now)
+}
+
+/// The family of the shaders hashed so far into a pipeline's key (stages
+/// and shader hashes, before its state).
+fn family_of(shaders: &blake3::Hasher) -> u64 {
+    let hash = shaders.finalize();
+    let bytes: [u8; 8] = hash.as_bytes()[..8].try_into().expect("32 bytes");
+    u64::from_le_bytes(bytes)
+}
+
+/// The title's graphics pipelines by family ([`Pending::family`]): the same
+/// shaders with other state (blend, depth, targets, topology).
+static FAMILIES: Mutex<Option<std::collections::HashMap<u64, Vec<std::sync::Weak<Pending>>>>> = Mutex::new(None);
+
+/// Pipelines queued ahead as siblings ([`warm_siblings`]), those of them a
+/// draw asked for later, and those it found made.
+static SIBLINGS: AtomicU64 = AtomicU64::new(0);
+static SIBLINGS_ASKED: AtomicU64 = AtomicU64::new(0);
+static SIBLINGS_READY: AtomicU64 = AtomicU64::new(0);
+
+/// Notes a pipeline the title created in its family.
+fn note_family(p: &Arc<Pending>) {
+    if p.graphics.is_none() || p.shaders.is_empty() || siblings_most() == 0 {
+        return;
+    }
+    let mut families = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+    let family = families.get_or_insert_default().entry(p.family).or_default();
+    family.push(Arc::downgrade(p));
+    // (Pipelines the title has released leave the list now and then.)
+    if family.len() >= 16 && family.len().is_power_of_two() {
+        family.retain(|q| q.strong_count() > 0);
+    }
+}
+
+/// `LEONIDA_PIPELINE_SIBLINGS=n`: at most n siblings queued for one first
+/// use (off by default; unset, `0` or anything that is not a number: none;
+/// at most 64). Darner's default is 8.
+fn siblings_most() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| siblings_most_from(std::env::var("LEONIDA_PIPELINE_SIBLINGS").ok().as_deref()))
+}
+
+fn siblings_most_from(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(64)
+}
+
+/// The siblings of `p` to make ahead: the title's other pipelines of its
+/// family that are not queued, made or left out, at most `most`, in the
+/// order the title created them.
+fn siblings_of(p: &Arc<Pending>, family: &[std::sync::Weak<Pending>], most: usize) -> Vec<Arc<Pending>> {
+    family
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .filter(|q| {
+            !Arc::ptr_eq(q, p)
+                && q.key != p.key
+                && q.left_out.is_none()
+                && q.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                && q.made.get().is_none()
+        })
+        .take(most)
+        .collect()
+}
+
+/// Predictive warming: a draw asked for `p`, a pipeline no run drew with
+/// before, and it is not made. The title creates a material's pipelines with
+/// its other states (another pass, blend or target) well before it draws
+/// with them, but they are made only at their first draw: a camera cut to a
+/// character or a place not seen yet brought each of them in turn, a frame
+/// held up to half a second for each. Its siblings are queued now, behind
+/// everything a draw asked for and the early list, a few workers at a time
+/// ([`sibling_limit`]), so that the next draws of the family find them made
+/// or under way.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
+/// crates/darner-gpu/src/pipeline/make.rs: `warm_siblings`), GPL-3.0-or-later.
+fn warm_siblings(p: &Arc<Pending>) {
+    let most = siblings_most();
+    if most == 0 || p.graphics.is_none() || !workers() {
+        return;
+    }
+    let siblings = {
+        let families = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(family) = families.as_ref().and_then(|f| f.get(&p.family)) else { return };
+        siblings_of(p, family, most)
+    };
+    if siblings.is_empty() {
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued: u64 = 0;
+    for q in &siblings {
+        if queue.push_sibling(q) {
+            queued += 1;
+        }
+    }
+    drop(queue);
+    if queued == 0 {
+        return;
+    }
+    PEAK.fetch_max(WAITING.fetch_add(queued, Ordering::Relaxed) + queued, Ordering::Relaxed);
+    let before = SIBLINGS.fetch_add(queued, Ordering::Relaxed);
+    if (before + queued).ilog2() != before.checked_ilog2().unwrap_or(u32::MAX) {
+        tracing::info!(
+            queued = before + queued,
+            asked_for = SIBLINGS_ASKED.load(Ordering::Relaxed),
+            found_made = SIBLINGS_READY.load(Ordering::Relaxed),
+            "pipelines queued ahead with a sibling's first draw (LEONIDA_PIPELINE_SIBLINGS)"
+        );
+    }
+    AVAILABLE.notify_all();
 }
 
 /// At the title's first pipeline: the early list's pipelines are described
@@ -1148,6 +1290,11 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    /// Siblings of a pipeline a draw asked for, queued ahead
+    /// ([`warm_siblings`]): after the early and slow lists, and how many of
+    /// them are being made ([`sibling_limit`]).
+    siblings: VecDeque<Arc<Pending>>,
+    siblings_now: usize,
 }
 
 impl Queue {
@@ -1158,7 +1305,23 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            siblings: VecDeque::new(),
+            siblings_now: 0,
         }
+    }
+
+    /// Queues `p` as a sibling made ahead ([`warm_siblings`]), if it is not
+    /// queued: whether it was.
+    fn push_sibling(&mut self, p: &Arc<Pending>) -> bool {
+        if p.queue_state
+            .compare_exchange(NOT_QUEUED, EARLY, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        p.sibling.store(true, Ordering::Relaxed);
+        self.siblings.push_back(p.clone());
+        true
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -1230,6 +1393,13 @@ impl Queue {
                     self.slow_now += 1;
                 }
             }
+            if p.is_none() && self.siblings_now < sibling_limit() {
+                p = unclaimed(&mut self.siblings);
+                if let Some(p) = &p {
+                    p.was_sibling.store(true, Ordering::Relaxed);
+                    self.siblings_now += 1;
+                }
+            }
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1261,6 +1431,17 @@ fn start(p: &Arc<Pending>, priority: u8) {
         // alone: it would leave the pipeline to nobody.)
         AVAILABLE.notify_all();
     }
+}
+
+/// Workers that take any pipeline (not passes over the screen alone).
+static GENERAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many siblings made ahead ([`warm_siblings`]) the workers make at once:
+/// a quarter of them, at least one. A sibling is a guess: a driver compile of
+/// one holds a worker for half a second or more, and a pipeline a draw then
+/// asked for would wait for a worker.
+fn sibling_limit() -> usize {
+    (GENERAL_WORKERS.load(Ordering::Relaxed) / 4).max(1)
 }
 
 /// Workers that make passes over the screen alone, besides the others.
@@ -1342,6 +1523,7 @@ fn workers() -> bool {
             crate::residency::limited_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
+        GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         guard::start(worker_lost);
         for i in 0..workers + screens {
@@ -1379,9 +1561,13 @@ fn spawn_worker(slot: usize, screens_only: bool) -> bool {
                     let _compile = guard::Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
-                if p.was_slow.load(Ordering::Relaxed) {
+                let (slow, sibling) = (p.was_slow.load(Ordering::Relaxed), p.was_sibling.swap(false, Ordering::Relaxed));
+                if slow || sibling {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.slow_now -= 1;
+                    if slow {
+                        queue.slow_now -= 1;
+                    }
+                    queue.siblings_now -= usize::from(sibling);
                     AVAILABLE.notify_all();
                 }
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -1437,6 +1623,11 @@ fn worker_lost(slot: usize, p: Arc<Pending>, screens_only: bool) {
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         queue.slow_now = queue.slow_now.saturating_sub(1);
+        AVAILABLE.notify_all();
+    }
+    if p.was_sibling.swap(false, Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.siblings_now = queue.siblings_now.saturating_sub(1);
         AVAILABLE.notify_all();
     }
     WAITING.fetch_sub(1, Ordering::Relaxed);
@@ -2421,16 +2612,83 @@ mod tests {
         let map: Prefetched = Mutex::new(None);
         let before = PREFETCH_ADOPTED.load(Ordering::Relaxed);
         // The prefetch described it first: the title's creation finds it, once counted.
-        let ready = adopt_in(&map, keyed("one"), false, true);
-        assert!(Arc::ptr_eq(&ready, &adopt_in(&map, keyed("one"), true, true)));
+        let ready = adopt_in(&map, keyed("one"), false, true).0;
+        assert!(Arc::ptr_eq(&ready, &adopt_in(&map, keyed("one"), true, true).0));
         assert_eq!(PREFETCH_ADOPTED.load(Ordering::Relaxed), before + 1);
         // The title created it first: the prefetch's description is not a find.
-        let created = adopt_in(&map, keyed("two"), true, true);
-        assert!(Arc::ptr_eq(&created, &adopt_in(&map, keyed("two"), false, true)));
+        let created = adopt_in(&map, keyed("two"), true, true).0;
+        assert!(Arc::ptr_eq(&created, &adopt_in(&map, keyed("two"), false, true).0));
         assert_eq!(PREFETCH_ADOPTED.load(Ordering::Relaxed), before + 1);
         // One not on the early list (or with the switch off) is its own.
-        let (a, b) = (adopt_in(&map, keyed("three"), true, false), adopt_in(&map, keyed("three"), true, false));
+        let (a, b) = (adopt_in(&map, keyed("three"), true, false).0, adopt_in(&map, keyed("three"), true, false).0);
         assert!(!Arc::ptr_eq(&a, &b));
         assert_eq!(map.lock().unwrap().as_ref().map(std::collections::HashMap::len), Some(2));
+    }
+
+    #[test]
+    fn siblings_are_made_after_the_early_and_slow_lists_a_few_at_a_time() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (early, slow, a, b, asked) = (new(), new(), new(), new(), new());
+        let mut queue = Queue::new();
+        assert!(queue.push_sibling(&a));
+        assert!(queue.push_sibling(&b));
+        assert!(!queue.push_sibling(&a), "queued once");
+        assert_eq!(queue.push_as(&slow, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert!(a.sibling.load(Ordering::Relaxed));
+        // The early one, then the slow one (one at a time), then one sibling at a time.
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &slow));
+        // Then siblings, as many at once as the limit allows (a quarter of the workers, at least one).
+        let mut made = 0;
+        while let Some(p) = queue.pop(false, 1) {
+            assert!(p.was_sibling.load(Ordering::Relaxed));
+            made += 1;
+        }
+        assert_eq!(made, sibling_limit().min(2));
+        assert_eq!(queue.siblings_now, made);
+        queue.siblings_now = 0;
+        // One a draw asked for meanwhile goes with the requests, and is not made twice.
+        let d = new();
+        assert!(queue.push_sibling(&d));
+        assert_eq!(queue.push(&d, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &d));
+        assert!(queue.pop(false, 1).is_none());
+        // A request goes before every sibling.
+        let c = new();
+        assert!(queue.push_sibling(&c));
+        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &c));
+    }
+
+    #[test]
+    fn the_siblings_are_the_family_not_queued_nor_made() {
+        // Same shaders, other state: no shaders here, so the family is the empty one for each.
+        let new = |key: &str| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = key.to_owned();
+            Arc::new(p)
+        };
+        let (asked, queued, other, same) = (new("a"), new("b"), new("c"), new("a"));
+        queued.queue_state.store(EARLY, Ordering::Relaxed);
+        let family: Vec<_> = [&asked, &queued, &other, &same].iter().map(|p| Arc::downgrade(p)).collect();
+        let found = siblings_of(&asked, &family, 8);
+        assert_eq!(found.len(), 1);
+        assert!(Arc::ptr_eq(&found[0], &other));
+        assert_eq!(siblings_of(&asked, &family, 0).len(), 0);
+        // (A released one is passed over.)
+        drop(found);
+        drop(other);
+        assert!(siblings_of(&asked, &family, 8).is_empty());
+    }
+
+    #[test]
+    fn the_siblings_switch_reads_a_count() {
+        assert_eq!(siblings_most_from(None), 0);
+        assert_eq!(siblings_most_from(Some("0")), 0);
+        assert_eq!(siblings_most_from(Some("x")), 0);
+        assert_eq!(siblings_most_from(Some(" 8 ")), 8);
+        assert_eq!(siblings_most_from(Some("500")), 64);
     }
 }
