@@ -32,6 +32,11 @@ pub enum ModKind {
         suffix: String,
     },
     Action,
+    /// One of a list of names, stepped through like the menu's own choices: `index` is the one shown.
+    Choice {
+        options: Vec<String>,
+        index: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +103,13 @@ pub fn set_pages(mut pages: Vec<ModPage>) {
         page.title = cut(&page.title);
         for item in &mut page.items {
             item.label = cut(&item.label);
+            if let ModKind::Choice { options, index } = &mut item.kind {
+                options.truncate(MAX_OPTIONS);
+                for option in options.iter_mut() {
+                    *option = cut(option);
+                }
+                *index = (*index).min(options.len().saturating_sub(1));
+            }
         }
     }
     let values = pages
@@ -105,10 +117,11 @@ pub fn set_pages(mut pages: Vec<ModPage>) {
         .map(|p| {
             p.items
                 .iter()
-                .map(|i| match i.kind {
-                    ModKind::Toggle(on) => Value::Bool(on),
-                    ModKind::Number { value, .. } => Value::Number(value),
+                .map(|i| match &i.kind {
+                    ModKind::Toggle(on) => Value::Bool(*on),
+                    ModKind::Number { value, .. } => Value::Number(*value),
                     ModKind::Action => Value::None,
+                    ModKind::Choice { index, .. } => Value::Index(*index),
                 })
                 .collect()
         })
@@ -121,6 +134,9 @@ pub fn set_pages(mut pages: Vec<ModPage>) {
     };
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
+
+/// The most names a mod's choice keeps.
+const MAX_OPTIONS: usize = 64;
 
 fn cut(text: &str) -> String {
     text.chars()
@@ -179,6 +195,22 @@ fn intern(text: &str) -> &'static str {
     leaked
 }
 
+/// The same for a choice's names: a list seen before is the one handed back.
+fn intern_list(options: &[String]) -> &'static [&'static str] {
+    static SEEN: OnceLock<Mutex<HashSet<&'static [&'static str]>>> = OnceLock::new();
+    let names: Vec<&'static str> = options.iter().map(|o| intern(o)).collect();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&known) = seen.get(names.as_slice()) {
+        return known;
+    }
+    let leaked: &'static [&'static str] = Box::leak(names.into_boxed_slice());
+    seen.insert(leaked);
+    leaked
+}
+
 /// The id of item `item` of page `page`.
 fn id_of(page: usize, item: usize) -> Id {
     intern(&format!("mod.{page}.{item}"))
@@ -225,6 +257,7 @@ pub fn pages(first: usize) -> Vec<Page> {
                 let kind = match &item.kind {
                     ModKind::Toggle(_) => Kind::Toggle,
                     ModKind::Action => Kind::Action,
+                    ModKind::Choice { options, .. } => Kind::Choice(intern_list(options)),
                     ModKind::Number {
                         min,
                         max,

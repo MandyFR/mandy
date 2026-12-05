@@ -509,14 +509,16 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
         })?,
     )?;
     // native_results() -> the batches done since the last call, oldest first: for each native its first four
-    // result slots as integers, or false when the title does not have it.
+    // result slots as integers, or false when the title does not have it; `scratch` is what the batch left in
+    // the scratch.
     t.set(
         "native_results",
         lua.create_function(move |lua, ()| {
             let batches = lua.create_table()?;
             let Some(hook) = leonida_menu::knobs::script() else { return Ok(batches) };
-            for batch in (hook.results)() {
+            for (batch, scratch) in (hook.results)() {
                 let out = lua.create_table()?;
+                out.set("scratch", lua.create_sequence_from(scratch.into_iter().map(|s| s as i64))?)?;
                 for result in batch {
                     match result {
                         Some(slots) => out.push(lua.create_sequence_from(slots.map(|s| s as i64))?)?,
@@ -526,6 +528,22 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
                 batches.push(out)?;
             }
             Ok(batches)
+        })?,
+    )?;
+    // native_scratch([i]) -> the address of slot i (0 to 31) of the scratch, to give a native that writes what
+    // it finds through a pointer; nil and why without the game actions. The scratch is zeroed before each
+    // batch, and what the batch left there is `batch.scratch` (32 integers) in native_results().
+    t.set(
+        "native_scratch",
+        lua.create_function(move |lua, slot: Option<i64>| {
+            let slot = slot.unwrap_or(0);
+            if !(0..32).contains(&slot) {
+                return refused(lua, Value::Nil, "native_scratch(i): i is 0 to 31");
+            }
+            match leonida_menu::knobs::script().and_then(|hook| (hook.scratch)()) {
+                Some(at) => one(lua, (at + 8 * slot as u64) as i64),
+                None => refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT),
+            }
         })?,
     )?;
     // f32_bits(x) -> the slot for a float; bits_f32(slot [, high]) -> the float in a slot's low (or high) half;
@@ -841,6 +859,30 @@ fn menu(lua: &Lua, shared: &Rc_<Shared>, idx: usize) -> Result<Table> {
                     },
                 )?,
             )?;
+            // page:choice(label, options, index, callback [, help]): one of a list of names, stepped
+            // through; the index is Lua's (the first name is 1), for the callback and get/set too.
+            let (a, make) = (add.clone(), item_handle(lua, &s, uid));
+            page.set(
+                "choice",
+                lua.create_function(
+                    move |lua,
+                          (_this, label, options, index, callback, help): (
+                        Value,
+                        String,
+                        Vec<String>,
+                        Option<usize>,
+                        Option<Function>,
+                        Option<String>,
+                    )| {
+                        if options.is_empty() {
+                            return Err(mlua::Error::runtime("page:choice: no options"));
+                        }
+                        let index = index.unwrap_or(1).clamp(1, options.len()) - 1;
+                        let at = a(ModKind::Choice { options, index }, label, help, callback)?;
+                        make(lua, at)
+                    },
+                )?,
+            )?;
             // page:action(label, callback [, help])
             let (a, make) = (add, item_handle(lua, &s, uid));
             page.set(
@@ -887,6 +929,7 @@ fn item_handle(
                         ModKind::Toggle(on) => Value::Boolean(*on),
                         ModKind::Number { value, .. } => Value::Number(*value),
                         ModKind::Action => Value::Nil,
+                        ModKind::Choice { index, .. } => Value::Integer(*index as i64 + 1),
                     })
                     .unwrap_or(Value::Nil))
             })?,
@@ -906,6 +949,13 @@ fn item_handle(
                     (ModKind::Toggle(on), Value::Boolean(v)) => {
                         *on = *v;
                         MenuValue::Bool(*v)
+                    }
+                    (ModKind::Choice { options, index }, Value::Integer(v)) => {
+                        if *v < 1 || *v as usize > options.len() {
+                            return Ok(false);
+                        }
+                        *index = *v as usize - 1;
+                        MenuValue::Index(*index)
                     }
                     (
                         ModKind::Number {

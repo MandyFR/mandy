@@ -190,9 +190,12 @@ pub struct ScriptHook {
     /// The title's natives by their hashes, each with its argument slots, called in this order on the
     /// title's next update. The arguments are the asker's: a wrong one can end the title.
     pub natives: fn(calls: Vec<(u64, Vec<u64>)>) -> Result<(), String>,
-    /// The results of the batches done since the last call, one list a batch: the first four result slots of
-    /// each native, `None` for one the title does not have or that failed.
-    pub results: fn() -> Vec<Vec<Option<[u64; 4]>>>,
+    /// The results of the batches done since the last call, one a batch: the first four result slots of each
+    /// native (`None` for one the title does not have or that failed), and what the batch left in the scratch.
+    pub results: fn() -> Vec<(Vec<Option<[u64; 4]>>, Vec<u64>)>,
+    /// Where the scratch is: 32 slots of 8 bytes, zeroed before each batch, for the natives that write what
+    /// they find through a pointer. `None` when there is none.
+    pub scratch: fn() -> Option<u64>,
     /// The right stick pushed this far (each axis -1..1) until told otherwise; (0, 0) lets it go.
     pub look: fn(x: f32, y: f32),
     /// Ends the run, in so many seconds.

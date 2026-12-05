@@ -108,6 +108,7 @@ Nothing else of the runtime is reachable.
 local page = leonida.menu.page("My mod")
 local on   = page:toggle("Enabled", true, function(value) end, "help text")
 local num  = page:number("Amount", 2.5, {min = 0, max = 10, step = 0.5, decimals = 1, suffix = "x"}, function(value) end)
+local pick = page:choice("Style", {"Cautious", "Normal", "Aggressive"}, 2, function(index) end, "help text")  -- a list to step through; the index starts at 1
 page:action("Do it", function() end, "help text")
 on:get(); on:set(false)          -- read or change what the menu shows
 ```
@@ -242,9 +243,13 @@ keep them on your machine.
     (two slots) for a vector; an entity reference takes two slots. The arguments are the mod's: a wrong one can end
     the title. `leonida.native_results()` gives the batches done since its last call, oldest first: for each native
     its first four result slots (`leonida.bits_f32(slot [, high])` reads a float from one), or false.
+    `leonida.native_scratch(i)` is the address of slot `i` (0 to 31, 8 bytes each) of a scratch zeroed before each
+    batch, for a native that writes what it finds through a pointer; what the batch left there is the batch's
+    `scratch` (32 integers).
   - `leonida.look(x, y)` pushes the right stick that far (-1..1 each axis) until told otherwise: part of the way, so
     the view turns slowly and with no steps, which held keys cannot do.
   - `leonida.exit([seconds])` ends the run (two seconds on by default).
+  `modsutopilot` (the title's own driving tasks drive the player's vehicle) and
   `mods\leonida_benchmark` is made of these: the same flight for everyone along `route.txt`, the frame rate of each
   flight in `report.txt` (it ships disabled; enable a copy and start the title with `LEONIDA_GAME_ACTIONS=1`).
 - God mode, wanted level, vehicles, weapons, weather, time of day: there is no `leonida.player` and no
