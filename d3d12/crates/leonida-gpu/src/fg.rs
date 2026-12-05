@@ -1880,11 +1880,6 @@ fn hudless_planes_switch() -> bool {
     *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_HUDLESS_PLANES").as_deref()))
 }
 
-/// A switch that is off unless it says `1`.
-fn switch_set(value: Option<&std::ffi::OsStr>) -> bool {
-    value.and_then(|v| v.to_str()).is_some_and(|s| s.trim() == "1")
-}
-
 /// A switch that is on unless it says `0`.
 fn switch_on(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
@@ -2314,7 +2309,7 @@ fn log_hudless(index: u32) {
 
 #[cfg(test)]
 mod hudless_tests {
-    use super::{HudCopies, INTERFACE_COMPOSITE, PresentedTextures, Taken, is_interface_composite, slot, switch_on, switch_set};
+    use super::{HudCopies, INTERFACE_COMPOSITE, PresentedTextures, Taken, is_interface_composite, slot, switch_on};
     use std::ffi::OsStr;
 
     #[test]
@@ -2337,16 +2332,6 @@ mod hudless_tests {
         assert!(switch_on(Some(OsStr::new(""))));
         assert!(!switch_on(Some(OsStr::new("0"))));
         assert!(!switch_on(Some(OsStr::new(" 0 "))));
-    }
-
-    #[test]
-    fn hudless_planes_switch_is_off_unless_one() {
-        assert!(!switch_set(None));
-        assert!(!switch_set(Some(OsStr::new(""))));
-        assert!(!switch_set(Some(OsStr::new("0"))));
-        assert!(!switch_set(Some(OsStr::new("yes"))));
-        assert!(switch_set(Some(OsStr::new("1"))));
-        assert!(switch_set(Some(OsStr::new(" 1 "))));
     }
 
     #[test]

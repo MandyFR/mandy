@@ -13903,7 +13903,7 @@ pub(crate) fn fg_back_buffers() -> u32 {
 
 #[cfg(test)]
 mod fg_back_buffer_tests {
-    use super::{BUFFERS, back_buffers_from, swap_buffers_for};
+    use super::{BUFFERS, FG_BUFFERS_DEFAULT, back_buffers_from, swap_buffers_for};
 
     #[test]
     fn the_switch_takes_two_to_sixteen() {
