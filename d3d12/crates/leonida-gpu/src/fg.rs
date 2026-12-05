@@ -440,8 +440,9 @@ struct Fg {
     state: Mutex<State>,
 }
 
+#[derive(Default)]
 struct State {
-    /// Frames to generate as last given to DLSS-G (0: turned off); none before the first present.
+    /// Frames to generate as last taken by DLSS-G (0: turned off); none before it took any.
     set: Option<u32>,
     /// The most frames this card generates per rendered one, as DLSS-G says; 0: not asked yet.
     most: u32,
@@ -450,6 +451,32 @@ struct State {
     follow: Follow,
     /// Whether a mapped present has already resolved live host copies for both depth and motion vectors.
     had_inputs: bool,
+    /// Whether DLSS-G was asked for an amount at least once, taken or not.
+    asked: bool,
+    /// Requests DLSS-G refused in a row (`dlssg_set_options` not `eOk`).
+    refused: u32,
+}
+
+impl State {
+    /// Whether DLSS-G's options are looked at on this present ([`should_poll_options`]).
+    fn polls(&self, count: u32, has_inputs: bool) -> bool {
+        should_poll_options(self.asked, count, has_inputs, self.had_inputs)
+    }
+
+    /// DLSS-G's answer to a request for `want`: the amount is kept only when it took it, so a
+    /// refused one still differs from [`State::set`] and is asked again at the next poll. Whether
+    /// to say the refusal: the first five in a row.
+    fn answered(&mut self, want: u32, taken: bool) -> bool {
+        self.asked = true;
+        if taken {
+            self.set = Some(want);
+            self.refused = 0;
+            false
+        } else {
+            self.refused = self.refused.saturating_add(1);
+            self.refused <= 5
+        }
+    }
 }
 
 static STATE: OnceLock<Option<Fg>> = OnceLock::new();
@@ -973,7 +1000,7 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
     if limit_follows() && reflex_on() {
         tracing::info!("frame generation: the frame limit follows the rate frames are rendered at (LEONIDA_FG_LIMIT_FPS unset or auto; a number fixes it)");
     }
-    Ok(Fg { sl: s, state: Mutex::new(State { set: None, most: 0, told: 0, follow: Follow::default(), had_inputs: false }) })
+    Ok(Fg { sl: s, state: Mutex::new(State::default()) })
 }
 
 trait WideZ {
@@ -1308,11 +1335,11 @@ fn resolve_latest<T>(latest: Option<Latest>, mut look: impl FnMut(usize) -> Opti
     Some((l, look(l.depth)?, look(l.motion)?))
 }
 
-/// Whether DLSS-G's options should be refreshed on this present: on the first present, every 8th
-/// present (for F1 menu or A/B changes), or immediately when the first present resolves both
-/// depth and motion-vector host copies.
-fn should_poll_options(set: Option<u32>, count: u32, has_inputs: bool, had_inputs: bool) -> bool {
-    set.is_none() || count.is_multiple_of(8) || (has_inputs && !had_inputs)
+/// Whether DLSS-G's options should be refreshed on this present: until they were asked for once,
+/// every 8th present (for F1 menu or A/B changes, and to ask again after a refusal), or immediately
+/// when the first present resolves both depth and motion-vector host copies.
+fn should_poll_options(asked_before: bool, count: u32, has_inputs: bool, had_inputs: bool) -> bool {
+    !asked_before || count.is_multiple_of(8) || (has_inputs && !had_inputs)
 }
 
 /// Effective frames to ask DLSS-G to generate (`0`: `DLSSGMode::eOff`). Stays `0` until the first
@@ -1378,7 +1405,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     // The amount, at the first present, when the first mapped present resolves both host copies,
     // and whenever the menu changed it (looked at twice a second or so): no restart, the proxy
     // swap chain stays.
-    if should_poll_options(s.set, count, has_inputs, s.had_inputs) {
+    if s.polls(count, has_inputs) {
         s.had_inputs |= has_inputs;
         let asked = wanted_now();
         // No more than the card and driver generate (DLSS 4.5 gives up to 5 here: 6x).
@@ -1401,19 +1428,24 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 ..Default::default()
             };
             let r = fg.sl.dlssg_set_options(&VIEWPORT, &options);
-            if want == 0 && asked > 0 {
-                tracing::info!(
-                    result = %r,
-                    asked = asked + 1,
-                    "frame generation: waiting for the first upscale or G-buffer pass before turning on"
-                );
-            } else {
-                tracing::info!(result = %r, frames = want + 1, "frame generation: amount set (1 = off)");
+            let taken = r.is_ok();
+            if s.answered(want, taken) {
+                tracing::warn!(result = %r, frames = want + 1, "frame generation: DLSS-G refused the amount; asked again at the next poll");
             }
-            s.set = Some(want);
-            if want == 0 {
-                SHOWN.store(1, Ordering::Relaxed);
-                let _ = hudless_at_present(false, None);
+            if taken {
+                if want == 0 && asked > 0 {
+                    tracing::info!(
+                        result = %r,
+                        asked = asked + 1,
+                        "frame generation: waiting for the first upscale or G-buffer pass before turning on"
+                    );
+                } else {
+                    tracing::info!(result = %r, frames = want + 1, "frame generation: amount set (1 = off)");
+                }
+                if want == 0 {
+                    SHOWN.store(1, Ordering::Relaxed);
+                    let _ = hudless_at_present(false, None);
+                }
             }
         }
     }
@@ -2251,7 +2283,7 @@ pub(crate) fn inputs_for_present() -> Option<Inputs> {
 
 #[cfg(test)]
 mod defer_enable_tests {
-    use super::{Latest, effective_frames, resolve_latest, should_poll_options};
+    use super::{Latest, State, effective_frames, resolve_latest, should_poll_options};
 
     fn sample_latest(depth: usize, motion: usize) -> Latest {
         Latest {
@@ -2302,16 +2334,63 @@ mod defer_enable_tests {
     #[test]
     fn polls_on_first_present_on_first_inputs_and_every_eighth_present() {
         // First present always initializes DLSS-G options.
-        assert!(should_poll_options(None, 1, false, false));
+        assert!(should_poll_options(false, 1, false, false));
         // Waiting in menus: only periodic 8-frame polls.
-        assert!(!should_poll_options(Some(0), 5, false, false));
-        assert!(should_poll_options(Some(0), 8, false, false));
+        assert!(!should_poll_options(true, 5, false, false));
+        assert!(should_poll_options(true, 8, false, false));
         // First world present on a non-multiple-of-8 frame enables immediately.
-        assert!(should_poll_options(Some(0), 3327, true, false));
+        assert!(should_poll_options(true, 3327, true, false));
         // Once inputs have arrived, no extra per-frame polling even if user turned FG off.
-        assert!(!should_poll_options(Some(0), 3329, true, true));
-        assert!(!should_poll_options(Some(1), 3329, true, true));
-        assert!(should_poll_options(Some(0), 3336, true, true));
+        assert!(!should_poll_options(true, 3329, true, true));
+        assert!(should_poll_options(true, 3336, true, true));
+    }
+
+    /// `present_start`'s polling, through [`State`], against a DLSS-G that refuses its first
+    /// `refusals` requests, for the amount `asked` in the F1 menu, the depth and motion vectors
+    /// arriving on present `inputs_at`: the presents on which it is asked, and the amount kept.
+    fn poll_against(start: Option<u32>, asked: u32, inputs_at: u32, refusals: u32) -> (Vec<u32>, Option<u32>) {
+        let mut s = State { set: start, asked: start.is_some(), had_inputs: start.is_some(), ..State::default() };
+        let (mut asked_on, mut sdk) = (Vec::new(), start);
+        for count in 1..=24 {
+            let has_inputs = s.had_inputs || count >= inputs_at;
+            if s.polls(count, has_inputs) {
+                s.had_inputs |= has_inputs;
+                let want = effective_frames(asked, 5, has_inputs, true, s.set);
+                if s.set != Some(want) {
+                    asked_on.push(count);
+                    let taken = asked_on.len() as u32 > refusals;
+                    if taken {
+                        sdk = Some(want);
+                    }
+                    s.answered(want, taken);
+                    assert_eq!(s.set, sdk, "the amount kept is the one DLSS-G has");
+                }
+            }
+        }
+        (asked_on, s.set)
+    }
+
+    #[test]
+    fn a_refused_amount_is_asked_again_at_the_next_poll() {
+        // Turning on (x1 -> x6) refused once: asked again at the next 8th present, then taken.
+        assert_eq!(poll_against(Some(0), 5, 1, 1), (vec![8, 16], Some(5)));
+        // Turning off (x6 -> x1) refused once: generation stays on until the retry is taken.
+        assert_eq!(poll_against(Some(5), 0, 1, 1), (vec![8, 16], Some(0)));
+        // Nothing taken yet, inputs on present 3: off asked on present 1 and refused, on asked at
+        // the first inputs and refused, then every 8th present (not every present) until taken.
+        assert_eq!(poll_against(None, 1, 3, 2), (vec![1, 3, 8], Some(1)));
+        // Taken at once: one request each.
+        assert_eq!(poll_against(None, 1, 3, 0), (vec![1, 3], Some(1)));
+        assert_eq!(poll_against(Some(0), 1, 1, 0), (vec![8], Some(1)));
+    }
+
+    #[test]
+    fn refusals_are_said_five_in_a_row_and_again_after_one_is_taken() {
+        let mut s = State::default();
+        let said: Vec<bool> = (0..7).map(|_| s.answered(1, false)).collect();
+        assert_eq!(said, [true, true, true, true, true, false, false]);
+        assert!(!s.answered(1, true));
+        assert!(s.answered(0, false));
     }
 
     #[test]
@@ -2324,7 +2403,7 @@ mod defer_enable_tests {
         let has_inputs = had_inputs || found.is_some();
         assert!(!has_inputs);
         assert_eq!(effective_frames(1, 5, has_inputs, true, Some(0)), 0);
-        assert!(!should_poll_options(Some(0), 17, has_inputs, had_inputs));
+        assert!(!should_poll_options(true, 17, has_inputs, had_inputs));
         assert!(!had_inputs);
 
         // Only depth has a host copy; motion is still missing -> still stays off.
@@ -2337,7 +2416,7 @@ mod defer_enable_tests {
         let found = resolve_latest(first, |h| Some(h as u32));
         let has_inputs = had_inputs || found.is_some();
         assert!(has_inputs);
-        assert!(should_poll_options(Some(0), 19, has_inputs, had_inputs));
+        assert!(should_poll_options(true, 19, has_inputs, had_inputs));
         had_inputs |= has_inputs;
         assert_eq!(effective_frames(1, 5, has_inputs, true, Some(0)), 1);
 
