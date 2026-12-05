@@ -101,6 +101,11 @@ pub(crate) fn graphics_enabled() -> bool {
             "deserialized pipelines {}: device method 0x1c8 (graphics)",
             if on { "on" } else { "off" }
         );
+        // The index of known-shaders.bin is read from now on, not at the first call.
+        #[cfg(windows)]
+        if on {
+            super::deserialized_graphics::start_file_index();
+        }
         on
     })
 }

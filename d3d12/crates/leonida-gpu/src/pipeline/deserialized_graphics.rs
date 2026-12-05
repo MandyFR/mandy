@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use leonida_shader::dxbc::{self, FourCC};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -121,6 +121,8 @@ static ORDER_DISAGREES: AtomicU64 = AtomicU64::new(0);
 static RTV_INCONSISTENT: AtomicU64 = AtomicU64::new(0);
 /// Containers in the run's fingerprint index.
 static INDEXED: AtomicU64 = AtomicU64::new(0);
+/// Pipelines with a depth bias whose depth format has no known driver factor (bias read as is).
+static BIAS_FORMAT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
 // ------------------------------------------------------------------ the fingerprint index
 
@@ -167,32 +169,47 @@ pub(super) fn note_container(shader: &Arc<Shader>) {
     }
 }
 
-fn start_file_index() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let Some(dir) = super::library::folder() else {
-            let _ = FILE_INDEX.set(HashMap::new());
-            return;
-        };
-        let spawned = std::thread::Builder::new().name("known-fingerprints".into()).spawn(move || {
-            let started = std::time::Instant::now();
-            let mut index = HashMap::new();
-            known::each_container(&dir, |stage, place, size, bytes| {
-                for (print, _) in container_fingerprints(bytes) {
-                    index.entry(print).or_insert((stage, place, size));
-                }
-            });
-            tracing::info!(
-                fingerprints = index.len(),
-                ms = started.elapsed().as_millis() as u64,
-                "containers of known-shaders.bin indexed by fingerprint (method 0x1c8)"
-            );
-            let _ = FILE_INDEX.set(index);
+/// Starts the thread that indexes `known-shaders.bin`, once. Called when the switch is read as on (the
+/// first container the title makes) and again at each call of the method; without the cache folder
+/// yet it does nothing and tries again at the next call.
+pub(super) fn start_file_index() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(dir) = super::library::folder() else { return };
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = INDEX_STARTED.set(std::time::Instant::now());
+    let spawned = std::thread::Builder::new().name("known-fingerprints".into()).spawn(move || {
+        let started = std::time::Instant::now();
+        let mut index = HashMap::new();
+        known::each_container(&dir, |stage, place, size, bytes| {
+            for (print, _) in container_fingerprints(bytes) {
+                index.entry(print).or_insert((stage, place, size));
+            }
         });
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "the fingerprint index of known-shaders.bin was not started");
-        }
+        tracing::info!(
+            fingerprints = index.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "containers of known-shaders.bin indexed by fingerprint (method 0x1c8)"
+        );
+        let _ = FILE_INDEX.set(index);
     });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "the fingerprint index of known-shaders.bin was not started");
+    }
+}
+
+/// When the index thread was started.
+static INDEX_STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+/// The most a call waits for the index, counted from its start: a burst of loads at the start of a run
+/// would otherwise be refused while it is read.
+const INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn wait_for_index() {
+    let Some(started) = INDEX_STARTED.get() else { return };
+    while FILE_INDEX.get().is_none() && started.elapsed() < INDEX_WAIT {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// How a container was found.
@@ -270,11 +287,13 @@ fn join(hw: gr::Hw, records: &[u8]) -> Result<Arc<Shader>, Refusal> {
 /// D3D12's state from what the description holds.
 fn graphics_state(b: &gr::StateB, regs: &gr::Registers) -> Result<Box<GraphicsState>, Refusal> {
     let depth_format = crate::resource::pc_format(u32::from(b.dsv_format));
-    let has_dsv = b.dsv_format != 0;
     let blend = gr::blend(regs, usize::from(b.rt_count), &b.rtv_formats)
         .or_else(|e| refuse(Cause::Blend, e))?;
-    let dr = gr::depth_raster(regs, has_dsv, gr::has_stencil(depth_format))
+    let dr = gr::depth_raster(regs, depth_format)
         .or_else(|e| refuse(Cause::DepthRaster, e))?;
+    if dr.bias_format_unknown {
+        BIAS_FORMAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+    }
     let mut g = GraphicsState::default();
 
     g.blend.IndependentBlendEnable = (b.rt_count > 1).into();
@@ -428,6 +447,7 @@ fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
         unsafe { *out = std::ptr::null() };
     }
     start_file_index();
+    wait_for_index();
     let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     let hr = match build(desc) {
         Ok(built) => {
@@ -474,6 +494,7 @@ fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
             mesh_pipelines = get(&MESH),
             input_order_disagrees = get(&ORDER_DISAGREES),
             rtv_formats_inconsistent = get(&RTV_INCONSISTENT),
+            bias_format_unknown = get(&BIAS_FORMAT_UNKNOWN),
             "deserialized graphics pipelines (0x1c8)"
         );
     }
@@ -529,7 +550,7 @@ mod tests {
         put(&mut a, 0xa0 + shift, 0x1802);
         put(&mut a, 0xb8 + shift, 0x2 | 0x4 | 6 << 4);
         put(&mut a, 0xb0 + shift, 32.0f32.to_bits());
-        put(&mut a, 0xb4 + shift, 3.0f32.to_bits());
+        put(&mut a, 0xb4 + shift, 8.0f32.to_bits());
         a
     }
 
@@ -630,7 +651,8 @@ mod tests {
         assert_eq!(g.depth_format, DXGI_FORMAT(55));
         assert_eq!(g.rasterizer.CullMode, D3D12_CULL_MODE_BACK);
         assert!(g.rasterizer.FrontCounterClockwise.as_bool());
-        assert_eq!((g.rasterizer.DepthBias, g.rasterizer.SlopeScaledDepthBias), (3, 2.0));
+        // The register holds 8 for a bias of 2 on D16 (x4).
+        assert_eq!((g.rasterizer.DepthBias, g.rasterizer.SlopeScaledDepthBias), (2, 2.0));
         assert!(g.depth.DepthEnable.as_bool());
         assert_eq!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_GREATER_EQUAL);
         let t = g.blend.RenderTarget[0];

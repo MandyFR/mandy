@@ -509,6 +509,8 @@ pub(super) struct DepthRaster {
     pub(super) front_ccw: bool,
     pub(super) depth_clip: bool,
     pub(super) depth_bias: i32,
+    /// A bias is on and the depth format is none of those the driver's factor is known for (it was read as 1).
+    pub(super) bias_format_unknown: bool,
     pub(super) bias_clamp: f32,
     pub(super) slope_bias: f32,
     pub(super) depth_enable: bool,
@@ -546,13 +548,16 @@ fn stencil_op(op: u32, operand: u32) -> u8 {
 /// `DB_STENCIL_CONTROL` (fail [3:0], z pass [7:4], z fail [11:8], the back's 12 higher) and
 /// `DB_STENCILREFMASK` (mask [15:8], write mask [23:16], operand [31:24]).
 ///
-/// `dsv_stencil`: whether the depth target has a stencil plane; `has_dsv`: whether there is a depth target.
+/// `depth_format`: the (PC) DXGI format of the depth target, 0 for none; whether it has a stencil plane follows from it.
+/// The bias register holds what the driver computed for the format (radeonsi's `si_update_poly_offset`, public:
+/// DepthBias x4 for D16, x2 for D24, x1 for float depth), so it is divided back ([`bias_unit`]).
 /// Without a depth target depth and stencil are off; a stencil on a target without the plane is off.
 ///
 /// Refused: another clip space, one z clip off and not the other, a polygon mode, culling both
 /// faces, depth bounds or the colour-write flags, a non-finite or out-of-range bias, a stencil
 /// operation D3D12 lacks, two-sided stencil with different masks.
-pub(super) fn depth_raster(r: &Registers, has_dsv: bool, dsv_stencil: bool) -> Res<DepthRaster> {
+pub(super) fn depth_raster(r: &Registers, depth_format: u32) -> Res<DepthRaster> {
+    let (has_dsv, dsv_stencil) = (depth_format != 0, has_stencil(depth_format));
     let (clip, mode, d) = (r.clip, r.mode, r.depth);
     if clip >> 19 & 1 == 0 {
         return fail("a clip space other than D3D's");
@@ -577,6 +582,7 @@ pub(super) fn depth_raster(r: &Registers, has_dsv: bool, dsv_stencil: bool) -> R
         front_ccw: mode >> 2 & 1 == 0,
         depth_clip: clip >> 26 & 1 == 0,
         depth_bias: 0,
+        bias_format_unknown: false,
         bias_clamp: 0.0,
         slope_bias: 0.0,
         depth_enable: false,
@@ -601,7 +607,9 @@ pub(super) fn depth_raster(r: &Registers, has_dsv: bool, dsv_stencil: bool) -> R
         if wide < f64::from(i32::MIN) || wide > f64::from(i32::MAX) {
             return fail("a depth bias out of the 32-bit range");
         }
-        s.depth_bias = bias as i32;
+        let unit = bias_unit(depth_format);
+        s.bias_format_unknown = has_dsv && unit.is_none();
+        s.depth_bias = (bias / unit.unwrap_or(1.0)).round() as i32;
         // Zero, whatever its sign.
         s.bias_clamp = if clamp == 0.0 { 0.0 } else { clamp };
         let slope = scale / 16.0;
@@ -652,6 +660,17 @@ pub(super) fn depth_raster(r: &Registers, has_dsv: bool, dsv_stencil: bool) -> R
         }
     }
     Ok(s)
+}
+
+/// What the driver multiplies `DepthBias` by before writing the register, by (PC) depth format:
+/// D16_UNORM 4, D24_UNORM_S8_UINT 2, D32_FLOAT and D32_FLOAT_S8X24_UINT 1; `None` for another format.
+pub(super) fn bias_unit(pc_format: u32) -> Option<f32> {
+    match pc_format {
+        55 => Some(4.0),
+        45 => Some(2.0),
+        40 | 20 => Some(1.0),
+        _ => None,
+    }
 }
 
 /// Whether a (PC) DXGI depth format has a stencil plane: D32_FLOAT_S8X24_UINT, D24_UNORM_S8_UINT.
@@ -1142,7 +1161,7 @@ mod tests {
 
     fn depth_of(edit: impl Fn(&mut Vec<u8>)) -> Res<DepthRaster> {
         let r = registers_of(388, 0, edit);
-        depth_raster(&r, true, true)
+        depth_raster(&r, 20)
     }
 
     #[test]
@@ -1203,6 +1222,31 @@ mod tests {
         assert_eq!(bias(0x1800, 0.0, 0.0, -2.0e9).unwrap().depth_bias, -2_000_000_000);
     }
 
+    /// The register holds DepthBias x4 on D16 and x2 on D24 (radeonsi): it is divided back.
+    #[test]
+    fn depth_bias_register_is_scaled_by_the_format() {
+        let r = registers_of(388, 0, |a| {
+            put(a, 0x9c, 1 << 19);
+            put(a, 0xa0, 0x1800);
+            put(a, 0xb4, 8.0f32.to_bits());
+        });
+        for (format, want) in [(55u32, 2), (45, 4), (40, 8), (20, 8)] {
+            let s = depth_raster(&r, format).unwrap();
+            assert_eq!((s.depth_bias, s.bias_format_unknown), (want, false), "{format}");
+        }
+        // A format with no known factor reads as 1 and says so; without a depth target it does not count.
+        let s = depth_raster(&r, 56).unwrap();
+        assert_eq!((s.depth_bias, s.bias_format_unknown), (8, true));
+        assert!(!depth_raster(&r, 0).unwrap().bias_format_unknown);
+        // A shadow bias of 1 on D24 is 2 in the register.
+        let r = registers_of(388, 0, |a| {
+            put(a, 0x9c, 1 << 19);
+            put(a, 0xa0, 0x1800);
+            put(a, 0xb4, 2.0f32.to_bits());
+        });
+        assert_eq!(depth_raster(&r, 45).unwrap().depth_bias, 1);
+    }
+
     #[test]
     fn depth_test_write_and_function() {
         let at = |d: u32| {
@@ -1230,11 +1274,11 @@ mod tests {
             put(a, 0x9c, 1 << 19);
             put(a, 0xb8, 0x1 | 0x2 | 0x4 | 6 << 4);
         });
-        let none = depth_raster(&r, false, false).unwrap();
+        let none = depth_raster(&r, 0).unwrap();
         assert!(!none.depth_enable && !none.depth_write && !none.stencil_enable);
-        let d16 = depth_raster(&r, true, false).unwrap();
+        let d16 = depth_raster(&r, 55).unwrap();
         assert!(d16.depth_enable && !d16.stencil_enable);
-        assert!(depth_raster(&r, true, true).unwrap().stencil_enable);
+        assert!(depth_raster(&r, 20).unwrap().stencil_enable);
         assert!(has_stencil(45) && has_stencil(20));
         assert!(!has_stencil(55) && !has_stencil(40));
     }
@@ -1248,7 +1292,7 @@ mod tests {
             put(a, 0xbc, 3 << 4 | 7 << 8);
             put(a, 0xc0, 0x0100_3355 & !0xff | 0x1 << 24);
         });
-        let s = depth_raster(&r, true, true).unwrap();
+        let s = depth_raster(&r, 20).unwrap();
         assert!(s.stencil_enable);
         assert_eq!((s.front.fail, s.front.pass, s.front.depth_fail, s.front.func), (1, 3, 6, 7));
         // Without the two-sided bit the back face copies the front.
@@ -1278,7 +1322,7 @@ mod tests {
                 put(a, 0xc0, 1 << 24 | 0xff << 16 | 0x0f << 8);
                 put(a, 0xc4, 1 << 24 | bf_mask);
             });
-            depth_raster(&r, true, true)
+            depth_raster(&r, 20)
         };
         let s = make(0xff << 16 | 0x0f << 8, 8 << 4).unwrap();
         assert_eq!((s.front.func, s.back.func), (3, 6));
@@ -1295,14 +1339,14 @@ mod tests {
             put(a, 0xc4, 0x00ff_ffff);
             put(a, 0xbc, 2 << 16);
         });
-        assert!(depth_raster(&r, true, true).is_ok());
+        assert!(depth_raster(&r, 20).is_ok());
         // A front operation D3D12 has none of is refused even where the target has no plane.
         let r = registers_of(388, 0, |a| {
             put(a, 0x9c, 1 << 19);
             put(a, 0xb8, 0x1);
             put(a, 0xbc, 2 << 4);
         });
-        assert!(depth_raster(&r, true, false).is_err());
+        assert!(depth_raster(&r, 40).is_err());
     }
 
     #[test]
@@ -1313,7 +1357,7 @@ mod tests {
         put(&mut a, 0xb8, 0x0070_07f0);
         put(&mut a, 0xb4, 1.0f32.to_bits());
         let r = registers(&a).unwrap();
-        let d = depth_raster(&r, true, false).unwrap();
+        let d = depth_raster(&r, 40).unwrap();
         assert_eq!((d.cull, d.depth_bias, d.depth_enable, d.stencil_enable), (3, 1, false, false));
         assert!(blend(&r, 1, &[28; 8]).unwrap()[0].write_mask == 0xf);
     }
