@@ -7790,6 +7790,132 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
+    /// The raw view [`HostHeap::raw_at`] makes, used the way a shader uses it:
+    /// bound through a shader-visible heap and read. The bytes of a slot are
+    /// not the layout D3D12 documents (the driver 621.24 puts other ones
+    /// there, whether the view was made in the slot or beside it), so two
+    /// slots that differ say nothing; a shader that reads the buffer does.
+    #[test]
+    fn a_raw_view_bound_to_a_shader_reads_its_buffer() {
+        const WORDS: usize = 64;
+        const BYTES: u64 = WORDS as u64 * 4;
+        const COPIES: &str = r#"
+#define RS "DescriptorTable(SRV(t0), UAV(u0))"
+ByteAddressBuffer raw : register(t0);
+RWBuffer<uint> out_buffer : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    out_buffer[id.x] = raw.Load(id.x * 4);
+}
+"#;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let (from, filled) = host.shared_buffer(BYTES).expect("a buffer");
+        let (to, result) = host.shared_buffer(BYTES).expect("a buffer");
+        // SAFETY: both mappings hold `BYTES` bytes.
+        unsafe {
+            for w in 0..WORDS {
+                std::ptr::write(filled.cast::<u32>().add(w), 0x1000_0000 + w as u32);
+            }
+            std::ptr::write_bytes(result, 0xee, BYTES as usize);
+        }
+        let index = heap.dynamic(1).expect("a dynamic slot");
+        heap.raw_at(index, &from, 0, BYTES);
+        let code = crate::host::compile(
+            COPIES,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("the test's shader");
+        let visible: ID3D12DescriptorHeap = {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain heap creation.
+            unsafe { host.device.CreateDescriptorHeap(&desc) }.expect("a view heap")
+        };
+        // SAFETY: the shader's own root signature and plain creation calls;
+        // the views are of live buffers; an open list.
+        unsafe {
+            let start = visible.GetCPUDescriptorHandleForHeapStart();
+            let step = host
+                .device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            // The view `raw_at` made, moved in as it is.
+            host.device.CopyDescriptorsSimple(
+                1,
+                start,
+                heap.cpu(index),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: WORDS as u32,
+                        ..Default::default()
+                    },
+                },
+            };
+            host.device.CreateUnorderedAccessView(
+                &to,
+                None::<&ID3D12Resource>,
+                Some(&uav),
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start.ptr + step,
+                },
+            );
+            let root: ID3D12RootSignature = host
+                .device
+                .CreateRootSignature(0, &code)
+                .expect("a root signature");
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            let list = host.new_list().expect("a host list");
+            list.list.SetDescriptorHeaps(&[Some(visible.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list
+                .SetComputeRootDescriptorTable(0, visible.GetGPUDescriptorHandleForHeapStart());
+            list.list.Dispatch(1, 1, 1);
+            list.close();
+            host.execute(&[&list]);
+            assert!(
+                host.device.GetDeviceRemovedReason().is_ok(),
+                "the device, after the shader"
+            );
+            let read = std::slice::from_raw_parts(result.cast::<u32>(), WORDS);
+            assert_eq!(
+                read[0], 0x1000_0000,
+                "the shader read the buffer's first word through the raw view"
+            );
+            assert_eq!(
+                read[WORDS - 1],
+                0x1000_0000 + WORDS as u32 - 1,
+                "and its last"
+            );
+        }
+    }
+
     /// A raw view moved on by some dwords says so in its descriptor, on a
     /// card whose descriptors are what we take them for; on another nothing
     /// is changed.

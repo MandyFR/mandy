@@ -16381,7 +16381,7 @@ mod tests {
     /// Lowers a one-thread compute program that copies four root constants
     /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
     /// descriptor table, so the vector instructions in `body` have an effect.
-    fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
+    fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -16414,7 +16414,23 @@ mod tests {
             vec![constants, root(RootType::Table, 4, 1)],
             vec![buffer],
         )
-        .map(|_| ())
+    }
+
+    #[test]
+    fn rdna_legacy_mad_uses_distinct_dxil() {
+        // v_mad_legacy_f32 v0, v1, v2, v3. Runtime inputs keep the zero check live.
+        let words = [0xD540_0000, 257 | (258 << 9) | (259 << 18)];
+        let emit = |mask| {
+            let previous = super::TEST_RDNA.replace(Some(mask));
+            let lowered = lower_valu(&words);
+            super::TEST_RDNA.set(previous);
+            let dxil = lowered.unwrap().dxil;
+            crate::Container::parse(&dxil).unwrap().part(crate::FourCC::DXIL).unwrap().data.to_vec()
+        };
+        assert!(
+            emit(0) != emit(super::super::rdna::LEGACY),
+            "v_mad_legacy_f32 must use its RDNA lowering when LEGACY is enabled"
+        );
     }
 
     #[test]
@@ -16423,7 +16439,7 @@ mod tests {
         // dword) and v_mul_hi_i32_i24 and v_mul_hi_u32_u24 (the high one).
         for op in [0x09u32, 0x0A, 0x0B, 0x0C] {
             let word = op << 25 | 2 << 9 | 0x101;
-            lowers_valu(&[word]).unwrap_or_else(|e| panic!("VOP2 {op:#x}: {e}"));
+            lower_valu(&[word]).unwrap_or_else(|e| panic!("VOP2 {op:#x}: {e}"));
         }
     }
 
@@ -16441,7 +16457,7 @@ mod tests {
         // v_sad_u32 and v_msad_u8.
         for op in [0x15Au32, 0x15B, 0x15C, 0x15D, 0x171] {
             let words = [0xD400_0000 | op << 16, 0x101 | 0x102 << 9 | 0x103 << 18];
-            lowers_valu(&words).unwrap_or_else(|e| panic!("VOP3 {op:#x}: {e}"));
+            lower_valu(&words).unwrap_or_else(|e| panic!("VOP3 {op:#x}: {e}"));
         }
     }
 
