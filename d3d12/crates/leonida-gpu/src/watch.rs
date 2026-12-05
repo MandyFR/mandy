@@ -1416,7 +1416,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // now on. (The range is still held: no other asking of any of it came
     // between.)
     if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        publish(pages.iter().map(|p| p.0));
     }
     Some(answer)
 }
@@ -2059,12 +2059,12 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
-fn publish(pages: &[usize]) {
+fn publish(pages: impl IntoIterator<Item = usize>) {
     if port_guard() {
         // A block's claim while its bit is set: a fault opening it meanwhile
         // clears the bit after this sets it, never before.
         let g = guards_shared();
-        for &page in pages {
+        for page in pages {
             let _claim = Claims::wait_for(&[page]);
             if g.clean.contains(page) || g.held.contains(page) {
                 PUBLISHED.set(page);
@@ -2076,7 +2076,7 @@ fn publish(pages: &[usize]) {
         return;
     }
     let g = guards();
-    for &page in pages {
+    for page in pages {
         if g.clean.contains(page) || g.held.contains(page) {
             PUBLISHED.set(page);
             // (Put there since: whoever did clears the bit after this is
