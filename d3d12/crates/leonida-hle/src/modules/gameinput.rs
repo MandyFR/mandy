@@ -249,6 +249,46 @@ impl MouseLook {
     }
 }
 
+/// Leonida: where the mouse's motion goes while the window holds the pointer (`LEONIDA_KEYBOARD=1`, after GIMZZY
+/// larp's mouse look; `leonida_loader::keyboard_look`).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LookRoute {
+    /// The right stick's push, as before the switch.
+    Stick,
+    /// The camera, 1:1: the counts go to the look hook.
+    Camera(i64, i64),
+    /// The weapon wheel (Tab held): the mouse points the right stick, at this point of the unit disc.
+    Wheel((f32, f32)),
+}
+
+/// Which way the motion goes: only with the look hook in the title (`hooked`) does it leave the stick.
+#[cfg(any(windows, test))]
+fn look_route(hooked: bool, wheel_held: bool, wheel_at: (f32, f32), dx: i64, dy: i64) -> LookRoute {
+    if !hooked {
+        LookRoute::Stick
+    } else if wheel_held {
+        LookRoute::Wheel(wheel_step(wheel_at, dx, dy))
+    } else {
+        LookRoute::Camera(dx, dy)
+    }
+}
+
+/// While the weapon wheel is held the mouse points the right stick instead (GIMZZY larp): the point `at` moved by
+/// the counts and brought back into the unit disc (x right, y up).
+#[cfg(any(windows, test))]
+fn wheel_step(at: (f32, f32), dx: i64, dy: i64) -> (f32, f32) {
+    let (x, y) = (at.0 + dx as f32 / 120.0, at.1 - dy as f32 / 120.0);
+    let length = x.hypot(y).max(1.0);
+    (x / length, y / length)
+}
+
+/// F2 frees the pointer and takes it back: the new state of "free" after a poll that saw the key `down`.
+#[cfg(any(windows, test))]
+fn f2_free(was_down: bool, down: bool, free: bool) -> bool {
+    free ^ (down && !was_down)
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -1396,7 +1436,8 @@ mod host {
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_ESCAPE, VK_F2, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        VK_TAB,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1460,6 +1501,12 @@ mod host {
         /// The click that took the mouse is not the title's: the left button counts again once it is up.
         swallow_left: bool,
         left_was: bool,
+        /// `LEONIDA_KEYBOARD=1`: F2 freed the pointer (it is not taken again by a click until F2 is pressed
+        /// again, which also takes it without one), F2 as the last poll saw it, and the weapon wheel's point.
+        free: bool,
+        f2_was: bool,
+        retake: bool,
+        wheel_at: (f32, f32),
         look: MouseLook,
         stick: (f32, f32),
         sampled: Option<Instant>,
@@ -1542,12 +1589,14 @@ mod host {
             if self.captured {
                 self.captured = false;
                 leonida_gpu::MOUSE_CAPTURED.store(false, std::sync::atomic::Ordering::Relaxed);
+                leonida_loader::keyboard_look::set_captured(false);
                 // SAFETY: null frees the cursor.
                 unsafe { ClipCursor(std::ptr::null()) };
                 tracing::info!("mouse look: the mouse is free");
             }
             self.look = MouseLook::default();
             self.stick = (0.0, 0.0);
+            self.wheel_at = (0.0, 0.0);
         }
 
         /// Takes the mouse on a click in the window, gives it back on Esc, a menu or focus loss, and while it is
@@ -1562,7 +1611,18 @@ mod host {
             }
             let menus = leonida_menu::is_open()
                 || leonida_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-            let Some(window) = window.filter(|_| look_enabled() && !menus) else {
+            // `LEONIDA_KEYBOARD=1`: F2 frees the pointer and takes it back (only the title's own window sees it).
+            if leonida_loader::keyboard_look::asked() {
+                let f2 = window.is_some() && down(VK_F2);
+                let was_free = self.free;
+                self.free = f2_free(self.f2_was, f2, self.free);
+                self.f2_was = f2;
+                self.retake = was_free && !self.free;
+                if self.free && !was_free {
+                    tracing::info!("mouse look: F2 freed the pointer");
+                }
+            }
+            let Some(window) = window.filter(|_| look_enabled() && !menus && !self.free) else {
                 self.release();
                 return None;
             };
@@ -1579,12 +1639,13 @@ mod host {
             if just_taken {
                 let inside = (client.left..client.right).contains(&point.x)
                     && (client.top..client.bottom).contains(&point.y);
-                if !(clicked && inside) {
+                if !((clicked || self.retake) && inside) {
                     return None;
                 }
                 self.captured = true;
-                self.swallow_left = true;
+                self.swallow_left = clicked;
                 leonida_gpu::MOUSE_CAPTURED.store(true, std::sync::atomic::Ordering::Relaxed);
+                leonida_loader::keyboard_look::set_captured(true);
                 tracing::info!("mouse look: the window holds the mouse (Esc frees it)");
             } else if down(VK_ESCAPE) {
                 self.release();
@@ -1806,9 +1867,22 @@ mod host {
             self.sampled = Some(now);
             let held = self.capture(window);
             if let Some((dx, dy)) = held {
-                self.stick = self.look.step(dx, dy, dt, look_tune());
+                let hooked = leonida_loader::keyboard_look::active();
+                match look_route(hooked, down(VK_TAB), self.wheel_at, dx, dy) {
+                    LookRoute::Stick => self.stick = self.look.step(dx, dy, dt, look_tune()),
+                    LookRoute::Camera(dx, dy) => {
+                        leonida_loader::keyboard_look::push_motion(dx, dy);
+                        self.wheel_at = (0.0, 0.0);
+                        self.stick = (0.0, 0.0);
+                    }
+                    LookRoute::Wheel(at) => {
+                        self.wheel_at = at;
+                        self.stick = (at.0, at.1);
+                    }
+                }
             } else {
                 self.look = MouseLook::default();
+                self.wheel_at = (0.0, 0.0);
                 self.stick = (0.0, 0.0);
             }
             if !*ENABLED {
@@ -2377,6 +2451,43 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    fn the_mouse_goes_to_the_stick_unless_the_look_hook_is_in_the_title() {
+        // `LEONIDA_KEYBOARD` off (the hook is not placed): the stick's push, Tab or not, as before.
+        assert_eq!(look_route(false, false, (0.0, 0.0), 5, 5), LookRoute::Stick);
+        assert_eq!(look_route(false, true, (0.3, 0.1), 5, 5), LookRoute::Stick);
+        // On: the camera, or the wheel while Tab is held.
+        assert_eq!(look_route(true, false, (0.0, 0.0), 5, -3), LookRoute::Camera(5, -3));
+        assert_eq!(look_route(true, true, (0.0, 0.0), 60, -60), LookRoute::Wheel((0.5, 0.5)));
+    }
+
+    #[test]
+    fn the_wheel_stays_in_the_unit_disc() {
+        let (x, y) = wheel_step((0.9, 0.0), 1200, 0);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-6 && y == 0.0);
+        assert_eq!(wheel_step((0.0, 0.0), 0, 0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn f2_flips_the_pointer_on_a_press_and_not_while_held() {
+        assert!(f2_free(false, true, false));
+        assert!(f2_free(true, true, true));
+        assert!(f2_free(true, false, true));
+        assert!(!f2_free(false, true, true));
+        assert!(!f2_free(true, false, false));
+    }
+
+    #[test]
+    fn tab_is_the_wheel_key_and_f2_drives_no_pad_button() {
+        // The key the weapon wheel follows (Tab) is the left shoulder on foot; F2 is no pad input at all.
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(0x09), key(0x71)];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState { buttons: LEFT_SHOULDER, ..Default::default() });
+        release(r);
     }
 
     #[test]
