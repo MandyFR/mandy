@@ -130,6 +130,21 @@ pub(crate) fn program_name(container: &[u8]) -> Option<String> {
     None
 }
 
+/// Whether every shader translates, making the translation now if it is not made (it is kept for the
+/// first draw). Methods 0x218 and 0x1c8 answer `E_NOTIMPL` for a pipeline where this is false, so the
+/// title keeps its own fallback. Where there is no translator (not Windows) it is true.
+fn translate_all(shaders: &[Arc<Shader>]) -> bool {
+    #[cfg(windows)]
+    {
+        shaders.iter().all(|s| s.translated().is_some())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shaders;
+        true
+    }
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
