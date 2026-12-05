@@ -118,6 +118,13 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if stepped > 0 {
         tracing::info!(places = stepped, "game step ({})", crate::hooks::MAX_STEP_ENV);
     }
+    // Leonida: the texture detail (`LEONIDA_TEXTURE_DETAIL=1|2`, after CNF-Larp): a detour of the title's band
+    // choice for streamed textures. Nothing is placed at 0.
+    // SAFETY: just mapped, and no title code has run.
+    let detail = unsafe { crate::texture_detail::place(loaded.base(), &prepared.original_hash) };
+    if detail {
+        tracing::info!(levels = crate::texture_detail::current(), "texture detail ({})", crate::texture_detail::TEXTURE_DETAIL_ENV);
+    }
     // Leonida: the game patches after VI-Patch (`vipatch.rs`, docs/vi_patch.md), for the title's executable
     // only (its DLLs come here too): 60 frames a second always, the others by their switches.
     if !loaded.info.is_dll() {
