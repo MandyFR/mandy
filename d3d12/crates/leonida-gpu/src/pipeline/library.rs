@@ -958,13 +958,16 @@ pub(crate) fn wanted_early(key: &str) -> bool {
 pub(crate) fn note_used(key: &str) -> bool {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
-    if set.contains(key) {
-        return false;
+    // One hash of the key, under the lock: the insert tells whether it was there. (A list at its
+    // most takes no more keys, so there the lookup is the question.)
+    if set.len() >= EARLY_MAX {
+        return !set.contains(key);
     }
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+    let new = set.insert(key.to_owned());
+    if new {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
-    true
+    new
 }
 
 /// Whether the early list holds `key` (not counting `LEONIDA_EARLY_ALL`).

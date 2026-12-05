@@ -94,6 +94,20 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
+    let book = &mut *book;
+    encode(id, shaders, graphics, &mut book.shaders, &mut book.new);
+    book.added += 1;
+}
+
+/// Appends the pipeline `id` to `new` (shaders' file, then pipelines' file), and the shaders of it
+/// `known` does not hold yet to the first.
+fn encode(
+    id: [u8; 16],
+    shaders: &[Arc<Shader>],
+    graphics: Option<&GraphicsState>,
+    known: &mut HashSet<[u8; 32]>,
+    new: &mut [Vec<u8>; 2],
+) {
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
@@ -101,21 +115,19 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
-        if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+        if known.insert(hash) {
+            new[0].push(stage);
+            new[0].extend(hash);
+            new[0].extend((s.container.len() as u32).to_le_bytes());
+            new[0].extend(&s.container);
         }
     }
     entry.push(u8::from(graphics.is_some()));
     if let Some(g) = graphics {
         g.put(&mut entry);
     }
-    book.new[1].extend((entry.len() as u32).to_le_bytes());
-    book.new[1].extend(entry);
-    book.added += 1;
+    new[1].extend((entry.len() as u32).to_le_bytes());
+    new[1].extend(entry);
 }
 
 /// The thread that writes what was noted, every two seconds or when asked
@@ -844,6 +856,48 @@ mod tests {
         assert!(made[0].1.is_none());
         assert!(recipes(&dir, &HashSet::new()).is_empty());
         assert!(recipes(&dir.join("nowhere"), &wanted).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the title creates is noted, read back and described again to the same key: the one
+    /// the early list holds, so that the prefetch's pipeline is the title's.
+    #[test]
+    fn a_noted_pipeline_comes_back_with_the_key_the_title_made() {
+        let dir = std::env::temp_dir().join(format!("leonida-known-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shaders = vec![super::super::shader("vertex", &[1, 2, 3, 4, 5]), super::super::shader("pixel", &[6, 7, 8])];
+        let mut g = GraphicsState { sample_mask: 3, ..Default::default() };
+        g.rasterizer.DepthBias = 4;
+        g.blend.RenderTarget[1].RenderTargetWriteMask = 7;
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.names = vec![CString::new("POSITION").unwrap()];
+        g.inputs = vec![D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(g.names[0].as_ptr().cast()),
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            ..Default::default()
+        }];
+        let made = super::super::make::Pending::new(shaders.clone(), Some(Box::new(g.clone())));
+        let compute_shaders = vec![super::super::shader("compute", &[9, 9])];
+        let compute = super::super::make::Pending::new(compute_shaders.clone(), None);
+        let (mut known, mut new) = (HashSet::new(), [Vec::new(), Vec::new()]);
+        for (p, shaders, graphics) in [(&made, &shaders, Some(&g)), (&compute, &compute_shaders, None)] {
+            let mut id = [0u8; 16];
+            for (at, b) in id.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&p.key()[2 * at..2 * at + 2], 16).unwrap();
+            }
+            encode(id, shaders, graphics, &mut known, &mut new);
+        }
+        std::fs::write(dir.join(SHADERS), &new[0]).unwrap();
+        std::fs::write(dir.join(PIPELINES), &new[1]).unwrap();
+        let wanted: HashSet<String> = [made.key().to_owned(), compute.key().to_owned()].into_iter().collect();
+        let back = recipes(&dir, &wanted);
+        assert_eq!(back.len(), 2);
+        let keys: Vec<String> =
+            back.into_iter().map(|(s, g)| super::super::make::Pending::new(s, g).key().to_owned()).collect();
+        assert_eq!(keys, [made.key().to_owned(), compute.key().to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

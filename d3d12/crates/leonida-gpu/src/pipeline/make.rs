@@ -228,7 +228,8 @@ impl Pending {
                 key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
             }
         }
-        let family = family_of(&key);
+        // (A hash per creation: only when the siblings are wanted.)
+        let family = if siblings_most() > 0 { family_of(&key) } else { 0 };
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
@@ -677,12 +678,13 @@ fn compute_spent(frame: u64, took: Duration) {
 /// GPL-3.0-or-later.
 fn wait_for_compute(p: &Arc<Pending>, frame: u64) {
     let began = Instant::now();
-    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
-        boost(p, true);
+    let boosted = boosting();
+    if boosted {
+        wait_begins(p, set_maker_priority);
     }
     p.make();
-    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
-        boost(p, false);
+    if boosted {
+        wait_ends(p, set_maker_priority);
     }
     compute_spent(frame, began.elapsed());
 }
@@ -706,10 +708,9 @@ fn prefetch_on() -> bool {
     crate::asked!("LEONIDA_PIPELINE_PREFETCH")
 }
 
-/// The early list's pipelines by key, made ready from the book before the
-/// title creates them, or as the title created them first: one for each key,
-/// kept for the run.
-static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+/// The early list's pipelines made ready from the book before the title
+/// creates them, by key, until it does ([`adopt_in`]).
+static PREFETCHED: Prefetched = Mutex::new(None);
 
 /// Pipelines described from the book and started by the prefetch, those of
 /// them the title then created (found ready), and of those the ones already
@@ -731,48 +732,91 @@ static PREFETCH_ADOPTED_MADE: AtomicU64 = AtomicU64::new(0);
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
 /// crates/darner-gpu/src/pipeline/make.rs: `adopt`), GPL-3.0-or-later.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    adopt_from(p, true)
+    adopt_from(p, true).0
 }
 
 /// [`adopt`]; `by_title`: the title created it (the prefetch's own are not counted as found).
-fn adopt_from(p: Pending, by_title: bool) -> Arc<Pending> {
+fn adopt_from(p: Pending, by_title: bool) -> (Arc<Pending>, bool) {
     let keep = prefetch_on() && !p.shaders.is_empty() && super::library::listed(&p.key);
     let (p, new) = adopt_in(&PREFETCHED, p, by_title, keep);
     if new {
         note_family(&p);
     }
-    p
+    (p, new)
 }
 
-type Prefetched = Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>>;
+/// What the table holds for a key of the early list: a pipeline the prefetch made ready that the
+/// title has not created yet, or the mark that the title created it (while the prefetch runs, so
+/// that the prefetch does not describe it a second time).
+enum Slot {
+    Ready(Arc<Pending>),
+    Taken,
+}
 
-/// [`adopt_from`] with the map and whether `p` is one to keep for its key.
-/// The pipeline, and whether it is new (not one made ready before).
+type Prefetched = Mutex<Option<std::collections::HashMap<String, Slot>>>;
+
+/// Whether the prefetch has described and started all it will.
+static PREFETCH_DONE: AtomicBool = AtomicBool::new(false);
+
+/// [`adopt_from`] with the map and whether `p` is one to keep for its key. The pipeline, and
+/// whether it is new (not one made ready before).
+///
+/// The table holds only what the prefetch itself started and the title has not created yet (at
+/// most the keys it described, not the early list's 100,000): the title's creation takes the
+/// pipeline out, and the keys of the title's own are marked only while the prefetch runs.
 fn adopt_in(map: &Prefetched, p: Pending, by_title: bool, keep: bool) -> (Arc<Pending>, bool) {
     if !keep {
         return (Arc::new(p), true);
     }
+    use std::collections::hash_map::Entry;
+    let recording = !PREFETCH_DONE.load(Ordering::Relaxed);
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
-    match map.get_or_insert_default().entry(p.key.clone()) {
-        std::collections::hash_map::Entry::Occupied(made_ready) => {
-            let ready = made_ready.get().clone();
-            drop(map);
-            if !by_title {
-                return (ready, false);
+    let entry = map.get_or_insert_default().entry(p.key.clone());
+    if !by_title {
+        return match entry {
+            Entry::Occupied(_) => (Arc::new(p), false),
+            Entry::Vacant(new) => {
+                let p = Arc::new(p);
+                new.insert(Slot::Ready(p.clone()));
+                (p, true)
             }
-            let (adopted, made) = adopted(ready.made.get().is_some());
-            if adopted.is_power_of_two() {
-                tracing::info!(
-                    adopted,
-                    already_made = made,
-                    started_by_prefetch = PREFETCH_STARTED.load(Ordering::Relaxed),
-                    waiting = WAITING.load(Ordering::Relaxed),
-                    "title pipelines found made ready by the prefetch (LEONIDA_PIPELINE_PREFETCH)"
-                );
+        };
+    }
+    match entry {
+        Entry::Occupied(mut slot) => match std::mem::replace(slot.get_mut(), Slot::Taken) {
+            Slot::Ready(ready) => {
+                if !recording {
+                    slot.remove();
+                }
+                drop(map);
+                let (adopted, made) = adopted(ready.made.get().is_some());
+                if adopted.is_power_of_two() {
+                    tracing::info!(
+                        adopted,
+                        already_made = made,
+                        started_by_prefetch = PREFETCH_STARTED.load(Ordering::Relaxed),
+                        waiting = WAITING.load(Ordering::Relaxed),
+                        "title pipelines found made ready by the prefetch (LEONIDA_PIPELINE_PREFETCH)"
+                    );
+                }
+                (ready, false)
             }
-            (ready, false)
+            Slot::Taken => (Arc::new(p), true),
+        },
+        Entry::Vacant(new) => {
+            if recording {
+                new.insert(Slot::Taken);
+            }
+            (Arc::new(p), true)
         }
-        std::collections::hash_map::Entry::Vacant(new) => (new.insert(Arc::new(p)).clone(), true),
+    }
+}
+
+/// The prefetch is done: the marks of the title's own creations are not needed any more.
+fn prefetch_done(map: &Prefetched) {
+    PREFETCH_DONE.store(true, Ordering::Relaxed);
+    if let Some(map) = map.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.retain(|_, slot| matches!(slot, Slot::Ready(_)));
     }
 }
 
@@ -910,13 +954,18 @@ fn prefetch() {
             let described = recipes.len();
             let mut started = 0;
             for (shaders, graphics) in recipes {
-                let p = adopt_from(Pending::new(shaders, graphics), false);
+                let (p, new) = adopt_from(Pending::new(shaders, graphics), false);
+                // (One the title created first is started by its own creation.)
+                if !new {
+                    continue;
+                }
                 if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
                     started += 1;
                 }
                 early_start(&p);
             }
             PREFETCH_STARTED.fetch_add(started, Ordering::Relaxed);
+            prefetch_done(&PREFETCHED);
             tracing::info!(
                 wanted = wanted.len(),
                 described,
@@ -1362,8 +1411,8 @@ fn until_made(p: &Pending, left: Duration, queue: &Mutex<Queue>) -> Duration {
     }
     // The worker making it runs at the title's priority meanwhile ([`boost`]).
     let boosted = boosting();
-    if boosted && p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
-        boost(p, true);
+    if boosted {
+        wait_begins(p, set_maker_priority);
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1375,8 +1424,8 @@ fn until_made(p: &Pending, left: Duration, queue: &Mutex<Queue>) -> Duration {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
-    if boosted && p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
-        boost(p, false);
+    if boosted {
+        wait_ends(p, set_maker_priority);
     }
     started.elapsed()
 }
@@ -1386,8 +1435,7 @@ static BOOSTED: AtomicU64 = AtomicU64::new(0);
 
 /// `LEONIDA_PIPELINE_BOOST=1` (off by default): the worker making a pipeline
 /// a draw waits for runs at the title's own priority while the draw waits.
-/// Workers run at the lowest priority (`LEONIDA_PIPELINE_LOWEST`), below every
-/// title thread: at world entry the title keeps every core busy, and a
+/// Workers run at the lowest priority, below every title thread: at world entry the title keeps every core busy, and a
 /// recording thread waiting for a pipeline (up to `LEONIDA_PIPELINE_WAIT_MS`
 /// of its frame) can stall behind a starved worker for what a library load
 /// does in milliseconds. The waiting thread does nothing meanwhile, so the
@@ -1404,14 +1452,30 @@ fn base_priority(screens_only: bool) -> i32 {
     if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
 }
 
-/// Sets the priority of the worker making `p`, if one is, when [`boosting`]:
-/// the title's own (`up`) or the worker's base again.
+/// Serializes the count of waiting draws with the priority change it asks for: a wait that ends
+/// (the count falls to 0, the worker is lowered) and one that begins (0 to 1, the worker is
+/// raised) at the same time would otherwise set the two in the opposite order, leaving the
+/// worker lowered under a draw that waits. Taken only with [`boosting`]: a worker taking its
+/// next pipeline reads the count under it too.
+static BOOST_ORDER: Mutex<()> = Mutex::new(());
+
+/// A draw begins to wait for `p`: the first one raises its maker (through `set`).
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
-/// crates/darner-gpu/src/pipeline/make.rs: `boost`), GPL-3.0-or-later.
-fn boost(p: &Pending, up: bool) {
-    if boosting() {
-        set_maker_priority(p, up);
+/// crates/darner-gpu/src/pipeline/make.rs: `boost`), GPL-3.0-or-later, the count and the change
+/// made one step here.
+fn wait_begins(p: &Pending, set: impl Fn(&Pending, bool)) {
+    let _order = BOOST_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        set(p, true);
+    }
+}
+
+/// A draw ends its wait for `p`: the last one lowers its maker again, if it is not made.
+fn wait_ends(p: &Pending, set: impl Fn(&Pending, bool)) {
+    let _order = BOOST_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        set(p, false);
     }
 }
 
@@ -1793,6 +1857,9 @@ fn spawn_worker(slot: usize, screens_only: bool) -> bool {
                 let p = next(screens_only);
                 if boosting() {
                     // Set at every pipeline: a waiting draw may have raised this thread during the last one.
+                    // (Under the order of the waits: a draw begins to wait before or after this, not
+                    // between the count read here and the priority set.)
+                    let _order = BOOST_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                     p.maker.store(me, Ordering::SeqCst);
                     let waited = p.waiters.load(Ordering::SeqCst) > 0;
                     if waited {
@@ -2861,19 +2928,32 @@ mod tests {
             p
         };
         let map: Prefetched = Mutex::new(None);
+        let held = |map: &Prefetched| map.lock().unwrap().as_ref().map_or(0, std::collections::HashMap::len);
         let before = PREFETCH_ADOPTED.load(Ordering::Relaxed);
         // The prefetch described it first: the title's creation finds it, once counted.
-        let ready = adopt_in(&map, keyed("one"), false, true).0;
-        assert!(Arc::ptr_eq(&ready, &adopt_in(&map, keyed("one"), true, true).0));
+        let (ready, new) = adopt_in(&map, keyed("one"), false, true);
+        assert!(new);
+        let (found, new) = adopt_in(&map, keyed("one"), true, true);
+        assert!(Arc::ptr_eq(&ready, &found) && !new);
         assert_eq!(PREFETCH_ADOPTED.load(Ordering::Relaxed), before + 1);
-        // The title created it first: the prefetch's description is not a find.
-        let created = adopt_in(&map, keyed("two"), true, true).0;
-        assert!(Arc::ptr_eq(&created, &adopt_in(&map, keyed("two"), false, true).0));
+        // The title created it first: the prefetch's description is not used, nor counted.
+        let (created, new) = adopt_in(&map, keyed("two"), true, true);
+        assert!(new);
+        let (again, new) = adopt_in(&map, keyed("two"), false, true);
+        assert!(!new && !Arc::ptr_eq(&created, &again));
         assert_eq!(PREFETCH_ADOPTED.load(Ordering::Relaxed), before + 1);
-        // One not on the early list (or with the switch off) is its own.
+        // One not on the early list (or with the switch off) is its own, and not kept.
         let (a, b) = (adopt_in(&map, keyed("three"), true, false).0, adopt_in(&map, keyed("three"), true, false).0);
         assert!(!Arc::ptr_eq(&a, &b));
-        assert_eq!(map.lock().unwrap().as_ref().map(std::collections::HashMap::len), Some(2));
+        // One made ready that the title never created stays; the marks of the title's own go
+        // when the prefetch is done, and the pipeline taken leaves the table.
+        let (_, _) = adopt_in(&map, keyed("four"), false, true);
+        assert_eq!(held(&map), 3, "one and two marked, four ready");
+        prefetch_done(&map);
+        assert_eq!(held(&map), 1, "only four, not yet created by the title");
+        let (_, _) = adopt_in(&map, keyed("four"), true, true);
+        assert_eq!(held(&map), 0, "taken out once the title has it");
+        PREFETCH_DONE.store(false, Ordering::Relaxed);
     }
 
     #[test]
@@ -3027,5 +3107,35 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &other));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
+    }
+
+    /// Waits that begin and end at the same time never leave the maker lowered under a draw that
+    /// waits, nor raised with none: the change goes with the count that asked for it.
+    #[test]
+    fn waits_beginning_and_ending_together_set_the_priority_in_the_order_of_the_count() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let raised = std::sync::atomic::AtomicBool::new(false);
+        let broken = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        let set = |p: &Pending, up: bool| {
+                            let waiting = p.waiters.load(Ordering::SeqCst);
+                            // Raised by the first waiter in; lowered by the last one out.
+                            if if up { waiting != 1 } else { waiting != 0 } {
+                                broken.fetch_add(1, Ordering::Relaxed);
+                            }
+                            raised.store(up, Ordering::SeqCst);
+                        };
+                        wait_begins(&p, set);
+                        wait_ends(&p, set);
+                    }
+                });
+            }
+        });
+        assert_eq!(broken.load(Ordering::Relaxed), 0);
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
+        assert!(!raised.load(Ordering::SeqCst), "the last change was the lowering");
     }
 }
