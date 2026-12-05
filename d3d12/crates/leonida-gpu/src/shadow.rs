@@ -774,7 +774,16 @@ pub(crate) fn window_line() {
 
 /// The copies in the card's memory, by the copy's address (no other copy has
 /// it while the entry is here: the entry keeps the allocation).
-static CARDED: Mutex<BTreeMap<usize, std::sync::Weak<Shadow>>> = Mutex::new(BTreeMap::new());
+static CARDED: Mutex<BTreeMap<usize, Carded>> = Mutex::new(BTreeMap::new());
+
+/// An entry of [`CARDED`]: the copy, and the title range it holds (`start`, `start + len`; neither
+/// changes after the copy is made), kept beside the weak pointer so that [`send_copied`] can find
+/// the copies that hold some bytes without going to each copy's heap object.
+struct Carded {
+    start: u64,
+    end: u64,
+    weak: std::sync::Weak<Shadow>,
+}
 
 /// Of [`CARDED`], the copies whose CPU side changed since [`card_dirty`] last
 /// took their ranges, by address: a copy is put here when `Card::touched`
@@ -805,9 +814,12 @@ fn card_queue() -> bool {
 fn note_carded(shadow: &Arc<Shadow>) {
     static SWEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.insert(Arc::as_ptr(shadow) as usize, Arc::downgrade(shadow));
+    carded.insert(
+        Arc::as_ptr(shadow) as usize,
+        Carded { start: shadow.start, end: shadow.start.saturating_add(shadow.len), weak: Arc::downgrade(shadow) },
+    );
     if carded.len() >= 2 * SWEPT.load(Ordering::Relaxed) + 64 {
-        carded.retain(|_, weak| weak.strong_count() > 0);
+        carded.retain(|_, entry| entry.weak.strong_count() > 0);
         SWEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -830,7 +842,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|c| c.weak.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -1191,7 +1203,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         // (An address with no entry is a copy that went, and was swept.)
         let copies: Vec<Arc<Shadow>> = {
             let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-            queued.iter().filter_map(|at| carded.get(at).and_then(std::sync::Weak::upgrade)).collect()
+            queued.iter().filter_map(|at| carded.get(at).and_then(|c| c.weak.upgrade())).collect()
         };
         for shadow in copies {
             let ranges = shadow.card_take(sent_as, fetched, true);
@@ -1204,8 +1216,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     }
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.retain(|_, weak| {
-        let Some(shadow) = weak.upgrade() else {
+    carded.retain(|_, entry| {
+        let Some(shadow) = entry.weak.upgrade() else {
             return false;
         };
         let ranges = shadow.card_take(sent_as, fetched, false);
@@ -1347,12 +1359,27 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let (holding, examined) = if copy_range_search() {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        copies_holding(&carded, dst, len)
+    } else {
+        let all = carded_copies();
+        let examined = all.len();
+        (all.into_iter().filter(|s| holds(s.start, s.start + s.len, dst, len)).collect(), examined)
+    };
+    #[cfg(feature = "diagnostics")]
+    {
+        COPY_SEARCH[0].fetch_add(1, Ordering::Relaxed);
+        COPY_SEARCH[1].fetch_add(examined as u64, Ordering::Relaxed);
+        COPY_SEARCH[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = examined;
+    for shadow in holding {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
-        if from >= to {
-            continue;
-        }
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
@@ -1361,9 +1388,45 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
     }
 }
 
+/// Whether the copy of title range `[start, end)` holds some of `[dst, dst + len)`.
+fn holds(start: u64, end: u64, dst: usize, len: usize) -> bool {
+    let (start, end) = (start as usize, end as usize);
+    dst.max(start) < (dst + len).min(end)
+}
+
+/// Whether [`send_copied`] finds the copies that hold the bytes by the range kept in [`CARDED`]
+/// (`LEONIDA_COPY_RANGE_SEARCH=1`; off by default; `LEONIDA_AB` can turn it). Off, it makes every copy
+/// in the card's memory strong (some 4,000) and reads each one's range, as before. The same
+/// copies are sent the same bytes, in the same order.
+/// (After EmberReD, Darner PR #543, b668002, GPL-3.0-or-later.)
+pub(crate) fn copy_range_search() -> bool {
+    crate::asked!("LEONIDA_COPY_RANGE_SEARCH")
+}
+
+/// The copies of `carded` that hold some of `[dst, dst + len)`, in the order of [`carded_copies`],
+/// and how many entries were looked at. Only a copy that holds them is made strong.
+fn copies_holding(carded: &BTreeMap<usize, Carded>, dst: usize, len: usize) -> (Vec<Arc<Shadow>>, usize) {
+    let holding = carded
+        .values()
+        .filter(|c| holds(c.start, c.end, dst, len))
+        .filter_map(|c| c.weak.upgrade())
+        .collect();
+    (holding, carded.len())
+}
+
+/// Since the last frame-rate line, of [`send_copied`]: searches, entries looked at, nanoseconds.
+#[cfg(feature = "diagnostics")]
+static COPY_SEARCH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`COPY_SEARCH`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn copy_search_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| COPY_SEARCH[i].swap(0, Ordering::Relaxed))
+}
+
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).values().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).values().filter_map(|c| c.weak.upgrade()).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one, joined in the
@@ -8543,7 +8606,8 @@ mod mapped_windows_tests {
 
 #[cfg(test)]
 mod window_memory_tests {
-    use super::Memory;
+    use super::{Carded, Memory, Shadow, copies_holding};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     #[test]
@@ -8579,5 +8643,64 @@ mod window_memory_tests {
         memory.put(0x1000, 8, (2, 1), &b);
         assert!(memory.get(0x1000, 8, (1, 1)).is_none());
         assert_eq!(memory.get(0x1000, 8, (2, 1)).as_deref(), Some(&2));
+    }
+
+    /// [`send_copied`] finds the same copies by their kept ranges as by going to each one
+    /// (`LEONIDA_COPY_RANGE_SEARCH`): over made-up ranges, touching, nested, empty, gone and
+    /// not, and copied bytes before, inside, across and after them.
+    #[test]
+    fn range_search_finds_what_the_old_loop_found() {
+        let mut data = vec![0u8; 4096];
+        let mut map: BTreeMap<usize, Carded> = BTreeMap::new();
+        let mut keep = Vec::new();
+        let mut gone = 0;
+        // (start, len): a lot of small ones, those that touch, one inside another, a long one, an empty one.
+        let mut ranges: Vec<(u64, u64)> = (0..200u64).map(|i| (0x10_0000 + i * 0x300, 0x100 + (i % 7) * 0x80)).collect();
+        ranges.extend([(0x20_0000, 0x1000), (0x20_1000, 0x1000), (0x20_0400, 0x100), (0x30_0000, 0x40_0000), (0x50_0000, 0)]);
+        for (i, &(start, len)) in ranges.iter().enumerate() {
+            let copy = Shadow::unbacked(start, data.as_mut_ptr(), len.min(data.len() as u64), false);
+            // The kept range is the one of the copy as made, `unbacked` clamped in the test only.
+            let (start, end) = (copy.start, copy.start + copy.len);
+            map.insert(Arc::as_ptr(&copy) as usize, Carded { start, end, weak: Arc::downgrade(&copy) });
+            if i % 5 == 3 {
+                gone += 1; // dropped now: its entry stays, as before a sweep
+            } else {
+                keep.push(copy);
+            }
+        }
+        assert!(gone > 0);
+        let old = |dst: usize, len: usize| -> Vec<usize> {
+            let all: Vec<Arc<Shadow>> = map.values().filter_map(|c| c.weak.upgrade()).collect();
+            all.into_iter()
+                .filter(|s| {
+                    let (start, end) = (s.start as usize, (s.start + s.len) as usize);
+                    dst.max(start) < (dst + len).min(end)
+                })
+                .map(|s| Arc::as_ptr(&s) as usize)
+                .collect()
+        };
+        let mut found = 0;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut cases: Vec<(usize, usize)> = vec![(0, 0), (0x10_0000, 0), (0x20_0000, 0x2000), (0x20_0FFF, 2), (0x20_1000, 1), (0x2f_ffff, 1), (0x70_0000, 16)];
+        for _ in 0..2000 {
+            cases.push((0xf_f000 + (next() % 0x70_0000) as usize, (next() % 0x2000) as usize));
+        }
+        for (dst, len) in cases {
+            let new: Vec<usize> = copies_holding(&map, dst, len).0.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+            let was = old(dst, len);
+            assert_eq!(new, was, "dst {dst:#x} len {len:#x}");
+            found += new.len();
+        }
+        assert!(found > 100, "the cases found only {found} copies");
+        drop(keep);
+        // (Whatever else holds a copy keeps it; the two ways still agree on what is left.)
+        let new: Vec<usize> = copies_holding(&map, 0x10_0000, 0x10_0000).0.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+        assert_eq!(new, old(0x10_0000, 0x10_0000));
     }
 }
