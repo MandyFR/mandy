@@ -519,6 +519,9 @@ pub const kFeatureCommon: Feature = u32::MAX;
 /// sl.pcl are added by SL itself.
 pub const FG_FEATURES: [Feature; 2] = [kFeatureDLSS_G, kFeatureReflex];
 
+/// `featuresToLoad` for Reflex alone (`LEONIDA_REFLEX`); sl.pcl is added by SL itself.
+pub const REFLEX_FEATURES: [Feature; 1] = [kFeatureReflex];
+
 /// `using BufferType = uint32_t;` (subset; the header has 0..=72)
 pub type BufferType = u32;
 pub const kBufferTypeDepth: BufferType = 0;
@@ -1865,6 +1868,23 @@ impl Sl {
         self.slPCLSetMarker = feature_function!(get, kFeaturePCL, "slPCLSetMarker", PFun_slPCLSetMarker, missing);
         self.slPCLGetState = feature_function!(get, kFeaturePCL, "slPCLGetState", PFun_slPCLGetState, missing);
         self.slPCLSetOptions = feature_function!(get, kFeaturePCL, "slPCLSetOptions", PFun_slPCLSetOptions, missing);
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!("Streamline feature functions not available: {}", missing.join(", ")))
+        }
+    }
+
+    /// As [`Sl::resolve_feature_functions`] for Reflex and PCL alone (`LEONIDA_REFLEX`, no frame generation:
+    /// sl.dlss_g is not loaded, so its functions are not asked for).
+    pub fn resolve_reflex_functions(&mut self) -> anyhow::Result<()> {
+        let get = self.slGetFeatureFunction;
+        let mut missing: Vec<String> = Vec::new();
+        self.slReflexSetOptions =
+            feature_function!(get, kFeatureReflex, "slReflexSetOptions", PFun_slReflexSetOptions, missing);
+        self.slReflexGetState = feature_function!(get, kFeatureReflex, "slReflexGetState", PFun_slReflexGetState, missing);
+        self.slReflexSleep = feature_function!(get, kFeatureReflex, "slReflexSleep", PFun_slReflexSleep, missing);
+        self.slPCLSetMarker = feature_function!(get, kFeaturePCL, "slPCLSetMarker", PFun_slPCLSetMarker, missing);
         if missing.is_empty() {
             Ok(())
         } else {
