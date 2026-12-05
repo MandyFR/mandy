@@ -475,6 +475,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PRESENT_SMOOTH` | see the code | yes |  | yes | `leonida-gpu/host.rs` +1 | `LEONIDA_PRESENT_SMOOTH=&lt;fraction&gt;`: each host present is held until at least that fraction of the recent mean interval between presents has passed since the one before, so a quick frame after a slow one waits a little i... |
 | `LEONIDA_PROFILE` | see the code |  |  | yes | `leonida-gpu/copystat.rs` +1 | `LEONIDA_PROFILE=&lt;from&gt;,&lt;to&gt;,&lt;ms&gt;,&lt;file&gt;` samples the stacks of the busiest threads every `&lt;ms&gt;` milliseconds between two times (seconds, as `LEONIDA_STACKS`), and writes them counted to `&lt;file&gt;` at the end (several of t... |
 | `LEONIDA_QUEUE_MARKS` | off unless set and not `0` | yes |  | yes | `leonida-gpu/descriptor/host.rs` | Off by default (`LEONIDA_QUEUE_MARKS=1`; `LEONIDA_AB` can name it): here no one waited for that lock, and by turns the submitting thread worked +0.27 and +0.06 ms a frame with the marks (runs d41). |
+| `LEONIDA_QUEUE_SUSPEND` | off unless set and not `0` | yes |  |  | `leonida-gpu/queue.rs` | Suspend and resume (`SuspendX`, `ResumeX`) are [`suspend_x`] and [`resume_x`], behind `LEONIDA_QUEUE_SUSPEND`. |
 | `LEONIDA_QUEUE_WAIT` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_QUEUE_WAIT=0`: they do not, and every submission runs when it is made (as before). |
 | `LEONIDA_QUICK_FIND` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` | Whether [`FOUND`] is kept (`LEONIDA_QUICK_FIND=0`: not). |
 | `LEONIDA_QUICK_FIND_WINDOWS` | see the code | yes | yes | yes | `leonida-gpu/shadow.rs` +1 | Whether a thread also remembers what its asks for memory outside buffers found (`LEONIDA_QUICK_FIND_WINDOWS=1`; off by default, and only on the 4 MiB grid without tails: with finer windows the answer depends on the other... |
@@ -833,6 +834,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_TEST_FOLDER`
 - `LEONIDA_TEST_KEYS`
 - `LEONIDA_TEST_ROUNDS`
+- `LEONIDA_TEST_SUSPEND_CHILD`
 - `LEONIDA_TEST_WARM_CHILD`
 - `LEONIDA_TILES_TEST_CARD`
 - `LEONIDA_TRAP_LOG`

@@ -37,6 +37,8 @@ struct Queue {
     object: Object,
     kind: u32,
     desc: QueueDesc,
+    /// Between the console's `SuspendX` and `ResumeX` (only ever set when the switch of [`suspends`] is on).
+    suspended: AtomicBool,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
@@ -835,6 +837,7 @@ pub(crate) extern "system" fn create(
         },
         kind: desc.kind,
         desc,
+        suspended: AtomicBool::new(false),
         #[cfg(windows)]
         held: Default::default(),
     });
@@ -898,6 +901,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    note_suspended(this, "ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Leonida: with frame generation, a frame's first submission to a direct queue ends its
@@ -1080,7 +1084,6 @@ extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: 
 }
 
 /// `D3D12_COMMAND_LIST_TYPE_DIRECT`: the queue kind that draws.
-#[cfg(windows)]
 const DIRECT: u32 = 0;
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they return, so it signals at once.
@@ -1100,6 +1103,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    note_suspended(this, "Signal");
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
@@ -1192,6 +1196,13 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
 }
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 
+/// The GPU clock, [`TIMESTAMP_FREQUENCY`] ticks per second since the process started.
+fn gpu_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
+}
+
 /// What a list's bottom-of-pipe write stores when the list has run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
@@ -1209,9 +1220,7 @@ impl Written {
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {
-                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                let now = gpu_clock();
                 #[cfg(all(windows, feature = "diagnostics"))]
                 crate::host::spans::stamped(at as usize, now);
                 as_loaded(now, at as usize, gpu_load())
@@ -1293,6 +1302,7 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
+    note_suspended(this, "Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,
@@ -1754,7 +1764,8 @@ const METHODS: [(usize, *const ()); 17] = [
 /// Inferred from the title's calls: Signal 0x80 `(fence,
 /// value)`, timestamp frequency 0x90 (title+0x24841a6), suspend and resume
 /// 0xb8/0xc0, PresentX 0x100, the frame-token submission 0x118 `(count,
-/// lists, token, flags)` (title+0x24821dd).
+/// lists, token, flags)` (title+0x24821dd). Suspend and resume (`SuspendX`, `ResumeX`) are
+/// [`suspend_x`] and [`resume_x`], behind `LEONIDA_QUEUE_SUSPEND`.
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
@@ -1762,6 +1773,137 @@ const fn newer_slot(slot: usize) -> usize {
 /// Slots of a queue's table: the console's has 38 (0 to 37), so a call to the last two lands on a
 /// method of ours and not past the table.
 const QUEUE_SLOTS: usize = 38;
+
+/// Slots of the newer layout already reported as called (one log line per slot and run).
+fn first_call(slot: usize, method: &str) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let bit = 1u64 << slot;
+    if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(slot = format_args!("{:#x}", slot * 8), method, "a console queue method that was not written is called");
+    }
+}
+
+/// A queue called while suspended (`SuspendX` without its `ResumeX`): the console raises an exception,
+/// we warn once and go on.
+fn note_suspended(this: This, call: &str) {
+    if !this.is_null() && queue(this).suspended.load(Ordering::Relaxed) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(call, "a suspended queue is used; carrying on as if it were not");
+        }
+    }
+}
+
+/// Whether the console's `SuspendX` and `ResumeX` do anything (`LEONIDA_QUEUE_SUSPEND=1`; off by default: the
+/// logged failure of a missing method, as before). Only the title's close of its window calls them, once.
+fn suspends() -> bool {
+    #[cfg(windows)]
+    {
+        crate::asked!("LEONIDA_QUEUE_SUSPEND")
+    }
+    #[cfg(not(windows))]
+    {
+        crate::switch::on("LEONIDA_QUEUE_SUSPEND")
+    }
+}
+
+/// What a missing slot of the newer layout does: the generic logged `E_NOTIMPL`.
+fn still_missing(slot: usize) -> HRESULT {
+    let missing = object::missing_table::<QUEUE, QUEUE_SLOTS>()[slot];
+    // SAFETY: the generic missing method takes nothing and returns an HRESULT.
+    let missing = unsafe { std::mem::transmute::<*const (), extern "system" fn() -> HRESULT>(missing) };
+    missing()
+}
+
+/// Slot 14 (0x70), `InsertGpuMarker(opcode, data, size)`: only profilers read it.
+extern "system" fn insert_gpu_marker(_: This, _opcode: u8, _data: *const u8, _size: u32) {
+    first_call(14, "InsertGpuMarker");
+}
+/// Slot 15 (0x78), `InsertTimingMarker(opcode)`.
+extern "system" fn insert_timing_marker(_: This, _opcode: u8) {
+    first_call(15, "InsertTimingMarker");
+}
+/// Slot 19 (0x98), `GetClockCalibration(gpu, cpu)`: the GPU clock of our timestamps and the CPU's
+/// performance counter, read together.
+extern "system" fn get_clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
+    first_call(19, "GetClockCalibration");
+    if gpu.is_null() || cpu.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: both checked non-null; the title passes room for a value each.
+    unsafe {
+        gpu.write_unaligned(gpu_clock());
+        cpu.write_unaligned(system_timestamp());
+    }
+    S_OK
+}
+/// Slots 20 and 21 (0xa0, 0xa8), `PIXGpuCaptureNextFrame` and `PIXGpuBeginCapture` `(flags, name)`: there
+/// is no GPU capture of the console's kind here.
+extern "system" fn pix_capture_unsupported(_: This, _flags: u32, _name: *const u16) -> HRESULT {
+    first_call(20, "PIXGpuCapture");
+    object::E_NOTIMPL
+}
+/// Slot 22 (0xb0), `PIXGpuEndCapture()`.
+extern "system" fn pix_end_capture_unsupported(_: This) -> HRESULT {
+    first_call(22, "PIXGpuEndCapture");
+    object::E_NOTIMPL
+}
+/// Slot 23 (0xb8), `SuspendX(flags)`, called once when the window closes. Flags must be 0; only a
+/// direct queue suspends. What the queue holds is let go, then it is marked suspended.
+extern "system" fn suspend_x(this: This, flags: u32) -> HRESULT {
+    if !suspends() {
+        return still_missing(23);
+    }
+    first_call(23, "SuspendX");
+    if flags != 0 {
+        return E_INVALIDARG;
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if queue(this).kind != DIRECT {
+        return object::E_NOTIMPL;
+    }
+    #[cfg(windows)]
+    release_held(true);
+    queue(this).suspended.store(true, Ordering::Relaxed);
+    S_OK
+}
+/// Slot 24 (0xc0), `ResumeX()`.
+extern "system" fn resume_x(this: This) -> HRESULT {
+    if !suspends() {
+        return still_missing(24);
+    }
+    first_call(24, "ResumeX");
+    if !this.is_null() {
+        queue(this).suspended.store(false, Ordering::Relaxed);
+    }
+    S_OK
+}
+/// Slot 25 (0xc8), `SignalX(fence, value, flush_flags)`: the queue's signal; the flush says how much
+/// of the card's caches to write back, which our submissions, complete when they return, have no use for.
+extern "system" fn signal_x(this: This, fence: This, value: u64, _flush_flags: u32) -> HRESULT {
+    first_call(25, "SignalX");
+    signal(this, fence, value)
+}
+/// Slot 26 (0xd0), `InvalidateGraphicsTLBX()`.
+extern "system" fn invalidate_graphics_tlb_x(_: This) {
+    first_call(26, "InvalidateGraphicsTLBX");
+}
+/// Slot 27 (0xd8), `KickoffX()`: our submissions start when they are made.
+extern "system" fn kickoff_x(_: This) {
+    first_call(27, "KickoffX");
+}
+/// Slot 33 (0x108), `SetHDRToneMapperX(resource or null)`.
+extern "system" fn set_hdr_tone_mapper_x(_: This, _resource: This) -> HRESULT {
+    first_call(33, "SetHDRToneMapperX");
+    S_OK
+}
+/// Slot 36 (0x120), `EnableLiveDebuggingX(parameters or null)`: the retail variant answers not implemented.
+extern "system" fn enable_live_debugging_x(_: This, _parameters: *const ()) -> HRESULT {
+    first_call(36, "EnableLiveDebuggingX");
+    object::E_NOTIMPL
+}
 
 /// Slot 37: queue wait with sync options (fence, value, options), which a queue
 /// that runs what it is given in order has no use for: it is the queue's wait.
@@ -1778,7 +1920,21 @@ const fn queue_table(newer: bool) -> [*const (); QUEUE_SLOTS] {
         i += 1;
     }
     if newer {
-        // 36 (live debug) stays the logged failure of the missing methods.
+        // The console's own methods, written by their slot of this layout. Left as the logged failure of
+        // the missing methods: 5 (unknown), 8 and 9 (tile mappings, standard signatures, not ours yet).
+        f[14] = insert_gpu_marker as *const (); // 0x70
+        f[15] = insert_timing_marker as *const (); // 0x78
+        f[19] = get_clock_calibration as *const (); // 0x98
+        f[20] = pix_capture_unsupported as *const (); // 0xa0 PIXGpuCaptureNextFrame
+        f[21] = pix_capture_unsupported as *const (); // 0xa8 PIXGpuBeginCapture
+        f[22] = pix_end_capture_unsupported as *const (); // 0xb0 PIXGpuEndCapture
+        f[23] = suspend_x as *const (); // 0xb8
+        f[24] = resume_x as *const (); // 0xc0
+        f[25] = signal_x as *const (); // 0xc8
+        f[26] = invalidate_graphics_tlb_x as *const (); // 0xd0
+        f[27] = kickoff_x as *const (); // 0xd8
+        f[33] = set_hdr_tone_mapper_x as *const (); // 0x108
+        f[36] = enable_live_debugging_x as *const (); // 0x120
         f[37] = wait_x as *const ();
     }
     f
@@ -1883,6 +2039,135 @@ mod tests {
         assert_eq!(live_debug(null), object::E_NOTIMPL);
         // The wait of a null fence is refused as the queue's wait refuses it.
         assert_eq!(wait_options(null, null, 1, std::ptr::null()), E_INVALIDARG);
+    }
+
+    /// A method of the newer layout's table, by its slot.
+    fn newer_method<F: Copy>(slot: usize) -> F {
+        let table = queue_table(true);
+        assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*const ()>());
+        // SAFETY: the caller names the shape the slot's method has.
+        unsafe { std::mem::transmute_copy::<*const (), F>(&table[slot]) }
+    }
+
+    fn made(kind: u32) -> This {
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        q
+    }
+
+    /// T1: the console's suspend and resume. They only act with `LEONIDA_QUEUE_SUSPEND`; with it, flags
+    /// must be 0, a queue that is not a graphics one is not implemented, and doing it twice is harmless.
+    #[test]
+    fn suspend_and_resume_follow_their_contract() {
+        let (suspend, resume): (extern "system" fn(This, u32) -> HRESULT, extern "system" fn(This) -> HRESULT) =
+            (newer_method(23), newer_method(24));
+        let q = made(0);
+        // Off (the default in a test run): the logged failure of a missing method, as before.
+        if !suspends() {
+            assert_eq!(suspend(q, 0), object::E_NOTIMPL);
+            assert_eq!(resume(q), object::E_NOTIMPL);
+            assert!(!queue(q).suspended.load(Ordering::Relaxed));
+        }
+    }
+
+    /// T1 with the switch on, in a process of its own: the variable is read once.
+    #[test]
+    fn suspend_and_resume_with_the_switch_on() {
+        if std::env::var_os("LEONIDA_TEST_SUSPEND_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "queue::tests::suspend_and_resume_with_the_switch_on", "--nocapture"])
+                .env("LEONIDA_TEST_SUSPEND_CHILD", "1")
+                .env("LEONIDA_QUEUE_SUSPEND", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let (suspend, resume): (extern "system" fn(This, u32) -> HRESULT, extern "system" fn(This) -> HRESULT) =
+            (newer_method(23), newer_method(24));
+        let q = made(0);
+        assert_eq!(suspend(q, 0), S_OK);
+        assert!(queue(q).suspended.load(Ordering::Relaxed));
+        assert_eq!(suspend(q, 1), E_INVALIDARG);
+        assert_eq!(suspend(q, 0), S_OK);
+        assert_eq!(resume(q), S_OK);
+        assert!(!queue(q).suspended.load(Ordering::Relaxed));
+        assert_eq!(resume(q), S_OK);
+        // A queue used while suspended warns and goes on.
+        assert_eq!(suspend(q, 0), S_OK);
+        note_suspended(q, "test");
+        assert_eq!(resume(q), S_OK);
+        // A compute queue is not a graphics one.
+        let compute = made(2);
+        assert_eq!(suspend(compute, 0), object::E_NOTIMPL);
+        assert!(!queue(compute).suspended.load(Ordering::Relaxed));
+    }
+
+    /// T2: no slot of the newer layout is left as the generic missing method but the ones kept on purpose.
+    /// A slot forgotten fails here.
+    #[test]
+    fn the_newer_table_leaves_only_the_chosen_slots_missing() {
+        let (table, missing) = (queue_table(true), object::missing_table::<QUEUE, QUEUE_SLOTS>());
+        let left: Vec<usize> = (0..QUEUE_SLOTS).filter(|&i| table[i] == missing[i]).collect();
+        let kept: &[usize] = &[1, 5, 8, 9];
+        assert_eq!(left, kept, "slots still the generic missing method");
+        for slot in [14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 33, 36, 37] {
+            assert_ne!(table[slot], missing[slot], "slot {slot}");
+        }
+    }
+
+    /// T4: SignalX sets the fence as Signal does, whatever its flush flags; no fence is refused.
+    #[test]
+    fn signal_x_sets_the_fence_whatever_the_flush() {
+        let signal_x: extern "system" fn(This, This, u64, u32) -> HRESULT = newer_method(25);
+        let q = made(0);
+        let null = std::ptr::null();
+        let mut fence = null;
+        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let completed = slot::<extern "system" fn(This) -> u64>(fence, 0x40);
+        assert_eq!(completed(fence), 0);
+        assert_eq!(signal_x(q, fence, 5, 0), S_OK);
+        assert_eq!(completed(fence), 5);
+        assert_eq!(signal_x(q, fence, 9, 0xffff_ffff), S_OK);
+        assert_eq!(completed(fence), 9);
+        assert_eq!(signal_x(q, null, 11, 0), E_INVALIDARG);
+        assert_eq!(completed(fence), 9);
+    }
+
+    /// T4b: the clock pair is written, does not go back, and a missing output is refused.
+    #[test]
+    fn the_clock_calibration_does_not_go_back() {
+        let calibrate: extern "system" fn(This, *mut u64, *mut u64) -> HRESULT = newer_method(19);
+        let q = made(0);
+        let (mut gpu, mut cpu) = (0u64, 0u64);
+        assert_eq!(calibrate(q, &mut gpu, &mut cpu), S_OK);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (mut gpu2, mut cpu2) = (0u64, 0u64);
+        assert_eq!(calibrate(q, &mut gpu2, &mut cpu2), S_OK);
+        assert!(gpu2 > gpu);
+        assert!(cpu2 >= cpu);
+        assert_eq!(calibrate(q, std::ptr::null_mut(), &mut cpu), E_INVALIDARG);
+        assert_eq!(calibrate(q, &mut gpu, std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    /// The methods that do nothing, nothing, and the ones the retail console refuses, refuse.
+    #[test]
+    fn the_empty_slots_do_nothing_and_the_refused_ones_say_so() {
+        let q = made(0);
+        let null = std::ptr::null();
+        newer_method::<extern "system" fn(This, u8, *const u8, u32)>(14)(q, 1, std::ptr::null(), 0);
+        newer_method::<extern "system" fn(This, u8)>(15)(q, 1);
+        newer_method::<extern "system" fn(This)>(26)(q);
+        newer_method::<extern "system" fn(This)>(27)(q);
+        assert_eq!(newer_method::<extern "system" fn(This, This) -> HRESULT>(33)(q, null), S_OK);
+        for slot in [20, 21] {
+            assert_eq!(newer_method::<extern "system" fn(This, u32, *const u16) -> HRESULT>(slot)(q, 0, std::ptr::null()), object::E_NOTIMPL);
+        }
+        assert_eq!(newer_method::<extern "system" fn(This) -> HRESULT>(22)(q), object::E_NOTIMPL);
+        assert_eq!(newer_method::<extern "system" fn(This, *const ()) -> HRESULT>(36)(q, std::ptr::null()), object::E_NOTIMPL);
     }
 
     /// The runs a call maps, as (destination, source, bytes), for ranges of a pool at 0x1000_0000.
