@@ -666,6 +666,25 @@ fn walls_trace() -> u8 {
     })
 }
 
+/// Whether a read to a plain address is also reported written at the
+/// title's other views of the same physical pages
+/// (`LEONIDA_DSTORAGE_ALIAS_REFRESH=1`; off unless set and not `0`): a
+/// placed texture made at another view of those pages changed with no
+/// descriptor written, and kept its old bytes. Adapted from Darner PR #433
+/// (TrustNo1/Darner, GPL-3.0), whose out-of-game D3D12 test on an RTX 3090
+/// went from 0 to 1024 of 1024 correct pixels; not measured in game here.
+/// Page destinations need nothing: each address showing them is reported.
+fn alias_refresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| alias_refresh_from(std::env::var("LEONIDA_DSTORAGE_ALIAS_REFRESH").ok().as_deref()))
+}
+
+/// [`alias_refresh`] from the variable's value: on when set, not empty and
+/// not `0`.
+fn alias_refresh_from(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// The files opened, by the address of our file object, with their paths
 /// (for the walls trace: a request names its file by that address).
 static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
@@ -1697,10 +1716,20 @@ fn into_destination(
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
-            leonida_gpu::kernel_will_write(request.destination as usize, len);
-        } else {
-            leonida_gpu::title_memory_written(request.destination as usize, len, false);
+        let written = |at: usize, len: usize| {
+            if super::xmem::stream_notice() {
+                leonida_gpu::kernel_will_write(at, len);
+            } else {
+                leonida_gpu::title_memory_written(at, len, false);
+            }
+        };
+        written(request.destination as usize, len);
+        // The same bytes at the title's other views of those physical pages,
+        // where a placed texture may name them ([`alias_refresh`]).
+        if alias_refresh() {
+            for (at, n) in leonida_gpu::title_memory_aliases(request.destination as usize, len) {
+                written(at, n);
+            }
         }
         return filled;
     }
@@ -1847,6 +1876,21 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod alias_refresh_tests {
+    use super::alias_refresh_from;
+
+    #[test]
+    fn alias_refresh_is_off_unless_set_and_not_zero() {
+        assert!(!alias_refresh_from(None));
+        assert!(!alias_refresh_from(Some("")));
+        assert!(!alias_refresh_from(Some("0")));
+        assert!(!alias_refresh_from(Some(" 0 ")));
+        assert!(alias_refresh_from(Some("1")));
+        assert!(alias_refresh_from(Some(" 1")));
     }
 }
 
