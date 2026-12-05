@@ -573,9 +573,112 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     note_use(p);
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        let frame = crate::frame::current();
+        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            wait_for_compute(p, frame);
+        } else {
+            wait(p, frame);
+        }
     }
     p.made.get()?.as_ref()
+}
+
+/// `LEONIDA_PIPELINE_COMPUTE_WAIT=1` (off by default): a dispatch waits for
+/// its compute pipeline until it is made, whatever the frame's budget
+/// ([`wait_budget`]), up to `LEONIDA_PIPELINE_COMPUTE_WAIT_MS` (3000) of
+/// waiting in a frame; after that the ordinary budget applies. A draw still
+/// waits within the budget and is dropped while its pipeline is not there.
+///
+/// A dropped draw is drawn again in the next frame. A dropped dispatch may
+/// not be: the title runs some compute passes once, when a scene changes
+/// (a buffer reset or cleared), and what they leave is read for as long as
+/// the scene lasts. A compute program met for the first time took 4.4 s to
+/// make on a 16 GB machine; its one dispatch was dropped after the half
+/// second of budget, and the windows of the room before stayed blended over
+/// the whole picture for minutes (Darner run 195). A wait of seconds once (the
+/// pipeline library has it on the next run) against a picture wrong until
+/// the scene ends. The cap keeps a first start from making dozens of them
+/// one after the other in a frame: the title's own watchdog ends the game
+/// when its frames stop for 30 s.
+fn compute_waits() -> bool {
+    crate::asked!("LEONIDA_PIPELINE_COMPUTE_WAIT")
+}
+
+fn compute_waits_most() -> Duration {
+    static MOST: OnceLock<Duration> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let ms = std::env::var("LEONIDA_PIPELINE_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
+        Duration::from_millis(ms)
+    })
+}
+
+/// The frame [`compute_spent`] counts for, and what its dispatches waited
+/// for their compute pipelines so far.
+static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+
+/// Dispatches that waited for their compute pipeline ([`wait_for_compute`]),
+/// and the milliseconds they waited, since the start.
+static COMPUTE_WAITED: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_WAITED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A delayed request or completion must leave a newer frame's budget intact.
+fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Duration> {
+    if spent.0 == u64::MAX || frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    (spent.0 == frame).then_some(&mut spent.1)
+}
+
+/// Whether a dispatch of `frame` may still wait for its compute pipeline
+/// until it is made: after completed waits reach [`compute_waits_most`], later
+/// dispatches use the ordinary budget. An inline call can still run over the
+/// remaining time.
+fn compute_room(frame: u64) -> bool {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
+}
+
+/// `took` was waited by a dispatch of `frame` for its compute pipeline.
+fn compute_spent(frame: u64, took: Duration) {
+    let waited = COMPUTE_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_ms = COMPUTE_WAITED_MS.fetch_add(took.as_millis() as u64, Ordering::Relaxed) + took.as_millis() as u64;
+    if waited.is_power_of_two() {
+        tracing::info!(
+            waited,
+            total_ms,
+            "dispatches waited for their compute pipeline until it was made (LEONIDA_PIPELINE_COMPUTE_WAIT)"
+        );
+    }
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(time) = time_for_frame(&mut spent, frame) else { return };
+    *time += took;
+    if *time >= compute_waits_most() && *time - took < compute_waits_most() {
+        tracing::info!(
+            frame,
+            waited_ms = time.as_millis() as u64,
+            "compute pipelines: this frame waited its most for them; the rest are made by the workers"
+        );
+    }
+}
+
+/// Makes `p` here or waits for the worker making it, until it is made; the
+/// worker runs at the title's priority meanwhile ([`boost`]): the dispatch's
+/// thread waits on the build's claim, and a worker at the lowest priority
+/// behind a title that keeps every core busy kept it there for seconds.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
+/// crates/darner-gpu/src/pipeline/make.rs: `ready`, compute_room, compute_spent),
+/// GPL-3.0-or-later.
+fn wait_for_compute(p: &Arc<Pending>, frame: u64) {
+    let began = Instant::now();
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
+    p.make();
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        boost(p, false);
+    }
+    compute_spent(frame, began.elapsed());
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -2832,5 +2935,28 @@ mod tests {
         assert_eq!(ask(), base_priority(false), "its own again after the wait");
         drop(to_worker);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_frame_may_wait_for_its_compute_pipelines_up_to_a_most() {
+        let mut spent = (u64::MAX, Duration::ZERO);
+        *time_for_frame(&mut spent, 5).unwrap() += Duration::from_secs(2);
+        // The same frame keeps what it spent; a newer one starts again.
+        assert_eq!(*time_for_frame(&mut spent, 5).unwrap(), Duration::from_secs(2));
+        assert_eq!(*time_for_frame(&mut spent, 6).unwrap(), Duration::ZERO);
+        // A late report of an older frame leaves the newer frame's budget alone.
+        assert!(time_for_frame(&mut spent, 5).is_none());
+        assert_eq!(spent.0, 6);
+    }
+
+    #[test]
+    fn a_compute_pipeline_is_made_by_the_dispatch_waiting_for_it() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert!(p.graphics.is_none());
+        let before = COMPUTE_WAITED.load(Ordering::Relaxed);
+        wait_for_compute(&p, 1_000_000);
+        assert!(p.made.get().is_some());
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
+        assert!(COMPUTE_WAITED.load(Ordering::Relaxed) > before);
     }
 }
