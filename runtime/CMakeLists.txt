@@ -1728,6 +1728,8 @@ if(BUILD_TESTING)
   # When a held console memory wait may go without its value (src/list_value_progress.h), on hand-built states.
   add_executable(list_value_progress_test test/list_value_progress_test.cpp)
   add_test(NAME list_value_progress COMMAND list_value_progress_test)
+  add_executable(skip_graphics_and_gate_timeout_test test/skip_graphics_and_gate_timeout_test.cpp)
+  add_test(NAME skip_graphics_and_gate_timeout COMMAND skip_graphics_and_gate_timeout_test)
   add_executable(shader_fixture_path_test test/shader_fixture_path_test.cpp)
   add_test(NAME shader_fixture_path COMMAND shader_fixture_path_test)
   add_executable(resource_tiling_test test/resource_tiling_test.cpp)

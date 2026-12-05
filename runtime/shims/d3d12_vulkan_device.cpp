@@ -36,6 +36,7 @@
 #include "../src/value_write_sink.h"
 #include "../src/address_guard.h"
 #include "../src/address_guard_buffer.h"
+#include "../src/skip_graphics.h"
 #include "../src/arena_backing.h"
 #include "../src/arena_blocks.h"
 #include "../src/gfx10_descriptors.h"
@@ -2989,23 +2990,15 @@ bool skip_compute(const std::string& name) {
 
 bool skip_graphics(const std::string& name) {
     static const std::vector<std::string> parts = [] {
-        std::vector<std::string> out;
         const DWORD need = GetEnvironmentVariableA("LEONIDA_SKIP_GRAPHICS", nullptr, 0);
-        if (need == 0) return out;
+        if (need == 0) return std::vector<std::string>{};
         std::string text(need, '\0');
         const DWORD n = GetEnvironmentVariableA("LEONIDA_SKIP_GRAPHICS", text.data(), need);
-        if (n == 0 || n >= need) return out;
+        if (n == 0 || n >= need) return std::vector<std::string>{};
         text.resize(n);
-        for (std::size_t at = 0; at <= text.size();) {
-            const std::size_t end = std::min(text.find(',', at), text.size());
-            if (end > at) out.push_back(text.substr(at, end - at));
-            at = end + 1;
-        }
-        return out;
+        return leonida::skip_graphics::parse_list(text);
     }();
-    for (const std::string& part : parts)
-        if (part == "all" || part == "*" || name.find(part) != std::string::npos) return true;
-    return false;
+    return leonida::skip_graphics::matches(name, parts);
 }
 
 // Graphics pipelines are built at their first draw, not at CreatePipelineState (LEONIDA_LAZY_PIPELINES=0: at

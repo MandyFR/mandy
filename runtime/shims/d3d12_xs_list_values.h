@@ -60,7 +60,8 @@
 #include <vector>
 
 #include "d3d12_xs_device.h"          // console_value_met, ListValueStats
-#include "../src/list_value_progress.h"  // leonida::list_value_progress: which held gate may go without its value
+#include "../src/list_value_progress.h"
+#include "../src/gate_timeout.h"  // leonida::list_value_progress: which held gate may go without its value
 #include "../src/queue_holds.h"       // leonida::queue_holds::any_progress: async/active/GPU queue work
 #include "../src/title_page_watch.h"  // leonida::kernel_writes::store
 #include "../src/value_write_sink.h"  // leonida::value_sink: the arena and xmem's PAGE_NOACCESS pages
@@ -1162,32 +1163,17 @@ private:
         namespace lvp = leonida::list_value_progress;
         const auto now = Clock::now();
         const std::uint64_t now_ms = GetTickCount64();
-        static const ULONGLONG gate_timeout_ms = []() -> ULONGLONG {
+        static const std::uint64_t gate_timeout_ms = []() -> std::uint64_t {
             char buf[32]{};
             std::size_t n = 0;
             if (getenv_s(&n, buf, sizeof(buf), "LEONIDA_GATE_TIMEOUT_MS") != 0 || n <= 1) return 0;
-            return std::strtoull(buf, nullptr, 10);
+            return leonida::gate_timeout::parse_ms(buf);
         }();
         if (gate_timeout_ms > 0 && !gates_.empty()) {
-            // Only consider the front-most (lowest fence value) gate on each queue so timeline semaphores
-            // are NEVER signaled out of order.
-            std::vector<const void*> seen_queues;
-            std::size_t oldest = gates_.size();
-            ULONGLONG oldest_age = 0;
-            for (std::size_t i = 0; i < gates_.size(); ++i) {
-                const void* q = gates_[i].queue.get();
-                bool seen = false;
-                for (const void* sq : seen_queues)
-                    if (sq == q) { seen = true; break; }
-                if (seen) continue;
-                seen_queues.push_back(q);
-                if (gates_[i].action) continue;
-                const ULONGLONG age = now_ms >= gates_[i].held_ms ? (now_ms - gates_[i].held_ms) : 0;
-                if (age >= gate_timeout_ms && (oldest == gates_.size() || age > oldest_age)) {
-                    oldest = i;
-                    oldest_age = age;
-                }
-            }
+            std::vector<leonida::gate_timeout::Entry> entries;
+            entries.reserve(gates_.size());
+            for (const auto& g : gates_) entries.push_back({g.queue.get(), bool(g.action), g.held_ms});
+            const std::size_t oldest = leonida::gate_timeout::choose_fifo_gate(entries, now_ms, gate_timeout_ms);
             if (oldest < gates_.size()) {
                 note_released(gates_[oldest], Reason::stalled, now);
                 return oldest;
