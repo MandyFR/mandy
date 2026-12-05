@@ -710,7 +710,7 @@ def switch_args(settings: dict) -> list[str]:
         args += ["-Adapter", settings["adapter"]]
     if settings["capture"]:
         args.append("-Capture")
-    if settings["log"]:
+    if settings["log"] or settings.get("dred"):   # Diagnostic mode writes the log too
         args.append("-Log")
     return args
 
@@ -834,7 +834,7 @@ def dred_is_heavy(value: str) -> bool:
 def dred_next_play(settings: dict, menu: dict) -> tuple[str, str]:
     """The LEONIDA_D3D12_DRED a normal PLAY runs with and where it comes from, in play-nvidia.ps1's order: the
     launcher's -More over the F1 menu's file (`menu`: read_menu_settings) over the script's own `faults`. The source is
-    "setting" (Settings' Crash tracing), "advanced" (the advanced options), "menu" or "default"."""
+    "setting" (Settings' Diagnostic mode), "advanced" (the advanced options), "menu" or "default"."""
     own = extra_variables(settings)
     if DRED_VARIABLE in own:
         return own[DRED_VARIABLE], ("setting" if settings.get("dred") else "advanced")
@@ -6739,6 +6739,16 @@ def run_gui() -> int:
                      padx=0, pady=0).pack(fill="x", padx=px(16), pady=(px(16), 0))
             tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
+            # Diagnostic mode's tag (refresh_dred): white on red, Turn it off under it. Empty for a normal start.
+            self.dred_tag = tk.Frame(nav, bg=NAV)
+            self.dred_tag.pack(fill="x", padx=px(12))
+            self.dred_tag_label = tk.Label(self.dred_tag, text=t("DIAGNOSTIC MODE"), bg=DANGER, fg="#ffffff",
+                                           font=("Segoe UI", 10, "bold"), padx=px(8), pady=px(4))
+            self.dred_tag_off = tk.Label(self.dred_tag, text=t("Turn it off"), bg=NAV, fg=TEXT,
+                                         font=("Segoe UI", 9, "underline"), cursor="hand2", anchor="w", padx=px(2),
+                                         takefocus=1)
+            for key in ("<Button-1>", "<Return>", "<space>"):
+                self.dred_tag_off.bind(key, lambda _e: self.dred_turn_off())
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
                      "Saves": t("Saves"), "Tools": t("Tools"), "News": t("What's new"), "Help": t("Help"),
                      "About": t("About")}
@@ -7009,28 +7019,14 @@ def run_gui() -> int:
                                      lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             self.fg_memory_play.grid_remove()
             play.next_row += 1
-            # Diagnostic mode in big letters: while a diagnostic start runs, or while the next PLAY would run crash
-            # tracing beyond `faults` (dred_next_play, dred_is_heavy), which costs many frames a second. Turn it
-            # off puts the normal start back. refresh_dred shows or hides it.
-            self.dred_box = tk.Frame(play, bg=DANGER, padx=px(12), pady=px(8))
-            self.dred_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(8), 0))
-            self.dred_box.columnconfigure(0, weight=1)
-            self.dred_title = tk.Label(self.dred_box, text="", bg=DANGER, fg="#ffffff",
-                                       font=("Segoe UI", 14, "bold"), anchor="w", justify="left",
-                                       wraplength=px(380), padx=0)
-            self.dred_title.grid(row=0, column=0, columnspan=2, sticky="ew")
-            self.dred_title.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(140), e.width - 4)))
-            self.dred_detail = tk.Label(self.dred_box, text="", bg=DANGER, fg="#ffffff", font=("Segoe UI", 9),
-                                        anchor="w", justify="left", wraplength=px(380), padx=0)
-            self.dred_detail.grid(row=1, column=0, sticky="ew", pady=(px(2), 0))
-            self.dred_detail.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(140), e.width - 4)))
-            self.dred_off = tk.Label(self.dred_box, text=t("Turn it off"), bg="#ffffff", fg=DANGER,
-                                     font=("Segoe UI", 10, "bold"), padx=px(12), pady=px(4), cursor="hand2",
-                                     takefocus=1)
-            self.dred_off.grid(row=1, column=1, sticky="e", padx=(px(12), 0))
-            for key in ("<Button-1>", "<Return>", "<space>"):
-                self.dred_off.bind(key, lambda _e: self.dred_turn_off())
-            self.dred_box.grid_remove()
+            # Diagnostic mode (refresh_dred): the whole window framed in red and the side bar's tag; here, one line
+            # saying what turned it on. Hidden for a normal start.
+            self.dred_line = tk.Label(play, text="", bg=PANEL, fg=DANGER, font=("Segoe UI", 9, "bold"), anchor="w",
+                                      justify="left", wraplength=px(420))
+            self.dred_line.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
+                                pady=(px(4), 0))
+            self.dred_line.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
+            self.dred_line.grid_remove()
             play.next_row += 1
             # What PLAY passes, so a player sees the options before starting (Settings changes them).
             self.options_var = tk.StringVar()
@@ -7502,38 +7498,50 @@ def run_gui() -> int:
             self.refresh_dred()
 
         def refresh_dred(self):
-            """The Play card's diagnostic banner: shown while a diagnostic start runs, or while the next PLAY would run
-            crash tracing beyond `faults` (from Settings, the advanced options or the F1 menu), with what turns it on
-            and Turn it off; hidden for a normal start."""
-            box = getattr(self, "dred_box", None)
-            if box is None:
+            """Diagnostic mode, shown while a diagnostic start runs or while the next PLAY would run crash tracing
+            beyond `faults` (Settings' Diagnostic mode, the advanced options or the F1 menu: dred_next_play), which
+            costs many frames a second: the whole window framed in red, the side bar's tag with Turn it off, and on
+            Play one line saying what turned it on. The game shows its own banner then (host/hud.rs). Nothing of
+            it for a normal start."""
+            tag = getattr(self, "dred_tag", None)
+            if tag is None:
                 return
             menu = self.menu_shown if getattr(self, "menu_shown", None) is not None else read_menu_settings(REPO)
             value, source = dred_next_play(self.settings, menu)
-            where = {"setting": t("Settings, Crash tracing (DRED)"), "advanced": t("the advanced options"),
+            running = self.process is not None and getattr(self, "kind", "") == "game" and self.diagnostic
+            on = running or dred_is_heavy(value)
+            where = {"setting": t("Settings, Diagnostic mode"), "advanced": t("the advanced options"),
                      "menu": t("the F1 menu, Crash breadcrumbs")}.get(source, "")
+            line = getattr(self, "dred_line", None)
             try:
-                if self.process is not None and getattr(self, "kind", "") == "game" and self.diagnostic:
-                    self.dred_title.configure(text=t("DIAGNOSTIC MODE: the game runs much slower"))
-                    self.dred_detail.configure(text=t(
-                        "This start writes a log and the whole crash tracing (DRED=1). The next PLAY starts normally."))
-                    self.dred_off.grid_remove()
-                elif dred_is_heavy(value):
-                    self.dred_title.configure(text=t("DIAGNOSTIC MODE ON: the game will run much slower"))
-                    self.dred_detail.configure(text=t(
-                        "Crash tracing DRED={value} is on, from {where}. Leave it on only to send a crash log: a "
-                        "normal start uses DRED=faults, which costs next to nothing.", value=value, where=where))
-                    self.dred_off.grid()
+                border = self.px(5) if on else 0
+                self.root.configure(background=DANGER if on else BG, padx=border, pady=border)
+                if on:
+                    self.dred_tag_label.pack(fill="x", pady=(0, self.px(2)))
+                    if running:
+                        self.dred_tag_off.pack_forget()
+                    else:
+                        self.dred_tag_off.pack(fill="x", pady=(0, self.px(12)))
                 else:
-                    box.grid_remove()
-                    return
-                box.grid()
+                    self.dred_tag_label.pack_forget()
+                    self.dred_tag_off.pack_forget()
+                if line is not None:
+                    if running:
+                        line.configure(text=t("Diagnostic start: a log and the whole crash tracing (DRED=1), much "
+                                              "slower. The next PLAY starts normally."))
+                    elif on:
+                        line.configure(text=t("Diagnostic mode (DRED={value}, from {where}): the game runs much "
+                                              "slower. Only to send a crash log.", value=value, where=where))
+                    if on:
+                        line.grid()
+                    else:
+                        line.grid_remove()
             except tk.TclError:
                 pass
 
         def dred_turn_off(self):
-            """The banner's Turn it off: the next PLAY back to the start script's `faults`. Clears Settings' Crash
-            tracing, takes LEONIDA_D3D12_DRED out of the advanced options and out of the F1 menu's file, whichever
+            """Diagnostic mode's Turn it off: the next PLAY back to the start script's `faults`. Clears Settings'
+            Diagnostic mode, takes LEONIDA_D3D12_DRED out of the advanced options and out of the F1 menu's file, whichever
             set it, and saves."""
             if self.process is not None and getattr(self, "kind", "") == "game":
                 return
@@ -9228,9 +9236,11 @@ def run_gui() -> int:
             if CHANNEL == "beta":   # on the beta copy: what the beta turns on by itself (FSR 4, HDR10), untested
                 self.build_beta_auto_rows(diag)
             self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
-            self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Much slower: only to send a crash log"),
-                        t("When the graphics card stops the game, the log says what it was doing. It costs many frames "
-                          "a second: a normal start keeps DRED=faults, which costs next to nothing."))
+            self.toggle(diag, "dred", t("Diagnostic mode"), t("Much slower: only to send a crash log"),
+                        t("Every PLAY writes a log, and when the graphics card stops the game the log says what it "
+                          "was doing (DRED=1). It costs many frames a second: the launcher is framed in red and the "
+                          "game shows a banner while it is on. A normal start keeps DRED=faults, which costs next to "
+                          "nothing."))
             self.toggle(diag, "capture", t("Capture"), t("F9 saves a frame (-Capture)"))
             line = tk.Frame(diag, bg=PANEL)
             line.grid(row=diag.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))

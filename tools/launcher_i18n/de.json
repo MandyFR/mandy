@@ -42,9 +42,8 @@
   "For bug reports; nothing here changes how the game looks": "Für Fehlerberichte; nichts hier ändert das Bild des Spiels",
   "Language": "Sprache",
   "Log to a file": "Log in Datei",
-  "Crash tracing (DRED)": "Absturzverfolgung (DRED)",
   "Much slower: only to send a crash log": "Viel langsamer: nur, um ein Absturz-Log zu schicken",
-  "When the graphics card stops the game, the log says what it was doing. It costs many frames a second: a normal start keeps DRED=faults, which costs next to nothing.": "Wenn die Grafikkarte das Spiel anhält, steht im Log, was sie gerade tat. Das kostet viele Bilder pro Sekunde: Ein normaler Start behält DRED=faults, das fast nichts kostet.",
+  "Every PLAY writes a log, and when the graphics card stops the game the log says what it was doing (DRED=1). It costs many frames a second: the launcher is framed in red and the game shows a banner while it is on. A normal start keeps DRED=faults, which costs next to nothing.": "Jedes SPIELEN schreibt ein Log, und wenn die Grafikkarte das Spiel anhält, steht im Log, was sie gerade tat (DRED=1). Das kostet viele Bilder pro Sekunde: Der Launcher hat einen roten Rahmen und das Spiel zeigt ein Banner, solange er an ist. Ein normaler Start behält DRED=faults, das fast nichts kostet.",
   "LEONIDA_* variables for the runtime, as NAME=value separated by ;. Only when someone asks you to.": "LEONIDA_*-Variablen für die Runtime, als NAME=value, getrennt durch ;. Nur wenn dich jemand darum bittet.",
   "Game folders": "Spielordner",
   "Game folder": "Spielordner",
@@ -626,11 +625,11 @@
   "On supported AMD cards, not tested yet": "Auf unterstützten AMD-Karten, noch nicht getestet",
   "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. Off: the picture is stretched as before.": "Die Beta nutzt AMDs FSR 4 selbst auf Radeon RX 6000, 7000 und 9000 und neueren Radeon-Grafiken, wenn kein Upscaler gewählt wurde. Aus: Das Bild wird wie bisher gestreckt.",
   "Turn it off": "Ausschalten",
-  "Settings, Crash tracing (DRED)": "Einstellungen, Absturzverfolgung (DRED)",
   "the advanced options": "die erweiterten Optionen",
   "the F1 menu, Crash breadcrumbs": "das F1-Menü, Absturzspuren",
-  "DIAGNOSTIC MODE: the game runs much slower": "DIAGNOSEMODUS: Das Spiel läuft viel langsamer",
-  "This start writes a log and the whole crash tracing (DRED=1). The next PLAY starts normally.": "Dieser Start schreibt ein Log und die vollständige Absturzverfolgung (DRED=1). Das nächste SPIELEN startet normal.",
-  "DIAGNOSTIC MODE ON: the game will run much slower": "DIAGNOSEMODUS AN: Das Spiel wird viel langsamer laufen",
-  "Crash tracing DRED={value} is on, from {where}. Leave it on only to send a crash log: a normal start uses DRED=faults, which costs next to nothing.": "Absturzverfolgung DRED={value} ist an, über {where}. Lass sie nur an, um ein Absturz-Log zu schicken: Ein normaler Start nutzt DRED=faults, das fast nichts kostet."
+  "Diagnostic mode": "Diagnosemodus",
+  "DIAGNOSTIC MODE": "DIAGNOSEMODUS",
+  "Settings, Diagnostic mode": "Einstellungen, Diagnosemodus",
+  "Diagnostic start: a log and the whole crash tracing (DRED=1), much slower. The next PLAY starts normally.": "Diagnosestart: ein Log und die vollständige Absturzverfolgung (DRED=1), viel langsamer. Das nächste SPIELEN startet normal.",
+  "Diagnostic mode (DRED={value}, from {where}): the game runs much slower. Only to send a crash log.": "Diagnosemodus (DRED={value}, über {where}): Das Spiel läuft viel langsamer. Nur, um ein Absturz-Log zu schicken."
 }

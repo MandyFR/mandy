@@ -1893,7 +1893,7 @@ class AdvancedOptionTests(unittest.TestCase):
         self.assertEqual(len(command), 6)
         script = os.path.join("R", "scripts", "play-d3d12.ps1")
         self.assertEqual(command[5], "& " + launcher.ps_quote(script) + " -Game 'C:\\it''s here' -Chosen 'Log' "
-                         "-More @{LEONIDA_X='o''k'; LEONIDA_D3D12_DRED='1'; LEONIDA_Y='2'}; exit $LASTEXITCODE")
+                         "-Log -More @{LEONIDA_X='o''k'; LEONIDA_D3D12_DRED='1'; LEONIDA_Y='2'}; exit $LASTEXITCODE")
         # Nothing to pass: the plain -File command, as before.
         self.assertIn("-File", launcher.play_command(settings(advanced="junk"), repo="R", windows=True))
 
@@ -1956,6 +1956,16 @@ class DredBannerTests(unittest.TestCase):
         # Settings' Crash tracing goes over the advanced options (extra_variables).
         self.assertEqual(launcher.dred_next_play(settings(dred=True, advanced="LEONIDA_D3D12_DRED=light"), {}),
                          ("1", "setting"))
+
+    def test_diagnostic_mode_writes_the_log_too(self):
+        self.assertIn("-Log", launcher.switch_args(settings(dred=True)))
+        self.assertNotIn("-Log", launcher.switch_args(settings()))
+        self.assertEqual(launcher.extra_variables(settings(dred=True))["LEONIDA_D3D12_DRED"], "1")
+
+    def test_the_game_shows_its_own_banner_for_the_same_values(self):
+        # host/hud.rs diag_mode: dred_on or dred_light, the values dred_is_heavy calls heavy.
+        text = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "host" / "hud.rs").read_text(encoding="utf-8")
+        self.assertIn("super::dred_on() || super::dred_light()", text)
 
     def test_turning_off_the_advanced_value_leaves_the_rest(self):
         text = "LEONIDA_A=1; LEONIDA_D3D12_DRED=1; LEONIDA_B=2"

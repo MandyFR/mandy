@@ -284,6 +284,39 @@ pub fn paint_pill(data: &PillData, height: u32, fonts: &mut Type) -> Canvas {
     c
 }
 
+/// The diagnostic banner's words (English; [`paint_diag_banner`] shows them
+/// in the player's language).
+pub const DIAG_TEXT: &str = "DIAGNOSTIC MODE: the game runs slower";
+
+/// The banner's sizes at a 1080-line picture, and its red.
+const BANNER_HEIGHT: f32 = 36.0;
+const BANNER_PAD: f32 = 18.0;
+const BANNER_PX: f32 = 19.0;
+const BANNER_RADIUS: f32 = 8.0;
+const BANNER_RED: Rgba = [0xdc, 0x26, 0x26, 240];
+
+/// Paints the diagnostic banner for a picture `height` lines high: white
+/// words on red, shown at the top while the crash tracing that costs frames
+/// is on (whatever F3 shows).
+pub fn paint_diag_banner(lang: Lang, height: u32, fonts: &mut Type) -> Canvas {
+    let s = scale(height);
+    let [text] = fonts.atlases([(Face::Bold, (BANNER_PX * s).round() as u32)]);
+    let words = tr_in(lang, DIAG_TEXT);
+    let w = (text.measure(words) as f32 + 2.0 * BANNER_PAD * s).ceil() as u32;
+    let h = (BANNER_HEIGHT * s).round() as u32;
+    let mut c = Canvas::new(w, h);
+    c.round_rect(Rect::new(0.0, 0.0, w as f32, h as f32), BANNER_RADIUS * s, BANNER_RED);
+    c.text(text, BANNER_PAD * s, baseline(text, 0.0, h as f32), words, [0xff, 0xff, 0xff, 0xff]);
+    c
+}
+
+/// Where the banner `banner_width` wide stands on a picture `size` big: its
+/// top left corner, centred across the top.
+pub fn diag_banner_origin(size: (u32, u32), banner_width: u32) -> (i32, i32) {
+    let m = (PILL_MARGIN * scale(size.1)).round() as i32;
+    ((size.0.saturating_sub(banner_width) / 2) as i32, m)
+}
+
 /// A tile of the panel's top row: a big number, its unit and what it is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
@@ -628,6 +661,16 @@ mod tests {
             badges(Some(&up), &rt, Lang::En),
             [("DLSS 4".to_owned(), Chip::Plain), ("FG off: RT".to_owned(), Chip::Warn)]
         );
+    }
+
+    #[test]
+    fn the_diagnostic_banner_is_translated_and_centred() {
+        assert!(crate::i18n::known(DIAG_TEXT));
+        assert_ne!(tr_in(Lang::Fr, DIAG_TEXT), DIAG_TEXT);
+        assert_eq!(diag_banner_origin((1920, 1080), 400), (760, 12));
+        assert_eq!(diag_banner_origin((3840, 2160), 800), (1520, 24));
+        // A banner wider than the picture starts at its left edge.
+        assert_eq!(diag_banner_origin((300, 1080), 400).0, 0);
     }
 
     #[test]
