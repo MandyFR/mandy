@@ -145,6 +145,7 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            forget_name(this);
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -200,7 +201,7 @@ extern "system" fn get_private_data(
 }
 
 /// Null data removes the entry.
-extern "system" fn set_private_data(
+pub(crate) extern "system" fn set_private_data(
     this: This,
     id: *const Iid,
     size: u32,
@@ -230,18 +231,120 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
     f
 }
 
+/// Whether the names the title gives its objects are kept for the host copies' names
+/// (`LEONIDA_TITLE_NAMES`, off: one string per named object). A report of a lost card
+/// (device-removed data, Nsight) then says which of the title's resources was at fault.
+///
+/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/object.rs.
+pub(crate) fn title_names() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_TITLE_NAMES"))
+}
+
+/// The names the title gave its objects, by object, while [`title_names`] is on: each is taken by
+/// the naming of the object's host copy ([`title_name`]).
+static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+
+/// The name a host object gets for the one the title gave its object (`title: ` and the name).
+pub(crate) fn host_label(name: &str) -> String {
+    format!("title: {name}")
+}
+
+/// The most UTF-16 units of a title's name that are read and kept.
+pub(crate) const NAME_UNITS: usize = 256;
+
+/// `WKPDID_D3DDebugObjectNameW`: the private data a title sets as an object's name (UTF-16, no terminator needed).
+pub(crate) const WKPDID_OBJECT_NAME_W: Iid = guid(0x4cca_5fd8, 0x921f, 0x42c8, [0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41]);
+
+/// The text of a UTF-16 name (lossy; ends at the first NUL if there is one, and at [`NAME_UNITS`] units).
+pub(crate) fn name_from_utf16(units: &[u16]) -> String {
+    let units = &units[..units.len().min(NAME_UNITS)];
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+/// The name in `WKPDID_D3DDebugObjectNameW` private data of `bytes`: none when the size is odd or nothing is named.
+pub(crate) fn name_from_private_data(bytes: &[u8]) -> Option<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes.chunks_exact(2).take(NAME_UNITS).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(name_from_utf16(&units)).filter(|n| !n.is_empty())
+}
+
+/// Keeps `name` for the host copy of `this`; no name (or an empty one) forgets the one it had.
+pub(crate) fn keep_name(this: This, name: Option<String>) {
+    if !title_names() {
+        return;
+    }
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => {
+            named.get_or_insert_default().insert(this as usize, name);
+        }
+        None => {
+            if let Some(map) = named.as_mut() {
+                map.remove(&(this as usize));
+            }
+        }
+    }
+}
+
+fn forget_name(this: This) {
+    if let Some(map) = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&(this as usize));
+    }
+}
+
+/// The name the title gave object `this`, once, as its host copy is to be named. (Taken, not read:
+/// an object that ends with its name still here would hand it to the next one made at its address.)
+pub(crate) fn title_name(this: This) -> Option<String> {
+    if !title_names() {
+        return None;
+    }
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize)).map(|n| host_label(&n))
+}
+
+/// The name text at `name` (NUL-terminated UTF-16, read to [`NAME_UNITS`] units at most).
+fn read_name(name: *const u16) -> String {
+    if name.is_null() {
+        return String::new();
+    }
+    // SAFETY: a non-null name is NUL-terminated UTF-16; the read stops at the cap.
+    let len = (0..NAME_UNITS).take_while(|&i| unsafe { *name.add(i) } != 0).count();
+    // SAFETY: `len` units were just read.
+    name_from_utf16(unsafe { std::slice::from_raw_parts(name, len) })
+}
+
 /// The object methods' name setter: names only reach our log.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
-    let name = if name.is_null() {
-        String::new()
-    } else {
-        // SAFETY: a non-null name is NUL-terminated UTF-16.
-        let len = (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count();
-        // SAFETY: `len` units were just read.
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
-    };
-    tracing::debug!(object = ?this, %name, "named");
+    tracing::debug!(object = ?this, name = %read_name(name), "named");
     S_OK
+}
+
+/// The resources' name setter: as [`set_name`], and the name is kept for the host copy
+/// ([`title_names`]); an empty name forgets the one before.
+pub(crate) extern "system" fn set_resource_name(this: This, name: *const u16) -> HRESULT {
+    let name = read_name(name);
+    tracing::debug!(object = ?this, %name, "named");
+    keep_name(this, Some(name));
+    S_OK
+}
+
+/// The resources' private-data setter: `WKPDID_D3DDebugObjectNameW` is a name too.
+pub(crate) extern "system" fn set_resource_private_data(this: This, id: *const Iid, size: u32, data: *const u8) -> HRESULT {
+    let hr = set_private_data(this, id, size, data);
+    // SAFETY: the title passes an id (null is tolerated, and refused above).
+    if hr == S_OK && unsafe { id.as_ref() } == Some(&WKPDID_OBJECT_NAME_W) {
+        let name = if data.is_null() {
+            None
+        } else {
+            // SAFETY: the title passes `size` bytes.
+            name_from_private_data(unsafe { std::slice::from_raw_parts(data, size as usize) })
+        };
+        keep_name(this, name);
+    }
+    hr
 }
 
 /// The device-child method: the device that made the object, as any of
@@ -390,6 +493,55 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_name_becomes_a_prefixed_host_name() {
+        let units: Vec<u16> = "Skybox 0".encode_utf16().chain([0]).collect();
+        assert_eq!(host_label(&name_from_utf16(&units)), "title: Skybox 0");
+        let accented: Vec<u16> = "caf\u{e9}".encode_utf16().collect();
+        assert_eq!(host_label(&name_from_utf16(&accented)), "title: caf\u{e9}");
+    }
+
+    #[test]
+    fn a_name_ends_at_its_nul_and_survives_bad_units() {
+        assert_eq!(name_from_utf16(&[b'a'.into(), 0, b'b'.into()]), "a");
+        assert_eq!(name_from_utf16(&[0xD800, b'x'.into()]), "\u{fffd}x");
+        assert_eq!(name_from_utf16(&[]), "");
+    }
+
+    #[test]
+    fn a_name_in_private_data_needs_an_even_size_and_stops_at_the_cap() {
+        let bytes = |t: &str| t.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        assert_eq!(name_from_private_data(&bytes("Rt 1")).as_deref(), Some("Rt 1"));
+        assert_eq!(name_from_private_data(&[b'a', 0, b'b']), None);
+        assert_eq!(name_from_private_data(&[]), None);
+        assert_eq!(name_from_private_data(&[0, 0]), None);
+        let long = "x".repeat(1000);
+        assert_eq!(name_from_private_data(&bytes(&long)).map(|n| n.len()), Some(NAME_UNITS));
+        assert_eq!(name_from_utf16(&vec![b'y'.into(); 1000]).len(), NAME_UNITS);
+    }
+
+    #[test]
+    fn an_unterminated_name_is_read_to_the_cap_only() {
+        let units = vec![u16::from(b'z'); NAME_UNITS + 50];
+        assert_eq!(read_name(units.as_ptr()).len(), NAME_UNITS);
+    }
+
+    #[test]
+    fn the_last_release_forgets_the_name_and_an_empty_name_too() {
+        let this = new_test_object();
+        let at = this as usize;
+        NAMED.lock().unwrap().get_or_insert_default().insert(at, "old".into());
+        assert_eq!(release_test_object(this), 0);
+        assert!(!NAMED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&at)));
+        // (An empty name removes the entry whatever the switch says: it is only a removal when off.)
+        forget_name(this);
+    }
+
+    #[test]
+    fn the_name_wkpdid_text() {
+        assert_eq!(guid_text(&WKPDID_OBJECT_NAME_W), "4cca5fd8-921f-42c8-8566-70caf2a9b741");
+    }
 
     const TAG: Iid = [1; 16];
     const OTHER_TAG: Iid = [2; 16];
