@@ -468,6 +468,106 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
         lua.create_function(move |_, ()| Ok(start.elapsed().as_secs_f64()))?,
     )?;
 
+    // The title itself, through the game actions (`LEONIDA_GAME_ACTIONS=1`).
+    // game(command) -> true, or nil and why: a game-actions command ("time 12 0", "pause 1", "god 1").
+    t.set(
+        "game",
+        lua.create_function(move |lua, text: String| {
+            let Some(hook) = leonida_menu::knobs::script() else {
+                return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
+            };
+            match (hook.command)(&text) {
+                Ok(()) => one(lua, true),
+                Err(why) => refused(lua, Value::Nil, why),
+            }
+        })?,
+    )?;
+    // natives({ {hash, slot, ...}, ... }) -> true, or nil and why: the title's natives, called in this order on
+    // its next update. Slots are integers (a float is its bits: f32_bits; a vector two slots: vector_slots).
+    t.set(
+        "natives",
+        lua.create_function(move |lua, list: Table| {
+            let Some(hook) = leonida_menu::knobs::script() else {
+                return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
+            };
+            let mut calls = Vec::new();
+            for call in list.sequence_values::<Table>() {
+                let mut slots = Vec::new();
+                for slot in call?.sequence_values::<i64>() {
+                    slots.push(slot? as u64);
+                }
+                if slots.is_empty() {
+                    return refused(lua, Value::Nil, "natives: each call is { hash, slots... }");
+                }
+                let hash = slots.remove(0);
+                calls.push((hash, slots));
+            }
+            match (hook.natives)(calls) {
+                Ok(()) => one(lua, true),
+                Err(why) => refused(lua, Value::Nil, why),
+            }
+        })?,
+    )?;
+    // native_results() -> the batches done since the last call, oldest first: for each native its first four
+    // result slots as integers, or false when the title does not have it.
+    t.set(
+        "native_results",
+        lua.create_function(move |lua, ()| {
+            let batches = lua.create_table()?;
+            let Some(hook) = leonida_menu::knobs::script() else { return Ok(batches) };
+            for batch in (hook.results)() {
+                let out = lua.create_table()?;
+                for result in batch {
+                    match result {
+                        Some(slots) => out.push(lua.create_sequence_from(slots.map(|s| s as i64))?)?,
+                        None => out.push(false)?,
+                    }
+                }
+                batches.push(out)?;
+            }
+            Ok(batches)
+        })?,
+    )?;
+    // f32_bits(x) -> the slot for a float; bits_f32(slot [, high]) -> the float in a slot's low (or high) half;
+    // vector_slots(x, y, z) -> the two slots of a vector.
+    t.set("f32_bits", lua.create_function(move |_, x: f64| Ok(i64::from((x as f32).to_bits())))?)?;
+    t.set(
+        "bits_f32",
+        lua.create_function(move |_, (slot, high): (i64, Option<bool>)| {
+            let bits = if high.unwrap_or(false) { (slot as u64 >> 32) as u32 } else { slot as u32 };
+            Ok(f64::from(f32::from_bits(bits)))
+        })?,
+    )?;
+    t.set(
+        "vector_slots",
+        lua.create_function(move |_, (x, y, z): (f64, f64, f64)| {
+            let [x, y, z] = [x, y, z].map(|v| u64::from((v as f32).to_bits()));
+            Ok(((x | y << 32) as i64, z as i64))
+        })?,
+    )?;
+    // look(x, y): the right stick pushed this far (-1..1 each) until told otherwise; look(0, 0) lets it go.
+    t.set(
+        "look",
+        lua.create_function(move |lua, (x, y): (f64, f64)| {
+            let Some(hook) = leonida_menu::knobs::script() else {
+                return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
+            };
+            (hook.look)(x as f32, y as f32);
+            one(lua, true)
+        })?,
+    )?;
+    // exit([seconds]): ends the run, two seconds on by default.
+    t.set(
+        "exit",
+        lua.create_function(move |lua, seconds: Option<f64>| {
+            let Some(hook) = leonida_menu::knobs::script() else {
+                return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
+            };
+            (hook.exit)(seconds.unwrap_or(2.0) as f32);
+            one(lua, true)
+        })?,
+    )?;
+
     // Files, in the mod's own folder.
     let root = folder.to_path_buf();
     t.set(

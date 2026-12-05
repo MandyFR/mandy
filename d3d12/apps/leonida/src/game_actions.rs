@@ -83,6 +83,8 @@ pub enum Request {
     /// A native by its hash with these argument slots, its first four result slots into the log (for tests: the
     /// arguments are the caller's to get right).
     Native { hash: u64, args: Vec<u64> },
+    /// Natives a mod's script asks for (`leonida.natives`): each with its argument slots, their results kept for it.
+    Natives(Vec<(u64, Vec<u64>)>),
     /// What the runtime sees of the title, into the log.
     Info,
 }
@@ -714,6 +716,7 @@ impl Game {
                 // SAFETY: as above.
                 unsafe { self.perform(&Request::Teleport { to: [x, y, z + by] }, frame) }
             }
+            Request::Natives(_) => Err("a script's natives are done by the update itself".into()),
             Request::Native { hash, ref args } => {
                 // SAFETY: forwarded from this function's contract; the arguments are the asker's.
                 let out = unsafe { self.native(hash, args) }?;
@@ -852,6 +855,18 @@ impl Game {
         let frame = FRAMES.load(Ordering::Relaxed);
         let asked: Vec<Request> = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
         for request in asked {
+            // A script's natives: done here, with no line a batch in the log (a script asks every update).
+            if let Request::Natives(calls) = &request {
+                // SAFETY: forwarded from this function's contract; the arguments are the script's.
+                let out: Vec<Option<[u64; 4]>> = calls.iter().map(|(hash, args)| unsafe { self.native(*hash, args) }.ok()).collect();
+                let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+                // A script that never reads them does not fill the memory: the oldest go.
+                if kept.len() >= 64 {
+                    kept.pop_front();
+                }
+                kept.push_back(out);
+                continue;
+            }
             // SAFETY: forwarded from this function's contract.
             match unsafe { self.perform(&request, frame) } {
                 Ok(line) => log(&format!("update {frame}: {line}")),
@@ -980,6 +995,54 @@ unsafe extern "win64" fn copy_ticket(to: *mut u32, from: *const u32) {
 }
 
 unsafe extern "win64" fn drop_ticket(_ticket: *mut u32) {}
+
+/// What the natives a script asked for gave, a list a batch, until the script takes them.
+static SCRIPT_RESULTS: Mutex<VecDeque<Vec<Option<[u64; 4]>>>> = Mutex::new(VecDeque::new());
+
+/// `leonida.game(text)`: one of the commands of `LEONIDA_GAME_ACTIONS_RUN`, queued.
+fn script_command(text: &str) -> Result<(), String> {
+    let request = match parse_command(text)? {
+        Command::Do(request) => request,
+        Command::WeatherNamed(name) => {
+            let found = GAME.get().and_then(Game::weather).and_then(|w| index_of(&w.hashes, joaat(&name)));
+            Request::Weather(found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32)
+        }
+    };
+    log(&format!("a script asks {request:?}"));
+    ask(request);
+    Ok(())
+}
+
+/// `leonida.natives(list)`: at most 64 natives of 32 slots each a batch.
+fn script_natives(calls: Vec<(u64, Vec<u64>)>) -> Result<(), String> {
+    if BROKEN.load(Ordering::Relaxed) {
+        return Err("the runtime's work in the title failed earlier: nothing more is done there".into());
+    }
+    if calls.len() > 64 || calls.iter().any(|(_, args)| args.len() > 32) {
+        return Err("at most 64 natives a batch, of 32 argument slots each".into());
+    }
+    ask(Request::Natives(calls));
+    Ok(())
+}
+
+fn script_results() -> Vec<Vec<Option<[u64; 4]>>> {
+    SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+}
+
+fn script_look(x: f32, y: f32) {
+    let axis = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+    leonida_hle::modules::gameinput::set_scripted_look(axis(x), axis(y));
+}
+
+/// `leonida.exit(seconds)`: from a thread of ours, so that what the script wrote is on disk by then.
+fn script_exit(seconds: f32) {
+    log(&format!("a script ends the run in {seconds} s"));
+    let wait = Duration::from_secs_f32(if seconds.is_finite() { seconds.clamp(0.0, 60.0) } else { 2.0 });
+    let _ = std::thread::Builder::new().name("leonida-script-exit".into()).spawn(move || {
+        std::thread::sleep(wait);
+        std::process::exit(0);
+    });
+}
 
 fn ask(request: Request) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(request);
@@ -1238,6 +1301,13 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         return;
     }
     leonida_menu::knobs::provide_game(leonida_menu::knobs::GameHook { available, value, apply });
+    leonida_menu::knobs::provide_script(leonida_menu::knobs::ScriptHook {
+        command: script_command,
+        natives: script_natives,
+        results: script_results,
+        look: script_look,
+        exit: script_exit,
+    });
     if let Ok(text) = std::env::var("LEONIDA_GAME_ACTIONS_RUN") {
         match parse_script(&text) {
             Ok(script) => run_script(script),

@@ -234,6 +234,19 @@ keep them on your machine.
 
 - `leonida.teleport(x, y, z [, hold_seconds])` (true line, or nil and why) and `leonida.player_position()` (x, y, z) move
   and read the player by memory, once the runtime knows where the player is (`docs/mod-menu.md`, "Teleport by memory").
+- With `LEONIDA_GAME_ACTIONS=1`, a mod can act in the title through the title's own code, on the title's own thread:
+  - `leonida.game(command)` queues one of the game actions' commands (`"time 12 0"`, `"pause 1"`, `"god 1"`,
+    `"weather RAIN"`): true, or nil and why.
+  - `leonida.natives({ {hash, slot, ...}, ... })` calls natives by their hashes, in this order, on the title's next
+    update (at most 64 a batch). Slots are integers: `leonida.f32_bits(x)` for a float, `leonida.vector_slots(x, y, z)`
+    (two slots) for a vector; an entity reference takes two slots. The arguments are the mod's: a wrong one can end
+    the title. `leonida.native_results()` gives the batches done since its last call, oldest first: for each native
+    its first four result slots (`leonida.bits_f32(slot [, high])` reads a float from one), or false.
+  - `leonida.look(x, y)` pushes the right stick that far (-1..1 each axis) until told otherwise: part of the way, so
+    the view turns slowly and with no steps, which held keys cannot do.
+  - `leonida.exit([seconds])` ends the run (two seconds on by default).
+  `mods\leonida_benchmark` is made of these: the same flight for everyone along `route.txt`, the frame rate of each
+  flight in `report.txt` (it ships disabled; enable a copy and start the title with `LEONIDA_GAME_ACTIONS=1`).
 - God mode, wanted level, vehicles, weapons, weather, time of day: there is no `leonida.player` and no
   `leonida.world` yet. With `LEONIDA_GAME_ACTIONS=1` the F4 menu does wanted level, time of day, weather and the
   title's own cheats through the title's own code (`docs/mod-menu.md`, "Game actions"), and
