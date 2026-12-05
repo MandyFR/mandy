@@ -1069,7 +1069,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
 /// transition is the only place to put the barrier, and sharing stays experimental.
 #[cfg(windows)]
 fn shared_copy_aliasing(b: &Barrier) -> Option<Barrier> {
-    if b.kind != 0 || b.first.is_null() || !crate::poolshare::enabled() {
+    // (`share`, not `enabled`: with the pool alone no copy is shared and no transition pays for the look.)
+    if b.kind != 0 || b.first.is_null() || !crate::poolshare::share() {
         return None;
     }
     let texture = crate::resource::host_resource(b.first)?;

@@ -2889,6 +2889,42 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Takes the host copies of the title textures `objects` (addresses of their `Resource`s) from them, to be made
+/// again at their next use: those placed in a shared heap of the alias pool whose pages the title mapped again
+/// (`crate::poolshare::remapped`). A copy a list or a slot holds stays alive in its holders, and the one taken is
+/// let go as every copy is, once the submissions that may use it have finished. The slots that show the texture
+/// are made again from the new copy (`levels_changed`).
+#[cfg(windows)]
+pub(crate) fn let_go_shared(objects: &[usize]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut gone = Vec::new();
+    {
+        // (As the sweep: the table of textures held, so that none is freed under the look.)
+        let all = textures();
+        for &object in objects {
+            if !all.contains(&object) {
+                continue;
+            }
+            // SAFETY: in the table, so alive: `Resource::drop` takes it out of the table under this lock first.
+            let r = unsafe { &*(object as *const Resource) };
+            let mut made = r.host.alone();
+            if made.as_ref().is_some_and(|(host, _)| host.shared) {
+                r.host.wanted.store(u32::MAX, Relaxed);
+                if let Some(copy) = r.host.take(object, &mut made) {
+                    gone.push((copy, r.data() as u64));
+                }
+            }
+        }
+    }
+    for ((host, twin), at) in gone {
+        crate::host::retire(host);
+        if let Some(twin) = twin {
+            crate::host::retire(twin);
+        }
+        crate::descriptor::host::levels_changed(at);
+    }
+}
+
 /// [`let_go_idle`] for one title texture: lets go of its host copy if it has
 /// been out of use for `ms` and `frames` and only the texture holds it; its
 /// bytes, if it went.
