@@ -4086,7 +4086,7 @@ mod tests {
         assert_eq!(classify_remap(&[a, b], &[a, c]), RemapClass::Partial);
         assert_eq!(classify_remap(&[a, b], &[c, a]), RemapClass::Different);
         assert_eq!(classify_remap(&[None, b], &[None, b]), RemapClass::Partial);
-        assert_eq!(classify_remap(&[None, None], &[None, None]), RemapClass::Different);
+        assert_eq!(classify_remap::<u8>(&[None, None], &[None, None]), RemapClass::Different);
         assert_eq!(classify_remap::<(usize, usize)>(&[], &[]), RemapClass::Different);
     }
 
