@@ -2095,6 +2095,8 @@ fn record(handle: u64, view: View) {
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
+    crate::tablewrites::written(handle, 12);
+    #[cfg(windows)]
     mirror(handle);
 }
 
@@ -2365,6 +2367,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
+        #[cfg(windows)]
+        crate::tablewrites::written(dst, len);
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);

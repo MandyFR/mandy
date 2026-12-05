@@ -1576,6 +1576,9 @@ pub(crate) struct State {
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The R9G9B9E5 views of a table found while its key is made ([`State::tables`]), kept for the next one.
     cast_scratch: Vec<(u32, View)>,
+    /// With `LEONIDA_TABLE_WRITE_CHECK`: what the records of a table hashed to when its key was made, by key.
+    #[cfg(feature = "diagnostics")]
+    stamp_records: std::collections::HashMap<(u64, u32, u64), u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The views of tables read in place that this list brought up to date for a shader that reads them, by a hash
     /// of the record's words, the tested depth target and the side ([`entry_once`]): the list's epoch then, whether
     /// the view was of that depth target, and whether it showed an aliased texture.
@@ -1725,6 +1728,8 @@ impl State {
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
+        #[cfg(feature = "diagnostics")]
+        self.stamp_records.clear();
         self.entry_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -1829,6 +1834,8 @@ impl State {
             _root_uav_slots: std::mem::take(&mut self.root_uav_slots),
         };
         self.fresh_tables.clear();
+        #[cfg(feature = "diagnostics")]
+        self.stamp_records.clear();
         self.entry_ready.clear();
         self.recording = 0;
         self.tables_gone = true;
@@ -6347,12 +6354,30 @@ impl State {
             // The table and what its entries hold (record words); with [`content_tables`] the heap in place of the
             // table's address (tagged: a heap object is aligned, a table is on 32 bytes).
             let content = content_tables();
+            // With `LEONIDA_TABLE_WRITE_COUNTERS` what the descriptor writes into the table's slots add up to stands for
+            // the hash of its records (ported from CNF-Larp crates/larp-gpu/src/tablefill.rs `written`, `writes`; see
+            // `crate::tablewrites`); in a diagnostics build with `LEONIDA_TABLE_WRITE_CHECK` the records are hashed as
+            // well, to count a table the stamp took for unchanged and was not.
+            let counted = crate::tablewrites::on();
+            #[cfg(feature = "diagnostics")]
+            let check = counted && crate::tablewrites::check();
+            #[cfg(not(feature = "diagnostics"))]
+            let check = false;
             let key = {
                 let mut h = RecordHash::default();
+                let mut hashed = RecordHash::default();
+                if counted {
+                    h.0 = crate::tablewrites::stamp(table, u64::from(n) * 32);
+                }
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    if !counted {
+                        // SAFETY: a descriptor slot in title memory.
+                        h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    } else if check {
+                        // SAFETY: as above.
+                        hashed.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    }
                     // (Another table than the same slots made for a shader
                     // that reads them in the title's formats.)
                     if half.contains(&(slot, k * 8)) {
@@ -6375,7 +6400,14 @@ impl State {
                     }
                 }
                 self.cast_scratch = cast_views;
-                (if content { std::ptr::from_ref(heap) as u64 | 1 } else { table }, n, h.0)
+                let key = (if content { std::ptr::from_ref(heap) as u64 | 1 } else { table }, n, h.0);
+                #[cfg(feature = "diagnostics")]
+                if check && let Some(before) = self.stamp_records.insert(key, hashed.0) {
+                    crate::tablewrites::checked(before == hashed.0);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = hashed;
+                key
             };
             // The title's own slots of this table.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

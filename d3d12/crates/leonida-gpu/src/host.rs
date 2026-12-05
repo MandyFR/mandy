@@ -14021,6 +14021,8 @@ impl Meter {
         }
         crate::shadow::exact_line(frames);
         crate::draw::list_alias_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::tablewrites::stale_line(frames);
         crate::descriptor::sync_line(frames);
         crate::port_descriptors::line(frames);
         late_line(frames);
