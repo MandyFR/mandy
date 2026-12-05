@@ -8,6 +8,12 @@
 //! pages the GPU side need not watch or copy.
 //!
 //! One line is logged every [`PERIOD`] while something changes, starting with `MEMCLASS_STATS`.
+//!
+//! The same switch also tells `leonida-gpu` the class of an address ([`class_index`], registered as a
+//! hook at the first measure): the copy layer counts what it watches and copies per class and this
+//! thread says it in a `MEMCLASS_COPIES` line each [`PERIOD`] (`leonida_gpu::classes`).
+//! `LEONIDA_CLASS_STATS=check` counts the same and logs, once, each range the copy layer touches in a
+//! `cpu` or `noaccess` class (`MEMCLASS_CHECK`). Neither changes what is done with the memory.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -236,10 +242,32 @@ fn table() -> MutexGuard<'static, Table> {
     TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the measure is on (`LEONIDA_CLASS_STATS=1`).
+/// What `LEONIDA_CLASS_STATS` asks: `1` measures, `check` measures and logs the ranges the copy layer
+/// touches in the classes the card does not read.
+fn mode(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(false),
+        Some("check") => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the measure is on (`LEONIDA_CLASS_STATS=1` or `check`).
 pub(crate) fn enabled() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LEONIDA_CLASS_STATS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| mode(std::env::var("LEONIDA_CLASS_STATS").ok().as_deref()).is_some());
     *ON
+}
+
+/// Whether `LEONIDA_CLASS_STATS=check`.
+fn checking() -> bool {
+    static CHECK: LazyLock<bool> = LazyLock::new(|| mode(std::env::var("LEONIDA_CLASS_STATS").ok().as_deref()) == Some(true));
+    *CHECK
+}
+
+/// The class of `address` as an index into [`CLASSES`]: the hook `leonida-gpu` calls.
+pub(crate) fn class_index(address: u64) -> u8 {
+    let class = usize::try_from(address).map_or(Class::Other, class_at);
+    class.index() as u8
 }
 
 /// How the title's request touches the table.
@@ -279,7 +307,6 @@ pub(crate) fn freed(at: usize, len: usize) {
 }
 
 /// The class of `address` (`Other` for memory never asked for here); for the GPU side to read.
-#[allow(dead_code)]
 pub(crate) fn class_at(address: usize) -> Class {
     table().class_of(address).map_or(Class::Other, |(f, p)| classify(f, p))
 }
@@ -312,6 +339,7 @@ pub(crate) fn line() -> String {
 fn start_log() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        leonida_gpu::classes::register(class_index, checking());
         let spawned = std::thread::Builder::new().name("memclass".into()).spawn(|| {
             let mut last = String::new();
             loop {
@@ -320,6 +348,9 @@ fn start_log() {
                 if now != last {
                     tracing::info!("{now}");
                     last = now;
+                }
+                if let Some(copies) = leonida_gpu::classes::line() {
+                    tracing::info!("{copies}");
                 }
             }
         });
@@ -412,6 +443,40 @@ mod tests {
         assert_eq!(table.remove(0, 0), [0; CLASSES.len()]);
         assert_eq!(table.class_of(0), None);
         assert!(table.map.is_empty());
+    }
+
+    #[test]
+    fn the_switch_knows_one_and_check_and_nothing_else() {
+        assert_eq!(mode(None), None);
+        assert_eq!(mode(Some("0")), None);
+        assert_eq!(mode(Some("")), None);
+        assert_eq!(mode(Some(" 1 ")), Some(false));
+        assert_eq!(mode(Some("check")), Some(true));
+        assert_eq!(mode(Some("CHECKS")), None);
+    }
+
+    #[test]
+    fn the_hook_answers_with_the_index_of_the_class_the_gpu_names() {
+        // Where the GPU side's names are the classes' own, in order.
+        let names: Vec<&str> = CLASSES.iter().map(|c| c.name()).collect();
+        assert_eq!(names, leonida_gpu::classes::NAMES);
+        // Addresses of their own, far from the other tests'.
+        let base = 0x7a00_0000_0000usize;
+        let protects = [(1u64, 4u32), (7, 0x804), (7, 0x1004), (7, 0x1404), (7, 0x2_2004), (7, 0x2004), (7, 0x8004), (3, 4)];
+        {
+            let mut table = table();
+            for (i, (flags, protect)) in protects.iter().enumerate() {
+                table.set(base + i * 0x10_0000, 0x10_0000, *flags, *protect);
+            }
+        }
+        for (i, class) in CLASSES.iter().enumerate() {
+            let at = (base + i * 0x10_0000) as u64;
+            assert_eq!(usize::from(class_index(at)), i, "{}", class.name());
+            assert_eq!(usize::from(class_index(at + 0xf_ffff)), i);
+        }
+        // Memory never asked for is `other`, the last.
+        assert_eq!(usize::from(class_index(base as u64 - 1)), CLASSES.len() - 1);
+        assert_eq!(usize::from(class_index(u64::MAX)), CLASSES.len() - 1);
     }
 
     #[test]

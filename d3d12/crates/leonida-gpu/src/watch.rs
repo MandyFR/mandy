@@ -798,6 +798,12 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         if failed {
             return None;
         }
+        if crate::classes::on() {
+            use crate::classes::{Kind, note, note_runs};
+            let (at, len) = (first * PAGE, (last - first) * PAGE);
+            note(Kind::Watch, at, len, len);
+            note_runs(Kind::Written, found[..count].iter().copied(), KERNEL_PAGE);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(12, count as u64);
@@ -1361,6 +1367,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                     guards_asked = false;
                     written = Some(pages);
                 }
+            }
+            if crate::classes::on()
+                && let Some(pages) = &written
+            {
+                use crate::classes::{Kind, note, note_runs};
+                note(Kind::Watch, first * PAGE, (last - first) * PAGE, (last - first) * PAGE);
+                note_runs(Kind::Written, pages.iter().map(|p| p.0 * PAGE), PAGE);
             }
             #[cfg(feature = "diagnostics")]
             {
