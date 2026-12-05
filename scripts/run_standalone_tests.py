@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import subprocess
 import sys
+import time
 
 
 def positive_int(value):
@@ -32,14 +33,21 @@ def shard_spec(value):
     return index, count
 
 
-def run_file(path):
+def run_file(path, timeout=600):
+    started = time.monotonic()
     try:
         # A test (or one of its children) must not read the stream of selected paths.
         result = subprocess.run([sys.executable, "-I", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, errors="replace")
+                                stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout or None)
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        return None, output + f"\nTimed out after {timeout} s\n", time.monotonic() - started, \
+            f"timed out after {timeout} s"
     except OSError as exc:
-        return None, f"Could not start test: {exc}\n"
-    return result.returncode, result.stdout
+        return None, f"Could not start test: {exc}\n", time.monotonic() - started, "could not start"
+    return result.returncode, result.stdout, time.monotonic() - started, None
 
 
 def exit_status(code):
@@ -52,29 +60,34 @@ def exit_status(code):
     return str(code)
 
 
-def run_tests(paths, jobs):
+def run_tests(paths, jobs, timeout=600):
     if not paths:
         print("No standalone test files selected", file=sys.stderr)
         return 1
 
     failed = []
+    timings = []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        pending = {pool.submit(run_file, path): path for path in paths}
+        pending = {pool.submit(run_file, path, timeout): path for path in paths}
         for future in as_completed(pending):
             path = pending.pop(future)
-            code, output = future.result()
+            code, output, elapsed, failure = future.result()
+            timings.append((elapsed, path))
             print(f"== {path}", flush=True)
             if output:
                 print(output, end="" if output.endswith("\n") else "\n", flush=True)
-            if code is None or code:
-                failed.append((path, code))
+            if failure or code is None or code:
+                failed.append((path, code, failure))
 
     # Match the Windows check job's file annotations, regardless of completion order.
-    for path, code in sorted(failed, key=lambda item: item[0]):
-        if code is None:
-            print(f"::error file={path}::{path} could not start")
+    for path, code, failure in sorted(failed, key=lambda item: item[0]):
+        if failure:
+            print(f"::error file={path}::{path} {failure}")
         else:
             print(f"::error file={path}::{path} failed (exit {exit_status(code)})")
+    slowest = sorted(timings, reverse=True)[:3]
+    if slowest:
+        print("slowest: " + ", ".join(f"{path} ({elapsed:.1f}s)" for elapsed, path in slowest), flush=True)
     print(f"{len(paths)} files, {len(failed)} files failed", flush=True)
     return int(bool(failed))
 
@@ -82,13 +95,15 @@ def run_tests(paths, jobs):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-j", "--jobs", type=positive_int, default=1, help="files at a time (default: 1)")
+    parser.add_argument("--timeout", type=positive_int, default=600,
+                        help="seconds per file (default: 600)")
     parser.add_argument("--shard", type=shard_spec, default=(0, 1), metavar="K/N",
                         help="run only every N-th path, starting at the K-th (default: 0/1, all)")
     args = parser.parse_args(argv)
     # Unicode line separators can occur in filenames. Only stdin's newlines separate paths.
     paths = [path for path in sys.stdin.read().split("\n") if path]
     index, count = args.shard
-    return run_tests(paths[index::count], args.jobs)
+    return run_tests(paths[index::count], args.jobs, args.timeout)
 
 
 if __name__ == "__main__":
