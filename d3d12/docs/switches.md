@@ -696,6 +696,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
 | `LEONIDA_ALIAS_CHUNK` | see the code | yes |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_ALIAS_CHUNK=&lt;pages&gt;`, 16 unless set; 0: the whole range at once, as before. |
+| `LEONIDA_ALIAS_POOL` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` +3 | The title's alias pool made larger than the console's (`LEONIDA_ALIAS_POOL=1`, off by default). |
 | `LEONIDA_ALIAS_SAME` | see the code | yes |  |  | `leonida-hle/modules/xmem.rs` | Whether [`map_alias`] leaves a page mapped that shows the page it is to show already (`LEONIDA_ALIAS_SAME=0`: unmapped and mapped again, as before). |
 | `LEONIDA_AUDIO_CAPTURE_OF` | see the code |  |  |  | `leonida-hle/modules/audio/capture.rs` |  |
 | `LEONIDA_BCPACK_DUMP` | see the code |  |  | yes | `leonida-hle/modules/dstorage.rs` | Leonida: with `LEONIDA_BCPACK_DUMP=&lt;folder&gt;`, the first 400 BCPack streams of each BC format are written there as they come (`bc&lt;n&gt;-&lt;k&gt;.bin`: the format and the unpacked size as two little-endian u32, then the stream), t... |
@@ -878,7 +879,6 @@ Read by test code alone, or made up by it, one per line:
 
 Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 
-- `LEONIDA_ALIAS_POOL`
 - `LEONIDA_BVH_SIZE_ANSWER`
 - `LEONIDA_PLAYER_PROBE_MAX`
 - `LEONIDA_READ_WATCH`

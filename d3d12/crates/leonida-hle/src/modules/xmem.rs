@@ -946,6 +946,9 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// The alias pool's (`LEONIDA_ALIAS_POOL=1`, [`super::xmem_alias`]): a view of it is not committed when it is
+    /// mapped; a touch of a page of one commits that page.
+    pool: bool,
 }
 
 impl Section {
@@ -1002,6 +1005,12 @@ impl Section {
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
+        // The alias pool's pages are addresses and no memory until something touches them
+        // (`super::xmem_alias`, ported from CNF-Larp `xmem.rs:358-445`); the committed bits are left
+        // alone, so no later `window` trusts a page that is not committed.
+        if self.pool {
+            return true;
+        }
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
         let done = || {
@@ -1289,6 +1298,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // at most), their pages committed when first mapped or written
     // (`commit`): the title asks for 6.1 GiB at once, which a busy host
     // often cannot commit (error 1450).
+    // Leonida (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the allocation of the alias pool's size, which the loader
+    // gave the title (`leonida_loader::alias_pool`), is the pool: its views are not committed at the mapping.
+    // Under Wine a section is committed whole and free until touched, so nothing changes there.
+    let pool = !on_wine() && n == leonida_loader::alias_pool::pool_pages();
+    if pool {
+        super::xmem_alias::enable();
+    }
     let per = section_pages().clamp(1, n);
     let mut sections: Vec<Arc<Section>> = Vec::with_capacity(n.div_ceil(per));
     for first in (0..n).step_by(per) {
@@ -1322,6 +1338,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             pages: here,
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            pool,
         }));
     }
     tracing::debug!(
@@ -2681,6 +2698,7 @@ impl Op {
             if gone == 0 {
                 return false;
             }
+            super::xmem_alias::unmapped(self.at, PAGE);
         }
         let Some(slice) = &self.slice else {
             return true;
@@ -2984,6 +3002,11 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool, loud: bool) -> bool {
         }
         return false;
     }
+    if slice.section.pool {
+        // Before the title has the address: a touch of it is this module's (`xmem_alias::serve`).
+        super::xmem_alias::mapped(base, len);
+        super::xmem_alias::said();
+    }
     if !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
@@ -3101,6 +3124,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        if gone != 0 && slice.section.pool {
+            super::xmem_alias::unmapped(at, size);
+        }
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
