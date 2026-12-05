@@ -60,6 +60,13 @@ def exit_status(code):
     return str(code)
 
 
+def supported_python(version_info=None, allow_old=None):
+    """Whether this interpreter may run the batch; the tests can pass a fake version."""
+    version_info = sys.version_info if version_info is None else version_info
+    allow_old = os.environ.get("LEONIDA_ALLOW_OLD_PYTHON") == "1" if allow_old is None else allow_old
+    return allow_old or version_info >= (3, 12)
+
+
 def run_tests(paths, jobs, timeout=600):
     if not paths:
         print("No standalone test files selected", file=sys.stderr)
@@ -100,7 +107,7 @@ def main(argv=None):
     parser.add_argument("--shard", type=shard_spec, default=(0, 1), metavar="K/N",
                         help="run only every N-th path, starting at the K-th (default: 0/1, all)")
     args = parser.parse_args(argv)
-    if sys.version_info < (3, 12) and os.environ.get("LEONIDA_ALLOW_OLD_PYTHON") != "1":
+    if not supported_python():
         print(f"Python 3.12 or newer is required; this is {sys.version.split()[0]} at {sys.executable}. "
               "Use py -3.12 or python3.12.", file=sys.stderr)
         return 3
