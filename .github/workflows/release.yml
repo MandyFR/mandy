@@ -59,8 +59,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Build tool (PyInstaller)
-        run: python -m pip install "pyinstaller==${PYINSTALLER_VERSION}"
+      # The bootloader (the small exe at the front of Mandy.exe and Mandy-Setup.exe) is compiled here from the pinned
+      # source with the runner's MSVC, not taken prebuilt from the wheel: the prebuilt one is the same bytes in every
+      # PyInstaller program, malware included, and antivirus machine-learning verdicts (Defender's "...!ml") hit it.
+      - name: Build tool (PyInstaller, bootloader compiled from source)
+        env:
+          PYINSTALLER_COMPILE_BOOTLOADER: "1"
+        run: python -m pip install --no-binary pyinstaller "pyinstaller==${PYINSTALLER_VERSION}"
       # Mandy's icon from its picture, standard library only (tools/mandy_deps.py, shared with the launcher).
       - name: Icon
         run: |
@@ -72,11 +77,16 @@ jobs:
       # installed app runs with its own Python (Mandy.exe --run-python: the mod manager, the button prompts' tool),
       # and the repository's own launcher it hands over to once a repository is set, are data PyInstaller does not
       # analyse: the standard library modules they import beyond the launcher's are named as hidden imports, so a
-      # launcher update from the repository still runs on the installed app's Python.
+      # launcher update from the repository still runs on the installed app's Python. Mandy.exe carries a version
+      # resource (product, publisher, version from the tag, what the file is: packaging/windows/version_info.py):
+      # an exe with none is one more mark against it for antivirus heuristics. (The Setup gets its own at the
+      # release that reworks it.)
       - name: Freeze the launcher
         run: |
+          python -I packaging/windows/version_info.py "$TAG" Mandy.exe "Mandy, the launcher" build/mandy_version.txt
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name Mandy \
             --icon build/mandy.ico \
+            --version-file build/mandy_version.txt \
             --distpath dist --workpath build/pyinstaller \
             --add-data "tools/launcher_i18n;launcher_i18n" \
             --add-data "tools/bug_report_info.py;." \
