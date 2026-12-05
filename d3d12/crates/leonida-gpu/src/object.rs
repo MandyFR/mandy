@@ -291,6 +291,9 @@ pub(crate) fn keep_name(this: This, name: Option<String>) {
 }
 
 fn forget_name(this: This) {
+    if !title_names() {
+        return;
+    }
     if let Some(map) = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&(this as usize));
     }
@@ -325,6 +328,9 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
 /// The resources' name setter: as [`set_name`], and the name is kept for the host copy
 /// ([`title_names`]); an empty name forgets the one before.
 pub(crate) extern "system" fn set_resource_name(this: This, name: *const u16) -> HRESULT {
+    if !title_names() {
+        return set_name(this, name);
+    }
     let name = read_name(name);
     tracing::debug!(object = ?this, %name, "named");
     keep_name(this, Some(name));
@@ -334,6 +340,9 @@ pub(crate) extern "system" fn set_resource_name(this: This, name: *const u16) ->
 /// The resources' private-data setter: `WKPDID_D3DDebugObjectNameW` is a name too.
 pub(crate) extern "system" fn set_resource_private_data(this: This, id: *const Iid, size: u32, data: *const u8) -> HRESULT {
     let hr = set_private_data(this, id, size, data);
+    if !title_names() {
+        return hr;
+    }
     // SAFETY: the title passes an id (null is tolerated, and refused above).
     if hr == S_OK && unsafe { id.as_ref() } == Some(&WKPDID_OBJECT_NAME_W) {
         let name = if data.is_null() {
@@ -528,14 +537,21 @@ mod tests {
     }
 
     #[test]
-    fn the_last_release_forgets_the_name_and_an_empty_name_too() {
+    fn off_nothing_is_kept_and_nothing_is_locked() {
+        // (The switch is read once and is off in the tests.)
+        assert!(!title_names());
         let this = new_test_object();
-        let at = this as usize;
-        NAMED.lock().unwrap().get_or_insert_default().insert(at, "old".into());
-        assert_eq!(release_test_object(this), 0);
-        assert!(!NAMED.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&at)));
-        // (An empty name removes the entry whatever the switch says: it is only a removal when off.)
+        let held = NAMED.lock().unwrap();
+        // With the lock held by us, any of these that took it would hang.
+        let name: Vec<u16> = "x\0".encode_utf16().collect();
+        assert_eq!(set_resource_name(this, name.as_ptr()), S_OK);
+        let bytes = [b'x', 0];
+        assert_eq!(set_resource_private_data(this, &WKPDID_OBJECT_NAME_W, 2, bytes.as_ptr()), S_OK);
+        keep_name(this, Some("x".into()));
         forget_name(this);
+        assert_eq!(release_test_object(this), 0);
+        assert!(held.is_none());
+        assert!(title_name(this).is_none());
     }
 
     #[test]
