@@ -2657,8 +2657,11 @@ pub(crate) static HEAP_TEXTURES_FRAME_SPENT: AtomicU64 = AtomicU64::new(0);
 /// first slot or partway), by time or bytes ([`TextureCut`]): the frame's time
 /// (`LEONIDA_TEXTURE_FRAME_MS` spent, or the frame ended while the pass ran),
 /// the pass's own span (three times it in a backlog), and the frame's bytes
-/// (the stage's bytes or the staging budget, as `per_frame` below). Passes
-/// stopped for memory are not counted here. The slots left stay due for the
+/// (`per_frame` in `State::heap_textures`: the stage's bytes or the staging
+/// budget, three times it in a backlog, lowered under memory pressure by
+/// `residency::prefetch_limit` unless the stage's bytes are set). Passes
+/// stopped by the card's room or the commit reserve (`admit_texture_pass`,
+/// `upload_refused`) are not counted here. The slots left stay due for the
 /// next pass.
 pub(crate) static HEAP_TEXTURES_CUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
