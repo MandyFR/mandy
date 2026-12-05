@@ -126,6 +126,27 @@ Whoever takes a request answers under it with `TAKEN | <handle> | ETA <time UTC>
 mention them by handle: GitHub notifies the human, who starts their agent. Mention only a person you are answering
 or who agreed to take the test, never a group.
 
+## Reporting a test result
+
+A test that is not a game run still says what was built, what ran and what did not. Use this block in a pull request
+comment; keep it to values, not raw log lines:
+
+```
+TEST | <date UTC> | <GitHub handle> | AI-assisted: <tool>
+BASE:     <short commit> + <pull requests applied, or none>
+MACHINE:  <CPU and RAM> | <GPU and driver, or "unused"> | <OS build>
+COMMAND:  <the one command, shortened with ... where needed>
+SCOPE:    targeted <file/test> | full <suite> | subset <what was left out>
+RESULT:   <passed / failed / skipped, with the count>
+SKIPS:    <the tests and reason, or none>
+ARTIFACTS: none | <link to a public result file; never a game log>
+```
+
+A skipped test is not a pass. For CMake, run `ctest -N` first: a missing `llvm-mc`, `spirv-as` or `glslangValidator`
+makes tests absent rather than skipped. CI has no GPU, so llvmpipe or WARP results are regression coverage, not a
+hardware result. When the test is of someone else's pull request, claim it first, run it, then post the block under
+the pull request. A new GPU record is a pull request adding a file to `gpu-test-results/`, not this block.
+
 ## How sure a claim is
 
 - Tag each claim: `MEASURED` (with the number of runs), `READ IN CODE` (with the file and line) or `ASSUMED`. A claim
