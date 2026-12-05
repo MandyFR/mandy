@@ -851,7 +851,8 @@ def runtime_build(settings: dict, menu: dict, diagnostic: bool = False) -> tuple
     mode (refresh_dred), so no setting stops working in the release build without the player seeing why.
     Read nowhere else in the release build, and left on it (shown, not switched): -Log writes INFO lines only, the
     F1 menu's saved Stats panel (LEONIDA_PANEL) is not shown at start (F1 still turns it on), F4's screenshots and
-    recording say they are not in this build, and a device lost leaves no fault address (DRED=faults)."""
+    recording say they are not in this build. DRED=faults (the scripts' default) is read by the release build too: a
+    device lost still leaves its fault address in the log, without the breadcrumbs only the diag build records."""
     reasons = []
     if diagnostic:
         reasons.append("diagnostic")

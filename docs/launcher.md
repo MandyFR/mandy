@@ -395,8 +395,9 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   (`leonida-gpu` host/hud.rs `diag_mode`). A normal start shows none of it.
 - **What the release build leaves out** (the runtime reads it with the `diagnostics` feature only), and how the
   player sees it:
-  - crash tracing (`LEONIDA_D3D12_DRED`, even the script's cheap `faults`): its settings run the diag build (above);
-    a release start that stops with an error says "The normal build does not trace crashes: to report it, Run in
+  - crash tracing beyond the script's cheap `faults` (`LEONIDA_D3D12_DRED=1` or `light`: the breadcrumbs): its
+    settings run the diag build (above). `faults` itself is kept by the release build, so a device lost still leaves
+    its fault address in the log; a release start that stops with an error says "The normal build does not trace crashes: to report it, Run in
     diagnostic mode and send the newest log.";
   - F9 captures (`-Capture`): Capture runs the diag build (above);
   - debug-level log lines: `-Log` still writes the log on the release build, INFO lines only (the tip of *Log to a
