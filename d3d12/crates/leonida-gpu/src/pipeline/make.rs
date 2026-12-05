@@ -80,6 +80,13 @@ pub(crate) struct Pending {
     /// draws are waiting for it this moment ([`boost`]).
     maker: AtomicU64,
     waiters: AtomicU32,
+    /// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs (`warmed`, `RELEASED`): made ahead of any ask
+    /// and let go ([`Pending::lets_go`]); its blob is in the library, a first draw makes it again from there.
+    warmed: AtomicBool,
+    /// Started by the precompilation of the whole book ([`precompile`]); counted once when it is made.
+    bulk: AtomicBool,
+    /// Made on a thread that needs the host pipeline now ([`now`]): never let go.
+    needed: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -247,6 +254,9 @@ impl Pending {
             was_sibling: AtomicBool::new(false),
             maker: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
+            warmed: AtomicBool::new(false),
+            bulk: AtomicBool::new(false),
+            needed: AtomicBool::new(false),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -277,6 +287,37 @@ impl Pending {
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
+        if self.bulk.swap(false, Ordering::Relaxed) {
+            PRECOMPILED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a graphics pipeline just made, with its blob in the library, is let go instead of kept
+    /// ([`let_go_warmed`]): nothing has asked for it, it is not on the early list, not a sibling made ahead for
+    /// the draws about to come, and no thread waits for it. Decided under the queue's lock, where a first ask
+    /// queues it ([`start`]); when it is, the pipeline stands as not queued again, and a later ask makes it from
+    /// the library. Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:139-175 (`warmed`), GPL-3.0-or-later.
+    fn lets_go(&self) -> bool {
+        if self.used.load(Ordering::Relaxed)
+            || self.needed.load(Ordering::Relaxed)
+            || self.sibling.load(Ordering::Relaxed)
+            || self.scene_input
+            || self.waiters.load(Ordering::SeqCst) > 0
+            || super::library::listed(&self.key)
+        {
+            return false;
+        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.used.load(Ordering::Relaxed) {
+            return false;
+        }
+        // (A request queued meanwhile is kept: it is waited for.)
+        if matches!(self.queue_state.load(Ordering::Relaxed), REQUESTED | AWAITED) {
+            return false;
+        }
+        self.warmed.store(true, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        true
     }
 
     /// [`Pending::make`] by `build`. A build that panics (a shader the
@@ -310,6 +351,11 @@ impl Pending {
                 // (Dropped when this block ends: the claim goes back and the
                 // waiters wake, also if the build unwinds.)
                 let _claim = Claim { p: self, me };
+                let release = self.graphics.is_some() && !self.shaders.is_empty() && let_go_warmed();
+                if release {
+                    // (Clears what an earlier pipeline on this thread left.)
+                    let _ = super::library::take_last_kept();
+                }
                 let made = if guard::bad_key(&self.key) {
                     tracing::warn!(
                         pipeline = %self.key,
@@ -328,6 +374,14 @@ impl Pending {
                         }
                     }
                 };
+                if release && made.is_some() && super::library::take_last_kept() && self.lets_go() {
+                    LET_GO.fetch_add(1, Ordering::Relaxed);
+                    drop(made);
+                    break;
+                }
+                if release && made.is_some() {
+                    KEPT_GRAPHICS.fetch_add(1, Ordering::Relaxed);
+                }
                 let _ = self.made.set(made);
                 break;
             }
@@ -699,8 +753,257 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     if p.left_out.is_some() {
         return false;
     }
+    p.needed.store(true, Ordering::Relaxed);
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// `LEONIDA_PIPELINE_LET_GO_WARMED=1` (off by default): a graphics pipeline a worker made ahead of any draw (not on
+/// the early list, not a sibling) is let go once it is in the pipeline library, and one a draw asks for later is
+/// made again from the library (a load, milliseconds), instead of every such pipeline staying in memory for the
+/// run. The precompilation switch turns it on too: the whole book of 84,000 pipelines kept would not fit a
+/// player's memory (CNF-Larp measured 95,000 kept at 11.7 GB, make.rs:14-24). Compute pipelines are kept.
+///
+/// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:116-175 (`warmed`, `RELEASED`), GPL-3.0-or-later.
+/// Not ported: `blobs::unless_on_disk` (blobs.rs:314), which skips creating a pipeline whose blob file exists. The
+/// library has no test of presence but its load, which is the creation (under a millisecond from the library,
+/// `library::COMPILE_MS`), so there is nothing cheaper to skip.
+fn let_go_warmed() -> bool {
+    crate::asked!("LEONIDA_PIPELINE_LET_GO_WARMED") || precompile_all()
+}
+
+/// Graphics pipelines let go after they were made, and graphics pipelines kept (the switch on), since the start.
+static LET_GO: AtomicU64 = AtomicU64::new(0);
+static KEPT_GRAPHICS: AtomicU64 = AtomicU64::new(0);
+
+/// What the "host pipelines all made" line says of memory: pipelines let go, graphics pipelines kept, and the
+/// process's private memory in MB (what the kept ones weigh is not known one by one).
+fn kept_counts() -> (u64, u64, u64) {
+    (LET_GO.load(Ordering::Relaxed), KEPT_GRAPHICS.load(Ordering::Relaxed), private_mb())
+}
+
+fn private_mb() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.PagefileUsage as u64) >> 20
+}
+
+/// `LEONIDA_PRECOMPILE_ALL=1` (off by default): at the title's first pipeline every pipeline of the book of known
+/// pipelines (`LEONIDA_PIPELINE_BOOK`, [`super::known`]) is made by the workers, not only those an earlier run drew
+/// with, and the title is held at its menu (it gets pads at rest and no keys, `leonida_gpu::PIPELINES_HOLD_INPUT`)
+/// until they are made or `LEONIDA_PRECOMPILE_ALL_MAX_S` (600) has passed. The title's own threads are not
+/// blocked, so its watchdog is fed by its own frames. Where the book is empty (a first run) nothing is held.
+/// `LEONIDA_PIPELINE_LET_GO_WARMED` is implied, and the library is written while the title is held whatever its
+/// size. The world's first frames then find nearly all the pipelines made (Mandy noted 1,200 new ones at the first
+/// world frame, top of this file).
+///
+/// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:835-1015 (`listed`, `holding_input`, `progress`) and
+/// pipeline/created.rs, GPL-3.0-or-later; the book, the workers and the guard against the driver's compiler
+/// crashing are ours.
+fn precompile_all() -> bool {
+    crate::asked!("LEONIDA_PRECOMPILE_ALL")
+}
+
+/// How long the title may be held at its menu, in seconds (`LEONIDA_PRECOMPILE_ALL_MAX_S`, 600; 5 to 3,600).
+fn precompile_most() -> Duration {
+    let asked = std::env::var("LEONIDA_PRECOMPILE_ALL_MAX_S").ok();
+    Duration::from_secs(most_seconds(asked.as_deref()))
+}
+
+fn most_seconds(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(600).clamp(5, 3600)
+}
+
+/// The book's pipelines to make, those started by the precompilation, and those of them made.
+static PRECOMPILE_OF: AtomicU64 = AtomicU64::new(0);
+static PRECOMPILED: AtomicU64 = AtomicU64::new(0);
+/// The precompilation is under way (and the title held, until it ends).
+static PRECOMPILING: AtomicBool = AtomicBool::new(false);
+
+/// Made of the book's pipelines so far and how many there are, while the precompilation runs.
+pub(crate) fn precompile_progress() -> Option<(u64, u64)> {
+    PRECOMPILING
+        .load(Ordering::Relaxed)
+        .then(|| (PRECOMPILED.load(Ordering::Relaxed).min(PRECOMPILE_OF.load(Ordering::Relaxed)), PRECOMPILE_OF.load(Ordering::Relaxed)))
+}
+
+/// Whether the library may be written while the title runs whatever its size: during the hold.
+pub(crate) fn precompiling() -> bool {
+    PRECOMPILING.load(Ordering::Relaxed)
+}
+
+/// Pipelines described from the book and started in one batch.
+const PRECOMPILE_BATCH: usize = 4096;
+
+/// Queued and not made, above which the precompilation waits before it starts the next batch.
+const PRECOMPILE_QUEUE: u64 = 1024;
+
+/// The hold on the title's input: armed when the precompilation is to run, and let go when this is dropped, whatever
+/// ends the thread that holds it (its end, a panic, a spawn that failed and dropped it unstarted).
+struct Hold;
+
+impl Hold {
+    fn arm() -> Hold {
+        crate::PIPELINES_HOLD_INPUT.store(true, Ordering::Relaxed);
+        PRECOMPILING.store(true, Ordering::Relaxed);
+        Hold
+    }
+
+    /// The title gets its input (the library's write may still follow).
+    fn give_input(&self) {
+        crate::PIPELINES_HOLD_INPUT.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        crate::PIPELINES_HOLD_INPUT.store(false, Ordering::Relaxed);
+        PRECOMPILING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Starts one batch of the book: each pipeline the early list holds as the prefetch does (the title finds it made),
+/// the others as pipelines of their own that nothing else holds, let go once made. Whether to go on (not past the
+/// bound `until`).
+#[allow(clippy::type_complexity)]
+fn precompile_batch(batch: Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)>, until: Instant) -> bool {
+    for (shaders, graphics) in batch {
+        if Instant::now() >= until {
+            return false;
+        }
+        let p = Pending::new(shaders, graphics);
+        let (p, new) = if super::library::listed(&p.key) {
+            adopt_from(p, false)
+        } else {
+            (Arc::new(p), true)
+        };
+        if !new || p.left_out.is_some() || p.shaders.is_empty() {
+            continue;
+        }
+        p.bulk.store(true, Ordering::Relaxed);
+        start(&p, EARLY);
+    }
+    Instant::now() < until
+}
+
+/// Takes the book's pipelines still waiting in the early lists out of the queue (the bound passed): they are not
+/// made during play. One a draw asked for is not in them (it is requested).
+fn cancel_bulk() -> u64 {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cancelled = 0;
+    let q = &mut *queue;
+    for list in [&mut q.early, &mut q.slow, &mut q.screen] {
+        list.retain(|p| {
+            if p.bulk.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == EARLY {
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                p.bulk.store(false, Ordering::Relaxed);
+                cancelled += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    drop(queue);
+    let _ = WAITING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(cancelled)));
+    cancelled
+}
+
+/// Runs `write` on a thread of its own (`leonida-library-save`) and waits for it until `until` at most. A write that
+/// is not done by then goes on in the background (or never ends: a worker the driver's compiler parked can hold the
+/// library's lock for good), and the title is not held for it. Whether it ended in time.
+fn write_within(write: fn(), until: Instant) -> bool {
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().name("leonida-library-save".into()).spawn(move || {
+        write();
+        let _ = done.send(());
+    });
+    if spawned.is_err() {
+        return false;
+    }
+    ended.recv_timeout(until.saturating_duration_since(Instant::now())).is_ok()
+}
+
+/// The precompilation of the whole book, on the thread of the prefetch. `armed`: when the hold began (the bound
+/// counts from it).
+fn precompile(dir: &std::path::Path, armed: Instant, hold: &Hold) {
+    let keys = super::known::keys(dir);
+    let most = precompile_most();
+    let until = armed + most;
+    PRECOMPILE_OF.store(keys.len() as u64, Ordering::Relaxed);
+    if keys.is_empty() {
+        tracing::info!("precompilation of the book (LEONIDA_PRECOMPILE_ALL=1): no pipeline known yet, the title is not held");
+        return;
+    }
+    tracing::info!(pipelines = keys.len(), most_s = most.as_secs(), "precompilation of the book: the title is held at its menu");
+    let mut stopped = false;
+    let wanted: std::collections::HashSet<String> = keys.iter().cloned().collect();
+    super::known::recipe_batches(dir, &wanted, PRECOMPILE_BATCH, |batch| {
+        if !precompile_batch(batch, until) {
+            stopped = true;
+            return false;
+        }
+        // (Bounded memory: the next batch is parsed once the workers are near the end of this one.)
+        while WAITING.load(Ordering::Relaxed) > PRECOMPILE_QUEUE {
+            if Instant::now() >= until {
+                stopped = true;
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    });
+    // Started all it will: the hold ends when the queue is empty for 3 s, or at the bound.
+    let mut empty_since: Option<Instant> = None;
+    let mut said = Instant::now();
+    while !stopped {
+        let waiting = WAITING.load(Ordering::Relaxed);
+        if waiting == 0 {
+            let since = *empty_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(3) {
+                break;
+            }
+        } else {
+            empty_since = None;
+        }
+        if Instant::now() >= until {
+            stopped = true;
+            break;
+        }
+        if said.elapsed() >= Duration::from_secs(10) {
+            said = Instant::now();
+            tracing::info!(
+                made = PRECOMPILED.load(Ordering::Relaxed),
+                of = keys.len(),
+                waiting,
+                "precompilation of the book under way"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Written before the title gets its input if the bound allows (a write while it runs would stop every pipeline
+    // load for its length, as `library::save` says); past the bound the end of the run writes the library.
+    let cancelled = if stopped { cancel_bulk() } else { 0 };
+    if !stopped {
+        write_within(super::library::save_now, until);
+    }
+    // Whatever came of the write.
+    hold.give_input();
+    let (let_go, kept, private_mb) = kept_counts();
+    tracing::info!(
+        made = PRECOMPILED.load(Ordering::Relaxed),
+        of = keys.len(),
+        ms = armed.elapsed().as_millis() as u64,
+        stopped_at_bound = stopped,
+        left_out_of_the_queue = cancelled,
+        let_go,
+        kept_graphics = kept,
+        private_mb,
+        "precompilation of the book ended: the title gets its input (LEONIDA_PRECOMPILE_ALL=1)"
+    );
 }
 
 /// `LEONIDA_PIPELINE_PREFETCH=1` (off by default): at the title's first
@@ -709,7 +1012,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// instead of only when the title creates them. Without it they start at the
 /// title's creations, as before.
 fn prefetch_on() -> bool {
-    crate::asked!("LEONIDA_PIPELINE_PREFETCH")
+    crate::asked!("LEONIDA_PIPELINE_PREFETCH") || precompile_all()
 }
 
 /// The early list's pipelines made ready from the book before the title
@@ -912,6 +1215,7 @@ fn siblings_of(p: &Arc<Pending>, family: &[std::sync::Weak<Pending>], most: usiz
                 && q.left_out.is_none()
                 && q.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
                 && q.made.get().is_none()
+                && !q.warmed.load(Ordering::Relaxed)
         })
         .take(most)
         .collect()
@@ -975,7 +1279,15 @@ fn prefetch() {
     }
     ONCE.call_once(|| {
         let Some(dir) = super::library::folder() else { return };
-        let _ = std::thread::Builder::new().name("leonida-pipeline-prefetch".into()).spawn(move || {
+        // Held from here, before the title reaches its menu: a book to make (the file is not empty) and workers to
+        // make it. The hold goes with the thread's end, its panic, or its spawn failing (the closure is dropped).
+        let armed = Instant::now();
+        let hold = (precompile_all()
+            && std::fs::metadata(dir.join("known-pipelines.bin")).is_ok_and(|m| m.len() > 0)
+            && workers())
+        .then(Hold::arm);
+        let spawned = std::thread::Builder::new().name("leonida-pipeline-prefetch".into()).spawn(move || {
+            let hold = hold;
             let began = Instant::now();
             let wanted = super::library::early_keys();
             let recipes = super::known::recipes(&dir, &wanted);
@@ -1001,7 +1313,13 @@ fn prefetch() {
                 ms = began.elapsed().as_millis() as u64,
                 "the early list's pipelines started from the book (LEONIDA_PIPELINE_PREFETCH=1; unset: at the title's creations)"
             );
+            if let Some(hold) = &hold {
+                precompile(&dir, armed, hold);
+            }
         });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread for the prefetch: the title is not held");
+        }
     });
 }
 
@@ -2011,12 +2329,15 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
-        tracing::info!(
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            "host pipelines all made"
-        );
+        let (made, loaded, started_early) =
+            (MADE.load(Ordering::Relaxed), LOADED.load(Ordering::Relaxed), EARLY.load(Ordering::Relaxed));
+        if let_go_warmed() {
+            // (One look at the process's memory, and only with the switch on.)
+            let (let_go, kept_graphics, private_mb) = kept_counts();
+            tracing::info!(made, loaded, started_early, let_go, kept_graphics, private_mb, "host pipelines all made");
+        } else {
+            tracing::info!(made, loaded, started_early, "host pipelines all made");
+        }
     }
     super::library::save(false);
 }
@@ -2751,6 +3072,114 @@ mod tests {
         });
         assert_eq!(builds.load(Ordering::SeqCst), 1, "one build for two callers");
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A pipeline made ahead of any ask is let go and stands as not queued; one asked for, awaited, needed
+    /// at once, made ahead as a sibling, or requested meanwhile is kept.
+    #[test]
+    fn a_pipeline_made_ahead_of_any_ask_is_let_go() {
+        let making = || {
+            let p = Pending::new(Vec::new(), None);
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p
+        };
+        let p = making();
+        assert!(p.lets_go());
+        assert!(p.warmed.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "a later ask queues it again");
+
+        let asked = making();
+        asked.used.store(true, Ordering::Relaxed);
+        assert!(!asked.lets_go());
+        let needed = making();
+        needed.needed.store(true, Ordering::Relaxed);
+        assert!(!needed.lets_go());
+        let sibling = making();
+        sibling.sibling.store(true, Ordering::Relaxed);
+        assert!(!sibling.lets_go());
+        let awaited = making();
+        awaited.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert!(!awaited.lets_go());
+        let waited = making();
+        waited.waiters.store(1, Ordering::SeqCst);
+        assert!(!waited.lets_go());
+        assert_eq!(asked.queue_state.load(Ordering::Relaxed), MAKING, "a kept pipeline's state is not touched");
+    }
+
+    /// A let-go pipeline is not offered again as a sibling, and a request makes it afresh and keeps it.
+    #[test]
+    fn a_let_go_pipeline_is_not_a_sibling_candidate_but_a_request_makes_it_again() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(p.lets_go());
+        let other = Arc::new(Pending::new(Vec::new(), None));
+        let family = [Arc::downgrade(&p)];
+        assert!(siblings_of(&other, &family, 8).is_empty() || p.key == other.key);
+        p.used.store(true, Ordering::Relaxed);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.lets_go(), "once asked for, it stays");
+    }
+
+    /// The hold on the title's input goes with the thread that holds it, also when that panics.
+    #[test]
+    fn the_hold_is_let_go_when_its_thread_ends_or_panics() {
+        let hold = Hold::arm();
+        assert!(crate::PIPELINES_HOLD_INPUT.load(Ordering::Relaxed) && precompiling());
+        hold.give_input();
+        assert!(!crate::PIPELINES_HOLD_INPUT.load(Ordering::Relaxed));
+        drop(hold);
+        assert!(!precompiling());
+        let ended = std::thread::spawn(|| {
+            let _hold = Hold::arm();
+            panic!("the precompilation's thread ended");
+        })
+        .join();
+        assert!(ended.is_err());
+        assert!(!crate::PIPELINES_HOLD_INPUT.load(Ordering::Relaxed) && !precompiling());
+    }
+
+    /// At the bound the book's pipelines still waiting leave the queue; one a draw asked for stays.
+    #[test]
+    fn the_bound_takes_the_waiting_book_pipelines_out_of_the_queue() {
+        let waiting = Arc::new(Pending::new(Vec::new(), None));
+        waiting.bulk.store(true, Ordering::Relaxed);
+        waiting.queue_state.store(EARLY, Ordering::Relaxed);
+        let asked = Arc::new(Pending::new(Vec::new(), None));
+        asked.bulk.store(true, Ordering::Relaxed);
+        asked.queue_state.store(REQUESTED, Ordering::Relaxed);
+        {
+            let mut queue = QUEUE.lock().unwrap();
+            queue.early.push_back(waiting.clone());
+            queue.requested.push_back(asked.clone());
+        }
+        assert!(cancel_bulk() >= 1);
+        assert_eq!(waiting.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(asked.queue_state.load(Ordering::Relaxed), REQUESTED);
+        let mut queue = QUEUE.lock().unwrap();
+        assert!(!queue.early.iter().any(|p| Arc::ptr_eq(p, &waiting)));
+        queue.requested.retain(|p| !Arc::ptr_eq(p, &asked));
+    }
+
+    /// A library write that does not end leaves the title its input at the bound.
+    #[test]
+    fn a_write_that_does_not_end_does_not_keep_the_title_held() {
+        fn blocked() {
+            std::thread::sleep(ms(5000));
+        }
+        let began = Instant::now();
+        assert!(!write_within(blocked, began + ms(100)));
+        assert!(began.elapsed() < ms(2000), "the wait is the bound's, not the write's");
+        fn quick() {}
+        assert!(write_within(quick, Instant::now() + ms(5000)));
+    }
+
+    #[test]
+    fn the_hold_is_bounded() {
+        assert_eq!(most_seconds(None), 600);
+        assert_eq!(most_seconds(Some("90")), 90);
+        assert_eq!(most_seconds(Some("1")), 5);
+        assert_eq!(most_seconds(Some("999999")), 3600);
+        assert_eq!(most_seconds(Some("x")), 600);
     }
 
     /// A caller that finds the pipeline building waits until the build ends;

@@ -370,6 +370,10 @@ fn styled(
         cpu_lines.push(row("CPU game \u{b7} PC", format!("{:.0}% \u{b7} {:.0}%", ours * 100.0, all * 100.0), t));
     }
     cpu_lines.push(match crate::pipeline::compiling() {
+        _ if crate::pipeline::precompile_progress().is_some() => {
+            let (made, of) = crate::pipeline::precompile_progress().unwrap_or_default();
+            row("Shaders", trf("{made} / {of} precompiled", &[("made", &made.to_string()), ("of", &of.to_string())]), colour::WARN)
+        }
         0 => row("Shaders", tr("ready").into(), colour::OK),
         n => row("Shaders", trf("{n} compiling", &[("n", &n.to_string())]), colour::WARN),
     });

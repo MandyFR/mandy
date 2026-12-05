@@ -733,13 +733,24 @@ fn in_play_most() -> u64 {
 /// added, or the library is left to the end of the run), 1 the library was written, 2 a write failed.
 pub(crate) static SAVE_OUTCOME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// [`save`] now, whatever the time since the last.
+pub(crate) fn save_now() {
+    save(true);
+}
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    // A write that failed or had no room while the book was made is not tried again until the end of the run.
+    if super::make::precompiling() && HOLD_WRITE_FAILED.load(Ordering::Relaxed) {
+        return;
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        // (While the book is made at the menu the whole library is written, but not every 20 s.)
+        let every = if super::make::precompiling() { SAVE_EVERY * 6 } else { SAVE_EVERY };
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -767,7 +778,7 @@ pub(crate) fn save(now: bool) {
         let size = if added == 0 { 0 } else { unsafe { library.library.GetSerializedSize() } };
         if added == 0 {
             0
-        } else if !now && size as u64 > in_play_most() {
+        } else if !now && size as u64 > in_play_most() && !super::make::precompiling() {
             // Leonida: not while the title runs. The whole library is written each time, and a pipeline made
             // while playing (a place first seen) asked for that every 20 s: with 1.2 GB of it, a frame of 8.9 s
             // as it was written, and the game ended 8 s later at the next one (run rs2-r1440, 2026-11-28). What
@@ -783,10 +794,18 @@ pub(crate) fn save(now: bool) {
                 )
             });
             0
+        } else if super::make::precompiling() && !room_for(dir, size as u64) {
+            HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
+            tracing::warn!(bytes = size, "host pipeline library not written while the book is made: no room on its disk for it (not tried again before the end of the run)");
+            SAVE_OUTCOME.store(2, Ordering::Relaxed);
+            return;
         } else {
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
+                if super::make::precompiling() {
+                    HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
+                }
                 let _ = std::fs::remove_file(&tmp);
                 SAVE_OUTCOME.store(2, Ordering::Relaxed);
                 return;
@@ -800,6 +819,9 @@ pub(crate) fn save(now: bool) {
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if library_written.is_err() && super::make::precompiling() {
+        HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
+    }
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
@@ -859,6 +881,22 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+}
+
+/// A write of the library failed, or had no room, while the book was made at the menu.
+static HOLD_WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the disk of `dir` has room for the library's `size` bytes written beside the old one (a temporary file
+/// of that size, then renamed) and a quarter more. True where the disk cannot be asked.
+fn room_for(dir: &std::path::Path, size: u64) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a nul-ended path and a place for the answer; the other two answers are not asked for.
+    let asked = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    asked == 0 || free >= size.saturating_add(size / 4)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
