@@ -728,12 +728,13 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_KBM_BINDS` | see the code |  |  |  | `leonida-hle/modules/gameinput/kbm.rs` | `LEONIDA_KBM_BINDS` changes the keys without a rebuild: entries `scope:key=action` separated by `;`, the scope `foot`, `vehicle` or `both`, the key a letter, a digit or a name (`Space`, `LShift`, `Numpad8`, `F5`, `MouseL... |
 | `LEONIDA_KBM_DRIVE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_KBM_DRIVE=on\|off\|auto` forces the driving table on or off (a test), `auto` being the default; `LEONIDA_KBM_SETTLE_MS` (400; 0..3000) is the pause after a change. |
 | `LEONIDA_KBM_SETTLE_MS` | see the code |  |  |  | `leonida-hle/modules/gameinput/kbm.rs` | `LEONIDA_KBM_SETTLE_MS` (400; 0..3000) is the pause after a change. |
+| `LEONIDA_KEYBOARD` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +3 | The mouse turning the camera 1:1 (`LEONIDA_KEYBOARD=1`, off by default). |
 | `LEONIDA_MAP_LEAN` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | Whether a mapping change asks the host only for what it needs: no split of a placeholder that is already the view's own, no commit of section pages that are committed (`LEONIDA_MAP_LEAN=0`: both every time, as before). |
 | `LEONIDA_MOUSE_CURVE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
 | `LEONIDA_MOUSE_DEADZONE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
-| `LEONIDA_MOUSE_INVERT_Y` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
+| `LEONIDA_MOUSE_INVERT_Y` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_MOUSE_SENS` (radians a count of the mouse turns the camera; 0.0015, 0.00005..0.05) and `LEONIDA_MOUSE_INVERT_Y=1`. |
 | `LEONIDA_MOUSE_LOOK` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` | `LEONIDA_MOUSE_LOOK=0` turns mouse look off (and with it the click that takes the mouse). |
-| `LEONIDA_MOUSE_SENSITIVITY` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
+| `LEONIDA_MOUSE_SENSITIVITY` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | Without it the mouse look is the right stick's push (`leonida-hle`'s `gameinput`, `LEONIDA_MOUSE_SENSITIVITY`): the title reads no mouse. |
 | `LEONIDA_ONE_PAD` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` | Whether the title sees one pad that is always there, fed by the keyboard and by every host pad (on by default; `LEONIDA_ONE_PAD=0` shows each host pad as a device of its own, and the stand-in only while there is none). |
 | `LEONIDA_PAD_QUICK` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` | ... counts), the keyboard and mouse every [`POLL`] as before (`LEONIDA_PAD_QUICK=0`: everything every [`POLL`]).... |
 | `LEONIDA_PC_GLYPHS` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` +1 | ...hs.py` \| \| keyboard and mouse \| `pc_prompt_glyphs.gfx`, or `LEONIDA_PC_GLYPHS` \| `tools/pc_prompt_glyphs.py` \| \| PlayStation or keyboard, following a switch \| `ps_live_prompt_glyphs.gfx`, or `LEONIDA_PS_LIVE_GLYPHS` \| `t... |
@@ -765,6 +766,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 |---|---|---|---|---|---|---|
 | `LEONIDA_CLZERO_ASK` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_CLZERO_ASK=1` asks every time, as before. |
 | `LEONIDA_FSR_MAX_SCALED` | see the code |  |  |  | `leonida-loader/hooks.rs` | Environment variable that also points the FidelityFX upscaler's maximum-size vtable slot at its scaled-size function (`LEONIDA_FSR_MAX_SCALED=1`; off by default). |
+| `LEONIDA_MOUSE_SENS` | see the code |  |  |  | `leonida-loader/keyboard_look.rs` | `LEONIDA_MOUSE_SENS` (radians a count of the mouse turns the camera; 0.0015, 0.00005..0.05) and `LEONIDA_MOUSE_INVERT_Y=1`. |
 | `LEONIDA_NO_WATCHDOG` | see the code |  |  |  | `leonida-loader/hooks.rs` +2 | LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches. |
 | `LEONIDA_OUTPUT_1440` | see the code |  |  |  | `leonida-loader/hooks.rs` |  |
 | `LEONIDA_PATCH_CLZERO` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_CLZERO=0` emulates each time, as before. |

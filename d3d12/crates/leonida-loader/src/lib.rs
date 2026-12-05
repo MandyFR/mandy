@@ -35,6 +35,12 @@ pub mod detour;
 pub mod texture_detail;
 #[cfg(windows)]
 pub mod wcdemand;
+// Leonida: small hooks (an entry turned into a jump to a thunk of ours), from GIMZZY larp's `callhook.rs`.
+#[cfg(windows)]
+pub mod callhook;
+// Leonida: LEONIDA_KEYBOARD, the mouse turning the camera 1:1 (GIMZZY larp's `mouselook.rs`).
+#[cfg(windows)]
+pub mod keyboard_look;
 // Leonida: LEONIDA_ALIAS_POOL, after CNF-Larp's alias pool (the pool's size, uncommitted pages, shared host copies).
 #[cfg(windows)]
 pub mod alias_pool;
