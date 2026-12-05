@@ -2098,6 +2098,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.no_room.swap(0, Relaxed) != 0 {
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
+        // Over the name `host_texture` gave it: the title's own name for the object, for a report of
+        // a lost card (`LEONIDA_TITLE_NAMES`).
+        if let Some(label) = crate::object::title_name(this) {
+            crate::host::name(&texture, || label);
+        }
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands

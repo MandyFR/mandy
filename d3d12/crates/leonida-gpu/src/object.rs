@@ -230,7 +230,42 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
     f
 }
 
-/// The object methods' name setter: names only reach our log.
+/// Whether the names the title gives its objects are kept for the host copies' names
+/// (`LEONIDA_TITLE_NAMES`, off: one string per named object). A report of a lost card
+/// (device-removed data, Nsight) then says which of the title's resources was at fault.
+///
+/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/object.rs.
+pub(crate) fn title_names() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_TITLE_NAMES"))
+}
+
+/// The names the title gave its objects, by object, while [`title_names`] is on: each is taken by
+/// the naming of the object's host copy ([`title_name`]).
+static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+
+/// The name a host object gets for the one the title gave its object (`title: ` and the name).
+pub(crate) fn host_label(name: &str) -> String {
+    format!("title: {name}")
+}
+
+/// The text of a UTF-16 name (lossy; ends at the first NUL if there is one).
+pub(crate) fn name_from_utf16(units: &[u16]) -> String {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+/// The name the title gave object `this`, once, as its host copy is to be named. (Taken, not read:
+/// an object that ends with its name still here would hand it to the next one made at its address.)
+pub(crate) fn title_name(this: This) -> Option<String> {
+    if !title_names() {
+        return None;
+    }
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize)).map(|n| host_label(&n))
+}
+
+/// The object methods' name setter: names reach our log, and the host copy made after it where
+/// [`title_names`] is on.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
     let name = if name.is_null() {
         String::new()
@@ -238,9 +273,12 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         // SAFETY: a non-null name is NUL-terminated UTF-16.
         let len = (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count();
         // SAFETY: `len` units were just read.
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
+        name_from_utf16(unsafe { std::slice::from_raw_parts(name, len) })
     };
     tracing::debug!(object = ?this, %name, "named");
+    if title_names() && !name.is_empty() {
+        NAMED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(this as usize, name);
+    }
     S_OK
 }
 
@@ -390,6 +428,21 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_name_becomes_a_prefixed_host_name() {
+        let units: Vec<u16> = "Skybox 0".encode_utf16().chain([0]).collect();
+        assert_eq!(host_label(&name_from_utf16(&units)), "title: Skybox 0");
+        let accented: Vec<u16> = "caf\u{e9}".encode_utf16().collect();
+        assert_eq!(host_label(&name_from_utf16(&accented)), "title: caf\u{e9}");
+    }
+
+    #[test]
+    fn a_name_ends_at_its_nul_and_survives_bad_units() {
+        assert_eq!(name_from_utf16(&[b'a'.into(), 0, b'b'.into()]), "a");
+        assert_eq!(name_from_utf16(&[0xD800, b'x'.into()]), "\u{fffd}x");
+        assert_eq!(name_from_utf16(&[]), "");
+    }
 
     const TAG: Iid = [1; 16];
     const OTHER_TAG: Iid = [2; 16];
