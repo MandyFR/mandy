@@ -4417,11 +4417,8 @@ impl HostHeap {
                 },
             },
         };
-        // SAFETY: a slot of our heap and a live buffer covering the range.
-        unsafe {
-            host.device
-                .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
-        };
+        // (a slot of our heap and a live buffer covering the range)
+        crate::byteviews::srv(&host.device, buffer, &desc, self.at(index));
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
@@ -4558,8 +4555,8 @@ impl HostHeap {
                     },
                 },
             };
-            // SAFETY: as above, and a slot of our heaps.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            // (as above, and a slot of our heaps)
+            crate::byteviews::srv(&host.device, buffer, &raw, twin);
         }
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
@@ -4610,7 +4607,7 @@ impl HostHeap {
         unsafe {
             host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
             self.put(index);
-            host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+            crate::byteviews::srv(&host.device, buffer, &raw, twin);
         }
         let mark = if leonida_shader::emit::constant_marks() {
             leonida_shader::emit::SLOT_STRIDE_CONSTANT
@@ -5700,11 +5697,8 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
-    };
+    // (a live buffer and a slot of our heap)
+    crate::byteviews::srv(&host.device, &shadow.buffer, &desc, at);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -5717,8 +5711,7 @@ fn buffer_srv(
             };
             // SAFETY: a live buffer and a slot of our heap.
             let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                crate::byteviews::srv(&host.device, &shadow.buffer, &desc, twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
             settle_twin(twin, start, count.saturating_mul(4), by);
@@ -6123,7 +6116,7 @@ fn constant_twinned(
             if bytes == 0 {
                 null_buffer_view(twin);
             } else {
-                host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+                crate::byteviews::srv(&host.device, buffer, &raw, twin);
             }
             crate::port_cbv::twinned();
         }
