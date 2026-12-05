@@ -263,6 +263,12 @@ impl Pending {
         &self.key
     }
 
+    /// Whether a pass over the screen is queued in the screen list when the
+    /// title creates it ([`screen_early`]), not only once a draw asks for it.
+    fn queues_early_as_screen(&self) -> bool {
+        self.screen && screens_first() && screen_early()
+    }
+
     fn make(&self) {
         self.make_with(|| {
             let began = Instant::now();
@@ -936,9 +942,35 @@ fn early_start(p: &Arc<Pending>) {
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        if p.queues_early_as_screen() && !p.scene_input {
+            let queued = SCREEN_EARLY.fetch_add(1, Ordering::Relaxed) + 1;
+            if queued.is_power_of_two() {
+                tracing::info!(
+                    queued,
+                    "passes over the screen queued with the screen workers at creation (LEONIDA_SCREEN_EARLY)"
+                );
+            }
+        }
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
 }
+
+/// `LEONIDA_SCREEN_EARLY=1` (off by default): a pass over the screen goes in
+/// the screen list when the title creates it, not only once a draw asks for
+/// it, so it is not queued behind the slow list or behind the requests of
+/// other draws. Passes over the screen had sat 104 s in the queue behind about
+/// 2,100 slow-list creates (Darner), their waits ran out 10 s at a time, and
+/// the title's 30 s watchdog killed it.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
+/// crates/darner-gpu/src/pipeline/make.rs: `screen_early`, `queues_early_as_screen`),
+/// GPL-3.0-or-later.
+fn screen_early() -> bool {
+    crate::asked!("LEONIDA_SCREEN_EARLY")
+}
+
+/// Passes over the screen queued at creation, since the start.
+static SCREEN_EARLY: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the frame's budget is one for all threads together: a thread
 /// that waits takes what is left of it and gives back what it did not
@@ -1513,16 +1545,28 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        let slow = slow_limit() != usize::MAX && super::library::slow(&p.key) && !p.queues_early_as_screen();
+        self.push_as(p, priority, slow)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
+        self.push_as_screen(p, priority, slow, p.queues_early_as_screen())
+    }
+
+    /// [`Queue::push_as`]; `early_screen`: `p` is a pass over the screen queued as such from its
+    /// creation ([`Pending::queues_early_as_screen`]).
+    fn push_as_screen(&mut self, p: &Arc<Pending>, priority: u8, slow: bool, early_screen: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if early_screen {
+            // In the screen list since its creation.
+            if prev == NOT_QUEUED {
+                self.screen.push_back(p.clone());
+            }
+        } else if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -2958,5 +3002,30 @@ mod tests {
         assert!(p.made.get().is_some());
         assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
         assert!(COMPUTE_WAITED.load(Ordering::Relaxed) > before);
+    }
+
+    /// A pass over the screen the title created is in the screen list from then on: the screen
+    /// workers take it before the early ones, and a draw asking for it later queues it once.
+    #[test]
+    fn an_early_pass_over_the_screen_goes_in_the_screen_list_from_its_creation() {
+        let new = |screen| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = screen;
+            Arc::new(p)
+        };
+        let (early, pass, other) = (new(false), new(true), new(true));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as_screen(&early, EARLY, false, false), Some(true));
+        assert_eq!(queue.push_as_screen(&pass, EARLY, true, true), Some(true));
+        // Not in the slow list, though it is known to be slow: the screen workers take it.
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &pass));
+        assert!(queue.pop(true, 1).is_none());
+        // Asked for later while queued: promoted without a second entry.
+        assert_eq!(queue.push_as_screen(&other, EARLY, false, true), Some(true));
+        assert_eq!(queue.push_as_screen(&other, REQUESTED, false, true), Some(false));
+        assert!(queue.promote(&other));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &other));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
     }
 }
