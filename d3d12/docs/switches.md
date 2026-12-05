@@ -96,6 +96,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_UPSCALE` | see the code |  | yes |  | `leonida/run.rs` +12 | `LEONIDA_UPSCALE=stretch\|dlss\|fsr4`: the upscale dispatch is ours (`leonida_hle::modules::ffx`: DLSS, AMD's PC FSR 4 on AMD cards, or a plain stretch) instead of the title's own FidelityFX passes, which are slow translat... |
 | `LEONIDA_VICE_CITY` | see the code |  |  |  | `leonida/player.rs` | ... a position slightly under it does not trap the player). - `LEONIDA_VICE_CITY=&lt;x&gt;,&lt;y&gt;,&lt;z&gt;` (or the file `vice.txt` beside the paths) is the place the menu's "To Vice City" item goes to.... |
 | `LEONIDA_VIEW_LIMIT` | see the code |  |  |  | `leonida/main.rs` | Set `LEONIDA_HOST_WAVE` and `LEONIDA_VIEW_LIMIT` to what the run's log says of the host. |
+| `LEONIDA_WARM_BY_CONTENT` | see the code |  |  |  | `leonida/warm.rs` | After Darner's marks by name (TrustNo1/Darner, GPL-3.0); here only the pipelines this translation has not made are named, so a start with nothing new names nothing. `LEONIDA_WARM_BY_CONTENT=0`: as before. |
 | `LEONIDA_WARM_DONE_ALL` | see the code |  |  |  | `leonida/warm.rs` | `LEONIDA_WARM_DONE_ALL=1`, as before; unset or `0` (the default): only those that have one are done. |
 | `LEONIDA_WARM_LIBRARY` | see the code |  |  | yes | `leonida/warm.rs` | Leonida: whether the precompile puts what it made into the pipeline library (`LEONIDA_WARM_LIBRARY`, on unless `0`). |
 | `LEONIDA_WARM_SECONDS` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_WARM_SECONDS=&lt;n&gt;`: stop taking new shaders after n seconds (what is done stays in the cache; the next warm-up goes on from there). |
@@ -708,6 +709,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_STREAM_NOTICE` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_STREAM_NOTICE=0`: not told; what is then done is `LEONIDA_PAGE_WRITES`' to say (`leonida_gpu::title_memory_written`). |
 | `LEONIDA_STREAM_PRIORITY` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | Called where that thread maps and submits: lifts a thread that is below normal to above it (`LEONIDA_STREAM_PRIORITY=0`: left as the title set it). |
 | `LEONIDA_SUSPEND_DEADLINE_MS` | see the code |  |  |  | `leonida-hle/modules/lifecycle.rs` | `LEONIDA_SUSPEND_DEADLINE_MS=n`: the time the suspend routines get before the title is ended anyway (default 1000, kept between 100 and 60000). |
+| `LEONIDA_TITLE_AFFINITY_FREE` | see the code | yes |  |  | `leonida-hle/modules/kernel.rs` | With `LEONIDA_TITLE_AFFINITY_FREE=1` the title's thread processor requests of group 0 are not passed on: a thread keeps the processors it has and is told them, as the host would tell them (off by default: passed on, as b... |
 | `LEONIDA_WINDOW_MAX` | see the code |  |  |  | `leonida-hle/modules/lifecycle.rs` | `LEONIDA_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller limit without changing the title's render targets. |
 | `LEONIDA_XMA_DUMP` | see the code |  |  |  | `leonida-hle/modules/audio.rs` | `LEONIDA_XMA_DUMP=&lt;dir&gt;`: saves the context words (`&lt;n&gt;-&lt;index&gt;.ctx`) and input buffer 0 (`.xma`) of the first 32 voices enabled, to test the decoder on a title's streams outside the title. |
 | `LEONIDA_XMEM_FALLBACK_ERROR` | see the code |  |  | yes | `leonida-hle/modules/xmem.rs` | Whether a refused commit of 2 MiB pages is told with the error that makes the title retry with 64 KiB pages (`LEONIDA_XMEM_FALLBACK_ERROR=0`: the host's own error, as before). |
@@ -782,7 +784,9 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
+| `LEONIDA_DRIVER_CACHE_FRESH` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_HAIR_SHADOW_MASKS` | see the code |  | yes |  | `scripts/play-nvidia.ps1` |  |
+| `LEONIDA_NV_PROFILE` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_PYTHON` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_SKIP_RT_RESOLVE` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_TITLE_GRAPHICS` | see the code |  |  | yes | `scripts/play-nvidia.ps1` |  |

@@ -434,6 +434,523 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// [`title_affinity`].
+#[cfg(windows)]
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    title_affinity::asked(thread, affinity, previous)
+}
+
+/// Where the title's threads run. The title pins its threads by processor number, as on the
+/// console's eight cores, which are all alike; on a PC the numbers name hyperthreads, two to a
+/// core, so the threads it pins to the first numbers share a few cores while the others stand
+/// idle. With `LEONIDA_TITLE_AFFINITY_FREE=1` the title's thread processor requests of group 0
+/// are not passed on: a thread keeps the processors it has and is told them, as the host would
+/// tell them (off by default: passed on, as before). A request the host would refuse is still
+/// passed on, and nothing is held back unless all of the process's processors are in group 0.
+/// Each mask asked for is logged at its first call and at every power of two of its calls (64
+/// masks at most). Where the A/B switch list names it, every title thread that asks for
+/// processors of group 0 is noted with a handle of ours (one that asks for another group is
+/// forgotten) and placed again at each change: on every processor of the process, or on those
+/// it asked for. Threads that ended or can no longer be placed are dropped; each placing again
+/// is logged with how many were placed and dropped and how many requests were held back since
+/// the change before.
+///
+/// After TrustNo1/Darner `title_affinity` (<https://git.gtahub.st/TrustNo1/Darner>, release v2026.12.04.01,
+/// darner-hle kernel.rs, GPL-3.0-or-later; its `free` mode, its launcher's default), whose
+/// mapping by processor number measured 4.7 ms a frame slower on an i9-13900K there. On this
+/// tree (A/B within one run, 900 s): RTX 3090 +0.53 frames/s [+0.21; +0.85] and p99 -4.5 ms over
+/// 4 runs; RTX 4060 with a Ryzen 5 3600 (12 logical processors) and a Core Ultra 7 155H neutral,
+/// no hang and no device loss.
+#[cfg(windows)]
+mod title_affinity {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessAffinityMask, GetProcessGroupAffinity, GetThreadGroupAffinity, GetThreadId,
+        OpenThread, SetThreadGroupAffinity as host_set, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
+        THREAD_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    /// The switch ([`title_affinity`](self)).
+    pub(super) const FREE: &str = "LEONIDA_TITLE_AFFINITY_FREE";
+
+    /// Requests held back since the last change (told with the placing again).
+    static HELD: AtomicU32 = AtomicU32::new(0);
+
+    /// A title thread that asked for processors of group 0: its id, a handle of ours to it,
+    /// and the processors it asked for.
+    pub(super) struct Noted {
+        id: u32,
+        handle: usize,
+        mask: usize,
+    }
+
+    /// The title's threads, noted while the switch changes as the title runs.
+    #[cfg(feature = "diagnostics")]
+    static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
+
+    /// The title's call, as the switch has it now.
+    pub(super) fn asked(thread: *mut c_void, affinity: *const GROUP_AFFINITY, previous: *mut GROUP_AFFINITY) -> i32 {
+        if affinity.is_null() {
+            // SAFETY: the title's arguments, as given (the host answers them).
+            return unsafe { host_set(thread, affinity, previous) };
+        }
+        // SAFETY: the title passes an affinity to read (not necessarily aligned).
+        let wanted = unsafe { affinity.read_unaligned() };
+        tell_once(&wanted);
+        #[cfg(feature = "diagnostics")]
+        if leonida_gpu::switched(FREE).is_some() {
+            static HUNG: std::sync::Once = std::sync::Once::new();
+            HUNG.call_once(|| leonida_gpu::ab_on_change(place_again));
+            return asked_noted(&NOTED, thread, &wanted, affinity, previous, || leonida_gpu::switched(FREE) == Some(true));
+        }
+        apply(thread, affinity, previous, free_from_start() && wanted.Group == 0)
+    }
+
+    /// The title's call where the A/B switch list names the switch: `thread` noted in `noted`
+    /// for the changes to come, then its request (`wanted`, read from `affinity`) applied as
+    /// `free` says, which is read under `noted`'s lock. A change's placing again takes that
+    /// lock too, so this call comes wholly before that placing or after it.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(super) fn asked_noted(
+        noted: &Mutex<Vec<Noted>>,
+        thread: *mut c_void,
+        wanted: &GROUP_AFFINITY,
+        affinity: *const GROUP_AFFINITY,
+        previous: *mut GROUP_AFFINITY,
+        free: impl FnOnce() -> bool,
+    ) -> i32 {
+        let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+        if wanted.Group == 0 {
+            note(&mut noted, thread, wanted.Mask);
+        } else {
+            forget(&mut noted, thread);
+        }
+        apply(thread, affinity, previous, free() && wanted.Group == 0)
+    }
+
+    /// The switch from its variable, read once.
+    fn free_from_start() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| free_from(std::env::var_os(FREE).as_deref()))
+    }
+
+    /// The switch from its variable's value: on when set to anything but `0`.
+    fn free_from(value: Option<&std::ffi::OsStr>) -> bool {
+        value.is_some_and(|v| v != "0")
+    }
+
+    /// Each mask the title asks for, logged when it is first asked for and again at every power
+    /// of two of the calls that asked for it (64 masks at most).
+    fn tell_once(wanted: &GROUP_AFFINITY) {
+        static TOLD: Mutex<Vec<(u16, usize, u32)>> = Mutex::new(Vec::new());
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        let calls = match told.iter().position(|t| (t.0, t.1) == (wanted.Group, wanted.Mask)) {
+            Some(at) => {
+                told[at].2 += 1;
+                told[at].2
+            }
+            None if told.len() < 64 => {
+                told.push((wanted.Group, wanted.Mask, 1));
+                1
+            }
+            None => return,
+        };
+        drop(told);
+        if calls.is_power_of_two() {
+            tracing::info!(
+                group = wanted.Group,
+                mask = format_args!("{:#x}", wanted.Mask),
+                calls,
+                "title threads ask for these processors"
+            );
+        }
+    }
+
+    /// `affinity` given to `thread` (`previous`: what it had), or, if `free`, left out: the
+    /// thread keeps what it has, and `previous` says it. Free too, a request the host would
+    /// refuse (processors the process may not use) is the host's to refuse.
+    pub(super) fn apply(
+        thread: *mut c_void,
+        affinity: *const GROUP_AFFINITY,
+        previous: *mut GROUP_AFFINITY,
+        free: bool,
+    ) -> i32 {
+        // SAFETY: `affinity` is read only when free, which a null one never is.
+        let mask = if free { unsafe { affinity.read_unaligned() }.Mask } else { 0 };
+        if !free || everywhere().is_none_or(|everywhere| mask & !everywhere != 0) {
+            // SAFETY: the title's arguments, as given.
+            return unsafe { host_set(thread, affinity, previous) };
+        }
+        let mut had = GROUP_AFFINITY { Mask: 0, Group: 0, Reserved: [0; 3] };
+        // SAFETY: the title's thread handle, and a valid out pointer.
+        if unsafe { GetThreadGroupAffinity(thread, &mut had) } == 0 {
+            return 0;
+        }
+        if !previous.is_null() {
+            // SAFETY: the title's out pointer (not necessarily aligned).
+            unsafe { previous.write_unaligned(had) };
+        }
+        HELD.fetch_add(1, Relaxed);
+        1
+    }
+
+    /// The processors the process may use, when they are all in group 0 (else `None`: nothing
+    /// is held back or placed again).
+    fn everywhere() -> Option<usize> {
+        let (mut groups, mut count) = ([0u16; 2], 2u16);
+        // SAFETY: our own process, and out pointers for `count` groups.
+        if unsafe { GetProcessGroupAffinity(GetCurrentProcess(), &mut count, groups.as_mut_ptr()) } == 0
+            || (count, groups[0]) != (1, 0)
+        {
+            return None;
+        }
+        let (mut process, mut system) = (0usize, 0usize);
+        // SAFETY: our own process and two valid out pointers.
+        let read = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
+        (read && process != 0).then_some(process)
+    }
+
+    /// Notes in `noted` that `thread` asked for `mask` (of group 0), with a handle of ours that
+    /// can place it, whatever the title's may do. Threads that ended are dropped first: while we
+    /// hold a handle to a thread its id is not given again, so an id names one thread here.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(super) fn note(noted: &mut Vec<Noted>, thread: *mut c_void, mask: usize) {
+        // SAFETY: the title's thread handle, as it passed it (a pseudo handle names the caller).
+        let id = unsafe { GetThreadId(thread) };
+        if id == 0 {
+            return;
+        }
+        noted.retain(|n| alive(n.handle) || close(n.handle));
+        if let Some(n) = noted.iter_mut().find(|n| n.id == id) {
+            n.mask = mask;
+            return;
+        }
+        // SAFETY: a thread of this process, by its id; the handle is ours until it is dropped.
+        let ours = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION | THREAD_SYNCHRONIZE, 0, id) };
+        if !ours.is_null() {
+            noted.push(Noted { id, handle: ours as usize, mask });
+        }
+    }
+
+    /// Drops `thread` from `noted`, if it is there: it asked for processors of another group.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn forget(noted: &mut Vec<Noted>, thread: *mut c_void) {
+        // SAFETY: the title's thread handle, as it passed it.
+        let id = unsafe { GetThreadId(thread) };
+        if let Some(at) = noted.iter().position(|n| n.id == id) {
+            close(noted.swap_remove(at).handle);
+        }
+    }
+
+    /// Places each thread of `noted` again: on all of `everywhere` if `free`, else on what it
+    /// asked for. Threads that ended, or can no longer be placed, are dropped. How many were
+    /// placed.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(super) fn place_all(noted: &mut Vec<Noted>, free: bool, everywhere: usize) -> usize {
+        noted.retain(|n| {
+            let mask = if free { everywhere } else { n.mask };
+            let affinity = GROUP_AFFINITY { Mask: mask, Group: 0, Reserved: [0; 3] };
+            // SAFETY: a handle of ours to a title thread, and an affinity of ours.
+            let placed = alive(n.handle) && unsafe { host_set(n.handle as _, &affinity, std::ptr::null_mut()) } != 0;
+            placed || close(n.handle)
+        });
+        noted.len()
+    }
+
+    /// Whether the thread of `handle` (ours) still runs: its handle not yet signalled, whatever
+    /// code it may end with.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn alive(handle: usize) -> bool {
+        // SAFETY: a handle of ours to a thread, waited on for no time.
+        unsafe { WaitForSingleObject(handle as _, 0) == WAIT_TIMEOUT }
+    }
+
+    /// Closes a handle of ours (dropped with it, so closed once); false, to drop it in a retain.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn close(handle: usize) -> bool {
+        // SAFETY: a handle of ours, closed once.
+        unsafe { CloseHandle(handle as _) };
+        false
+    }
+
+    /// Hung on the switch's changes: every noted thread placed again as the switch says now,
+    /// read under the lock as the title's calls read it (so the last placing done follows the
+    /// last change), on all the processors the process may use, or on those it asked for.
+    #[cfg(feature = "diagnostics")]
+    fn place_again(switch: &str, _: bool) {
+        if switch != FREE {
+            return;
+        }
+        let Some(everywhere) = everywhere() else { return };
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let free = leonida_gpu::switched(FREE) == Some(true);
+        let noted_before = noted.len();
+        let placed = place_all(&mut noted, free, everywhere);
+        drop(noted);
+        let held = HELD.swap(0, Relaxed);
+        tracing::info!(free, placed, dropped = noted_before - placed, held, "the title's threads placed again");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, GetThreadGroupAffinity,
+        };
+
+        /// The processors this process may run on, and the first of them alone.
+        fn masks() -> (usize, usize) {
+            let (mut process, mut system) = (0usize, 0usize);
+            // SAFETY: our own process and two valid out pointers.
+            assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) }, 0);
+            assert!(process.count_ones() > 1, "a test of placement needs two processors");
+            (process, 1 << process.trailing_zeros())
+        }
+
+        fn group0(mask: usize) -> GROUP_AFFINITY {
+            GROUP_AFFINITY { Mask: mask, Group: 0, Reserved: [0; 3] }
+        }
+
+        /// The processors `thread` may run on now.
+        fn placed(thread: *mut c_void) -> usize {
+            let mut now = group0(0);
+            // SAFETY: a live thread's handle and a valid out pointer.
+            assert_ne!(unsafe { GetThreadGroupAffinity(thread, &mut now) }, 0);
+            now.Mask
+        }
+
+        /// Off, the title's call is the host's: the thread runs where it asked, and is told
+        /// where it ran before.
+        #[test]
+        fn off_the_thread_goes_where_it_asked() {
+            let (everywhere, first) = masks();
+            std::thread::spawn(move || {
+                // SAFETY: this thread's pseudo handle.
+                let me = unsafe { GetCurrentThread() };
+                let mut before = group0(0);
+                assert_ne!(apply(me, &group0(first), &mut before, false), 0);
+                assert_eq!((placed(me), before.Mask), (first, everywhere));
+            })
+            .join()
+            .unwrap();
+        }
+
+        /// Free, the thread stays where it was, and the call says so as the host's would.
+        #[test]
+        fn free_the_thread_stays_where_it_was() {
+            let (everywhere, first) = masks();
+            std::thread::spawn(move || {
+                // SAFETY: this thread's pseudo handle.
+                let me = unsafe { GetCurrentThread() };
+                let mut before = group0(0);
+                assert_ne!(apply(me, &group0(first), &mut before, true), 0);
+                assert_eq!((placed(me), before.Mask), (everywhere, everywhere));
+                assert_ne!(apply(me, &group0(first), std::ptr::null_mut(), true), 0);
+                assert_eq!(placed(me), everywhere);
+            })
+            .join()
+            .unwrap();
+        }
+
+        /// A noted thread is placed again as the switch turns, and dropped once it ended.
+        #[test]
+        fn noted_threads_follow_the_switch() {
+            let (everywhere, first) = masks();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let worker = std::thread::spawn(move || wait.recv().unwrap());
+            let thread = worker.as_raw_handle();
+            let mut noted = Vec::new();
+            assert_ne!(apply(thread, &group0(first), std::ptr::null_mut(), false), 0);
+            note(&mut noted, thread, first);
+            assert_eq!((place_all(&mut noted, true, everywhere), placed(thread)), (1, everywhere));
+            assert_eq!((place_all(&mut noted, false, everywhere), placed(thread)), (1, first));
+            go.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(place_all(&mut noted, true, everywhere), 0);
+            assert!(noted.is_empty(), "an ended thread is dropped");
+        }
+
+        /// A thread that asks again keeps one entry, with what it asked for last.
+        #[test]
+        fn a_thread_that_asks_again_is_noted_once() {
+            let (everywhere, first) = masks();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let worker = std::thread::spawn(move || wait.recv().unwrap());
+            let thread = worker.as_raw_handle();
+            let mut noted = Vec::new();
+            note(&mut noted, thread, everywhere);
+            note(&mut noted, thread, first);
+            assert_eq!(noted.len(), 1);
+            assert_eq!((place_all(&mut noted, false, everywhere), placed(thread)), (1, first));
+            go.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(place_all(&mut noted, true, everywhere), 0);
+        }
+
+        /// A thread parked until `go` is sent, to note and place.
+        fn parked() -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            (go, std::thread::spawn(move || wait.recv().unwrap()))
+        }
+
+        /// Where the A/B switch list names the switch, a thread that asks is noted, and the
+        /// switch, read under the lock as it asks, says whether its request is held back.
+        #[test]
+        fn under_the_switch_list_a_thread_is_noted_and_held_back_while_free() {
+            let (everywhere, first) = masks();
+            let (go, worker) = parked();
+            let thread = worker.as_raw_handle();
+            let noted = Mutex::new(Vec::new());
+            let ask = group0(first);
+            assert_ne!(asked_noted(&noted, thread, &ask, &ask, std::ptr::null_mut(), || false), 0);
+            assert_eq!((placed(thread), noted.lock().unwrap().len()), (first, 1));
+            assert_eq!(place_all(&mut noted.lock().unwrap(), true, everywhere), 1);
+            let under_lock = || noted.try_lock().is_err();
+            assert_ne!(asked_noted(&noted, thread, &ask, &ask, std::ptr::null_mut(), under_lock), 0);
+            assert_eq!(placed(thread), everywhere, "held back while free, the switch read under the lock");
+            assert_eq!((place_all(&mut noted.lock().unwrap(), false, everywhere), placed(thread)), (1, first));
+            go.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(place_all(&mut noted.lock().unwrap(), true, everywhere), 0);
+        }
+
+        /// A noted thread that asks for processors of another group is forgotten (a change no
+        /// longer places it in group 0), and its request is the host's, free or not.
+        #[test]
+        fn a_thread_that_asks_for_another_group_is_forgotten() {
+            let (_, first) = masks();
+            let (go, worker) = parked();
+            let thread = worker.as_raw_handle();
+            let noted = Mutex::new(Vec::new());
+            let ask = group0(first);
+            asked_noted(&noted, thread, &ask, &ask, std::ptr::null_mut(), || false);
+            let other = GROUP_AFFINITY { Mask: first, Group: 1, Reserved: [0; 3] };
+            // SAFETY: a live thread's handle and an affinity of ours: what the host answers.
+            let host = unsafe { host_set(thread, &other, std::ptr::null_mut()) };
+            assert_eq!(asked_noted(&noted, thread, &other, &other, std::ptr::null_mut(), || true), host);
+            assert!(noted.lock().unwrap().is_empty());
+            go.send(()).unwrap();
+            worker.join().unwrap();
+        }
+
+        /// The switch's variable: on when set to anything but 0.
+        #[test]
+        fn the_variable_turns_the_switch_on_unless_0() {
+            use std::ffi::OsStr;
+            assert!(!free_from(None));
+            assert!(!free_from(Some(OsStr::new("0"))));
+            assert!(free_from(Some(OsStr::new("1"))));
+        }
+
+        /// A thread that ended with the code that also means "still running" has ended.
+        #[test]
+        fn a_thread_that_ended_with_the_still_active_code_has_ended() {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::{CreateThread, WaitForSingleObject};
+            unsafe extern "system" fn ends(_: *mut c_void) -> u32 {
+                259
+            }
+            // SAFETY: a thread of ours that returns at once.
+            let thread = unsafe { CreateThread(std::ptr::null(), 0, Some(ends), std::ptr::null(), 0, std::ptr::null_mut()) };
+            assert!(!thread.is_null());
+            // SAFETY: our thread's handle.
+            assert_eq!(unsafe { WaitForSingleObject(thread, 10_000) }, WAIT_OBJECT_0);
+            assert!(!alive(thread as usize));
+            close(thread as usize);
+        }
+
+        /// A thread is noted with a handle of ours that can place it, whatever the title's
+        /// handle may do.
+        #[test]
+        fn a_thread_noted_through_a_handle_that_cannot_place_it_is_placed() {
+            use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+            let (everywhere, first) = masks();
+            let (go, worker) = parked();
+            // SAFETY: a live thread's handle.
+            let id = unsafe { GetThreadId(worker.as_raw_handle()) };
+            // SAFETY: a thread of this process, opened to be asked about only.
+            let narrow = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id) };
+            assert!(!narrow.is_null());
+            let mut noted = Vec::new();
+            note(&mut noted, narrow, first);
+            close(narrow as usize);
+            assert_eq!((place_all(&mut noted, false, everywhere), placed(worker.as_raw_handle())), (1, first));
+            go.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(place_all(&mut noted, true, everywhere), 0);
+        }
+
+        /// Free, a request the host would refuse is still the host's to refuse.
+        #[test]
+        fn free_a_request_the_host_would_refuse_is_refused() {
+            let (everywhere, first) = masks();
+            std::thread::spawn(move || {
+                // SAFETY: this thread's pseudo handle.
+                let me = unsafe { GetCurrentThread() };
+                if everywhere != usize::MAX {
+                    assert_eq!(apply(me, &group0(!everywhere), std::ptr::null_mut(), true), 0, "processors not ours");
+                }
+                assert_eq!(apply(std::ptr::null_mut(), &group0(first), std::ptr::null_mut(), true), 0, "no thread");
+                assert_eq!(placed(me), everywhere);
+            })
+            .join()
+            .unwrap();
+        }
+
+        /// A thread that ended is dropped as another is noted, not kept until the next change.
+        #[test]
+        fn ended_threads_are_dropped_as_others_are_noted() {
+            let (everywhere, first) = masks();
+            let (go, ended) = parked();
+            let mut noted = Vec::new();
+            note(&mut noted, ended.as_raw_handle(), first);
+            go.send(()).unwrap();
+            ended.join().unwrap();
+            let (go, worker) = parked();
+            note(&mut noted, worker.as_raw_handle(), first);
+            assert_eq!(noted.len(), 1);
+            go.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(place_all(&mut noted, true, everywhere), 0);
+        }
+
+        /// With the switch unset the title's call, as it comes in, is the host's.
+        #[test]
+        fn unset_the_title_call_is_the_hosts() {
+            assert!(std::env::var_os(FREE).is_none());
+            let (everywhere, first) = masks();
+            std::thread::spawn(move || {
+                // SAFETY: this thread's pseudo handle.
+                let me = unsafe { GetCurrentThread() };
+                let mut before = group0(0);
+                assert_ne!(super::super::SetThreadGroupAffinity(me, &group0(first), &mut before), 0);
+                assert_eq!((placed(me), before.Mask), (first, everywhere));
+            })
+            .join()
+            .unwrap();
+        }
+
+        /// The title's import of the call, from the API set it names, comes here.
+        #[test]
+        fn the_title_call_is_ours() {
+            assert_eq!(
+                crate::registry::lookup("api-ms-win-core-processtopology-l1-1-0.dll", "SetThreadGroupAffinity"),
+                Some(super::super::SetThreadGroupAffinity as *const () as usize)
+            );
+        }
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +959,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +987,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            #[cfg(windows)]
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }

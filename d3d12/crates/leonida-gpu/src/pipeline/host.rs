@@ -894,6 +894,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming() => return None,
                 Err(e) => {
                     {
                     let names: Vec<_> =
@@ -960,6 +961,7 @@ impl HostPipeline {
                 library.name(&name).as_deref(),
             ) {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
@@ -1089,6 +1091,10 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
+        if super::library::naming() {
+            // Named only ([`super::library::name_only`]): the name is taken, nothing was made.
+            return None;
+        }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -1262,6 +1268,17 @@ impl HostPipeline {
             layout,
         }));
         Some(graphics)
+    }
+}
+
+impl HostPipeline {
+    /// Leonida: the library name [`HostPipeline::new`] would give this pipeline (the hash of its translated
+    /// code, root signature and state), found without asking the driver for anything but the root signature;
+    /// `None` where it would have none. After Darner's `HostPipeline::name_of` (TrustNo1/Darner, GPL-3.0).
+    pub(crate) fn name_of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<String> {
+        super::library::name_only(|| {
+            let _ = HostPipeline::new(shaders, g);
+        })
     }
 }
 

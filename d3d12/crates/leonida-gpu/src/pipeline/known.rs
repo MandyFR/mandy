@@ -306,6 +306,76 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// Leonida: what a driver's cached pipelines depend on besides what is in each of them (its name, [`names`]):
+/// the driver, and the list of static samplers in `dir` (`static-samplers.txt`), made in its order at the start
+/// so that the driver finds a pipeline with static samplers again (NVIDIA keeps their places). Not the
+/// translator: a pipeline whose translated code, root signature and state a change of the translator or of its
+/// settings left as they were keeps its name, and the driver keeps it by what is in it.
+pub fn made_for(dir: &Path) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"by content
+");
+    if let Some(host) = crate::host::host() {
+        h.update(&host.driver().to_le_bytes());
+    }
+    h.update(&std::fs::read(dir.join("static-samplers.txt")).unwrap_or_default());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Leonida: the library name of each pipeline of `which` (numbers in the file), in that order, as this process
+/// would make it ([`HostPipeline::name_of`]): the hash of its translated code, root signature and graphics state.
+/// `None` where it has no host pipeline here (a translation that fails, a stage the host lacks). Named on
+/// `threads` threads; nothing is compiled. After Darner's `known::names` (TrustNo1/Darner, GPL-3.0).
+pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>> {
+    if which.is_empty() {
+        return Vec::new();
+    }
+    let mut places = HashMap::new();
+    walk_shaders(dir, |_, hash, at, len| {
+        let _ = places.insert(hash, (at, len));
+    });
+    let wanted: HashMap<usize, usize> = which.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+    let mut entries = vec![Vec::new(); which.len()];
+    walk_pipelines(dir, |n, bytes| {
+        if let Some(&i) = wanted.get(&n) {
+            entries[i] = bytes.to_vec();
+        }
+    });
+    let threads = threads.clamp(1, which.len());
+    let (places, entries) = (&places, &entries);
+    let mut named = vec![None; which.len()];
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+                    let mut read = |hash: &[u8; 32]| {
+                        let &(at, len) = places.get(hash)?;
+                        let mut bytes = vec![0; len as usize];
+                        file.seek(SeekFrom::Start(at)).ok()?;
+                        file.read_exact(&mut bytes).ok()?;
+                        Some(bytes)
+                    };
+                    (t..entries.len())
+                        .step_by(threads)
+                        .map(|i| {
+                            let name = parse(&entries[i], &mut read)
+                                .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
+                            (i, name)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (i, name) in worker.join().unwrap_or_default() {
+                named[i] = name;
+            }
+        }
+    });
+    named
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep). The static
 /// samplers the game has listed beside the library are made at their places
