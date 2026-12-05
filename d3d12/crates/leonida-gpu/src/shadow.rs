@@ -8976,6 +8976,16 @@ mod finals_tests {
     }
 
     #[test]
+    fn a_release_of_a_whole_allocation_with_no_length_ends_a_held_range() {
+        let _turn = turn();
+        let len = 2 * PAGE;
+        let (title, copy) = held_range(len);
+        crate::watch::title_memory_freed(title, 0);
+        assert!(!crate::finals::covers(title, title + len));
+        assert!(!copy.nothing_new(title, len) || first(title) == 1);
+    }
+
+    #[test]
     fn a_window_not_idle_is_not_asked_whether_it_is_alone() {
         let len = PAGE;
         let (title, data) = (memory(len), memory(len));

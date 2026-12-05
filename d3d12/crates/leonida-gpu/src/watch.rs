@@ -4461,8 +4461,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    // What the title said it would not write again is remapped, freed or written: not final any more.
-    crate::finals::written(at, len);
+    // What the title said it would not write again is remapped, freed or written: not final any more. A length
+    // of 0 is the whole allocation at `at` (a release): found only if a final range may lie there.
+    if len != 0 {
+        crate::finals::written(at, len);
+    } else if at != 0 && crate::finals::touches(at, usize::MAX) {
+        crate::finals::written(at, allocation_end(at, at).saturating_sub(at));
+    }
     let mut alloc_end = None;
     let resolve_end = |cached: &mut Option<usize>| -> usize {
         if at == 0 {
