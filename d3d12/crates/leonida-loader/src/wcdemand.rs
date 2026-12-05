@@ -254,7 +254,13 @@ fn reap() {
             }
         };
         let Some((at, len)) = due else { return };
-        let span = release_span(&live(), at, len).and_then(|(from, to)| trim_edges(from, to));
+        // What a later free still waits to give back covers its pages as a live allocation does: an
+        // allocation taken and freed again inside the delay has its own.
+        let mut held = live().clone();
+        for &(_, a, n) in PENDING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            held.entry(a).or_insert(n);
+        }
+        let span = release_span(&held, at, len).and_then(|(from, to)| trim_edges(from, to));
         if let Some((from, to)) = span {
             // SAFETY: whole pages of the heap's reservation that no live allocation reaches; `PAGES` is held,
             // so no allocation is committing meanwhile.
