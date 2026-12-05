@@ -4339,9 +4339,17 @@ impl Drop for FreedGathered {
             if f.0 == 0 { std::mem::take(&mut f.1) } else { Vec::new() }
         });
         if !freed.is_empty() {
+            #[cfg(test)]
+            HANDED.with(|h| h.borrow_mut().push(freed.clone()));
             crate::hwrt::title_memory_freed_many(&freed);
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread handed to the ray tracing's tables, a walk at a time.
+    static HANDED: std::cell::RefCell<Vec<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4355,6 +4363,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     // end, with the rest of its ranges.
     #[cfg(windows)]
     if len != 0 && !freed_later(at, len) {
+        #[cfg(test)]
+        HANDED.with(|h| h.borrow_mut().push(vec![(at as u64, len as u64)]));
         crate::hwrt::title_memory_freed(at, len);
     }
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -5373,6 +5383,41 @@ mod tests {
         }
         assert_eq!(FREED.with(|f| f.borrow().clone()), (0, Vec::new()), "the outermost took them");
         assert!(!freed_later(0x1000, 0x1000));
+    }
+
+    /// N views unmapped in a page-mapping copy reach the ray tracing's tables
+    /// in one walk that covers them all (`LEONIDA_HWRT_FREED_GATHERED`, on
+    /// unless `0`); outside one, a walk each, as before.
+    #[test]
+    fn unmapped_views_of_a_copy_leave_the_rt_tables_in_one_walk() {
+        const N: usize = 5;
+        let p = placeholder(N);
+        let each: Vec<(u64, u64)> = (0..N).map(|i| ((p + i * BLOCK) as u64, BLOCK as u64)).collect();
+        let handed = || HANDED.with(|h| std::mem::take(&mut *h.borrow_mut()));
+        handed();
+        title_memory_freed_gathered(|| {
+            for &(at, len) in &each {
+                title_memory_unmapping(at as usize, len as usize);
+            }
+            if crate::hwrt::freed_gathered() {
+                assert!(HANDED.with(|h| h.borrow().is_empty()), "nothing walked before the copy's end");
+            }
+        });
+        if crate::hwrt::freed_gathered() {
+            assert_eq!(handed(), vec![each.clone()], "one walk, every range");
+        } else {
+            assert_eq!(handed(), each.iter().map(|&r| vec![r]).collect::<Vec<_>>(), "switched off: a walk each");
+        }
+        for &(at, len) in &each {
+            title_memory_unmapping(at as usize, len as usize);
+        }
+        assert_eq!(handed(), each.iter().map(|&r| vec![r]).collect::<Vec<_>>(), "outside a copy: a walk each");
+        // SAFETY: our placeholders, nothing mapped in them.
+        unsafe {
+            for block in 0..N {
+                VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
+            }
+        }
     }
 
     /// Memory the title frees leaves no note of its blocks, whether it names

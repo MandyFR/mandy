@@ -37,3 +37,10 @@ LEONIDA_TITLE_AFFINITY_FREE=1
 # out-of-game D3D12 test on an RTX 3090: correct pixels 0 -> 1024 of 1024; not measured in game yet.
 # LEONIDA_DSTORAGE_ALIAS_REFRESH=0 turns it off.
 LEONIDA_DSTORAGE_ALIAS_REFRESH=1
+
+# RT tables once per scatter mapping (2026-12-05, after Darner #334): with hardware ray tracing, the pages one
+# XMemMapPhysicalPagesScatter call unmaps leave the RT tables in one walk at the end of the call, not one walk a page
+# (Darner, RTX 5090, driving: 400-7,000-page calls took 20-114 ms on the title's thread, 97 % of it in those walks).
+# Not measured here yet. Also needs LEONIDA_HWRT_FREED_GATHERED (on by default). LEONIDA_HWRT_FREED_GATHERED_SCATTER=0
+# turns it off.
+LEONIDA_HWRT_FREED_GATHERED_SCATTER=1
