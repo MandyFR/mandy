@@ -2256,8 +2256,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            if crate::card_budget::enabled() {
+                // One target for every bound (`crate::card_budget`); the cap and the limit above still win.
+                let room = crate::card_budget::room(crate::card_budget::budget(budget), used);
+                if !room {
+                    crate::card_budget::add(crate::card_budget::REFUSED, 1);
+                }
+                room
+            } else {
+                used < budget / 100 * room_percent()
+            }
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2727,7 +2738,13 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            // `LEONIDA_CARD_BUDGET=1`: the target rule instead of 88 / 85 / 95 percent
+            // (`crate::card_budget`); the explicit limits below still tighten it.
+            if crate::card_budget::enabled() {
+                crate::card_budget::keep(crate::card_budget::budget(budget), used)
+            } else {
+                crate::host::vram_keep(budget, used)
+            }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2837,6 +2854,17 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if crate::card_budget::enabled() {
+        crate::card_budget::add(crate::card_budget::LET_GO, went);
+        crate::card_budget::add(crate::card_budget::LET_GO_BYTES, bytes);
+        if let Some([_, used, ..]) = memory {
+            let kept = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            crate::card_budget::look(memory, used, crate::pool::texture_room(), crate::shadow::card_side_bytes(), kept);
+        }
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(

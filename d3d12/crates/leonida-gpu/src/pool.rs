@@ -79,6 +79,10 @@ pub(crate) mod small;
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
+        // `LEONIDA_CARD_BUDGET=1`: the target instead of 85 percent.
+        Some([budget, used, ..]) if keep && crate::card_budget::enabled() => {
+            if crate::card_budget::spares_kept(crate::card_budget::budget(budget), used) { SPARE_KEPT } else { SPARE }
+        }
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
@@ -471,6 +475,20 @@ fn timed<B>(mut make: impl FnMut() -> Option<B>) -> impl FnMut() -> Option<B> {
     }
 }
 
+/// Whether a block made ahead is refused: the card budget is on and the use with one more block is over
+/// its target (`crate::card_budget::may_grow`). Counted.
+fn refuse_ahead() -> bool {
+    if !crate::card_budget::enabled() {
+        return false;
+    }
+    let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) else { return false };
+    let refuse = !crate::card_budget::may_grow(crate::card_budget::budget(budget), used, BLOCK);
+    if refuse {
+        crate::card_budget::add(crate::card_budget::BLOCKS_REFUSED, 1);
+    }
+    refuse
+}
+
 /// Whether a new block is made with its pool's lock released
 /// (`LEONIDA_POOL_GROW_UNLOCKED`, on; `0`: under it, as before). Making one is
 /// `CreateHeap` or a 64 MiB upload buffer, `MakeResident` and the wait for its
@@ -501,6 +519,18 @@ fn take_unlocked<B: Clone>(
         blocks.store(guard.blocks(), Ordering::Relaxed);
         match taken {
             Taken::Piece(piece, memory, again, ahead) => {
+                // A block made on speculation is not made past the card budget's target
+                // (`LEONIDA_CARD_BUDGET=1`); one a texture waits for is (`NeedBlock`).
+                // `LEONIDA_CARD_BUDGET=1`: the card's figures are read with the lock released (the query is a
+                // system call). Off, the lock is not let go: the path is as it was.
+                let ahead = if ahead && crate::card_budget::enabled() {
+                    drop(guard);
+                    let refused = refuse_ahead();
+                    guard = lock(pool);
+                    !refused
+                } else {
+                    ahead
+                };
                 if ahead {
                     guard.growing += 1;
                     drop(guard);

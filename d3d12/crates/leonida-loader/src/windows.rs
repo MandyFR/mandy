@@ -125,6 +125,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if detail {
         tracing::info!(levels = crate::texture_detail::current(), "texture detail ({})", crate::texture_detail::TEXTURE_DETAIL_ENV);
     }
+    // Leonida: the write-combined heap committed as the title allocates from it (`LEONIDA_WC_ON_DEMAND=1`, after
+    // CNF-Larp): two detours of the title's allocator class, placed only for the 1.0.2.1 hash and the entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if unsafe { crate::wcdemand::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("write-combined heap on demand ({})", crate::wcdemand::WC_ON_DEMAND_ENV);
+    }
     // Leonida: the game patches after VI-Patch (`vipatch.rs`, docs/vi_patch.md), for the title's executable
     // only (its DLLs come here too): 60 frames a second always, the others by their switches.
     if !loaded.info.is_dll() {
