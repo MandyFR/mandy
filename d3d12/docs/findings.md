@@ -1445,6 +1445,15 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   such cells, all in the turn back, where the camera swings into the player and the title fades him out over a few
   frames (his head half seen through) and branches and window frames move against the far view. The older
   `framescan.py` flags every dark thing the camera moves across a cell (the "black floor" above).
+- **The frame-generation limit's shown count is debounced (2026-12-05, #3260).** With
+  `LEONIDA_FG_LIMIT_FPS=auto` and DLSS-G 2x, Reflex is given `rendered_us / shown`; a poll that says generation
+  is not working while DLSS-G still shows two frames makes that `rendered_us / 1`, so the 100 ms floor is per shown
+  frame: each shown frame is held for 100 ms and a rendered frame for 200 ms, 5.0 rendered fps (the title's rate),
+  while the screen shows 10/s. In a 302.7 s game pass the log held `shown` at 2 through a 2 -> 1 flap and the title
+  sat at 5.0 rendered fps (MEASURED). The fix proposed for this (#3260; #3458, not in this tree) adopts a fall only
+  after two polls in a row agree and adopts a rise at once, so one bogus poll cannot pin the limit; the first form
+  waited for the second poll on a rise too and left the limit under the rate. This is not a general limiter bug: only
+  the shown-count input was wrong.
 
 ### Where the card's time is not (2026-11-30)
 
@@ -1991,3 +2000,53 @@ refusal whatever the sizes.
 - **In-game test to do** (not run): Series S, DLSS performance, FG 2x, on an RTX 50 card if possible, 300 s in the
   world with no device loss. The log must show whether the fallback serves: "upscale context: a stand-in context" or "upscale
   jitter: the phase count is made here" means it did (and the cause); neither means the crash comes from elsewhere.
+
+## What the process's memory is made of (2026-12-05, #3261/#3460)
+
+- **The title's page-pool sections are a large part of commit, and the range comes back late.** The physical pages
+  behind the title's `xmem` sections are a large part of the process's commit. `XMemFreePhysicalPages` drops the slice
+  but does not decommit the range; the section closes when its last page and views are gone, often late but not
+  necessarily at the end of the run.
+- **Host copies are charged to commit, but their release rule is the card's room.** Host copies of textures are charged
+  to commit like any process memory, but the rule that held the host textures in the `LEONIDA_COMMIT_FLOOR` row above
+  is the card's room (`let_go_idle`), not commit; `LEONIDA_COMMIT_FLOOR` is the only trim of them that looks at commit
+  and is off by default. That row has its measurement.
+- **The reserves are not the same memory.** In the calm band the texture reserve is 64 empty 64 MiB blocks, 4 GiB, in
+  card memory (`D3D12_HEAP_TYPE_DEFAULT`; the pool's constants, no run); the staging reserve is 8 blocks in the PC's
+  memory. A commit-aware trim can give back the staging blocks and what reclaim finds, not the texture blocks.
+- **The block size is not the saving.** At equal fill, 64 MiB and 8 MiB blocks wasted the same fraction of their bytes,
+  so a smaller block does not cut the waste inside a block; what changes is the count-based reserve: `SPARE_KEPT`
+  blocks and `ahead` blocks become smaller in bytes (INFERRED from the pool's arithmetic; no run). Before the size
+  changes, `ahead` should be given a byte budget so the prefetch does not shrink to an eighth; the 64 -> 8 MiB cutoff
+  (pieces over half a block are not pooled) is the risky part.
+- **The shader bytes are mostly host code.** A run held 458 MiB in shader containers and translations together, 270 MiB
+  of that translated DXIL (MEASURED). `LEONIDA_SHADER_MAP` (#3460; not in this tree) moves the DXIL to a temp-file
+  arena when it lands, off by default; the container stays in memory (phase 1); only the pages the run reads need stay
+  in memory, and Windows can drop the rest.
+
+## What the thin lists' time is (2026-12-05, #3180)
+
+A sampled capture put the `LEONIDA_THIN` share at about 64 % of the list threads' sampled time (MEASURED); that is a
+share of those threads' work, not of the frame (the frame-rate row above has the list threads at 25 to 35 % of the
+process's CPU). Most of that share is geometry and short command chains (MEASURED from the same samples); it is not one
+translation cost that a shorter lowering removes.
+
+The audit read the native mesh reservation from the emitted layout: the declared 128 x 128 mesh maxima set the slot
+D3D12 reserves, even where a group asks for one meshlet's worth (from the emitted layout; no run). `LEONIDA_MESH_COUNTS=1`
+bounds the writes but does not change the reservation, and its cost on the card is the measurement above ("Mesh programs
+on 32-lane waves, and their own output counts"). There is no indexed-VS path here: the audit (#3468, not in this tree)
+added only the predicate for one (`indexed_vs_eligible`: at most 128 threads and 128 vertices/primitives, no
+per-primitive outputs, no group-shared memory or barrier, no unordered-access writes, and no cross-lane read beyond the
+first lane's allocation request). The predicate is a pure function with tests; no path was built or run.
+
+The 2-5x gain quoted by another runtime's translator (the source named in #3180) is NOT MEASURED here; with no path in
+this tree there is nothing to measure.
+
+## Masked twins: a wait budget of their own (2026-12-05, #3105/#3200/#3464)
+
+A draw under a sample mask needs a masked twin of its pipeline. In the measured state, when the twin was first met
+inside a list call, the call compiled it there; list calls stalled 300 to 800 ms in the captures (MEASURED, #3105). The
+worker move (#3200) and the 50 ms masked budget (#3464) are not in this tree: together they would queue the twin on a
+pipeline worker and cap its wait at about 50 ms (`LEONIDA_MASKED_WAIT_MS`, 0: no wait) instead of the general
+`LEONIDA_PIPELINE_WAIT_MS`, charged to the frame's waits, with the unmasked pipeline used on timeout while the worker
+builds. The pipeline tests cover the cap, the sharing and the fallback (not yet in a game run).
