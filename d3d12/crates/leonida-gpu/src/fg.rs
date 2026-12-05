@@ -111,7 +111,7 @@ fn limit_us_for(fps: f64) -> u32 {
 
 #[cfg(test)]
 mod limit_tests {
-    use super::limit_us_for;
+    use super::{limit_us_for, uses_adaptive_limit};
 
     #[test]
     fn a_frame_limit_is_microseconds_per_rendered_frame() {
@@ -121,6 +121,20 @@ mod limit_tests {
         assert_eq!(limit_us_for(15.0), 66_667);
         assert_eq!(limit_us_for(14.0), 71_429);
         assert_eq!(limit_us_for(0.5), 1_000_000);
+    }
+
+    #[test]
+    fn unset_and_auto_frame_limits_follow_the_render_rate() {
+        for value in [None, Some(""), Some(" \t "), Some("auto"), Some(" AuTo ")] {
+            assert!(uses_adaptive_limit(value), "expected an adaptive limit for {value:?}");
+        }
+    }
+
+    #[test]
+    fn numeric_frame_limits_leave_the_adaptive_limit_off() {
+        for value in ["0", "28"] {
+            assert!(!uses_adaptive_limit(Some(value)), "expected an explicit limit setting for {value:?}");
+        }
     }
 }
 
@@ -132,9 +146,13 @@ mod limit_tests {
 /// card made without generation.
 fn limit_follows() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LEONIDA_FG_LIMIT_FPS") {
-        Ok(v) => v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto"),
-        Err(_) => true,
+    *ON.get_or_init(|| uses_adaptive_limit(std::env::var("LEONIDA_FG_LIMIT_FPS").ok().as_deref()))
+}
+
+fn uses_adaptive_limit(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        let value = value.trim();
+        value.is_empty() || value.eq_ignore_ascii_case("auto")
     })
 }
 
