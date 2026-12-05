@@ -22,7 +22,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
-| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +43 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
+| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +44 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +5 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
@@ -705,6 +705,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PS_GLYPHS` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` +1 | ...he archive) \| \| \| PlayStation \| `ps_prompt_glyphs.gfx`, or `LEONIDA_PS_GLYPHS` \| `tools/ps_prompt_glyphs.py` \| \| keyboard and mouse \| `pc_prompt_glyphs.gfx`, or `LEONIDA_PC_GLYPHS` \| `tools/pc_prompt_glyphs.py` \| \| PlayS... |
 | `LEONIDA_PS_LIVE_GLYPHS` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` | ...oard, following a switch \| `ps_live_prompt_glyphs.gfx`, or `LEONIDA_PS_LIVE_GLYPHS` \| `tools/live_prompt_glyphs.py` \| How the swap finds the stream without the archive's table of contents (encrypted, and not used by this... |
 | `LEONIDA_RELAUNCHED_FROM` | see the code |  |  |  | `leonida-hle/modules/lifecycle.rs` |  |
+| `LEONIDA_REMAP_SKIP_SAME` | see the code | yes |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_REMAP_SKIP_SAME=1`: a call of [`XMemMapPhysicalPages`] that maps what is mapped already (every page, same address) unmaps and maps nothing; off unless set (`LEONIDA_AB` can name it). |
 | `LEONIDA_SECTION_WINDOW` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_SECTION_WINDOW=0`: a view for each write, as before. |
 | `LEONIDA_STREAM_NOTICE` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_STREAM_NOTICE=0`: not told; what is then done is `LEONIDA_PAGE_WRITES`' to say (`leonida_gpu::title_memory_written`). |
 | `LEONIDA_STREAM_PRIORITY` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | Called where that thread maps and submits: lifts a thread that is below normal to above it (`LEONIDA_STREAM_PRIORITY=0`: left as the title set it). |
