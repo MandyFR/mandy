@@ -14765,6 +14765,9 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // Leonida (`LEONIDA_FG_HUDLESS_PLANES=1`): the scene alone, composed as under the interface, for frame
+            // generation's picture without the interface (`crate::fg::planes_hudless`).
+            let mut scene_alone: Option<ID3D12Resource> = None;
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -14796,6 +14799,11 @@ impl Host {
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
                         return self.present_planes(texture, state_u32, None, frame);
+                    }
+                    // Only where the picture fills the back buffer: Streamline ignores a picture without the
+                    // interface of another size than the back buffer.
+                    if whole && crate::fg::hudless_planes_wanted() {
+                        scene_alone = composer.record_scene_only(self, compose_slot, list, [width, height]);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -14987,7 +14995,8 @@ impl Host {
             crate::ab::shown();
             // Leonida: with bars, frame generation is told where in the buffer the picture is.
             crate::fg::picture_box((!whole).then_some([placed.left, placed.top, width, height]));
-            // (With one plane, the texture whose copy without the interface is tagged.)
+            // (With one plane, the texture whose copy without the interface is tagged; with two, the scene alone.)
+            crate::fg::planes_hudless(scene_alone.map(|t| (t, [width, height])));
             crate::fg::present_start(frame, (!composed).then_some(texture));
             if p.presents_tearing {
                 // ([`tearing`]: shown at once; a refused one ends that for the run.)
