@@ -46,6 +46,8 @@ pub mod prepare;
 pub(crate) mod publish;
 // Leonida: the Series S profile's output at 1440p or 4K with DLSS (`LEONIDA_SERIES_S_OUTPUT`), after Darner.
 pub mod series_s_output;
+// Leonida: the Series X output at 1440 lines in another shape (`LEONIDA_OUTPUT_ASPECT`), after Darner #143.
+pub mod output_aspect;
 pub mod resolve;
 #[cfg(all(windows, any(feature = "diagnostics", test)))]
 mod profile;

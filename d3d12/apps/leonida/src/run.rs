@@ -56,6 +56,46 @@ fn series_s_output(console: Console) {
     }
 }
 
+/// Leonida: `LEONIDA_OUTPUT_ASPECT=16:9|16:10|21:9|32:9|4:3` (`leonida_loader::output_aspect`): on the Series X
+/// profile, the output at 1440 lines in that shape, which the loader writes into the title; refused on Series S. After
+/// Darner (TrustNo1/Darner, GPL-3.0-or-later) #143.
+#[cfg(windows)]
+fn output_aspect(console: Console) {
+    use leonida_loader::output_aspect::{ENV, Plan, ask, plan, scene};
+    match plan(std::env::var(ENV).ok().as_deref(), matches!(console, Console::SeriesS)) {
+        Plan::Off => {}
+        Plan::Refused(why) => println!("display        {why}"),
+        Plan::On(output) => {
+            let (w, h) = scene(output);
+            // The loader logs what wins over what (the older output switches, a render scale asked for).
+            println!(
+                "display        Series X output {}x{} from a {w}x{h} scene unless a render scale is asked for ({ENV}, \
+                 experimental; it wins over the older LEONIDA_OUTPUT switches)",
+                output.0, output.1
+            );
+            ask(output);
+        }
+    }
+}
+
+/// Leonida: with `LEONIDA_OUTPUT_ASPECT` written into the title, an output the title does not list (any shape but
+/// 16:9) is the display mode the console reports (`DISPLAY_MODE_ENV`, read when the title first asks), so its
+/// window, UI targets and upscaler are the output's size (Darner #143's `display_mode`). Before the title runs.
+#[cfg(windows)]
+fn output_aspect_display_mode() {
+    use leonida_loader::output_aspect::{DISPLAY_MODE_ENV, applied, display_mode};
+    let Some((w, h)) = applied().and_then(display_mode) else {
+        return;
+    };
+    let mode = format!("{w}x{h}");
+    if let Some(was) = std::env::var(DISPLAY_MODE_ENV).ok().filter(|v| !v.trim().eq_ignore_ascii_case(&mode)) {
+        println!("display        {DISPLAY_MODE_ENV}={was} left out: the output aspect reports its output");
+    }
+    // SAFETY: the title's code has not run yet, and nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var(DISPLAY_MODE_ENV, &mode) };
+    println!("display        mode {mode} listed for the title in place of 3840x2160 and reported as the display mode");
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -99,7 +139,11 @@ pub fn run(
     // Leonida: the Series S profile's output at 1440p or 4K (`LEONIDA_SERIES_S_OUTPUT`, after Darner), decided here
     // where the console and the DLSS build are known, before the loader patches the image. Refused without DLSS.
     series_s_output(console);
+    // Leonida: the Series X output's shape (`LEONIDA_OUTPUT_ASPECT`, after Darner #143), decided the same way; the
+    // display mode follows it once the loader has written it.
+    output_aspect(console);
     let image = leonida_loader::load(&prepared, &images)?;
+    output_aspect_display_mode();
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
