@@ -14597,6 +14597,8 @@ impl Host {
             settle_now(WHY_SYNC);
             // Leonida: FSR 3 frame generation's context goes with the buffers (made again at the next upscale).
             crate::fsr::resizing();
+            // Leonida: with `LEONIDA_FG_RESIZE_OFF=1` DLSS-G is switched off first (on again at the next present).
+            crate::fg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
