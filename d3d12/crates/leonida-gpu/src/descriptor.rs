@@ -515,6 +515,8 @@ pub(crate) fn sync_heaps() {
                 // SAFETY: the parts are ranges of the heap apart from one
                 // another, and only records that lie whole in one are its.
                 unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                // A record the title wrote as bytes moves its slot's counter too (`crate::tablewrites`).
+                crate::tablewrites::synced(start, step, &changed);
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {

@@ -50,8 +50,11 @@ impl Counters {
 
     /// What the writes into `[at, at + len)` so far make: another number once any of them reached a slot of it
     /// (or of a slot sharing its counter).
+    ///
+    /// The address is in the stamp: two tables of one heap and one size that were each written once, in different
+    /// places, stamp differently (as a key with `content_tables`, which has no address of its own, must).
     pub(crate) fn stamp(&self, at: u64, len: u64) -> u64 {
-        let mut h = self.all.load(Ordering::Acquire).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut h = mix(self.all.load(Ordering::Acquire), at);
         if len == 0 {
             return h;
         }
@@ -101,6 +104,20 @@ pub(crate) fn check() -> bool {
 pub(crate) fn written(at: u64, len: u64) {
     if on() {
         COUNTERS.written(at, len);
+    }
+}
+
+/// `sync_heaps` found these records (slot numbers of the heap that starts at `start`, `step` bytes each) changed
+/// in the title's memory with no descriptor call: their counters move.
+pub(crate) fn synced(start: u64, step: u64, changed: &[u32]) {
+    if on() {
+        synced_into(&COUNTERS, start, step, changed);
+    }
+}
+
+fn synced_into(counters: &Counters, start: u64, step: u64, changed: &[u32]) {
+    for &index in changed {
+        counters.written(start + u64::from(index) * step, step);
     }
 }
 
@@ -219,6 +236,36 @@ mod tests {
         assert_eq!(c.stamp(base, 32 * 16), before);
         c.written(base + 32 * 15, 32);
         assert_ne!(c.stamp(base, 32 * 16), before);
+    }
+
+    /// Two tables of one heap and one size, each written once in a place of its own, do not share a stamp.
+    #[test]
+    fn two_tables_of_one_heap_and_size_stamp_apart() {
+        let c = counters();
+        let base = 0x7000_0000_0000u64;
+        c.written(base, 32);
+        c.written(base + 32 * 64, 32);
+        let (a, b) = (c.stamp(base, 32 * 16), c.stamp(base + 32 * 64, 32 * 16));
+        assert_ne!(a, b);
+        // Not written at all, they differ too.
+        let c = counters();
+        assert_ne!(c.stamp(base, 32 * 16), c.stamp(base + 32 * 64, 32 * 16));
+    }
+
+    /// A record changed as bytes and found by the sync moves the stamp of the tables over it, and only those.
+    #[test]
+    fn a_record_found_by_the_sync_moves_the_stamp() {
+        let c = counters();
+        let start = 0x7000_0000_0000u64;
+        let (over, beside) = (c.stamp(start, 32 * 16), c.stamp(start + 32 * 32, 32 * 16));
+        super::synced_into(&c, start, 32, &[5, 6]);
+        assert_ne!(c.stamp(start, 32 * 16), over);
+        assert_eq!(c.stamp(start + 32 * 32, 32 * 16), beside);
+        // Records either side of a counter's range move both.
+        let (a, b) = (c.stamp(start + 32 * 64, 32 * 16), c.stamp(start + 32 * 80, 32 * 16));
+        super::synced_into(&c, start, 32, &[79, 80]);
+        assert_ne!(c.stamp(start + 32 * 64, 32 * 16), a);
+        assert_ne!(c.stamp(start + 32 * 80, 32 * 16), b);
     }
 
     /// A write longer than the counters go through moves every stamp.
