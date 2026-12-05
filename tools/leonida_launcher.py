@@ -843,6 +843,25 @@ def dred_next_play(settings: dict, menu: dict) -> tuple[str, str]:
     return "faults", "default"
 
 
+def runtime_build(settings: dict, menu: dict, diagnostic: bool = False) -> tuple[str, list[str]]:
+    """The build of leonida.exe a PLAY runs and why: (RUNTIME_RELEASE, []) for a normal start, (RUNTIME_DIAG, reasons)
+    when it needs the `diagnostics` feature, which only the diag build has. The reasons: "diagnostic" (Run in
+    diagnostic mode), "dred" (crash tracing beyond `faults`: Settings' Diagnostic mode, the advanced options or the F1
+    menu's Crash breadcrumbs, dred_next_play) and "capture" (-Capture: F9 captures). Each of them shows Diagnostic
+    mode (refresh_dred), so no setting stops working in the release build without the player seeing why.
+    Read nowhere else in the release build, and left on it (shown, not switched): -Log writes INFO lines only, the
+    F1 menu's saved Stats panel (LEONIDA_PANEL) is not shown at start (F1 still turns it on), F4's screenshots and
+    recording say they are not in this build, and a device lost leaves no fault address (DRED=faults)."""
+    reasons = []
+    if diagnostic:
+        reasons.append("diagnostic")
+    if dred_is_heavy(dred_next_play(settings, menu)[0]):
+        reasons.append("dred")
+    if settings.get("capture"):
+        reasons.append("capture")
+    return (RUNTIME_DIAG if reasons else RUNTIME_RELEASE), reasons
+
+
 # ---------------------------------------------------------------- the Controls page (LEONIDA_KBM_BINDS)
 
 # The runtime's own words for LEONIDA_KBM_BINDS (d3d12/crates/leonida-hle/src/modules/gameinput/kbm.rs: key_named,
@@ -1415,9 +1434,20 @@ def menu_value(name: str, value: str) -> str:
     return MENU_NAMED_VALUES.get(value, value)
 
 
-def menu_lines(values: dict) -> list[str]:
-    """Each saved setting as "label: value"."""
-    return [t("{name}: {value}", name=menu_label(k), value=menu_value(k, v)) for k, v in values.items()]
+# What a saved F1 setting does not do on the release build PLAY runs (runtime_build), said beside its value: the
+# runtime reads it with the diagnostics feature only (host/hud.rs PANEL_AVAILABLE for LEONIDA_PANEL at start).
+MENU_RELEASE_NOTES = {("LEONIDA_PANEL", "1"): "not at start in the normal build: F1 turns it on in the game"}
+
+
+def menu_lines(values: dict, build: str | None = None) -> list[str]:
+    """Each saved setting as "label: value"; with `build` RUNTIME_RELEASE, what the release build leaves out of it
+    (MENU_RELEASE_NOTES) after the value."""
+    lines = []
+    for k, v in values.items():
+        line = t("{name}: {value}", name=menu_label(k), value=menu_value(k, v))
+        note = MENU_RELEASE_NOTES.get((k, v)) if build == RUNTIME_RELEASE else None
+        lines.append(line + " (" + t(note) + ")" if note else line)
+    return lines
 
 
 def menu_note(option: str, values: dict, settings: dict | None = None) -> str:
@@ -1797,9 +1827,11 @@ def ps_quote(text: str) -> str:
 
 
 def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chosen: list[str] | None = None,
-                 extra: dict | None = None, mask: list[str] | None = None, channel: str | None = None) -> list[str]:
+                 extra: dict | None = None, mask: list[str] | None = None, channel: str | None = None,
+                 build: str | None = None) -> list[str]:
     """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
-    count as typed for the F1 menu (-Chosen; `none` for none); `mask` (card_mask) is -CardMask. With variables to pass
+    count as typed for the F1 menu (-Chosen; `none` for none); `mask` (card_mask) is -CardMask; `build`
+    (runtime_build: RUNTIME_RELEASE or RUNTIME_DIAG) is -Build, the script's own diag without it. With variables to pass
     (extra_variables), the script is started with -Command, since -More takes a hashtable that -File cannot hand
     over. On Linux the variables go into play-linux.sh's environment (`env NAME=value ...`), which the runtime
     inherits: the Controls page's binds and the advanced options, as on Windows (review of #3272)."""
@@ -1818,6 +1850,8 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chos
             args += ["-Chosen", ",".join(chosen) or "none"]
         if mask:
             args += ["-CardMask", ",".join(mask)]
+        if build:
+            args += ["-Build", build]
         args += switch_args(settings)
         more = {**beta_saves_variable(settings, "beta" if beta else "main"), **extra_variables(settings, extra)}
         if not more:
@@ -1846,9 +1880,9 @@ def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[s
     if name == "get_fidelityfx":   # the script itself: Get-AMD-FidelityFX.cmd only adds a pause for a double-click
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                 os.path.join(runtime, "scripts", "get-amd-fidelityfx.ps1")]
-    if name == "build":
+    if name == "build":   # the release build PLAY runs; Diagnostic mode's diag one is built at its first start
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                os.path.join(runtime, "scripts", "build-nvidia.ps1")]
+                os.path.join(runtime, "scripts", "build-nvidia.ps1"), "-Build", RUNTIME_RELEASE]
     raise ValueError(f"unknown tool {name}")
 
 
@@ -2966,8 +3000,11 @@ def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO
 
 
 def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS, cargo=None) -> int:
-    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so). Without cargo
-    nothing is built: the next PLAY offers the build tools (with_build_tools) and the start script builds it."""
+    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so). Only its release
+    build, the one PLAY runs (tool_command "build"): Diagnostic mode's diag build is made again at its next start
+    (play-d3d12.ps1: a diag build older than the release one), and a release build still missing is made at the next
+    PLAY (play-d3d12.ps1, which runs a diag build already here when it cannot). Without cargo nothing is built: the
+    next PLAY offers the build tools (with_build_tools) and the start script builds it."""
     if not changed:
         print("Updated. The runtime did not change: no rebuild needed.", flush=True)
         return 0
@@ -2978,7 +3015,7 @@ def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WIN
         print("Updated. d3d12/ changed, and there is no cargo here to rebuild the runtime: PLAY offers the build "
               "tools (Rust and the C++ Build Tools), then builds it.", flush=True)
         return 0
-    print("Updated. d3d12/ changed: rebuilding the runtime (a few minutes) ...", flush=True)
+    print("Updated. d3d12/ changed: rebuilding the runtime's release build (a few minutes) ...", flush=True)
     if build is None:
         build = lambda: subprocess.call(tool_command("build", repo))
     return build()
@@ -3023,8 +3060,8 @@ def nv_profile_answer(repo: str, flag: str, run=subprocess.run) -> int | None:
     """What `leonida nv-profile <flag>` (`--cache` or `--check`) answers with its exit code: NV_PROFILE_SET (0),
     NV_PROFILE_NOT_SET (1) or NV_PROFILE_NO_NVIDIA (2); None without a runtime built here, on a runtime too old to
     know the command, or when it could not be asked. Reads the driver's settings only (no rights needed)."""
-    exe = os.path.join(repo, "d3d12", "target", "diag", "leonida.exe")
-    if not WINDOWS or not os.path.isfile(exe):
+    exe = built_runtime(repo)   # either build answers: the driver's settings are the same for both
+    if not WINDOWS or exe is None:
         return None
     try:
         done = run([exe, "nv-profile", flag], capture_output=True, text=True, timeout=10,
@@ -3058,9 +3095,26 @@ def fsr4_card(name: str) -> bool:
     return any(re.fullmatch(r"80[0-9]{2}S", w) or re.fullmatch(r"[678][0-9]{2}M", w) for w in words)
 
 
+# The two builds of leonida.exe (d3d12/Cargo.toml's profiles, build-nvidia.ps1 -Build): PLAY runs the release one,
+# built without the `diagnostics` feature; Diagnostic mode runs the diag one, with it (runtime_build).
+RUNTIME_RELEASE, RUNTIME_DIAG = "release", "diag"
+RUNTIME_BUILDS = (RUNTIME_RELEASE, RUNTIME_DIAG)
+
+
+def runtime_exe(repo: str, build: str) -> str:
+    """leonida.exe of `build` (RUNTIME_RELEASE or RUNTIME_DIAG): d3d12/target/<build>/leonida.exe."""
+    return os.path.join(repo, "d3d12", "target", build, "leonida.exe")
+
+
+def built_runtime(repo: str = REPO) -> str | None:
+    """The first leonida.exe built here, release before diag; None without either."""
+    return next((exe for exe in (runtime_exe(repo, b) for b in RUNTIME_BUILDS) if os.path.isfile(exe)), None)
+
+
 def runtime_built(repo: str = REPO) -> bool:
-    """Whether a runtime is built here (target/diag/leonida.exe, where play-d3d12.ps1 and play-nvidia.ps1 take it)."""
-    return os.path.isfile(os.path.join(repo, "d3d12", "target", "diag", "leonida.exe"))
+    """Whether a runtime is built here, either build (play-d3d12.ps1 builds the one a start wants when it is missing,
+    and runs a diag one already here when the release one cannot be made)."""
+    return built_runtime(repo) is not None
 
 
 # Git, Rust and the C++ Build Tools are required: what the banner, PLAY and Update Mandy say while one is missing.
@@ -3480,8 +3534,10 @@ def captures_dir() -> str:
 
 
 def screenshot_dirs(repo: str = REPO) -> list[str]:
-    """Where the runtime saves pictures: the F4 menu's screenshots (next to the exe) and F9 captures."""
-    return [os.path.join(repo, "d3d12", "target", "diag", "screenshots"), captures_dir()]
+    """Where the runtime saves pictures: the F4 menu's screenshots (next to the exe: the diag build's, the only one
+    that takes them, then the release one's) and F9 captures."""
+    return [os.path.join(repo, "d3d12", "target", b, "screenshots") for b in (RUNTIME_DIAG, RUNTIME_RELEASE)] + [
+        captures_dir()]
 
 
 # ---------------------------------------------------------------- languages
@@ -4761,8 +4817,16 @@ def d3d12_action(choice: str) -> tuple[str, str]:
 
 
 def d3d12_folder(repo: str) -> str:
-    """The D3D12 folder beside the copy's leonida.exe (target\\diag, the build play-nvidia.ps1 runs)."""
-    return os.path.join(repo, "d3d12", "target", "diag", "D3D12")
+    """The copy's D3D12 folder: the one beside the diag build's leonida.exe (target\\diag\\D3D12), where get-d3d12.ps1
+    puts the runtime. play-nvidia.ps1 copies it beside the release build at a start of that one (d3d12_folders)."""
+    return os.path.join(repo, "d3d12", "target", RUNTIME_DIAG, "D3D12")
+
+
+def d3d12_folders(repo: str) -> list[str]:
+    """The D3D12 folder of every build, the copy's own (d3d12_folder) first: "Windows (built in)" removes them all, so
+    the release build does not keep a copy the player turned off."""
+    return [d3d12_folder(repo)] + [os.path.join(repo, "d3d12", "target", b, "D3D12") for b in RUNTIME_BUILDS
+                                   if b != RUNTIME_DIAG]
 
 
 def d3d12_command(repo: str, version: str) -> list[str]:
@@ -6615,6 +6679,7 @@ def run_gui() -> int:
             self.kind = ""          # what runs: "game", "update" or "tool"
             self.what = ""          # the same, as the dialogs name it (translated)
             self.diagnostic = False
+            self.run_build = RUNTIME_RELEASE   # the build of leonida.exe the last PLAY ran (runtime_build)
             self.lines: queue.Queue = queue.Queue()
             self.state = "Ready"
             self.update_seen: dict | None = None
@@ -7144,7 +7209,7 @@ def run_gui() -> int:
                          anchor="w", padx=0).grid(row=2, column=0, columnspan=2, sticky="w", pady=(px(2), 0))
                 return
             self.quiet_button(box, t("Clear F1 settings"), self.clear_menu).grid(row=1, column=1, sticky="e")
-            lines = menu_lines(values)
+            lines = menu_lines(values, runtime_build(self.settings, values)[0])
             shown = 5 if len(lines) > 6 else 6
             row = 2
             for text in lines[:shown]:
@@ -7532,20 +7597,28 @@ def run_gui() -> int:
             self.refresh_dred()
 
         def refresh_dred(self):
-            """Diagnostic mode, shown while a diagnostic start runs or while the next PLAY would run crash tracing
-            beyond `faults` (Settings' Diagnostic mode, the advanced options or the F1 menu: dred_next_play), which
-            costs many frames a second: a thin red frame round the whole window, the side bar's pill with Turn off,
-            and on Play a compact note saying what turned it on, with Turn off. The game shows its own banner then
-            (host/hud.rs). Nothing of it for a normal start."""
+            """Diagnostic mode, shown while a start of the diag build runs or while the next PLAY would run it
+            (runtime_build): crash tracing beyond `faults` (Settings' Diagnostic mode, the advanced options or the F1
+            menu: dred_next_play), which costs many frames a second, or Capture (F9), which only the diag build has. A
+            thin red frame round the whole window, the side bar's pill with Turn off, and on Play a compact note saying
+            what turned it on, with Turn off. The game shows its own banner with crash tracing (host/hud.rs). Nothing
+            of it for a normal start, which runs the release build."""
             tag = getattr(self, "dred_tag", None)
             if tag is None:
                 return
             menu = self.menu_shown if getattr(self, "menu_shown", None) is not None else read_menu_settings(REPO)
             value, source = dred_next_play(self.settings, menu)
-            running = self.process is not None and getattr(self, "kind", "") == "game" and self.diagnostic
-            on = running or dred_is_heavy(value)
+            _build, reasons = runtime_build(self.settings, menu)
+            running = (self.process is not None and getattr(self, "kind", "") == "game"
+                       and (self.diagnostic or getattr(self, "run_build", "") == RUNTIME_DIAG))
+            on = running or bool(reasons)
             where = {"setting": t("Settings"), "advanced": t("the advanced options"),
                      "menu": t("the F1 menu, Crash breadcrumbs")}.get(source, "")
+            why = []
+            if "dred" in reasons:
+                why.append(t("DRED={value} · turned on in {where} · the game runs slower", value=value, where=where))
+            if "capture" in reasons:
+                why.append(t("Capture (F9) is on in Settings · it needs the diag build"))
             box = getattr(self, "dred_box", None)
             px = self.px
             try:
@@ -7563,13 +7636,12 @@ def run_gui() -> int:
                 if box is not None:
                     if running:
                         self.dred_title.configure(text=t("Diagnostic start running"))
-                        self.dred_detail.configure(text=t("Log and DRED=1 · the next PLAY starts normally"))
+                        self.dred_detail.configure(text=t("Log and DRED=1 · the next PLAY starts normally")
+                                                   if self.diagnostic else "\n".join(why))
                         self.dred_off.grid_remove()
                     elif on:
                         self.dred_title.configure(text=t("Diagnostic mode on"))
-                        self.dred_detail.configure(text=t(
-                            "DRED={value} · turned on in {where} · the game runs slower", value=value,
-                            where=where))
+                        self.dred_detail.configure(text="\n".join(why))
                         self.dred_off.grid()
                     if on:
                         box.grid()
@@ -7579,14 +7651,15 @@ def run_gui() -> int:
                 pass
 
         def dred_turn_off(self):
-            """Diagnostic mode's Turn off: the next PLAY back to the start script's `faults`. Clears Settings'
-            Diagnostic mode, takes LEONIDA_D3D12_DRED out of the advanced options and out of the F1 menu's file, whichever
-            set it, and saves."""
+            """Diagnostic mode's Turn off: the next PLAY back to the release build and the start script's `faults`.
+            Clears Settings' Diagnostic mode and Capture, takes LEONIDA_D3D12_DRED out of the advanced options and out
+            of the F1 menu's file, whichever set it, and saves."""
             if self.process is not None and getattr(self, "kind", "") == "game":
                 return
-            self.settings["dred"] = False
-            if "dred" in self.vars:
-                self.vars["dred"].set(False)
+            for key in ("dred", "capture"):
+                self.settings[key] = False
+                if key in self.vars:
+                    self.vars[key].set(False)
             if DRED_VARIABLE in parse_advanced(self.settings.get("advanced", ""))[0]:
                 self.settings["advanced"] = merge_advanced(self.settings.get("advanced", ""), {DRED_VARIABLE: None})
             if "advanced" in self.vars and DRED_VARIABLE in parse_advanced(self.vars["advanced"].get())[0]:
@@ -7714,7 +7787,8 @@ def run_gui() -> int:
                 return
             if messagebox.askokcancel(t("Run in diagnostic mode"), t(
                     "This starts the game with a log file and the whole crash tracing (DRED), much slower: use it "
-                    "only to send a crash log. When the game "
+                    "only to send a crash log. It runs the diag build, built first (a few minutes) when it is missing "
+                    "or older than the normal one. When the game "
                     "closes or stops, the logs folder opens: send the newest file with your report.")):
                 self.play(diagnostic=True)
 
@@ -7752,15 +7826,19 @@ def run_gui() -> int:
             # -Chosen compares the player's own switches with the last PLAY's (both before the card's filter, as
             # last_switches keeps them): the card's output (for_card, -CardMask) is not a change of theirs.
             own = dict(self.settings, log=True) if diagnostic else dict(self.settings)
+            # The release build for a normal start, the diag one when something needs the diagnostics feature.
+            build, reasons = runtime_build(self.settings, read_menu_settings(REPO), diagnostic)
             try:
-                command = play_command(settings, extra=extra, mask=card_mask(card),
+                command = play_command(settings, extra=extra, mask=card_mask(card), build=build,
                                        chosen=chosen_switches(switch_args(own), self.settings["last_switches"]))
             except ValueError as exc:
                 self.play_log_failed(str(exc))
                 messagebox.showwarning(t("Play"), str(exc))
                 return
             if self.play_log is not None:
+                self.play_log.note(f"Build: {build}" + (f" ({', '.join(reasons)})" if reasons else ""))
                 self.play_log.note("Command: " + " ".join(f'"{c}"' if " " in c else c for c in command))
+            self.run_build = build
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
             # The files the card needs and lacks are always fetched first (no switch: needed_files is empty once
             # they are there); fetch_chain names the step in the Output panel.
@@ -8126,6 +8204,10 @@ def run_gui() -> int:
                 text = t("The game closed.") if self.kind == "game" else t("Done.")
             else:
                 text = t("Stopped with an error (code {code}).", code=code)
+                if self.kind == "game" and not self.diagnostic and getattr(self, "run_build", "") == RUNTIME_RELEASE:
+                    # The release build traces no crash (DRED, even its `faults`, needs the diagnostics feature).
+                    text += " " + t("The normal build does not trace crashes: to report it, Run in diagnostic mode "
+                                    "and send the newest log.")
             self.append("\n" + text + "\n")
             self.state = "Ready"
             self.status_var.set(text)
@@ -8368,13 +8450,14 @@ def run_gui() -> int:
                 self.refresh_d3d12()
                 return
             if action == "remove":
-                try:
-                    if os.path.isdir(folder) and os.path.basename(folder) == "D3D12":
-                        shutil.rmtree(folder)
-                except OSError as exc:
-                    messagebox.showerror("Mandy", t("Could not remove {path}: {error}", path=folder, error=exc))
-                    self.refresh_d3d12()
-                    return
+                for each in d3d12_folders(REPO):   # the release build's copy too (play-nvidia.ps1 made it)
+                    try:
+                        if os.path.isdir(each) and os.path.basename(each) == "D3D12":
+                            shutil.rmtree(each)
+                    except OSError as exc:
+                        messagebox.showerror("Mandy", t("Could not remove {path}: {error}", path=each, error=exc))
+                        self.refresh_d3d12()
+                        return
                 self.save_d3d12(choice)
                 self.refresh_d3d12()
                 return
@@ -9274,13 +9357,17 @@ def run_gui() -> int:
             self.build_nv_cache_row(diag)   # NVIDIA's shader cache size, Unlimited or not (LAUNCHER-NV-CACHE)
             if CHANNEL == "beta":   # on the beta copy: what the beta turns on by itself (FSR 4, HDR10), untested
                 self.build_beta_auto_rows(diag)
-            self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
+            self.toggle(diag, "log", t("Log to a file"), tip=t(
+                "Writes the game's output to the logs folder (-Log). A normal start runs the release build, whose log "
+                "has no debug lines: Diagnostic mode writes them."))
             self.toggle(diag, "dred", t("Diagnostic mode"), t("Much slower: only to send a crash log"),
-                        t("Every PLAY writes a log, and when the graphics card stops the game the log says what it "
-                          "was doing (DRED=1). It costs many frames a second: the launcher is framed in red and the "
-                          "game shows a banner while it is on. A normal start keeps DRED=faults, which costs next to "
-                          "nothing."))
-            self.toggle(diag, "capture", t("Capture"), t("F9 saves a frame (-Capture)"))
+                        t("Every PLAY runs the diag build and writes a log, and when the graphics card stops the game "
+                          "the log says what it was doing (DRED=1). It costs many frames a second: the launcher is "
+                          "framed in red and the game shows a banner while it is on. A normal start runs the faster "
+                          "release build, which does not trace crashes."))
+            self.toggle(diag, "capture", t("Capture"), t("F9 saves a frame: runs the diag build"),
+                        t("F9 saves the frame and the pictures it drew (-Capture). Only the diag build can, so PLAY "
+                          "runs it while this is on, and Diagnostic mode is shown."))
             line = tk.Frame(diag, bg=PANEL)
             line.grid(row=diag.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))
             diag.next_row += 1
@@ -10746,7 +10833,8 @@ def run_gui() -> int:
                       self.fetch_dlss),
                      (t("Fetch AMD FidelityFX files"), t("Downloads about 29 MB from AMD's GitHub, once (FSR 3)"),
                       self.fetch_fidelityfx),
-                     (t("Rebuild the runtime"), t("d3d12\\scripts\\build-nvidia.ps1 (a few minutes)"), self.rebuild),
+                     (t("Rebuild the runtime"), t("d3d12\\scripts\\build-nvidia.ps1 -Build release (a few minutes)"),
+                      self.rebuild),
                      (t("Install build tools"),
                       t("Rust and the C++ Build Tools the runtime is built with, with winget (about 5 GB)"),
                       self.install_build_tools),
