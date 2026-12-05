@@ -406,7 +406,7 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
     let footer_top = (h - FOOTER * s).round();
     c.shape(all, r, (0.0, footer_top), |x| if (x as f32) < rail_w { colour::RAIL } else { [0, 0, 0, 0] });
     c.outline(all, r, 1.0, colour::HAIRLINE);
-    c.signature(all, r, BAR * s);
+    // (No violet-to-pink bar on top: OreoFR, 2026-12-05.)
     // Brand and pages.
     let x = 20.0 * s;
     c.text(f.brand, x, (BAR + 40.0) * s, "Mandy", colour::TEXT);

@@ -224,11 +224,11 @@ fn fps_line() -> Option<String> {
         1 => format!("FPS: {fps:.1}"),
         per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
     };
-    // While host pipelines are still being made (minutes after a change of the translator or the driver):
-    // frames wait for them and things drawn with them are missing, so the player is told how many are left.
-    Some(match crate::pipeline::making() {
+    // While the driver is really compiling pipelines (minutes after a change of the translator or the driver):
+    // frames wait for them, so the player is told. Those that load from a cache are not counted.
+    Some(match crate::pipeline::compiling() {
         0 => line,
-        left => format!("{line}  SHADERS COMPILING: {left} LEFT"),
+        n => format!("{line}  SHADERS COMPILING: {n}"),
     })
 }
 

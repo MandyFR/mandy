@@ -96,6 +96,45 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
     out
 }
 
+/// Leonida: whether this build has the diagnostics, whose counters (the recorder's time, the pipeline waits) only
+/// it measures; a release build shows the panel without those lines.
+const DIAGNOSTICS: bool = cfg!(feature = "diagnostics");
+
+/// The panel's counters that only a diagnostics build keeps.
+#[derive(Clone, Copy)]
+enum DiagCounter {
+    Recording,
+    PipelineWait,
+}
+
+/// A diagnostics-only counter (`copystat`), 0 in a release build: its line is left out there.
+fn diag_counter(which: DiagCounter) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, peek};
+        match which {
+            DiagCounter::Recording => peek(C::RecordNs),
+            DiagCounter::PipelineWait => peek(C::PipelineWaitUs),
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = which;
+        0
+    }
+}
+
+/// The process's memory in bytes: in physical memory (working set), and committed (private bytes). Read from
+/// Windows in every build (the diagnostics' `copystat` reads it the same way).
+fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
 /// The counters read for it. They grow, and go back to 0 with the frame-rate
 /// line (right behind a look of ours).
 #[derive(Clone, Copy, Default)]
@@ -106,7 +145,6 @@ const COUNTERS: usize = 12;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
             super::worked(),
@@ -119,9 +157,9 @@ impl Counters {
             get(&crate::shadow::CARD_STATS[0]),
             // (Those not meant: what is left out on purpose is no fault.)
             crate::drops::totals().1,
-            peek(C::RecordNs),
+            diag_counter(DiagCounter::Recording),
             crate::draw::drawn(),
-            peek(C::PipelineWaitUs),
+            diag_counter(DiagCounter::PipelineWait),
         ])
     }
 
@@ -140,7 +178,7 @@ impl Counters {
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = crate::copystat::process_memory();
+    let (working, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     // The frame-time line's last numbers (every five seconds), once there is one.
@@ -154,14 +192,18 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("DRAWS {:.0}  DROPPED {:.0}  LONGEST {worst:.0}", c[10], c[8]),
         format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
         format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3),
+        if DIAGNOSTICS {
+            format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
+        } else {
+            format!("COPY BACK {:.1}", c[5] / 1e3)
+        },
         format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
         format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         format!("THIS PANEL {:.0} US A FRAME", cost),
     ];
     if let Some(s) = stalls {
-        lines.extend(super::frametime::panel_lines(&s, c[11] / 1e3));
+        lines.extend(super::frametime::panel_lines(&s, DIAGNOSTICS.then(|| c[11] / 1e3)));
     }
     lines
 }
@@ -224,7 +266,7 @@ fn styled(
     host: &Host,
 ) -> PanelData {
     let gb = facts::gb;
-    let (working, private) = crate::copystat::process_memory();
+    let (working, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
@@ -319,7 +361,7 @@ fn styled(
     if let Some((ours, all)) = cpu {
         cpu_lines.push(row("CPU game \u{b7} PC", format!("{:.0}% \u{b7} {:.0}%", ours * 100.0, all * 100.0), t));
     }
-    cpu_lines.push(match crate::pipeline::making() {
+    cpu_lines.push(match crate::pipeline::compiling() {
         0 => row("Shaders", tr("ready").into(), colour::OK),
         n => row("Shaders", trf("{n} compiling", &[("n", &n.to_string())]), colour::WARN),
     });
@@ -355,13 +397,16 @@ fn styled(
         ("Longest".to_owned(), format!("{worst:.0} ms")),
         ("Submit busy".to_owned(), format!("{:.1} ms", c[0] / 1e3)),
         ("Idle behind us".to_owned(), format!("{:.1} ms", c[2] / 1e3)),
-        ("Recording".to_owned(), format!("{:.0} ms", c[9] / 1e6)),
         ("Copy back".to_owned(), format!("{:.1} ms", c[5] / 1e3)),
         ("MB up".to_owned(), format!("{:.0}", c[7] / 1e6)),
         ("Textures \u{b7} back MB".to_owned(), format!("{:.0} \u{b7} {:.0}", c[4] / 1e6, c[6] / 1e6)),
         ("In memory".to_owned(), format!("{:.1} GB", gb(working))),
-        ("Waits pipes".to_owned(), format!("{:.1} ms", c[11] / 1e3)),
     ];
+    if DIAGNOSTICS {
+        // Diagnostics builds only: the recorder's time and the pipeline waits are measured there alone.
+        details.insert(4, ("Recording".to_owned(), format!("{:.0} ms", c[9] / 1e6)));
+        details.push(("Waits pipes".to_owned(), format!("{:.1} ms", c[11] / 1e3)));
+    }
     if per > 1 {
         details.push(("FG fps".to_owned(), format!("{:.1}", fps * f64::from(per))));
     }
@@ -577,7 +622,8 @@ impl Panel {
             }
         }
         let began = Instant::now();
-        // Not the title's: the frame recorder leaves it out.
+        // Not the title's: the frame recorder (diagnostics builds) leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {

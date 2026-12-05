@@ -6182,7 +6182,7 @@ mod ownstamps;
 pub(crate) mod indirects;
 // Leonida: the dot letters of the panel and the F1 settings menu.
 mod font;
-#[cfg(feature = "diagnostics")]
+// Leonida: the F3 panel, in every build; its lines that need the diagnostics only there.
 mod panel;
 // Frame-time percentiles and what stalls frames, with the frame-rate line.
 mod frametime;
@@ -13507,7 +13507,6 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
-    #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
     menu: menu::Menu,
     /// Leonida: F3's fps pill (`hud`).
@@ -13597,7 +13596,6 @@ impl Meter {
     }
 
     /// Whether the next frame counted makes the frame-rate line.
-    #[cfg(feature = "diagnostics")]
     fn line_due(&self) -> bool {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
@@ -14405,7 +14403,6 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, shown, format);
             p.hud.draw(self, copy, &back, shown, format);
             p.menu.draw(self, copy, &back, shown, format);
@@ -14503,7 +14500,6 @@ impl Host {
             crate::smooth::presented();
             crate::fg::present_end(frame);
             showing.next("the frame meter");
-            #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.hud.frame(p.height);
             p.menu.frame();
@@ -14593,7 +14589,6 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
                 menu: menu::Menu::new(),
                 hud: hud::Hud::new(),

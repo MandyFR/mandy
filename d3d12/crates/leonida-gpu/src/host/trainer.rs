@@ -422,13 +422,7 @@ impl Overlay {
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         // Below the numbers panel while that is shown (the menu only).
-        #[cfg(feature = "diagnostics")]
         let under = if is_menu { super::panel::lines_taken(height) } else { 0 };
-        #[cfg(not(feature = "diagnostics"))]
-        let under = {
-            let _ = (is_menu, height);
-            0
-        };
         let target = host.rtv(Some(back), None);
         let drawn = self.record(
             &host.device,

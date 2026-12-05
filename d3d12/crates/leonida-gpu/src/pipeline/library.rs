@@ -73,6 +73,20 @@ pub(super) fn folder() -> Option<PathBuf> {
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Leonida: pipelines whose making took [`COMPILE_MS`] or more: compiled by the driver, not found in its cache
+/// nor loaded from the library. What the panel and the fps pill call "compiling" (the queue also holds pipelines
+/// that load in a fraction of a millisecond).
+pub(crate) static COMPILED: AtomicU64 = AtomicU64::new(0);
+/// A making at least this long is taken for a compile: a pipeline the driver's cache has, or the library's, is
+/// made in well under a millisecond.
+const COMPILE_MS: u128 = 20;
+
+/// Leonida: [`COMPILED`] counts `began`'s making when it took long enough to be a compile.
+fn note_made(began: std::time::Instant) {
+    if began.elapsed().as_millis() >= COMPILE_MS {
+        COMPILED.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 std::thread_local! {
     /// Leonida: whether the last pipeline this thread asked [`pipeline`] for by name is in the library now
@@ -578,7 +592,10 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        let began = std::time::Instant::now();
+        let made = create();
+        note_made(began);
+        return made;
     };
     let wide = HSTRING::from(name);
     let began = std::time::Instant::now();
@@ -606,7 +623,10 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        let compiling = std::time::Instant::now();
+        let made = create();
+        note_made(compiling);
+        made?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {

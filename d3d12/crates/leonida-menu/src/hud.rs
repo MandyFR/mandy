@@ -246,7 +246,7 @@ pub fn paint_pill(data: &PillData, height: u32, fonts: &mut Type) -> Canvas {
     let (shown, real) = fps_text(data.fps, data.per, data.lang);
     let mut badges = data.badges.clone();
     if data.shaders_left > 0 {
-        badges.push((tr_in(data.lang, "shaders {n} left").replace("{n}", &data.shaders_left.to_string()), Chip::Warn));
+        badges.push((tr_in(data.lang, "{n} compiling").replace("{n}", &data.shaders_left.to_string()), Chip::Warn));
     }
     // Widths first.
     let gap = PILL_GAP * s;
@@ -440,7 +440,7 @@ pub fn paint_panel(data: &PanelData, height: u32, fonts: &mut Type) -> Canvas {
     let all = Rect::new(0.0, 0.0, w as f32, h as f32);
     c.round_rect(all, RADIUS * s, colour::GROUND);
     c.outline(all, RADIUS * s, 1.0, colour::HAIRLINE);
-    c.signature(all, RADIUS * s, BAR * s);
+    // (No violet-to-pink bar on top: OreoFR, 2026-12-05.)
     let (left, right) = (PAD * s, w as f32 - PAD * s);
     let mut y = (BAR + PAD * 0.7) * s;
     // The header.
