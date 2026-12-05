@@ -132,7 +132,8 @@ pub(crate) fn log(frames: f64) {
     );
     if tables_in_place() {
         tracing::info!(
-            "renderer port 5, tables in place (LEONIDA_TABLES_IN_PLACE=1) per frame: {:.0} tables with constant buffers left to the title's own slots,              {:.0} made afresh all the same (a constant buffer not readable in place)",
+            "renderer port 5, tables in place (LEONIDA_TABLES_IN_PLACE=1) per frame: {:.0} tables with constant buffers left to the title's own slots, \
+             {:.0} made afresh all the same (a constant buffer not readable in place)",
             s[5],
             s[6],
         );

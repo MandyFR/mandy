@@ -6196,16 +6196,27 @@ impl State {
         let Some(host) = heap.host() else {
             return false;
         };
-        if heap.index(handle).is_none_or(|i| i >= host.count() || !host.has_twin(i)) {
+        let Some(index) = heap.index(handle).filter(|&i| i < host.count() && host.has_twin(i)) else {
             return false;
-        }
-        crate::port_cbv::readable_in_place(crate::descriptor::view(handle).as_ref(), |address, size| {
+        };
+        let view = crate::descriptor::view(handle);
+        // (One look for the shadow, which is also the buffer the slot is made to show: [`HostHeap::constant_follows`].)
+        let mut found = None;
+        let ok = crate::port_cbv::readable_in_place(view.as_ref(), |address, size| {
             let shadow = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())?;
-            let gpu = shadow.gpu(address);
-            // SAFETY: a live buffer.
-            let (base, width) = unsafe { (shadow.buffer.GetGPUVirtualAddress(), shadow.buffer.GetDesc().Width) };
-            Some((gpu.checked_sub(base)?, width))
-        })
+            // (The offset of the bytes in the buffer, and its width asked once per shadow: no call to the device
+            // per entry.)
+            let at = (shadow.offset(address), shadow.width());
+            found = Some(shadow);
+            Some(at)
+        });
+        // A slot of the title made before its memory was mapped again shows the old buffer: made to show this one.
+        if ok
+            && let (Some(shadow), Some(View::Constant(address, size))) = (found, view)
+        {
+            return host.constant_follows(index, &shadow.buffer, shadow.gpu(address), size);
+        }
+        false
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -6237,6 +6248,8 @@ impl State {
         // (`LEONIDA_FRESH_TABLE_STATS`: what made each table fresh, by its root parameter; none otherwise.)
         let mut why = crate::fresh_stats::on().then_some([0u8; 256]);
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let place = crate::port_cbv::tables_in_place();
+        let mut placed = [0u64; 4];
         for group in &plan.groups {
             let slot = group.slot;
             let snapshot = match self.roots_ref(compute).get(usize::from(slot)) {
@@ -6249,11 +6262,13 @@ impl State {
             // (`LEONIDA_TABLES_IN_PLACE`: a table whose constant buffers are all read in place is no cause to make
             // it afresh: [`fresh_for_constants`]. Asked only of a table that would be fresh for them alone.)
             let cbv = group.has_cbv
-                && (snapshot
-                    || !crate::port_cbv::tables_in_place()
-                    || fresh_for_constants(group, true, |u| self.constant_in_place(compute, slot, u)));
-            if group.has_cbv && !snapshot && crate::port_cbv::tables_in_place() {
-                crate::port_cbv::table_placed(!cbv);
+                && (snapshot || !place || fresh_for_constants(group, true, |u| self.constant_in_place(compute, slot, u)));
+            if group.has_cbv && !snapshot && place {
+                if cbv {
+                    crate::port_cbv::table_placed(false);
+                } else {
+                    placed[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                }
             }
             if cbv || snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
@@ -6355,6 +6370,12 @@ impl State {
                         }
                     }
                 }
+            }
+        }
+        // (Counted once the half views and casts have had their say.)
+        if place {
+            for group in plan.groups.iter().filter(|g| selected_slot(&placed, g.slot)) {
+                crate::port_cbv::table_placed(!selected_slot(&fresh, group.slot));
             }
         }
         let storing = STORES.get();
