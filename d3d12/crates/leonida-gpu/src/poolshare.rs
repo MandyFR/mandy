@@ -246,6 +246,40 @@ fn pages_unchanged(laid: &[(usize, u64)], now: Option<&[(usize, u64)]>) -> bool 
     now == Some(laid)
 }
 
+/// The addresses of the members whose title memory overlaps `[at, at + len)`.
+fn overlapping(members: &BTreeMap<usize, Member>, at: usize, len: usize) -> Vec<usize> {
+    let end = at.saturating_add(len);
+    // One that starts at or below `at` and ends above it, then those that start inside.
+    let first = members.range(..=at).next_back().filter(|(_, m)| m.end > at).map(|(&a, _)| a);
+    first.into_iter().chain(members.range(at.saturating_add(1)..end).map(|(&a, _)| a)).collect()
+}
+
+/// The title mapped `[at, at + len)` again: the members there lose their place in the layout (the next copy of
+/// one is made with memory of its own) and the host copies already placed for them are taken from their
+/// textures, to be made again at the next use (those a list or a slot holds go on being read by it). Called
+/// by `watch::title_memory_changed`, with none of this module's or the views' locks held.
+pub(crate) fn remapped(at: usize, len: usize) {
+    if !share() {
+        return;
+    }
+    let objects = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        let Some(layout) = s.layout.as_mut() else { return };
+        let mut objects = Vec::new();
+        for address in overlapping(&s.members, at, len) {
+            if layout.places.remove(&address).is_some() {
+                COUNT[REMAPPED].fetch_add(1, Relaxed);
+                objects.push(s.members[&address].object);
+            }
+        }
+        objects
+    };
+    if !objects.is_empty() {
+        crate::resource::let_go_shared(&objects);
+    }
+}
+
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
@@ -575,6 +609,29 @@ mod tests {
         assert!(!pages_unchanged(&laid, Some(&[(1, 0), (2, 0x10000)])));
         assert!(!pages_unchanged(&laid, Some(&[(1, 0)])));
         assert!(!pages_unchanged(&laid, None), "not known to be the same");
+    }
+
+    #[test]
+    fn a_remapping_names_the_members_it_overlaps() {
+        let member = |end| Member { object: 0, end, desc: D3D12_RESOURCE_DESC::default() };
+        let mut members = BTreeMap::new();
+        members.insert(0x10_0000, member(0x12_0000));
+        members.insert(0x14_0000, member(0x15_0000));
+        members.insert(0x20_0000, member(0x21_0000));
+        // Inside the first one's span, from its middle.
+        assert_eq!(overlapping(&members, 0x11_0000, 0x1_0000), vec![0x10_0000]);
+        // Over the end of the first and the start of the second.
+        assert_eq!(overlapping(&members, 0x11_0000, 0x4_0000), vec![0x10_0000, 0x14_0000]);
+        // Between them, or right at an end: none.
+        assert!(overlapping(&members, 0x12_0000, 0x2_0000).is_empty());
+        assert!(overlapping(&members, 0x30_0000, 0x1_0000).is_empty());
+    }
+
+    #[test]
+    fn a_remapping_does_nothing_when_nothing_is_shared() {
+        // (Not shared in a test run: no lock taken, nothing evicted.)
+        remapped(0x10_0000, 0x1_0000);
+        assert!(state().is_none());
     }
 
     #[test]
