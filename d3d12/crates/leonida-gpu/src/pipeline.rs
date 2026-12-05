@@ -133,11 +133,13 @@ pub(crate) fn program_name(container: &[u8]) -> Option<String> {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
+    let mut made = false;
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
+    let shader = shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            made = true;
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -154,7 +156,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 masked_twins: Mutex::new(Vec::new()),
             })
         })
-        .clone()
+        .clone();
+    drop(shaders);
+    // Method 0x1c8 finds a stage's container by its fingerprint (only with the switch at 3).
+    #[cfg(windows)]
+    if made && stage != "compute" && deserialized::graphics_enabled() {
+        deserialized_graphics::note_container(&shader);
+    }
+    #[cfg(not(windows))]
+    let _ = made;
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -1352,6 +1363,21 @@ static FUNCTIONS: Table<24> = {
 
 mod deserialized;
 pub(crate) use deserialized::deserialize_compute;
+#[cfg(windows)]
+mod deserialized_graphics;
+#[cfg(windows)]
+pub(crate) use deserialized_graphics::deserialize_graphics;
+/// Device method 0x1c8 where there is no host to build for: it fails as it always did.
+#[cfg(not(windows))]
+pub(crate) extern "system" fn deserialize_graphics(
+    this: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    crate::device::unknown_pipeline::<0x1c8>(this, desc, iid, out)
+}
+mod graphics_registers;
 #[cfg(windows)]
 mod guard;
 #[cfg(windows)]
