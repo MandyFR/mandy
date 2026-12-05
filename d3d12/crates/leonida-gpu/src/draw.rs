@@ -155,6 +155,24 @@ impl TablePlan {
     }
 }
 
+/// Whether a table group is made afresh for its constant buffers: it holds one (as before), unless
+/// `LEONIDA_TABLES_IN_PLACE` is on (`in_place`) and every constant buffer entry is `readable` in place and no
+/// shader picks views of the table by index (a picked slot is not one the entries name: it may be a constant
+/// buffer view nobody checked). The table's other needs of a fresh one (a snapshot, 16-bit halves, an R9G9B9E5
+/// cast, a beyond-heap view) are asked elsewhere, and keep it fresh as before.
+///
+/// Off, or one entry not readable (not on 16 bytes, not in place, a view overrunning its buffer, not a constant
+/// buffer view, a heap without twins): fresh, the plan of the base.
+fn fresh_for_constants(group: &TableGroup, in_place: bool, mut readable: impl FnMut(&UsedResource) -> bool) -> bool {
+    if !group.has_cbv {
+        return false;
+    }
+    if !in_place || !group.indexed.is_empty() {
+        return true;
+    }
+    !group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(&mut readable)
+}
+
 impl TableGroup {
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
@@ -6160,6 +6178,47 @@ impl State {
         went
     }
 
+    /// Whether the constant buffer table entry `u` of root parameter `slot` is read the same through the title's own
+    /// slot of the table as through a slot made afresh (`LEONIDA_TABLES_IN_PLACE`): see
+    /// [`crate::port_cbv::readable_in_place`]. Also asks for a table that is a heap's view table on 32 bytes, the
+    /// slot in the host heap and its raw twin, as the fresh path does before it makes anything.
+    fn constant_in_place(&self, compute: bool, slot: u8, u: &UsedResource) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return false;
+        };
+        let Some(heap) = self.heap_of(table) else {
+            return false;
+        };
+        if heap.samplers() || (table - heap.start) % 32 != 0 {
+            return false;
+        }
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(host) = heap.host() else {
+            return false;
+        };
+        let Some(index) = heap.index(handle).filter(|&i| i < host.count() && host.has_twin(i)) else {
+            return false;
+        };
+        let view = crate::descriptor::view(handle);
+        // (One look for the shadow, which is also the buffer the slot is made to show: [`HostHeap::constant_follows`].)
+        let mut found = None;
+        let ok = crate::port_cbv::readable_in_place(view.as_ref(), |address, size| {
+            let shadow = crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())?;
+            // (The offset of the bytes in the buffer, and its width asked once per shadow: no call to the device
+            // per entry.)
+            let at = (shadow.offset(address), shadow.width());
+            found = Some(shadow);
+            Some(at)
+        });
+        // A slot of the title made before its memory was mapped again shows the old buffer: made to show this one.
+        if ok
+            && let (Some(shadow), Some(View::Constant(address, size))) = (found, view)
+        {
+            return host.constant_follows(index, &shadow.buffer, shadow.gpu(address), size);
+        }
+        false
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -6187,8 +6246,10 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         // (`LEONIDA_FRESH_TABLE_STATS`: what made each table fresh, by its root parameter; none otherwise.)
-        let mut why = crate::fresh_stats::on().then(|| [0u8; 256]);
+        let mut why = crate::fresh_stats::on().then_some([0u8; 256]);
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let place = crate::port_cbv::tables_in_place();
+        let mut placed = [0u64; 4];
         for group in &plan.groups {
             let slot = group.slot;
             let snapshot = match self.roots_ref(compute).get(usize::from(slot)) {
@@ -6198,10 +6259,21 @@ impl State {
                     }),
                     _ => false,
                 };
-            if group.has_cbv || snapshot {
+            // (`LEONIDA_TABLES_IN_PLACE`: a table whose constant buffers are all read in place is no cause to make
+            // it afresh: [`fresh_for_constants`]. Asked only of a table that would be fresh for them alone.)
+            let cbv = group.has_cbv
+                && (snapshot || !place || fresh_for_constants(group, true, |u| self.constant_in_place(compute, slot, u)));
+            if group.has_cbv && !snapshot && place {
+                if cbv {
+                    crate::port_cbv::table_placed(false);
+                } else {
+                    placed[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                }
+            }
+            if cbv || snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                 if let Some(why) = why.as_mut() {
-                    why[usize::from(slot)] |= if group.has_cbv { crate::fresh_stats::WHY_CBV } else { 0 }
+                    why[usize::from(slot)] |= if cbv { crate::fresh_stats::WHY_CBV } else { 0 }
                         | if snapshot { crate::fresh_stats::WHY_OTHER } else { 0 };
                 }
             }
@@ -6298,6 +6370,12 @@ impl State {
                         }
                     }
                 }
+            }
+        }
+        // (Counted once the half views and casts have had their say.)
+        if place {
+            for group in plan.groups.iter().filter(|g| selected_slot(&placed, g.slot)) {
+                crate::port_cbv::table_placed(!selected_slot(&fresh, group.slot));
             }
         }
         let storing = STORES.get();
@@ -8900,7 +8978,43 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Few, first_of_frame, is_depth_srv, staging_budget_per_frame};
+    use super::{Few, TablePlan, first_of_frame, fresh_for_constants, is_depth_srv, staging_budget_per_frame};
+    use leonida_shader::resource::RootIndexedView;
+    use leonida_shader::{ResourceType, RootType, UsedResource};
+
+    fn entry(kind: ResourceType, slot: u8, dword: u32) -> UsedResource {
+        UsedResource { kind, root: RootType::Table, table_offset_dwords: dword, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
+    }
+
+    /// `LEONIDA_TABLES_IN_PLACE`: a table is left to the title's slots only when on and every constant buffer is
+    /// readable in place; off, the plan is the base's (a table with a constant buffer is fresh, one without is not).
+    #[test]
+    fn a_table_with_constant_buffers_is_fresh_unless_they_are_all_readable_in_place() {
+        let used = [entry(ResourceType::Srv, 0, 0), entry(ResourceType::Cbv, 0, 8), entry(ResourceType::Cbv, 0, 16), entry(ResourceType::Srv, 1, 0)];
+        let plan = TablePlan::new(&used, &[]);
+        let (with, without) = (&plan.groups[0], &plan.groups[1]);
+        // Off: as the base.
+        assert!(fresh_for_constants(with, false, |_| true));
+        assert!(!fresh_for_constants(without, false, |_| false));
+        // On: all readable, then one that is not (unaligned, not in place, a half, a cast...: not readable).
+        assert!(!fresh_for_constants(with, true, |_| true));
+        let mut seen = 0;
+        assert!(fresh_for_constants(with, true, |u| {
+            seen += 1;
+            u.table_offset_dwords != 16
+        }));
+        assert_eq!(seen, 2);
+        assert!(!fresh_for_constants(without, true, |_| false));
+    }
+
+    /// A shader that picks views of the table by index may land on a constant buffer view nobody checked.
+    #[test]
+    fn an_indexed_table_with_a_constant_buffer_stays_fresh() {
+        let used = [entry(ResourceType::Cbv, 0, 0)];
+        let indexed = [RootIndexedView { table_slot: 0, constant_slot: 1, constant_dword: 0, byte_offset: 0, shift: 5 }];
+        let plan = TablePlan::new(&used, &indexed);
+        assert!(fresh_for_constants(&plan.groups[0], true, |_| true));
+    }
 
     /// `Few::sort_dedup` gives what the vector it replaced gave (`sort_unstable`, `dedup`), inline and spilled over.
     #[test]

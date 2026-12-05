@@ -212,6 +212,12 @@ fn own_posts() -> Vec<Post> {
             crate::shadow::host_copy_bytes(),
             Commit,
         ),
+        // The slots and tickets of the fetch inside flights (`LEONIDA_CARD_FETCH=1`; 0 with it off).
+        post(
+            "card_fetch_slots",
+            crate::host::card_fetch_reserve(),
+            Commit,
+        ),
         // Upload blocks the texture staging pieces are cut from.
         post("upload_pool", staging_blocks, Commit),
         // The lists' scratch chunks and their other upload buffers.
@@ -252,6 +258,8 @@ fn own_posts() -> Vec<Post> {
             Detail,
         ),
         post("lists_count", alive[0].load(Relaxed), Detail),
+        // View slots the title freed whose host slot let go of what it showed (`LEONIDA_VIEW_SLOT_RETURN`; a count).
+        post("view_slots_returned", crate::view_slot_return::released(), Detail),
         // What the system gives the card from the PC's memory.
         post("pc_memory_shared_with_card", shared, Detail),
     ]

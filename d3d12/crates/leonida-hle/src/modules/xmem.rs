@@ -3580,6 +3580,9 @@ fn register_commit_posts() {
 
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
+    // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
+    #[cfg(windows)]
+    leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

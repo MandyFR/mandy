@@ -233,6 +233,13 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
             }
         }
     }
+    // What the stores and the title's copies told reaches the write counters, for the tables over it (only if
+    // they are on: nothing is done otherwise). Slots our own calls marked were counted where they were written.
+    if crate::tablewrites::listening() {
+        for &(first, count) in &runs {
+            crate::tablewrites::title_slots(start, first, count);
+        }
+    }
     TAKEN[0].fetch_add(n, Relaxed);
     TAKEN[1].fetch_add(1, Relaxed);
     TAKEN[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -501,11 +508,16 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
             // Each slot whose first word now lies in the copy and is a view's.
             let mut slot = (lo - start).div_ceil(32);
             let mut marked = 0;
+            let listening = crate::tablewrites::listening();
             while start + slot * 32 + 4 <= hi {
                 let at = start + slot * 32;
                 // SAFETY: just written by the copy, inside the heap.
                 if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
                     mark_slot(slot as usize);
+                    // The title's own write: the counters over the slot move now, not when the marks are taken.
+                    if listening {
+                        crate::tablewrites::title_moved(start, slot as u32);
+                    }
                     marked += 1;
                 }
                 slot += 1;

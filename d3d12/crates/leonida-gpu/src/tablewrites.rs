@@ -100,11 +100,60 @@ pub(crate) fn check() -> bool {
     crate::switch::on("LEONIDA_TABLE_WRITE_CHECK") && on()
 }
 
+/// Writes seen since the last line: by our copy and view calls, and by the title itself (its own stores and
+/// `memcpy` into its heap, and the records the sync found changed with no call), in slots.
+static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The descriptor bytes `[at, at + len)` were written through a device call.
 pub(crate) fn written(at: u64, len: u64) {
     if on() {
         COUNTERS.written(at, len);
+        SEEN[0].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Whether anything listens to the title's own writes: the hooks in `port_descriptors` do nothing when not.
+#[inline]
+pub(crate) fn listening() -> bool {
+    on()
+}
+
+/// The title wrote `count` slots from `first` of the heap that starts at `start` itself (a `memcpy` of its own into
+/// the heap, or stores `port_descriptors` was told of): their counters move. Does nothing unless the counters are on.
+pub(crate) fn title_slots(start: u64, first: u32, count: u32) {
+    if on() {
+        title_slots_into(&COUNTERS, &SEEN[1], start, first, count);
+    }
+}
+
+/// Same, at the moment of the title's `memcpy`, before the marks are taken: the counters move, the count waits for
+/// the taking (which sees the same slots).
+pub(crate) fn title_moved(start: u64, slot: u32) {
+    if on() {
+        COUNTERS.written(start + u64::from(slot) * 32, 32);
+    }
+}
+
+fn title_slots_into(counters: &Counters, seen: &AtomicU64, start: u64, first: u32, count: u32) {
+    counters.written(start + u64::from(first) * 32, u64::from(count) * 32);
+    seen.fetch_add(u64::from(count), Ordering::Relaxed);
+}
+
+/// With the frame line: the writes seen per frame, by copy call and by the title (`LEONIDA_TABLE_WRITE_COUNTERS=1`).
+pub(crate) fn line(frames: f64) {
+    if !on() {
+        return;
+    }
+    let [by_call, by_title] = [0, 1].map(|i| SEEN[i].swap(0, Ordering::Relaxed));
+    if by_call + by_title == 0 {
+        return;
+    }
+    let f = frames.max(1.0);
+    tracing::info!(
+        "table write counters (LEONIDA_TABLE_WRITE_COUNTERS), per frame: {:.0} writes seen by our copy and view calls, {:.0} slots by the title itself",
+        by_call as f64 / f,
+        by_title as f64 / f
+    );
 }
 
 /// `sync_heaps` found these records (slot numbers of the heap that starts at `start`, `step` bytes each) changed
@@ -112,6 +161,7 @@ pub(crate) fn written(at: u64, len: u64) {
 pub(crate) fn synced(start: u64, step: u64, changed: &[u32]) {
     if on() {
         synced_into(&COUNTERS, start, step, changed);
+        SEEN[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -165,6 +215,7 @@ pub(crate) fn stale_line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{BUCKETS, Counters};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn counters() -> Box<Counters> {
         // SAFETY: all zero is a valid `Counters` (atomics); boxed from zeroed memory, not built on the stack.
@@ -266,6 +317,30 @@ mod tests {
         super::synced_into(&c, start, 32, &[79, 80]);
         assert_ne!(c.stamp(start + 32 * 64, 32 * 16), a);
         assert_ne!(c.stamp(start + 32 * 80, 32 * 16), b);
+    }
+
+    /// Slots the title wrote itself move the stamp of the tables over them, and are counted apart from calls.
+    #[test]
+    fn a_title_write_moves_the_stamp_and_is_counted() {
+        let c = counters();
+        let seen = AtomicU64::new(0);
+        let start = 0x7000_0000_0000u64;
+        let (over, beside) = (c.stamp(start + 32 * 16, 32 * 16), c.stamp(start + 32 * 64, 32 * 16));
+        super::title_slots_into(&c, &seen, start, 20, 3);
+        assert_ne!(c.stamp(start + 32 * 16, 32 * 16), over);
+        assert_eq!(c.stamp(start + 32 * 64, 32 * 16), beside);
+        assert_eq!(seen.load(Ordering::Relaxed), 3);
+    }
+
+    /// With the counters off (the test's environment), the hooks do nothing at all.
+    #[test]
+    fn nothing_is_done_when_nobody_listens() {
+        assert!(!super::listening());
+        let before = super::stamp(0x1000, 32);
+        super::title_slots(0, 0, 100);
+        super::written(0x1000, 32);
+        assert_eq!(super::stamp(0x1000, 32), before);
+        assert_eq!(super::SEEN[0].load(Ordering::Relaxed) + super::SEEN[1].load(Ordering::Relaxed), 0);
     }
 
     /// A write longer than the counters go through moves every stamp.

@@ -917,6 +917,8 @@ fn remove_pending_list_flip(id: u64) {
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+    // Freed view slots whose wait is over (`LEONIDA_VIEW_SLOT_RETURN`; nothing when off).
+    crate::view_slot_return::drain();
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -3730,6 +3732,19 @@ impl HostHeap {
         }
     }
 
+    /// Whether host slot `index` shows a view or holds a host resource for one: what a free of the title's slot
+    /// would let go of (`crate::view_slot_return`). A slot being made at this moment counts as holding.
+    pub(crate) fn holds(&self, index: u32) -> bool {
+        if self.made.get(index).is_some_and(|key| key != 0) {
+            return true;
+        }
+        self.kept.get(index as usize).is_some_and(|slot| match slot.try_lock() {
+            Ok(held) => held.is_some(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        })
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
@@ -4266,6 +4281,12 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Whether slot `index` has a raw twin to make (a heap without twins gives a constant buffer view's bytes to
+    /// no shader: `LEONIDA_TABLES_IN_PLACE` leaves such a heap's tables fresh).
+    pub(crate) fn has_twin(&self, index: u32) -> bool {
+        index < self.twins.len() as u32
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
@@ -4391,6 +4412,24 @@ impl HostHeap {
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `LEONIDA_TABLES_IN_PLACE`: the title's slot `index`, which `mirror` made from a constant buffer view's record,
+    /// shows `buffer`, the shadow the record's address lies in now. `mirror` makes a slot again only when its record
+    /// changes: a title that maps its memory again without writing the descriptor (`in_place_let_go` takes the old
+    /// shadow away) leaves the slot's raw twin on the old buffer. Made again here (as `constant_raw_at` makes a
+    /// dynamic slot) when it shows another; under the slot's lock, as `mirror` makes it. `false`: nothing made.
+    pub(crate) fn constant_follows(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+        use windows::core::Interface;
+        if self.kept_in(index).is_some_and(|shown| shown.as_raw() == buffer.as_raw()) {
+            return true;
+        }
+        let _held = self.made.lock(index);
+        let made = self.constant_raw_at(index, buffer, gpu, size);
+        if made {
+            crate::port_cbv::let_go(0, 1);
+        }
+        made
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -6071,7 +6110,7 @@ fn twin_uav(
 /// whole 256s, and at most the 64 KiB a shader can index. The host removes
 /// the device for a larger view, and the title's heap holds such sizes in
 /// slots it does not use.
-fn constant_bytes(size: u32) -> u32 {
+pub(crate) fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
 }
@@ -7689,6 +7728,34 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
     }
 
+    /// `LEONIDA_TABLES_IN_PLACE`: a title slot whose record is unchanged but whose memory was mapped again shows the
+    /// new buffer, not the one it was made on.
+    #[test]
+    fn a_title_slot_follows_the_shadow_of_its_constant_buffer() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let (Some((old, _)), Some((new, _))) = (host.upload_buffer(4096), host.upload_buffer(4096)) else {
+            return;
+        };
+        // SAFETY: live upload buffers.
+        let (old_gpu, new_gpu) = unsafe { (old.GetGPUVirtualAddress(), new.GetGPUVirtualAddress()) };
+        if !heap.has_twin(1) || !heap.constant_raw_at(1, &old, old_gpu, 256) {
+            return; // a heap without raw twins
+        }
+        let shows = |b: &ID3D12Resource| heap.kept_in(1).is_some_and(|k| windows::core::Interface::as_raw(&k) == windows::core::Interface::as_raw(b));
+        assert!(shows(&old));
+        // The same buffer again: nothing to do.
+        assert!(heap.constant_follows(1, &old, old_gpu, 256));
+        assert!(shows(&old));
+        // The memory mapped again: the slot follows.
+        assert!(heap.constant_follows(1, &new, new_gpu, 256));
+        assert!(shows(&new) && !shows(&old));
+    }
+
     /// A null 3D UAV made on the real device leaves it alive.
     #[test]
     fn null_3d_uav_is_accepted_by_the_device() {
@@ -7796,6 +7863,28 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// A freed slot's record names no view (the title's link is in its first word): the host slot made from it is
+    /// null and lets go of what it held (`crate::view_slot_return`).
+    #[test]
+    fn a_record_that_names_no_view_makes_the_slot_null_and_lets_go() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        assert!(!heap.holds(1));
+        heap.made.set(1, 5);
+        heap.keep(1, Some(buffer));
+        assert!(heap.holds(1));
+        // The record as the title's free leaves it: a link in the first word, not the tag.
+        let record = [0x1234_5678u32, 0, 0, 0, 0, 0, 0, 0];
+        assert!(heap.mirror(1, record.as_ptr() as u64, false).is_none());
+        assert!(!heap.holds(1), "null, and the resource is retired");
+        assert_eq!(heap.made.get(1), Some(0));
     }
 
     /// The raw view [`HostHeap::raw_at`] makes, used the way a shader uses it:

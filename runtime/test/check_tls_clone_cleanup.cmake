@@ -3,7 +3,12 @@
 # folder but its home clone (leonida_tls_host_<pid>_home.dll), which is mapped until the process ends and cannot be
 # deleted before; the next run's sweep must delete that one. The process ID comes from the trace's first line. A gta6rt
 # running beside this test may sweep the home clone first, so its absence is fine.
-if(DEFINED ENV{TMP})
+#
+# The folder is the one tls_host_clone_dir() (src/pe_loader.cpp) picks: LEONIDA_TEST_DIR when it is set and not empty,
+# TMP or TEMP otherwise. Looking in TMP while the loader writes to LEONIDA_TEST_DIR would match nothing and pass.
+if(NOT "$ENV{LEONIDA_TEST_DIR}" STREQUAL "")
+  set(temp "$ENV{LEONIDA_TEST_DIR}")
+elseif(DEFINED ENV{TMP})
   set(temp "$ENV{TMP}")
 else()
   set(temp "$ENV{TEMP}")

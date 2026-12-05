@@ -1865,7 +1865,7 @@ unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8], len: u
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
-fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
     let mut out = Vec::new();
     let mut at = from;
@@ -7339,6 +7339,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    crate::port_cbv::let_go(n, 0);
     for shadow in gone {
         crate::host::retire(shadow);
     }

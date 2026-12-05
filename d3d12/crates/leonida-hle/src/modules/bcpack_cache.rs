@@ -474,7 +474,8 @@ impl Cache {
                 }
                 let touches = std::mem::take(&mut queue.touches);
                 let item = queue.items.pop_front();
-                queue.busy = item.is_some();
+                // The dates are written after the lock is let go: settle() must wait for them too.
+                queue.busy = item.is_some() || !touches.is_empty();
                 (item, touches)
             };
             for key in &touches {

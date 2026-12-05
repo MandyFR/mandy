@@ -3007,7 +3007,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
     if crate::replay::record::on() {
         let text = text();
         crate::replay::record::name(object, &text);
-        if dred_any()
+        if (dred_any() || crate::object::title_names())
             && let Ok(object) = object.cast::<ID3D12Object>()
         {
             // SAFETY: a plain call on a live object.
@@ -3015,7 +3015,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
         }
         return;
     }
-    if dred_any()
+    if (dred_any() || crate::object::title_names())
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
@@ -3832,11 +3832,85 @@ struct CardWork {
     taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
+    /// The fetch inside flights ([`card_fetch`]), if it is on and was made.
+    inflight: Option<CardInflight>,
+}
+
+/// What the fetch inside flights needs ([`card_fetch`], [`cardfetch::CARD_FETCH`]).
+struct CardInflight {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    /// PC memory, mapped (buffer, mapping, bytes): dword 0 the counter of tickets, then one dword per dword of
+    /// `CardWork::differs`, the entry of that piece.
+    table: (ID3D12Resource, usize, u64),
+    /// PC memory, mapped (buffer, mapping, slots of [`cardfetch::SLOT`] bytes): where the pieces come down.
+    fetched: (ID3D12Resource, usize, u32),
+    /// Every ticket below it belongs to a landed flight: its slot may be written over.
+    landed: u32,
+    /// What fetches the old way brought, to be left out of the slots of flights they ran behind.
+    brought: cardfetch::Brought<std::sync::Arc<crate::shadow::Shadow>>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
 // under the submission lock.
 unsafe impl Send for CardWork {}
+
+/// One range of a plan's [`cardfetch::CARD_FETCH`]: where its copy and its hashes are, as the compare's pass.
+#[derive(Clone)]
+struct FetchPass {
+    buffer: u64,
+    size: u32,
+    span: crate::shadow::CardSpan,
+    at: u32,
+}
+
+/// A plan's fetch inside its flight ([`card_fetch`]): recorded in the compare's list right behind the compare,
+/// by the submitting thread or by the sender ([`compare_on_sender`]). Settled in [`Host::card_before`].
+#[derive(Clone)]
+struct FetchSet {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    differs: u64,
+    table: u64,
+    fetched: u64,
+    /// `CardInflight::landed` when the plan was made.
+    landed: u32,
+    slots: u32,
+    passes: Vec<FetchPass>,
+}
+
+/// [`cardfetch::CARD_FETCH`]'s commands, after the compare's, between a list's reset and its close.
+///
+/// # Safety
+/// `list` is open for recording, right after the compare's passes; the buffers the set names are alive until it
+/// has run.
+unsafe fn record_fetch_passes(list: &ID3D12GraphicsCommandList, set: &FetchSet) {
+    // SAFETY: as the function's contract says.
+    unsafe {
+        // What the compare wrote, first.
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        }]);
+        list.SetComputeRootSignature(&set.root);
+        list.SetPipelineState(&set.pso);
+        list.SetComputeRootUnorderedAccessView(2, set.differs);
+        list.SetComputeRootUnorderedAccessView(3, set.table);
+        list.SetComputeRootUnorderedAccessView(4, set.fetched);
+        for pass in &set.passes {
+            let groups = pass.span.pieces.clamp(1, D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
+            let constants = [pass.span.first, pass.span.skew, pass.size, pass.span.pieces, pass.at * 4, set.landed, set.slots, groups];
+            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, pass.buffer);
+            list.Dispatch(groups, 1, 1);
+        }
+    }
+}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
@@ -4151,6 +4225,8 @@ struct PendingCompare {
     pso: ID3D12PipelineState,
     differs: u64,
     passes: Vec<ComparePass>,
+    /// With [`card_fetch`]: the fetch inside the flight, recorded right behind the compare.
+    fetch: Option<FetchSet>,
 }
 
 /// The compare's commands, between its list's reset and its close, for both paths: on the submitting thread
@@ -4201,6 +4277,9 @@ impl PendingCompare {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 record_compare_passes(list, &self.root, &self.pso, self.differs, &self.passes);
+                if let Some(fetch) = &self.fetch {
+                    record_fetch_passes(list, fetch);
+                }
                 list.Close()?;
                 list.cast()
             })()
@@ -4234,6 +4313,11 @@ struct CardPlan {
     stamps: Vec<ownstamps::Stamp>,
     /// With [`compare_on_sender`]: the compare, for the sender to record.
     pending: Option<PendingCompare>,
+    /// Whether the compare's list fetches the flagged pieces itself ([`card_fetch`]): every range the landing
+    /// takes pieces from has its [`cardfetch::CARD_FETCH`].
+    inflight: bool,
+    /// The `CardInflight::landed` its fetch was told: which of its tickets got a slot.
+    inflight_landed: u32,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4642,6 +4726,43 @@ fn relay_copy() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_RELAY_COPY").is_some_and(|v| v == "1"))
 }
 
+/// Whether the compare's own list fetches the pieces it flagged into memory of the PC (`LEONIDA_CARD_FETCH=1`,
+/// off by default; on only with flights sent ahead, [`late`], and not with `LEONIDA_RELAY_COPY=1`). Read once:
+/// not A/B-able inside a run, the slots are made when the first card copy is.
+///
+/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/host.rs (`inflight_fetch`). With the relay the
+/// thread that lands flights fetched the flagged pieces with a list of its own on the queue the submitting
+/// thread keeps filling, behind every flight sent meanwhile (the 48 ms of a 120 ms frame
+/// `LEONIDA_RELAY_COPY`'s comment measured; CNF's own: 78.8 ms a frame of waiting for fetches on an RTX 5090,
+/// to 0 with this, one series). Here [`cardfetch::CARD_FETCH`] copies each flagged piece into a slot of a buffer
+/// in the PC's memory right behind the compare, in the flight's own list, so the landing merges the bytes with
+/// no list, signal or wait of its own ([`Host::relay_card_inflight`]); a landing that cannot (the slots are
+/// full, a range was not compared) fetches the old way, as without the switch.
+///
+/// It holds a buffer of 64 MiB and one of 1 MiB in the PC's memory once the first card copy is made
+/// (`LEONIDA_CARD_FETCH_MB` for another size, 4 to 512), counted as `card_fetch_slots` in
+/// `LEONIDA_COMMIT_BREAKDOWN`. Off: nothing is made and nothing is recorded.
+fn card_fetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("LEONIDA_CARD_FETCH");
+        let on = cardfetch::wanted(asked, late(), relay_copy());
+        if asked && !on {
+            tracing::warn!(
+                late = late(),
+                relay_copy = relay_copy(),
+                "LEONIDA_CARD_FETCH=1 is not used: it wants the relay (flights sent ahead) and no LEONIDA_RELAY_COPY=1"
+            );
+        }
+        on
+    })
+}
+
+/// The bytes the fetch inside flights holds in the PC's memory ([`card_fetch`]), for the commit breakdown.
+pub(crate) fn card_fetch_reserve() -> u64 {
+    cardfetch::RESERVE.load(Ordering::Relaxed)
+}
+
 /// Told when something joins [`LINE`], for the thread that lands flights
 /// ([`relay`]); [`LINE_MOVED`] stays the word for the thread that looks at
 /// what queues hold.
@@ -4688,6 +4809,43 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
     pieces.sort_unstable();
     pieces.dedup();
     pieces
+}
+
+/// With [`card_fetch`], after a landing (either way): the tickets these plans' fetches took are landed, and
+/// their slots may be written over. Plans land in the line's order and tickets are taken in the order the
+/// compares run (one queue, and the submission lock puts the lists on it in the line's order), so every ticket
+/// of a plan in the air is ahead of these.
+///
+/// The counter is never reset and wraps after 2^32 tickets: the mark is raised in wrapping order
+/// ([`cardfetch::raise`]), and the slots are a power of two, so `k % slots` runs on across the wrap.
+fn inflight_tickets_landed(plans: &[&CardPlan]) {
+    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(work) = work.as_mut() else {
+        return;
+    };
+    let dwords = (work.differs.2 / 4) as usize;
+    let Some(inflight) = work.inflight.as_mut() else {
+        return;
+    };
+    // SAFETY: the mapping of the tickets; these plans' fetches have run.
+    let table = unsafe { std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords) };
+    for plan in plans.iter().filter(|p| p.inflight) {
+        // (Ranges that were only looked at have no fetch: their entries are from an older plan.)
+        for r in plan.ranges.iter().filter(|r| r.compared && !r.picked) {
+            for p in 0..r.span.pieces {
+                if let Some(&k) = table.get((r.at + p) as usize)
+                    && k != cardfetch::NONE
+                {
+                    inflight.landed = cardfetch::raise(inflight.landed, k);
+                }
+            }
+        }
+    }
+    // Every flight still to land was sent after these: what fetches the old way brought up to them concerns
+    // none of them.
+    if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
+        inflight.brought.landed(last);
+    }
 }
 
 #[cfg(test)]
@@ -6414,6 +6572,17 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        if card_fetch() {
+            let c: Vec<f64> = cardfetch::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            tracing::info!(
+                "card copies' pieces fetched inside their flights per frame (LEONIDA_CARD_FETCH=1): {:.1} pieces ({:.2} MB) merged from                  the slots, {:.2} landings from the slots, {:.2} landings that fetched the old way, of which {:.2} because the slots were full                  (the waits for fetches are \"fetches of card copies' pieces\" in the relay line above)",
+                c[0],
+                c[1] / (1 << 20) as f64,
+                c[4],
+                c[3],
+                c[2],
+            );
+        }
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -6541,6 +6710,7 @@ pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::beside_line as send_beside_line;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+mod cardfetch;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -7148,7 +7318,78 @@ impl Host {
                 fetched: None,
                 taken: 0,
                 out: 0,
+                inflight: if card_fetch() { self.make_card_inflight(RESULTS) } else { None },
             })
+        }
+    }
+
+    /// [`CardInflight`] for `results` bytes of the compare's results; `None` (and the old fetch) if the shader
+    /// or the memory cannot be had.
+    fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let made = (|| -> windows::core::Result<CardInflight> {
+            let mut code: Option<ID3DBlob> = None;
+            // SAFETY: the source and names live through the call; the out pointer is ours.
+            unsafe {
+                D3DCompile(
+                    cardfetch::CARD_FETCH.as_ptr().cast(),
+                    cardfetch::CARD_FETCH.len(),
+                    windows::core::s!("card fetch in flight"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    None,
+                )?;
+            }
+            let code = code.ok_or_else(windows::core::Error::empty)?;
+            let slots = cardfetch::slots_for(cardfetch::asked_bytes(std::env::var("LEONIDA_CARD_FETCH_MB").ok().as_deref()));
+            let (table, table_data) = self.shared_buffer(4 + results).ok_or_else(windows::core::Error::empty)?;
+            name(&table, || "card fetch in flight: tickets".into());
+            let fetched_bytes = u64::from(slots) * cardfetch::SLOT;
+            let (fetched, fetched_data) = self.shared_buffer(fetched_bytes).ok_or_else(windows::core::Error::empty)?;
+            name(&fetched, || "card fetch in flight: pieces".into());
+            // SAFETY: the mapping holds the counter; nothing of ours ran on the card with it yet.
+            unsafe { table_data.cast::<u32>().write_volatile(0) };
+            // SAFETY: the blob's own bytes; the root signature is inside the shader.
+            unsafe {
+                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                cardfetch::RESERVE.fetch_add(4 + results + fetched_bytes, Ordering::Relaxed);
+                Ok(CardInflight {
+                    root,
+                    pso,
+                    table: (table, table_data as usize, 4 + results),
+                    fetched: (fetched, fetched_data as usize, slots),
+                    landed: 0,
+                    brought: cardfetch::Brought::default(),
+                })
+            }
+        })();
+        match made {
+            Ok(inflight) => {
+                tracing::info!(
+                    slots = inflight.fetched.2,
+                    "card copies' pieces: the ones the compare flags are fetched inside their flights (LEONIDA_CARD_FETCH=1)"
+                );
+                Some(inflight)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "card copies' pieces: no fetch inside flights; they are fetched after their flight lands");
+                None
+            }
         }
     }
 
@@ -7384,6 +7625,8 @@ impl Host {
             sends: own.map(send::Own::memory),
             stamps,
             pending: None,
+            inflight: false,
+            inflight_landed: 0,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -7446,6 +7689,53 @@ impl Host {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
+            // The fetch inside the flight (`card_fetch`), behind the compare in the same list: only for
+            // submissions sent ahead (their landing is the one that fetches), only for the ranges that are
+            // landed. The ticket mark is read here, under the lock the landing raises it under.
+            let fetch = work.inflight.as_ref().filter(|_| flown).and_then(|inflight| {
+                let shape: Vec<(bool, bool, bool)> = plan
+                    .ranges
+                    .iter()
+                    .map(|r| (r.compared, r.picked, r.shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())))
+                    .collect();
+                let (which, every) = cardfetch::dispatches(true, &shape);
+                plan.inflight = every;
+                plan.inflight_landed = inflight.landed;
+                if which.is_empty() {
+                    return None;
+                }
+                let passes = which
+                    .into_iter()
+                    .map(|i| {
+                        let r = &plan.ranges[i];
+                        FetchPass {
+                            // SAFETY: a plain query of a live buffer.
+                            buffer: unsafe { r.shadow.buffer.GetGPUVirtualAddress() },
+                            size: r.shadow.card_hash_size() as u32,
+                            span: r.span,
+                            at: r.at,
+                        }
+                    })
+                    .collect();
+                // SAFETY: plain queries of live buffers.
+                let (differs, table, fetched) = unsafe {
+                    (
+                        work.differs.0.GetGPUVirtualAddress(),
+                        inflight.table.0.GetGPUVirtualAddress(),
+                        inflight.fetched.0.GetGPUVirtualAddress(),
+                    )
+                };
+                Some(FetchSet {
+                    root: inflight.root.clone(),
+                    pso: inflight.pso.clone(),
+                    differs,
+                    table,
+                    fetched,
+                    landed: inflight.landed,
+                    slots: inflight.fetched.2,
+                    passes,
+                })
+            });
             if defer_compare {
                 // The passes as below, settled here; the sender records them.
                 let passes: Vec<ComparePass> = plan
@@ -7476,6 +7766,7 @@ impl Host {
                     pso: work.pso.clone(),
                     differs,
                     passes: joined_compares(passes.into_iter(), compare_join()),
+                    fetch,
                 });
                 plan.lists.push((true, check));
                 work.out += 1;
@@ -7508,6 +7799,9 @@ impl Host {
                     });
                     let passes = joined_compares(passes, compare_join());
                     record_compare_passes(list, &work.root, &work.pso, work.differs.0.GetGPUVirtualAddress(), &passes);
+                    if let Some(fetch) = &fetch {
+                        record_fetch_passes(list, fetch);
+                    }
                     ownstamps::end(self, list, stamp);
                     list.Close()?;
                     list.cast()
@@ -7626,6 +7920,17 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
+        // With `card_fetch` the pieces are first looked for where the flights' own compare lists put them
+        // ([`Host::relay_card_inflight`]); only a landing that cannot take them from there fetches, as below.
+        if card_fetch() {
+            let all: Vec<&CardPlan> = plans.iter().map(|p| p.0).collect();
+            let landed = self.relay_card_inflight(&all);
+            inflight_tickets_landed(&all);
+            if landed {
+                return;
+            }
+            cardfetch::STATS[3].fetch_add(1, Ordering::Relaxed);
+        }
         let gathering = std::time::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7733,6 +8038,9 @@ impl Host {
                 true => behind,
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
+            // With `card_fetch` the next merge may be of a flight in the air now, with bytes from when it ran:
+            // only sends up to these plans' are older than it.
+            let after = if card_fetch() { behind } else { after };
             crate::shadow::relay_fetched(after);
             return;
         }
@@ -7799,6 +8107,18 @@ impl Host {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, LEONIDA_RELAY=1)")),
         };
+        // This fetch may bring bytes of flights in the air now: their own slots are older than what it puts in
+        // the CPU's side there (`relay_card_inflight`). Sends up to `after` are numbered, and the submission
+        // numbered `after` may not have its lists on the queue yet; every one before it has (the submission
+        // lock).
+        if card_fetch()
+            && after > 1
+            && let Some(inflight) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.inflight.as_mut())
+        {
+            for (shadow, lo, hi, _) in &pieces {
+                inflight.brought.add(shadow, *lo, *hi, after - 1);
+            }
+        }
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
@@ -7864,8 +8184,139 @@ impl Host {
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
             );
         }
-        // Sends up to `after` are of no use to any later merge.
-        crate::shadow::relay_fetched(after);
+        // Sends up to `after` are of no use to any later merge; with `card_fetch` only those up to these plans'
+        // are (`cardfetch::fallback_mark`).
+        let landed = plans.iter().map(|p| p.0.sent_as).max();
+        crate::shadow::relay_fetched(cardfetch::fallback_mark(card_fetch(), after, landed));
+    }
+
+    /// [`Host::relay_card_back`] with [`card_fetch`]: the pieces these plans' compares flagged are taken from
+    /// the slots their own compare lists copied them to ([`cardfetch::CARD_FETCH`]) and merged, plan by plan in
+    /// the line's order, with no list or wait of ours. `false` (nothing merged) if any plan cannot land so; the
+    /// caller then lands them all the old way, as without the switch.
+    ///
+    /// The merge's "fetched after" (`Shadow::card_merge_relay`) is the plan's own `sent_as`. `QUEUE_ORDER` is
+    /// raised only in `Host::card_before`, under the submission lock, held until the submission's lists and its
+    /// compare's list are on the queue behind its sync list: so when the compare's list ran, the card had
+    /// received exactly the sends 1..=`sent_as` of title bytes and no later one, which is what the merge's skip
+    /// of later sends asks. (The old fetch ran whenever it reached the queue and took the count at its own
+    /// ExecuteCommandLists.)
+    ///
+    /// When a landing goes the old way instead, all of it does: a fetch the old way brings the card's bytes as
+    /// they are now, newer than the slots of plans in the air then, and merging an older slot after it would put
+    /// a flight's bytes back over a later flight's. For the same reason the bytes such a fetch brought
+    /// (`CardInflight::brought`) are left out of the slots of flights whose lists were on the queue ahead of it.
+    ///
+    /// shortcut: all or nothing per landing, and a plan whose pieces overflow the slots lands the old way for
+    /// all its pieces, not only the ones left out. Not checked here: `LEONIDA_FETCH_CHECK` (copy queue only),
+    /// `LEONIDA_LAND` threads and `LEONIDA_UPCHECK`'s diagnostics look at the old fetch alone.
+    fn relay_card_inflight(&self, plans: &[&CardPlan]) -> bool {
+        use std::sync::Arc;
+        let _taking = crate::timeline::span("landing: pieces fetched inside their flights");
+        // (copy, lo, hi, where its bytes are, the plan's send)
+        let mut pieces: Vec<(Arc<crate::shadow::Shadow>, usize, usize, usize, u64)> = Vec::new();
+        {
+            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(work) = work.as_ref() else {
+                return false;
+            };
+            let Some(inflight) = &work.inflight else {
+                return false;
+            };
+            let dwords = (work.differs.2 / 4) as usize;
+            // SAFETY: the mappings of the results and the tickets. The compares and fetches of these plans have
+            // run, and their dwords are given to no other plan before these are done with (`card_done`).
+            let (differs, table) = unsafe {
+                (
+                    std::slice::from_raw_parts(work.differs.1 as *const u32, dwords),
+                    std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords),
+                )
+            };
+            let slots = inflight.fetched.2;
+            let mut seen = std::collections::HashSet::new();
+            for plan in plans {
+                let landed: Vec<&CardRange> = plan.ranges.iter().filter(|r| !r.picked).collect();
+                if landed.is_empty() {
+                    continue;
+                }
+                if !plan.inflight || landed.iter().any(|r| !r.compared) {
+                    return false;
+                }
+                let cuts: Vec<cardfetch::Cut> = landed
+                    .iter()
+                    .map(|r| cardfetch::Cut { copy: Arc::as_ptr(&r.shadow) as usize, first: r.span.first, pieces: r.span.pieces, at: r.at })
+                    .collect();
+                let picks = match cardfetch::picks(&cuts, differs, table, plan.inflight_landed, slots) {
+                    Ok(picks) => picks,
+                    Err(why) => {
+                        if why == cardfetch::Refusal::NoSlot {
+                            cardfetch::STATS[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        return false;
+                    }
+                };
+                for pick in picks {
+                    let r = landed[pick.range];
+                    let copy = cuts[pick.range].copy;
+                    let (lo, hi) = r.shadow.card_piece(&r.span, pick.piece);
+                    if lo >= hi || !seen.insert((copy, lo, hi, plan.sent_as)) {
+                        continue;
+                    }
+                    let from = cardfetch::piece_from(&r.span, pick.piece);
+                    if lo < from || (hi - from) as u64 > cardfetch::SLOT {
+                        return false;
+                    }
+                    let slot = inflight.fetched.1 + (pick.ticket % slots) as usize * cardfetch::SLOT as usize;
+                    // Bytes a fetch the old way brought after this flight ran.
+                    let newer = inflight.brought.newer(|b| Arc::ptr_eq(b, &r.shadow), plan.sent_as, lo, hi);
+                    for (a, b) in crate::shadow::outside(lo, hi, newer) {
+                        pieces.push((r.shadow.clone(), a, b, slot + (a - from), plan.sent_as));
+                    }
+                }
+            }
+        }
+        // The compare's results say where the ranges that were only looked at changed.
+        if let Some(differs) = {
+            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
+        } {
+            // SAFETY: as above.
+            let differs = unsafe { std::slice::from_raw_parts(differs.0 as *const u32, differs.1) };
+            for plan in plans {
+                plan.picked_found(differs);
+            }
+        }
+        // Shaders wrote these: the copies that only shaders write are found by it.
+        crate::shadow::elide::fetched(pieces.iter().map(|(shadow, lo, hi, ..)| (shadow, *lo, *hi)));
+        // Outside the lock: no slot of these plans is written over before their tickets are landed
+        // (`inflight_tickets_landed`, after this).
+        let merging = std::time::Instant::now();
+        let mut title = Vec::new();
+        let (mut written, mut bytes) = (0u64, 0u64);
+        for (shadow, lo, hi, at, after) in &pieces {
+            // SAFETY: inside the mapping of the slots (checked above); the copy into it ran in the plan's
+            // flight, which the card has run.
+            let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
+            let merged = shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+            shadow.walls_merged(gpu.len(), merged);
+            written += merged as u64;
+            bytes += (hi - lo) as u64;
+        }
+        for plan in plans {
+            for r in plan.ranges.iter().filter(|r| !r.picked) {
+                crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+            }
+        }
+        crate::land::spent(crate::land::stat::CARD, merging);
+        COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+        cardfetch::STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+        cardfetch::STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        cardfetch::STATS[4].fetch_add(1, Ordering::Relaxed);
+        // The next merge is of a later plan, or a fetch the old way sent now.
+        if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
+            crate::shadow::relay_fetched(last);
+        }
+        true
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
@@ -14172,6 +14623,7 @@ impl Meter {
         crate::draw::list_alias_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::tablewrites::stale_line(frames);
+        crate::tablewrites::line(frames);
         crate::descriptor::sync_line(frames);
         crate::port_descriptors::line(frames);
         late_line(frames);

@@ -2098,6 +2098,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.no_room.swap(0, Relaxed) != 0 {
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
+        // Over the name `host_texture` gave it: the title's own name for the object, for a report of
+        // a lost card (`LEONIDA_TITLE_NAMES`).
+        if let Some(label) = crate::object::title_name(this) {
+            crate::host::name(&texture, || label);
+        }
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -4655,6 +4660,8 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     let mut f = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
     f[0] = resource_query as *const ();
     f[2] = resource_release as *const ();
+    f[4] = object::set_resource_private_data as *const (); // 0x20
+    f[6] = object::set_resource_name as *const (); // 0x30
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = map as *const (); // 0x40
     f[9] = unmap as *const (); // 0x48

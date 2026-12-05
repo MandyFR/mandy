@@ -137,6 +137,18 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if unsafe { crate::alias_pool::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("alias pool enlarged ({})", crate::alias_pool::ALIAS_POOL_ENV);
     }
+    // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`, after CNF-Larp): a
+    // detour of `desc_view_pool_free`, placed only for the 1.0.2.1 hash and the function's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if unsafe { crate::view_slot_return::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("freed view slots told to the GPU layer ({})", crate::view_slot_return::VIEW_SLOT_RETURN_ENV);
+    }
+    // Leonida: the mouse turning the camera 1:1 (`LEONIDA_KEYBOARD=1`, after GIMZZY larp): an entry hook of the title's
+    // look input, placed only for the 1.0.2.1 hash and the function's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::keyboard_look::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("mouse look 1:1 ({})", crate::keyboard_look::KEYBOARD_ENV);
+    }
     // Leonida: the game patches after VI-Patch (`vipatch.rs`, docs/vi_patch.md), for the title's executable
     // only (its DLLs come here too): 60 frames a second always, the others by their switches.
     if !loaded.info.is_dll() {
