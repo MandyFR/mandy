@@ -2692,6 +2692,38 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
+    /// `D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`: the most render targets one
+    /// `OMSetRenderTargets` call names. D3D12 refuses more.
+    pub(super) const RENDER_TARGETS: usize = 8;
+
+    /// The render target handles of an `OMSetRenderTargets` call: the first
+    /// [`RENDER_TARGETS`] of the title's array, or with one range (the PC's
+    /// `RTsSingleHandleToDescriptorRange`) that many following the first at
+    /// the render target view size (128 bytes). A count past that is cut as
+    /// D3D12 cuts it: a count of `u32::MAX` used to size a heap vector here
+    /// (32 GB, and a refused allocation aborts the process) and any count past
+    /// eight reached the host list, whose command D3D12 then refused.
+    ///
+    /// After TrustNo1/Darner `678a9d7fbc` (#427, GPL-3.0-or-later).
+    pub(super) fn target_handles(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        range: &mut [u64; RENDER_TARGETS],
+    ) -> &[u64] {
+        let count = (count as usize).min(RENDER_TARGETS);
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            for (i, slot) in range[..count].iter_mut().enumerate() {
+                *slot = first + 128 * i as u64;
+            }
+            &range[..count]
+        } else {
+            items(handles, count as u32)
+        }
+    }
+
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         with_state!(
             this,
@@ -2868,7 +2900,8 @@ mod state {
         );
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
-    /// follow the first at the render target view size (128 bytes).
+    /// follow the first at the render target view size (128 bytes). At most
+    /// [`RENDER_TARGETS`], as D3D12 takes ([`target_handles`]).
     pub(super) extern "system" fn targets(
         this: This,
         count: u32,
@@ -2876,20 +2909,15 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
-        } else {
-            items(handles, count).to_vec()
-        };
+        let mut range = [0u64; RENDER_TARGETS];
+        let handles = target_handles(count, handles, one_range, &mut range);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state!(
             this,
             "a long list call: OMSetRenderTargets",
             [self::targets as *const () as usize, 0],
-            |list, s| s.set_targets(list, &handles, depth)
+            |list, s| s.set_targets(list, handles, depth)
         );
     }
     pub(super) extern "system" fn draw(
@@ -3662,6 +3690,31 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// `OMSetRenderTargets` takes at most `D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`
+    /// (8) targets, as D3D12 does: a count past that is cut, not sized into a
+    /// heap vector (32 GB for a count of `u32::MAX`, which aborts on a refused
+    /// allocation) and not bound on the host list.
+    #[cfg(windows)]
+    #[test]
+    fn render_target_counts_past_eight_take_the_first_eight() {
+        let mut range = [0u64; 8];
+        // One range: the eight views that follow the first, not nine.
+        let first = 0x4000u64;
+        let taken = state::target_handles(9, &first, 1, &mut range);
+        let expected: Vec<u64> = (0..8).map(|i| first + 128 * i).collect();
+        assert_eq!(taken, expected.as_slice());
+        // The title's own array: the first eight handles of sixteen.
+        let title: Vec<u64> = (0..16).map(|i| 0x1000 + 128 * i).collect();
+        let taken = state::target_handles(16, title.as_ptr(), 0, &mut range);
+        assert_eq!(taken, &title[..8]);
+        // A count no array could hold: eight handles are read, not 4,294,967,295.
+        let taken = state::target_handles(u32::MAX, title.as_ptr(), 0, &mut range);
+        assert_eq!(taken, &title[..8]);
+        // No handles at all: nothing is bound.
+        assert!(state::target_handles(8, std::ptr::null(), 0, &mut range).is_empty());
+        assert!(state::target_handles(8, std::ptr::null(), 1, &mut range).is_empty());
+    }
 
     /// A copy (DMA) list is type 16 and gets its own table: Close and Reset as the graphics list's, its
     /// copy methods the logged failure, never the graphics list's draw or copy that sits at the same slot.
