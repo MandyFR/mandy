@@ -793,11 +793,15 @@ int main() {
                 return true;
             };
             // One PresentX of `count` planes, a fresh token for all; the swapchain frame is read back into `frame`.
-            const auto present_planes = [&](rt::d3d12::XboxPresentPlaneParameters* planes_, UINT count_, HRESULT want = S_OK) {
+            // `accepted`, when given, says whether PresentX returned `want`, whatever the read back then gave.
+            const auto present_planes = [&](rt::d3d12::XboxPresentPlaneParameters* planes_, UINT count_, HRESULT want = S_OK,
+                                            bool* accepted = nullptr) {
+                if (accepted) *accepted = false;
                 clock.advance_us(4 * period);
                 if (!next_token(token)) return false;
                 for (UINT i = 0; i < count_; ++i) planes_[i].Token = token;
                 if (xbox.PresentX(count_, planes_, nullptr) != want) return false;
+                if (accepted) *accepted = true;
                 return want != S_OK || grab(frame);
             };
             const auto parameters = [&](Source& s, const XboxViewRect* place, int filter, int color_space = 0,
@@ -1304,7 +1308,8 @@ int main() {
             std::printf("compose: bad placements, depth and multisampled sources refused: ok\n");
 
             // F: the window changes size between composed presents (the swapchain is recreated, possibly in the middle of a
-            // present after an out-of-date acquire): the compose target follows, pixels match the model at the new size.
+            // present after an out-of-date acquire or present): the compose target follows, pixels match the model at the
+            // new size.
             const UINT sizes[][2] = {{400, 300}, {200, 150}, {width, height}};
             for (const auto& size : sizes) {
                 RECT outer{0, 0, LONG(size[0]), LONG(size[1])};
@@ -1313,11 +1318,22 @@ int main() {
                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 pump();
                 want_w = want_h = 0;  // the first present after a resize may still be at the old size (suboptimal swapchain)
+                bool again = true;    // one present a size may be out of date
                 for (int round = 0; round < 3; ++round) {
                     one = parameters(quad.source, &middle_half, xbox_scale_filter_point);
-                    // (A present the driver reports out of date right after the resize is not counted as shown, so the counter
-                    // is not checked here; the frame is still composed and read back.)
-                    EXPECT(present_planes(&one, 1));
+                    // A present the driver reports out of date right after the resize is not shown: PresentX succeeds, the
+                    // count of composed presents stays, and read_back() has no frame until one is shown. The counter is not
+                    // asserted here; it only tells an unshown present from a shown one. The next present recreates the
+                    // swapchain and is shown; only a present that was accepted but not shown is presented again, once a size.
+                    const std::uint64_t composed_then = xbox.presenter().composed_presents();
+                    bool accepted = false;
+                    bool shown = present_planes(&one, 1, S_OK, &accepted);
+                    if (!shown && accepted && again && xbox.presenter().composed_presents() == composed_then) {
+                        again = false;
+                        one = parameters(quad.source, &middle_half, xbox_scale_filter_point);
+                        shown = present_planes(&one, 1);
+                    }
+                    EXPECT(shown);
                     // Whatever size the frame has, it must be the composition at that size (no stale or mis-sized target).
                     Ref_plane resized = model(quad, &middle_half, true);
                     resized.dest[0] = middle_half.left * double(frame.extent.width);
