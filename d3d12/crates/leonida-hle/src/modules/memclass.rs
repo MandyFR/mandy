@@ -16,7 +16,6 @@
 //! `cpu` or `noaccess` class (`MEMCLASS_CHECK`). Neither changes what is done with the memory.
 
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, Once};
 use std::time::Duration;
@@ -272,11 +271,13 @@ fn checking() -> bool {
 /// `TABLE` is the lock of the title's own allocations and frees, which the copy threads must not meet.
 type Snap = Vec<(usize, usize, u8)>;
 
-/// The snapshot the hook reads (null until the first publication); owned by [`publish`].
+/// The snapshot the hook reads (null until the first publication); owned by [`Publisher`].
 static SNAP: AtomicPtr<Snap> = AtomicPtr::new(std::ptr::null_mut());
-/// Snapshots kept after they were replaced, so that a reader that took the pointer just before still
-/// reads a live vector (a lookup lasts nanoseconds; the oldest is freed after this many publications).
-const GRACE: usize = 3;
+/// Counts the changes of the table (`asked`, `freed`): the publisher copies it only when this moved.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Most bytes of snapshots published in all: the replaced ones are never freed (a reader may hold a
+/// pointer for any time), so past this nothing more is published, and that is said once.
+const SNAPSHOT_BUDGET: usize = 64 << 20;
 
 impl Table {
     fn snapshot(&self) -> Snap {
@@ -284,16 +285,48 @@ impl Table {
     }
 }
 
-/// Replaces the snapshot by the table as it is now; `retired` holds the replaced ones.
-fn publish(retired: &mut VecDeque<Box<Snap>>) {
-    let fresh = Box::into_raw(Box::new(table().snapshot()));
-    let old = SNAP.swap(fresh, Ordering::AcqRel);
-    if !old.is_null() {
-        // SAFETY: it came from `Box::into_raw` here and nothing else frees it.
-        retired.push_back(unsafe { Box::from_raw(old) });
+/// Publishes snapshots of the table for [`class_index`]. Every snapshot it makes is leaked on purpose:
+/// it stays alive for the life of the process, so no reader can meet a freed one.
+struct Publisher {
+    /// Snapshots made.
+    made: usize,
+    bytes: usize,
+    budget: usize,
+    /// The generation of the table the last snapshot shows (`u64::MAX`: none yet).
+    seen: u64,
+    full: bool,
+}
+
+impl Publisher {
+    fn new(budget: usize) -> Publisher {
+        Publisher { made: 0, bytes: 0, budget, seen: u64::MAX, full: false }
     }
-    while retired.len() > GRACE {
-        retired.pop_front();
+
+    /// Publishes the table if it changed since the last snapshot; whether a snapshot was made.
+    fn publish(&mut self) -> bool {
+        self.publish_at(GENERATION.load(Ordering::Acquire), || table().snapshot())
+    }
+
+    /// [`Publisher::publish`] with the table's generation and a way to copy it.
+    fn publish_at(&mut self, generation: u64, copy: impl FnOnce() -> Snap) -> bool {
+        if generation == self.seen || self.full {
+            return false;
+        }
+        let snap = copy();
+        let size = snap.len() * size_of::<(usize, usize, u8)>();
+        if self.bytes + size > self.budget {
+            self.full = true;
+            tracing::warn!(
+                "MEMCLASS: {} MiB of table snapshots published, no more: the classes the copy layer reads stay as they were",
+                self.bytes >> 20
+            );
+            return false;
+        }
+        self.bytes += size;
+        self.seen = generation;
+        SNAP.store(Box::into_raw(Box::new(snap)), Ordering::Release);
+        self.made += 1;
+        true
     }
 }
 
@@ -309,7 +342,7 @@ fn lookup(snap: &Snap, address: u64) -> u8 {
 /// snapshot, without taking `TABLE` (it is up to a second old).
 pub(crate) fn class_index(address: u64) -> u8 {
     let snap = SNAP.load(Ordering::Acquire);
-    // SAFETY: published by `publish`, which frees a replaced one only after `GRACE` more publications.
+    // SAFETY: published by `Publisher`, which never frees a snapshot.
     unsafe { snap.as_ref() }.map_or((CLASSES.len() - 1) as u8, |s| lookup(s, address))
 }
 
@@ -336,6 +369,7 @@ pub(crate) fn asked(ask: Ask, at: usize, len: usize, flags: u64, protect: u32) {
         Ask::Set => table.set(at, len, flags, protect),
         Ask::Fill => table.fill(at, len, flags, protect),
     }
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// The title freed or decommitted `[at, at + len)`.
@@ -344,6 +378,7 @@ pub(crate) fn freed(at: usize, len: usize) {
         return;
     }
     let gone = table().remove(at, len);
+    GENERATION.fetch_add(1, Ordering::Release);
     for (class, bytes) in gone.iter().enumerate() {
         COUNTERS.freed[class].fetch_add(*bytes as u64, Ordering::Relaxed);
     }
@@ -377,16 +412,15 @@ pub(crate) fn line() -> String {
 fn start_log() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let mut retired = VecDeque::new();
-        publish(&mut retired);
+        let mut publisher = Publisher::new(SNAPSHOT_BUDGET);
+        publisher.publish();
         leonida_gpu::classes::register(class_index, checking());
         let spawned = std::thread::Builder::new().name("memclass".into()).spawn(move || {
             let mut last = String::new();
-            let mut retired = retired;
             let mut tick = 0u64;
             loop {
                 std::thread::sleep(SNAPSHOT_EVERY);
-                publish(&mut retired);
+                publisher.publish();
                 tick += 1;
                 if !tick.is_multiple_of(PERIOD.as_secs() / SNAPSHOT_EVERY.as_secs()) {
                     continue;
@@ -520,8 +554,7 @@ mod tests {
             }
         }
         // The hook reads the snapshot, not the table: before a publication it knows nothing of them.
-        let mut retired = VecDeque::new();
-        publish(&mut retired);
+        Publisher::new(SNAPSHOT_BUDGET).publish();
         for (i, class) in CLASSES.iter().enumerate() {
             let at = (base + i * 0x10_0000) as u64;
             assert_eq!(usize::from(class_index(at)), i, "{}", class.name());
@@ -535,17 +568,32 @@ mod tests {
     #[test]
     fn the_hook_does_not_take_the_table_lock() {
         let _turn = SNAPSHOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut retired = VecDeque::new();
-        publish(&mut retired);
+        Publisher::new(SNAPSHOT_BUDGET).publish();
         let held = table();
         // With the title's lock held by another thread the hook still answers.
         let answer = std::thread::spawn(|| class_index(0x1234)).join().unwrap();
         assert_eq!(usize::from(answer), CLASSES.len() - 1);
         drop(held);
-        for _ in 0..GRACE + 2 {
-            publish(&mut retired);
-        }
-        assert_eq!(retired.len(), GRACE, "the old snapshots are freed past the grace");
+    }
+
+    #[test]
+    fn no_new_copy_while_the_generation_stands_and_none_past_the_budget() {
+        let _turn = SNAPSHOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = Publisher::new(1 << 20);
+        let copy = || vec![(0x1000usize, 0x2000usize, 0u8)];
+        assert!(p.publish_at(5, copy), "the first one");
+        assert!(!p.publish_at(5, || panic!("copied again at the same generation")));
+        assert_eq!(p.made, 1);
+        assert!(p.publish_at(6, copy));
+        assert_eq!(p.made, 2);
+        // A budget of two entries: the third snapshot does not fit, and the publisher stays full.
+        let mut small = Publisher::new(2 * size_of::<(usize, usize, u8)>());
+        assert!(small.publish_at(1, copy));
+        assert!(small.publish_at(2, copy));
+        assert!(!small.publish_at(3, copy));
+        assert!(small.full);
+        assert!(!small.publish_at(4, || panic!("copied after the budget")));
+        assert_eq!(small.made, 2);
     }
 
     #[test]
