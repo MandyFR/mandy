@@ -870,14 +870,15 @@ fn note_family(p: &Arc<Pending>) {
 const FAMILIES_MOST: usize = 8192;
 
 /// Keeps `families` to [`FAMILIES_MOST`]: past it the families with no pipeline alive go first,
-/// then, if the title still keeps more, arbitrary ones other than `keep` (a family evicted
-/// only loses the siblings it could have queued ahead).
+/// then, if the title still keeps more than 7/8 of the most, arbitrary ones other than `keep`
+/// (a family evicted only loses the siblings it could have queued ahead). It goes down to 7/8,
+/// not to just under the most, so that the walk under the lock comes once in a thousand notes.
 fn trim_families(families: &mut std::collections::HashMap<u64, Vec<std::sync::Weak<Pending>>>, keep: u64) {
     if families.len() <= FAMILIES_MOST {
         return;
     }
     families.retain(|&k, f| k == keep || f.iter().any(|q| q.strong_count() > 0));
-    let over = families.len().saturating_sub(FAMILIES_MOST);
+    let over = families.len().saturating_sub(FAMILIES_MOST / 8 * 7);
     if over > 0 {
         let drop: Vec<u64> = families.keys().copied().filter(|&k| k != keep).take(over).collect();
         for k in drop {
@@ -3127,7 +3128,7 @@ mod tests {
             map.insert(k, vec![Arc::downgrade(&live)]);
         }
         trim_families(&mut map, 7);
-        assert_eq!(map.len(), FAMILIES_MOST);
+        assert_eq!(map.len(), FAMILIES_MOST / 8 * 7);
         assert!(map.contains_key(&7), "the family just noted stays");
         // Families whose pipelines are gone go before any live one.
         let mut map = std::collections::HashMap::new();
