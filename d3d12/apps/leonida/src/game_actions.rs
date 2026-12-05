@@ -858,7 +858,15 @@ impl Game {
             // A script's natives: done here, with no line a batch in the log (a script asks every update).
             if let Request::Natives(calls) = &request {
                 // SAFETY: forwarded from this function's contract; the arguments are the script's.
+                // The scratch is this batch's: zeroed before it, copied out after it (only this thread writes it).
+                let scratch = script_scratch();
+                // SAFETY: 32 slots of ours, leaked once and never freed; the title writes there only inside the
+                // natives below, on this thread.
+                unsafe { std::ptr::write_bytes(scratch, 0, SCRATCH_SLOTS) };
                 let out: Vec<Option<[u64; 4]>> = calls.iter().map(|(hash, args)| unsafe { self.native(*hash, args) }.ok()).collect();
+                // SAFETY: as above.
+                let left = unsafe { std::slice::from_raw_parts(scratch, SCRATCH_SLOTS) }.to_vec();
+                let out = (out, left);
                 let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
                 // A script that never reads them does not fill the memory: the oldest go.
                 if kept.len() >= 64 {
@@ -997,7 +1005,21 @@ unsafe extern "win64" fn copy_ticket(to: *mut u32, from: *const u32) {
 unsafe extern "win64" fn drop_ticket(_ticket: *mut u32) {}
 
 /// What the natives a script asked for gave, a list a batch, until the script takes them.
-static SCRIPT_RESULTS: Mutex<VecDeque<Vec<Option<[u64; 4]>>>> = Mutex::new(VecDeque::new());
+static SCRIPT_RESULTS: Mutex<VecDeque<(Vec<Option<[u64; 4]>>, Vec<u64>)>> = Mutex::new(VecDeque::new());
+
+/// How many 8-byte slots the scratch of a script's natives has.
+const SCRATCH_SLOTS: usize = 32;
+
+/// The scratch: memory of ours the natives of a batch may write through the pointers a script gives them
+/// (`leonida.native_scratch`), made once and kept for the run.
+fn script_scratch() -> *mut u64 {
+    static AT: OnceLock<usize> = OnceLock::new();
+    *AT.get_or_init(|| Box::leak(Box::new([0u64; SCRATCH_SLOTS])).as_mut_ptr() as usize) as *mut u64
+}
+
+fn script_scratch_address() -> Option<u64> {
+    Some(script_scratch() as u64)
+}
 
 /// `leonida.game(text)`: one of the commands of `LEONIDA_GAME_ACTIONS_RUN`, queued.
 fn script_command(text: &str) -> Result<(), String> {
@@ -1025,7 +1047,7 @@ fn script_natives(calls: Vec<(u64, Vec<u64>)>) -> Result<(), String> {
     Ok(())
 }
 
-fn script_results() -> Vec<Vec<Option<[u64; 4]>>> {
+fn script_results() -> Vec<(Vec<Option<[u64; 4]>>, Vec<u64>)> {
     SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
 }
 
@@ -1305,6 +1327,7 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         command: script_command,
         natives: script_natives,
         results: script_results,
+        scratch: script_scratch_address,
         look: script_look,
         exit: script_exit,
     });
