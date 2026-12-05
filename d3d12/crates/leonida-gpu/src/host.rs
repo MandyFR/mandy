@@ -8962,6 +8962,10 @@ impl Host {
                     lists.push(list.record_prelude(&plan));
                 }
             }
+            // `None` when the cast fails, not nothing: `firsts` holds the position of each run's first
+            // list, so a run that left no entry would shift every later run's range. The cast is the
+            // upcast of a graphics list to its base interface, which always succeeds; a `None` would be
+            // a null entry in `ExecuteCommandLists`, so it is not expected to happen.
             lists.push(list.list.cast().ok());
         }
         let ticket = (!prelude_jobs.is_empty()).then(|| prelude_worker().start(std::mem::take(&mut prelude_jobs)));
