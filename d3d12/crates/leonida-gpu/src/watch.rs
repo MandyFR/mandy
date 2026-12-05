@@ -4549,6 +4549,8 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
+    // The alias pool's shared host copies over pages it no longer shows (`LEONIDA_ALIAS_SHARE=1`).
+    crate::poolshare::remapped(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();

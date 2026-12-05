@@ -938,8 +938,26 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// The live sections of the alias pool (`LEONIDA_ALIAS_POOL=1`).
-static POOL_SECTIONS: AtomicUsize = AtomicUsize::new(0);
+/// Whether an alias pool is claimed (`LEONIDA_ALIAS_POOL=1`): one at a time, taken by [`PoolClaim::take`] with a
+/// compare-and-swap (two allocations at once cannot both take it) and given back when the last section of the
+/// pool is gone.
+static POOL_CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The claim on the pool, held by each of its sections and by the allocation making them (so that a failed
+/// allocation gives it back too).
+struct PoolClaim;
+
+impl PoolClaim {
+    fn take() -> Option<Arc<PoolClaim>> {
+        POOL_CLAIMED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Arc::new(PoolClaim))
+    }
+}
+
+impl Drop for PoolClaim {
+    fn drop(&mut self) {
+        POOL_CLAIMED.store(false, Ordering::Release);
+    }
+}
 
 struct Section {
     handle: HANDLE,
@@ -952,6 +970,8 @@ struct Section {
     /// The alias pool's (`LEONIDA_ALIAS_POOL=1`, [`super::xmem_alias`]): a view of it is not committed when it is
     /// mapped; a touch of a page of one commits that page.
     pool: bool,
+    /// The pool's claim, held while any section of the pool lives.
+    _claim: Option<Arc<PoolClaim>>,
 }
 
 impl Section {
@@ -1053,9 +1073,6 @@ impl Drop for Section {
                     Value: base as *mut c_void,
                 })
             };
-        }
-        if self.pool {
-            POOL_SECTIONS.fetch_sub(1, Ordering::AcqRel);
         }
         leonida_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
@@ -1307,11 +1324,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Leonida (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the allocation of the alias pool's size, which the loader
     // gave the title (`leonida_loader::alias_pool`), is the pool: its views are not committed at the mapping.
     // Under Wine a section is committed whole and free until touched, so nothing changes there.
-    // One pool at a time (an explicit claim: [`POOL_SECTIONS`] counts the live sections of one): a second
-    // allocation of the same size while the first lives is made as any other.
-    let pool = !on_wine()
-        && leonida_loader::alias_pool::is_pool_allocation(n)
-        && POOL_SECTIONS.load(Ordering::Acquire) == 0;
+    // One pool at a time (an explicit claim, [`PoolClaim`]): a second allocation of the same size while the first
+    // lives, or at the same moment, is made as any other.
+    let claim = (!on_wine() && leonida_loader::alias_pool::is_pool_allocation(n)).then(PoolClaim::take).flatten();
+    let pool = claim.is_some();
     if pool {
         super::xmem_alias::enable();
     }
@@ -1349,10 +1365,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             pool,
+            _claim: claim.clone(),
         }));
-        if pool {
-            POOL_SECTIONS.fetch_add(1, Ordering::AcqRel);
-        }
     }
     tracing::debug!(
         n,
@@ -3554,6 +3568,22 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_allocations_cannot_both_claim_the_alias_pool() {
+        // One claim at a time, taken atomically; given back with the last holder (a section, or the allocation
+        // that failed).
+        let first = PoolClaim::take().expect("free");
+        assert!(PoolClaim::take().is_none());
+        let held = first.clone();
+        drop(first);
+        assert!(PoolClaim::take().is_none(), "a section still holds it");
+        drop(held);
+        let again = PoolClaim::take();
+        assert!(again.is_some());
+        drop(again);
+        assert!(!POOL_CLAIMED.load(Ordering::Acquire));
+    }
+
     use super::*;
 
     /// The 32-bit requests are placed in the window of 2-4 GiB, every other in the title's range;
