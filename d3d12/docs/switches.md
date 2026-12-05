@@ -711,6 +711,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_BCPACK_CACHE` | see the code |  |  |  | `leonida-hle/modules/bcpack_cache.rs` +1 | ...ries go first when the folder is over its size. Off unless `LEONIDA_BCPACK_CACHE=1`.... |
 | `LEONIDA_BCPACK_CACHE_GB` | see the code |  |  |  | `leonida-hle/modules/bcpack_cache.rs` | `LEONIDA_BCPACK_CACHE_GB=&lt;n&gt;` bounds the size (8 by default). |
 | `LEONIDA_BCPACK_DUMP` | see the code |  |  | yes | `leonida-hle/modules/dstorage.rs` | Leonida: with `LEONIDA_BCPACK_DUMP=&lt;folder&gt;`, the first 400 BCPack streams of each BC format are written there as they come (`bc&lt;n&gt;-&lt;k&gt;.bin`: the format and the unpacked size as two little-endian u32, then the stream), t... |
+| `LEONIDA_DSP_CLIP_STATS` | see the code |  |  |  | `leonida-hle/modules/dsp.rs` | Whether the clipping counters run (`LEONIDA_DSP_CLIP_STATS=1`; off unless set to 1). |
 | `LEONIDA_DSP_CONVOLVE` | see the code |  |  |  | `leonida-hle/modules/dsp.rs` | `LEONIDA_DSP_CONVOLVE=0` turns that off. shortcut: stereo and 512-frame convolutions and the other block transforms are not computed; their outputs are zeros. |
 | `LEONIDA_DSP_GAIN` | see the code |  |  |  | `leonida-hle/modules/dsp.rs` | What the computed convolutions are scaled by: `LEONIDA_DSP_GAIN`, else 1. |
 | `LEONIDA_DSP_RAMP` | see the code |  |  |  | `leonida-hle/modules/dsp.rs` | Whether a command's two gains are a ramp over the block (`LEONIDA_DSP_RAMP=1`) instead of the first one held for the whole block (the default). |
