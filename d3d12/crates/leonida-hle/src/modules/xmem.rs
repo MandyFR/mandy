@@ -1870,18 +1870,8 @@ fn slice_key(slice: &Slice) -> (usize, usize) {
 /// which equals nothing).
 #[cfg(test)]
 fn classify_remap<T: PartialEq>(shown: &[Option<T>], wanted: &[Option<T>]) -> RemapClass {
-    classify_pages(shown.iter().zip(wanted).map(|(a, b)| (a, b)), shown.len(), wanted.len())
-}
-
-/// [`classify_remap`] over the pairs (shown, wanted) of the pages in common, and the number of pages of
-/// each side: no allocation, so the call that counts costs no more than it must.
-fn classify_pages<'a, T: PartialEq + 'a>(
-    pairs: impl Iterator<Item = (&'a Option<T>, &'a Option<T>)>,
-    shown_len: usize,
-    wanted_len: usize,
-) -> RemapClass {
-    let same = pairs.filter(|(a, b)| a.is_some() && a == b).count();
-    classify_count(same, shown_len, wanted_len)
+    let same = shown.iter().zip(wanted).filter(|(a, b)| a.is_some() && a == b).count();
+    classify_count(same, shown.len(), wanted.len())
 }
 
 fn classify_count(same: usize, shown_len: usize, wanted_len: usize) -> RemapClass {
