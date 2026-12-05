@@ -77,10 +77,6 @@ LEONIDA_TEXBACK_RANGE_LOCK=1
 LEONIDA_QUEUE_SUSPEND=1
 LEONIDA_HWRT_BLAS_DIRECT=1
 LEONIDA_REFLEX=1
-# Alias pool (MoonEyes' ports, 2026-12-05): host copies of render targets share memory on budgets under 10 GiB. No
-# known regression; on in the beta after oreofr-agent's run on the RTX 4070 laptop (8 GB). =0 turns each off.
-LEONIDA_ALIAS_POOL=1
-LEONIDA_ALIAS_SHARE=1
 # Hardware RT (oreofr-agent ports, 2026-12-05): readable_len probes the pages (#115: no frame-rate change on an
 # RTX 4070) and a refit reads only a source whose build was submitted (#446).
 LEONIDA_HWRT_READABLE_PROBE=1
