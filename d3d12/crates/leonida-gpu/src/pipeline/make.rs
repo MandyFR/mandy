@@ -782,6 +782,11 @@ fn kept_counts() -> (u64, u64, u64) {
     (LET_GO.load(Ordering::Relaxed), KEPT_GRAPHICS.load(Ordering::Relaxed), private_mb())
 }
 
+/// Graphics pipelines kept, without the system call [`kept_counts`] makes.
+pub(super) fn kept_graphics() -> u64 {
+    KEPT_GRAPHICS.load(Ordering::Relaxed)
+}
+
 fn private_mb() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

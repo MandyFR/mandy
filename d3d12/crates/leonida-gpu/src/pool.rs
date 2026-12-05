@@ -641,6 +641,12 @@ pub(crate) fn texture_room() -> u64 {
     (TEXTURE_BLOCKS.load(Ordering::Relaxed) as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// Bytes of the texture blocks and of the staging blocks now (`LEONIDA_COMMIT_BREAKDOWN`).
+#[cfg(windows)]
+pub(crate) fn block_bytes() -> [u64; 2] {
+    [&TEXTURE_BLOCKS, &STAGING_BLOCKS].map(|blocks| blocks.load(Ordering::Relaxed) as u64 * BLOCK)
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
