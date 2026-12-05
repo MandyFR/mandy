@@ -850,11 +850,33 @@ fn note_family(p: &Arc<Pending>) {
         return;
     }
     let mut families = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
-    let family = families.get_or_insert_default().entry(p.family).or_default();
+    let map = families.get_or_insert_default();
+    let family = map.entry(p.family).or_default();
     family.push(Arc::downgrade(p));
     // (Pipelines the title has released leave the list now and then.)
     if family.len() >= 16 && family.len().is_power_of_two() {
         family.retain(|q| q.strong_count() > 0);
+    }
+    trim_families(map, p.family);
+}
+
+/// Most families kept ([`FAMILIES`]); one is a few words per pipeline.
+const FAMILIES_MOST: usize = 8192;
+
+/// Keeps `families` to [`FAMILIES_MOST`]: past it the families with no pipeline alive go first,
+/// then, if the title still keeps more, arbitrary ones other than `keep` (a family evicted
+/// only loses the siblings it could have queued ahead).
+fn trim_families(families: &mut std::collections::HashMap<u64, Vec<std::sync::Weak<Pending>>>, keep: u64) {
+    if families.len() <= FAMILIES_MOST {
+        return;
+    }
+    families.retain(|&k, f| k == keep || f.iter().any(|q| q.strong_count() > 0));
+    let over = families.len().saturating_sub(FAMILIES_MOST);
+    if over > 0 {
+        let drop: Vec<u64> = families.keys().copied().filter(|&k| k != keep).take(over).collect();
+        for k in drop {
+            families.remove(&k);
+        }
     }
 }
 
@@ -3092,6 +3114,29 @@ mod tests {
     }
 
     #[test]
+    fn the_families_are_kept_to_a_most() {
+        let mut map = std::collections::HashMap::new();
+        let live = Arc::new(Pending::new(Vec::new(), None));
+        for k in 0..(FAMILIES_MOST as u64 + 100) {
+            map.insert(k, vec![Arc::downgrade(&live)]);
+        }
+        trim_families(&mut map, 7);
+        assert_eq!(map.len(), FAMILIES_MOST);
+        assert!(map.contains_key(&7), "the family just noted stays");
+        // Families whose pipelines are gone go before any live one.
+        let mut map = std::collections::HashMap::new();
+        for k in 0..(FAMILIES_MOST as u64 + 100) {
+            let dead = Arc::new(Pending::new(Vec::new(), None));
+            map.insert(k, vec![Arc::downgrade(&dead)]);
+        }
+        map.insert(u64::MAX, vec![Arc::downgrade(&live)]);
+        trim_families(&mut map, 0);
+        assert!(map.contains_key(&u64::MAX));
+        assert!(map.contains_key(&0));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
     fn a_compute_pipeline_made_meanwhile_ends_the_dispatch_wait() {
         let p = Arc::new(Pending::new(Vec::new(), None));
         assert!(p.graphics.is_none());
@@ -3110,6 +3155,16 @@ mod tests {
         assert!(p.made.get().is_some());
         assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
         assert!(COMPUTE_WAITED.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn a_compute_wait_ends_at_its_bound_with_the_pipeline_not_made() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let began = Instant::now();
+        wait_for_compute(&p, 1_000_001, Duration::from_millis(100));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(p.made.get().is_none(), "not built on the waiting thread");
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
     }
 
     /// A pass over the screen the title created is in the screen list from then on: the screen
@@ -3131,16 +3186,6 @@ mod tests {
         // Asked for later while queued: promoted without a second entry.
         assert_eq!(queue.push_as_screen(&other, EARLY, false, true), Some(true));
         assert_eq!(queue.push_as_screen(&other, REQUESTED, false, true), Some(false));
-    #[test]
-    fn a_compute_wait_ends_at_its_bound_with_the_pipeline_not_made() {
-        let p = Arc::new(Pending::new(Vec::new(), None));
-        let began = Instant::now();
-        wait_for_compute(&p, 1_000_001, Duration::from_millis(100));
-        assert!(began.elapsed() < Duration::from_secs(5));
-        assert!(p.made.get().is_none(), "not built on the waiting thread");
-        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
-    }
-
         assert!(queue.promote(&other));
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &other));
         assert!(queue.pop(true, 1).is_none());
