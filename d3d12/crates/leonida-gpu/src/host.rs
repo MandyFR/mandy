@@ -8952,7 +8952,7 @@ impl Host {
                 None => {}
             }
             firsts.push(lists.len());
-            if let Some(plan) = list.prepare_prelude(&uploads) {
+            if let Some(plan) = list.prepare_prelude(uploads) {
                 if overlapped_preludes {
                     // (The slot stays empty until the join, in the place the prelude goes: ahead of the list.)
                     prelude_slots.push(lists.len());
@@ -10135,7 +10135,7 @@ impl HostList {
     ///
     /// Two steps: this one reads and changes the list's states and gives the plan; [`HostList::record_prelude`]
     /// records it (beside the submitting thread with `LEONIDA_ASYNC_PRELUDES=1`).
-    fn prepare_prelude(&self, uploads: &[crate::texture::Upload]) -> Option<PreludePlan> {
+    fn prepare_prelude(&self, uploads: Vec<crate::texture::Upload>) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -10194,7 +10194,7 @@ impl HostList {
         // its real one, and on from there. (From Belobug/VIctory-Belobug-AMD
         // 5d6bd84.)
         let mut aliasing = Vec::new();
-        for upload in uploads {
+        for upload in &uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the
@@ -10231,7 +10231,7 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        Some(PreludePlan { syncs, aliasing, to_copy, barriers, uploads: uploads.to_vec() })
+        Some(PreludePlan { syncs, aliasing, to_copy, barriers, uploads })
     }
 
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.
