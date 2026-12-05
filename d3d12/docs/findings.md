@@ -2025,6 +2025,32 @@ runs are small: read them as this PC's, not as a rule.
   can switch `LEONIDA_WIDE_SPIN` (100 us in its on phases): the steady frame +1.48 +-2.28 and +0.19 +-0.12 ms; the
   refreshes' time over the whole run -0.53 +-0.26 and +0.85 +-0.94 ms. The submitting thread's sleep in `wide_help`
   (about 2 ms a frame) is waiting for the wide threads' work, not for them to wake.
+- **The write faults' wait for the guards' lock is not on the frame's path.** A census of the threads' kernel time
+  (steady scene): the title's threads spend 14.6 % of their processor time in the kernel, the busiest one 28 %. In a
+  timeline of 15 steady frames, 113 of the faults handled on the title's threads took over 1 ms; together they took
+  303 ms, 185 of it waiting for the guards' lock (`watch::guards_shared` under `open_faulted`). The port 6 line reads
+  6-10 ms a frame of that wait in the steady scene, and 13.5 on average in the scene changes (up to 62 in some
+  seconds). The cause is a convoy. The std `RwLock` lets no new reader in once a writer waits. The two writers that
+  wait for it most queue behind faults that hold the lock shared through a `VirtualProtect` (0.42 ms on average, up to
+  4.8). They are `title_memory_remapped`, about 8 to 11 a frame in the steady scene, and the submitting thread's
+  `written_since_taken`.
+  - **The switch.** A branch, `guard-remap-shared` on the fork, adds `LEONIDA_GUARD_REMAP_SHARED`; it is on `main`
+    9e571b7a8, and the runs measured its first commit, ad3aec6b1. The switch is off by default and A/B-able. It acts
+    only with renderer port #6 (`LEONIDA_PORT_GUARD=1`, which the launcher sets). With it, both writers take the lock
+    shared, and a mapping also takes its blocks' claims. A mapping falls back to the lock alone above 4,096 blocks
+    (256 MiB), or when its range holds memory known not to be a view.
+  - **By turns, two runs.** The faults' wait in the steady scene: 6.25 to 0.48 and 8.43 to 0.55 ms a frame (-92 and
+    -94 %). In the scene changes: 12.0 to 6.7 and 12.0 to 11.0 ms. The steady frame (on minus off): +0.02 +-0.18 and
+    -1.88 +-1.76 ms.
+  - **Whole runs A B B A for the scene changes** (B with the switch). Frame p90: 112.3 to 88.9 in the first pair, but
+    88.5 to 93.5 in the second. The wait for the list ahead: 25.5 to 22.8 and 18.6 to 16.6 ms. The steady median: 40.8
+    and 40.1 ms without the switch, against 40.6 and 41.6 with it.
+  - **Result.** The wait goes, but the frame does not change in a way these runs can see; no pull request. A timeline
+    of the steady scene is consistent with this. It puts about half of the frame's chain in the title's own threads,
+    outside the runtime's spans: 18.5 of about 36 ms a frame, over 15 frames. No runtime part takes more than about 2
+    ms.
+  - **Other switches.** `LEONIDA_GUARD_HOT=24`: the steady frame +0.25 +-0.13 and +0.20 +-0.15 ms (a little slower, as
+    the fork measured). `LEONIDA_COPY_BESIDE`: -0.13 +-0.18 and -0.00 +-0.12 ms.
 - **The texture passes' time caps in the scene changes.** In the scene changes the submitting thread waits for the
   list ahead of the frame (its texture half, `State::heap_textures`) about 20 ms a frame on average. Against the
   default: `LEONIDA_TEXTURE_STAGE_MS=8` with `LEONIDA_TEXTURE_CATCHUP=0`, two pairs, that wait 20.7 and 19.1 ms
