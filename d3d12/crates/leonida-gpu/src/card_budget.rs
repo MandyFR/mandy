@@ -25,6 +25,11 @@
 //! budget first (it is part of what `Host::video_memory` reports), and `LEONIDA_CARD_BUDGET_MB=<n>` may
 //! name a lower budget still, for a card others share or to try a small card on a large one.
 //!
+//! **The target is wider than what it replaces**: 15/16 of the budget, 93.75 percent, where the host copies' keep rule
+//! held at 88 percent, the block pools at 85 and the room for new copies at 90. A card that held steady under the
+//! old figures sits closer to its budget with the switch on; the card's own spares and the sweep (`Class::Cache`)
+//! are given up first as it nears the target, and the line says how often the use was over it.
+//!
 //! What was given up is counted and said once in a while ([`line`]), whatever the memory line.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -178,6 +183,9 @@ pub(crate) fn look(memory: Option<[u64; 4]>, used: u64, cache: u64, placeable: u
     static AT: Last = Last::new(0);
     let Some([system, ..]) = memory else { return };
     let budget = self::budget(system);
+    // `used` has the texture blocks' free space (`cache`) taken off, for the target; the classes split the
+    // use with it, or it would be taken off twice and "required" be short by it.
+    let by_all = used.saturating_add(cache);
     add(LOOKS, 1);
     if used > target(budget) {
         add(LOOKS_OVER, 1);
@@ -187,7 +195,7 @@ pub(crate) fn look(memory: Option<[u64; 4]>, used: u64, cache: u64, placeable: u
     if now.saturating_sub(before) < 10_000 || AT.compare_exchange(before, now, Relaxed, Relaxed).is_err() {
         return;
     }
-    tracing::info!("{}", line(budget, used, by_class(used, cache, placeable, demand)));
+    tracing::info!("{}", line(budget, used, by_class(by_all, cache, placeable, demand)));
 }
 
 #[cfg(test)]

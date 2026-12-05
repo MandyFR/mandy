@@ -521,7 +521,15 @@ fn take_unlocked<B: Clone>(
             Taken::Piece(piece, memory, again, ahead) => {
                 // A block made on speculation is not made past the card budget's target
                 // (`LEONIDA_CARD_BUDGET=1`); one a texture waits for is (`NeedBlock`).
-                let ahead = ahead && !refuse_ahead();
+                // The card's figures are read with the lock released: the query is a system call.
+                let ahead = if ahead {
+                    drop(guard);
+                    let refused = refuse_ahead();
+                    guard = lock(pool);
+                    !refused
+                } else {
+                    false
+                };
                 if ahead {
                     guard.growing += 1;
                     drop(guard);
