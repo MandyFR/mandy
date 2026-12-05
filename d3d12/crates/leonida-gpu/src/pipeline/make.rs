@@ -3232,9 +3232,13 @@ mod tests {
         assert!(!is_stuck(3, Duration::from_secs(89), after));
     }
 
+    /// The tests that read or set the hold on the title (a process-wide flag) run one at a time.
+    static HOLD_TESTS: Mutex<()> = Mutex::new(());
+
     /// An extra worker takes nothing once the hold is over, and its flag passes to the worker that replaces it.
     #[test]
     fn an_extra_worker_takes_nothing_outside_the_hold_and_its_replacement_is_extra() {
+        let _serial = HOLD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!precompiling());
         assert!(next_for(false, true).is_none());
         assert!(next_for(true, true).is_none());
@@ -3255,6 +3259,7 @@ mod tests {
     /// The hold on the title's input goes with the thread that holds it, also when that panics.
     #[test]
     fn the_hold_is_let_go_when_its_thread_ends_or_panics() {
+        let _serial = HOLD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let hold = Hold::arm();
         assert!(crate::PIPELINES_HOLD_INPUT.load(Ordering::Relaxed) && precompiling());
         hold.give_input();
