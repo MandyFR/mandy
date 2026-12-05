@@ -158,7 +158,7 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_PANEL", label: "Stats panel (F3)", help: "Every number of the run, for screenshots and support", values: UNSET_ON, live: true, page: Page::StatsPanel, group: "On screen" },
     // `LEONIDA_PANEL_STYLE=classic`: the old dot letters for the panel, the frame-rate line and this menu (`super::hud`).
     Item { var: "LEONIDA_PANEL_STYLE", label: "Look", help: "Classic: the old dot letters, this menu too", values: &[("", "Launcher"), ("classic", "Classic")], live: false, page: Page::StatsPanel, group: "Look" },
-    Item { var: "LEONIDA_D3D12_DRED", label: "Crash breadcrumbs", help: "Says where the card stopped when it hangs", values: &[("light", "Light"), ("", "Off")], live: false, page: Page::Tools, group: "When it crashes" },
+    Item { var: "LEONIDA_D3D12_DRED", label: "Crash breadcrumbs", help: "Says where the card stopped when it hangs", values: &[("light", "On"), ("", "Off")], live: false, page: Page::Tools, group: "When it crashes" },
     Item { var: "LEONIDA_NAN_SCRUB", label: "NaN scrub (shaders rebuild)", help: "", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
     Item { var: "LEONIDA_FETCH_CHECK", label: "Fetch check", help: "", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
     Item { var: "LEONIDA_RELAY", label: "Relay (speed, triangles)", help: "", values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },

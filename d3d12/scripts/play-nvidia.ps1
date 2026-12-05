@@ -163,6 +163,22 @@ if ($wantDlss -and -not $DlssDir) {
 # whatever this start's switches ask for: the F1 menu's saved settings are read further down, and a DLSS choice saved
 # there stands behind a replayed -Resolution too. Asked for only when the switches wanted DLSS, that build was never
 # made for such a start, which fell back from DLSS every time (D3D12-F1-DLSS-REBUILD). -NoDlss: not for this start.
+# A release start with crash breadcrumbs asked for (LEONIDA_D3D12_DRED 1 or light: the F1 menu's Crash breadcrumbs On,
+# saved for SAVE AND RESTART, or -More) runs the diag build: only it records them (the launcher's runtime_build does the
+# same, and the game shows its Diagnostic mode pill). faults stays on the release build. -More wins over the menu's file
+# as below, except in a start the menu's SAVE AND RESTART made, where the menu's value was chosen last.
+if ($Build -eq 'release') {
+    $menuDred = Get-Content (Join-Path $root 'leonida-settings.txt') -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match '^\s*LEONIDA_D3D12_DRED\s*=' } | Select-Object -Last 1
+    $menuDred = if ($menuDred) { ($menuDred -split '=', 2)[1].Trim() } else { $null }
+    $dredAsked = if ($More.ContainsKey('LEONIDA_D3D12_DRED') -and -not ($MenuRestart -and $null -ne $menuDred)) {
+        "$($More.LEONIDA_D3D12_DRED)"
+    } else { "$menuDred" }
+    if ($dredAsked -and $dredAsked -ne '0' -and $dredAsked -ne 'faults') {
+        Write-Host "Crash breadcrumbs are on (LEONIDA_D3D12_DRED=$dredAsked): this start runs the diag build, the one that records them."
+        $Build = 'diag'
+    }
+}
 $leonida = Join-Path $root "target\$Build\leonida.exe"
 $built = Join-Path $root "target\$Build\built-with.txt"
 $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
