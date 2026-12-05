@@ -13885,7 +13885,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
     let mut offset = 0;
     while offset < len {
@@ -13901,7 +13901,9 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, remaining);
             break;
         }
-        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+        // A guard page (the foot of a thread's stack) is a hole too: reading it takes the guard
+        // away, and the thread then overflows its stack later, with no useful trace.
+        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS || info.Protect & PAGE_GUARD != 0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
@@ -13911,6 +13913,35 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, n);
         }
         offset += n;
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    /// The sparse read leaves a guard page unread (zeros) and guarded, and reads the pages around it.
+    #[test]
+    fn a_sparse_read_does_not_touch_a_guard_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect, VirtualQuery,
+        };
+        // SAFETY: memory of our own, three pages, the middle one guarded.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 3 << 12, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!p.is_null());
+            std::slice::from_raw_parts_mut(p, 3 << 12).fill(7);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p.add(4096).cast(), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            let mut out = vec![1u8; 3 << 12];
+            super::read_sparse(p, out.as_mut_ptr(), 3 << 12);
+            assert!(out[..4096].iter().all(|&b| b == 7));
+            assert!(out[4096..8192].iter().all(|&b| b == 0), "the guard page is a hole");
+            assert!(out[8192..].iter().all(|&b| b == 7));
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(p.add(4096).cast(), &mut m, size_of_val(&m));
+            assert!(m.Protect & PAGE_GUARD != 0, "the guard is still there");
+            VirtualFree(p.cast(), 0, MEM_RELEASE);
+        }
     }
 }
 
