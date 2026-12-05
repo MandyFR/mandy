@@ -13859,15 +13859,18 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 /// The swap chain's back buffers unless [`fg_back_buffers_asked`] sets more.
 const BUFFERS: u32 = 2;
+/// [`fg_back_buffers_asked`] with the switch unset: Darner's 8.
+const FG_BUFFERS_DEFAULT: u32 = 8;
 
 /// `LEONIDA_FG_BACK_BUFFERS=<2..16>`: the swap chain's back buffers when frame generation was asked for at the
 /// start (DLSS's through Streamline's swap chain, `LEONIDA_FRAME_GEN`, or FSR's, `LEONIDA_FSR_FRAMEGEN`), and the
-/// count DLSS-G is told (`numBackBuffers`); unset or out of range: [`BUFFERS`], as before. Without frame generation
+/// count DLSS-G is told (`numBackBuffers`); unset: [`FG_BUFFERS_DEFAULT`] (on by default in the beta); `0` or out
+/// of range: [`BUFFERS`], as before. Without frame generation
 /// the swap chain keeps [`BUFFERS`] whatever the switch says. 16 is DXGI's most for a flip-model swap chain.
 ///
 /// From TrustNo1/Darner 75441c1 (trustno1-coder, `host.rs` `BUFFERS` and `streamline.rs`'s DLSS-G options),
 /// GPL-3.0-or-later: 8 there, for multi-frame generation, which presents several made frames for each rendered one
-/// and with two flip-discard buffers waits for a free one between them. Off here until it has run in the game: each
+/// and with two flip-discard buffers waits for a free one between them. On by default in the beta (players try it): each
 /// buffer is a whole picture on the card (2560x1440 at 4 bytes a pixel: 14.7 MB; 8 instead of 2: 88 MB more).
 fn fg_back_buffers_asked() -> Option<u32> {
     static N: OnceLock<Option<u32>> = OnceLock::new();
@@ -13876,7 +13879,8 @@ fn fg_back_buffers_asked() -> Option<u32> {
 
 /// [`fg_back_buffers_asked`] from the switch's value.
 fn back_buffers_from(value: Option<&str>) -> Option<u32> {
-    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=16).contains(n))
+    let Some(value) = value else { return Some(FG_BUFFERS_DEFAULT) };
+    value.trim().parse::<u32>().ok().filter(|n| (2..=16).contains(n))
 }
 
 /// The back buffers a swap chain is made with: the switch's count while frame generation is set up (`generating`),
@@ -13903,7 +13907,8 @@ mod fg_back_buffer_tests {
 
     #[test]
     fn the_switch_takes_two_to_sixteen() {
-        assert_eq!(back_buffers_from(None), None);
+        assert_eq!(back_buffers_from(None), Some(FG_BUFFERS_DEFAULT));
+        assert_eq!(back_buffers_from(Some("0")), None);
         assert_eq!(back_buffers_from(Some("")), None);
         assert_eq!(back_buffers_from(Some("1")), None);
         assert_eq!(back_buffers_from(Some("17")), None);

@@ -1069,17 +1069,17 @@ fn create_flags(depth_inverted: bool, format: DXGI_FORMAT, title: Option<(u32, b
     flags
 }
 
-/// `LEONIDA_FSR_FRAMEGEN_TITLE_FLAGS=1`: FSR frame generation's context is made with what the title's upscale says
-/// of its inputs ([`create_flags`]: motion vectors at the display's size, jitter in them, infinite depth), as DLSS
-/// and DLSS-G already take the jitter; unset or `0`: inverted depth and high dynamic range only, as before. The
-/// G-buffer pass's inputs (Series X without `LEONIDA_FSR_UPSCALER`) are never told these. Off until it has run in
-/// the game: the Series X probe (`docs/findings.md`, runs d155 to d194) saw the title's upscale flags 0x0, where it
+/// `LEONIDA_FSR_FRAMEGEN_TITLE_FLAGS` (on by default in the beta, `0` turns it off): FSR frame generation's
+/// context is made with what the title's upscale says of its inputs ([`create_flags`]: motion vectors at the display's size, jitter in them, infinite depth), as DLSS
+/// and DLSS-G already take the jitter; `0`: inverted depth and high dynamic range only, as before. The
+/// G-buffer pass's inputs (Series X without `LEONIDA_FSR_UPSCALER`) are never told these. On by default in the beta,
+/// where players try it: the Series X probe (`docs/findings.md`, runs d155 to d194) saw the title's upscale flags 0x0, where it
 /// changes nothing; on Series S they are not yet written down (the context's line in the log names them,
 /// `title_upscale_flags`). From TrustNo1/Darner 75441c1 (trustno1-coder, `streamline/fsr.rs` `create_flags`),
 /// GPL-3.0-or-later.
 fn title_flags_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("LEONIDA_FSR_FRAMEGEN_TITLE_FLAGS"))
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_FSR_FRAMEGEN_TITLE_FLAGS").is_none_or(|v| v.to_str().is_none_or(|s| s.trim() != "0")))
 }
 
 /// `LEONIDA_FSR_FRAMEGEN_DEBUG=1`: tear and pacing lines drawn.

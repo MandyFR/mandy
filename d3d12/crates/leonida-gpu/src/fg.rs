@@ -1717,12 +1717,12 @@ fn switch_off(fg: &Fg, s: &mut State) -> sl::SlResult {
     r
 }
 
-/// `LEONIDA_FG_RESIZE_OFF=1`: DLSS-G is switched off right before the swap chain's buffers are made again
-/// ([`resizing`]) and asked on again at the next present; unset or `0`: not, as before. Off by default: not
-/// measured here yet (Streamline's guide asks it, Darner does it).
+/// `LEONIDA_FG_RESIZE_OFF`: DLSS-G is switched off right before the swap chain's buffers are made again
+/// ([`resizing`]) and asked on again at the next present (Streamline's guide asks it, Darner does it); `0`: not,
+/// as before. On by default in the beta, where players try it.
 fn resize_off_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_FG_RESIZE_OFF").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_RESIZE_OFF").as_deref()))
 }
 
 /// From `crate::host` right before the swap chain's `ResizeBuffers` (on the presenting thread, every present
@@ -1757,8 +1757,8 @@ const REARM_TRIES: u32 = 3;
 const REARM_PRESENTS: u32 = 90;
 
 /// `LEONIDA_FG_REARM`: presents in a row with one frame shown (status 0, frames asked) after which DLSS-G is
-/// switched off and on again ([`watch_stuck`]); unset or `0`: never, as before; `1`: 90 (about five seconds at
-/// the rates it is used at, Darner's); a larger number: that many. Read once.
+/// switched off and on again ([`watch_stuck`]); unset or `1`: 90 (about five seconds at the rates it is used at,
+/// Darner's; on by default in the beta); `0`: never, as before; a larger number: that many. Read once.
 fn rearm_after() -> u32 {
     static AFTER: OnceLock<u32> = OnceLock::new();
     *AFTER.get_or_init(|| rearm_after_for(std::env::var("LEONIDA_FG_REARM").ok().as_deref()))
@@ -1766,8 +1766,8 @@ fn rearm_after() -> u32 {
 
 fn rearm_after_for(value: Option<&str>) -> u32 {
     match value.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
-        None | Some(0) => 0,
-        Some(1) => REARM_PRESENTS,
+        Some(0) => 0,
+        None | Some(1) => REARM_PRESENTS,
         Some(n) => n,
     }
 }
@@ -1873,11 +1873,11 @@ fn hudless_switch() -> bool {
     *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_HUDLESS").as_deref()))
 }
 
-/// `LEONIDA_FG_HUDLESS_PLANES=1` (off by default): on Series S, where two planes are composed, the scene alone
+/// `LEONIDA_FG_HUDLESS_PLANES` (on by default in the beta, `0` turns it off): on Series S, where two planes are composed, the scene alone
 /// is drawn and tagged as the picture without the interface ([`hudless_planes_wanted`]).
 fn hudless_planes_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_set(std::env::var_os("LEONIDA_FG_HUDLESS_PLANES").as_deref()))
+    *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_HUDLESS_PLANES").as_deref()))
 }
 
 /// A switch that is off unless it says `1`.
@@ -2545,9 +2545,9 @@ mod switched_tests {
 
     #[test]
     fn the_rearm_switch_is_off_unless_set() {
-        assert_eq!(rearm_after_for(None), 0);
+        assert_eq!(rearm_after_for(None), REARM_PRESENTS);
         assert_eq!(rearm_after_for(Some("0")), 0);
-        assert_eq!(rearm_after_for(Some("on")), 0);
+        assert_eq!(rearm_after_for(Some("on")), REARM_PRESENTS);
         assert_eq!(rearm_after_for(Some("1")), REARM_PRESENTS);
         assert_eq!(rearm_after_for(Some(" 240 ")), 240);
     }
