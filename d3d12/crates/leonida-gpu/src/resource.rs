@@ -1279,6 +1279,9 @@ pub(crate) struct HostTexture {
     /// `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` in `pCastableFormats`, so placed
     /// `R9G9B9E5` views can read it in place.
     pub(crate) castable_r9g9b9e5: bool,
+    /// Placed in a heap its members share (`crate::poolshare`): its first use of a submission is behind an
+    /// aliasing barrier.
+    pub(crate) shared: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2034,7 +2037,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
             let reserved = if partly {
-                host_texture_as(&r.desc, r.host.state, clear, true)
+                host_texture_as(&r.desc, r.host.state, clear, true, None)
                     .ok()
                     .map(|made| made.0)
             } else {
@@ -2064,7 +2067,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let made_texture = match texture {
             Some(texture) => Ok((texture, false, None)),
-            None => host_texture(&r.desc.at_level(base), r.host.state, clear),
+            None => host_texture(
+                &r.desc.at_level(base),
+                r.host.state,
+                clear,
+                // Placed in the pool's shared heap only where the copy is the whole texture (`crate::poolshare`).
+                match r.backing {
+                    Backing::Address(at) if base == 0 && crate::poolshare::enabled() => Some(at as usize),
+                    _ => None,
+                },
+            ),
         };
         let (texture, castable_r9g9b9e5, initial_state) = match made_texture {
             Ok(made) => made,
@@ -2105,6 +2117,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.castable_r9g9b9e5 = castable_r9g9b9e5;
+        host.shared = crate::poolshare::enabled() && crate::poolshare::is_shared(&host.texture);
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -3184,6 +3197,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             castable_r9g9b9e5: false,
+            shared: false,
         }
     }
 
@@ -3210,6 +3224,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             castable_r9g9b9e5: false,
+            shared: false,
         }
     }
 }
@@ -3321,32 +3336,37 @@ fn no_texture(code: HRESULT) -> NoTexture {
     if code == E_OUTOFMEMORY { NoTexture::ForNow } else { NoTexture::Refused }
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
+/// A host texture like the title's: same description, in GPU memory, without the console's layout and flags.
+/// With `at`, the address of a title texture of the alias pool whose host copies are shared (`crate::poolshare`): placed
+/// in the heap of its layout if it has a place there.
 #[cfg(windows)]
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
+    at: Option<usize>,
 ) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>), NoTexture> {
-    host_texture_as(desc, state, clear, false)
+    host_texture_as(desc, state, clear, false, at)
 }
 
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// The address a resource's object has, as the pool's members are told apart.
 #[cfg(windows)]
-fn host_texture_as(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-    reserved: bool,
-) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>), NoTexture> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
-    if desc.dimension == BUFFER {
-        return Err(NoTexture::Refused);
-    }
-    let host = crate::host::host().ok_or(NoTexture::ForNow)?;
+fn address_of_self(r: &Resource) -> usize {
+    std::ptr::from_ref::<Resource>(r) as usize
+}
+
+/// A host description in D3D12's own type.
+#[cfg(windows)]
+fn to_host_desc(d: &ResourceDesc) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+    // SAFETY: `ResourceDesc` has `D3D12_RESOURCE_DESC`'s layout.
+    unsafe { (&raw const *d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read_unaligned() }
+}
+
+/// The description of the host copy of a title texture: the title's with the console's layout and flags taken
+/// off, PC formats, and what the host refuses changed (the depth targets that are unordered access, the sRGB
+/// ones). `count`: the depth targets that lose their unordered access are counted ([`DEPTH_UNORDERED`]).
+#[cfg(windows)]
+fn host_form(desc: &ResourceDesc, count: bool) -> ResourceDesc {
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -3357,18 +3377,19 @@ fn host_texture_as(
     // twin instead ([`Twin`]).
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
+    const TARGET: u32 = 1;
+    const DENY_SHADER_RESOURCE: u32 = 8;
+    const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if d.flags & DEPTH != 0 {
-        if d.flags & UNORDERED != 0 {
+        if count && d.flags & UNORDERED != 0 {
             DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         d.flags &= !UNORDERED;
     }
     d.format = pc_format(d.format);
-    const TARGET: u32 = 1;
     if d.flags & (TARGET | UNORDERED) != 0 {
         d.format = target_format(d.format);
     }
-    const DENY_SHADER_RESOURCE: u32 = 8;
     if d.flags & DENY_SHADER_RESOURCE == 0
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
     {
@@ -3379,6 +3400,29 @@ fn host_texture_as(
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
         d.format = family(d.format);
     }
+    d
+}
+
+/// [`host_texture`]; `reserved`: without memory of its own, to be given
+/// tiles level by level (`crate::tiles`).
+#[cfg(windows)]
+fn host_texture_as(
+    desc: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    reserved: bool,
+    at: Option<usize>,
+) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>), NoTexture> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if desc.dimension == BUFFER {
+        return Err(NoTexture::Refused);
+    }
+    let host = crate::host::host().ok_or(NoTexture::ForNow)?;
+    let mut d = host_form(desc, true);
+    #[cfg_attr(not(test), allow(dead_code))]
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    const TARGET: u32 = 1;
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
     let clear_value = (!clear.is_null()).then(|| {
@@ -3448,6 +3492,32 @@ fn host_texture_as(
         unsafe {
             let base_desc = (&raw const d).cast::<D3D12_RESOURCE_DESC>().read_unaligned();
             let clear_ptr = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+            // The alias pool's host copies share memory where the title has them share pages
+            // (`LEONIDA_ALIAS_POOL=1`, `crate::poolshare`): placed in the heap of the layout, which holds it.
+            let shared = at.and_then(|at| {
+                let (heap, offset) = crate::poolshare::texture(at, &base_desc)?;
+                let mut placed: Option<ID3D12Resource> = None;
+                // (In the unsafe block above: a placement in a heap of ours of a description the layout was made for.)
+                let made = host.device.CreatePlacedResource(
+                    &heap,
+                    offset,
+                    &base_desc,
+                    D3D12_RESOURCE_STATES(initial as i32),
+                    clear_ptr,
+                    &mut placed,
+                );
+                match placed {
+                    Some(t) if made.is_ok() && crate::poolshare::hold(&t, &heap) => Some(t),
+                    _ => {
+                        crate::poolshare::refused();
+                        None
+                    }
+                }
+            });
+            if let Some(t) = shared {
+                texture = Some(t);
+                Ok(())
+            } else {
             match crate::texture::create_committed_r9g9b9e5_or_legacy(
                 &host.device,
                 &heap,
@@ -3463,6 +3533,7 @@ fn host_texture_as(
                     Ok(())
                 }
                 Err(e) => Err(e),
+            }
             }
         }
     };
@@ -3665,6 +3736,15 @@ fn hand_out_resource(
             drop(targets);
             crate::descriptor::host::levels_changed(at_addr);
         }
+        // The alias pool's host copies are laid out from its members (`crate::poolshare`).
+        if crate::poolshare::enabled()
+            && !fills(&desc)
+            && let Backing::Address(address) = resource.backing
+            && let Some(span) = footprint(&desc)
+        {
+            let address = address as usize;
+            crate::poolshare::member(at, address, address + span.size as usize, to_host_desc(&host_form(&desc, false)));
+        }
         if !lazy() {
             let _ = hosted(at as This, true);
         }
@@ -3690,6 +3770,11 @@ impl Drop for Resource {
                 let mut all = textures();
                 all.remove(&address);
                 copied().remove(&address);
+            }
+            if crate::poolshare::enabled()
+                && let Backing::Address(address) = self.backing
+            {
+                crate::poolshare::gone(address_of_self(self), address as usize);
             }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

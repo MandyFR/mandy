@@ -10226,6 +10226,9 @@ impl HostList {
                 }
             }
         }
+        // A host copy placed in a heap the alias pool's copies share (`crate::poolshare`) is taken into use
+        // after whatever shares its memory is done with.
+        barriers.extend(states.values().filter(|(_, _, copy)| copy.shared).map(|(_, _, copy)| crate::poolshare::aliasing_barrier(&copy.texture)));
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);

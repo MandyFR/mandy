@@ -1351,6 +1351,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // opened as a host heap.
     for section in &sections {
         leonida_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+        if pool {
+            // The pool's host copies share memory where the title shares its pages (`leonida_gpu` `poolshare`).
+            leonida_gpu::alias_pool_section(section.handle as usize);
+        }
     }
     let mut table = page_table_mut();
     let first = table.next_page;
