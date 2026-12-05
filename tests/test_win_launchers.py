@@ -148,7 +148,8 @@ exit $LASTEXITCODE
             ("fixed_and_dynamic", 1, "-Resolution holds one height"),
             ("dlss_and_no_dlss", 1, "-Dlss and -NoDlss: one or the other"),
             ("no_cargo", 1, "No build and no cargo"),
-            ("missing_runtime", 1, "Build it first"),
+            # No runtime and no cargo (PATH without it below): a start that cannot build says so and stops.
+            ("missing_runtime", 1, "No build and no cargo"),
             ("missing_agility", 1, "Windows 10 (build 19045)"),
             ("preview", 0, "LEONIDA_UPSCALE=stretch"),
         )
@@ -164,6 +165,10 @@ exit $LASTEXITCODE
             runtime.parent.mkdir(parents=True)
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
             env.update(TEST_LAUNCHER_SCRIPT=str(launcher), TEST_LAUNCHER_EXE=str(title))
+            # A start with no runtime builds it when cargo is there: this PC's cargo would start a real build.
+            env["PATH"] = os.pathsep.join(
+                d for d in env.get("PATH", "").split(os.pathsep) if d and not os.path.isfile(os.path.join(d, "cargo.exe"))
+            )
 
             for case, code, message in cases:
                 with self.subTest(case=case):
