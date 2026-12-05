@@ -2833,7 +2833,7 @@ class InstalledAppTests(unittest.TestCase):
         self.assertTrue(launcher.is_mandy_repo(str(ROOT)))
         self.assertEqual(launcher.default_repo_dir({"LOCALAPPDATA": "L"}), os.path.join("L", "Mandy", "repo"))
         self.assertEqual(launcher.clone_command("git", "F"),
-                         ["git", "clone", "--branch", "main", "https://git.leonida.now/leonida/mandy.git", "F"])
+                         ["git", "clone", "--branch", "main", "https://clearfieldswimming.com/leonida/mandy.git", "F"])
 
     def test_the_repository_s_zip_is_unpacked_without_its_top_folder(self):
         import zipfile
@@ -2852,7 +2852,7 @@ class InstalledAppTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.unpack_source_zip(evil, os.path.join(tmp, "repo2"))
             self.assertFalse(os.path.exists(os.path.join(tmp, "outside.txt")))
-        self.assertEqual(launcher.MAIN_ZIP, "https://git.leonida.now/leonida/mandy/archive/main.zip")
+        self.assertEqual(launcher.MAIN_ZIP, "https://clearfieldswimming.com/leonida/mandy/archive/main.zip")
 
     def test_the_frozen_app_starts_itself_and_finds_a_python(self):
         exe = os.path.join("C:", os.sep, "Mandy", "Mandy.exe")
@@ -3413,7 +3413,7 @@ class RepoSourceTests(unittest.TestCase):
     def test_set_origin_touches_origin_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.mkdir(os.path.join(tmp, ".git"))
-            git = FakeGit({"remote": (0, lambda a: "https://git.leonida.now/leonida/mandy.git\n"
+            git = FakeGit({"remote": (0, lambda a: "https://clearfieldswimming.com/leonida/mandy.git\n"
                                        if a[1] == "get-url" else "")})
             self.assertEqual(launcher.set_origin(tmp, "https://codeberg.org/team/mandy", git), (True, ""))
             self.assertEqual(git.calls[-1], ("remote", "set-url", "origin", "https://codeberg.org/team/mandy"))
@@ -3876,7 +3876,7 @@ class RepoBranchTests(unittest.TestCase):
 
     def test_the_archive_follows_the_branch(self):
         self.assertEqual(launcher.archive_url(launcher.DEFAULT_REPO, "dev"),
-                         "https://git.leonida.now/leonida/mandy/archive/dev.zip")
+                         "https://clearfieldswimming.com/leonida/mandy/archive/dev.zip")
         self.assertEqual(launcher.archive_url("https://github.com/ProjectLeonida/mandy", "dev"),
                          "https://github.com/ProjectLeonida/mandy/archive/refs/heads/dev.zip")
         # An unknown host: its archive address only when it answers Gitea's or Forgejo's API.
@@ -4205,20 +4205,21 @@ class SourceGoneTests(unittest.TestCase):
         self.assertIn("self.check_updates(fetch=True, manual=True)", source)
 
 class NewDefaultSourceTests(unittest.TestCase):
-    """git.leonida.now is the default update source; clones still following the project's earlier GitHub homes move
-    there by themselves, a player's own address never does."""
+    """clearfieldswimming.com is the default update source; clones still following one of the project's earlier homes
+    (the two on GitHub, then git.leonida.now) move there by themselves, a player's own address never does."""
 
     def test_the_default_is_the_new_host(self):
-        self.assertEqual(launcher.DEFAULT_REPO, "https://git.leonida.now/leonida/mandy")
+        self.assertEqual(launcher.DEFAULT_REPO, "https://clearfieldswimming.com/leonida/mandy")
         self.assertEqual(launcher.plain_repo(launcher.REPO_URL), launcher.DEFAULT_REPO)
         self.assertEqual(launcher.source_url({}), launcher.REPO_URL)
         self.assertEqual(launcher.source_branch({}), "main")
-        self.assertIn("git.leonida.now/leonida/mandy", launcher.about_source_line({}) if hasattr(
+        self.assertIn("clearfieldswimming.com/leonida/mandy", launcher.about_source_line({}) if hasattr(
             launcher, "about_source_line") else launcher.DEFAULT_REPO)
 
     def test_old_defaults_count_as_not_set(self):
         for old in ("https://github.com/ProjectLeonida/mandy", "https://github.com/ProjectLeonida/mandy.git",
-                    "https://github.com/OreoFR/leonida", "https://github.com/OreoFR/leonida.git/"):
+                    "https://github.com/OreoFR/leonida", "https://github.com/OreoFR/leonida.git/",
+                    "https://git.leonida.now/leonida/mandy", "https://git.leonida.now/leonida/mandy.git"):
             self.assertTrue(launcher.is_old_default(old), old)
             self.assertTrue(launcher.is_default_repo(old), old)
             self.assertEqual(launcher.source_url({"repo_url": old}), launcher.REPO_URL)
@@ -4236,7 +4237,7 @@ class NewDefaultSourceTests(unittest.TestCase):
 
     def test_migration_from_each_old_github_home(self):
         for old in ("https://github.com/ProjectLeonida/mandy.git", "https://github.com/OreoFR/leonida.git",
-                    "https://github.com/ProjectLeonida/mandy"):
+                    "https://github.com/ProjectLeonida/mandy", "https://git.leonida.now/leonida/mandy.git"):
             with tempfile.TemporaryDirectory() as tmp:
                 os.mkdir(os.path.join(tmp, ".git"))
                 git, calls = self._git(old)
@@ -4257,7 +4258,7 @@ class NewDefaultSourceTests(unittest.TestCase):
             git, calls = self._git("https://codeberg.org/team/mandy.git")   # origin already elsewhere
             self.assertEqual(launcher.migrate_origin(tmp, "", git), "")
             self.assertEqual(calls, [("remote", "get-url", "origin")])
-            git, calls = self._git("https://git.leonida.now/leonida/mandy.git")   # already moved
+            git, calls = self._git("https://clearfieldswimming.com/leonida/mandy.git")   # already moved
             self.assertEqual(launcher.migrate_origin(tmp, "", git), "")
         with tempfile.TemporaryDirectory() as tmp:   # a zip copy: nothing to move
             git, calls = self._git("https://github.com/ProjectLeonida/mandy.git")

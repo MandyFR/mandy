@@ -79,7 +79,7 @@ heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`
 
 ### Installing it
 
-1. Download **`Mandy-Setup`** from the [Releases page](https://git.leonida.now/leonida/mandy/releases/latest) and run
+1. Download **`Mandy-Setup`** from the [Releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and run
    it. It is not signed, so Windows may say "Windows protected your PC": **More info**, then **Run anyway**.
 2. Click **Install**. It installs Git, Rust and the C++ Build Tools when they are missing, then the Mandy launcher
    with a shortcut on the desktop and in the Start menu.
@@ -88,7 +88,7 @@ heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`
    launcher fetches the files DLSS needs when they are missing.
 
 The launcher keeps itself and the repository up to date from
-[git.leonida.now/leonida/mandy](https://git.leonida.now/leonida/mandy) (branch `main`; its Settings page can point
+[clearfieldswimming.com/leonida/mandy](https://clearfieldswimming.com/leonida/mandy) (branch `main`; its Settings page can point
 it at another repository or branch). Uninstall it from Windows' installed apps.
 
 ### Starting it from the repository
@@ -96,7 +96,7 @@ it at another repository or branch). Uninstall it from Windows' installed apps.
 Without the installer, with Git, Rust, the C++ Build Tools and [Python 3.12+](https://www.python.org/downloads/)
 already installed:
 
-1. Download this repository: `git clone https://git.leonida.now/leonida/mandy.git` (or the ZIP from its page).
+1. Download this repository: `git clone https://clearfieldswimming.com/leonida/mandy.git` (or the ZIP from its page).
 2. **NVIDIA cards:** double-click `d3d12\Get-NVIDIA-DLSS.cmd` once. It fetches the few NVIDIA files DLSS and frame
    generation need (about 70 MB, from NVIDIA's own GitHub) into `d3d12\nvidia-sdk\`. Without them the game runs
    all the same, without DLSS and frame generation.
@@ -190,7 +190,7 @@ builds into `Documents\Leonida`; `python -I make_game.py --help` lists every opt
 of work space (the asset export alone about 370 GB, or about 340 GB with `--no-audio`), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
 AMDGPU target for `llvm-mc` (`scripts\build_llvm_mc.ps1` builds one on Windows) and, for the runtime stage, Visual
 Studio 2022 with the Windows SDK 10.0.26100 or newer; `--stages check,shaders,runtime` needs about 30 GB. Clone with
-`git clone --recursive https://git.leonida.now/leonida/mandy.git` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
+`git clone --recursive https://clearfieldswimming.com/leonida/mandy.git` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
 translator's contract, [docs/linux.md](docs/linux.md) the Linux steps.
 
 | Piece | Where it stands |
