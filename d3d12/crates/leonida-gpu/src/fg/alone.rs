@@ -55,8 +55,11 @@ static MARKERS: AtomicU64 = AtomicU64::new(0);
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 static SLEPT_US: AtomicU64 = AtomicU64::new(0);
 
-/// A sleep longer than this (microseconds) turns the sleeps off for the run: Reflex would be holding the frame.
+/// A sleep longer than this (microseconds) is a slow one; [`SLOW_SLEEPS_RUNNING`] of them in a row (a sleep
+/// that is not slow resets the count) turn the sleeps off for the run: Reflex would be holding the frame.
 const SLEEP_TOO_LONG_US: u64 = 2_000_000;
+const SLOW_SLEEPS_RUNNING: u32 = 3;
+static SLOW_SLEEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SLEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Before the swap chain is made, without frame generation: starts Streamline for Reflex if `LEONIDA_REFLEX`
@@ -88,7 +91,12 @@ fn init(device: &ID3D12Device) -> anyhow::Result<sl::Sl> {
     let _ = std::fs::create_dir_all(std::env::temp_dir().join("leonida-sl"));
     // (The plugins' folder, as the frame generation start has it, with DLSS's own as well: NGX looks in the
     // folders Streamline started it with.)
-    let folders: Vec<Vec<u16>> = [Some(dir.clone()), std::env::var_os("LEONIDA_DLSS_DIR")]
+    // (As `crate::dlss::init` names it: `LEONIDA_DLSS_DIR`, else the folder of the executable; without that
+    // one NGX would not find DLSS placed beside the executable, "feature not found" 0xBAD00004.)
+    let dlss_dir = std::env::var_os("LEONIDA_DLSS_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok()?.parent().map(std::path::Path::to_path_buf));
+    let folders: Vec<Vec<u16>> = [Some(std::path::PathBuf::from(&dir)), dlss_dir]
         .into_iter()
         .flatten()
         .map(|d| d.as_os_str().encode_wide_z())
@@ -111,23 +119,31 @@ fn init(device: &ID3D12Device) -> anyhow::Result<sl::Sl> {
     };
     // SAFETY: every pointer in `pref` lives through the call (SL copies them); the log callback is a static function.
     unsafe { s.init(&pref) }.ok().map_err(|e| anyhow::anyhow!("slInit: {e}"))?;
-    // SAFETY: the host's live native device.
-    unsafe { s.set_d3d_device(device.as_raw()) }.ok().map_err(|e| anyhow::anyhow!("slSetD3DDevice: {e}"))?;
-    // SAFETY: a plain query of a live device.
-    let luid = unsafe { device.GetAdapterLuid() };
-    let mut bytes = [0u8; 8];
-    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
-    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
-    let supported = s.is_feature_supported(sl::kFeatureReflex, Some(&bytes));
-    if !supported.is_ok() {
-        anyhow::bail!("Reflex is not supported here: {supported}");
+    // slInit succeeded: whatever fails after it shuts Streamline down again.
+    let started = (|| -> anyhow::Result<()> {
+        // SAFETY: the host's live native device.
+        unsafe { s.set_d3d_device(device.as_raw()) }.ok().map_err(|e| anyhow::anyhow!("slSetD3DDevice: {e}"))?;
+        // SAFETY: a plain query of a live device.
+        let luid = unsafe { device.GetAdapterLuid() };
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+        bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+        let supported = s.is_feature_supported(sl::kFeatureReflex, Some(&bytes));
+        if !supported.is_ok() {
+            anyhow::bail!("Reflex is not supported here: {supported}");
+        }
+        s.resolve_reflex_functions()?;
+        let r = s.reflex_set_options(&sl::ReflexOptions { mode: asked(), frameLimitUs: 0, ..Default::default() });
+        if !r.is_ok() {
+            anyhow::bail!("slReflexSetOptions: {r}");
+        }
+        Ok(())
+    })();
+    if let Err(e) = started {
+        let _ = s.shutdown();
+        return Err(e);
     }
-    s.resolve_reflex_functions()?;
     let mode = asked();
-    let r = s.reflex_set_options(&sl::ReflexOptions { mode, frameLimitUs: 0, ..Default::default() });
-    if !r.is_ok() {
-        anyhow::bail!("slReflexSetOptions: {r}");
-    }
     tracing::info!(mode = name(mode), "Reflex: on without frame generation (LEONIDA_REFLEX=off|on|boost); markers at each present, its sleep after it");
     Ok(s)
 }
@@ -168,8 +184,13 @@ pub(super) fn present_end() {
         SLEEPS.fetch_add(1, Ordering::Relaxed);
         SLEPT_US.fetch_add(took, Ordering::Relaxed);
         if took > SLEEP_TOO_LONG_US {
-            SLEEP_OFF.store(true, Ordering::Relaxed);
-            tracing::warn!(ms = took / 1000, index, "Reflex: its sleep took over 2 s; no further sleep this run (its markers go on)");
+            let running = SLOW_SLEEPS.fetch_add(1, Ordering::Relaxed) + 1;
+            if running >= SLOW_SLEEPS_RUNNING {
+                SLEEP_OFF.store(true, Ordering::Relaxed);
+                tracing::warn!(ms = took / 1000, index, "Reflex: its sleep took over 2 s three times running; no further sleep this run (its markers go on)");
+            }
+        } else {
+            SLOW_SLEEPS.store(0, Ordering::Relaxed);
         }
     }
     if index.is_multiple_of(300) {
