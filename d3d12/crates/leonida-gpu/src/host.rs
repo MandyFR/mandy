@@ -2288,6 +2288,61 @@ struct PreludePlan {
     uploads: Vec<crate::texture::Upload>,
 }
 
+/// What a prelude records, in the order it does ([`prelude_steps`]).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PreludeStep {
+    Aliasing,
+    ToCopy,
+    Twin(usize),
+    Upload(usize),
+    Barriers,
+}
+
+/// The order a prelude records its parts in: the aliasing barriers first (those of the first uploads into
+/// textures cut from a block and those of the alias pool's shared host copies: an aliasing barrier makes what
+/// the resource holds undefined, so none may come after a copy into it), then the copies' state changes, the
+/// twins' copies, the uploads, and last the states the list starts with.
+fn prelude_steps(aliasing: bool, to_copy: bool, syncs: usize, uploads: usize, barriers: bool) -> Vec<PreludeStep> {
+    let mut steps = Vec::new();
+    if aliasing {
+        steps.push(PreludeStep::Aliasing);
+    }
+    if to_copy {
+        steps.push(PreludeStep::ToCopy);
+    }
+    steps.extend((0..syncs).map(PreludeStep::Twin));
+    steps.extend((0..uploads).map(PreludeStep::Upload));
+    if barriers {
+        steps.push(PreludeStep::Barriers);
+    }
+    steps
+}
+
+#[cfg(test)]
+mod prelude_order_tests {
+    use super::*;
+
+    #[test]
+    fn aliasing_barriers_come_before_every_copy_and_the_list_s_states_last() {
+        let steps = prelude_steps(true, true, 2, 3, true);
+        assert_eq!(steps.first(), Some(&PreludeStep::Aliasing));
+        assert_eq!(steps.last(), Some(&PreludeStep::Barriers));
+        let alias = steps.iter().position(|s| *s == PreludeStep::Aliasing).unwrap();
+        for (at, step) in steps.iter().enumerate() {
+            if matches!(step, PreludeStep::Twin(_) | PreludeStep::Upload(_) | PreludeStep::ToCopy) {
+                assert!(alias < at, "{step:?} recorded before the aliasing barriers");
+            }
+        }
+        assert_eq!(steps.len(), 1 + 1 + 2 + 3 + 1);
+    }
+
+    #[test]
+    fn nothing_is_recorded_that_there_is_not() {
+        assert!(prelude_steps(false, false, 0, 0, false).is_empty());
+        assert_eq!(prelude_steps(false, false, 0, 1, false), vec![PreludeStep::Upload(0)]);
+    }
+}
+
 /// A plan and the list whose prelude records it.
 struct PreludeJob {
     list: *const HostList,
@@ -10227,9 +10282,11 @@ impl HostList {
             }
         }
         // A host copy placed in a heap the alias pool's copies share (`crate::poolshare`) is taken into use
-        // after whatever shares its memory is done with.
+        // after whatever shares its memory is done with: the barrier is first in the prelude ([`prelude_steps`]).
+        // (With the aliasing barriers of the uploads' first copies: recorded before every copy of the prelude, so
+        // that what a copy puts in a texture is not made undefined by a barrier recorded after it.)
         if crate::poolshare::enabled() {
-            barriers.extend(states.values().filter(|(_, _, copy)| copy.shared).map(|(_, _, copy)| crate::poolshare::aliasing_barrier(&copy.texture)));
+            aliasing.extend(states.values().filter(|(_, _, copy)| copy.shared).map(|(_, _, copy)| crate::poolshare::aliasing_barrier(&copy.texture)));
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
@@ -10267,22 +10324,18 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(to_copy);
-                }
-                for (depth, twin, colour) in syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                // (The list holds their staging buffers and host copies
-                // until it is reset.)
-                for upload in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(barriers);
+                for step in prelude_steps(!aliasing.is_empty(), !to_copy.is_empty(), syncs.len(), uploads.len(), !barriers.is_empty()) {
+                    match step {
+                        PreludeStep::Aliasing => list.ResourceBarrier(aliasing),
+                        PreludeStep::ToCopy => list.ResourceBarrier(to_copy),
+                        PreludeStep::Twin(n) => {
+                            let (depth, twin, colour) = &syncs[n];
+                            record_twin_copy(list, &depth.texture, twin, *colour);
+                        }
+                        // (The list holds their staging buffers and host copies until it is reset.)
+                        PreludeStep::Upload(n) => uploads[n].record(list),
+                        PreludeStep::Barriers => list.ResourceBarrier(barriers),
+                    }
                 }
                 list.Close()
             })

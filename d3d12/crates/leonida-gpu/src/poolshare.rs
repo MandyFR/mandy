@@ -17,6 +17,15 @@
 //! back there, which is what D3D12 asks of resources that share memory; two it does not have share get no such
 //! discipline between them, however far apart their passes are, so they never overlap here.
 //!
+//! **The assumption, and what Mandy sees of it.** Sharing is right only if the title puts a resource back to the
+//! undefined state when it is done with it and takes the next one that shares its pages into use from undefined
+//! with a clear or a discard. The title says that in its enhanced barriers, which Mandy does not translate
+//! (`list::barrier_groups` only waits for shader writes); it sees the legacy transitions (`list::barrier`). So the
+//! point is not observed: an aliasing barrier is recorded before each legacy transition of a shared copy
+//! (`list::shared_copy_aliasing`) and first in a submission's prelude (`host::prelude_steps`), and no discard is
+//! recorded, since one would wipe a target the title reads again later. A picture that shows a target holding
+//! another's pixels is this assumption failing. Hence the switch: experimental, off, never chosen by the card.
+//!
 //! **Not ported**: the host copies of buffers (CNF placed them too; here a buffer's copy stays its own, and
 //! `buffers_not_shared` says it), and no member whose host copy is made castable, with levels held back, tiled or
 //! with a twin: those are made as before.
@@ -115,6 +124,9 @@ struct Place {
     heap: usize,
     offset: u64,
     key: Key,
+    /// The physical pages under the member when the layout was made: the title may map its pool again, and the
+    /// overlaps were chosen from these.
+    pages: Vec<(usize, u64)>,
 }
 
 /// A layout, over heaps of type `H` (`ID3D12Heap`; a counted token in the tests).
@@ -153,7 +165,9 @@ const UNLIKE: usize = 3;
 const BUSY: usize = 4;
 const NO_HEAP: usize = 5;
 const REFUSED: usize = 6;
-const COUNTS: usize = 7;
+/// Asked for at an address whose pages are not those it was laid out over (or could not be read): own memory.
+const REMAPPED: usize = 7;
+const COUNTS: usize = 8;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, bytes with memory of their own each, heap bytes.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -213,11 +227,23 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
+    // The pages the views show now, against those the overlaps were chosen from.
+    let now = s.members.get(&address).and_then(|m| pages_in(address, m.end));
+    if !pages_unchanged(&place.pages, now.as_deref()) {
+        COUNT[REMAPPED].fetch_add(1, Relaxed);
+        return None;
+    }
     COUNT[PLACED].fetch_add(1, Relaxed);
     let found = Some((layout.heaps[place.heap].clone(), place.offset));
     drop(g);
     said();
     found
+}
+
+/// Whether the pages a member lies on are still `laid` (`now`: what the views show now; `None`: they could not be
+/// asked without waiting, which is not known to be the same).
+fn pages_unchanged(laid: &[(usize, u64)], now: Option<&[(usize, u64)]>) -> bool {
+    now == Some(laid)
 }
 
 /// A placement the host refused: the caller made the copy on its own.
@@ -425,7 +451,7 @@ fn lay_out(members: &BTreeMap<usize, Member>) -> Result<Layout<ID3D12Heap>, Why>
     let places = addresses
         .iter()
         .enumerate()
-        .map(|(i, &a)| (a, Place { heap: items[i].heap, offset: offsets[i], key: key(&members[&a].desc) }))
+        .map(|(i, &a)| (a, Place { heap: items[i].heap, offset: offsets[i], key: key(&members[&a].desc), pages: pages[i].clone() }))
         .collect();
     Ok(Layout { heaps, places })
 }
@@ -453,7 +479,7 @@ pub(crate) fn line() -> Option<String> {
     }
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
     Some(format!(
-        "alias pool host copies (shared: {}): layouts {}, placed {}, own memory: late {} unlike {} refused {}, busy {} no heap {}; \
+        "alias pool host copies (shared: {}): layouts {}, placed {}, own memory: late {} unlike {} refused {} remapped {}, busy {} no heap {}; \
          last layout {} members, {} MiB each own, {} MiB shared; buffers_not_shared",
         u8::from(share()),
         c[LAID_OUT],
@@ -461,6 +487,7 @@ pub(crate) fn line() -> Option<String> {
         c[LATE],
         c[UNLIKE],
         c[REFUSED],
+        c[REMAPPED],
         c[BUSY],
         c[NO_HEAP],
         LAST[0].load(Relaxed),
@@ -539,6 +566,15 @@ mod tests {
         assert_eq!(Arc::strong_count(&a), 2);
         drop(a);
         assert_eq!(Arc::strong_count(&b), 1);
+    }
+
+    #[test]
+    fn a_member_whose_pages_changed_is_given_memory_of_its_own() {
+        let laid = [(1usize, 0u64), (1, 0x10000)];
+        assert!(pages_unchanged(&laid, Some(&laid)));
+        assert!(!pages_unchanged(&laid, Some(&[(1, 0), (2, 0x10000)])));
+        assert!(!pages_unchanged(&laid, Some(&[(1, 0)])));
+        assert!(!pages_unchanged(&laid, None), "not known to be the same");
     }
 
     #[test]
