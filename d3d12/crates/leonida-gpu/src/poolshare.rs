@@ -354,14 +354,19 @@ struct Activations<K: std::hash::Hash + Eq + Copy> {
 }
 
 impl<K: std::hash::Hash + Eq + Copy> Activations<K> {
+    /// `key` is gone.
+    fn remove(&mut self, key: &K) {
+        self.spans.remove(key);
+    }
+
     fn place(&mut self, key: K, heap: usize, from: u64, size: u64) {
         self.spans.insert(key, Span { heap, from, to: from + size, used: 0 });
     }
 
-    /// One submission takes `keys` into use. For each, whether memory it shares was used by an overlapping copy
-    /// in a submission after its own last (or any, if it never was): its contents are then undefined and it needs
-    /// an aliasing barrier and a discard. Copies of the same submission do not count against each other (they
-    /// are told apart by no point of the submission's prelude), and a copy alone on its memory never needs one.
+    /// One submission takes `keys` into use. For each, whether it was never used, or memory it shares was used by
+    /// an overlapping copy in a submission after its own last: its contents are then undefined and it needs an
+    /// aliasing barrier and a discard. A copy that overlaps another of the same submission needs none (the
+    /// prelude cannot tell their uses apart, and a discard first in it would destroy the other's data).
     fn take(&mut self, keys: &[K]) -> Vec<bool> {
         self.seq += 1;
         let now = self.seq;
@@ -369,9 +374,15 @@ impl<K: std::hash::Hash + Eq + Copy> Activations<K> {
             .iter()
             .map(|k| {
                 let Some(me) = self.spans.get(k).copied() else { return false };
-                self.spans.iter().any(|(other, s)| {
-                    other != k && s.heap == me.heap && s.from < me.to && me.from < s.to && s.used > me.used
-                })
+                let meets = |other: &K, s: &Span| other != k && s.heap == me.heap && s.from < me.to && me.from < s.to;
+                // One that overlaps a copy of this same submission is left alone: its barrier and discard would
+                // come first in the prelude, before the other's reads, and destroy what that one holds.
+                if keys.iter().any(|o| self.spans.get(o).is_some_and(|s| meets(o, s))) {
+                    return false;
+                }
+                // Never used: undefined, and D3D12 wants a render target or depth texture placed in a heap
+                // cleared, discarded or copied over before any use. Else: a copy over it was used since.
+                me.used == 0 || self.spans.iter().any(|(other, s)| meets(other, s) && s.used > me.used)
             })
             .collect();
         for k in keys {
@@ -394,6 +405,14 @@ pub(crate) fn placed(resource: &ID3D12Resource, heap: &ID3D12Heap, offset: u64, 
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Activations::default)
         .place(resource.as_raw() as usize, heap, offset, size);
+}
+
+/// The shared host copy `resource` is destroyed.
+pub(crate) fn released(resource: &ID3D12Resource) {
+    use windows::core::Interface;
+    if let Some(a) = ACTIVATIONS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        a.remove(&(resource.as_raw() as usize));
+    }
 }
 
 /// A submission takes `textures` (shared host copies) into use: which of them need an aliasing barrier and, for a
@@ -747,8 +766,8 @@ mod tests {
         let mut a = Activations::<u32>::default();
         a.place(1, 7, 0, 100);
         a.place(2, 7, 100, 100);
-        assert_eq!(a.take(&[1]), vec![false]);
-        assert_eq!(a.take(&[2]), vec![false]);
+        assert_eq!(a.take(&[1]), vec![true], "never used: initialised first");
+        assert_eq!(a.take(&[2]), vec![true]);
         assert_eq!(a.take(&[1, 2]), vec![false, false], "disjoint in the heap, or in another one");
     }
 
@@ -758,11 +777,11 @@ mod tests {
         a.place(1, 7, 0, 100);
         a.place(2, 7, 50, 100);
         a.place(3, 8, 0, 100);
-        assert_eq!(a.take(&[1]), vec![false], "nothing used the memory before");
+        assert_eq!(a.take(&[1]), vec![true], "never used");
         assert_eq!(a.take(&[2]), vec![true], "1 used it, 2 never did");
         assert_eq!(a.take(&[2]), vec![false], "used again with nothing in between: contents kept");
         assert_eq!(a.take(&[1]), vec![true], "2 used it since");
-        assert_eq!(a.take(&[1, 3]), vec![false, false]);
+        assert_eq!(a.take(&[1, 3]), vec![false, true], "3 never used, 1 alone since");
     }
 
     #[test]
@@ -770,9 +789,30 @@ mod tests {
         let mut a = Activations::<u32>::default();
         a.place(1, 7, 0, 100);
         a.place(2, 7, 0, 100);
-        assert_eq!(a.take(&[1, 2]), vec![false, false]);
+        assert_eq!(a.take(&[1, 2]), vec![false, false], "overlapping, first use together: neither touched");
         assert_eq!(a.take(&[1]), vec![false], "2 was used in the same submission as 1's last");
         assert_eq!(a.take(&[2]), vec![true]);
+    }
+
+    #[test]
+    fn a_history_read_with_an_overlapping_copy_is_not_destroyed() {
+        let mut a = Activations::<u32>::default();
+        a.place(1, 7, 0, 100);
+        a.place(2, 7, 50, 100);
+        assert_eq!(a.take(&[1]), vec![true]);
+        assert_eq!(a.take(&[1, 2]), vec![false, false], "no barrier or discard ahead of 1's reads");
+    }
+
+    #[test]
+    fn a_destroyed_copy_no_longer_counts() {
+        let mut a = Activations::<u32>::default();
+        a.place(1, 7, 0, 100);
+        a.place(2, 7, 0, 100);
+        a.take(&[1]);
+        a.take(&[2]);
+        a.remove(&2);
+        assert_eq!(a.take(&[1]), vec![false]);
+        assert_eq!(a.spans.len(), 1);
     }
 
     #[test]
