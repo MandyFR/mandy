@@ -12,8 +12,10 @@
 //! Ported from TrustNo1/Darner (GPL-3.0-or-later), `crates/darner-gpu/src/host/hdr.rs`: CodeFloe PR #174 by
 //! Robbie Groenewoudt (dutchmega), merged as 0256f5786 by trustno1-coder, and 45faf75ff (trustno1-coder: a card
 //! with no display of its own asks the displays of every card). Adapted to this tree: the plane order and format
-//! choice are pure functions with tests, the switch names are `LEONIDA_*`, and Darner's F1 display probe
-//! (`DisplayConfigGetDeviceInfo`) is left out.
+//! choice are pure functions with tests, and the switch names are `LEONIDA_*`. Darner's F1 display probe
+//! (`DisplayConfigGetDeviceInfo`, its `display_hdr`) was left out of that first port; it is here now ([`status`]) for
+//! the F1 menu's HDR row and F3's "HDR N nits", and keeps this module's rule: with the switch off nothing is asked,
+//! and Windows is asked only while F1 shows the row and HDR is not on.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -115,10 +117,11 @@ pub(crate) fn display_info() -> Option<[f32; 3]> {
         if !enabled() {
             return None;
         }
-        let Some(output) = display() else {
+        let Some((output, name)) = display() else {
             tracing::warn!("HDR (LEONIDA_HDR=1): no display could be asked about HDR; SDR output");
             return None;
         };
+        let _ = DISPLAY_NAME.set(name);
         match luminance(output, max_nits_from(std::env::var("LEONIDA_HDR_MAX_NITS").ok().as_deref())) {
             Ok(info) => {
                 tracing::info!(
@@ -143,6 +146,179 @@ pub(crate) fn display_info() -> Option<[f32; 3]> {
     })
 }
 
+/// The GDI device name of the display [`display_info`] went by, for [`windows_hdr`].
+static DISPLAY_NAME: OnceLock<[u16; 32]> = OnceLock::new();
+
+/// The swap chain refused the HDR colour space at the last try (`show_color_space`).
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// What Windows says of the display's HDR now (its advanced colour state), as Darner's `DisplayHdr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsHdr {
+    /// Windows HDR is on for it.
+    On,
+    /// It can do HDR, but HDR is off in Windows.
+    Off,
+    /// It cannot do HDR.
+    Unable,
+    /// Windows did not say.
+    Unknown,
+}
+
+/// Whether HDR is shown, or why not, for the F1 menu's HDR row (and F3's "HDR N nits": [`Status::On`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// `LEONIDA_HDR` is off: nothing was asked.
+    SwitchOff,
+    /// The swap chain shows HDR; the peak the title was told, in nits.
+    On(u32),
+    /// Windows HDR was on at the start and the title was told so (its peak, in nits), but no HDR picture is shown
+    /// yet: the title has presented no HDR scene plane since.
+    Waiting(u32),
+    /// The swap chain refused the HDR colour space.
+    Refused,
+    /// Windows HDR was off at the start and is now on: HDR at the next start.
+    OnSinceStart,
+    /// Windows HDR is off for the display (which can do HDR).
+    WindowsOff,
+    /// The display cannot do HDR.
+    Unable,
+    /// Not shown, and Windows did not say why.
+    Unknown,
+}
+
+/// [`Status`] from the switch, the swap chain (`active`, `refused`), the peak the title was told at the start
+/// (`told`: none when Windows HDR was off then) and what Windows says now (`windows`, asked only when needed).
+fn status_from(
+    enabled: bool,
+    active: bool,
+    refused: bool,
+    told: Option<f32>,
+    windows: impl FnOnce() -> WindowsHdr,
+) -> Status {
+    let nits = |n: f32| n.max(0.0).round() as u32;
+    match (enabled, told) {
+        (false, _) => Status::SwitchOff,
+        (true, Some(peak)) if active => Status::On(nits(peak)),
+        (true, Some(_)) if refused => Status::Refused,
+        (true, Some(peak)) => Status::Waiting(nits(peak)),
+        (true, None) => match windows() {
+            WindowsHdr::On => Status::OnSinceStart,
+            WindowsHdr::Off => Status::WindowsOff,
+            WindowsHdr::Unable => Status::Unable,
+            WindowsHdr::Unknown => Status::Unknown,
+        },
+    }
+}
+
+/// Whether HDR is shown now, or why not. With `LEONIDA_HDR` off nothing is asked; Windows is asked
+/// ([`windows_hdr`], at most every 2 seconds) only when the title was told SDR at the start.
+pub(crate) fn status() -> Status {
+    let enabled = enabled();
+    let told = if enabled { display_info().map(|[_, max, _]| max) } else { None };
+    status_from(enabled, active(), REFUSED.load(Ordering::Relaxed), told, windows_hdr)
+}
+
+/// Whether F1's HDR10 row says the HDR state and F3 the peak (`LEONIDA_HDR_STATE`, on unless `0`: on the beta a new
+/// feature is shown by default; `0`: the row's fixed help line, no peak in F3 and Windows never asked). Read once.
+pub(crate) fn state_shown() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_HDR_STATE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The peak the title was told, in nits, while the swap chain shows HDR (F3's "HDR N nits"); none otherwise. Asks
+/// nothing of Windows.
+pub(crate) fn shown_peak() -> Option<u32> {
+    if !state_shown() || !enabled() || !active() {
+        return None;
+    }
+    display_info().map(|[_, max, _]| max.max(0.0).round() as u32)
+}
+
+/// The F1 row's line for `status`, in English (`leonida_menu::i18n` has every one), and the nits to put in `{n}`.
+pub(crate) fn status_line(status: Status) -> (&'static str, Option<u32>) {
+    match status {
+        Status::SwitchOff => ("Needs Windows HDR on; applies at the next start", None),
+        Status::On(n) => ("HDR on: peak {n} nits", Some(n)),
+        Status::Waiting(n) => ("Windows HDR on (peak {n} nits); no HDR picture from the game yet", Some(n)),
+        Status::Refused => ("Not active: the swap chain refused HDR10", None),
+        Status::OnSinceStart => ("Windows HDR turned on since the start: applies at the next start", None),
+        Status::WindowsOff => ("Not active: Windows HDR is off for this display", None),
+        Status::Unable => ("Not active: this display cannot do HDR", None),
+        Status::Unknown => ("Not active: Windows HDR is off for this display (or it cannot do HDR)", None),
+    }
+}
+
+/// [`ask_windows_hdr`], asked again at most every 2 seconds (Darner's `display_hdr`), so a change in Windows shows
+/// while the menu is open.
+fn windows_hdr() -> WindowsHdr {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, WindowsHdr)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, state)) = *last
+        && at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return state;
+    }
+    let state = DISPLAY_NAME.get().map_or(WindowsHdr::Unknown, ask_windows_hdr);
+    *last = Some((std::time::Instant::now(), state));
+    state
+}
+
+/// The advanced colour state Windows keeps for the display of GDI name `wanted` (`DisplayConfigGetDeviceInfo`, live,
+/// where DXGI's colour space keeps what it was when it was first asked). Darner's `ask_display_hdr`.
+fn ask_windows_hdr(wanted: &[u16; 32]) -> WindowsHdr {
+    use windows::Win32::Devices::Display::*;
+    let name = |n: &[u16]| n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())].to_vec();
+    let wanted = name(wanted);
+    let (mut paths, mut modes) = (0u32, 0u32);
+    // SAFETY: counts into our own integers.
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }.is_err() {
+        return WindowsHdr::Unknown;
+    }
+    let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+    let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+    // SAFETY: arrays of the sizes asked for, and their lengths.
+    if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, path.as_mut_ptr(), &mut modes, mode.as_mut_ptr(), None) }
+        .is_err()
+    {
+        return WindowsHdr::Unknown;
+    }
+    for p in &path[..(paths as usize).min(path.len())] {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        source.header.adapterId = p.sourceInfo.adapterId;
+        source.header.id = p.sourceInfo.id;
+        // SAFETY: a request of its own size.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 || name(&source.viewGdiDeviceName) != wanted {
+            continue;
+        }
+        let mut colour = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+        colour.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        colour.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+        colour.header.adapterId = p.targetInfo.adapterId;
+        colour.header.id = p.targetInfo.id;
+        // SAFETY: as above.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut colour.header) } != 0 {
+            return WindowsHdr::Unknown;
+        }
+        // SAFETY: the union's only member.
+        return advanced_colour(unsafe { colour.Anonymous.Anonymous._bitfield });
+    }
+    WindowsHdr::Unknown
+}
+
+/// `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO`'s bits: 0 advanced colour supported, 1 enabled, 2 wide colour enforced
+/// (Windows' colour management on an SDR display, not HDR).
+fn advanced_colour(bits: u32) -> WindowsHdr {
+    let (supported, enabled, wide_only) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+    match (supported, enabled && !wide_only) {
+        (_, true) => WindowsHdr::On,
+        (true, false) => WindowsHdr::Off,
+        (false, false) => WindowsHdr::Unable,
+    }
+}
+
 /// Which display to go by: the first of our own card's, else (the monitor on the processor's graphics, or a
 /// laptop's hybrid graphics) the first in HDR of every card's, else the first. `own` and `hdr` per display.
 fn pick_display(displays: &[(bool, bool)]) -> Option<usize> {
@@ -153,8 +329,8 @@ fn pick_display(displays: &[(bool, bool)]) -> Option<usize> {
         .or((!displays.is_empty()).then_some(0))
 }
 
-/// The display to go by ([`pick_display`]), from every card's outputs.
-fn display() -> Option<Display> {
+/// The display to go by ([`pick_display`]), from every card's outputs, with its GDI device name.
+fn display() -> Option<(Display, [u16; 32])> {
     let own = super::host()
         .and_then(|h| h.adapter.as_ref())
         // SAFETY: a live adapter.
@@ -178,15 +354,16 @@ fn display() -> Option<Display> {
                         max: d.MaxLuminance,
                         max_full: d.MaxFullFrameLuminance,
                     },
+                    d.DeviceName,
                 ));
             }
         }
-        let flags: Vec<(bool, bool)> = found.iter().map(|(own, d)| (*own, d.color_space == SPACE_PQ)).collect();
+        let flags: Vec<(bool, bool)> = found.iter().map(|(own, d, _)| (*own, d.color_space == SPACE_PQ)).collect();
         let at = pick_display(&flags)?;
         if own.is_some() && !found[at].0 {
             tracing::info!(displays = found.len(), "HDR: the card we draw on has no display of its own; asked the displays of every card");
         }
-        Some(found[at].1)
+        Some((found[at].1, found[at].2))
     }
 }
 
@@ -254,6 +431,7 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, current: &mut DXGI_
     // SAFETY: as above.
     match unsafe { swap_chain.SetColorSpace1(want) } {
         Ok(()) => {
+            REFUSED.store(false, Ordering::Relaxed);
             ACTIVE.store(
                 want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || want == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
                 Ordering::Relaxed,
@@ -262,6 +440,7 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, current: &mut DXGI_
             *current = want;
         }
         Err(e) => {
+            REFUSED.store(true, Ordering::Relaxed);
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(error = %e, color_space = want.0, format = format.0, support, frame,
@@ -525,6 +704,54 @@ mod tests {
             assert!(!enabled());
             assert_eq!(display_info(), None);
             assert!(!active());
+            assert_eq!(status(), Status::SwitchOff, "nothing asked with the switch off");
         }
+    }
+
+    /// The F1 row's state: the switch first, then the swap chain, then (only when the title was told SDR) Windows.
+    #[test]
+    fn the_hdr_status_says_why() {
+        let never = || -> WindowsHdr { panic!("Windows asked though the answer was known") };
+        assert_eq!(status_from(false, false, false, None, never), Status::SwitchOff);
+        assert_eq!(status_from(false, true, true, Some(1000.0), never), Status::SwitchOff);
+        assert_eq!(status_from(true, true, false, Some(999.6), never), Status::On(1000));
+        assert_eq!(status_from(true, false, true, Some(600.0), never), Status::Refused);
+        assert_eq!(status_from(true, false, false, Some(600.0), never), Status::Waiting(600));
+        for (windows, status) in [
+            (WindowsHdr::On, Status::OnSinceStart),
+            (WindowsHdr::Off, Status::WindowsOff),
+            (WindowsHdr::Unable, Status::Unable),
+            (WindowsHdr::Unknown, Status::Unknown),
+        ] {
+            assert_eq!(status_from(true, false, false, None, || windows), status);
+        }
+        // Darner's reading of Windows' advanced colour bits.
+        assert_eq!(advanced_colour(0b011), WindowsHdr::On);
+        assert_eq!(advanced_colour(0b001), WindowsHdr::Off);
+        assert_eq!(advanced_colour(0b111), WindowsHdr::Off, "wide colour on an SDR display is not HDR");
+        assert_eq!(advanced_colour(0b000), WindowsHdr::Unable);
+    }
+
+    /// Each state has its line, with `{n}` exactly where the nits go.
+    #[test]
+    fn every_hdr_status_has_a_line() {
+        let all = [
+            Status::SwitchOff,
+            Status::On(1000),
+            Status::Waiting(600),
+            Status::Refused,
+            Status::OnSinceStart,
+            Status::WindowsOff,
+            Status::Unable,
+            Status::Unknown,
+        ];
+        let mut seen = Vec::new();
+        for status in all {
+            let (line, nits) = status_line(status);
+            assert_eq!(line.contains("{n}"), nits.is_some(), "{status:?}: {line}");
+            assert!(!seen.contains(&line), "{line} twice");
+            seen.push(line);
+        }
+        assert_eq!(status_line(Status::On(1000)), ("HDR on: peak {n} nits", Some(1000)));
     }
 }

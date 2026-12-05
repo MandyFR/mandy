@@ -304,9 +304,14 @@ fn styled(
     let mut picture = vec![row("Console", console.into(), t)];
     let size = |s: [u32; 2]| format!("{}\u{d7}{}", s[0], s[1]);
     let upscale = facts::upscale();
+    // Leonida: while the swap chain shows HDR, the peak the title was told (`super::hdr`), after TrustNo1/Darner's
+    // "HDR N NITS" (GPL-3.0-or-later).
+    let hdr = super::hdr::shown_peak()
+        .map(|n| format!(" \u{b7} {}", trf("HDR {n} nits", &[("n", &n.to_string())])))
+        .unwrap_or_default();
     picture.push(match upscale {
-        Some((_, scene, out)) => row("Scene \u{2192} output", format!("{} \u{2192} {}", size(scene), size(out)), t),
-        None => row("Output", size([output.0, output.1]), t),
+        Some((_, scene, out)) => row("Scene \u{2192} output", format!("{} \u{2192} {}{hdr}", size(scene), size(out)), t),
+        None => row("Output", format!("{}{hdr}", size([output.0, output.1])), t),
     });
     let fg = hud::frame_generation();
     let badges = look::badges(hud::upscaler().as_ref(), &fg, leonida_menu::i18n::current());
