@@ -3226,6 +3226,12 @@ class DesktopShortcutTests(unittest.TestCase):
     def test_the_default_desktop_is_temporary(self):
         self.assertEqual(launcher.deps.desktop_dir(), _DESKTOP)
 
+    def test_the_default_shortcut_uses_the_temporary_desktop(self):
+        made = []
+        lnk = launcher.make_desktop_shortcut(create=lambda *a: made.append(a), icon=lambda _r: "I.ico")
+        self.assertEqual(lnk, os.path.join(_DESKTOP, "Mandy.lnk"))
+        self.assertEqual(made[0][0], lnk)
+
     def test_offered_once_from_source_only(self):
         settings = launcher.normalise({})
         self.assertTrue(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=True))
