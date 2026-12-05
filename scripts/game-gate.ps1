@@ -91,10 +91,12 @@ function Test-NoDlssBound([string]$PlayScript, [string]$Arguments) {
     } catch { "$_" }
 }
 # Whether -PlayArgs name the play script's -Build too: the launch line passes the gate's own, and a second one would
-# not bind (asked of PowerShell the same way as -NoDlss above).
+# not bind (asked of PowerShell the same way as -NoDlss above). The probe takes any value for -Build, so a -Build that
+# the play script would refuse (`-Build debug`) is caught here too, whatever language PowerShell's errors are in.
 function Test-BuildBound([string]$PlayScript, [string]$Arguments) {
     try {
         $params = [System.Management.Automation.Language.Parser]::ParseFile($PlayScript, [ref]$null, [ref]$null).ParamBlock.Extent.Text
+        $params = $params -replace '\[ValidateSet\([^)]*\)\]\s*(\[string\]\$Build\b)', '$1'
         $probe = [scriptblock]::Create("$params`n`$PSBoundParameters.ContainsKey('Build')")
         [bool]@(& ([scriptblock]::Create("& `$args[0] -Game x -Data x -More @{} $Arguments")) $probe)[0]
     } catch { "$_" }

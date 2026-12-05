@@ -106,7 +106,8 @@ class PowerShellBinding(unittest.TestCase):
         body = self.gate_function("Test-BuildBound")
         command = body + "\nTest-BuildBound $env:TEST_PLAY $env:TEST_ARGS\n"
         for args, want in (("-SeriesS -NoFrameGen", "False"), ("-SeriesS -Build release", "True"),
-                           ("-Build:release", "True"), ("-Adapter 'a -Build release b'", "False")):
+                           ("-Build:release", "True"), ("-Build debug", "True"),
+                           ("-Adapter 'a -Build release b'", "False"), ("-Rebuild", "False")):
             code, out, err = pwsh(command, TEST_PLAY=str(PLAY), TEST_ARGS=args)
             self.assertEqual((code, out), (0, want), f"{args!r}: {out} {err}")
 
