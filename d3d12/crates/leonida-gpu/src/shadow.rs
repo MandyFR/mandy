@@ -4950,10 +4950,6 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
-    /// How much shorter a window in final ranges is idle before it goes (a hypothesis to measure: the memory it
-    /// gives back against the copy of it that a return costs).
-    const FINAL_IDLE_DIV: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -4967,16 +4963,10 @@ pub(crate) fn let_go_idle() {
         let finals = crate::finals::asked();
         let idle: Vec<((u64, u64), bool)> = map
             .iter()
-            .filter(|(_, s)| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1)
+            .filter(|(_, s)| Arc::strong_count(s) == 1)
             .filter_map(|(key, s)| {
-                let used = s.used.load(Ordering::Relaxed);
-                if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                    Some((*key, false))
-                } else if finals && crate::host::long_ago(used, idle_ms / FINAL_IDLE_DIV, IDLE_FRAMES) && s.asked_in_finals() {
-                    Some((*key, true))
-                } else {
-                    None
-                }
+                let early = let_go_due(s, idle_ms, finals, |s| crate::host::references(&s.buffer) == 1)?;
+                Some((*key, early))
             })
             .collect();
         idle.into_iter().filter_map(|(key, early)| map.remove(&key).map(|s| (s, early))).map(|(s, early)| {
@@ -5000,6 +4990,26 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(shadow);
     }
 }
+
+/// Whether the idle window `s` is to go now: `Some(early)` (`early`: only because it lies in final ranges), `None`
+/// if not. The cheap questions come first: `alone` (a COM call) is asked of the windows that are due only, as with
+/// the switch off, where it was asked after the idle time too.
+fn let_go_due(s: &Shadow, idle_ms: u64, finals: bool, alone: impl Fn(&Shadow) -> bool) -> Option<bool> {
+    const IDLE_FRAMES: u64 = 4;
+    let used = s.used.load(Ordering::Relaxed);
+    let early = if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+        false
+    } else if finals && crate::host::long_ago(used, idle_ms / FINAL_IDLE_DIV, IDLE_FRAMES) && s.asked_in_finals() {
+        true
+    } else {
+        return None;
+    };
+    alone(s).then_some(early)
+}
+
+/// How much shorter a window in final ranges is idle before it goes (a hypothesis to measure: the memory it
+/// gives back against the copy of it that a return costs).
+const FINAL_IDLE_DIV: u64 = 4;
 
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
@@ -8936,6 +8946,45 @@ mod finals_tests {
         assert!(copy.update(title, len) > 0);
         assert!(!copy.nothing_new(title, len) || first(data) == 5);
         assert_eq!(crate::finals::stats().held, held, "nothing is held by it");
+    }
+
+    /// Held, then ended by `end`: the copy is not passed over any more.
+    fn held_range(len: usize) -> (usize, std::sync::Arc<Shadow>) {
+        let (title, data) = (memory(len), memory(len));
+        fill(title, len, 1);
+        let copy = Shadow::unbacked(title as u64, data as *mut u8, len as u64, false);
+        crate::finals::make(title, title + len, title);
+        assert!(copy.update(title, len) > 0);
+        assert!(copy.nothing_new(title, len));
+        (title, copy)
+    }
+
+    #[test]
+    fn a_remap_a_free_and_a_write_of_the_title_runtime_end_a_held_range() {
+        let _turn = turn();
+        let len = 2 * PAGE;
+        for which in 0..3 {
+            let (title, copy) = held_range(len);
+            match which {
+                0 => crate::watch::title_memory_remapped(title, len),
+                1 => crate::watch::title_memory_freed(title, len),
+                _ => crate::watch::title_memory_written(title + 8, 8, false),
+            }
+            assert!(!crate::finals::covers(title, title + len), "path {which} left the range final");
+            assert!(!copy.nothing_new(title, len) || first(title) == 1, "path {which}");
+        }
+    }
+
+    #[test]
+    fn a_window_not_idle_is_not_asked_whether_it_is_alone() {
+        let len = PAGE;
+        let (title, data) = (memory(len), memory(len));
+        let copy = Shadow::unbacked(title as u64, data as *mut u8, len as u64, false);
+        // Just used: neither idle time is over, so the COM question must not be asked, with the switch on or off.
+        for finals in [false, true] {
+            let due = super::let_go_due(&copy, u64::MAX / 2, finals, |_| panic!("asked of a window in use"));
+            assert_eq!(due, None);
+        }
     }
 
     #[test]

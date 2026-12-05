@@ -103,7 +103,9 @@ fn windows() -> Option<Windows> {
     // SAFETY: the title's globals, eight bytes each, in its mapped image (their addresses were stored before any
     // detour could run).
     let read = |i: usize| unsafe { (at[i] as *const usize).read_volatile() };
-    Some([read(0), read(1), read(2)])
+    let w = [read(0), read(1), read(2)];
+    // A global not set yet (the pager starts later): nothing is heard.
+    w.iter().all(|&v| v != 0).then_some(w)
 }
 
 /// The physical chunks of a resource map's bytes (the header and the chunks its counts say): `(destination,
@@ -199,6 +201,15 @@ fn leaving_in_map(map: &[u8]) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Whether the code at `at` starts with `entry`.
+///
+/// # Safety
+/// `at` is in mapped code, `entry.len()` bytes readable.
+unsafe fn prologue_is(at: usize, entry: &[u8]) -> bool {
+    // SAFETY: by the contract.
+    unsafe { std::slice::from_raw_parts(at as *const u8, entry.len()) == entry }
+}
+
 /// Hooks the pager's placement and releases of the image mapped at `base` whose original BLAKE3 is `hash`, when
 /// [`STREAMED_FINALS_ENV`] asks and the build is 1.0.2.1. Returns whether the placement is heard (and with it, the
 /// releases): nothing is final otherwise.
@@ -239,6 +250,18 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
             &PLACE_AS_WAS,
         ),
     ];
+    // All three prologues are compared before anything is written: "nothing placed" is then true.
+    for (what, f, ..) in &hooks {
+        // SAFETY: the function's first bytes, in the image mapped at `base`.
+        if !unsafe { prologue_is(base + f.rva, f.entry) } {
+            tracing::warn!(
+                what,
+                rva = format_args!("{:#x}", f.rva),
+                "{STREAMED_FINALS_ENV}: the bytes are not the expected ones; nothing is hooked, no streamed chunk is final"
+            );
+            return false;
+        }
+    }
     for (what, f, hook, as_was) in hooks {
         // SAFETY: the table is for this image (its hash), mapped at `base`; the entry's bytes are compared by
         // `detour` before it writes; no title code runs yet.
