@@ -2172,6 +2172,44 @@ fn texture_budget_bytes() -> Option<u64> {
     })
 }
 
+/// Leonida: `LEONIDA_HOST_COPY_CAP_MB=<n>` (unset or 0: no cap, as before): a ceiling of `n` megabytes on the
+/// bytes of host copies of textures the title fills that are kept alive. Over it [`room`] makes no new copy
+/// and [`let_go_idle`] lets go of the longest idle ones ([`cap_keep`]) whatever room the card has, where the
+/// card's rule alone keeps them ten minutes while it is under 88 % of its budget: on a card of 32 GB they
+/// came to mirror what the card holds (16.7 to 25 GB of it in 6 minutes of a 13-minute play, the process's
+/// commit with it). A copy a list or a slot holds stays, as for any let go. Unlike `LEONIDA_TEXTURE_BUDGET_MB`
+/// (which keeps copies ten minutes until 88 % of its limit) the idle ones go at once, down to 95 % of the cap.
+#[cfg(any(windows, test))]
+fn host_copy_cap(value: Option<&str>) -> Option<u64> {
+    let mb = value?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
+    mb.checked_mul(1 << 20)
+}
+
+#[cfg(windows)]
+fn host_copy_cap_bytes() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| host_copy_cap(std::env::var("LEONIDA_HOST_COPY_CAP_MB").ok().as_deref()))
+}
+
+/// The keep rule of [`host_copy_cap`] for `filled` bytes of host copies under a cap of `cap` bytes, as
+/// [`crate::host::vram_keep`] gives its own: the idle time and the bytes that go at most. Nothing goes while
+/// `filled` is within the cap; over it, copies idle for [`CAP_IDLE_MS`] go, the longest idle first, down to
+/// 95 % of the cap (so that the next copies do not put it over again at once).
+#[cfg(any(windows, test))]
+fn cap_keep(cap: u64, filled: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    if filled <= cap {
+        (KEPT_MS, u64::MAX)
+    } else {
+        (CAP_IDLE_MS, filled - cap / 100 * 95)
+    }
+}
+
+/// How long a host copy must be out of use to go over the cap of [`host_copy_cap`]: as `vram_keep`'s
+/// shortest time, so that a copy a draw used a moment ago stays.
+#[cfg(any(windows, test))]
+const CAP_IDLE_MS: u64 = 1_500;
+
 /// The card's keep rule (`a`) and the `LEONIDA_TEXTURE_BUDGET_MB` one (`b`)
 /// together: whichever lets idle copies go sooner, and the larger trim.
 /// Ported from maren-halv/VIctory-DXR d32bc4f (GPL-3.0): the budget stopped
@@ -2203,6 +2241,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = texture_budget_bytes() {
         return filled < limit;
+    }
+    if host_copy_cap_bytes().is_some_and(|cap| filled >= cap) {
+        return false;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
@@ -2693,6 +2734,10 @@ pub(crate) fn let_go_idle() {
     if let Some(limit) = texture_budget_bytes() {
         let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
         policy = tighter_keep(policy, crate::host::vram_keep(limit, filled));
+    }
+    if let Some(cap) = host_copy_cap_bytes() {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        policy = tighter_keep(policy, cap_keep(cap, filled));
     }
     let (idle_ms, most) = policy;
     // For the trail (`crate::host::trail`): how many went, their bytes,
@@ -6476,6 +6521,42 @@ float4 lit() : SV_Target { return 1.0; }
             assert!(asked.iter().all(Result::is_ok));
             crate::object::release_boxed::<Resource>(image);
         }
+    }
+}
+
+#[cfg(test)]
+mod host_copy_cap_tests {
+    use super::{CAP_IDLE_MS, cap_keep, host_copy_cap, tighter_keep};
+
+    #[test]
+    fn the_cap_is_off_unless_set_to_a_number_above_zero() {
+        assert_eq!(host_copy_cap(None), None);
+        assert_eq!(host_copy_cap(Some("0")), None);
+        assert_eq!(host_copy_cap(Some("lots")), None);
+        assert_eq!(host_copy_cap(Some(" 2048 ")), Some(2048 << 20));
+    }
+
+    #[test]
+    fn nothing_goes_within_the_cap_and_the_idle_ones_go_over_it() {
+        let cap = 1000 << 20;
+        assert_eq!(cap_keep(cap, cap).1, u64::MAX);
+        assert_eq!(cap_keep(cap, cap / 2).1, u64::MAX);
+        let (ms, most) = cap_keep(cap, cap + (300 << 20));
+        assert_eq!(ms, CAP_IDLE_MS);
+        // Down to 95 % of the cap: the 300 MB over it and the 50 MB under.
+        assert_eq!(most, 350 << 20);
+    }
+
+    #[test]
+    fn the_cap_lets_go_sooner_than_a_card_with_room_does() {
+        let card_with_room = (600_000, u64::MAX);
+        let cap = 1000 << 20;
+        // Within the cap, the card's own rule stands; over it, the cap's.
+        assert_eq!(tighter_keep(card_with_room, cap_keep(cap, cap)), card_with_room);
+        assert_eq!(tighter_keep(card_with_room, cap_keep(cap, cap + (10 << 20))), (CAP_IDLE_MS, 60 << 20));
+        // With a card rule that trims more, that stays.
+        let pressed = (1_500, 900 << 20);
+        assert_eq!(tighter_keep(pressed, cap_keep(cap, cap + (10 << 20))), (1_500, 900 << 20));
     }
 }
 
