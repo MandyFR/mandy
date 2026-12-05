@@ -769,8 +769,9 @@ fn adopt_in(map: &Prefetched, p: Pending, by_title: bool, keep: bool) -> (Arc<Pe
         return (Arc::new(p), true);
     }
     use std::collections::hash_map::Entry;
-    let recording = !PREFETCH_DONE.load(Ordering::Relaxed);
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    // Read under the lock, so that a creation racing the prefetch's end cannot leave a mark.
+    let recording = !PREFETCH_DONE.load(Ordering::Relaxed);
     let entry = map.get_or_insert_default().entry(p.key.clone());
     if !by_title {
         return match entry {

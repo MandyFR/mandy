@@ -958,10 +958,11 @@ pub(crate) fn wanted_early(key: &str) -> bool {
 pub(crate) fn note_used(key: &str) -> bool {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
-    // One hash of the key, under the lock: the insert tells whether it was there. (A list at its
-    // most takes no more keys, so there the lookup is the question.)
+    // One hash of the key, under the lock: the insert tells whether it was there. A list at its
+    // most takes no more keys and answers "not new" without hashing, as before the prefetch: only
+    // the siblings (off by default) ask, and they need no answer once the list is full.
     if set.len() >= EARLY_MAX {
-        return !set.contains(key);
+        return false;
     }
     let new = set.insert(key.to_owned());
     if new {
