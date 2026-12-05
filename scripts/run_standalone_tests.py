@@ -10,6 +10,7 @@ once between them.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
 import subprocess
 import sys
 
@@ -37,16 +38,17 @@ def run_file(path):
         result = subprocess.run([sys.executable, "-I", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace")
     except OSError as exc:
-        return 1, f"Could not start test: {exc}\n"
+        return None, f"Could not start test: {exc}\n"
     return result.returncode, result.stdout
 
 
 def exit_status(code):
     """A Windows exit status in hex when it is an NTSTATUS, otherwise decimal."""
-    if code < 0:
-        return f"0x{code & 0xFFFFFFFF:08X}"
-    if code >= 0x80000000:
-        return f"0x{code:08X}"
+    if os.name == "nt":
+        if code < 0:
+            return f"0x{code & 0xFFFFFFFF:08X}"
+        if code >= 0x80000000:
+            return f"0x{code:08X}"
     return str(code)
 
 
@@ -64,12 +66,15 @@ def run_tests(paths, jobs):
             print(f"== {path}", flush=True)
             if output:
                 print(output, end="" if output.endswith("\n") else "\n", flush=True)
-            if code:
+            if code is None or code:
                 failed.append((path, code))
 
     # Match the Windows check job's file annotations, regardless of completion order.
-    for path, code in sorted(failed):
-        print(f"::error file={path}::{path} failed (exit {exit_status(code)})")
+    for path, code in sorted(failed, key=lambda item: item[0]):
+        if code is None:
+            print(f"::error file={path}::{path} could not start")
+        else:
+            print(f"::error file={path}::{path} failed (exit {exit_status(code)})")
     print(f"{len(paths)} files, {len(failed)} files failed", flush=True)
     return int(bool(failed))
 
