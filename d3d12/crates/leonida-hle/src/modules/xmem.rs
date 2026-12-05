@@ -1829,6 +1829,113 @@ fn arrange(base: usize, pages: &[usize]) {
     }
 }
 
+/// How a call of [`XMemMapPhysicalPages`] compares with what is mapped at its addresses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RemapClass {
+    /// Every page shows the page it is to show already (the protection is always read-write).
+    Identical,
+    /// Some pages do, not all.
+    Partial,
+    /// None does, or a page is unknown.
+    Different,
+    /// No pages: the range is unmapped.
+    Unmap,
+}
+
+/// A slice by what tells it apart: its section and its page index.
+fn slice_key(slice: &Slice) -> (usize, usize) {
+    (Arc::as_ptr(&slice.section) as usize, slice.index)
+}
+
+/// Compares what is `shown` page by page with what is `wanted` (`None`: nothing, or an unknown page,
+/// which equals nothing).
+fn classify_remap<T: PartialEq>(shown: &[Option<T>], wanted: &[Option<T>]) -> RemapClass {
+    let same = shown.iter().zip(wanted).filter(|(a, b)| a.is_some() && a == b).count();
+    if wanted.is_empty() || same == 0 {
+        RemapClass::Different
+    } else if same == wanted.len() && shown.len() == wanted.len() {
+        RemapClass::Identical
+    } else {
+        RemapClass::Partial
+    }
+}
+
+/// `LEONIDA_REMAP_SKIP_SAME=1`: a call of [`XMemMapPhysicalPages`] that maps what is mapped already
+/// (every page, same address) unmaps and maps nothing; off unless set (`LEONIDA_AB` can name it).
+///
+/// Why it is asked: the title's remaps cost 0.2 to 4 ms a page waiting for the address-space lock
+/// the guards' protection changes (100,000 a second) hold. [`RemapTally`] says how many calls are
+/// of this kind. What the skipped unmapping did besides is kept as far as it can differ: the GPU
+/// side is told as for a mapping. Not told, as the pages and the views stay: the ray tracing's
+/// tables of the range and the copies of its textures ([`leonida_gpu::title_memory_unmapping`]).
+fn remap_skip_same() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = leonida_gpu::switched("LEONIDA_REMAP_SKIP_SAME") {
+        return on;
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LEONIDA_REMAP_SKIP_SAME").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// Calls, pages and nanoseconds of [`XMemMapPhysicalPages`] by [`RemapClass`] (indexed by it), and
+/// the calls and pages skipped.
+static REMAPS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+static REMAP_SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Milliseconds since the first call of the last line said, and the seconds between lines.
+static REMAP_SAID: AtomicU64 = AtomicU64::new(0);
+const REMAP_EVERY_S: u64 = 10;
+
+/// Counts a call of [`XMemMapPhysicalPages`] when dropped, and says the counts every few seconds.
+struct RemapTally {
+    started: std::time::Instant,
+    pages: usize,
+    class: RemapClass,
+    skipped: bool,
+}
+
+impl RemapTally {
+    fn begin(pages: usize) -> RemapTally {
+        RemapTally { started: std::time::Instant::now(), pages, class: RemapClass::Unmap, skipped: false }
+    }
+}
+
+impl Drop for RemapTally {
+    fn drop(&mut self) {
+        let row = &REMAPS[self.class as usize];
+        row[0].fetch_add(1, Ordering::Relaxed);
+        row[1].fetch_add(self.pages as u64, Ordering::Relaxed);
+        row[2].fetch_add(self.started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if self.skipped {
+            REMAP_SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+            REMAP_SKIPPED[1].fetch_add(self.pages as u64, Ordering::Relaxed);
+        }
+        static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+        let now = EPOCH.elapsed().as_millis() as u64;
+        let last = REMAP_SAID.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= REMAP_EVERY_S * 1000
+            && REMAP_SAID.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            let get = |c: RemapClass, k: usize| REMAPS[c as usize][k].load(Ordering::Relaxed);
+            tracing::info!(
+                identical = get(RemapClass::Identical, 0),
+                identical_pages = get(RemapClass::Identical, 1),
+                identical_ms = get(RemapClass::Identical, 2) / 1_000_000,
+                partial = get(RemapClass::Partial, 0),
+                partial_pages = get(RemapClass::Partial, 1),
+                partial_ms = get(RemapClass::Partial, 2) / 1_000_000,
+                different = get(RemapClass::Different, 0),
+                different_pages = get(RemapClass::Different, 1),
+                different_ms = get(RemapClass::Different, 2) / 1_000_000,
+                unmaps = get(RemapClass::Unmap, 0),
+                unmap_ms = get(RemapClass::Unmap, 2) / 1_000_000,
+                skipped = REMAP_SKIPPED[0].load(Ordering::Relaxed),
+                skipped_pages = REMAP_SKIPPED[1].load(Ordering::Relaxed),
+                "REMAP_STATS XMemMapPhysicalPages so far, by what the call changes (LEONIDA_REMAP_SKIP_SAME)"
+            );
+        }
+    }
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1852,11 +1959,22 @@ pub extern "system" fn XMemMapPhysicalPages(
         arrange(base, pages);
     }
     let mut costed = Costed::begin(Some(n));
+    let mut tally = RemapTally::begin(n);
     let _called = leonida_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    let slices: Option<Vec<Option<Slice>>> = pages.as_ref().map(|pages| {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    });
+    if let Some(slices) = &slices {
+        let shown: Vec<Option<(usize, usize)>> =
+            (0..n).map(|k| physical.slice_at(base + k * PAGE).map(|s| slice_key(&s))).collect();
+        let wanted: Vec<Option<(usize, usize)>> = slices.iter().map(|s| s.as_ref().map(slice_key)).collect();
+        tally.class = classify_remap(&shown, &wanted);
     }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
@@ -1865,14 +1983,19 @@ pub extern "system" fn XMemMapPhysicalPages(
     // said: reads in place of other memory go on beside it.
     let touched = views_of(&physical, (0..n).map(|k| base + k * PAGE));
     let _changing = leonida_gpu::title_memory_remapping_of(&touched);
+    if tally.class == RemapClass::Identical && remap_skip_same() {
+        // Nothing to unmap or map: the same pages show at the same addresses, always read-write. The
+        // GPU side is told as for a mapping (what the pages hold may be new), as `alias_pages` does
+        // for a page that shows the same already.
+        leonida_gpu::title_memory_remapped(base, n * PAGE);
+        tally.skipped = true;
+        return address;
+    }
     unmap(&mut physical, base, n * PAGE);
-    let Some(pages) = pages else {
+    let Some(slices) = slices else {
         return address;
     };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
+    let pages = pages.unwrap_or_default();
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -3976,6 +4099,19 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(pool, 2, std::ptr::null()), pool);
         assert!(!map_aliases_later(&[(at(heap, 2) as u64, pool as u64, PAGE as u64)])());
         assert_eq!(query(at(heap, 2)).host.State, MEM_RESERVE);
+    }
+
+    #[test]
+    fn remap_classes() {
+        let a = Some((1usize, 0usize));
+        let b = Some((1, 1));
+        let c = Some((2, 0));
+        assert_eq!(classify_remap(&[a, b], &[a, b]), RemapClass::Identical);
+        assert_eq!(classify_remap(&[a, b], &[a, c]), RemapClass::Partial);
+        assert_eq!(classify_remap(&[a, b], &[c, a]), RemapClass::Different);
+        assert_eq!(classify_remap(&[None, b], &[None, b]), RemapClass::Partial);
+        assert_eq!(classify_remap::<u8>(&[None, None], &[None, None]), RemapClass::Different);
+        assert_eq!(classify_remap::<(usize, usize)>(&[], &[]), RemapClass::Different);
     }
 
     #[test]
