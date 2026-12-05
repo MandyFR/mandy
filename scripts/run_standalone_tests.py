@@ -41,6 +41,15 @@ def run_file(path):
     return result.returncode, result.stdout
 
 
+def exit_status(code):
+    """A Windows exit status in hex when it is an NTSTATUS, otherwise decimal."""
+    if code < 0:
+        return f"0x{code & 0xFFFFFFFF:08X}"
+    if code >= 0x80000000:
+        return f"0x{code:08X}"
+    return str(code)
+
+
 def run_tests(paths, jobs):
     if not paths:
         print("No standalone test files selected", file=sys.stderr)
@@ -56,11 +65,11 @@ def run_tests(paths, jobs):
             if output:
                 print(output, end="" if output.endswith("\n") else "\n", flush=True)
             if code:
-                failed.append(path)
+                failed.append((path, code))
 
     # Match the Windows check job's file annotations, regardless of completion order.
-    for path in sorted(failed):
-        print(f"::error file={path}::{path} failed")
+    for path, code in sorted(failed):
+        print(f"::error file={path}::{path} failed (exit {exit_status(code)})")
     print(f"{len(paths)} files, {len(failed)} files failed", flush=True)
     return int(bool(failed))
 
