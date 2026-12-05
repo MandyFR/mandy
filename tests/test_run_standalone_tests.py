@@ -164,6 +164,11 @@ class StandaloneRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 3)
         self.assertIn("Python 3.12 or newer is required", result.stderr)
 
+    def test_python_support_decision(self):
+        self.assertTrue(runner.supported_python((3, 12, 0), False))
+        self.assertFalse(runner.supported_python((3, 11, 0), False))
+        self.assertTrue(runner.supported_python((3, 10, 0), True))
+
     def test_launch_failure_does_not_hide_other_tests(self):
         with mock.patch.object(runner.subprocess, "run", side_effect=OSError("unavailable")):
             with contextlib.redirect_stdout(io.StringIO()) as out:
