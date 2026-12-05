@@ -74,8 +74,10 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// The ordinary passes that run the merge walk.
+const MERGE_PASSES: u32 = FOLD | REUSE | FACTS | LOADS | GUARDS | CHAINS;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | GUARDS | CHAINS;
+pub const MODULE: u32 = DEAD | MERGE_PASSES;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
@@ -247,7 +249,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | GUARDS | CHAINS | KNOWN_NON_NAN) != 0 {
+        if passes & (MERGE_PASSES | KNOWN_NON_NAN) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -1071,7 +1073,9 @@ impl Module {
         // Wave/quad operations in the current block (active lanes stay fixed within a block).
         let mut lane_reads: FxHashMap<Key, V> = FxHashMap::default();
         let mut facts = Facts::default();
-        let (yes, no) = (self.bool(true), self.bool(false));
+        // Keep the existing constant table for the ordinary merge passes.
+        // When only the named NaN pass runs, it needs false only on a match.
+        let fact_bools = (passes & MERGE_PASSES != 0).then(|| (self.bool(true), self.bool(false)));
         enum Step {
             Enter(usize),
             Leave(Vec<Key>, Learned, Vec<Key>, Option<FxHashMap<Key, V>>),
@@ -1113,10 +1117,10 @@ impl Module {
             {
                 self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
             }
-            let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
-                Some(true) => yes,
-                Some(false) => no,
-                None => v,
+            let known_bit = |facts: &Facts, v: V| match (facts.bits.get(&v), fact_bools) {
+                (Some(true), Some((yes, _))) => yes,
+                (Some(false), Some((_, no))) => no,
+                _ => v,
             };
             lane_reads.clear();
             if passes & LOADS != 0
@@ -1165,7 +1169,7 @@ impl Module {
                     bit
                 });
                 if let Op::Cmp(p, x, y) = self.insts[i as usize].op
-                    && let Some(&holds) = facts.compares.get(&(p, x, y))
+                    && let Some((&holds, (yes, no))) = facts.compares.get(&(p, x, y)).zip(fact_bools)
                 {
                     repl[i as usize] = Some(if holds { yes } else { no });
                     changed = true;
@@ -1176,7 +1180,7 @@ impl Module {
                     && self.int_k(inf) == Some((32, 0x7F80_0000))
                     && self.known_non_nan_magnitude(mag)
                 {
-                    repl[i as usize] = Some(no);
+                    repl[i as usize] = Some(self.bool(false));
                     changed = true;
                     continue;
                 }

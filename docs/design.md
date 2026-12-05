@@ -256,10 +256,20 @@ passing `spirv-val --target-env vulkan1.2`: `ps_ops` 76→33 instructions and 7,
 
 ### Native D3D12 translator contract
 
+Named compute variants use a prefix of the BLAKE3 hash of the supplied shader bytes. The runtime hashes the byte
+range in the pipeline descriptor. Replay hashes the complete saved `.cdxil` file. Offline translation uses the
+whole standalone `.cdxil`, `.dxbc`, `.dxil` or `.cso` file, including padding. It also accepts a DXBC starting at
+byte zero with only zero padding after it as a standalone shader regardless of filename. An SGD5 record supplies
+its full unpacked payload, including padding. In a mixed file, the scanner skips each framed DEFLATE payload,
+which can hold literal DXBC bytes in a stored block. It also skips the parsed DXBC header, offset table and parts,
+so a record marker in a `PRIV` part stays shader data. An embedded DXBC supplies its declared length. A separate
+source found in a gap or trailing padding disqualifies a DXBC whose declared extent overlaps that source. If a
+complete SGD5 header lies in a gap, its frame bounds the stream even when an earlier DXBC part offset points into it.
+
 | Piece | Contract |
 |---|---|
 | AMD buffer size queries | With `LEONIDA_SEPARATE_SIZE_HANDLES=1`, a buffer's `getDimensions` gets a separate heap handle to the same view. The reuse pass keeps the handle separate from loads and stores, while dead queries can still be removed. Descriptor binding, raw-twin bias and record-count arithmetic retain their existing rules. Confirmed by the synthetic `buffer_size_handles_are_kept_separate_when_reusing_values` regression and offline native D3D12 pipeline compilation on Radeon RX 9070 XT (driver 32.0.32029.2010). See [VIctory #2122](https://github.com/Marvisak/VIctory/pull/2122) for the related finding. |
-| Empty forward branches in selected native compute shaders | With `LEONIDA_EMPTY_FORWARD_FOR`, a block with one predecessor, one unconditional forward edge, and no live computation can be bypassed when the incoming edge also goes forward and the predecessor has no other edge to the successor. The emitter updates the branch and its corresponding phi predecessor together. Hand-written control-flow fixtures cover chains, live phi values, duplicate edges and backward edges. |
+| Empty forward branches in selected native compute shaders | With `LEONIDA_EMPTY_FORWARD_FOR`, a block with one predecessor, one unconditional forward edge, and no live computation can be bypassed when the incoming edge also goes forward and the predecessor has no other edge to the successor. The emitter updates the branch and its corresponding phi predecessor together. Tests cover chains, live phi values, duplicate edges and backward edges. Both named passes use the console stage. The mesh fallback fixture checks that its compute DXIL stays byte-identical with the branch pass selected. The SPIR-V interpreter checks all 64 lane results on both incoming paths of a [hand-written compute program](../tests/semantic/fixtures/cs_empty_forward.asm). Replay and offline validation compare the DXIL emitted from its GFX10 bytes. In the original RX 6800 experiment, all ten writable views of the largest tested program matched byte for byte on synthetic worklists covering a subset of its paths. [RX 6800 readback, December 1](../d3d12/docs/findings.md#two-opt-in-native-compute-translations-on-the-rx-6800-2026-12-01) |
 | NaN classification in selected compute shaders | `LEONIDA_KNOWN_NON_NAN_FOR` selects a program by container hash on a native RDNA wave64-capable adapter. The optimizer can fold `(asuint(x) & 0x7fffffff) > 0x7f800000` to false for integer-to-float conversions, saturation, absolute value of a proven number, and floating minimum or maximum with a proven numeric operand. It preserves the computed value and the classification when both operands may be NaN. Generated compute fixtures compared output words on the RX 6800 and WARP for signed zero, infinities, subnormals and quiet and signaling NaNs. [D3D floating-point rules](https://learn.microsoft.com/en-us/windows/win32/direct3d11/floating-point-rules) · [Saturate](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/saturate) |
 
 ### GPU tests (RTX 4060 Ti)

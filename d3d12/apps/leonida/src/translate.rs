@@ -190,7 +190,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let jobs = sources(entry.path(), &data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -234,6 +234,17 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     Ok(())
 }
 
+/// Translate for an explicit adapter and wave width, using the command's defaults when unset.
+pub(crate) fn set_offline_target(default_wave: u32, default_rdna: bool) {
+    // `LEONIDA_HOST_MAX_WAVE=32`: translate as for a host whose waves have at most 32 lanes.
+    let wave = ["LEONIDA_HOST_MAX_WAVE", "LEONIDA_HOST_WAVE"].iter()
+        .find_map(|name| std::env::var(name).ok()?.parse().ok()).unwrap_or(default_wave);
+    emit::set_host_max_wave(wave);
+    // `LEONIDA_HOST_RDNA=1`: as for an AMD RDNA card (`LEONIDA_RDNA_FLOAT`).
+    let rdna = std::env::var_os("LEONIDA_HOST_RDNA").map_or(default_rdna, |v| v == "1");
+    emit::set_host_rdna(rdna);
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
@@ -246,13 +257,7 @@ pub fn run(
         leonida_core::ensure_outside_repo(Path::new(&dir))?;
     }
     let paths = crate::default_paths(paths)?;
-    // `LEONIDA_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("LEONIDA_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
-        leonida_shader::emit::set_host_max_wave(n);
-    }
-    // `LEONIDA_HOST_RDNA=1`: as for an AMD RDNA card (`LEONIDA_RDNA_FLOAT`).
-    leonida_shader::emit::set_host_rdna(std::env::var_os("LEONIDA_HOST_RDNA").is_some_and(|v| v == "1"));
+    set_offline_target(0, false);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -287,7 +292,7 @@ pub fn run(
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let jobs = sources(entry.path(), &data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -413,7 +418,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let jobs = sources(entry.path(), &data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -458,7 +463,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
 fn translate(
     source: &Source,
     path: &Path,
-    seen: &Mutex<HashSet<blake3::Hash>>,
+    seen: &Mutex<HashSet<(blake3::Hash, emit::TranslationForms)>>,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
@@ -468,7 +473,8 @@ fn translate(
     };
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
-    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    let container_hash = blake3::hash(&bytes);
+    let hash = container_hash.to_hex()[..16].to_owned();
     // Diagnostics: `LEONIDA_TRANSLATE_ONLY=<hash prefix>,...` translates
     // those containers alone.
     static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -491,8 +497,8 @@ fn translate(
     let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    // `~`: the hash of the code alone; containers that differ only around
-    // it are translated once, the others listed as duplicates of it.
+    // `~`: the hash of the code alone. Containers with the same code and
+    // the same selected forms are translated once.
     let code = blake3::hash(dxil);
     let code8 = code.to_hex()[..8].to_owned();
     let example = || format!("{} ~{code8}", example());
@@ -514,7 +520,8 @@ fn translate(
             let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
         }
     }
-    if !lock(seen).insert(code) {
+    let forms = leonida_gpu::shader_cache::forms_for_target(&container_hash);
+    if !lock(seen).insert((code, forms)) {
         t.duplicates += 1;
         if t.list {
             t.lines.push(format!("{}  duplicate", example()));
@@ -529,7 +536,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("LEONIDA_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    emit::with_translation_forms(forms, || translate_programs(&container, programs, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);

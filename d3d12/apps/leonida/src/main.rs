@@ -252,11 +252,10 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("LEONIDA_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 leonida_shader::emit::set_view_heap_limit(n);
             }
-            // `LEONIDA_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("LEONIDA_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
-                leonida_shader::emit::set_host_max_wave(n);
-            }
             if let Some(file) = warm {
+                if let Some(n) = std::env::var("LEONIDA_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+                    leonida_shader::emit::set_host_max_wave(n);
+                }
                 return translate::warm(paths, &file, jobs);
             }
             translate::run(paths, validate, pipelines, list, jobs)

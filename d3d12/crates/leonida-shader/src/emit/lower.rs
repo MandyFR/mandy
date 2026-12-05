@@ -4016,6 +4016,8 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // A mesh program can emit compute DXIL. Only native compute programs use the named passes.
+        let forms = if self.x.native.stage == HwStage::Cs { super::FORMS_FOR.get() } else { Default::default() };
         // Mesh as compute: the container is a compute shader's, with no
         // output signatures (what they held is in the layout).
         let mesh_out = self.s.mesh_compute.take();
@@ -4044,7 +4046,7 @@ impl<'a> Lower<'a> {
             aborts: self.abort.is_some(),
             #[cfg(test)]
             exit_caps: self.exit_caps.len(),
-            dxil: self.s.finish(),
+            dxil: self.s.finish_with_forms(forms),
             user_data,
             samplers: self.samplers,
             tlas_srvs,
@@ -17179,7 +17181,7 @@ mod tests {
 
     /// Lowers a one-wave (32-lane) triangle mesh program without outputs, with
     /// `LEONIDA_MESH_LOOP_EXITS` on or off (`exits`).
-    fn lower_mesh(words: &[u32], exits: bool) -> Result<Lowered, crate::ShaderError> {
+    fn lower_mesh(words: &[u32], exits: bool, mesh_compute: bool) -> Result<Lowered, crate::ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ms,
             wave64: false,
@@ -17212,10 +17214,26 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 32,
-            mesh_compute: false,
+            mesh_compute,
         });
         super::TEST_MESH_LOOP_EXITS.set(was);
         l
+    }
+
+    #[test]
+    fn empty_forward_leaves_a_mesh_program_lowered_as_compute_unchanged() {
+        use crate::emit::{TranslationForms, with_translation_forms};
+
+        // Two unconditional branches to the next instruction create an empty chain.
+        let words = [0xBF82_0000, 0xBF82_0000, S_ENDPGM];
+        let forms = TranslationForms { empty_forward: true, ..Default::default() };
+        let compute = || lower_with(&words, vec![], vec![]).unwrap().dxil;
+        assert_ne!(compute(), with_translation_forms(forms, compute));
+
+        let mesh = || lower_mesh(&words, false, true).unwrap();
+        let ordinary = mesh();
+        assert!(ordinary.mesh_out.is_some());
+        assert_eq!(ordinary.dxil, with_translation_forms(forms, mesh).dxil);
     }
 
     /// A loop closed by a plain jump (`s_branch`) whose exit, a branch before the latch, is never
@@ -17236,9 +17254,9 @@ mod tests {
             0xBF82_FFFB, // s_branch -> loop
             S_ENDPGM,
         ];
-        let mesh = lower_mesh(&words, true).unwrap();
+        let mesh = lower_mesh(&words, true, false).unwrap();
         assert_eq!((mesh.exit_caps, mesh.aborts), (1, false));
-        let off = lower_mesh(&words, false).unwrap();
+        let off = lower_mesh(&words, false, false).unwrap();
         assert_eq!((off.exit_caps, off.aborts), (0, true));
         let compute = lower_with(&words, vec![], vec![]).unwrap();
         assert_eq!((compute.exit_caps, compute.aborts), (0, true));
@@ -17274,7 +17292,7 @@ mod tests {
             S_ENDPGM,
         ];
         for (name, words) in [("skipped", &skipped[..]), ("nested", &nested[..])] {
-            let l = lower_mesh(words, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let l = lower_mesh(words, true, false).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!((l.exit_caps, l.aborts), (0, true), "{name}");
         }
     }

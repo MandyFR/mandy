@@ -205,7 +205,8 @@ pub(crate) struct Replay {
     #[arg(long)]
     shaders_b: Option<PathBuf>,
     /// Only translate the capture's shaders, into this folder (for --shaders),
-    /// with the translator's settings of this run. Containers are looked up in
+    /// with the translator's settings of this run (RDNA wave64 by default,
+    /// overridden by LEONIDA_HOST_RDNA and LEONIDA_HOST_MAX_WAVE). Containers are looked up in
     /// `containers` beside the capture, and first collected there from the
     /// title's files.
     #[arg(long)]
@@ -456,7 +457,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
                     continue;
                 }
                 let Ok(data) = std::fs::read(entry.path()) else { continue };
-                for source in crate::shader::sources(&data) {
+                for source in crate::shader::sources(entry.path(), &data) {
                     let Some(bytes) = source.bytes() else { continue };
                     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
                     if missing.remove(hash.as_str()) {
@@ -467,8 +468,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     say!("{} containers not found", missing.len());
-    leonida_shader::emit::set_host_max_wave(64);
-    leonida_shader::emit::set_host_rdna(true);
+    crate::translate::set_offline_target(64, true);
     leonida_shader::emit::set_view_heap_limit(view_limit);
     leonida_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
@@ -479,7 +479,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
-                    match leonida_shader::emit::translate(&bytes) {
+                    let forms = leonida_gpu::shader_cache::forms_for_target(&blake3::hash(&bytes));
+                    match leonida_shader::emit::with_translation_forms(forms, || leonida_shader::emit::translate(&bytes)) {
                         Ok(t) => {
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
                                 done.fetch_add(1, Ordering::Relaxed);

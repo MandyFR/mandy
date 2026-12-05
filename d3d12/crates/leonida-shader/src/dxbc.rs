@@ -58,6 +58,8 @@ pub struct Part<'a> {
 
 #[derive(Debug, Clone)]
 pub struct Container<'a> {
+    /// The bytes covered by the header's total size, including every part.
+    pub data: &'a [u8],
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
@@ -102,6 +104,7 @@ impl<'a> Container<'a> {
             });
         }
         Ok(Container {
+            data,
             digest,
             version,
             parts,
@@ -110,6 +113,16 @@ impl<'a> Container<'a> {
 
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         self.parts.iter().find(|p| p.fourcc == fourcc)
+    }
+
+    /// Ranges occupied by the validated header, offset table and parts, in table order.
+    /// The declared total size can also include gaps and trailing padding.
+    pub fn occupied_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        std::iter::once(0..HEADER_SIZE + 4 * self.parts.len()).chain(
+            self.parts
+                .iter()
+                .map(|p| p.offset..p.offset + 8 + p.data.len()),
+        )
     }
 }
 

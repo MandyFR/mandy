@@ -42,7 +42,7 @@ fn empty_forward_chain_emits_the_direct_branch_and_phi_predecessor() {
 
 #[test]
 fn empty_forward_selection_only_changes_compute_output() {
-    use crate::emit::{TranslationForms, shader::Shader, with_translation_forms};
+    use crate::emit::{TranslationForms, shader::Shader};
 
     fn emit(compute: bool, empty_forward: bool, through_pad: bool) -> Vec<u8> {
         let mut shader = Shader::new(!compute);
@@ -52,7 +52,7 @@ fn empty_forward_selection_only_changes_compute_output() {
         shader.m.terminate(shader.entry, Term::Br(if through_pad { pad } else { end }));
         shader.m.terminate(pad, Term::Br(end));
         shader.m.terminate(end, Term::Ret);
-        with_translation_forms(TranslationForms { empty_forward, ..Default::default() }, || shader.finish())
+        shader.finish_with_forms(TranslationForms { empty_forward, ..Default::default() })
     }
 
     for compute in [true, false] {

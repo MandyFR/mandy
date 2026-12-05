@@ -8,7 +8,9 @@
 //! ```
 
 pub const MAGIC: &[u8; 4] = b"SGD5";
-const MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
+/// Marker in the fixed record header, following the kind and first length.
+pub const MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
+const PAYLOAD_FROM_MARKER: usize = 12;
 /// Containers are at most a few MiB; refuse to allocate for absurd sizes.
 const MAX_UNPACKED: usize = 64 << 20;
 
@@ -27,6 +29,17 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// Fixed framing fields, from the name terminator slot through the unpacked size.
+    pub fn header_range(&self) -> std::ops::Range<usize> {
+        self.offset - 6..self.offset + PAYLOAD_FROM_MARKER
+    }
+
+    /// File range occupied by the raw DEFLATE stream, even when it is corrupt.
+    pub fn packed_range(&self) -> std::ops::Range<usize> {
+        let start = self.offset + PAYLOAD_FROM_MARKER;
+        start..start + self.packed.len()
+    }
+
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut state = zlib_rs::Inflate::new(false, 15);
@@ -85,27 +98,46 @@ pub fn is_sgd5(file: &[u8]) -> bool {
     memchr::memmem::find(file, MAGIC).is_some()
 }
 
-/// Every record in an SGD5 file, in file order.
+/// Every record in file order. The next record's size prefix and marker must
+/// both follow the preceding DEFLATE stream.
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
-    memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
+    let marker = memchr::memmem::Finder::new(&MARKER);
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let remaining = &file[start..];
+        for at in marker.find_iter(remaining) {
+            if let Some(mut r) = record_at(remaining, at) {
+                r.offset += start;
+                start = r.packed_range().end;
+                return Some(r);
+            }
+        }
+        start = file.len();
+        None
+    })
 }
 
-fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
+/// Read one frame at a marker in the supplied range, without scanning its payload.
+pub fn record_at(file: &[u8], at: usize) -> Option<Record<'_>> {
+    if !file.get(at..)?.starts_with(&MARKER) {
+        return None;
+    }
     let u32_at = |o: usize| {
         file.get(o..o + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
     };
     let n = u32_at(at.checked_sub(4)?)?;
     let unpacked_size = u32_at(at + 8)?;
-    if u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+    if u32_at(at + 4)? != n || n < PAYLOAD_FROM_MARKER || unpacked_size > MAX_UNPACKED {
         return None;
     }
     let nul = at.checked_sub(6)?;
+    let packed = file.get(at + PAYLOAD_FROM_MARKER..at.checked_add(n)?)?;
     Some(Record {
         offset: at,
         name: (file[nul] == 0).then(|| name_before(file, nul)).flatten(),
         kind: file[at - 5],
-        packed: file.get(at + 12..at + n)?,
+        packed,
         unpacked_size,
     })
 }

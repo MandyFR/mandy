@@ -5,7 +5,7 @@
 //! the module a thread wrote last are read with [`take`]. The `translate`
 //! command writes them as a table (see `apps/leonida/src/translate.rs`).
 
-use super::{Cast, Module, Op, Tag, Term, V};
+use super::{Cast, Module, Op, Tag};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
@@ -77,11 +77,11 @@ pub fn take(dxil: &[u8]) -> Option<Census> {
 
 /// Counts `m`, whose written form is `bitcode`, and keeps the result for
 /// [`take`].
-pub(crate) fn note(m: &Module, bitcode: &[u8]) {
+pub(super) fn note(m: &Module, bitcode: &[u8], layout: &[usize], live: &[bool]) {
     if !enabled() {
         return;
     }
-    let c = m.census();
+    let c = m.census(layout, live);
     WRITTEN.with(|l| l.borrow_mut().push((bitcode.len(), fnv(bitcode), c)));
 }
 
@@ -113,32 +113,14 @@ fn kind(name: &str) -> usize {
 }
 
 impl Module {
-    /// The instructions [`Module::write`] writes, by kind.
-    pub(crate) fn census(&self) -> Census {
+    /// Count the writer's final block layout and the live phis it emitted.
+    fn census(&self, layout: &[usize], live: &[bool]) -> Census {
         let k = |s: &str| KINDS.iter().position(|k| *k == s).expect("kind");
         let call_kind: Vec<usize> = self.funcs.iter().map(|f| kind(&f.name)).collect();
-        let live = self.live();
-        // The blocks `write` lays out: those reached from the entry.
-        let mut seen = vec![false; self.blocks.len()];
-        let mut stack = vec![0usize];
-        if !self.blocks.is_empty() {
-            seen[0] = true;
-        }
-        while let Some(b) = stack.pop() {
-            for &s in super::successors(self.blocks[b].term).iter() {
-                if !seen[s] {
-                    seen[s] = true;
-                    stack.push(s);
-                }
-            }
-        }
         let mut c = Census::default();
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !seen[b] {
-                continue;
-            }
-            c.counts[k("blocks")] += 1;
-            let _: Option<Term> = blk.term;
+        c.counts[k("blocks")] = layout.len() as u32;
+        for &b in layout {
+            let blk = &self.blocks[b];
             for &i in blk
                 .phis
                 .iter()
@@ -166,7 +148,6 @@ impl Module {
                     Some(Tag::Counter) => c.counts[k("loop_counter")] += 1,
                     Some(Tag::SizeHandle) | None => {}
                 }
-                let _ = V::Inst(i);
             }
         }
         c

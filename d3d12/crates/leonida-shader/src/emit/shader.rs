@@ -1015,7 +1015,11 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_forms(Default::default())
+    }
+
+    pub(super) fn finish_with_forms(mut self, forms: super::TranslationForms) -> Vec<u8> {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -1044,7 +1048,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if compute && super::FORMS_FOR.get().known_non_nan {
+        if compute && forms.known_non_nan {
             passes |= super::bitcode::opt::KNOWN_NON_NAN;
         }
         if passes != 0 {
@@ -1405,12 +1409,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        let bitcode = if kind == 5 && super::FORMS_FOR.get().empty_forward {
+        let bitcode = if kind == 5 && forms.empty_forward {
             self.m.write_with_forward_blocks(true)
         } else {
             self.m.write()
         };
-        super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());

@@ -17,9 +17,10 @@ on:
       - "d3d12/**"
       # leonida-lua's tests read mods/example_lua.
       - "mods/**"
+      - "tests/semantic/fixtures/cs_empty_forward.asm"
       - ".github/workflows/d3d12.yml"
   # Pull requests and merge-queue groups run on every change, so the check always reports and can be required; the
-  # `scope` job below skips the Windows build when neither d3d12/, mods/ nor this file changed. Until 2026-12-03 the
+  # `scope` job below builds on changes to d3d12/, its test inputs or this file. Until 2026-12-03 the
   # queue never ran this workflow (no merge_group trigger), and main failed it on five pushes in a row on 2026-12-02.
   pull_request:
   merge_group:
@@ -60,7 +61,7 @@ jobs:
           fi
           if [ -n "$base" ] && files=$(git diff --name-only --no-renames "$base" "$GITHUB_SHA" --); then
             # A here-string, not a pipe: under pipefail an early match could kill the writer and skip the build.
-            if ! grep -qE '^(d3d12/|mods/|\.github/workflows/d3d12\.yml$)' <<<"$files"; then
+            if ! grep -qE '^(d3d12/|mods/|tests/semantic/fixtures/cs_empty_forward\.asm$|\.github/workflows/d3d12\.yml$)' <<<"$files"; then
               touched=false
             fi
           fi
@@ -106,6 +107,11 @@ jobs:
       - name: Tests (no GPU, no game data)
         timeout-minutes: 30
         run: cargo test --workspace --exclude xtask --locked
+      - name: Offline compute translation tests (diagnostics)
+        # Both the reference emitter and the CLI under test must isolate their translation settings.
+        env:
+          LEONIDA_NAN_EXACT: "0"
+        run: cargo test -p leonida --features diagnostics --test named_compute --locked
       # tests/replay.rs is compiled only with the diagnostics feature.
       - name: Replay test (diagnostics)
         timeout-minutes: 15

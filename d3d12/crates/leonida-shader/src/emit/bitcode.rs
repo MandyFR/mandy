@@ -924,7 +924,9 @@ impl Module {
         }
         w.exit();
         w.exit();
-        w.finish()
+        let bitcode = w.finish();
+        census::note(self, &bitcode, &layout, &live);
+        bitcode
     }
 }
 

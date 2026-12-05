@@ -620,7 +620,7 @@ fn parse_paired_lanes(value: Option<&str>) -> PairedLanes {
 /// The forms asked for one program by name ([`with_forms_for`]), over what the switches say for
 /// every program. The first two only matter for a console wave64 compute program on a host of
 /// 32-lane waves that does not translate as it is: any other program is left alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FormsFor {
     /// The paired form ([`paired`]) before every other, the forms the chain counts as exact
     /// included: as [`PairedLanes::First`] for this program.
@@ -635,7 +635,7 @@ pub struct FormsFor {
 }
 
 /// Per-program translation options, including the opt-in DXIL compute passes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TranslationForms {
     /// The wave and LDS choices accepted by [`with_forms_for`].
     pub program: FormsFor,

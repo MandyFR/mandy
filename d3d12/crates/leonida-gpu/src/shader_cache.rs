@@ -167,7 +167,7 @@ pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<Ho
 }
 
 fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
-    let forms = forms_for(container);
+    let forms = forms_for_host(container);
     let translate = |c: &[u8]| {
         let run = || leonida_shader::emit::with_translation_forms(forms, || leonida_shader::emit::translate(c));
         match mask {
@@ -259,24 +259,30 @@ fn named_programs() -> &'static [Vec<String>; 5] {
     })
 }
 
-fn forms_for(container: &[u8]) -> TranslationForms {
+fn forms_for_host(container: &[u8]) -> TranslationForms {
     let names = named_programs();
-    let native = if names[3].is_empty() && names[4].is_empty() {
-        false
-    } else {
-        // A first translation can precede the first lookup in the disk cache.
+    if names.iter().all(Vec::is_empty) {
+        return TranslationForms::default();
+    }
+    if !names[3].is_empty() || !names[4].is_empty() {
+        // Runtime translation can precede the first lookup in the disk cache.
         crate::descriptor::host::probe_view_limit();
-        leonida_shader::emit::native_rdna_wave64()
-    };
-    select_forms(container, names, native)
+    }
+    forms_for_target(&blake3::hash(container))
 }
 
-fn select_forms(container: &[u8], named: &[Vec<String>; 5], native: bool) -> TranslationForms {
+/// Forms selected by the full container hash for the translator's configured adapter and wave
+/// width. Offline callers supply their target before translation and need no D3D12 device.
+pub fn forms_for_target(hash: &blake3::Hash) -> TranslationForms {
+    select_forms(hash, named_programs(), leonida_shader::emit::native_rdna_wave64())
+}
+
+fn select_forms(hash: &blake3::Hash, named: &[Vec<String>; 5], native: bool) -> TranslationForms {
     let [paired, wide, unbounded, classification, forward] = named;
     if named.iter().all(Vec::is_empty) {
         return TranslationForms::default();
     }
-    let hash = blake3::hash(container).to_hex();
+    let hash = hash.to_hex();
     let is = |names: &[String]| names.iter().any(|h| hash.starts_with(h.as_str()));
     TranslationForms {
         program: FormsFor { paired_first: is(paired), wide: is(wide), lds_unbounded: is(unbounded) },
@@ -759,21 +765,21 @@ mod tests {
     #[test]
     fn named_compute_forms_require_a_capable_adapter_and_isolate_the_warmup() {
         let build = [9; 32];
-        let input = b"hand-written selector input";
-        let prefix = blake3::hash(input).to_hex()[..12].to_owned();
+        let input = blake3::hash(b"hand-written selector input");
+        let prefix = input.to_hex()[..12].to_owned();
         let mut names: [Vec<String>; 5] = Default::default();
         let ordinary = TranslationForms::default();
         assert_eq!(warm_key(build, &names, true), build);
         names[4].push(prefix.clone());
-        assert_eq!(select_forms(input, &names, false), ordinary);
+        assert_eq!(select_forms(&input, &names, false), ordinary);
         assert_eq!(warm_key(build, &names, false), build);
-        assert_eq!(select_forms(b"unlisted", &names, true), ordinary);
-        assert_eq!(select_forms(input, &names, true), TranslationForms { empty_forward: true, ..ordinary });
+        assert_eq!(select_forms(&blake3::hash(b"unlisted"), &names, true), ordinary);
+        assert_eq!(select_forms(&input, &names, true), TranslationForms { empty_forward: true, ..ordinary });
         let forward = warm_key(build, &names, true);
         assert_ne!(forward, build);
         names[3].push(prefix);
         let both = warm_key(build, &names, true);
-        assert_eq!(select_forms(input, &names, true), TranslationForms { known_non_nan: true, empty_forward: true, ..ordinary });
+        assert_eq!(select_forms(&input, &names, true), TranslationForms { known_non_nan: true, empty_forward: true, ..ordinary });
         names[4].clear();
         let classification = warm_key(build, &names, true);
         assert_ne!(both, forward);
