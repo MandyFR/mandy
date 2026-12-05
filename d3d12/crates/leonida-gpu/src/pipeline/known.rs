@@ -508,6 +508,36 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
+/// The shaders and graphics states of the pipelines known in `dir` whose keys
+/// `wanted` holds (as the early list writes them), in the file's order.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
+/// crates/darner-gpu/src/pipeline/known.rs), GPL-3.0-or-later.
+#[allow(clippy::type_complexity)]
+pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let mut entries = Vec::new();
+    // (A failed read leaves the entries read before it.)
+    walk_pipelines(dir, |_, bytes| {
+        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if wanted.contains(&key) {
+            entries.push(bytes.to_vec());
+        }
+    });
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
@@ -736,6 +766,55 @@ mod tests {
         let mut seen = Vec::new();
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_book_describes_the_pipelines_wanted() {
+        let dir = std::env::temp_dir().join(format!("leonida-known-recipes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (code_a, code_b) = ([1u8, 2, 3, 4], [5u8, 6, 7]);
+        let (hash_a, hash_b) = (*blake3::hash(&code_a).as_bytes(), *blake3::hash(&code_b).as_bytes());
+        let mut shaders = Vec::new();
+        for (hash, code) in [(hash_a, &code_a[..]), (hash_b, &code_b[..])] {
+            shaders.push(0u8);
+            shaders.extend(hash);
+            shaders.extend((code.len() as u32).to_le_bytes());
+            shaders.extend(code);
+        }
+        std::fs::write(dir.join(SHADERS), &shaders).unwrap();
+        // Three pipelines: [vertex a], [vertex a, pixel b] and one naming a shader the file lacks.
+        let entry = |id: u8, parts: &[(u8, [u8; 32])]| {
+            let mut e = vec![id; 16];
+            e.push(parts.len() as u8);
+            for (stage, hash) in parts {
+                e.push(*stage);
+                e.extend(hash);
+            }
+            e.push(0);
+            e
+        };
+        let entries = [
+            entry(1, &[(0, hash_a)]),
+            entry(2, &[(0, hash_a), (1, hash_b)]),
+            entry(3, &[(0, [9; 32])]),
+        ];
+        let mut book = Vec::new();
+        for e in &entries {
+            book.extend((e.len() as u32).to_le_bytes());
+            book.extend(e);
+        }
+        std::fs::write(dir.join(PIPELINES), &book).unwrap();
+        let key = |n: u8| format!("{n:02x}").repeat(16);
+        let wanted: HashSet<String> = [key(2), key(3), key(4)].into_iter().collect();
+        let made = recipes(&dir, &wanted);
+        // The second is described; the third has a shader that is not in the file; the fourth is not known.
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].0.len(), 2);
+        assert_eq!((made[0].0[0].stage, made[0].0[1].stage), ("vertex", "pixel"));
+        assert!(made[0].1.is_none());
+        assert!(recipes(&dir, &HashSet::new()).is_empty());
+        assert!(recipes(&dir.join("nowhere"), &wanted).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

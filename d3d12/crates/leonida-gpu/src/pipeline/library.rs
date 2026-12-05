@@ -953,13 +953,28 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
-/// A draw or dispatch requested the title pipeline with `key`.
-pub(crate) fn note_used(key: &str) {
+/// A draw or dispatch requested the title pipeline with `key`: whether it was
+/// new to the early list (no earlier run, nor this one, drew with it).
+pub(crate) fn note_used(key: &str) -> bool {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
+    if set.contains(key) {
+        return false;
+    }
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
+    true
+}
+
+/// Whether the early list holds `key` (not counting `LEONIDA_EARLY_ALL`).
+pub(crate) fn listed(key: &str) -> bool {
+    used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// The early list's keys, as of now.
+pub(crate) fn early_keys() -> HashSet<String> {
+    used().clone().unwrap_or_default()
 }
 
 #[cfg(test)]

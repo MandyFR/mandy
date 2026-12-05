@@ -555,10 +555,130 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
+/// `LEONIDA_PIPELINE_PREFETCH=1` (off by default): at the title's first
+/// pipeline the early list's pipelines are described from the book of known
+/// pipelines (`LEONIDA_PIPELINE_BOOK`, [`super::known::recipes`]) and started,
+/// instead of only when the title creates them. Without it they start at the
+/// title's creations, as before.
+fn prefetch_on() -> bool {
+    crate::asked!("LEONIDA_PIPELINE_PREFETCH")
+}
+
+/// The early list's pipelines by key, made ready from the book before the
+/// title creates them, or as the title created them first: one for each key,
+/// kept for the run.
+static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+/// Pipelines described from the book and started by the prefetch, those of
+/// them the title then created (found ready), and of those the ones already
+/// made when it did.
+static PREFETCH_STARTED: AtomicU64 = AtomicU64::new(0);
+static PREFETCH_ADOPTED: AtomicU64 = AtomicU64::new(0);
+static PREFETCH_ADOPTED_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The pending pipeline for a title pipeline just described: the one made
+/// ready for its key if there is one (it may be made already), else `p`.
+///
+/// Why: the title creates about 900 of the early list's pipelines only when
+/// it loads a save, seconds before the world's first frame; loaded from the
+/// library then, at 0.2 s each while the title's threads run, 150 were still
+/// queued at that frame and the world came in at 3 to 15 fps for 30 to 45 s
+/// (RTX 3060). Started from the book at the title's first pipeline, they
+/// are loaded during the logos and the menu.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
+/// crates/darner-gpu/src/pipeline/make.rs: `adopt`), GPL-3.0-or-later.
+pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
+    adopt_from(p, true)
+}
+
+/// [`adopt`]; `by_title`: the title created it (the prefetch's own are not counted as found).
+fn adopt_from(p: Pending, by_title: bool) -> Arc<Pending> {
+    let keep = prefetch_on() && !p.shaders.is_empty() && super::library::listed(&p.key);
+    adopt_in(&PREFETCHED, p, by_title, keep)
+}
+
+type Prefetched = Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>>;
+
+/// [`adopt_from`] with the map and whether `p` is one to keep for its key.
+fn adopt_in(map: &Prefetched, p: Pending, by_title: bool, keep: bool) -> Arc<Pending> {
+    if !keep {
+        return Arc::new(p);
+    }
+    let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get_or_insert_default().entry(p.key.clone()) {
+        std::collections::hash_map::Entry::Occupied(made_ready) => {
+            let ready = made_ready.get().clone();
+            drop(map);
+            if !by_title {
+                return ready;
+            }
+            let (adopted, made) = adopted(ready.made.get().is_some());
+            if adopted.is_power_of_two() {
+                tracing::info!(
+                    adopted,
+                    already_made = made,
+                    started_by_prefetch = PREFETCH_STARTED.load(Ordering::Relaxed),
+                    waiting = WAITING.load(Ordering::Relaxed),
+                    "title pipelines found made ready by the prefetch (LEONIDA_PIPELINE_PREFETCH)"
+                );
+            }
+            ready
+        }
+        std::collections::hash_map::Entry::Vacant(new) => new.insert(Arc::new(p)).clone(),
+    }
+}
+
+/// Counts a title pipeline found made ready; the counts, the pipeline's own
+/// included.
+fn adopted(made: bool) -> (u64, u64) {
+    let made_now = if made { PREFETCH_ADOPTED_MADE.fetch_add(1, Ordering::Relaxed) + 1 } else { PREFETCH_ADOPTED_MADE.load(Ordering::Relaxed) };
+    (PREFETCH_ADOPTED.fetch_add(1, Ordering::Relaxed) + 1, made_now)
+}
+
+/// At the title's first pipeline: the early list's pipelines are described
+/// from the book and started (once, on a thread of their own).
+fn prefetch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !prefetch_on() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let Some(dir) = super::library::folder() else { return };
+        let _ = std::thread::Builder::new().name("leonida-pipeline-prefetch".into()).spawn(move || {
+            let began = Instant::now();
+            let wanted = super::library::early_keys();
+            let recipes = super::known::recipes(&dir, &wanted);
+            let described = recipes.len();
+            let mut started = 0;
+            for (shaders, graphics) in recipes {
+                let p = adopt_from(Pending::new(shaders, graphics), false);
+                if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
+                    started += 1;
+                }
+                early_start(&p);
+            }
+            PREFETCH_STARTED.fetch_add(started, Ordering::Relaxed);
+            tracing::info!(
+                wanted = wanted.len(),
+                described,
+                started,
+                ms = began.elapsed().as_millis() as u64,
+                "the early list's pipelines started from the book (LEONIDA_PIPELINE_PREFETCH=1; unset: at the title's creations)"
+            );
+        });
+    });
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
+    prefetch();
+    early_start(p);
+}
+
+fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
@@ -2289,5 +2409,28 @@ mod tests {
         assert_eq!(queue.push(&second, REQUESTED), Some(true));
         assert!(queue.promote(&second));
         in_order(&mut queue, true, &[&second, &first]);
+    }
+
+    #[test]
+    fn a_pipeline_the_prefetch_made_ready_is_the_one_the_title_gets() {
+        let keyed = |key: &str| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = key.to_owned();
+            p
+        };
+        let map: Prefetched = Mutex::new(None);
+        let before = PREFETCH_ADOPTED.load(Ordering::Relaxed);
+        // The prefetch described it first: the title's creation finds it, once counted.
+        let ready = adopt_in(&map, keyed("one"), false, true);
+        assert!(Arc::ptr_eq(&ready, &adopt_in(&map, keyed("one"), true, true)));
+        assert_eq!(PREFETCH_ADOPTED.load(Ordering::Relaxed), before + 1);
+        // The title created it first: the prefetch's description is not a find.
+        let created = adopt_in(&map, keyed("two"), true, true);
+        assert!(Arc::ptr_eq(&created, &adopt_in(&map, keyed("two"), false, true)));
+        assert_eq!(PREFETCH_ADOPTED.load(Ordering::Relaxed), before + 1);
+        // One not on the early list (or with the switch off) is its own.
+        let (a, b) = (adopt_in(&map, keyed("three"), true, false), adopt_in(&map, keyed("three"), true, false));
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(map.lock().unwrap().as_ref().map(std::collections::HashMap::len), Some(2));
     }
 }
