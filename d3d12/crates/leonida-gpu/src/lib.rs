@@ -98,6 +98,8 @@ mod port;
 mod heap_twin;
 mod fresh_stats;
 #[cfg(windows)]
+pub mod view_slot_return;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;

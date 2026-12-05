@@ -164,6 +164,49 @@ fn mirror(handle: u64) {
     }
 }
 
+/// Runs `f` with the host heap and the slot index of the shader-visible view heap that holds the record at
+/// `handle`, if there is one with a host heap. The heap list stays locked shared meanwhile, as in [`mirror`].
+#[cfg(windows)]
+fn with_view_slot<T>(handle: u64, f: impl FnOnce(&host::HostHeap, u32) -> T) -> Option<T> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let &(_, _, at) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the `SHADER_HEAPS` lock we hold here.
+    let heap = unsafe { &*(at as *const Heap) };
+    if heap.samplers() {
+        return None;
+    }
+    let index = heap.index(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    Some(f(host, index))
+}
+
+/// Whether the host slot behind the title's record at `handle` shows a view or holds a resource for one
+/// (`crate::view_slot_return`, before the title's `desc_view_pool_free` runs).
+#[cfg(windows)]
+pub(crate) fn view_slot_holds(handle: u64) -> bool {
+    with_view_slot(handle, |host, index| host.holds(index)).unwrap_or(false)
+}
+
+/// The title freed the view slot at `handle` some frames ago and every submission begun by then has finished
+/// (`crate::view_slot_return`). If its record still names no view, the host slot is made from it, as for any
+/// such record (a null view; what it held is retired, which drops it after the submissions that may use it).
+/// `Some(true)`: it held something and no longer does; `Some(false)`: it held nothing; `None`: the title has
+/// written a view in the slot since (the ordinary path makes it), or the heap is gone.
+#[cfg(windows)]
+pub(crate) fn view_slot_return(handle: u64) -> Option<bool> {
+    // SAFETY: the handle is a descriptor slot in title memory.
+    if unsafe { (handle as *const u32).read_unaligned() } == VIEW_TAG {
+        return None;
+    }
+    with_view_slot(handle, |host, index| {
+        let held = host.holds(index);
+        if held {
+            host.mirror(index, handle, false);
+        }
+        held && !host.holds(index)
+    })
+}
+
 /// Whether [`sync_heaps`] is done (`LEONIDA_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {

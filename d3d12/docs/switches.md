@@ -899,3 +899,4 @@ Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`
 - `LEONIDA_SOFT_VIEWS`
+- `LEONIDA_VIEW_SLOT_RETURN`
