@@ -90,6 +90,11 @@ const PAGES: [(Page, &str, &str); 9] = [
     (Page::Advanced, "Advanced", "Switches of the renderer. Leave them as they are unless asked."),
 ];
 
+/// The console the game believes it runs on (`series-s`, `series-x`; play.ps1 sets it at every start).
+const CONSOLE: &str = "LEONIDA_MENU_CONSOLE";
+/// The Series X output's shape (`leonida_loader::output_aspect::ENV`): a Series X row, hidden on Series S.
+const OUTPUT_ASPECT: &str = "LEONIDA_OUTPUT_ASPECT";
+
 const OFF_ON: &[(&str, &str)] = &[("0", "Off"), ("1", "On")];
 const UNSET_ON: &[(&str, &str)] = &[("", "Off"), ("1", "On")];
 
@@ -109,7 +114,11 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_OWN_UPSCALER", label: "Own upscaler", help: "", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "The transformer model DLSS uses", values: &[("", "Default (K)"), ("K", "K transformer"), ("J", "J transformer"), ("M", "M transformer"), ("L", "L transformer")], live: false, page: Page::Picture, group: "DLSS" },
     Item { var: "LEONIDA_DLSS_SHARPNESS", label: "DLSS sharpness", help: "0 is DLSS's own look", values: &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], live: true, page: Page::Picture, group: "DLSS" },
-    Item { var: "LEONIDA_MENU_CONSOLE", label: "Console", help: "The game sizes its picture and memory by it", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
+    Item { var: CONSOLE, label: "Console", help: "The game sizes its picture and memory by it", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
+    // Series X only, hidden on Series S (`hidden`): the shape the title draws its output in at 1440 lines, read by
+    // the loader (`leonida_loader::output_aspect`); unset, the game's own 16:9 output. After Darner (TrustNo1/Darner,
+    // GPL-3.0-or-later) #143's ASPECT RATIO row.
+    Item { var: OUTPUT_ASPECT, label: "Aspect ratio", help: "Series X: the game draws its picture in this shape", values: &[("", "16:9"), ("16:10", "16:10 (2304x1440)"), ("21:9", "21:9 (3440x1440)"), ("32:9", "32:9 (5120x1440)"), ("4:3", "4:3 (1920x1440)")], live: false, page: Page::Picture, group: "Console" },
     Item { var: "LEONIDA_ADAPTER", label: "Graphics card", help: "For a PC with more than one", values: &[("", "Windows default"), ("#0", "Card 0"), ("#1", "Card 1"), ("#2", "Card 2")], live: false, page: Page::Picture, group: "Console" },
     // The game patches after VI-Patch that have a switch (docs/vi_patch.md); the loader reads them when it maps the title.
     Item { var: "LEONIDA_VIPATCH_NO_VIGNETTE", label: "No vignette (VI-Patch)", help: "Takes the dark edges off the picture", values: UNSET_ON, live: false, page: Page::Picture, group: "Look" },
@@ -523,15 +532,43 @@ impl Menu {
         !hud::classic() && !self.overlay.failed()
     }
 
-    /// Settings changed that wait for the next start.
+    /// Whether line `row` is left out: a row of the console not picked ([`OUTPUT_ASPECT`] on Series S, as Darner's
+    /// F1 hides its ASPECT RATIO there). The loader refuses that value on Series S anyway.
+    fn hidden(&self, row: usize) -> bool {
+        let series_s = ITEMS.iter().position(|i| i.var == CONSOLE).is_some_and(|c| self.values[c] == "series-s");
+        series_s && ITEMS.get(row).is_some_and(|i| i.var == OUTPUT_ASPECT)
+    }
+
+    /// The settings of page `page` shown: [`items_of`] without the [`hidden`](Self::hidden) ones.
+    fn page_items(&self, page: Page) -> Vec<usize> {
+        items_of(page).into_iter().filter(|&i| !self.hidden(i)).collect()
+    }
+
+    /// The lines of the classic look shown: the settings not hidden, then the actions (from `ITEMS.len()` on).
+    fn rows(&self) -> Vec<usize> {
+        (0..ITEMS.len() + ACTIONS.len()).filter(|&r| !self.hidden(r)).collect()
+    }
+
+    /// The classic look's Up (`down`: false) and Down, through the lines shown: a hidden one is stepped over.
+    fn step_line(&mut self, down: bool) {
+        let rows = self.rows();
+        let (n, at) = (rows.len(), rows.iter().position(|&r| r == self.at).unwrap_or(0));
+        self.at = rows[if down { (at + 1) % n } else { (at + n - 1) % n }];
+    }
+
+    /// Settings changed that wait for the next start (a hidden one is not used by it).
     fn waiting(&self) -> usize {
-        ITEMS.iter().enumerate().filter(|(i, item)| self.values[*i] != self.started[*i] && !live(item)).count()
+        ITEMS
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| self.values[*i] != self.started[*i] && !live(item) && !self.hidden(*i))
+            .count()
     }
 
     /// The menu in the launcher's look, as `leonida_menu::settings` paints it.
     fn view(&self) -> MenuView {
         let page = PAGES[self.page.min(PAGES.len() - 1)].0;
-        let items = items_of(page);
+        let items = self.page_items(page);
         let mut entries = Vec::new();
         let mut selected = None;
         let mut group = "";
@@ -583,7 +620,7 @@ impl Menu {
 
     /// A key of the launcher's look while the menu is open.
     fn styled_key(&mut self, vk: u16) {
-        let items = items_of(PAGES[self.page].0);
+        let items = self.page_items(PAGES[self.page].0);
         let n = items.len() + BUTTONS.len();
         let on_item = self.row < items.len();
         match vk {
@@ -621,14 +658,16 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
-        let total = ITEMS.len() + ACTIONS.len();
-        let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let rows = self.rows();
+        let total = rows.len();
+        let at = rows.iter().position(|&r| r == self.at).unwrap_or(0);
+        let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
             "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
             String::new(),
         ];
-        for row in first..(first + ROWS).min(total) {
+        for &row in &rows[first..(first + ROWS).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
@@ -791,7 +830,6 @@ impl Menu {
         if pressed.is_empty() {
             return;
         }
-        let total = ITEMS.len() + ACTIONS.len();
         let styled = self.styled();
         for Press { vk, pad } in pressed {
             if vk == VK_F3 {
@@ -824,8 +862,8 @@ impl Menu {
                 continue;
             }
             match vk {
-                VK_UP => self.at = (self.at + total - 1) % total,
-                VK_DOWN => self.at = (self.at + 1) % total,
+                VK_UP => self.step_line(false),
+                VK_DOWN => self.step_line(true),
                 VK_LEFT if self.at < ITEMS.len() => self.change(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change(self.at, 1),
                 VK_RETURN if self.at < ITEMS.len() => self.change(self.at, 1),
@@ -1082,7 +1120,8 @@ mod tests {
     #[test]
     fn keys_move_through_settings_buttons_and_pages() {
         let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
-        let first = items_of(PAGES[0].0);
+        // (The settings shown: on Series S, the first console value, without the Series X rows.)
+        let first = menu.page_items(PAGES[0].0);
         menu.styled_key(VK_UP);
         assert_eq!(menu.row, first.len() + BUTTONS.len() - 1, "up from the top: the last button");
         assert_eq!(menu.view().button, Some(BUTTONS.len() - 1));
@@ -1111,6 +1150,40 @@ mod tests {
         menu.values[upscale] = "stretch".into();
         assert_eq!(menu.waiting(), 1);
         assert!(menu.view().lead.ends_with(tr("1 change waiting")), "{}", menu.view().lead);
+    }
+
+    #[test]
+    fn the_aspect_ratio_is_a_series_x_choice() {
+        let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
+        let (console, aspect, card) = (row(CONSOLE), row(OUTPUT_ASPECT), row("LEONIDA_ADAPTER"));
+        // The values the loader takes (`leonida_loader::output_aspect::for_aspect`); unset: the game's own output.
+        let values: Vec<&str> = ITEMS[aspect].values.iter().map(|(v, _)| *v).collect();
+        assert_eq!(values, ["", "16:10", "21:9", "32:9", "4:3"]);
+        assert_eq!((ITEMS[aspect].page, ITEMS[aspect].group, ITEMS[aspect].live), (Page::Picture, "Console", false));
+        let mut start: Vec<String> = ITEMS.iter().map(|_| String::new()).collect();
+        start[console] = "series-x".into();
+        start[aspect] = "21:9".into();
+        let mut menu = Menu::with_values(start);
+        // Series X: shown in both looks, and a change of it waits for the next start.
+        assert!(menu.page_items(Page::Picture).contains(&aspect) && menu.rows().contains(&aspect));
+        menu.values[aspect] = "32:9".into();
+        assert_eq!(menu.waiting(), 1);
+        // Series S: left out of both looks, the arrows step over it, and its value waits for nothing.
+        menu.values[console] = "series-s".into();
+        assert!(!menu.page_items(Page::Picture).contains(&aspect) && !menu.rows().contains(&aspect));
+        assert_eq!(menu.waiting(), 1, "the console's change only");
+        menu.at = console;
+        menu.step_line(true);
+        assert_eq!(menu.at, card);
+        menu.step_line(false);
+        assert_eq!(menu.at, console);
+        let on_page = menu.page_items(Page::Picture);
+        menu.row = on_page.iter().position(|&i| i == console).unwrap();
+        menu.styled_key(VK_DOWN);
+        assert_eq!(on_page[menu.row], card);
+        // Back on Series X, it is there again.
+        menu.values[console] = "series-x".into();
+        assert!(menu.page_items(Page::Picture).contains(&aspect));
     }
 
     #[test]

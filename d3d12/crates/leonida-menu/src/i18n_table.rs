@@ -83,6 +83,8 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("0 is DLSS's own look", ["0 garde le rendu de DLSS", "0 es el aspecto propio de DLSS", "0 é o aspeto próprio do DLSS", "0 ist der eigene Look von DLSS"]),
     ("The game sizes its picture and memory by it", ["Le jeu règle son image et sa mémoire d'après elle", "El juego ajusta imagen y memoria según ella", "O jogo ajusta a imagem e a memória por ela", "Danach richtet das Spiel Bild und Speicher"]),
     ("For a PC with more than one", ["Pour un PC qui en a plusieurs", "Para un PC con más de una", "Para um PC com mais de uma", "Für einen PC mit mehreren"]),
+    ("Aspect ratio", ["Format d'image", "Relación de aspecto", "Proporção da imagem", "Seitenverhältnis"]),
+    ("Series X: the game draws its picture in this shape", ["Series X : le jeu dessine son image dans ce format", "Series X: el juego dibuja su imagen con esta forma", "Series X: o jogo desenha a imagem neste formato", "Series X: das Spiel zeichnet sein Bild in diesem Format"]),
     ("Takes the dark edges off the picture", ["Enlève les bords sombres de l'image", "Quita los bordes oscuros de la imagen", "Tira as bordas escuras da imagem", "Entfernt die dunklen Bildränder"]),
     ("Not together with frame generation", ["Pas avec la génération d'images", "No junto con la generación de fotogramas", "Não junto com a geração de quadros", "Nicht zusammen mit der Bildgenerierung"]),
     ("The rays on the card's ray tracing cores", ["Les rayons sur les cœurs ray tracing de la carte", "Los rayos en los núcleos de ray tracing de la tarjeta", "Os raios nos núcleos de ray tracing da placa", "Die Strahlen auf den Raytracing-Kernen der Karte"]),
