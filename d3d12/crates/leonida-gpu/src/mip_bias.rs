@@ -6,7 +6,7 @@
 //! with the on switch `1` this tree's other switches have.
 //!
 //! - `1` or `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias = NativeBias +
-//!   log2(render width / display width) - 1.0`): the title's bias plus `log2(ratio) - 1`, only while DLSS upscales
+//!   log2(render width / display width) - 1.0`): the title's bias plus `log2(ratio) - 1`, only with DLSS
 //!   (else nothing). At 720 lines to 1080, 1440, 2160: -1.585, -2.0, -2.585.
 //! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers): -0.585, -1.0, -1.585.
 //! - any other number (`-1.5`, `0.5`): that offset, with or without DLSS.
@@ -15,14 +15,23 @@
 //! comparison samplers, minimum and maximum reduction samplers, samplers whose LOD range is flat (no mip filter, or
 //! `min_lod >= max_lod`) and point samplers (point minification and magnification, not anisotropic).
 //!
-//! The value is read at each sampler made, and a sampler's descriptor is written once: one made before the first
-//! DLSS upscale (the ratio is not known yet) or at another scale keeps its bias until the title makes it again. Static
-//! samplers of root signatures are not touched. One INFO line says the mode; once, after 30 s or 256 samplers, a second
-//! gives the histogram of the title's own biases and how many were changed or kept, and why.
+//! The ratio: that of the last DLSS upscale once there was one ("measured"); before it, the one the settings ask for
+//! ("expected from settings", [`expected_ratio`]) when they select DLSS, as Darner does from its Streamline plan's
+//! asked mode (tyr0nsur/Darner `75441c1`, `streamline::render_ratio`). The title makes its samplers at load, before the
+//! first upscale, and a sampler's descriptor is written once: without the expected ratio they all kept the title's
+//! bias. The expected ratio follows the upscaler settings as leonida-loader's `hooks.rs` and `series_s_output.rs`
+//! decide them (see [`expected_ratio`]); if DLSS does not start, nothing more is biased by the ratio.
+//!
+//! Descriptors are not rewritten: a sampler made at another ratio (the expected one when the measured one differs,
+//! or before dynamic resolution moved) keeps its bias until the title makes it again; one INFO line says so when the
+//! first measured ratio is not the expected one. Static samplers of root signatures are not touched. One INFO line
+//! says the mode and the ratio's source; once, after 30 s (looked at when a sampler is made or DLSS upscales) or 256
+//! samplers, a second gives the histogram of the title's own biases, how many were changed or kept, and why, and by
+//! which ratio's source.
 //!
 //! Not played: nothing here says what it does to the picture (see `docs/findings.md`).
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -77,25 +86,195 @@ fn mode() -> Mode {
 /// The render width over the output width of the last DLSS upscale, as bits (0: none yet).
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 
+/// DLSS did not start, or stopped for good (`crate::dlss`): no ratio from then on.
+static NO_DLSS: AtomicBool = AtomicBool::new(false);
+
 /// A DLSS upscale was recorded from a render `render` pixels wide to an output `output` wide (`crate::dlss`).
 #[cfg_attr(not(feature = "dlss"), allow(dead_code))]
 pub(crate) fn note_upscale(render: u32, output: u32) {
-    if render > 0 && output > 0 {
-        RENDER_RATIO.store((render as f32 / output as f32).to_bits(), Relaxed);
+    if render == 0 || output == 0 {
+        return;
+    }
+    let ratio = render as f32 / output as f32;
+    let before = RENDER_RATIO.swap(ratio.to_bits(), Relaxed);
+    let mode = mode();
+    if mode == Mode::Off {
+        return;
+    }
+    if before == 0 {
+        let expected = expected();
+        tracing::info!(
+            "LEONIDA_MIP_BIAS: first DLSS upscale, render/display {ratio:.3} measured (expected from settings {}); \
+             samplers made from now are biased by it{}",
+            expected.map_or("none".to_string(), |e| format!("{e:.3}")),
+            match expected {
+                Some(e) if (e - ratio).abs() > 0.01 => format!(
+                    "; those made before keep the expected one's offset {:+.3} (measured {:+.3})",
+                    offset(mode, Some(e)),
+                    offset(mode, Some(ratio))
+                ),
+                _ => String::new(),
+            }
+        );
+    }
+    // The summary is due after 30 s even when no more samplers are made (the title makes its ~43 at load); one
+    // atomic load a frame once it is logged.
+    static SUMMARISED: AtomicBool = AtomicBool::new(false);
+    if !SUMMARISED.load(Relaxed) {
+        let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
+        summarise_if_due(&mut stats);
+        if stats.summarised {
+            SUMMARISED.store(true, Relaxed);
+        }
     }
 }
 
-/// The scene's width over the display's while DLSS upscales (that of its last upscale); `None` before one.
-fn render_ratio() -> Option<f32> {
-    let ratio = f32::from_bits(RENDER_RATIO.load(Relaxed));
-    (ratio > 0.0).then_some(ratio)
+/// DLSS did not start or stopped for good (`crate::dlss`): no offset by the ratio from then on.
+#[cfg_attr(not(feature = "dlss"), allow(dead_code))]
+pub(crate) fn note_no_dlss() {
+    if !NO_DLSS.swap(true, Relaxed) && mode() != Mode::Off {
+        tracing::info!("LEONIDA_MIP_BIAS: DLSS is not available; samplers made from now get no offset by the ratio");
+    }
+}
+
+/// Where a ratio comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// From the settings, before the first DLSS upscale ([`expected_ratio`]).
+    Expected,
+    /// That of the last DLSS upscale.
+    Measured,
+}
+
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Source::Expected => "expected from settings",
+            Source::Measured => "measured",
+        }
+    }
+}
+
+/// The settings DLSS's ratio is expected from, as the environment holds them (`None`: unset).
+#[derive(Default, Clone, Copy)]
+struct Settings<'a> {
+    /// A build with the `dlss` feature.
+    dlss_build: bool,
+    /// The Series S profile (`crate::console`).
+    series_s: bool,
+    /// The upscaler asked for.
+    upscale: Option<&'a str>,
+    /// The title's own upscaler asked for.
+    own_upscaler: Option<&'a str>,
+    /// The loader's FidelityFX upscaler asked for (Series X).
+    fsr_upscaler: Option<&'a str>,
+    /// The render scale asked for.
+    render_scale: Option<&'a str>,
+    /// The larger Series S output asked for.
+    series_s_output: Option<&'a str>,
+}
+
+/// The scales leonida-loader can pin the title's FidelityFX upscaler to (`hooks.rs`' `FSR_SCALES`); another render
+/// scale leaves FidelityFX its own.
+const FSR_SCALES: [f32; 8] = [0.5, 0.4, 1.0 / 3.0, 0.75, 2.0 / 3.0, 1.0, 0.6, 0.58];
+/// DLSS's scene scales for a larger Series S output, largest first (leonida-loader's `series_s_output::DLSS_SCALES`),
+/// and the largest scene the Series S title has room for (`MOST_SCENE`).
+const SERIES_S_SCALES: [f32; 4] = [2.0 / 3.0, 0.6, 0.5, 1.0 / 3.0];
+const MOST_SCENE: (u32, u32) = (1280, 720);
+
+/// The render width over the display width DLSS will upscale by, from the settings alone; `None` when they do not
+/// select DLSS. They do with the upscaler set to DLSS in a build with DLSS, the title upscaling through FidelityFX
+/// (Series S, or Series X with the loader's FidelityFX upscaler) and not with its own upscaler. The scale: the larger
+/// Series S output's scene scale, else the render scale asked for when FidelityFX can be pinned to it, else the
+/// title's own (Series S 2/3, Series X 1). Mirrors the loader's decisions (`run.rs`' `take`, `hooks.rs`' levers,
+/// `series_s_output::plan`); the title's dynamic resolution, if any, is not foreseen.
+fn expected_ratio(s: &Settings<'_>) -> Option<f32> {
+    if !s.dlss_build || s.upscale != Some("dlss") {
+        return None;
+    }
+    // The title's own upscaler: DLSS never sees an upscale.
+    if s.own_upscaler.is_some_and(|v| v != "0") {
+        return None;
+    }
+    // Series X upscales through FidelityFX, which DLSS takes over, only when the loader makes it.
+    if !s.series_s && s.fsr_upscaler != Some("1") {
+        return None;
+    }
+    let asked = s
+        .render_scale
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .and_then(|t| t.parse::<f32>().ok())
+        .filter(|v| (0.2..=1.0).contains(v));
+    if s.series_s {
+        let output = match s.series_s_output.map(str::trim) {
+            Some("1440") => Some((2560u32, 1440u32)),
+            Some("2160") => Some((3840, 2160)),
+            _ => None,
+        };
+        if let Some(output) = output {
+            let fits = |scale: f32| {
+                let at = |v: u32| (v as f32 * scale).round() as u32;
+                at(output.0) <= MOST_SCENE.0 && at(output.1) <= MOST_SCENE.1
+            };
+            let asked = asked
+                .and_then(|a| SERIES_S_SCALES.into_iter().find(|s| (s - a).abs() < 1e-3))
+                .filter(|&s| fits(s));
+            return Some(asked.or_else(|| SERIES_S_SCALES.into_iter().find(|&s| fits(s))).unwrap_or(1.0 / 3.0));
+        }
+    }
+    if let Some(scale) = asked.and_then(|a| FSR_SCALES.into_iter().find(|s| (s - a).abs() < 1e-3)) {
+        return Some(scale);
+    }
+    // FidelityFX's own scale (`hooks.rs`' `FSR_SCALE_S` and `FSR_SCALE_OTHER`).
+    Some(if s.series_s { 2.0 / 3.0 } else { 1.0 })
+}
+
+/// [`expected_ratio`] of this process's settings, read once (after the console is set: at the first sampler).
+fn expected() -> Option<f32> {
+    static EXPECTED: OnceLock<Option<f32>> = OnceLock::new();
+    *EXPECTED.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let (upscale, own, fsr, scale, output) = (
+            var("LEONIDA_UPSCALE"),
+            var("LEONIDA_OWN_UPSCALER"),
+            var("LEONIDA_FSR_UPSCALER"),
+            var("LEONIDA_RENDER_SCALE"),
+            var("LEONIDA_SERIES_S_OUTPUT"),
+        );
+        expected_ratio(&Settings {
+            dlss_build: cfg!(feature = "dlss"),
+            series_s: crate::console::current() == crate::console::Console::SeriesS,
+            upscale: upscale.as_deref(),
+            own_upscaler: own.as_deref(),
+            fsr_upscaler: fsr.as_deref(),
+            render_scale: scale.as_deref(),
+            series_s_output: output.as_deref(),
+        })
+    })
+}
+
+/// The ratio to use: none once DLSS is known to be unavailable, else the measured one, else the expected one.
+fn pick_ratio(measured: Option<f32>, no_dlss: bool, expected: Option<f32>) -> Option<(f32, Source)> {
+    if no_dlss {
+        return None;
+    }
+    measured
+        .map(|r| (r, Source::Measured))
+        .or_else(|| expected.map(|r| (r, Source::Expected)))
+}
+
+/// The scene's width over the display's DLSS upscales by, and where that came from; `None` without DLSS.
+fn render_ratio() -> Option<(f32, Source)> {
+    let measured = f32::from_bits(RENDER_RATIO.load(Relaxed));
+    pick_ratio((measured > 0.0).then_some(measured), NO_DLSS.load(Relaxed), expected())
 }
 
 fn describe(mode: Mode) -> String {
     match mode {
         Mode::Off => "off, the title's own bias".into(),
-        Mode::Auto => "auto, log2(render/display) - 1 with DLSS, else 0".into(),
-        Mode::AutoSoft => "auto-soft, log2(render/display) with DLSS, else 0".into(),
+        Mode::Auto => "auto, log2(render/display) - 1 with DLSS (expected from settings until the first upscale), else 0".into(),
+        Mode::AutoSoft => "auto-soft, log2(render/display) with DLSS (expected from settings until the first upscale), else 0".into(),
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
 }
@@ -173,11 +352,18 @@ struct Stats {
     changed: u64,
     same: u64,
     kept: [u64; 4],
+    /// Samplers made with no ratio, the expected one, the measured one.
+    sources: [u64; 3],
 }
 
 impl Stats {
-    fn add(&mut self, own: f32, verdict: Verdict) {
+    fn add(&mut self, own: f32, verdict: Verdict, source: Option<Source>) {
         self.total += 1;
+        self.sources[match source {
+            None => 0,
+            Some(Source::Expected) => 1,
+            Some(Source::Measured) => 2,
+        }] += 1;
         let own = if own.is_nan() { 0.0 } else { own };
         self.buckets[EDGES.iter().position(|&e| own < e).unwrap_or(EDGES.len())] += 1;
         match verdict {
@@ -198,14 +384,17 @@ impl Stats {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "LEONIDA_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
+            "LEONIDA_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}; render/display ratio: expected from settings {}, measured {}, none {}",
             self.total,
             self.changed,
             self.same,
             self.kept[0],
             self.kept[1],
             self.kept[2],
-            self.kept[3]
+            self.kept[3],
+            self.sources[1],
+            self.sources[2],
+            self.sources[0]
         )
     }
 }
@@ -229,11 +418,12 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
 /// counted (the 30 s are looked at when a sampler is made, not by a timer).
 fn adjust_with(
     mode: Mode,
-    ratio: Option<f32>,
+    ratio: Option<(f32, Source)>,
     desc: D3D12_SAMPLER_DESC,
     stats: &Mutex<Stats>,
 ) -> D3D12_SAMPLER_DESC {
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (value, source) = (ratio.map(|r| r.0), ratio.map(|r| r.1));
+    let (out, verdict) = apply(desc, offset(mode, value));
     let mut stats = stats.lock().unwrap_or_else(|e| e.into_inner());
     if stats.summarised {
         return out;
@@ -244,18 +434,28 @@ fn adjust_with(
         tracing::info!(
             "LEONIDA_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
             describe(mode),
-            offset(mode, ratio),
-            ratio.map_or("n/a, no DLSS upscale yet".to_string(), |r| format!(
-                "{r:.3}"
-            ))
+            offset(mode, value),
+            ratio.map_or(
+                "n/a: DLSS not selected by the settings (LEONIDA_UPSCALE=dlss) or not available".to_string(),
+                |(r, source)| format!("{r:.3}, {}", source.name())
+            )
         );
     }
-    stats.add(desc.MipLODBias, verdict);
-    if !stats.summarised && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER) {
+    stats.add(desc.MipLODBias, verdict, source);
+    if stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER {
         stats.summarised = true;
         tracing::info!("{}", stats.summary());
     }
     out
+}
+
+/// Logs the summary once [`SUMMARY_AFTER`] has passed since the first sampler: called at each DLSS upscale, for a
+/// title that makes no more samplers after its load.
+fn summarise_if_due(stats: &mut Stats) {
+    if !stats.summarised && stats.first.is_some_and(|f| f.elapsed() >= SUMMARY_AFTER) {
+        stats.summarised = true;
+        tracing::info!("{}", stats.summary());
+    }
 }
 
 #[cfg(test)]
@@ -388,7 +588,7 @@ mod tests {
         let stats = Mutex::default();
         let own = desc(|w| w[11] = (-0.5f32).to_bits());
         assert_eq!(
-            adjust_with(Mode::Auto, Some(0.5), own, &stats).MipLODBias,
+            adjust_with(Mode::Auto, Some((0.5, Source::Measured)), own, &stats).MipLODBias,
             -2.5
         );
         // No DLSS upscale yet: the title's bias, counted as unchanged by the sum.
@@ -414,8 +614,8 @@ mod tests {
         note_upscale(0, 1920);
         note_upscale(1280, 0);
         note_upscale(1280, 2560);
-        assert_eq!(render_ratio(), Some(0.5));
-        assert!((offset(Mode::Auto, render_ratio()) + 2.0).abs() < 1e-3);
+        assert_eq!(render_ratio(), Some((0.5, Source::Measured)));
+        assert!((offset(Mode::Auto, render_ratio().map(|r| r.0)) + 2.0).abs() < 1e-3);
     }
 
     #[test]
@@ -430,7 +630,7 @@ mod tests {
             (7.0, Verdict::Reduction),
             (f32::NAN, Verdict::FlatLod),
         ] {
-            s.add(own, v);
+            s.add(own, v, Some(Source::Expected));
         }
         assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
         assert_eq!(
@@ -438,5 +638,92 @@ mod tests {
             (7, 2, 1, [1, 1, 1, 1])
         );
         assert!(s.summary().contains("7 samplers"));
+        s.add(0.0, Verdict::Same, None);
+        s.add(0.0, Verdict::Changed, Some(Source::Measured));
+        assert_eq!(s.sources, [1, 7, 1]);
+        assert!(s.summary().contains("render/display ratio: expected from settings 7, measured 1, none 1"));
+    }
+
+    /// The settings of a run that selects DLSS on Series S at the title's own scale.
+    fn dlss_on_s() -> Settings<'static> {
+        Settings { dlss_build: true, series_s: true, upscale: Some("dlss"), ..Settings::default() }
+    }
+
+    #[test]
+    fn the_ratio_is_expected_from_the_settings() {
+        let close = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-4);
+        // Series S: FidelityFX's own 2/3, or the render scale the loader can pin it to.
+        assert!(close(expected_ratio(&dlss_on_s()), 2.0 / 3.0));
+        for (scale, want) in [("0.5", 0.5), (" 0.6 ", 0.6), ("0.3333", 1.0 / 3.0), ("1", 1.0), ("0.75", 0.75)] {
+            assert!(close(expected_ratio(&Settings { render_scale: Some(scale), ..dlss_on_s() }), want), "{scale}");
+        }
+        // A scale FidelityFX has no constant for, or out of range, or unreadable: its own.
+        for scale in ["0.42", "0.1", "1.5", "x", ""] {
+            assert!(close(expected_ratio(&Settings { render_scale: Some(scale), ..dlss_on_s() }), 2.0 / 3.0), "{scale}");
+        }
+        // A larger Series S output: its scene of 1280x720 at most.
+        let out = |o, scale| expected_ratio(&Settings { series_s_output: Some(o), render_scale: scale, ..dlss_on_s() });
+        assert!(close(out("1440", None), 0.5));
+        assert!(close(out("1440", Some("0.3333")), 1.0 / 3.0));
+        assert!(close(out("1440", Some("0.6667")), 0.5));
+        assert!(close(out("2160", None), 1.0 / 3.0));
+        assert!(close(out("1080", Some("0.5")), 0.5));
+        // Series X: only with the loader's FidelityFX upscaler, at its own 1 unless pinned.
+        let x = Settings { series_s: false, ..dlss_on_s() };
+        assert_eq!(expected_ratio(&x), None);
+        assert!(close(expected_ratio(&Settings { fsr_upscaler: Some("1"), ..x }), 1.0));
+        assert!(close(expected_ratio(&Settings { fsr_upscaler: Some("1"), render_scale: Some("0.6667"), ..x }), 2.0 / 3.0));
+        // The Series S output switch is the Series S profile's only.
+        assert!(close(expected_ratio(&Settings { fsr_upscaler: Some("1"), series_s_output: Some("1440"), ..x }), 1.0));
+    }
+
+    #[test]
+    fn no_ratio_is_expected_without_dlss() {
+        for not in [
+            Settings { dlss_build: false, ..dlss_on_s() },
+            Settings { upscale: None, ..dlss_on_s() },
+            Settings { upscale: Some("stretch"), ..dlss_on_s() },
+            Settings { upscale: Some("fsr4"), ..dlss_on_s() },
+            Settings { own_upscaler: Some("1"), ..dlss_on_s() },
+            Settings { own_upscaler: Some(""), ..dlss_on_s() },
+            Settings { series_s: false, fsr_upscaler: Some("0"), ..dlss_on_s() },
+        ] {
+            assert_eq!(expected_ratio(&not), None);
+        }
+        assert!(expected_ratio(&Settings { own_upscaler: Some("0"), ..dlss_on_s() }).is_some());
+    }
+
+    #[test]
+    fn the_measured_ratio_wins_and_none_once_dlss_is_unavailable() {
+        assert_eq!(pick_ratio(None, false, Some(0.5)), Some((0.5, Source::Expected)));
+        assert_eq!(pick_ratio(Some(0.6), false, Some(0.5)), Some((0.6, Source::Measured)));
+        assert_eq!(pick_ratio(Some(0.6), false, None), Some((0.6, Source::Measured)));
+        assert_eq!(pick_ratio(None, false, None), None);
+        assert_eq!(pick_ratio(Some(0.6), true, Some(0.5)), None);
+    }
+
+    /// The samplers the title makes at load, before the first DLSS upscale: biased when the settings select DLSS,
+    /// untouched when they do not.
+    #[test]
+    fn samplers_made_before_the_first_upscale_follow_the_settings() {
+        let own = desc(|w| w[11] = (-0.25f32).to_bits());
+        let before_upscale = |s: Settings<'_>| pick_ratio(None, false, expected_ratio(&s));
+        let dlss = before_upscale(Settings { render_scale: Some("0.5"), ..dlss_on_s() });
+        let stats = Mutex::default();
+        // 0.5: log2 - 1 = -2 (auto), log2 = -1 (auto-soft).
+        assert_eq!(adjust_with(Mode::Auto, dlss, own, &stats).MipLODBias, -2.25);
+        assert_eq!(adjust_with(Mode::AutoSoft, dlss, own, &stats).MipLODBias, -1.25);
+        for not in [
+            Settings { upscale: Some("stretch"), ..dlss_on_s() },
+            Settings { dlss_build: false, ..dlss_on_s() },
+            Settings { series_s: false, ..dlss_on_s() },
+        ] {
+            let ratio = before_upscale(not);
+            assert_eq!(ratio, None);
+            assert_eq!(adjust_with(Mode::Auto, ratio, own, &stats).MipLODBias, -0.25);
+            assert_eq!(adjust_with(Mode::AutoSoft, ratio, own, &stats).MipLODBias, -0.25);
+        }
+        let s = stats.lock().unwrap();
+        assert_eq!((s.changed, s.same, s.sources), (2, 6, [6, 2, 0]));
     }
 }

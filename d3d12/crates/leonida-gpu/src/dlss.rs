@@ -238,7 +238,11 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
     let mut guard = DLSS.lock().unwrap_or_else(|e| e.into_inner());
     let dlss = match guard.get_or_insert_with(|| init(device)) {
         Some(d) => d,
-        None => return false,
+        None => {
+            // No DLSS after all: `LEONIDA_MIP_BIAS` stops biasing by the ratio it expected from the settings.
+            crate::mip_bias::note_no_dlss();
+            return false;
+        }
     };
     // SAFETY: live resources.
     let (out, colour) = unsafe { (inputs.output.GetDesc(), inputs.colour.GetDesc()) };
@@ -303,6 +307,7 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         if r != SUCCESS || handle.is_null() {
             tracing::warn!(result = format_args!("{r:#x}"), ?key, "DLSS: no feature for these sizes; the upscale stays a stretch");
             *guard = Some(None);
+            crate::mip_bias::note_no_dlss();
             return false;
         }
         tracing::info!(
