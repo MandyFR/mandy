@@ -60,7 +60,14 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    copy_truncated(path.as_bytes(), title_buffer(out, size))
+    // An A-suffix API hands the path out in the ANSI code page, as the title's
+    // own narrow paths are read back (`files::narrow`). The UTF-8 bytes of
+    // `path` were neither: a title that took its directory from here and
+    // opened a file under it sent bytes its code page never produced, and the
+    // file was not found. After TrustNo1/Darner `375d7c1682` (#404,
+    // GPL-3.0-or-later).
+    let narrow = host::ansi(&path.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+    copy_truncated(narrow.as_bytes(), title_buffer(out, size))
 }
 
 /// The title's buffer of `size` elements; none for a null pointer (a slice
@@ -369,11 +376,20 @@ unsafe impl Send for TitleArgv {}
 // SAFETY: as above.
 unsafe impl Sync for TitleArgv {}
 
+/// A title argument in the ANSI code page, as Windows' narrow `argv` gives
+/// it. `None` for one with a NUL in it: a C string cannot hold the rest.
+fn narrow_arg(a: &str) -> Option<std::ffi::CString> {
+    if a.contains(' ') {
+        return None;
+    }
+    Some(host::ansi(&a.encode_utf16().chain(Some(0)).collect::<Vec<_>>()))
+}
+
 /// Kept for the whole run: the title holds on to the pointers.
 fn title_argv(program: &str, args: &[String]) -> TitleArgv {
     let list: Vec<*mut c_char> = std::iter::once(program)
         .chain(args.iter().map(String::as_str))
-        .filter_map(|a| std::ffi::CString::new(a).ok())
+        .filter_map(narrow_arg)
         .map(std::ffi::CString::into_raw)
         .collect();
     let count = list.len() as i32;
@@ -1647,6 +1663,34 @@ mod host {
         unsafe { leonida_loader::report_unhandled(info.cast()) };
     }
 
+    /// A NUL-terminated wide string in the ANSI code page (`CP_ACP`), up to
+    /// its first NUL.
+    pub(super) fn ansi(wide: &[u16]) -> std::ffi::CString {
+        use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+        let (null, no_default) = (std::ptr::null(), std::ptr::null_mut());
+        // SAFETY: `wide` is NUL-terminated (-1 reads up to the NUL); the
+        // first call only sizes, the second writes at most `len` bytes.
+        let bytes = unsafe {
+            let size_only = std::ptr::null_mut();
+            let len =
+                WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), -1, size_only, 0, null, no_default);
+            let mut bytes = vec![0u8; len.max(1) as usize];
+            let len = WideCharToMultiByte(
+                CP_ACP,
+                0,
+                wide.as_ptr(),
+                -1,
+                bytes.as_mut_ptr(),
+                bytes.len() as i32,
+                null,
+                no_default,
+            );
+            bytes.truncate(len.max(1) as usize - 1);
+            bytes
+        };
+        std::ffi::CString::new(bytes).unwrap_or_default()
+    }
+
     pub(super) fn note_title_output(line: &str) {
         leonida_loader::note_title_output(line);
     }
@@ -1731,6 +1775,12 @@ mod host {
 
     pub(super) fn note_title_output(_: &str) {}
 
+    /// UTF-8, up to the first NUL.
+    pub(super) fn ansi(wide: &[u16]) -> std::ffi::CString {
+        let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        std::ffi::CString::new(String::from_utf16_lossy(&wide[..len])).unwrap_or_default()
+    }
+
     pub(super) fn callers() -> String {
         String::new()
     }
@@ -1802,6 +1852,52 @@ mod tests {
 
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// `GetModuleFileNameA` hands the path out in the ANSI code page, not as
+    /// the UTF-8 bytes of a Rust `String`.
+    #[cfg(windows)]
+    #[test]
+    fn the_narrow_module_name_is_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+        let base = 0x7400_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new("C:\\Spiele\\Zo\u{eb}\\game.exe"));
+        let recorded = runtime::image_path(base).unwrap();
+        let text = recorded.to_string_lossy();
+        let module = base as *mut c_void;
+        let mut narrow = [0u8; 512];
+        let m = GetModuleFileNameA(module, narrow.as_mut_ptr(), 512);
+        assert_eq!(&narrow[..m as usize], host::ansi(&w(&text)).as_bytes(), "the ANSI code page");
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(&narrow[..m as usize], text.as_bytes(), "not UTF-8");
+        }
+        // ASCII is unchanged either way.
+        let base = 0x7410_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let m = GetModuleFileNameA(base as *mut c_void, narrow.as_mut_ptr(), 512);
+        assert_eq!(&narrow[..m as usize], br"C:\title\game.exe");
+    }
+
+    /// The title's narrow arguments are in the ANSI code page too.
+    #[cfg(windows)]
+    #[test]
+    fn the_titles_arguments_are_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+        let made = title_argv("leonida.exe", &["-name=Zo\u{eb}".into(), "-x=1".into(), "bad\0arg".into()]);
+        // SAFETY: made here, kept for the whole run.
+        let got: Vec<Vec<u8>> = unsafe {
+            let (count, list) = (*made.count.get() as usize, *made.list.get());
+            (0..count).map(|i| CStr::from_ptr(*list.add(i)).to_bytes().to_vec()).collect()
+        };
+        assert_eq!(got.len(), 3, "an argument with a NUL in it is left out");
+        assert_eq!(got[0], b"leonida.exe");
+        assert_eq!(got[1], host::ansi(&w("-name=Zo\u{eb}")).as_bytes());
+        assert_eq!(got[2], b"-x=1");
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(got[1], "-name=Zo\u{eb}".as_bytes(), "not UTF-8");
+        }
     }
 
     #[cfg(windows)]
