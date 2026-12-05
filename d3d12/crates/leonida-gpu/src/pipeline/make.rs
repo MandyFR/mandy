@@ -3596,7 +3596,12 @@ mod tests {
         }
         assert_eq!(made, sibling_limit().min(2));
         assert_eq!(queue.siblings_now, made);
+        // The limit comes from the workers started so far (a global: 1 when this test runs alone, then one
+        // sibling is still queued), so the test empties the queue whatever it was.
         queue.siblings_now = 0;
+        while queue.pop(false, 1).is_some() {
+            queue.siblings_now = 0;
+        }
         // One a draw asked for meanwhile goes with the requests, and is not made twice.
         let d = new();
         assert!(queue.push_sibling(&d));
