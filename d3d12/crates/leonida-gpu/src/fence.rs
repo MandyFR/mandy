@@ -300,6 +300,22 @@ pub(crate) fn set(this: This, value: u64) {
         windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
     }
 }
+/// A fence made by code outside this crate (for its tests of [`signal_from_host`]), holding one reference
+/// of the caller's, whose value is read at the method at 0x40.
+pub fn new_from_host(initial: u64) -> *const c_void {
+    let mut out = std::ptr::null();
+    let made = create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut out);
+    if made == S_OK { out.cast() } else { std::ptr::null() }
+}
+
+/// A fence set to `value` by code outside this crate (the console's DirectStorage queue signals one when
+/// the requests before its signal are done): as a signal of a queue, the events that waited for the value
+/// are set and the queues that held work for it go on. `fence` is one of our fences.
+pub fn signal_from_host(fence: *const c_void, value: u64) {
+    if !fence.is_null() {
+        signal(fence.cast(), value);
+    }
+}
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
     set(this, value);
