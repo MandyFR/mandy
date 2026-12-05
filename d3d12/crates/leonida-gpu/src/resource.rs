@@ -1362,17 +1362,19 @@ impl Hosted {
     /// Gives the texture its host copy; `made` is its lock held alone
     /// ([`Hosted::alone`]). The word is written after `made`, under that
     /// lock.
-    fn put(&self, made: &mut std::sync::RwLockWriteGuard<'_, Option<Made>>, copy: Made) {
+    fn put(&self, at: usize, made: &mut std::sync::RwLockWriteGuard<'_, Option<Made>>, copy: Made) {
         let base = copy.0.base;
         **made = Some(copy);
+        copied().insert(at);
         self.made_base.store(base, std::sync::atomic::Ordering::Release);
     }
 
     /// Takes the host copy out, if there is one; `made` is its lock held
     /// alone ([`Hosted::alone`]). The word is written after `made`, under
     /// that lock.
-    fn take(&self, made: &mut std::sync::RwLockWriteGuard<'_, Option<Made>>) -> Option<Made> {
+    fn take(&self, at: usize, made: &mut std::sync::RwLockWriteGuard<'_, Option<Made>>) -> Option<Made> {
         let copy = made.take();
+        copied().remove(&at);
         self.made_base.store(NO_COPY, std::sync::atomic::Ordering::Release);
         copy
     }
@@ -1540,7 +1542,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
-    if let Some(old) = r.host.take(&mut made) {
+    if let Some(old) = r.host.take(this as usize, &mut made) {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1563,6 +1565,34 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Leonida: the title textures that have a host copy now, by address (a subset of [`TEXTURES`]; changed with
+/// `made` under its lock, in [`Hosted::put`] and [`Hosted::take`], and when a texture is freed). Only such a
+/// texture has a host copy to let go, and a run has over 100,000 textures in [`TEXTURES`] (every placed
+/// texture ever viewed stays there) against the thousands the card holds: [`let_go_idle`] looks through this
+/// table (`LEONIDA_SWEEP_COPIED`, on unless `0`), so its look no longer grows with the run. The lock order
+/// is a texture's `made` lock, then this one; the sweep takes this one alone, to copy a part of it.
+#[cfg(windows)]
+static COPIED: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(windows)]
+fn copied() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    COPIED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// For the memory line: how many title textures there are, how many of them have a host copy (what
+/// [`let_go_idle`] looks through with `LEONIDA_SWEEP_COPIED`) and how many placed textures
+/// [`PLACED_TEXTURES`] holds (it is never emptied: a table that grows without end is what made the look at
+/// every texture longer with the time played).
+#[cfg(windows)]
+pub(crate) fn sweep_tables() -> [u64; 3] {
+    [textures().len() as u64, copied().len() as u64, PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed)]
+}
+
+/// How many entries [`PLACED_TEXTURES`] holds.
+#[cfg(windows)]
+static PLACED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Diagnostics: the title textures whose memory overlaps `[at, at + bytes)`: (handle, address, width, height,
 /// format, written by the card as a target or store (not filled from title memory)). For the upscale probe: which
@@ -2093,7 +2123,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             r.host.remade.fetch_add(1, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
-        r.host.put(&mut made, (std::sync::Arc::new(host), twin));
+        r.host.put(this as usize, &mut made, (std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2142,6 +2172,45 @@ fn texture_budget_bytes() -> Option<u64> {
     })
 }
 
+/// Leonida: `LEONIDA_HOST_COPY_CAP_MB=<n>` (unset or 0: no cap, as before; ignored while
+/// `LEONIDA_TEXTURE_BUDGET_MB` is set, whose own limit answers in [`room`]): a ceiling of `n` megabytes on the
+/// bytes of host copies of textures the title fills that are kept alive. Over it [`room`] makes no new copy
+/// and [`let_go_idle`] lets go of the longest idle ones ([`cap_keep`]) whatever room the card has, where the
+/// card's rule alone keeps them ten minutes while it is under 88 % of its budget: on a card of 32 GB they
+/// came to mirror what the card holds (16.7 to 25 GB of it in 6 minutes of a 13-minute play, the process's
+/// commit with it). A copy a list or a slot holds stays, as for any let go. Unlike `LEONIDA_TEXTURE_BUDGET_MB`
+/// (which keeps copies ten minutes until 88 % of its limit) the idle ones go at once, down to 95 % of the cap.
+#[cfg(any(windows, test))]
+fn host_copy_cap(value: Option<&str>) -> Option<u64> {
+    let mb = value?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
+    mb.checked_mul(1 << 20)
+}
+
+#[cfg(windows)]
+fn host_copy_cap_bytes() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| host_copy_cap(std::env::var("LEONIDA_HOST_COPY_CAP_MB").ok().as_deref()))
+}
+
+/// The keep rule of [`host_copy_cap`] for `filled` bytes of host copies under a cap of `cap` bytes, as
+/// [`crate::host::vram_keep`] gives its own: the idle time and the bytes that go at most. Nothing goes while
+/// `filled` is under the cap (at it, as [`room`] refuses at it, copies go); over it, copies idle for [`CAP_IDLE_MS`] go, the longest idle first, down to
+/// 95 % of the cap (so that the next copies do not put it over again at once).
+#[cfg(any(windows, test))]
+fn cap_keep(cap: u64, filled: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    if filled < cap {
+        (KEPT_MS, u64::MAX)
+    } else {
+        (CAP_IDLE_MS, filled - cap / 100 * 95)
+    }
+}
+
+/// How long a host copy must be out of use to go over the cap of [`host_copy_cap`]: as `vram_keep`'s
+/// shortest time, so that a copy a draw used a moment ago stays.
+#[cfg(any(windows, test))]
+const CAP_IDLE_MS: u64 = 1_500;
+
 /// The card's keep rule (`a`) and the `LEONIDA_TEXTURE_BUDGET_MB` one (`b`)
 /// together: whichever lets idle copies go sooner, and the larger trim.
 /// Ported from maren-halv/VIctory-DXR d32bc4f (GPL-3.0): the budget stopped
@@ -2173,6 +2242,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = texture_budget_bytes() {
         return filled < limit;
+    }
+    if host_copy_cap_bytes().is_some_and(|cap| filled >= cap) {
+        return false;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
@@ -2664,15 +2736,31 @@ pub(crate) fn let_go_idle() {
         let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
         policy = tighter_keep(policy, crate::host::vram_keep(limit, filled));
     }
+    if let Some(cap) = host_copy_cap_bytes() {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        policy = tighter_keep(policy, cap_keep(cap, filled));
+    }
     let (idle_ms, most) = policy;
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    // `LEONIDA_SWEEP_COPIED` (on unless `0`): only the textures with a host copy are looked through ([`COPIED`]),
+    // copied out of that table at once. `all` is held for the whole sweep, and a texture leaves both tables
+    // under it (`Drop for Resource`), so no address looked at here is freed under the sweep. With it off,
+    // `all` is walked in place, as before.
+    let by_copies = crate::toggled!("LEONIDA_SWEEP_COPIED");
+    let everything = || -> Box<dyn Iterator<Item = usize> + '_> {
+        if by_copies {
+            Box::new(copied().iter().copied().collect::<Vec<_>>().into_iter())
+        } else {
+            Box::new(all.iter().copied())
+        }
+    };
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
-        for &at in all.iter() {
+        for at in everything() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -2708,7 +2796,13 @@ pub(crate) fn let_go_idle() {
         // lock held here (`Drop for Resource`).
         let_go_of(unsafe { &*(at as *const Resource) }, ms, frames)
     };
-    for at in sweep_batch(&all, from, part, crate::toggled!("LEONIDA_SWEEP_WRAP")).chain(by_age.iter().map(|&(_, at)| at)) {
+    let wrap = crate::toggled!("LEONIDA_SWEEP_WRAP");
+    let batch: Box<dyn Iterator<Item = usize> + '_> = if by_copies {
+        Box::new(sweep_batch(&copied(), from, part, wrap).collect::<Vec<_>>().into_iter())
+    } else {
+        Box::new(sweep_batch(&all, from, part, wrap))
+    };
+    for at in batch.chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
@@ -2727,7 +2821,7 @@ pub(crate) fn let_go_idle() {
     // that a list or a slot holds, as above.
     if let Some((ms, frames)) = commit_floor_times(commit_floor(), idle_ms, most, IDLE_FRAMES) {
         let (mut copies, mut freed) = (0u64, 0u64);
-        for &at in all.iter() {
+        for at in everything() {
             if let Some(gone) = let_go(at, ms, frames) {
                 copies += 1;
                 freed += gone;
@@ -2785,7 +2879,7 @@ fn let_go_of(r: &Resource, ms: u64, frames: u64) -> Option<u64> {
             // state of the texture let go (it says "uploaded").
             crate::texture::unstage(at as This);
             r.host.wanted.store(u32::MAX, Relaxed);
-            r.host.take(&mut made)
+            r.host.take(at, &mut made)
         } else {
             None
         }
@@ -3558,12 +3652,17 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
-        // Out of the table of textures first: the sweep looks at the ones
-        // in it, under its lock.
+        // Out of the tables of textures first: the sweep looks at the ones
+        // in them, under the lock of the first, which is held until both are done (the sweep copies
+        // addresses out of the second under it).
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
-            textures().remove(&address);
+            {
+                let mut all = textures();
+                all.remove(&address);
+                copied().remove(&address);
+            }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -4086,6 +4185,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     found(out as usize);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
@@ -4676,7 +4776,7 @@ mod tests {
         };
         // As `hosted` leaves a texture the card had no room for just now:
         // not asked again yet, but still waited for (not refused).
-        r.host.take(&mut r.host.alone());
+        r.host.take(image as usize, &mut r.host.alone());
         r.host.no_room.store(crate::host::moment().max(1), Relaxed);
         either(&|| {
             assert!(hosted(image, true).is_none(), "asked again only after NO_ROOM_AGAIN_MS");
@@ -4689,7 +4789,7 @@ mod tests {
         assert_eq!(r.host.no_room.load(Relaxed), 0);
         assert!(!waits_for_room(image));
         // Refused: never again.
-        r.host.take(&mut r.host.alone());
+        r.host.take(image as usize, &mut r.host.alone());
         r.host.no_room.store(0, Relaxed);
         r.host.refused.store(true, Relaxed);
         either(&|| {
@@ -6142,8 +6242,10 @@ float4 lit() : SV_Target { return 1.0; }
             next();
             assert!(host_waits(image) && made_copy(image).is_none());
             assert_eq!(let_go_of(r, 0, 0), None, "never used");
+            assert!(!copied().contains(&(image as usize)), "no copy, not in the table the sweep looks through");
             next();
             let held = host_copy(image).unwrap();
+            assert!(copied().contains(&(image as usize)), "a copy made puts its texture in that table");
             let used = r.host.used.load(Relaxed);
             assert!(used != 0 && r.host.made_base.load(Relaxed) == 0);
             // Asked every way, many times: nothing keeps a copy but who was handed one.
@@ -6161,13 +6263,16 @@ float4 lit() : SV_Target { return 1.0; }
             drop(held);
             assert_eq!(let_go_of(r, 0, 0), Some(bytes), "only its texture held it");
             assert_eq!(r.host.made_base.load(Relaxed), NO_COPY);
+            assert!(!copied().contains(&(image as usize)), "a copy let go takes its texture out of it");
             next();
             assert!(host_waits(image) && made_copy(image).is_none());
             next();
             let again = host_copy(image).unwrap();
             assert!(again.serial != serial && r.host.made_base.load(Relaxed) == 0);
+            assert!(copied().contains(&(image as usize)));
             drop(again);
             crate::object::release_boxed::<Resource>(image);
+            assert!(!copied().contains(&(image as usize)), "a texture freed leaves it");
         }
         crate::descriptor::LIST_LOCK_FAST_TEST.set(None);
     }
@@ -6290,7 +6395,7 @@ float4 lit() : SV_Target { return 1.0; }
         let image = filled_texture();
         let (r, at) = (resource(image), image as usize);
         // (It has one already with `LEONIDA_LAZY_TEXTURES=0`.)
-        r.host.take(&mut r.host.alone());
+        r.host.take(at, &mut r.host.alone());
         let told = asked_while(r.host.alone(), at, |image| (host_waits(image), made_copy(image).is_some()));
         assert_eq!(told, Some((lazy(), false)));
         r.host.refused.store(true, Relaxed);
@@ -6423,5 +6528,58 @@ float4 lit() : SV_Target { return 1.0; }
             assert!(asked.iter().all(Result::is_ok));
             crate::object::release_boxed::<Resource>(image);
         }
+    }
+}
+
+#[cfg(test)]
+mod host_copy_cap_tests {
+    use super::{CAP_IDLE_MS, cap_keep, host_copy_cap, tighter_keep};
+
+    #[test]
+    fn the_cap_is_off_unless_set_to_a_number_above_zero() {
+        assert_eq!(host_copy_cap(None), None);
+        assert_eq!(host_copy_cap(Some("0")), None);
+        assert_eq!(host_copy_cap(Some("lots")), None);
+        assert_eq!(host_copy_cap(Some(" 2048 ")), Some(2048 << 20));
+    }
+
+    #[test]
+    fn nothing_goes_within_the_cap_and_the_idle_ones_go_over_it() {
+        let cap = 1000 << 20;
+        assert_eq!(cap_keep(cap, cap - 1).1, u64::MAX);
+        assert_eq!(cap_keep(cap, cap).1, 50 << 20, "at the cap, as room refuses there, copies go");
+        assert_eq!(cap_keep(cap, cap / 2).1, u64::MAX);
+        let (ms, most) = cap_keep(cap, cap + (300 << 20));
+        assert_eq!(ms, CAP_IDLE_MS);
+        // Down to 95 % of the cap: the 300 MB over it and the 50 MB under.
+        assert_eq!(most, 350 << 20);
+    }
+
+    #[test]
+    fn the_cap_lets_go_sooner_than_a_card_with_room_does() {
+        let card_with_room = (600_000, u64::MAX);
+        let cap = 1000 << 20;
+        // Within the cap, the card's own rule stands; over it, the cap's.
+        assert_eq!(tighter_keep(card_with_room, cap_keep(cap, cap - 1)), card_with_room);
+        assert_eq!(tighter_keep(card_with_room, cap_keep(cap, cap + (10 << 20))), (CAP_IDLE_MS, 60 << 20));
+        // With a card rule that trims more, that stays.
+        let pressed = (1_500, 900 << 20);
+        assert_eq!(tighter_keep(pressed, cap_keep(cap, cap + (10 << 20))), (1_500, 900 << 20));
+    }
+}
+
+#[cfg(test)]
+mod copied_sweep_tests {
+    use super::sweep_batch;
+
+    /// The sweep looks through the textures that have a copy as it did through all: from its cursor, in
+    /// batches, round to the first at the end.
+    #[test]
+    fn a_batch_of_the_table_of_copies_follows_the_cursor_and_wraps() {
+        let copies: std::collections::BTreeSet<usize> = [10, 20, 30, 40, 50].into();
+        assert_eq!(sweep_batch(&copies, 0, 2, true).collect::<Vec<_>>(), [10, 20]);
+        assert_eq!(sweep_batch(&copies, 21, 2, true).collect::<Vec<_>>(), [30, 40]);
+        assert_eq!(sweep_batch(&copies, 51, 2, true).collect::<Vec<_>>(), [10, 20]);
+        assert!(sweep_batch(&copies, 51, 2, false).next().is_none());
     }
 }

@@ -14186,13 +14186,15 @@ impl Meter {
             );
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
+                let sweep_tables = crate::resource::sweep_tables();
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
                 tracing::info!(
                     "textures from the first level viewed (LEONIDA_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
                      levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                      {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
                      out as the host copy held those bytes (LEONIDA_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
-                     {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
+                     {} looks for textures to let go, {:.2} ms each, the longest {:.1}; the tables of that look \
+                     (LEONIDA_SWEEP_COPIED={}): {} textures, {} with a host copy, {} placed ones never taken out",
                     bytes >> 20,
                     whole >> 20,
                     crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
@@ -14201,7 +14203,11 @@ impl Meter {
                     crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
                         / 1e3
                         / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
-                    crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
+                    crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3,
+                    u8::from(crate::toggled!("LEONIDA_SWEEP_COPIED")),
+                    sweep_tables[0],
+                    sweep_tables[1],
+                    sweep_tables[2]
                 );
             }
             {
