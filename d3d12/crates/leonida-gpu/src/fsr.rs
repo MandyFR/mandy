@@ -1868,6 +1868,7 @@ mod tests {
                     [64, 64],
                     DXGI_FORMAT_R8G8B8A8_UNORM,
                     None,
+                    None,
                     &|t| kept.borrow_mut().push(t.clone()),
                 );
                 assert_eq!(kept.borrow().len(), 2);

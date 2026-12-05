@@ -621,6 +621,10 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&pso);
             list.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+            // The same `Look` as the picture shown ([`Composer::record`]): unset, the scene alone would be drawn
+            // with an exposure of 0 (black), and with one set, lit unlike the picture frame generation follows.
+            let look = look_constants();
+            list.SetGraphicsRoot32BitConstants(1, look.len() as u32, look.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 Width: width as f32,

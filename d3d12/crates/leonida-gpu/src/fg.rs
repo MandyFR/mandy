@@ -2282,7 +2282,9 @@ fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> O
             );
         }
     }
-    hudless_copy_at_present(on, presented)
+    let held = hudless_copy_at_present(on, presented);
+    // Two planes (no one plane presented): the scene alone drawn for this present stands for the copy.
+    if on && presented.is_none() { planes } else { held }
 }
 
 /// Leonida: the same copy for FSR 3 frame generation (`crate::fsr`, whose presents have no Streamline state and so
@@ -2304,7 +2306,7 @@ fn hudless_copy_at_present(on: bool, presented: Option<&ID3D12Resource>) -> Opti
         }
         return None;
     }
-    let Some(presented) = presented else { return planes };
+    let Some(presented) = presented else { return None };
     let texture = presented.as_raw() as usize;
     PRESENTED_TEXTURES.note(texture);
     match lock(&COPIES).presented(texture) {
