@@ -971,8 +971,10 @@ if ($settings.LEONIDA_UPSCALE -eq 'fsr4') {
 }
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
 # can stand in for its FidelityFX upscale instead, which the title is then made to use (LEONIDA_FSR_UPSCALER, the
-# loader's hooks.rs): only when -Dlss asks for it, because that path lights nothing yet (the world is black with
-# the HUD over it, 2026-11-27). Frame generation alone keeps the title's own upscaler: its depth and motion
+# loader's hooks.rs), only when -Dlss asks for it. leonida-hle's ffx.rs takes the title's upscale dispatch and
+# NVIDIA's DLSS makes the picture (the world was black there on 2026-11-27; lit since: an RTX 5090's runs of
+# 2026-12-05, main and beta, "DLSS: feature made" 2560x1440 to 3840x2160, no failed evaluation, the world drawn).
+# Frame generation alone keeps the title's own upscaler: its depth and motion
 # vectors are the G-buffer pass's (leonida-gpu's fg.rs, LEONIDA_FG_GBUFFER).
 if ($console -eq 'series-x') {
     if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $Dlss -and -not $More.ContainsKey('LEONIDA_UPSCALE')) {
@@ -982,7 +984,8 @@ if ($console -eq 'series-x') {
         $settings.LEONIDA_OWN_UPSCALER = '1'
     }
     if ($settings.LEONIDA_UPSCALE -in 'dlss', 'stretch', 'fsr4') {
-        Write-Host 'Series X with DLSS: experimental, the world is not lit on this path yet (leave -Dlss out for the picture).'
+        $upscaleName = @{ dlss = "NVIDIA's DLSS"; fsr4 = "AMD's FSR 4"; stretch = 'a plain stretch' }[$settings.LEONIDA_UPSCALE]
+        Write-Host "Series X: $upscaleName stands in for the title's FidelityFX upscale."
         $settings.LEONIDA_FSR_UPSCALER = '1'; $settings.Remove('LEONIDA_OWN_UPSCALER')
         # Through FidelityFX the title renders 1.0 of its output there: 1440 lines (quality) unless a scale is set.
         if (-not $settings.LEONIDA_RENDER_SCALE) { $settings.LEONIDA_RENDER_SCALE = $dlssScale.quality }
