@@ -270,9 +270,34 @@ fn early_budgets() -> (u64, u64) {
 /// After TrustNo1/Darner `DARNER_TEXSPK_PASS_MS` (draw.rs `texspk_pass_ms`,
 /// GPL-3.0-or-later; 8 ms in its launcher), which measured 39.4 to 47.0 fps
 /// walking through the world on an RTX 4090. Not measured on this tree.
+///
+/// With `LEONIDA_AB` naming it (diagnostics builds), the ceiling holds in the
+/// phases that have it on and not in the others ([`frame_ms_in_phase`]), so
+/// one run measures it against none.
 fn texture_frame_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| parse_texture_frame_ms(std::env::var("LEONIDA_TEXTURE_FRAME_MS").ok().as_deref()))
+    let set = *MS.get_or_init(|| parse_texture_frame_ms(std::env::var("LEONIDA_TEXTURE_FRAME_MS").ok().as_deref()));
+    #[cfg(feature = "diagnostics")]
+    let phase = crate::ab::pick("LEONIDA_TEXTURE_FRAME_MS");
+    #[cfg(not(feature = "diagnostics"))]
+    let phase = None;
+    frame_ms_in_phase(phase, set)
+}
+
+/// The ceiling `LEONIDA_AB` puts in its phases when the variable sets none (the
+/// value the play script sets, #3510).
+const TEXTURE_FRAME_MS_IN_AB: u64 = 8;
+
+/// The frame's ceiling in force, from `LEONIDA_AB`'s phase (`None`: it does not
+/// name `LEONIDA_TEXTURE_FRAME_MS`; off: no ceiling; on: the ceiling set, or
+/// [`TEXTURE_FRAME_MS_IN_AB`] when the variable sets none) and the ceiling the
+/// variable sets.
+fn frame_ms_in_phase(phase: Option<bool>, set: Option<u64>) -> Option<u64> {
+    match phase {
+        None => set,
+        Some(false) => None,
+        Some(true) => Some(set.unwrap_or(TEXTURE_FRAME_MS_IN_AB)),
+    }
 }
 
 /// [`texture_frame_ms`]'s value from the variable's text: a whole number of
@@ -477,7 +502,7 @@ impl Drop for FrameTimeGuard {
 
 #[cfg(test)]
 mod texture_frame_tests {
-    use super::{note_on_time, parse_texture_frame_ms, pass_ask_us, slice_floor_us, FrameTime, TimeSlice};
+    use super::{frame_ms_in_phase, note_on_time, parse_texture_frame_ms, pass_ask_us, slice_floor_us, FrameTime, TimeSlice};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -487,6 +512,19 @@ mod texture_frame_tests {
         assert_eq!(parse_texture_frame_ms(Some("x")), None);
         assert_eq!(parse_texture_frame_ms(Some(" 8 ")), Some(8));
         assert_eq!(parse_texture_frame_ms(Some("5000")), Some(1000));
+    }
+
+    /// With `LEONIDA_AB` naming `LEONIDA_TEXTURE_FRAME_MS`: no ceiling in the
+    /// phases that have it off, the ceiling set (or 8 ms) in the others;
+    /// without it, the ceiling set.
+    #[test]
+    fn the_frame_ceiling_in_an_ab_phase() {
+        assert_eq!(frame_ms_in_phase(None, Some(8)), Some(8));
+        assert_eq!(frame_ms_in_phase(None, None), None);
+        assert_eq!(frame_ms_in_phase(Some(false), Some(8)), None);
+        assert_eq!(frame_ms_in_phase(Some(false), None), None);
+        assert_eq!(frame_ms_in_phase(Some(true), Some(12)), Some(12));
+        assert_eq!(frame_ms_in_phase(Some(true), None), Some(super::TEXTURE_FRAME_MS_IN_AB));
     }
 
     #[test]
@@ -2614,6 +2652,19 @@ pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// Texture passes that found their frame's time (`LEONIDA_TEXTURE_FRAME_MS`)
 /// used up and stopped before their queue's scan and sort.
 pub(crate) static HEAP_TEXTURES_FRAME_SPENT: AtomicU64 = AtomicU64::new(0);
+/// Texture passes that stopped partway through their due slots, by what
+/// stopped them ([`TextureCut`]): the frame's time (`LEONIDA_TEXTURE_FRAME_MS`),
+/// the pass's own time (its span, or an early run's or a
+/// bake's), and the bytes. The slots left stay due for the next pass.
+pub(crate) static HEAP_TEXTURES_CUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// What stopped a texture pass partway ([`HEAP_TEXTURES_CUT`]'s index).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TextureCut {
+    FrameTime = 0,
+    PassTime = 1,
+    Bytes = 2,
+}
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, and the frames the oldest due one has waited.
@@ -4596,8 +4647,9 @@ impl State {
             SPENT.store(0, Ordering::Relaxed);
         }
         // The frame's ceiling on the time of all its passes together
-        // (`LEONIDA_TEXTURE_FRAME_MS`), for the plain passes of the lists
-        // (early runs and bakes keep their own budgets): this pass's slice is
+        // (`LEONIDA_TEXTURE_FRAME_MS`), for the plain passes: the lists' own and
+        // the list ahead of the frame's (early runs and bakes keep their own
+        // budgets): this pass's slice is
         // reserved now, before its queue is prepared, so the preparation
         // counts and passes running at once share it ([`FrameTime`]). The
         // catch-up ceiling follows the backlog the last pass found.
@@ -4770,10 +4822,18 @@ impl State {
         }
         let mut served = true;
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most
-                || began.elapsed() > span
-                || frame_time.as_mut().is_some_and(|t| !t.more())
-            {
+            // (In this order: asking the frame for more time reserves it.)
+            let cut = if SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+                Some(TextureCut::Bytes)
+            } else if began.elapsed() > span {
+                Some(TextureCut::PassTime)
+            } else if frame_time.as_mut().is_some_and(|t| !t.more()) {
+                Some(TextureCut::FrameTime)
+            } else {
+                None
+            };
+            if let Some(cut) = cut {
+                HEAP_TEXTURES_CUT[cut as usize].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
             }
