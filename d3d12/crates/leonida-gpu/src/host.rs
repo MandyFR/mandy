@@ -2912,11 +2912,13 @@ pub(crate) fn dred_any() -> bool {
 
 /// Whether only the faulting address of a removed device is kept
 /// (`LEONIDA_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// it costs next to nothing and can stay on while the title is played. The one
+/// mode a release build keeps: the start scripts ask for it by default, and the
+/// faulting address in a player's log is what a device loss is read from.
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("LEONIDA_D3D12_DRED").is_some_and(|v| v == "faults")
+        std::env::var_os("LEONIDA_D3D12_DRED").is_some_and(|v| v == "faults")
     })
 }
 

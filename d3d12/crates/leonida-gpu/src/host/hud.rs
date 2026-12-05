@@ -230,6 +230,14 @@ pub(super) fn upscaler() -> Option<leonida_menu::hud::Tech> {
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
 
+/// Whether the diagnostic banner is shown: crash tracing that records the
+/// card's breadcrumbs is on (`LEONIDA_D3D12_DRED=1` or `light`, diagnostics
+/// builds), which costs many frames a second. `faults`, the play set's, and
+/// off show nothing.
+pub(super) fn diag_mode() -> bool {
+    super::dred_on() || super::dred_light()
+}
+
 /// The pill of a presenter.
 pub(super) struct Hud {
     painter: Painter,
@@ -241,6 +249,11 @@ pub(super) struct Hud {
     frames: u32,
     since: Instant,
     logged: Instant,
+    /// The diagnostic banner ([`diag_mode`]): its painter, its overlay and
+    /// the picture height it was painted for (0: not yet).
+    banner: Painter,
+    banner_overlay: trainer::Overlay,
+    banner_for: u32,
 }
 
 // SAFETY: as `trainer::Overlay`: free-threaded objects, used under the presenter's lock.
@@ -258,11 +271,23 @@ impl Hud {
             frames: 0,
             since: now,
             logged: now,
+            banner: Painter::new("diagnostic banner painter"),
+            banner_overlay: trainer::Overlay::idle(),
+            banner_for: 0,
         }
     }
 
     /// A frame was presented: F3, and the pill's numbers twice a second.
     pub(super) fn frame(&mut self, height: u32) {
+        // The diagnostic banner, painted once for each picture height (in
+        // the classic look too).
+        if diag_mode() && height > 0 && self.banner_for != height {
+            self.banner_for = height;
+            let lang = leonida_menu::i18n::current();
+            self.banner.submit(Box::new(move |fonts| {
+                hud::layers(hud::paint_diag_banner(lang, height, fonts), hud::scale(height))
+            }));
+        }
         if classic() {
             return;
         }
@@ -307,6 +332,15 @@ impl Hud {
 
     /// Records the pill onto `back` (in the copy-destination state, left in it).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, size: (u32, u32), format: DXGI_FORMAT) {
+        // The diagnostic banner first, whatever F3 shows (not over the
+        // trainer menu).
+        if diag_mode()
+            && leonida_menu::work() & leonida_menu::DRAW == 0
+            && let Some((version, layers)) = self.banner.latest()
+        {
+            let origin = hud::diag_banner_origin(size, layers.width);
+            self.banner_overlay.draw_picture(host, list, back, size, format, version, layers, origin);
+        }
         if classic() || level() != Level::Pill || leonida_menu::work() & leonida_menu::DRAW != 0 {
             return;
         }
