@@ -593,7 +593,9 @@ fn decode_title_meshlet_ib(
 ) -> Option<(u64, u32)> {
     if blas_direct() {
         if let Some(done) = decode_meshlet_from(&mut read_title, ib_va, icount, vertex_count, flip_winding, stage) {
-            DIRECT[1].fetch_add(1, Ordering::Relaxed);
+            if done.is_some() {
+                DIRECT[1].fetch_add(1, Ordering::Relaxed);
+            }
             return done;
         }
         DIRECT[5].fetch_add(1, Ordering::Relaxed);
@@ -603,8 +605,12 @@ fn decode_title_meshlet_ib(
 
 /// The decode with the bytes read by `read` (address, length): `None` if a
 /// part could not be read (nothing is appended to `stage` then), else the
-/// answer [`decode_title_meshlet_ib_mapped`] gives for the same bytes. Only
-/// the packed triangles used and the vertex indices they reach are read.
+/// answer [`decode_title_meshlet_ib_mapped`] gives for the same bytes, with
+/// one difference: only the packed triangles used and the vertex indices they
+/// reach are read, so where the rest of the triangle array is not readable
+/// `_mapped` answers `None` and this decodes. A triangle naming a meshlet that
+/// is not there or an index past `vertex_count` is degenerated (`0,0,0`) in
+/// both.
 fn decode_meshlet_from(
     read: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>,
     ib_va: u64,
@@ -816,7 +822,9 @@ fn decode_title_quant24_vb(
 ) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
     if blas_direct() {
         if let Some(done) = decode_quant24_from(&mut read_title, vb_va, vcount, stride, stage) {
-            DIRECT[0].fetch_add(1, Ordering::Relaxed);
+            if done.is_some() {
+                DIRECT[0].fetch_add(1, Ordering::Relaxed);
+            }
             return done;
         }
         DIRECT[5].fetch_add(1, Ordering::Relaxed);
@@ -826,7 +834,8 @@ fn decode_title_quant24_vb(
 
 /// The quant24 decode with the bytes read by `read` (address, length):
 /// `None` if they could not be read, else the answer
-/// [`decode_title_quant24_vb_mapped`] gives for the same bytes.
+/// [`decode_title_quant24_vb_mapped`] gives for the same bytes (an inner `None`
+/// for a header that is not finite, as there).
 #[allow(clippy::type_complexity)]
 fn decode_quant24_from(
     read: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>,
@@ -5579,6 +5588,44 @@ mod tests {
         let got = decode_quant24_from(&mut reader(&buf[at..at + img.len() - 1], base), base + 0x20, 4, 8, &mut stage);
         assert!(got.is_none());
         assert!(stage.is_empty());
+    }
+
+    #[test]
+    fn a_meshlet_with_only_some_of_its_indices_readable_goes_the_old_way() {
+        let (buf, at) = aligned(&meshlet_image());
+        let base = buf.as_ptr() as u64 + at as u64;
+        // Triangles of meshlet 1 reach vertex indices 6..=11 (base 6, local up to 5): cut the indices before that.
+        let vi_start = 12 + 2 * 16 + 6 * 4;
+        let mut stage = vec![4u8];
+        let got = decode_meshlet_from(&mut reader(&buf[at..at + vi_start + 2 * 8], base), base, 18, 10, false, &mut stage);
+        assert!(got.is_none());
+        assert_eq!(stage, [4]);
+        // With 3 triangles asked, only the first meshlet's indices (0..=4) are reached: that much suffices.
+        let got = decode_meshlet_from(&mut reader(&buf[at..at + vi_start + 2 * 5], base), base, 6, 10, false, &mut stage);
+        assert_eq!(got.map(|g| g.map(|g| g.1)), Some(Some(6)));
+    }
+
+    #[test]
+    fn the_index_scan_reads_icount_indices_of_ibytes() {
+        // `ibytes` is at least 4: a range of 3 indices of 16 bits has 6 bytes, 1 index of 16 bits would have 4.
+        let v16: Vec<u16> = vec![3, 900, 7, 65535];
+        let (a16, ibytes16) = (v16.as_ptr() as u64, 6u64);
+        let v32: Vec<u32> = vec![5, 70000, 9, 100_000];
+        let (a32, ibytes32) = (v32.as_ptr() as u64, 12u64);
+        // Whichever way the switch is read (off in tests unless the variable is set), the answer is the same.
+        assert_eq!(super::scan_max_index(a16, 3, ibytes16, true), Some(900), "the fourth index is not scanned");
+        assert_eq!(super::scan_max_index(a32, 3, ibytes32, false), Some(70000));
+        assert_eq!(super::scan_max_index(0, 3, ibytes16, true), None);
+        assert_eq!(super::max_index_of(&[1, 0, 2, 0, 9, 0], true), 9);
+    }
+
+    #[test]
+    fn a_transform_is_its_48_bytes() {
+        let words: Vec<u8> = (0u8..48).collect();
+        let (buf, at) = aligned(&words);
+        let got = super::transform_bytes(buf.as_ptr() as u64 + at as u64).expect("readable");
+        assert_eq!(&got[..], &words[..]);
+        assert_eq!(super::transform_bytes(0), None);
     }
 
     #[test]
