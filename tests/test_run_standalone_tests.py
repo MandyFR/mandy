@@ -136,16 +136,17 @@ class StandaloneRunnerTest(unittest.TestCase):
                 self.assertEqual(runner.run_tests(["test_a.py", "test_b.py"], 2), 1)
         for path in ("test_a.py", "test_b.py"):
             self.assertIn(f"== {path}\nCould not start test: unavailable", out.getvalue())
-            self.assertIn(f"::error file={path}::{path} failed (exit 1)", out.getvalue())
+            self.assertIn(f"::error file={path}::{path} could not start", out.getvalue())
 
 
-    def test_windows_status_is_printed_in_hex(self):
-        for code, shown in ((0x80070057, "0x80070057"), (-1073741819, "0xC0000005")):
-            with self.subTest(code=code):
-                with mock.patch.object(runner, "run_file", return_value=(code, "")), \
-                        contextlib.redirect_stdout(io.StringIO()) as out:
-                    self.assertEqual(runner.run_tests(["test_a.py"], 1), 1)
-                self.assertIn(f"::error file=test_a.py::test_a.py failed (exit {shown})", out.getvalue())
+    def test_windows_status_is_printed_in_hex_only_on_windows(self):
+        with mock.patch.object(runner.os, "name", "nt"):
+            self.assertEqual(runner.exit_status(0x80070057), "0x80070057")
+            self.assertEqual(runner.exit_status(-1073741819), "0xC0000005")
+            self.assertEqual(runner.exit_status(1), "1")
+        with mock.patch.object(runner.os, "name", "posix"):
+            self.assertEqual(runner.exit_status(-9), "-9")
+            self.assertEqual(runner.exit_status(1), "1")
 
 
 if __name__ == "__main__":
