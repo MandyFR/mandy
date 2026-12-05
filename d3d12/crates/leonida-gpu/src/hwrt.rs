@@ -1902,6 +1902,19 @@ pub(crate) fn report_line(frames: f64) {
         s(13) / 1000,
         s(14) >> 20,
     );
+    // Since the start; gathered walks should equal gathered copies, and the
+    // ranges are what a walk per view would have cost.
+    let [copies, ranges, walks] = freed_walks();
+    tracing::info!(
+        "hardware RT freed views: scatter copies {} ({} ranges in {} walks), alias copies {} ({} ranges in {} walks), outside a copy {} walks",
+        copies[0],
+        ranges[0],
+        walks[0],
+        copies[1],
+        ranges[1],
+        walks[1],
+        walks[2],
+    );
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
     let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
     tracing::info!(
@@ -4540,7 +4553,34 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
-    title_memory_freed_many(&[(at as u64, len as u64)]);
+    title_memory_freed_many(&[(at as u64, len as u64)], FreedBy::Page);
+}
+
+/// Who handed ranges to [`title_memory_freed_many`]: a page-mapping copy
+/// (`crate::watch::title_memory_freed_gathered`) of `XMemMapPhysicalPagesScatter`, one of
+/// `xmem::map_aliases` / `xmem::alias_pages`, or a view unmapped outside any copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FreedBy {
+    Scatter = 0,
+    Aliases = 1,
+    Page = 2,
+}
+
+/// The unmapped views' walks of the tables since the start, by [`FreedBy`]
+/// (`3 * what + by`): 0-2 copies that ended with at least one range (none
+/// for `Page`), 3-5 ranges handed (what a walk per view would have walked),
+/// 6-8 calls of [`title_memory_freed_many`] (a walk of every table each,
+/// with hardware RT on). Relaxed counters, read by [`report_line`].
+static FREED_WALKS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// A page-mapping copy by `by` ended with ranges to hand on (counted in [`FREED_WALKS`]).
+pub(crate) fn note_freed_scope(by: FreedBy) {
+    FREED_WALKS[by as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// [`FREED_WALKS`] as `[copies, ranges, walks]`, each by [`FreedBy`].
+pub(crate) fn freed_walks() -> [[u64; 3]; 3] {
+    std::array::from_fn(|what| std::array::from_fn(|by| FREED_WALKS[3 * what + by].load(Ordering::Relaxed)))
 }
 
 /// Whether a page-mapping copy's unmapped views leave the tables in one walk at the copy's end
@@ -4577,7 +4617,9 @@ fn in_spans(spans: &[(u64, u64)], va: u64) -> bool {
 }
 
 /// [`title_memory_freed`] of many ranges: each table walked once for all.
-pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
+pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)], by: FreedBy) {
+    FREED_WALKS[3 + by as usize].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+    FREED_WALKS[6 + by as usize].fetch_add(1, Ordering::Relaxed);
     if !requested() {
         return;
     }
