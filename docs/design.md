@@ -257,11 +257,12 @@ passing `spirv-val --target-env vulkan1.2`: `ps_ops` 76→33 instructions and 7,
 ### Native D3D12 translator contract
 
 Named compute variants use a prefix of the BLAKE3 hash of the supplied shader bytes. The runtime hashes the byte
-range in the pipeline descriptor. Replay hashes the complete saved `.cdxil` file. Offline translation uses the
-whole standalone `.cdxil`, `.dxbc`, `.dxil` or `.cso` file, including padding. It also accepts a DXBC starting at
+range in the pipeline descriptor. Replay hashes the complete saved `.cdxil` file. Offline translation first checks
+for independent containers in the file. A single standalone `.cdxil`, `.dxbc`, `.dxil` or `.cso` supplies all
+its bytes, including padding. The scanner also accepts a DXBC starting at
 byte zero with only zero padding after it as a standalone shader regardless of filename. An SGD5 record supplies
 its full unpacked payload, including padding. In a mixed file, the scanner skips each framed DEFLATE payload,
-which can hold literal DXBC bytes in a stored block. It also skips the parsed DXBC header, offset table and parts,
+which can hold literal DXBC bytes in a stored block. In both raw and packed files it skips the parsed DXBC header, offset table and parts,
 so a record marker in a `PRIV` part stays shader data. An embedded DXBC supplies its declared length. A separate
 source found in a gap or trailing padding disqualifies a DXBC whose declared extent overlaps that source. If a
 complete SGD5 header lies in a gap, its frame bounds the stream even when an earlier DXBC part offset points into it.

@@ -49,30 +49,14 @@ pub(crate) fn sources<'a>(path: &Path, data: &'a [u8]) -> Vec<Source<'a>> {
                 .iter()
                 .any(|e| ext.eq_ignore_ascii_case(e))
         });
-    if shader_file && Container::parse(data).is_ok() {
-        return vec![Source::Raw { offset: 0, data }];
-    }
-    if !sgd5::is_sgd5(data) {
-        if Container::parse(data).is_ok_and(|c| data[c.data.len()..].iter().all(|&b| b == 0)) {
-            return vec![Source::Raw { offset: 0, data }];
-        }
-        return memchr::memmem::find_iter(data, b"DXBC")
-            .filter_map(|offset| {
-                Some(Source::Raw {
-                    offset,
-                    data: Container::parse(&data[offset..]).ok()?.data,
-                })
-            })
-            .collect();
-    }
-    let mut found = mixed_sources(data);
+    let mut found = scan_sources(data);
     if let [
         Source::Raw {
             offset: 0,
             data: bytes,
         },
     ] = found.as_mut_slice()
-        && data[bytes.len()..].iter().all(|&b| b == 0)
+        && (shader_file || data[bytes.len()..].iter().all(|&b| b == 0))
     {
         *bytes = data;
     }
@@ -81,13 +65,15 @@ pub(crate) fn sources<'a>(path: &Path, data: &'a [u8]) -> Vec<Source<'a>> {
 
 /// Scan only unclaimed bytes. A DXBC's table and parts own their contents, and
 /// an SGD5 frame owns its compressed stream even if decompression later fails.
-fn mixed_sources(data: &[u8]) -> Vec<Source<'_>> {
+fn scan_sources(data: &[u8]) -> Vec<Source<'_>> {
     enum Header<'a> {
         Dxbc(Container<'a>),
         Sgd5(sgd5::Record<'a>),
     }
     let mut raw: Vec<(usize, &[u8])> = Vec::new();
     let mut packed = Vec::new();
+    let has_packed = sgd5::is_sgd5(data);
+    let dxbc_magic = memchr::memmem::Finder::new(b"DXBC");
     // Scan the gaps between the current container's validated ranges in file order.
     let mut occupied = Vec::<std::ops::Range<usize>>::new();
     let mut cursor = 0;
@@ -95,18 +81,24 @@ fn mixed_sources(data: &[u8]) -> Vec<Source<'_>> {
         let range = occupied.pop().unwrap_or(data.len()..data.len());
         let remaining = &data[cursor..];
         let gap = &remaining[..range.start.saturating_sub(cursor)];
-        let header = memchr::memchr2_iter(b'D', sgd5::MARKER[0], gap).find_map(|at| {
-            if gap[at] == b'D' {
-                Container::parse(&gap[at..])
-                    .ok()
-                    .map(|c| (at, Header::Dxbc(c)))
-            } else {
+        let dxbc_at = |at: usize| {
+            Container::parse(&gap[at..])
+                .ok()
+                .map(|c| (at, Header::Dxbc(c)))
+        };
+        let header = if has_packed {
+            memchr::memchr2_iter(b'D', sgd5::MARKER[0], gap).find_map(|at| {
+                if gap[at] == b'D' {
+                    return dxbc_at(at);
+                }
                 let r = sgd5::record_at(remaining, at)?;
                 let header = r.header_range();
                 // The header must fit in the gap. Its stream can disprove a later part offset.
                 (header.end <= gap.len()).then_some((header.start, Header::Sgd5(r)))
-            }
-        });
+            })
+        } else {
+            dxbc_magic.find_iter(gap).find_map(dxbc_at)
+        };
         let Some((at, header)) = header else {
             cursor = cursor.max(range.end);
             continue;
@@ -194,7 +186,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 };
                 found_here += 1;
                 t.containers += 1;
-                let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
+                let dxil = container
+                    .part(FourCC::DXIL)
+                    .or(container.part(FourCC::ACCC));
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
@@ -266,7 +260,12 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
                     let hash = blake3::hash(&bytes).to_hex();
-                    say!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
+                    say!(
+                        "{}{} #{}: {line}",
+                        path.display(),
+                        source.label(),
+                        &hash[..16]
+                    );
                     for l in &listing {
                         say!("{l}");
                     }
@@ -277,7 +276,8 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     }
     say!(
         "containers found       {} (in {} files)",
-        t.containers, t.files_with_shaders
+        t.containers,
+        t.files_with_shaders
     );
     say!("  with DXIL part       {}", t.with_dxil_part);
     say!("  with LLVM bitcode    {}", t.with_bitcode);
@@ -297,7 +297,8 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     if t.with_native > 0 {
         say!(
             "  decoded programs     {} ({} instructions)",
-            t.decoded, t.instructions
+            t.decoded,
+            t.instructions
         );
         for (e, n) in &t.decode_errors {
             say!("  decode failed        {n}: {e}");
@@ -498,6 +499,44 @@ mod tests {
         let found = sources(Path::new("archive.bin"), &file);
         assert!(matches!(&found[0], Source::Packed(r) if r.unpack().is_none()));
         assert_eq!(offsets(&file), (vec![4 + corrupt.len()], vec![10]));
+    }
+
+    #[test]
+    fn raw_archives_do_not_discover_shader_signatures_inside_parts() {
+        let nested = leonida_shader::dxbc::build(&[(FourCC::ACCC, b"inside")]);
+        let first = leonida_shader::dxbc::build(&[(FourCC(*b"PRIV"), &nested)]);
+        let second = leonida_shader::dxbc::build(&[(FourCC::ACCC, b"neighbor")]);
+        for suffix in [&b""[..], b"SGD5"] {
+            let file = [&first[..], &second, suffix].concat();
+            for name in ["archive.bin", "shader.dxbc"] {
+                let parsed = sources(Path::new(name), &file);
+                let bytes: Vec<_> = parsed.iter().map(|s| s.bytes().unwrap()).collect();
+                assert_eq!(
+                    bytes,
+                    [&first[..], &second[..]],
+                    "{name}, suffix {suffix:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_padding_cannot_hide_an_independent_shader() {
+        let first = leonida_shader::dxbc::build(&[(FourCC::ACCC, b"first")]);
+        let second = leonida_shader::dxbc::build(&[(FourCC::ACCC, b"neighbor")]);
+        for suffix in [&b""[..], b"SGD5"] {
+            let mut file = [&first[..], &second, suffix].concat();
+            let extent = (first.len() + second.len()) as u32;
+            file[24..28].copy_from_slice(&extent.to_le_bytes());
+            for name in ["archive.bin", "shader.dxbc"] {
+                let parsed = sources(Path::new(name), &file);
+                assert!(
+                    matches!(parsed.as_slice(), [Source::Raw { offset, data }]
+                    if *offset == first.len() && *data == second),
+                    "{name}, suffix {suffix:?}"
+                );
+            }
+        }
     }
 
     #[test]
