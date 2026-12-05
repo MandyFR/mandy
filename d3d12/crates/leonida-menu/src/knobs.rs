@@ -181,6 +181,39 @@ pub fn game() -> Option<&'static GameHook> {
     GAME.get()
 }
 
+/// What a mod's script can ask of the title beyond the menu's items (`leonida.game`, `leonida.natives`,
+/// `leonida.look`, `leonida.exit`), through the same code on the title's own thread
+/// (`apps/leonida/src/game_actions.rs`, `LEONIDA_GAME_ACTIONS=1`).
+pub struct ScriptHook {
+    /// One of the game actions' commands (`time 12 0`, `pause 1`, `god 1`...), queued for the title's thread.
+    pub command: fn(text: &str) -> Result<(), String>,
+    /// The title's natives by their hashes, each with its argument slots, called in this order on the
+    /// title's next update. The arguments are the asker's: a wrong one can end the title.
+    pub natives: fn(calls: Vec<(u64, Vec<u64>)>) -> Result<(), String>,
+    /// The results of the batches done since the last call, one list a batch: the first four result slots of
+    /// each native, `None` for one the title does not have or that failed.
+    pub results: fn() -> Vec<Vec<Option<[u64; 4]>>>,
+    /// The right stick pushed this far (each axis -1..1) until told otherwise; (0, 0) lets it go.
+    pub look: fn(x: f32, y: f32),
+    /// Ends the run, in so many seconds.
+    pub exit: fn(seconds: f32),
+}
+
+static SCRIPT: OnceLock<ScriptHook> = OnceLock::new();
+
+/// The runtime can do what scripts ask (once; later calls change nothing).
+pub fn provide_script(hook: ScriptHook) {
+    let _ = SCRIPT.set(hook);
+}
+
+/// The script hook, when the runtime provided one.
+pub fn script() -> Option<&'static ScriptHook> {
+    SCRIPT.get()
+}
+
+/// Why a script cannot act in the title.
+pub const NO_SCRIPT: &str = "Not available: the game actions are off (LEONIDA_GAME_ACTIONS=1 turns them on).";
+
 /// Why nothing can be done with the player.
 pub const NO_PLAYER: &str = "Not available: this run has no way to find the player in the title's memory.";
 

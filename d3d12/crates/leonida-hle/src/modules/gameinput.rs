@@ -677,6 +677,23 @@ impl Hub {
     }
 }
 
+/// Leonida: the right stick a script pushes (`leonida.look` of the Lua mods), as two `f32` bit patterns.
+static SCRIPTED_LOOK: [std::sync::atomic::AtomicU32; 2] =
+    [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+
+/// Leonida: pushes the right stick from a script, each axis -1..1 (0, 0 lets it go). Unlike a key, it can be
+/// pushed part of the way, so the view turns slowly and without steps.
+pub fn set_scripted_look(x: f32, y: f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SCRIPTED_LOOK[0].store(x.to_bits(), Relaxed);
+    SCRIPTED_LOOK[1].store(y.to_bits(), Relaxed);
+}
+
+fn scripted_look() -> (f32, f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (f32::from_bits(SCRIPTED_LOOK[0].load(Relaxed)), f32::from_bits(SCRIPTED_LOOK[1].load(Relaxed)))
+}
+
 impl State {
     fn poll(
         &mut self,
@@ -689,7 +706,13 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         // Leonida: mouse look turns the camera through the right stick of the pad the title plays with.
-        let look = PadState { right_x: look.0, right_y: look.1, ..Default::default() };
+        // Leonida: a script's own push on the right stick (`set_scripted_look`) goes the same way, added to it.
+        let scripted = scripted_look();
+        let look = PadState {
+            right_x: (look.0 + scripted.0).clamp(-1.0, 1.0),
+            right_y: (look.1 + scripted.1).clamp(-1.0, 1.0),
+            ..Default::default()
+        };
         let mut pads = pads;
         let pad_keys = keys;
         let keys: Vec<KeyState> = pad_keys

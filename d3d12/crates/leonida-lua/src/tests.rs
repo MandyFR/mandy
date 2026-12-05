@@ -1670,3 +1670,49 @@ fn a_blocked_file_is_not_written_by_its_short_name() {
         "orig"
     );
 }
+
+#[test]
+fn slots_for_natives_are_made_and_read_and_nothing_is_asked_without_the_game_actions() {
+    let code = r#"
+        local a, b = leonida.vector_slots(1.5, -2, 0.25)
+        leonida.log(leonida.f32_bits(1.0), leonida.bits_f32(a), leonida.bits_f32(a, true), leonida.bits_f32(b))
+        leonida.log(leonida.natives({ { 0x6471F11FF69D8A77 } }), #leonida.native_results())
+        leonida.log(leonida.game("god 1"), leonida.look(0.5, 0), leonida.exit())
+    "#;
+    let (_d, fake, rt) = rig(&[("a", code)]);
+    let logs = fake.of("a");
+    assert_eq!(logs[0], "1065353216 1.5 -2.0 0.25");
+    assert_eq!(logs[1], "nil 0");
+    assert!(
+        logs[2].starts_with("nil nil nil Not available"),
+        "{}",
+        logs[2]
+    );
+    assert_eq!(status(&rt, "a"), Status::Running);
+}
+
+#[test]
+fn the_benchmark_mod_ships_disabled_loads_and_waits_for_the_world() {
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mods/leonida_benchmark");
+    let manifest = std::fs::read_to_string(source.join("mod.json")).unwrap();
+    assert!(
+        !crate::manifest::parse("leonida_benchmark", &manifest)
+            .unwrap()
+            .enabled
+    );
+    let code = include_str!("../../../../mods/leonida_benchmark/main.lua");
+    let (_d, fake, mut rt) = rig(&[("leonida_benchmark", code)]);
+    for frame in 1..=5 {
+        pass(&mut rt, frame);
+    }
+    // No route in the test's folder: it says so and does nothing more.
+    assert!(
+        fake.of("leonida_benchmark")
+            .iter()
+            .any(|l| l.contains("no route")),
+        "{:?}",
+        fake.logs()
+    );
+    assert_eq!(status(&rt, "leonida_benchmark"), Status::Running);
+}
