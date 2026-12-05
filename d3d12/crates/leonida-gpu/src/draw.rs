@@ -285,7 +285,7 @@ fn texture_frame_ms() -> Option<u64> {
 }
 
 /// The ceiling `LEONIDA_AB` puts in its phases when the variable sets none (the
-/// value the play script sets, #3510).
+/// 8 ms of Darner's launcher, above).
 const TEXTURE_FRAME_MS_IN_AB: u64 = 8;
 
 /// The frame's ceiling in force, from `LEONIDA_AB`'s phase (`None`: it does not
@@ -2652,18 +2652,38 @@ pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// Texture passes that found their frame's time (`LEONIDA_TEXTURE_FRAME_MS`)
 /// used up and stopped before their queue's scan and sort.
 pub(crate) static HEAP_TEXTURES_FRAME_SPENT: AtomicU64 = AtomicU64::new(0);
-/// Texture passes that stopped partway through their due slots, by what
-/// stopped them ([`TextureCut`]): the frame's time (`LEONIDA_TEXTURE_FRAME_MS`),
-/// the pass's own time (its span, or an early run's or a
-/// bake's), and the bytes. The slots left stay due for the next pass.
+/// Plain texture passes (not early runs or bakes, which keep budgets of their
+/// own) that stopped with due slots left, after their scan and sort (at the
+/// first slot or partway), by time or bytes ([`TextureCut`]): the frame's time
+/// (`LEONIDA_TEXTURE_FRAME_MS` spent, or the frame ended while the pass ran),
+/// the pass's own span (three times it in a backlog), and the frame's bytes
+/// (the stage's bytes or the staging budget, as `per_frame` below). Passes
+/// stopped for memory are not counted here. The slots left stay due for the
+/// next pass.
 pub(crate) static HEAP_TEXTURES_CUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// What stopped a texture pass partway ([`HEAP_TEXTURES_CUT`]'s index).
+/// What stopped a texture pass ([`HEAP_TEXTURES_CUT`]'s index).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TextureCut {
+pub(crate) enum TextureCut {
     FrameTime = 0,
     PassTime = 1,
     Bytes = 2,
+}
+/// The A/B counters' names for [`texture_cut_totals`].
+#[cfg(feature = "diagnostics")]
+pub(crate) const TEXTURE_CUT_NAMES: [&str; 4] =
+    ["texture_passes_skipped", "texture_cut_frame", "texture_cut_pass", "texture_cut_bytes"];
+/// [`HEAP_TEXTURES_FRAME_SPENT`] and [`HEAP_TEXTURES_CUT`] since the start, so
+/// `LEONIDA_AB` gives each phase its passes skipped and cut short.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn texture_cut_totals() -> [u64; 4] {
+    let cut = |c: TextureCut| HEAP_TEXTURES_CUT[c as usize].load(Ordering::Relaxed);
+    [
+        HEAP_TEXTURES_FRAME_SPENT.load(Ordering::Relaxed),
+        cut(TextureCut::FrameTime),
+        cut(TextureCut::PassTime),
+        cut(TextureCut::Bytes),
+    ]
 }
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
@@ -4796,6 +4816,7 @@ impl State {
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
+        let plain = PASS_BUDGET.get().is_none();
         let (span, bytes_at_most) = match PASS_BUDGET.get() {
             Some((ms, bytes, _)) => {
                 (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
@@ -4833,7 +4854,9 @@ impl State {
                 None
             };
             if let Some(cut) = cut {
-                HEAP_TEXTURES_CUT[cut as usize].fetch_add(1, Ordering::Relaxed);
+                if plain {
+                    HEAP_TEXTURES_CUT[cut as usize].fetch_add(1, Ordering::Relaxed);
+                }
                 served = false;
                 break;
             }
