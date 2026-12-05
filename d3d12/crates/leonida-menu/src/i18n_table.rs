@@ -205,6 +205,7 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("CPU game · PC", ["CPU jeu · PC", "CPU juego · PC", "CPU jogo · PC", "CPU Spiel · PC"]),
     ("Shaders", ["Shaders", "Shaders", "Shaders", "Shader"]),
     ("ready", ["prêts", "listos", "prontos", "bereit"]),
+    ("{made} / {of} precompiled", ["{made} / {of} précompilés", "{made} / {of} precompilados", "{made} / {of} pré-compilados", "{made} / {of} vorkompiliert"]),
     ("{n} compiling", ["{n} en compilation", "{n} compilando", "{n} a compilar", "{n} werden kompiliert"]),
     ("{n} threads", ["{n} threads", "{n} hilos", "{n} threads", "{n} Threads"]),
 ];

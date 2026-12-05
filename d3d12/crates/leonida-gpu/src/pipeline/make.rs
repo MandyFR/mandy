@@ -83,6 +83,8 @@ pub(crate) struct Pending {
     /// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs (`warmed`, `RELEASED`): made ahead of any ask
     /// and let go ([`Pending::lets_go`]); its blob is in the library, a first draw makes it again from there.
     warmed: AtomicBool,
+    /// Started by the precompilation of the whole book ([`precompile`]); counted once when it is made.
+    bulk: AtomicBool,
     /// Made on a thread that needs the host pipeline now ([`now`]): never let go.
     needed: AtomicBool,
 }
@@ -253,6 +255,7 @@ impl Pending {
             maker: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
+            bulk: AtomicBool::new(false),
             needed: AtomicBool::new(false),
             shaders,
             graphics,
@@ -284,6 +287,9 @@ impl Pending {
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
+        if self.bulk.swap(false, Ordering::Relaxed) {
+            PRECOMPILED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Whether a graphics pipeline just made, with its blob in the library, is let go instead of kept
@@ -755,14 +761,15 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// `LEONIDA_PIPELINE_LET_GO_WARMED=1` (off by default): a graphics pipeline a worker made ahead of any draw (not on
 /// the early list, not a sibling) is let go once it is in the pipeline library, and one a draw asks for later is
 /// made again from the library (a load, milliseconds), instead of every such pipeline staying in memory for the
-/// run (CNF-Larp measured 95,000 kept at 11.7 GB, make.rs:14-24). Compute pipelines are kept.
+/// run. `LEONIDA_PRECOMPILE_ALL=1` turns it on too: the whole book of 84,000 pipelines kept would not fit a
+/// player's memory (CNF-Larp measured 95,000 kept at 11.7 GB, make.rs:14-24). Compute pipelines are kept.
 ///
 /// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:116-175 (`warmed`, `RELEASED`), GPL-3.0-or-later.
 /// Not ported: `blobs::unless_on_disk` (blobs.rs:314), which skips creating a pipeline whose blob file exists. The
 /// library has no test of presence but its load, which is the creation (under a millisecond from the library,
 /// `library::COMPILE_MS`), so there is nothing cheaper to skip.
 fn let_go_warmed() -> bool {
-    crate::asked!("LEONIDA_PIPELINE_LET_GO_WARMED")
+    crate::asked!("LEONIDA_PIPELINE_LET_GO_WARMED") || precompile_all()
 }
 
 /// Graphics pipelines let go after they were made, and graphics pipelines kept (the switch on), since the start.
@@ -784,13 +791,155 @@ fn private_mb() -> u64 {
     (c.PagefileUsage as u64) >> 20
 }
 
+/// `LEONIDA_PRECOMPILE_ALL=1` (off by default): at the title's first pipeline every pipeline of the book of known
+/// pipelines (`LEONIDA_PIPELINE_BOOK`, [`super::known`]) is made by the workers, not only those an earlier run drew
+/// with, and the title is held at its menu (it gets pads at rest and no keys, `leonida_gpu::PIPELINES_HOLD_INPUT`)
+/// until they are made or `LEONIDA_PRECOMPILE_ALL_MAX_S` (600) has passed. The title's own threads are not
+/// blocked, so its watchdog is fed by its own frames. Where the book is empty (a first run) nothing is held.
+/// `LEONIDA_PIPELINE_LET_GO_WARMED` is implied, and the library is written while the title is held whatever its
+/// size. The world's first frames then find nearly all the pipelines made (Mandy noted 1,200 new ones at the first
+/// world frame, top of this file).
+///
+/// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:835-1015 (`listed`, `holding_input`, `progress`) and
+/// pipeline/created.rs, GPL-3.0-or-later; the book, the workers and the guard against the driver's compiler
+/// crashing are ours.
+fn precompile_all() -> bool {
+    crate::asked!("LEONIDA_PRECOMPILE_ALL")
+}
+
+/// How long the title may be held at its menu, in seconds (`LEONIDA_PRECOMPILE_ALL_MAX_S`, 600; 5 to 3,600).
+fn precompile_most() -> Duration {
+    let asked = std::env::var("LEONIDA_PRECOMPILE_ALL_MAX_S").ok();
+    Duration::from_secs(most_seconds(asked.as_deref()))
+}
+
+fn most_seconds(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(600).clamp(5, 3600)
+}
+
+/// The book's pipelines to make, those started by the precompilation, and those of them made.
+static PRECOMPILE_OF: AtomicU64 = AtomicU64::new(0);
+static PRECOMPILED: AtomicU64 = AtomicU64::new(0);
+/// The precompilation is under way (and the title held, until it ends).
+static PRECOMPILING: AtomicBool = AtomicBool::new(false);
+
+/// Made of the book's pipelines so far and how many there are, while the precompilation runs.
+pub(crate) fn precompile_progress() -> Option<(u64, u64)> {
+    PRECOMPILING
+        .load(Ordering::Relaxed)
+        .then(|| (PRECOMPILED.load(Ordering::Relaxed).min(PRECOMPILE_OF.load(Ordering::Relaxed)), PRECOMPILE_OF.load(Ordering::Relaxed)))
+}
+
+/// Whether the library may be written while the title runs whatever its size: during the hold.
+pub(crate) fn precompiling() -> bool {
+    PRECOMPILING.load(Ordering::Relaxed)
+}
+
+/// Pipelines described from the book and started in one batch.
+const PRECOMPILE_BATCH: usize = 4096;
+
+/// Queued and not made, above which the precompilation waits before it starts the next batch.
+const PRECOMPILE_QUEUE: u64 = 1024;
+
+/// Starts the batch `keys` of the book: each pipeline the early list holds as the prefetch does (the title finds it
+/// made), the others as pipelines of their own that nothing else holds, let go once made.
+fn precompile_batch(dir: &std::path::Path, keys: &[String]) {
+    let wanted: std::collections::HashSet<String> = keys.iter().cloned().collect();
+    for (shaders, graphics) in super::known::recipes(dir, &wanted) {
+        let p = Pending::new(shaders, graphics);
+        let (p, new) = if super::library::listed(&p.key) {
+            adopt_from(p, false)
+        } else {
+            (Arc::new(p), true)
+        };
+        if !new || p.left_out.is_some() || p.shaders.is_empty() {
+            continue;
+        }
+        p.bulk.store(true, Ordering::Relaxed);
+        start(&p, EARLY);
+    }
+}
+
+/// The precompilation of the whole book, on a thread of its own (spawned by [`prefetch`]).
+fn precompile(dir: &std::path::Path) {
+    let began = Instant::now();
+    let keys = super::known::keys(dir);
+    let most = precompile_most();
+    PRECOMPILE_OF.store(keys.len() as u64, Ordering::Relaxed);
+    if keys.is_empty() {
+        crate::PIPELINES_HOLD_INPUT.store(false, Ordering::Relaxed);
+        PRECOMPILING.store(false, Ordering::Relaxed);
+        tracing::info!("precompilation of the book (LEONIDA_PRECOMPILE_ALL=1): no pipeline known yet, the title is not held");
+        return;
+    }
+    tracing::info!(pipelines = keys.len(), most_s = most.as_secs(), "precompilation of the book: the title is held at its menu");
+    let mut stopped = false;
+    for batch in keys.chunks(PRECOMPILE_BATCH) {
+        precompile_batch(dir, batch);
+        // (Bounded memory: the next batch is read once the workers are near the end of this one.)
+        while WAITING.load(Ordering::Relaxed) > PRECOMPILE_QUEUE {
+            if began.elapsed() >= most {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if began.elapsed() >= most {
+            stopped = true;
+            break;
+        }
+    }
+    // Started all it will: the hold ends when the queue is empty for 3 s, or at the bound.
+    let mut empty_since: Option<Instant> = None;
+    let mut said = Instant::now();
+    loop {
+        let waiting = WAITING.load(Ordering::Relaxed);
+        if waiting == 0 {
+            let since = *empty_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(3) {
+                break;
+            }
+        } else {
+            empty_since = None;
+        }
+        if began.elapsed() >= most {
+            stopped = true;
+            break;
+        }
+        if said.elapsed() >= Duration::from_secs(10) {
+            said = Instant::now();
+            tracing::info!(
+                made = PRECOMPILED.load(Ordering::Relaxed),
+                of = keys.len(),
+                waiting,
+                "precompilation of the book under way"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The title gets its input before the library is written: the write takes seconds.
+    crate::PIPELINES_HOLD_INPUT.store(false, Ordering::Relaxed);
+    let (let_go, kept, private_mb) = kept_counts();
+    tracing::info!(
+        made = PRECOMPILED.load(Ordering::Relaxed),
+        of = keys.len(),
+        ms = began.elapsed().as_millis() as u64,
+        stopped_at_bound = stopped,
+        let_go,
+        kept_graphics = kept,
+        private_mb,
+        "precompilation of the book ended: the title gets its input (LEONIDA_PRECOMPILE_ALL=1)"
+    );
+    super::library::save(true);
+    PRECOMPILING.store(false, Ordering::Relaxed);
+}
+
 /// `LEONIDA_PIPELINE_PREFETCH=1` (off by default): at the title's first
 /// pipeline the early list's pipelines are described from the book of known
 /// pipelines (`LEONIDA_PIPELINE_BOOK`, [`super::known::recipes`]) and started,
 /// instead of only when the title creates them. Without it they start at the
 /// title's creations, as before.
 fn prefetch_on() -> bool {
-    crate::asked!("LEONIDA_PIPELINE_PREFETCH")
+    crate::asked!("LEONIDA_PIPELINE_PREFETCH") || precompile_all()
 }
 
 /// The early list's pipelines made ready from the book before the title
@@ -1057,6 +1206,11 @@ fn prefetch() {
     }
     ONCE.call_once(|| {
         let Some(dir) = super::library::folder() else { return };
+        // Held from here, before the title reaches its menu: a book to make (the file is not empty).
+        if precompile_all() && std::fs::metadata(dir.join("known-pipelines.bin")).is_ok_and(|m| m.len() > 0) {
+            crate::PIPELINES_HOLD_INPUT.store(true, Ordering::Relaxed);
+            PRECOMPILING.store(true, Ordering::Relaxed);
+        }
         let _ = std::thread::Builder::new().name("leonida-pipeline-prefetch".into()).spawn(move || {
             let began = Instant::now();
             let wanted = super::library::early_keys();
@@ -1076,6 +1230,9 @@ fn prefetch() {
             }
             PREFETCH_STARTED.fetch_add(started, Ordering::Relaxed);
             prefetch_done(&PREFETCHED);
+            if precompile_all() {
+                precompile(&dir);
+            }
             tracing::info!(
                 wanted = wanted.len(),
                 described,
@@ -2882,6 +3039,15 @@ mod tests {
         p.used.store(true, Ordering::Relaxed);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         assert!(!p.lets_go(), "once asked for, it stays");
+    }
+
+    #[test]
+    fn the_hold_is_bounded() {
+        assert_eq!(most_seconds(None), 600);
+        assert_eq!(most_seconds(Some("90")), 90);
+        assert_eq!(most_seconds(Some("1")), 5);
+        assert_eq!(most_seconds(Some("999999")), 3600);
+        assert_eq!(most_seconds(Some("x")), 600);
     }
 
     /// A caller that finds the pipeline building waits until the build ends;

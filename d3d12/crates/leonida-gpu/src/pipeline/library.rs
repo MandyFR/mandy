@@ -739,7 +739,9 @@ pub(crate) fn save(now: bool) {
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        // (While the book is made at the menu the whole library is written, but not every 20 s.)
+        let every = if super::make::precompiling() { SAVE_EVERY * 6 } else { SAVE_EVERY };
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -767,7 +769,7 @@ pub(crate) fn save(now: bool) {
         let size = if added == 0 { 0 } else { unsafe { library.library.GetSerializedSize() } };
         if added == 0 {
             0
-        } else if !now && size as u64 > in_play_most() {
+        } else if !now && size as u64 > in_play_most() && !super::make::precompiling() {
             // Leonida: not while the title runs. The whole library is written each time, and a pipeline made
             // while playing (a place first seen) asked for that every 20 s: with 1.2 GB of it, a frame of 8.9 s
             // as it was written, and the game ended 8 s later at the next one (run rs2-r1440, 2026-11-28). What
