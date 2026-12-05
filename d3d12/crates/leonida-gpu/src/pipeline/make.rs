@@ -581,7 +581,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         let frame = crate::frame::current();
-        if let Some(left) = compute_left(frame).filter(|_| p.graphics.is_none() && compute_waits()) {
+        // (The switch and the kind first: `compute_left` takes a global lock.)
+        if let Some(left) = (p.graphics.is_none() && compute_waits()).then(|| compute_left(frame)).flatten() {
             wait_for_compute(p, frame, left);
         } else {
             wait(p, frame);
@@ -591,10 +592,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 /// `LEONIDA_PIPELINE_COMPUTE_WAIT=1` (off by default): a dispatch waits for
-/// its compute pipeline until it is made, whatever the frame's budget
-/// ([`wait_budget`]), up to `LEONIDA_PIPELINE_COMPUTE_WAIT_MS` (3000) of
-/// waiting in a frame; after that the ordinary budget applies. A draw still
-/// waits within the budget and is dropped while its pipeline is not there.
+/// the worker making its compute pipeline, whatever the frame's budget
+/// ([`wait_budget`]), but for at most what is left of
+/// `LEONIDA_PIPELINE_COMPUTE_WAIT_MS` (3000) of waiting in that frame; it
+/// never builds the pipeline on its own thread. Past that bound the dispatch
+/// is dropped, as without the switch, and the workers go on making the
+/// pipeline. A draw still waits within the ordinary budget and is dropped
+/// while its pipeline is not there.
 ///
 /// A dropped draw is drawn again in the next frame. A dropped dispatch may
 /// not be: the title runs some compute passes once, when a scene changes
@@ -602,9 +606,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// the scene lasts. A compute program met for the first time took 4.4 s to
 /// make on a 16 GB machine; its one dispatch was dropped after the half
 /// second of budget, and the windows of the room before stayed blended over
-/// the whole picture for minutes (Darner run 195). A wait of seconds once (the
-/// pipeline library has it on the next run) against a picture wrong until
-/// the scene ends. The cap keeps a first start from making dozens of them
+/// the whole picture for minutes (Darner run 195). A pipeline that takes
+/// longer than the bound (4.4 s against 3 s) is still dropped: raise
+/// `LEONIDA_PIPELINE_COMPUTE_WAIT_MS` above the longest one, and switch
+/// `LEONIDA_PIPELINE_BOOST` on with it, so that the worker is not starved
+/// meanwhile. The cap keeps a first start from waiting for dozens of them
 /// one after the other in a frame: the title's own watchdog ends the game
 /// when its frames stop for 30 s.
 fn compute_waits() -> bool {
