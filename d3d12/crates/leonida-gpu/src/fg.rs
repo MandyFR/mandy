@@ -1700,11 +1700,31 @@ pub(crate) fn active() -> bool {
 // from trustno1-coder/VIctory-NVIDIA (GPL-3.0-or-later): its `streamline.rs` `INTERFACE_COMPOSITE`,
 // `before_target_draw`, `hudless_texture`, `hudless_submitted`, `hudless_for` and the bookkeeping
 // `HUD_PENDING` / `HUD_SUBMITTED`; its `draw.rs` `before_shown_target`.
+//
+// On Series S the title presents two planes, the scene and the interface over it, which `crate::host` composes
+// into the back buffer, and there is no interface composite to copy in front of: with
+// `LEONIDA_FG_HUDLESS_PLANES=1` ([`hudless_planes_wanted`], off by default) the composer draws the scene alone
+// into a texture of ours of the back buffer's size and format (`crate::compose::Composer::record_scene_only`),
+// handed over with [`planes_hudless`] and tagged at [`present_start`] as the picture without the interface.
+// Ported from Darner (TrustNo1/Darner, GPL-3.0-or-later) `streamline.rs` `present_begins` (two planes: the scene
+// tagged as `BUFFER_HUDLESS_COLOR`).
 
 /// `LEONIDA_FG_HUDLESS` (on; `0` off): the picture without the interface is copied and tagged.
 fn hudless_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_HUDLESS").as_deref()))
+}
+
+/// `LEONIDA_FG_HUDLESS_PLANES=1` (off by default): on Series S, where two planes are composed, the scene alone
+/// is drawn and tagged as the picture without the interface ([`hudless_planes_wanted`]).
+fn hudless_planes_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_set(std::env::var_os("LEONIDA_FG_HUDLESS_PLANES").as_deref()))
+}
+
+/// A switch that is off unless it says `1`.
+fn switch_set(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).is_some_and(|s| s.trim() == "1")
 }
 
 /// A switch that is on unless it says `0`.
@@ -1720,6 +1740,35 @@ static HUDLESS_ON: AtomicBool = AtomicBool::new(false);
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
     HUDLESS_ON.load(Ordering::Relaxed)
+}
+
+/// Whether the composer draws the scene alone for this present (`crate::host`, two planes composed): frames are
+/// generated, [`hudless_switch`] is on (as last present said, [`hudless_wanted`]) and `LEONIDA_FG_HUDLESS_PLANES=1`.
+#[inline]
+pub(crate) fn hudless_planes_wanted() -> bool {
+    hudless_wanted() && hudless_planes_switch()
+}
+
+/// The scene alone drawn for the present about to be made ([`planes_hudless`]), taken by it ([`hudless_at_present`]).
+static PLANES_HUDLESS: Mutex<Option<Held>> = Mutex::new(None);
+
+/// From `crate::host` before each [`present_start`]: the texture the scene alone was drawn into for this present
+/// and its size (the back buffer's), or `None` (one plane, bars, the switch off). Set at every present, so none is
+/// left standing for a later one.
+pub(crate) fn planes_hudless(drawn: Option<(ID3D12Resource, [u32; 2])>) {
+    if let Some((texture, size)) = &drawn {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            // SAFETY: a live texture.
+            let format = unsafe { texture.GetDesc() }.Format.0;
+            tracing::info!(
+                ?size,
+                format,
+                "frame generation: two planes, the scene alone is drawn for the picture without the interface (LEONIDA_FG_HUDLESS_PLANES=1; first time)"
+            );
+        }
+    }
+    *lock(&PLANES_HUDLESS) = drawn.map(|(texture, size)| Held { texture, size });
 }
 
 /// The title's interface composite where the interface is no plane of the present (Series X): one
@@ -2048,8 +2097,10 @@ pub(crate) fn hudless_submitted(id: u64) {
 
 /// At each present, from [`present_start`] with `generating` (frames are generated now): whether draws
 /// are looked at from now on, the texture presented noted (`presented`: the one plane, `None` when two
-/// are composed), and the copy that belongs to this present, if any.
+/// are composed), and the copy that belongs to this present, if any: with two planes, the scene alone drawn for it
+/// ([`planes_hudless`]).
 fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> Option<Held> {
+    let planes = lock(&PLANES_HUDLESS).take();
     let on = generating && hudless_switch();
     let was = HUDLESS_ON.swap(on, Ordering::Relaxed);
     if on && !was {
@@ -2068,7 +2119,8 @@ fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> O
         }
         return None;
     }
-    let texture = presented?.as_raw() as usize;
+    let Some(presented) = presented else { return planes };
+    let texture = presented.as_raw() as usize;
     PRESENTED_TEXTURES.note(texture);
     match lock(&COPIES).presented(texture) {
         Taken::Copy(held) => Some(held),
@@ -2104,7 +2156,7 @@ fn log_hudless(index: u32) {
 
 #[cfg(test)]
 mod hudless_tests {
-    use super::{HudCopies, INTERFACE_COMPOSITE, PresentedTextures, Taken, is_interface_composite, slot, switch_on};
+    use super::{HudCopies, INTERFACE_COMPOSITE, PresentedTextures, Taken, is_interface_composite, slot, switch_on, switch_set};
     use std::ffi::OsStr;
 
     #[test]
@@ -2127,6 +2179,16 @@ mod hudless_tests {
         assert!(switch_on(Some(OsStr::new(""))));
         assert!(!switch_on(Some(OsStr::new("0"))));
         assert!(!switch_on(Some(OsStr::new(" 0 "))));
+    }
+
+    #[test]
+    fn hudless_planes_switch_is_off_unless_one() {
+        assert!(!switch_set(None));
+        assert!(!switch_set(Some(OsStr::new(""))));
+        assert!(!switch_set(Some(OsStr::new("0"))));
+        assert!(!switch_set(Some(OsStr::new("yes"))));
+        assert!(switch_set(Some(OsStr::new("1"))));
+        assert!(switch_set(Some(OsStr::new(" 1 "))));
     }
 
     #[test]
