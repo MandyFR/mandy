@@ -983,6 +983,9 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $precompileUsedOnly = if ($PSBoundParameters.ContainsKey('PrecompileAll')) { -not $PrecompileAll } else { $PrecompileUsed }
+# Leonida: LEONIDA_WARM_AUTO_USED=1 (off by default) makes the precompile warm only the pipelines earlier runs drew with once
+# the list is long enough; -PrecompileAll given by hand keeps every known pipeline for this start.
+if ($PSBoundParameters.ContainsKey('PrecompileAll') -and $PrecompileAll) { $env:LEONIDA_WARM_AUTO_USED = '0' }
 # A value in single quotes for the restart's command line. PowerShell also takes the typographic quotes (U+2018,
 # U+2019, U+201A, U+201B) for one, so each is doubled, not only the ASCII one: a folder named with one ended the string.
 function ConvertTo-Quoted([string]$text) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'" }
