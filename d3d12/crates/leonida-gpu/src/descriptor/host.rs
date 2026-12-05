@@ -5903,6 +5903,31 @@ fn fits(
     mut format: Option<&mut DXGI_FORMAT>,
     unordered: bool,
 ) -> bool {
+    if !fits_format(texture, castable_r9g9b9e5, format.as_deref_mut(), unordered) {
+        return false;
+    }
+    if !unordered {
+        return true;
+    }
+    // The format the view ends up in (the texture's own when it has none): the host must be
+    // able to store to it typed ([`stores`]).
+    let own = || {
+        // SAFETY: a live resource.
+        unsafe { texture.GetDesc() }.Format.0 as u32
+    };
+    let view = match format.as_deref() {
+        Some(f) if f.0 != 0 => f.0 as u32,
+        _ => own(),
+    };
+    stores(view, true)
+}
+
+fn fits_format(
+    texture: &ID3D12Resource,
+    castable_r9g9b9e5: bool,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -5959,6 +5984,145 @@ fn fits(
         *format = d.Format;
     }
     true
+}
+
+/// Whether a texture view is checked against the mips and slices its host texture has
+/// ([`in_texture`]). On by default: the view of a mip the host texture lacks reads memory
+/// that is not the texture's and stops the card. `LEONIDA_VIEW_RANGE_CHECK=0` makes every
+/// such view as before.
+fn view_range_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_VIEW_RANGE_CHECK").is_none_or(|v| v != "0"))
+}
+
+/// Whether the mips and slices a view names are ones `texture` has. `words` is the view's
+/// description in the host's layout, `at` the dword its union starts on (4 for a shader
+/// view, 2 for an unordered access view), `unordered` which of the two it is. The console
+/// takes a view of a mip its texture does not have; the host makes a view of memory that
+/// is not the texture's, and a shader that reads or writes through it stops the card (an
+/// MMU fault and a submission that never ends).
+///
+/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/descriptor/host.rs
+fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+    if !view_range_check() {
+        return true;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let ok = view_in_range(
+        u32::from(d.MipLevels),
+        u32::from(d.DepthOrArraySize),
+        words,
+        at,
+        unordered,
+    );
+    if !ok {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::warn!(
+                unordered,
+                view = ?words,
+                width = d.Width,
+                height = d.Height,
+                depth_or_array = d.DepthOrArraySize,
+                mips = d.MipLevels,
+                format = d.Format.0,
+                "texture view: of a mip or slice its host texture does not have, left null"
+            );
+        }
+    }
+    ok
+}
+
+/// [`in_texture`] on the numbers: a texture of `mips` levels and `depth` slices (or depth).
+fn view_in_range(mips: u32, depth: u32, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+    let mips = mips.max(1);
+    let depth = depth.max(1);
+    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
+    let dimension = words[1];
+    if unordered {
+        let mip = words[at];
+        match dimension {
+            // Texture1D, Texture2D.
+            2 | 4 => mip < mips,
+            // Their arrays.
+            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
+            // Texture3D: slices of the mip.
+            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
+            _ => true,
+        }
+    } else {
+        match dimension {
+            // Texture1D, Texture2D, Texture3D, a cube.
+            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
+            // Texture1D and Texture2D arrays.
+            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            _ => true,
+        }
+    }
+}
+
+/// A view's description as dwords.
+fn view_words<T>(desc: &T) -> [u32; 10] {
+    let mut words = [0u32; 10];
+    let n = std::mem::size_of::<T>().min(40);
+    // SAFETY: plain data of at most 40 bytes copied into ten dwords.
+    unsafe { std::ptr::copy_nonoverlapping(std::ptr::from_ref(desc).cast::<u8>(), words.as_mut_ptr().cast::<u8>(), n) };
+    words
+}
+
+/// Whether a typed unordered view is checked against the host's support for its format
+/// ([`stores`]). On by default: NVIDIA answers B5G5R5A1_UNORM with `DXGI_ERROR_INVALID_CALL`
+/// and then removes the device. `LEONIDA_TYPED_STORE_CHECK=0` makes every such view as before.
+fn typed_store_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_TYPED_STORE_CHECK").is_none_or(|v| v != "0"))
+}
+
+/// Whether the host supports typed unordered access views in `format`; answered once per
+/// format (0 not asked, 1 yes, 2 no), with no lock: list threads ask it per view.
+fn typed_store(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    const ASKED: usize = 192;
+    static KNOWN: [AtomicU8; ASKED] = [const { AtomicU8::new(0) }; ASKED];
+    let known = KNOWN.get(format as usize);
+    match known.map(|k| k.load(Ordering::Relaxed)) {
+        Some(1) => return true,
+        Some(2) => return false,
+        _ => {}
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    let Some(host) = host() else { return true };
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    let ok = asked.is_ok() && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+    if let Some(known) = known {
+        known.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Whether an unordered view in `format` can be made (any other view can): a host without
+/// typed stores to that format removes the device for one. Such a view is null instead: its
+/// writes are dropped. (A format the console lets a shader store untyped, unknown, is let
+/// through: the host takes it without a type.)
+///
+/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/descriptor/host.rs
+fn stores(format: u32, unordered: bool) -> bool {
+    if !unordered || format == 0 || !typed_store_check() || typed_store(format) {
+        return true;
+    }
+    once!(format, "unordered texture view: in a format the host cannot store, its writes are dropped");
+    false
 }
 
 /// An explicit `R9G9B9E5_SHAREDEXP` shader resource view description for a
@@ -6242,6 +6406,11 @@ fn make_twinned_info(
                 if !fits(texture, true, srv.as_mut().map(|d| &mut d.Format), false) {
                     return (None, Some(copy.serial));
                 }
+                if let Some(d) = &srv
+                    && !in_texture(texture, &view_words(d), 4, false)
+                {
+                    return (None, Some(copy.serial));
+                }
                 // SAFETY: a live castable texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -6317,6 +6486,11 @@ fn make_twinned_info(
                     let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, own_mips);
                 }
+                if let Some(d) = &desc
+                    && !in_texture(texture, &view_words(d), 4, false)
+                {
+                    return (None, cast_candidate);
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -6377,6 +6551,11 @@ fn make_twinned_info(
                 None => texture,
             };
             if !fits(texture, false, desc.as_mut().map(|d| &mut d.Format), true) {
+                return (None, None);
+            }
+            if let Some(d) = &desc
+                && !in_texture(texture, &view_words(d), 2, true)
+            {
                 return (None, None);
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -9268,5 +9447,28 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+
+    /// A view of a mip or slice the host texture lacks is refused ([`view_in_range`]); the
+    /// views the texture does have, and "all the rest" counts, are not.
+    #[test]
+    fn view_range_refuses_absent_mips_and_slices() {
+        // Shader views: dimension 4 (2D) has first mip and count at 4, 5; 5 (2D array) adds slices.
+        let srv = |dim: u32, rest: [u32; 4]| [0, dim, 0, 0, rest[0], rest[1], rest[2], rest[3], 0, 0];
+        assert!(view_in_range(3, 1, &srv(4, [0, 3, 0, 0]), 4, false));
+        assert!(view_in_range(3, 1, &srv(4, [1, u32::MAX, 0, 0]), 4, false));
+        assert!(!view_in_range(3, 1, &srv(4, [0, 4, 0, 0]), 4, false), "more levels than it has");
+        assert!(!view_in_range(3, 1, &srv(4, [3, 1, 0, 0]), 4, false), "first level past the last");
+        assert!(!view_in_range(3, 1, &srv(4, [0, 0, 0, 0]), 4, false), "no levels");
+        assert!(view_in_range(3, 6, &srv(5, [0, 3, 2, 4]), 4, false));
+        assert!(!view_in_range(3, 6, &srv(5, [0, 3, 2, 5]), 4, false), "slices past the sixth");
+        // Unordered views: mip at 2; a 3D view's slices are those of the mip.
+        let uav = |dim: u32, rest: [u32; 3]| [0, dim, rest[0], rest[1], rest[2], 0, 0, 0, 0, 0];
+        assert!(view_in_range(2, 1, &uav(4, [1, 0, 0]), 2, true));
+        assert!(!view_in_range(2, 1, &uav(4, [2, 0, 0]), 2, true), "a third mip of two");
+        assert!(view_in_range(3, 8, &uav(8, [1, 0, 4]), 2, true));
+        assert!(!view_in_range(3, 8, &uav(8, [1, 0, 5]), 2, true), "more slices than mip 1 of an 8-deep volume");
+        // A buffer view (dimension 1) is not a texture's.
+        assert!(view_in_range(1, 1, &srv(1, [9, 9, 9, 9]), 4, false));
     }
 }
