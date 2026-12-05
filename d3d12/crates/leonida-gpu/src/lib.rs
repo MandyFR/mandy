@@ -77,6 +77,8 @@ mod smooth;
 pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
+#[cfg(test)]
+mod adapter_class;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
