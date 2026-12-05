@@ -389,7 +389,7 @@ thread_local! {
 /// emitted as before, byte for byte): with [`hw_rt`], a lifted `TraceRayInline` runs only for a ray
 /// DXR defines, else the lane misses (no hit, no t, no barycentrics) as a lane `Proceed` never
 /// reaches. A ray is undefined when its origin or direction is NaN or infinite, its direction is
-/// all zero, `TMin` is negative or NaN, `TMax` is NaN or infinite, or `TMin > TMax`. NVIDIA's
+/// all zero, `TMin` is negative or NaN, `TMax` is NaN or -inf, or `TMin > TMax` (`TMax` +inf is allowed). NVIDIA's
 /// driver tolerates them; nothing says AMD's does (the floor's bugs on a RX 9070 XT, hypothesis 1).
 ///
 /// Ported from CNF-Larp (GPL-3.0-or-later), `crates/larp-shader/src/emit/rayquery.rs` (`ray_valid`

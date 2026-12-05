@@ -448,7 +448,7 @@ fn the_shader_cache_key_holds_the_ray_guards_switch() {
 }
 
 /// The rays [`ray_valid`](super::lower::rayquery::ray_valid) tells: (origin, direction, tmin, tmax, valid).
-const RAYS: [([f32; 3], [f32; 3], f32, f32, bool); 17] = [
+const RAYS: [([f32; 3], [f32; 3], f32, f32, bool); 18] = [
     ([0.25, 0.25, -2.0], [0.0, 0.0, 1.0], 0.001, 100.0, true),
     ([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], 0.0, 1.0e30, true),
     ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0, 5.0, true),
@@ -464,7 +464,8 @@ const RAYS: [([f32; 3], [f32; 3], f32, f32, bool); 17] = [
     ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], f32::NAN, 1.0, false),
     ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0, 1.0, false),
     ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, f32::NAN, false),
-    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, f32::INFINITY, false),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, f32::INFINITY, true),
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, f32::NEG_INFINITY, false),
     ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, f32::MAX, true),
 ];
 

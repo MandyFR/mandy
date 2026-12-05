@@ -44,7 +44,8 @@ pub(super) mod ray_flag {
 }
 
 /// Whether the ray is one DXR defines (`LEONIDA_RAY_GUARDS=1`), in `block`: origin and direction
-/// finite, direction not all zero, `TMax` finite, `0 <= TMin <= TMax`. Ported from CNF-Larp
+/// finite, direction not all zero, `0 <= TMin <= TMax` (`TMax` +inf is allowed, as DXR and CNF do; NaN
+/// and -inf fail the compare). Ported from CNF-Larp
 /// (GPL-3.0-or-later), crates/larp-shader/src/emit/rayquery.rs (`ray_valid`: ordered inputs and
 /// `tmin <= tmax`); finiteness is tested on the bits, so no float mode can fold it away.
 pub(crate) fn ray_valid(
@@ -64,7 +65,7 @@ pub(crate) fn ray_valid(
     let k_inf = s.m.i32(0x7f80_0000);
     let k0 = s.m.i32(0);
     let mut any_dir = k0;
-    for (i, &v) in origin.iter().chain(&dir).chain(std::iter::once(&tmax)).enumerate() {
+    for (i, &v) in origin.iter().chain(&dir).enumerate() {
         let bits = s.m.cast(block, Cast::Bitcast, v, i32t);
         let mag = s.m.bin(block, Bin::And, bits, k_abs);
         let finite = s.m.cmp(block, pred::IULT, mag, k_inf);
