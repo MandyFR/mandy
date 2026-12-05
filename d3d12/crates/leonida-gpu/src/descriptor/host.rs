@@ -917,6 +917,8 @@ fn remove_pending_list_flip(id: u64) {
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+    // Freed view slots whose wait is over (`LEONIDA_VIEW_SLOT_RETURN`; nothing when off).
+    crate::view_slot_return::drain();
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -3728,6 +3730,19 @@ impl HostHeap {
         if !away.is_empty() {
             away.remove(&index);
         }
+    }
+
+    /// Whether host slot `index` shows a view or holds a host resource for one: what a free of the title's slot
+    /// would let go of (`crate::view_slot_return`). A slot being made at this moment counts as holding.
+    pub(crate) fn holds(&self, index: u32) -> bool {
+        if self.made.get(index).is_some_and(|key| key != 0) {
+            return true;
+        }
+        self.kept.get(index as usize).is_some_and(|slot| match slot.try_lock() {
+            Ok(held) => held.is_some(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        })
     }
 
     /// Makes host slot `index` null again, as it is before its view is
@@ -7844,6 +7859,28 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// A freed slot's record names no view (the title's link is in its first word): the host slot made from it is
+    /// null and lets go of what it held (`crate::view_slot_return`).
+    #[test]
+    fn a_record_that_names_no_view_makes_the_slot_null_and_lets_go() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        assert!(!heap.holds(1));
+        heap.made.set(1, 5);
+        heap.keep(1, Some(buffer));
+        assert!(heap.holds(1));
+        // The record as the title's free leaves it: a link in the first word, not the tag.
+        let record = [0x1234_5678u32, 0, 0, 0, 0, 0, 0, 0];
+        assert!(heap.mirror(1, record.as_ptr() as u64, false).is_none());
+        assert!(!heap.holds(1), "null, and the resource is retired");
+        assert_eq!(heap.made.get(1), Some(0));
     }
 
     /// The raw view [`HostHeap::raw_at`] makes, used the way a shader uses it:

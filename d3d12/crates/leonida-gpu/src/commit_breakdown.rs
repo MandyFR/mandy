@@ -258,6 +258,8 @@ fn own_posts() -> Vec<Post> {
             Detail,
         ),
         post("lists_count", alive[0].load(Relaxed), Detail),
+        // View slots the title freed whose host slot let go of what it showed (`LEONIDA_VIEW_SLOT_RETURN`; a count).
+        post("view_slots_returned", crate::view_slot_return::released(), Detail),
         // What the system gives the card from the PC's memory.
         post("pc_memory_shared_with_card", shared, Detail),
     ]

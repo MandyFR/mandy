@@ -137,6 +137,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if unsafe { crate::alias_pool::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("alias pool enlarged ({})", crate::alias_pool::ALIAS_POOL_ENV);
     }
+    // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`, after CNF-Larp): a
+    // detour of `desc_view_pool_free`, placed only for the 1.0.2.1 hash and the function's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if unsafe { crate::view_slot_return::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("freed view slots told to the GPU layer ({})", crate::view_slot_return::VIEW_SLOT_RETURN_ENV);
+    }
     // Leonida: the mouse turning the camera 1:1 (`LEONIDA_KEYBOARD=1`, after GIMZZY larp): an entry hook of the title's
     // look input, placed only for the 1.0.2.1 hash and the function's first bytes.
     // SAFETY: just mapped, and no title code has run.

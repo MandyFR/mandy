@@ -218,7 +218,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CLASS_STATS` | see the code |  |  |  | `leonida-gpu/classes.rs` +1 | `LEONIDA_CLASS_STATS=1` says MEMCLASS_STATS and MEMCLASS_COPIES, `check` adds MEMCLASS_CHECK (copies of cpu or noaccess memory). |
 | `LEONIDA_CLOSED_AHEAD` | on, `0` turns it off | yes |  | yes | `leonida-gpu/list.rs` | `LEONIDA_CLOSED_AHEAD=0`: closed there, as before. |
 | `LEONIDA_COMMITTED_QUERY` | see the code |  |  |  | `leonida-gpu/texture.rs` | Whether the two questions above and below are put to `VirtualQuery`, as they were (`LEONIDA_COMMITTED_QUERY=1`). |
-| `LEONIDA_COMMIT_BREAKDOWN` | off unless set and not `0` |  |  |  | `leonida-gpu/commit_breakdown.rs` +6 | Where the process's commit goes (`LEONIDA_COMMIT_BREAKDOWN=1`, off by default). |
+| `LEONIDA_COMMIT_BREAKDOWN` | off unless set and not `0` |  |  |  | `leonida-gpu/commit_breakdown.rs` +7 | Where the process's commit goes (`LEONIDA_COMMIT_BREAKDOWN=1`, off by default). |
 | `LEONIDA_COMMIT_FLOOR` | see the code | yes |  | yes | `leonida-gpu/resource.rs` | `LEONIDA_COMMIT_FLOOR=1` (off by default; `LEONIDA_AB` can name it), and less left than `LEONIDA_COMMIT_FLOOR_MB` megabytes (4096 where it is unset: where `crate::residency` begins to speak of pressure by commit). |
 | `LEONIDA_COMMIT_FLOOR_MB` | see the code |  |  | yes | `leonida-gpu/resource.rs` | `LEONIDA_COMMIT_FLOOR=1` (off by default; `LEONIDA_AB` can name it), and less left than `LEONIDA_COMMIT_FLOOR_MB` megabytes (4096 where it is unset: where `crate::residency` begins to speak of pressure by commit). |
 | `LEONIDA_COMPARE_ON_SENDER` | off unless set and not `0` | yes |  |  | `leonida-gpu/host.rs` | Whether the compare of a submission sent ahead is recorded by the sender thread (`LEONIDA_COMPARE_ON_SENDER=1`, off by default; only where submissions are sent ahead by the sender thread, [`Host::send_late`], which sends... |
@@ -672,6 +672,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_VIEW_EXTENT` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` +1 | `LEONIDA_VIEW_EXTENT=0` looks the copy up by the view's range alone, as before. |
 | `LEONIDA_VIEW_GUARD` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_VIEW_GUARD=0`: each address for itself, as before. |
 | `LEONIDA_VIEW_INLINE` | see the code |  |  |  | `leonida-gpu/descriptor.rs` +1 | `LEONIDA_VIEW_INLINE=0`: every view is an entry, as before. |
+| `LEONIDA_VIEW_SLOT_RETURN` | off unless set and not `0` |  |  |  | `leonida-gpu/commit_breakdown.rs` +6 | A view slot the title frees is given back by the host too (`LEONIDA_VIEW_SLOT_RETURN=1`, off by default). |
 | `LEONIDA_VIEW_THREADS` | see the code |  |  |  | `leonida-gpu/land.rs` | Calls `f` with every number below `count`, on this thread and on threads kept for making descriptors (`LEONIDA_VIEW_THREADS`, 4 with this one, 6 for records; 1: on this one alone). |
 | `LEONIDA_VIEW_THREADS_WIDE` | see the code | yes |  | yes | `leonida-gpu/land.rs` | Threads of the pool for the views picked by index ([`each_view`]): as before, and with `LEONIDA_VIEW_THREADS_WIDE=1`. |
 | `LEONIDA_VIPATCH_NO_VIGNETTE` | see the code |  |  |  | `leonida-gpu/host/menu.rs` +1 |  |
