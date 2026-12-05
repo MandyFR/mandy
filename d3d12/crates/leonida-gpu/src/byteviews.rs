@@ -124,20 +124,36 @@ fn element_of(format: DXGI_FORMAT, view: &D3D12_BUFFER_SRV) -> Option<u64> {
     }
 }
 
-/// Whether a view of `count` elements of `element` bytes from element `first` ends past the first
-/// 4 GiB of its buffer (or overflows 64 bits, which no buffer takes either). Pure, for testing.
-fn ends_past_4gib(first: u64, count: u32, element: u64) -> bool {
-    first
-        .checked_add(u64::from(count))
-        .and_then(|end| end.checked_mul(element))
-        .is_none_or(|end| end > FOUR_GIB)
+/// The byte offset and size of a view of `count` elements of `element` bytes from element `first`
+/// when it ends past the first 4 GiB of its buffer, which only a byte offset places; `None` when it
+/// ends inside them or when a product overflows 64 bits (made by element, as before). Pure, for
+/// testing.
+fn past_4gib(first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    let end = first.checked_add(u64::from(count))?.checked_mul(element)?;
+    (end > FOUR_GIB).then_some(())?;
+    Some((first.checked_mul(element)?, u64::from(count).checked_mul(element)?))
+}
+
+/// A raw view of nothing into the slot `at`: what a view the runtime refused leaves, in place of
+/// the descriptor the slot held, which may name a resource since freed.
+fn null_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { NumElements: 1, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+        },
+    };
+    // SAFETY: a slot of a heap of ours; a null resource is allowed with a desc.
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
 }
 
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`: by element, as
 /// `CreateShaderResourceView` takes it, unless it ends past the buffer's first 4 GiB, where
 /// Microsoft's runtime removes the device; there by byte offset when the device has it
 /// ([`by_offset`]), else by element as before. A view the runtime refuses by byte offset leaves
-/// the slot as it was, said once.
+/// the slot a null view, said once.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -146,8 +162,10 @@ pub(crate) fn srv(
 ) {
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
-    let element = element_of(desc.Format, &view).filter(|&e| ends_past_4gib(view.FirstElement, view.NumElements, e));
-    let Some((element, by_offset)) = element.and_then(|e| Some((e, by_offset(device)?))) else {
+    let placed = element_of(desc.Format, &view)
+        .and_then(|e| past_4gib(view.FirstElement, view.NumElements, e))
+        .and_then(|bytes| Some((bytes, by_offset(device)?)));
+    let Some(((offset, size), by_offset)) = placed else {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         return;
@@ -156,14 +174,15 @@ pub(crate) fn srv(
         format: desc.Format,
         dimension: BYTE_OFFSET,
         mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
+        offset,
+        size,
         stride: view.StructureByteStride,
         flags: view.Flags,
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
     if made.is_err() {
+        null_view(device, at);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -173,7 +192,7 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, its slot is made a null view"
             );
         });
     }
@@ -183,17 +202,18 @@ pub(crate) fn srv(
 mod tests {
     use super::*;
 
-    /// Only a view ending past 4 GiB changes path: CNF's measurement is that one ending at byte
-    /// 0xFFFFFFC0 is taken and one ending at 0xFFFFFFF0 is not (so the line is drawn at 4 GiB,
-    /// the safe side of both).
+    /// Only a view ending past 4 GiB changes path. CNF measured one ending at byte 0xFFFFFFC0 taken
+    /// and one ending at 0xFFFFFFF0 refused; the views ending between those and 4 GiB stay on the
+    /// old path, as they always were (their refusal, if any, is not changed here).
     #[test]
     fn only_a_view_past_4_gib_goes_by_byte_offset() {
-        assert!(!ends_past_4gib(0, 1 << 30, 4), "exactly 4 GiB: by element, as before");
-        assert!(ends_past_4gib(0, (1 << 30) + 1, 4));
-        assert!(!ends_past_4gib(0, 16, 4));
-        assert!(ends_past_4gib((1 << 30) - 8, 16, 4), "a view that begins inside and ends past");
-        assert!(ends_past_4gib(u64::MAX, 1, 4), "overflow");
-        assert!(ends_past_4gib(1 << 40, 1, 4));
+        assert_eq!(past_4gib(0, 1 << 30, 4), None, "exactly 4 GiB: by element, as before");
+        assert_eq!(past_4gib(0, (1 << 30) + 1, 4), Some((0, ((1 << 30) + 1) * 4)));
+        assert_eq!(past_4gib(0, 16, 4), None);
+        assert_eq!(past_4gib((1 << 30) - 8, 16, 4), Some((((1 << 30) - 8) * 4, 64)), "begins inside, ends past");
+        assert_eq!(past_4gib(1 << 40, 1, 4), Some((1 << 42, 4)));
+        assert_eq!(past_4gib(u64::MAX, 1, 4), None, "overflow: the old path");
+        assert_eq!(past_4gib(1 << 62, 1, 4), None, "overflow of the product: the old path");
     }
 
     fn raw() -> D3D12_BUFFER_SRV {

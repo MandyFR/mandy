@@ -1496,6 +1496,17 @@ pub(crate) fn masked_line(frames: f64) {
     }
 }
 
+/// `LEONIDA_SKIP_MASKED_OUT=1`: on; off unless set.
+fn skip_masked_out() -> bool {
+    crate::asked!("LEONIDA_SKIP_MASKED_OUT")
+}
+
+/// [`State::masked_out`]'s whole decision: the mask (`pixel_mask`), the switch, then
+/// [`masked_out_for`]. Pure, for testing.
+fn skips(pixel_mask: Option<u32>, on: bool, compute: bool, stages: usize, first_writes: Option<bool>) -> bool {
+    pixel_mask == Some(0) && on && masked_out_for(compute, stages, first_writes)
+}
+
 /// [`State::masked_out`]'s decision, once the mask keeps no pixel: `compute` a compute pipeline,
 /// `stages` its stage count (a pixel stage follows the first), `first_writes` whether the first
 /// stage can write through unordered access (`None`: no stage). Pure, for testing.
@@ -2951,13 +2962,14 @@ impl State {
     ///
     /// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/draw.rs (`masked_out`).
     fn masked_out(&self) -> bool {
-        if self.pixel_mask != Some(0) || !crate::asked!("LEONIDA_SKIP_MASKED_OUT") {
+        if self.pixel_mask != Some(0) {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = masked_out_for(p.compute, p.stages.len(), p.stages.first().map(|s| s.translated().writes));
+        let first_writes = p.stages.first().map(|s| s.translated().writes);
+        let out = skips(self.pixel_mask, skip_masked_out(), p.compute, p.stages.len(), first_writes);
         if out {
             MASKED_OUT.fetch_add(1, Ordering::Relaxed);
         }
@@ -8046,14 +8058,18 @@ mod sample_mask_tests {
         assert!(!masked_out_for(false, 0, None));
     }
 
-    /// The mask keeps no pixel only after `set_sample_mask(0)`; the switch is off by default, so
-    /// the state alone never leaves a draw out.
+    /// A pipeline that would be left out (graphics, a pixel stage, a first stage that stores
+    /// nothing) under a mask that keeps no pixel is left out only with the switch on, and never
+    /// under a mask that keeps one.
     #[test]
     fn the_switch_is_off_by_default() {
         let mut s = State::default();
         s.set_sample_mask(0);
         assert_eq!(s.pixel_mask, Some(0));
-        assert!(!s.masked_out());
+        assert!(skips(s.pixel_mask, true, false, 2, Some(false)), "on: this pipeline is left out");
+        assert!(!skips(s.pixel_mask, false, false, 2, Some(false)), "off: the same pipeline is recorded");
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert!(!skips(s.pixel_mask, true, false, 2, Some(false)), "a mask that keeps pixels");
     }
 }
 
