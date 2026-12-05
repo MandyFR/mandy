@@ -289,6 +289,7 @@ pub extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    let asked_kind = kind;
     let two_mib_commit = kind & MEM_COMMIT != 0 && kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M;
     let mut host_error = 0;
     let mut protect = match protect & HOST_PROTECTION {
@@ -318,6 +319,12 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    // Leonida (`LEONIDA_WC_ON_DEMAND=1`, after CNF-Larp): the write-combined heap is only reserved here and
+    // committed as the title allocates from it (`leonida_loader::wcdemand`, where its allocator's entries are hooked).
+    let wc_on_demand = base.is_null() && leonida_loader::wcdemand::on_demand(asked_kind, flags, asked);
+    if wc_on_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -390,6 +397,9 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    if wc_on_demand && !at.is_null() {
+        leonida_loader::wcdemand::reserved(at as usize, size, protect);
     }
     if !at.is_null() && !placeholder {
         leonida_gpu::title_memory_allocated(at as usize, size);

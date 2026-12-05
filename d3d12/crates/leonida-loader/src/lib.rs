@@ -33,6 +33,8 @@ pub mod detour;
 // Leonida: LEONIDA_TEXTURE_DETAIL, after CNF-Larp's texture detail (streamed textures 1 or 2 levels coarser).
 #[cfg(windows)]
 pub mod texture_detail;
+#[cfg(windows)]
+pub mod wcdemand;
 // Leonida: the game patches after VI-Patch (60 fps always, the others by `LEONIDA_VIPATCH_*`); docs/vi_patch.md.
 mod vipatch;
 // Leonida: where the title's own cheat system is, and the once-a-frame hook the trainer menu's game actions
