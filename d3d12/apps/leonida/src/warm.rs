@@ -73,6 +73,45 @@ fn pause(tries: u32) -> Duration {
     Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
 }
 
+/// `LEONIDA_WARM_BAD_FP=1` (off by default): a pipeline that ended a process is quarantined in
+/// `warm-bad.txt` under the translator and driver it ended it on (`<key> fp=<fingerprint> <why>`;
+/// the key stays first, as the game's guard reads it), and the next precompile skips it only
+/// under that fingerprint: after a translator or driver change it is tried again, in a process of
+/// its own. Lines without a fingerprint (older ones, the game's guard) stay out whatever it is.
+/// Off: every line is a quarantine for good, as before. Not changed: the game's own guard
+/// (`pipeline/guard.rs`) still reads every line, so a pipeline kept out there is not made in a run
+/// either way, as it must not be where the compiler crashes the process.
+///
+/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `bad_keys`; Darner's own source
+/// credits TaynanGT's Vice-Tay#316 and BlueCatsz's Belobug#294), GPL-3.0.
+fn bad_fp_on() -> bool {
+    std::env::var_os("LEONIDA_WARM_BAD_FP").is_some_and(|v| v == "1")
+}
+
+/// The line `warm-bad.txt` gets for `key` that ended a process (`why`), under `fingerprint` when
+/// [`bad_fp_on`].
+fn bad_line(key: &str, why: &str, fingerprint: &str) -> String {
+    if bad_fp_on() { format!("{key} fp={fingerprint} {why}") } else { format!("{key} {why}") }
+}
+
+/// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
+/// <why>`, `<fingerprint> <key>`, or `<key> <why>` without one (out whatever the fingerprint).
+fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
+    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let first = words.next()?;
+            let second = words.next();
+            let (key, recorded) = match second {
+                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
+                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
+            };
+            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
+        })
+        .collect()
+}
+
 /// Most passes `LEONIDA_WARM_ROUNDS` may ask for.
 const ROUNDS_MOST: usize = 5;
 
@@ -144,7 +183,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let bad: HashSet<&str> = if bad_fp_on() {
+        bad_keys(&bad, &fingerprint)
+    } else {
+        bad.lines().filter_map(|l| l.split(' ').next()).collect()
+    };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
@@ -260,7 +303,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                         let n = rest[i];
                                         let why = ended.unwrap_or_default();
                                         say!("pipeline {n} {}: {why}", keys[n]);
-                                        let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                        let _ = writeln!(lock(&bad_out), "{}", bad_line(&keys[n], &why, &fingerprint));
                                         lock(&answered).insert(n);
                                         lock(&state).2 += 1;
                                         rest = &rest[i + 1..];
@@ -287,7 +330,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 (Some(why), Some((&n, after))) => {
                                     // The one it was at.
                                     say!("pipeline {n} {}: {why}", keys[n]);
-                                    let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                    let _ = writeln!(lock(&bad_out), "{}", bad_line(&keys[n], &why, &fingerprint));
                                     lock(&answered).insert(n);
                                     lock(&state).2 += 1;
                                     rest = after;
@@ -948,6 +991,29 @@ cccc k3
         assert!(!into_library(true, false, false, true, true));
         // Neither made nor kept: nothing to store.
         assert!(!into_library(false, false, true, false, true));
+    }
+
+    #[test]
+    fn a_bad_pipeline_is_out_only_under_the_fingerprint_it_ended_a_process_on() {
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        let (fp, other) = ("00000000000000aa", "00000000000000bb");
+        let text = format!("{a} fp={fp} crashed
+{b} fp={other} crashed
+{fp} {a}
+not a key
+");
+        let kept = bad_keys(&text, fp);
+        assert!(kept.contains(a));
+        assert!(!kept.contains(b));
+        assert_eq!(bad_keys(&text, other).into_iter().collect::<Vec<_>>(), [b]);
+        // No fingerprint: out whatever it is, as the lines of older builds and of the game's guard.
+        let plain = format!("{a} exit code: 1
+");
+        assert!(bad_keys(&plain, other).contains(a));
+        // A comment or a short word is no key.
+        assert!(bad_keys("# {a}
+abc fp=00000000000000aa
+", fp).is_empty());
     }
 
     #[test]
