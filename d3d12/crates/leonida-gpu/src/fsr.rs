@@ -1650,6 +1650,7 @@ mod tests {
             destroy: mock_destroy,
             configure: mock_configure,
             dispatch: mock_dispatch,
+            query: None,
         });
         *live() = Some(Live {
             swap_chain_context: Box::new(std::ptr::without_provenance_mut(0x2)),
@@ -1658,6 +1659,7 @@ mod tests {
             frame_id: 0,
             refused: None,
             last_fresh: None,
+            fsr4: None,
         });
         SWAP_CHAIN.store(true, Release);
 
@@ -1696,7 +1698,7 @@ mod tests {
             }
             PRESENTS.store(1, Relaxed);
             WANTED.store(true, Relaxed);
-            crate::fg::tag([64, 64], [0.0, 0.0], [1.0, 1.0], 10000.0, 0.15, false);
+            crate::fg::tag([64, 64], [0.0, 0.0], [1.0, 1.0], 10000.0, 0.15, false, false);
             crate::fg::note_titles(depth_title as u64, motion_title as u64);
 
             // SAFETY: fresh command allocator + list + spy vtable + fence on `host.device`.
