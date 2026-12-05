@@ -10015,6 +10015,21 @@ impl Host {
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        // A view of a mip or slice the host texture does not have draws outside it (a page
+        // fault or a lost device): a typed null view stands in, which draws nowhere.
+        let mut fixed = None;
+        if let (Some(r), Some(d)) = (resource, desc) {
+            // SAFETY: a live resource.
+            let tex = unsafe { r.GetDesc() };
+            if !rtv_in_texture(&tex, d) {
+                let mut null = *d;
+                if null.Format == DXGI_FORMAT_UNKNOWN {
+                    null.Format = tex.Format;
+                }
+                fixed = Some(null);
+            }
+        }
+        let (resource, desc) = if fixed.is_some() { (None, fixed.as_ref()) } else { (resource, desc) };
         // SAFETY: a slot of our heap and a live resource, or none with a
         // description (a typed null view).
         unsafe {
@@ -13918,6 +13933,27 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
 
 #[cfg(test)]
 mod sparse_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// A view of a mip or slice the texture lacks is out; the others are in.
+    #[test]
+    fn a_target_view_outside_the_texture_is_found() {
+        let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, MipLevels: 3, DepthOrArraySize: 4, ..Default::default() };
+        let mut d = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+        d.Anonymous.Texture2D.MipSlice = 2;
+        assert!(super::rtv_in_texture(&tex, &d));
+        d.Anonymous.Texture2D.MipSlice = 3;
+        assert!(!super::rtv_in_texture(&tex, &d));
+        let mut a = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY, ..Default::default() };
+        a.Anonymous.Texture2DArray.FirstArraySlice = 2;
+        a.Anonymous.Texture2DArray.ArraySize = 2;
+        assert!(super::rtv_in_texture(&tex, &a));
+        a.Anonymous.Texture2DArray.ArraySize = 3;
+        assert!(!super::rtv_in_texture(&tex, &a));
+        a.Anonymous.Texture2DArray.ArraySize = u32::MAX;
+        assert!(super::rtv_in_texture(&tex, &a));
+    }
+
     /// The sparse read leaves a guard page unread (zeros) and guarded, and reads the pages around it.
     #[test]
     fn a_sparse_read_does_not_touch_a_guard_page() {
@@ -13941,6 +13977,39 @@ mod sparse_tests {
             VirtualQuery(p.add(4096).cast(), &mut m, size_of_val(&m));
             assert!(m.Protect & PAGE_GUARD != 0, "the guard is still there");
             VirtualFree(p.cast(), 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// Whether the mip and slices a render target view names exist in a texture of description `tex`.
+fn rtv_in_texture(tex: &D3D12_RESOURCE_DESC, d: &D3D12_RENDER_TARGET_VIEW_DESC) -> bool {
+    let mips = u32::from(tex.MipLevels.max(1));
+    let depth = if tex.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { u32::from(tex.DepthOrArraySize) } else { 1 };
+    let slices = if tex.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(tex.DepthOrArraySize.max(1)) };
+    // A range from `first` of `count` (all the rest for -1) within `total`.
+    let range = |first: u32, count: u32, total: u32| first < total && (count == u32::MAX || count <= total - first);
+    // SAFETY: the union member read is the one the dimension names.
+    unsafe {
+        match d.ViewDimension {
+            D3D12_RTV_DIMENSION_TEXTURE1D => d.Anonymous.Texture1D.MipSlice < mips,
+            D3D12_RTV_DIMENSION_TEXTURE1DARRAY => {
+                let v = d.Anonymous.Texture1DArray;
+                v.MipSlice < mips && range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.MipSlice < mips,
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+                let v = d.Anonymous.Texture2DArray;
+                v.MipSlice < mips && range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => {
+                let v = d.Anonymous.Texture2DMSArray;
+                range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE3D => {
+                let v = d.Anonymous.Texture3D;
+                v.MipSlice < mips && range(v.FirstWSlice, v.WSize, depth >> v.MipSlice.min(31))
+            }
+            _ => true,
         }
     }
 }
