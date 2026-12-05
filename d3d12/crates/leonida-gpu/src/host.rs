@@ -6619,6 +6619,7 @@ fn late_line(frames: f64) {
     preludes::line(frames);
     dynamic_wait_line(frames);
     crate::draw::waits_line(frames);
+    crate::draw::masked_line(frames);
     #[cfg(feature = "diagnostics")]
     crate::texture::alias_line(frames);
     #[cfg(feature = "diagnostics")]
