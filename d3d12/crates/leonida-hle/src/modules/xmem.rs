@@ -708,6 +708,12 @@ fn log_low_window_once(lowest: usize, highest: usize) {
 /// each, with how much so far. (For placing it: memory the CPU reaches
 /// uncached or write-combined is memory it does not read.)
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
+    if at != 0 {
+        // A reservation or a part replacing a placeholder's sets the class; a commit keeps it.
+        let reserving = kind & (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_RESERVE_PLACEHOLDER) != 0;
+        let ask = if reserving { super::memclass::Ask::Set } else { super::memclass::Ask::Fill };
+        super::memclass::asked(ask, at, size, flags, protect);
+    }
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let (n, bytes) = {
@@ -886,6 +892,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // taken for true of the next memory at the address. (After ZigZagBoi1/ScarlettPort
             // 745d6f3, as voidopcode/vilocity ed024d5 has it; GPL-3.0.)
             leonida_gpu::title_memory_freed(address as usize, 0);
+            if super::memclass::enabled() {
+                super::memclass::freed(address as usize, allocation_extent(address as usize));
+            }
             if let Some(memory) = counting() {
                 memory.remove(address as usize, allocation_extent(address as usize));
             }
@@ -3272,6 +3281,10 @@ fn virtual_free_in(
     let freeing = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
     if freeing {
         leonida_gpu::title_memory_freed(address as usize, size);
+        if super::memclass::enabled() && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 {
+            let bytes = if size == 0 { allocation_extent(address as usize) } else { size };
+            super::memclass::freed(address as usize, bytes);
+        }
         if let Some(memory) = counting().filter(|_| kind & (MEM_RELEASE | MEM_DECOMMIT) != 0) {
             // A size of 0 is the whole allocation, for a release and for a decommit.
             let bytes = if kind & MEM_RELEASE != 0 || size == 0 {
