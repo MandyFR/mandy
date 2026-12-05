@@ -212,6 +212,12 @@ fn own_posts() -> Vec<Post> {
             crate::shadow::host_copy_bytes(),
             Commit,
         ),
+        // The slots and tickets of the fetch inside flights (`LEONIDA_CARD_FETCH=1`; 0 with it off).
+        post(
+            "card_fetch_slots",
+            crate::host::card_fetch_reserve(),
+            Commit,
+        ),
         // Upload blocks the texture staging pieces are cut from.
         post("upload_pool", staging_blocks, Commit),
         // The lists' scratch chunks and their other upload buffers.
