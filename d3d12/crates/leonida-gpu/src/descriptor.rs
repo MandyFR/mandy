@@ -194,17 +194,19 @@ pub(crate) fn view_slot_holds(handle: u64) -> bool {
 /// written a view in the slot since (the ordinary path makes it), or the heap is gone.
 #[cfg(windows)]
 pub(crate) fn view_slot_return(handle: u64) -> Option<bool> {
-    // SAFETY: the handle is a descriptor slot in title memory.
-    if unsafe { (handle as *const u32).read_unaligned() } == VIEW_TAG {
-        return None;
-    }
+    // (Read under the heap list's lock, once the heap is found: the title may have destroyed it meanwhile.)
     with_view_slot(handle, |host, index| {
+        // SAFETY: the handle lies in a live heap's range, which the lock we hold keeps.
+        if unsafe { (handle as *const u32).read_unaligned() } == VIEW_TAG {
+            return None;
+        }
         let held = host.holds(index);
         if held {
             host.mirror(index, handle, false);
         }
-        held && !host.holds(index)
+        Some(held && !host.holds(index))
     })
+    .flatten()
 }
 
 /// Whether [`sync_heaps`] is done (`LEONIDA_HEAP_SYNC=0`: not).

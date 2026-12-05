@@ -38,7 +38,7 @@ const LIMIT: usize = 65_536;
 /// Whether the switch is on; read once.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on(VIEW_SLOT_RETURN_ENV))
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_VIEW_SLOT_RETURN"))
 }
 
 /// A slot that waits: where its record is, the frame it was freed in and the submission number after which it
@@ -52,16 +52,22 @@ struct Waiting {
 
 /// The waiting slots, oldest first.
 #[derive(Default)]
-struct Line(VecDeque<Waiting>);
+struct Line {
+    queue: VecDeque<Waiting>,
+    /// How many times each record is in `queue`: a slot freed, written again and freed again is in it twice, and
+    /// the first entry's turn must not make null the view written between.
+    times: std::collections::HashMap<u64, u32>,
+}
 
 impl Line {
     /// Whether the line has room.
     fn has_room(&self) -> bool {
-        self.0.len() < LIMIT
+        self.queue.len() < LIMIT
     }
 
     fn push(&mut self, waiting: Waiting) {
-        self.0.push_back(waiting);
+        *self.times.entry(waiting.handle).or_default() += 1;
+        self.queue.push_back(waiting);
     }
 
     /// Takes the slots whose wait is over at `frame` with submissions finished up to `finished`.
@@ -69,17 +75,26 @@ impl Line {
         let mut ready = Vec::new();
         // In order of their frames: the first that is not ready ends it, as one freed later is not ready either
         // (`after` rises with the free too, but a thread may overtake another by a number).
-        while let Some(front) = self.0.front() {
+        while let Some(front) = self.queue.front() {
             if frame < front.frame + FRAMES || finished < front.after {
                 break;
             }
-            ready.extend(self.0.pop_front());
+            let Some(taken) = self.queue.pop_front() else { break };
+            let left = self.times.get_mut(&taken.handle).map_or(0, |n| {
+                *n -= 1;
+                *n
+            });
+            if left == 0 {
+                self.times.remove(&taken.handle);
+                ready.push(taken);
+            }
+            // Else the slot was freed again later: that entry's turn comes with its own wait.
         }
         ready
     }
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line(VecDeque::new()));
+static LINE: std::sync::LazyLock<Mutex<Line>> = std::sync::LazyLock::new(Default::default);
 
 const SEEN: usize = 0;
 const QUEUED: usize = 1;
@@ -141,7 +156,7 @@ pub(crate) fn drain() {
     }
     let ready = {
         let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
-        if line.0.is_empty() {
+        if line.queue.is_empty() {
             return;
         }
         line.take_ready(crate::frame::current(), crate::host::submissions().1)
@@ -164,7 +179,7 @@ fn say() {
     if now.saturating_sub(before) < 10_000 || SAID_AT.compare_exchange(before, now, Relaxed, Relaxed).is_err() {
         return;
     }
-    let waiting = LINE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    let waiting = LINE.lock().unwrap_or_else(|e| e.into_inner()).queue.len();
     tracing::info!(
         seen = COUNT[SEEN].load(Relaxed),
         queued = COUNT[QUEUED].load(Relaxed),
@@ -192,7 +207,7 @@ mod tests {
         assert!(line.take_ready(12, 100).is_empty(), "two frames are not enough");
         assert!(line.take_ready(13, 39).is_empty(), "a submission begun by the free has not finished");
         assert_eq!(line.take_ready(13, 40), vec![at(0x100, 10, 40)]);
-        assert!(line.0.is_empty());
+        assert!(line.queue.is_empty());
     }
 
     #[test]
@@ -203,7 +218,20 @@ mod tests {
         line.push(at(3, 9, 7));
         let ready = line.take_ready(6, 100);
         assert_eq!(ready.iter().map(|w| w.handle).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(line.0.len(), 1);
+        assert_eq!(line.queue.len(), 1);
+    }
+
+    #[test]
+    fn a_slot_freed_again_is_let_go_only_at_its_last_free() {
+        // At frame 4 the first entry is due, the second (frame 2) is not: the slot was written again and freed
+        // again, so the first entry must not make it null.
+        let mut line = Line::default();
+        line.push(at(7, 1, 5));
+        line.push(at(7, 2, 9));
+        assert!(line.take_ready(4, 100).is_empty());
+        assert_eq!(line.queue.len(), 1);
+        assert_eq!(line.take_ready(5, 100), vec![at(7, 2, 9)]);
+        assert!(line.times.is_empty());
     }
 
     #[test]

@@ -7813,6 +7813,28 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
+    /// A freed slot's record names no view (the title's link is in its first word): the host slot made from it is
+    /// null and lets go of what it held (`crate::view_slot_return`).
+    #[test]
+    fn a_record_that_names_no_view_makes_the_slot_null_and_lets_go() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        assert!(!heap.holds(1));
+        heap.made.set(1, 5);
+        heap.keep(1, Some(buffer));
+        assert!(heap.holds(1));
+        // The record as the title's free leaves it: a link in the first word, not the tag.
+        let record = [0x1234_5678u32, 0, 0, 0, 0, 0, 0, 0];
+        assert!(heap.mirror(1, record.as_ptr() as u64, false).is_none());
+        assert!(!heap.holds(1), "null, and the resource is retired");
+        assert_eq!(heap.made.get(1), Some(0));
+    }
+
     /// The raw view [`HostHeap::raw_at`] makes, used the way a shader uses it:
     /// bound through a shader-visible heap and read. The bytes of a slot are
     /// not the layout D3D12 documents (the driver 621.24 puts other ones
