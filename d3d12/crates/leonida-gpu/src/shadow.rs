@@ -834,6 +834,16 @@ pub(crate) fn card_side_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
 }
 
+/// Bytes of title memory the host copies alive copy (`LEONIDA_COMMIT_BREAKDOWN`).
+pub(crate) fn host_copy_bytes() -> u64 {
+    LIVE[1].load(Ordering::Relaxed)
+}
+
+/// Bytes of the snapshots kept, part of [`host_copy_bytes`] (`LEONIDA_COMMIT_BREAKDOWN`).
+pub(crate) fn kept_snapshot_bytes() -> u64 {
+    KEPT_BYTES.load(Ordering::Relaxed)
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)

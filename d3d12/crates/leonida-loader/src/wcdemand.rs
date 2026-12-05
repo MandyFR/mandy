@@ -295,6 +295,12 @@ static LAST_ERROR: AtomicUsize = AtomicUsize::new(0);
 static EVENTS: [[AtomicUsize; 3]; 8] = [const { [const { AtomicUsize::new(0) }; 3] }; 8];
 static EVENTS_SAID: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes of the heap committed now (`LEONIDA_COMMIT_BREAKDOWN`).
+#[must_use]
+pub fn committed_bytes() -> u64 {
+    COUNTS[0].load(Relaxed)
+}
+
 /// The journal line, at most every 10 s, from [`allocated`].
 fn say() {
     let ms = now_ms();
