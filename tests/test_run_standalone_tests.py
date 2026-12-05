@@ -16,9 +16,11 @@ import run_standalone_tests as runner  # noqa: E402
 
 
 class StandaloneRunnerTest(unittest.TestCase):
-    def run_cli(self, cwd, paths, jobs):
-        return subprocess.run([sys.executable, "-I", str(RUNNER), "-j", str(jobs)],
-                              cwd=cwd, input="\n".join(paths) + "\n", text=True,
+    def run_cli(self, cwd, paths, jobs, timeout=None):
+        command = [sys.executable, "-I", str(RUNNER), "-j", str(jobs)]
+        if timeout is not None:
+            command += ["--timeout", str(timeout)]
+        return subprocess.run(command, cwd=cwd, input="\n".join(paths) + "\n", text=True,
                               capture_output=True, timeout=30)
 
     def test_subprocesses_are_isolated_and_all_files_reported(self):
@@ -86,7 +88,7 @@ class StandaloneRunnerTest(unittest.TestCase):
         active = peak = 0
         seen = []
 
-        def worker(path):
+        def worker(path, timeout=None):
             nonlocal active, peak
             with lock:
                 active += 1
@@ -95,7 +97,7 @@ class StandaloneRunnerTest(unittest.TestCase):
             rendezvous.wait(timeout=10)
             with lock:
                 active -= 1
-            return 0, ""
+            return 0, "", 0.1, None
 
         paths = [f"test_{i}.py" for i in range(4)]
         with mock.patch.object(runner, "run_file", side_effect=worker), contextlib.redirect_stdout(io.StringIO()):
@@ -129,6 +131,14 @@ class StandaloneRunnerTest(unittest.TestCase):
                 result = subprocess.run([sys.executable, "-I", str(RUNNER), "--shard", bad], cwd=tmp, input="",
                                         text=True, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 2, bad)
+
+    def test_a_hung_file_times_out_and_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "test_slow.py").write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+            result = self.run_cli(tmp, ["test_slow.py"], 1, timeout=1)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test_slow.py timed out after 1 s", result.stdout)
+        self.assertIn("1 files, 1 files failed", result.stdout)
 
     def test_launch_failure_does_not_hide_other_tests(self):
         with mock.patch.object(runner.subprocess, "run", side_effect=OSError("unavailable")):
