@@ -1025,6 +1025,40 @@ if (-not $NoPrecompile) {
             Write-Host '  The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited.'
             Write-Host '  Parallel compilers can use several GB of system RAM. Use -PrecompileUsed for a smaller warm-up.'
         }
+        # Begin of the fresh driver cache block.
+        # Leonida: when the last precompile found the driver's cache for this game full (driver-cache-full.txt), the
+        # driver files this game's precompiles wrote (driver-cache-files.txt) are removed and every pipeline is made
+        # again. Each new translation's pipelines go on top of the old ones in that cache (the driver keys it by the
+        # program, leonida.exe, so main and beta share it); once full, the driver kept nothing new while
+        # warm-done.txt said all was made, and every start compiled in the game (RTX 4070, 2026-12-05: the files held
+        # 13 GB and were full; after a fresh start the whole game's pipelines took 2.5 GB). A precompile that started
+        # afresh does not mark the cache full again (see below): emptying a cache that one translation fills would
+        # only make every start precompile for an hour. LEONIDA_DRIVER_CACHE_FRESH=0: as before.
+        $doneFile = if ($pipelineDir) { Join-Path $pipelineDir 'warm-done.txt' } else { $null }
+        $fullMark = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-full.txt' } else { $null }
+        $freshWhy = $null
+        if ($env:LEONIDA_DRIVER_CACHE_FRESH -ne '0' -and $dxNoted -and (Test-Path $dxNoted) -and $fullMark -and
+            (Test-Path $fullMark)) {
+            $freshWhy = 'it was full at the last precompile'
+        }
+        if ($freshWhy) {
+            $removed = 0
+            foreach ($name in @(Get-Content $dxNoted | Where-Object { $_ } | ForEach-Object { ($_ -split ' ', 2)[0] })) {
+                if ($name -notmatch '^[0-9A-Fa-f]+\.nvph$') { continue }   # only the driver's files, by the name noted
+                $file = Join-Path $dxCache $name
+                if (Test-Path -LiteralPath $file) {
+                    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+                    if (-not (Test-Path -LiteralPath $file)) { $removed++ }
+                }
+            }
+            if (Test-Path $doneFile) { Move-Item -LiteralPath $doneFile -Destination "$doneFile.old" -Force }
+            Remove-Item -LiteralPath $dxNoted -Force -ErrorAction SilentlyContinue
+            if ($fullMark) { Remove-Item -LiteralPath $fullMark -Force -ErrorAction SilentlyContinue }
+            Write-Host "  NVIDIA's shader cache for this game starts afresh ($freshWhy): $removed old files removed, every pipeline is made again (minutes, once)."
+            $warmArgs += '--again'
+            $dxBefore = @{}
+        }
+        # End of the fresh driver cache block.
         $gone = @()
         if ($dxNoted -and (Test-Path $dxNoted)) {
             # Lines are "<file>" (older launchers) or "<file> <bytes>".
@@ -1058,7 +1092,12 @@ if (-not $NoPrecompile) {
         if ($dxFull.Count) {
             Write-Warning ("NVIDIA's shader cache for this game is full ($($dxFull[0].FullName), 4 GB): what was compiled just now " +
                 "is not kept, and the game will compile it again while it runs. Set 'Shader Cache Size' to Unlimited in the " +
-                "NVIDIA Control Panel (Manage 3D settings), or delete that file while the game is closed.")
+                "NVIDIA Control Panel (Manage 3D settings). " +
+                $(if ($freshWhy) { "This cache had just been started afresh: delete that file while the game is closed if it stays full." }
+                  else { "The next start empties this game's part of that cache and makes its pipelines again." }))
+            # Read by the fresh driver cache block at the next start; not after a precompile that started afresh, whose
+            # cache held this translation's pipelines alone (emptying it again would not help).
+            if ($fullMark -and -not $freshWhy) { Set-Content -Path $fullMark -Value $dxFull[0].Name -Encoding ascii }
         }
     } finally {
         $ErrorActionPreference = $stopWas
@@ -1066,6 +1105,63 @@ if (-not $NoPrecompile) {
         Pop-Location
     }
 }
+# Begin of the NVIDIA shader cache size block.
+# Leonida: NVIDIA's own cache of compiled shaders on disk keeps what the precompile makes. Limited (the driver's
+# default, or 5/10 GB in the panel), it fills with older translations and then keeps nothing new, and the game
+# compiles while it runs however much was precompiled. `leonida nv-profile --cache` reads the panel's Shader
+# Cache Size from the driver (no rights needed): a start says so when it is not Unlimited.
+if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
+    $nvCacheSaid = @(& $leonida nv-profile --cache 2>$null)
+    if ($LASTEXITCODE -eq 1) {
+        Write-Warning ("NVIDIA's shader cache is not Unlimited ($(($nvCacheSaid -join ' ') -replace '^NVIDIA shader cache size: ', '')): " +
+            "precompiled shaders may not be kept and the game compiles while it runs. NVIDIA Control Panel > Manage 3D " +
+            "settings > Shader Cache Size: Unlimited.")
+    }
+}
+# End of the NVIDIA shader cache size block.
+# Begin of the NVIDIA shader heap block.
+# Leonida: with ray tracing on (LEONIDA_BVH_BUILDER=1: the launcher's ray tracing box, -RayTracing or -HardwareRT,
+# the F1 menu's file or the launcher's Advanced variables), NVIDIA's shader heap of 512 MiB fills up at some 2,100-
+# 2,700 pipelines and the device is lost (0x887A0005, Darner's finding). On such a start, when the heap is not
+# raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to raise it in a driver profile of
+# Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it comes out of the textures'
+# memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes again at the next such
+# start. A start without ray tracing takes the profile this script set away again (one more prompt); a profile
+# made by other means (NVIDIA Profile Inspector) is never touched. LEONIDA_NV_PROFILE=0: never asked.
+$nvMark = Join-Path $env:LOCALAPPDATA 'Leonida\nv-profile-set.txt'
+if ($null -eq $nvElevate) {
+    # The profile is written by leonida.exe itself, elevated: its exit code, or $null when the prompt was declined.
+    $nvElevate = {
+        param([string[]]$nvArgs)
+        try {
+            $p = Start-Process -FilePath $leonida -ArgumentList $nvArgs -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            $p.ExitCode
+        } catch { $null }
+    }
+}
+if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
+    if ("$($settings['LEONIDA_BVH_BUILDER'])" -eq '1') {
+        $null = & $leonida nv-profile --check 2>$null
+        if ($LASTEXITCODE -eq 1) {
+            $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
+            Write-Host "Ray tracing: NVIDIA's shader heap is 512 MiB, and ray tracing fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
+            $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
+            if ($nvCode -eq 0) {
+                New-Item -ItemType Directory -Force (Split-Path $nvMark) | Out-Null
+                Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
+                Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (a start without ray tracing takes it away)."
+            } else {
+                Write-Host "  Not raised (declined or refused): the game starts as before."
+            }
+        }
+    } elseif (Test-Path $nvMark) {
+        Write-Host "No ray tracing: Windows asks to take Mandy's NVIDIA shader heap profile away again ..."
+        $nvCode = & $nvElevate @('nv-profile', '--remove')
+        if ($nvCode -eq 0) { Remove-Item -LiteralPath $nvMark -Force -ErrorAction SilentlyContinue; Write-Host "  Taken away: the driver's own settings apply." }
+        else { Write-Host "  Left as it is (declined or refused)." }
+    }
+}
+# End of the NVIDIA shader heap block.
 $stamp = Get-Date -Format 'MMdd-HHmmss'
 if ($Capture) {
     $env:LEONIDA_CAPTURE = Join-Path $env:LOCALAPPDATA "Leonida\captures\$stamp"

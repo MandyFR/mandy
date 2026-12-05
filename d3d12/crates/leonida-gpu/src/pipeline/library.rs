@@ -85,6 +85,45 @@ std::thread_local! {
 pub(crate) fn take_last_kept() -> bool {
     LAST_KEPT.with(|kept| kept.replace(false))
 }
+
+std::thread_local! {
+    /// Leonida: whether this thread only names pipelines ([`name_only`]): [`pipeline`] makes and loads nothing.
+    /// Plain data, no destructor (a `thread_local` with one breaks the title's own thread-exit callback).
+    static NAMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leonida: the first name [`name`] gave on each thread inside [`name_only`].
+static NAMED: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
+
+/// Puts the thread back to making pipelines, also when the naming panics.
+struct Naming;
+
+impl Drop for Naming {
+    fn drop(&mut self) {
+        NAMING.with(|n| n.set(false));
+        let me = std::thread::current().id();
+        NAMED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(of, _)| *of != me);
+    }
+}
+
+/// Leonida: runs `f` with [`pipeline`] making and loading nothing on this thread, and gives the first library
+/// name `f` computed: the hash of the pipeline's translated code, root signature and state ([`name`]).
+/// `leonida warm` marks what it made by that name, so a change of the translator remakes only the pipelines
+/// whose translated code, root signature or state it changed: the driver keeps the others by what is in them.
+/// After Darner's `name_only` (TrustNo1/Darner, GPL-3.0).
+pub(crate) fn name_only(f: impl FnOnce()) -> Option<String> {
+    NAMING.with(|n| n.set(true));
+    let _back = Naming;
+    f();
+    let me = std::thread::current().id();
+    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    named.iter().find(|(of, _)| *of == me).map(|(_, name)| name.clone())
+}
+
+/// Leonida: whether this thread is inside [`name_only`] (a pipeline refused there is not reported).
+pub(crate) fn naming() -> bool {
+    NAMING.with(std::cell::Cell::get)
+}
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
@@ -565,7 +604,15 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().to_hex()[..32].to_owned()
+    let name = h.finalize().to_hex()[..32].to_owned();
+    if naming() {
+        let me = std::thread::current().id();
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        if !named.iter().any(|(of, _)| *of == me) {
+            named.push((me, name.clone()));
+        }
+    }
+    name
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
@@ -576,6 +623,10 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if naming() {
+        // Named only ([`name_only`]): nothing is asked of the driver.
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
     let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();

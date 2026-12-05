@@ -825,8 +825,10 @@ struct Pipeline {
     #[cfg(windows)]
     builder: bool,
     /// Whether the skip list leaves this pipeline out ([`is_skipped`]), kept
-    /// from the first time it is asked ([`kept_answer`]).
-    #[cfg(all(windows, feature = "diagnostics"))]
+    /// from the first time it is asked ([`kept_answer`]). Read in release builds too: the launcher's
+    /// switches that leave a program out (motion blur, the water, hair shadow masks) are hashes in
+    /// `LEONIDA_SKIP_PIPELINES`.
+    #[cfg(windows)]
     skip: std::sync::atomic::AtomicU8,
     /// Which of the sets tried in turns name one of its shaders ([`skip_tried`]): a bit each,
     /// and bit 7 once asked.
@@ -954,7 +956,7 @@ pub(crate) fn made() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -974,10 +976,10 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     // Leonida: a set, not a list. The launcher skips some 1,034 ray-tracing shaders, and every draw and dispatch
-    // asks here (diagnostics builds, which are the ones played): a scan of the list for each of the pipeline's
+    // asks here (in every build, read once from `LEONIDA_SKIP_PIPELINES`): a scan of the list for each of the pipeline's
     // shaders was ~3,000 string compares a draw, 23% of the list threads' running time in a Series X frame of
     // ~6,000 draws (profile prof2, memmove/memcmp under prepare_for, dispatch and execute_indirect).
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
@@ -985,10 +987,16 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         let value = std::env::var("LEONIDA_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value).into_iter().collect()
     });
+    first_listed(hashes, &p.shaders)
+}
+
+/// The hash of the first of `shaders` that `hashes` lists.
+#[cfg(windows)]
+fn first_listed<'a>(hashes: &std::collections::HashSet<String>, shaders: &'a [Arc<Shader>]) -> Option<&'a str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
@@ -997,7 +1005,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 /// A yes or no asked once and kept in `cell` (0: not asked yet, 1: no, 2:
 /// yes): `ask` runs the first time only. (Two threads that ask at once both
 /// run it and store the same answer.)
-#[cfg(any(all(windows, feature = "diagnostics"), test))]
+#[cfg(any(windows, test))]
 fn kept_answer(cell: &std::sync::atomic::AtomicU8, ask: impl FnOnce() -> bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     match cell.load(Relaxed) {
@@ -1057,23 +1065,30 @@ fn skip_tried(p: &Pipeline) -> bool {
 /// record lists; each ask looked every shader of the pipeline up in the
 /// list (a string hashed for each). The list is read once and a pipeline's
 /// shaders never change, so the pipeline keeps its answer: one byte read.
-/// `LEONIDA_SKIP_KEPT=0`: looked up each time, as before.
+/// `LEONIDA_SKIP_KEPT=0` (diagnostics builds): looked up each time, as before.
+///
+/// In a release build the list is the only thing that leaves a pipeline out here (the timing
+/// experiments `LEONIDA_SKIP_TRY_*` and `LEONIDA_SKIP_KEPT` are diagnostics switches): a draw costs
+/// a null test and one byte read, and the list is read from the environment once.
 ///
 /// From aki-gta6/aki-runtime f8cdc2d (Aki-Developer), GPL-3.0 (there the
 /// list can change while the title runs, and the answer is kept by the
 /// list's count of changes).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     let p = pipeline(this);
-    if skip_tried(p) {
-        return true;
-    }
-    static KEPT: OnceLock<bool> = OnceLock::new();
-    if !*KEPT.get_or_init(|| std::env::var_os("LEONIDA_SKIP_KEPT").is_none_or(|v| v != "0")) {
-        return skipped_shader(p).is_some();
+    #[cfg(feature = "diagnostics")]
+    {
+        if skip_tried(p) {
+            return true;
+        }
+        static KEPT: OnceLock<bool> = OnceLock::new();
+        if !*KEPT.get_or_init(|| std::env::var_os("LEONIDA_SKIP_KEPT").is_none_or(|v| v != "0")) {
+            return skipped_shader(p).is_some();
+        }
     }
     kept_answer(&p.skip, || skipped_shader(p).is_some())
 }
@@ -1158,7 +1173,7 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         skip: std::sync::atomic::AtomicU8::new(0),
         #[cfg(all(windows, feature = "diagnostics"))]
         skip_try: std::sync::atomic::AtomicU8::new(0),
@@ -1503,7 +1518,7 @@ mod kept_tests {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
@@ -1522,6 +1537,61 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    /// The skip list is read in every build, with or without `diagnostics` (this test runs in both; the
+    /// proof that it compiles without is the release build): a pipeline whose shader the list names is
+    /// left out, the others are not, and the answer is kept in one byte.
+    #[cfg(windows)]
+    #[test]
+    fn skip_list_is_read_in_every_build() {
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering::Relaxed;
+        let make = |code: &[u8]| {
+            let none = || Bytecode {
+                code: std::ptr::null(),
+                size: 0,
+            };
+            let desc = GraphicsHead {
+                root: std::ptr::null(),
+                stages: [
+                    Bytecode {
+                        code: code.as_ptr(),
+                        size: code.len(),
+                    },
+                    none(),
+                    none(),
+                    none(),
+                    none(),
+                ],
+            };
+            let mut p = std::ptr::null();
+            assert_eq!(create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            p
+        };
+        let (listed, other) = (make(&[0xa1, 0xa2, 0xa3, 0xa4]), make(&[0xb1, 0xb2, 0xb3]));
+        let hash = pipeline(listed).shaders[0].hash.clone();
+        assert_ne!(hash, pipeline(other).shaders[0].hash);
+
+        // The set built from a list of hashes names the first pipeline's shader and not the second's.
+        let hashes: HashSet<String> = parse_skip_hashes(&format!(" {}, nothex ", hash.to_ascii_uppercase())).into_iter().collect();
+        assert_eq!(first_listed(&hashes, &pipeline(listed).shaders), Some(hash.as_str()));
+        assert_eq!(first_listed(&hashes, &pipeline(other).shaders), None);
+        assert_eq!(first_listed(&HashSet::new(), &pipeline(listed).shaders), None);
+
+        // `is_skipped` is built in every build and answers no for no pipeline and for one the list does not
+        // name. (Diagnostics builds also read `LEONIDA_SKIP_KEPT` and `LEONIDA_SKIP_TRY_*` there, and keep no byte
+        // when `LEONIDA_SKIP_KEPT=0`; this test runs with them too, so what it asks of the byte below goes
+        // through `kept_answer`, which both builds use, and not through `is_skipped`.) That a build without
+        // diagnostics compiles it is what `cargo build --release -p leonida` shows.
+        assert!(!is_skipped(std::ptr::null()));
+        assert!(!is_skipped(other));
+        // A kept yes is a yes without asking the list; a kept no stays no.
+        let ask_list = || -> bool { panic!("a kept answer is not asked again") };
+        pipeline(listed).skip.store(2, Relaxed);
+        assert!(kept_answer(&pipeline(listed).skip, ask_list));
+        pipeline(other).skip.store(1, Relaxed);
+        assert!(!kept_answer(&pipeline(other).skip, ask_list));
     }
 
     #[test]

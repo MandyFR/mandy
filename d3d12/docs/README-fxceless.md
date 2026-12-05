@@ -298,7 +298,7 @@ the translated shaders do not require it at runtime.
 
 ## Debugging
 
-A release build has no debugging aids. Build them in with
+A release build has no debugging aids (one exception: `LEONIDA_SKIP_PIPELINES`, below, which the launcher's settings use). Build them in with
 
 ```powershell
 cargo build --profile diag -p leonida --features diagnostics   # target\diag\leonida.exe
@@ -321,7 +321,7 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `LEONIDA_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
 | `LEONIDA_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
 | `LEONIDA_PIPELINE_WAIT_MS=24` | reduce the per-frame wait for background pipeline creation from the default of 500 ms. A draw can be omitted until its pipeline is ready |
-| `LEONIDA_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
+| `LEONIDA_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash. Read in release builds too (once, from the environment; a draw pays one byte read), so the launcher's motion blur, `LEONIDA_WATER_TRANSMISSION=0`, `LEONIDA_HAIR_SHADOW_MASKS=0` and `LEONIDA_SKIP_RT_RESOLVE=1` work there; the timing experiments `LEONIDA_SKIP_TRY_*` and `LEONIDA_SKIP_KEPT` stay in diagnostics builds |
 | `LEONIDA_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
 | `LEONIDA_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
 | `LEONIDA_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
