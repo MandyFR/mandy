@@ -539,10 +539,31 @@ const QUADS: i32 = 32;
 /// as root descriptors, which have no size: a mesh shader's vertex fetch
 /// has no record limit, and a read past the copy reaches whatever the host
 /// placed after it (memory it has freed: the device is removed, upstream
-/// PR #493). `LEONIDA_ROOT_SRV_DIRECT=1` goes back to root descriptors.
+/// PR #493). `LEONIDA_ROOT_SRV_DIRECT=1` goes back to root descriptors; `=0`, as unset, keeps the tables
+/// (before, any value set, `0` too, went back to root descriptors: after TrustNo1/Darner #413).
 pub(crate) fn bounded_root_srvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_ROOT_SRV_DIRECT").is_none())
+    *ON.get_or_init(|| bounded_for(std::env::var_os("LEONIDA_ROOT_SRV_DIRECT").as_deref()))
+}
+
+/// [`bounded_root_srvs`] for a value of `LEONIDA_ROOT_SRV_DIRECT`: bounded unless it is set to something
+/// other than `0`.
+fn bounded_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "0")
+}
+
+#[cfg(test)]
+mod root_srv_direct_tests {
+    use super::bounded_for;
+    use std::ffi::OsStr;
+
+    /// Unset and `0` keep the bounded tables; `1` (any other value) goes back to root descriptors.
+    #[test]
+    fn zero_keeps_the_bounded_tables() {
+        assert!(bounded_for(None));
+        assert!(bounded_for(Some(OsStr::new("0"))));
+        assert!(!bounded_for(Some(OsStr::new("1"))));
+    }
 }
 
 /// One stage of a host pipeline and where its bindings go.
