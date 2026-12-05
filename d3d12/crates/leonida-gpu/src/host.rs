@@ -2277,6 +2277,61 @@ fn list_prelude((allocator, list): Prelude) -> ListPrelude {
     (Mutex::new((allocator, now_ms())), list)
 }
 
+/// What a list's prelude does, found at submission ([`HostList::prepare_prelude`]) and recorded after
+/// ([`HostList::record_prelude`]).
+struct PreludePlan {
+    /// The copies (depth texture, twin, whether into the twin).
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    uploads: Vec<crate::texture::Upload>,
+}
+
+/// A plan and the list whose prelude records it.
+struct PreludeJob {
+    list: *const HostList,
+    plan: PreludePlan,
+}
+
+// SAFETY: the barriers borrow textures that the plan's `Arc`s and the list's states keep alive, and D3D12
+// allocators, lists and resources are free-threaded. `list` is a host list of the submission's `runs`,
+// alive until `Host::submit` has joined the worker ([`preludes::Ticket`] joins when dropped), and nothing
+// else touches its prelude allocator and list meanwhile: the submitting thread only reads its state.
+unsafe impl Send for PreludeJob {}
+
+/// `LEONIDA_ASYNC_PRELUDES` (off by default; `LEONIDA_AB` can switch it, diagnostics builds): a submission's
+/// preludes are recorded by a thread kept for it, while the submitting thread goes on with the last
+/// refreshes, the snapshots and the copies in the card's memory, and it joins before the lists are
+/// sent. Off: recorded in the loop over the lists, as before. The submitting thread reads it once per
+/// submission, so a switch from `LEONIDA_AB` takes hold at the next one; a submission is never half of each.
+/// From Darner (`DARNER_ASYNC_PRELUDES`, PR #322), GPL-3.0-or-later; see [`preludes`].
+fn async_preludes_on() -> bool {
+    crate::asked!("LEONIDA_ASYNC_PRELUDES")
+}
+
+/// The thread that records preludes, started with the first batch. It follows the helpers' priority
+/// ([`crate::cores::Priority`], `LEONIDA_HELPER_PRIORITY`), as the other threads the submitting thread
+/// waits for do, since a prelude worker left at normal priority on a CPU whose cores are all busy
+/// kept the submitting thread waiting at its join (Darner PR #322, iridiumlotus: 7.7 ms a frame on 8 cores).
+fn prelude_worker() -> &'static preludes::Worker<PreludeJob, Option<ID3D12CommandList>> {
+    static WORKER: OnceLock<preludes::Worker<PreludeJob, Option<ID3D12CommandList>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        preludes::Worker::spawn("leonida-prelude", || {
+            let mut priority = crate::cores::Priority::new();
+            move |jobs: Vec<PreludeJob>| {
+                priority.keep();
+                jobs.iter()
+                    .map(|job| {
+                        // SAFETY: see `PreludeJob`.
+                        unsafe { (*job.list).record_prelude(&job.plan) }
+                    })
+                    .collect()
+            }
+        })
+    })
+}
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -6337,6 +6392,7 @@ fn late_line(frames: f64) {
     batch_scratch_line(frames);
     crate::hwrt::report_line(frames);
     allocator_trim_line();
+    preludes::line(frames);
     dynamic_wait_line(frames);
     crate::draw::waits_line(frames);
     #[cfg(feature = "diagnostics")]
@@ -6408,6 +6464,7 @@ mod hud;
 mod trainer;
 mod place;
 mod send;
+mod preludes;
 pub(crate) use send::{goes_as_words, words_under};
 // For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check` (`crate::copystat`).
 #[cfg(feature = "diagnostics")]
@@ -8877,6 +8934,11 @@ impl Host {
         // list the submission names again has the one prelude for all its
         // runs, recorded anew at each, and what a run found stays in it.
         let mut uploaded: Vec<(usize, Vec<crate::texture::Upload>)> = Vec::new();
+        // `LEONIDA_ASYNC_PRELUDES`: recorded by [`prelude_worker`] in the order of the runs while this thread
+        // goes on; the holes in `lists` are filled by the join, ahead of anything that reads them.
+        let overlapped_preludes = async_preludes_on();
+        let mut prelude_slots: Vec<usize> = Vec::new();
+        let mut prelude_jobs: Vec<PreludeJob> = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             let mut uploads = list.prelude_uploads(&mut batch);
@@ -8890,11 +8952,20 @@ impl Host {
                 None => {}
             }
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
-                lists.push(Some(prelude));
+            if let Some(plan) = list.prepare_prelude(&uploads) {
+                if overlapped_preludes {
+                    // (The slot stays empty until the join, in the place the prelude goes: ahead of the list.)
+                    prelude_slots.push(lists.len());
+                    lists.push(None);
+                    prelude_jobs.push(PreludeJob { list: std::ptr::from_ref::<HostList>(list), plan });
+                } else {
+                    lists.push(list.record_prelude(&plan));
+                }
             }
             lists.push(list.list.cast().ok());
         }
+        let ticket = (!prelude_jobs.is_empty()).then(|| prelude_worker().start(std::mem::take(&mut prelude_jobs)));
+        let overlapped_count = prelude_slots.len();
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
@@ -8941,6 +9012,16 @@ impl Host {
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
+        }
+        // The preludes recorded beside this thread are in their slots before anything counts, inserts or
+        // hands over `lists`: the order of the lists is that of the runs, as without the switch.
+        if let Some(ticket) = ticket {
+            let joined = ticket.join();
+            debug_assert_eq!(joined.results.len(), prelude_slots.len());
+            for (slot, recorded) in prelude_slots.iter().copied().zip(joined.results) {
+                lists[slot] = recorded;
+            }
+            preludes::note(overlapped_count, joined.recorded, joined.waited);
         }
         // A title list can leave a buffer promoted to COPY_DEST. Buffers
         // decay to COMMON between ExecuteCommandLists calls, so submit
@@ -10051,7 +10132,10 @@ impl HostList {
     /// copies `uploads` into their host copies: the title's textures the list
     /// reads that this submission found changed
     /// ([`HostList::prelude_uploads`]).
-    fn prelude(&self, uploads: &[crate::texture::Upload]) -> Option<ID3D12CommandList> {
+    ///
+    /// Two steps: this one reads and changes the list's states and gives the plan; [`HostList::record_prelude`]
+    /// records it (beside the submitting thread with `LEONIDA_ASYNC_PRELUDES=1`).
+    fn prepare_prelude(&self, uploads: &[crate::texture::Upload]) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -10147,6 +10231,12 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
+        Some(PreludePlan { syncs, aliasing, to_copy, barriers, uploads: uploads.to_vec() })
+    }
+
+    /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.
+    fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
+        let PreludePlan { syncs, aliasing, to_copy, barriers, uploads } = plan;
         // (Made, if it is the list's first, and recorded: `SPLIT`.)
         #[cfg(feature = "diagnostics")]
         let preluding = std::time::Instant::now();
@@ -10169,12 +10259,12 @@ impl HostList {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
+                    list.ResourceBarrier(aliasing);
                 }
                 if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
+                    list.ResourceBarrier(to_copy);
                 }
-                for (depth, twin, colour) in &syncs {
+                for (depth, twin, colour) in syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 // (The list holds their staging buffers and host copies
@@ -10183,7 +10273,7 @@ impl HostList {
                     upload.record(list);
                 }
                 if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                    list.ResourceBarrier(barriers);
                 }
                 list.Close()
             })
