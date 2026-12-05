@@ -2265,3 +2265,26 @@ The measurements below are Darner's; none were made here (no AMD card on this si
   stretched upscale does (`list.rs`, `fg::tag_plain`). So the snapshot is not ported: a hypothesis from reading the
   code, to confirm on an RDNA 2 or 3 card with `LEONIDA_RELAY=0 LEONIDA_FSR_FRAMEGEN=1` (the 600-present line's
   `on` count above 0).
+
+## The submission's preludes recorded beside the submitting thread (2026-12-05, LEONIDA_ASYNC_PRELUDES)
+
+Ported from TrustNo1/Darner (`DARNER_ASYNC_PRELUDES`, merge f93268c, trustno1-coder; the worker's priority from PR 322
+there, iridiumlotus), GPL-3.0-or-later. The measurements are Darner's; none were made here, and no A/B exists yet.
+
+- **What**: off by default. `HostList::prelude` is two steps now: `prepare_prelude` (reads and changes the list's twin
+  sides and texture states, always on the submitting thread, in the order of the runs) and `record_prelude` (allocator,
+  list, barriers, copies). With the switch, `record_prelude` runs on the thread `leonida-prelude` while the
+  submitting thread does `batch.fill`, `batch.flush`, the snapshots and `card_before`; the thread joins before the
+  `lists` array is read, counted or handed to the sender.
+- **Order**: a hole is left in `lists` where each prelude goes, ahead of its list, and filled at the join; the worker
+  records the jobs one at a time in the order of the runs, so a list named twice is recorded twice as before. A
+  ticket not joined (early return, unwind) joins when dropped; a panic in the worker is given to the joiner.
+- **Priority**: the worker follows `cores::Priority` (`LEONIDA_HELPER_PRIORITY`), like the other threads the
+  submitting thread waits for. Darner: with the worker at normal priority the submitting thread waited 7.7 ms a
+  frame for it on 8 cores (-1.4 to -2.7 ms a frame once raised, one player, standing still, ~9 800 draws).
+- **Read**: `LEONIDA_ASYNC_PRELUDES` once per submission; `LEONIDA_AB` can name it (diagnostics builds).
+- **Not ported**: Darner records two or more distinct lists' preludes in parallel (`each_under`), and its plan carries
+  card copies and aliasing activations that Leonida's prelude does not have.
+- **Log line**: `async preludes (LEONIDA_ASYNC_PRELUDES=1) per frame: ... preludes recorded beside the submitting
+  thread ..., ms gained from the submitting thread, joins that waited for the worker`. To measure: the time of the
+  submitting thread in `LEONIDA_AB=<s>,LEONIDA_ASYNC_PRELUDES`, not a sum over threads.
