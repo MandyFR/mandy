@@ -148,8 +148,10 @@ pub(crate) fn serve(views: &Views, what: usize, at: usize) -> bool {
     if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
         return false;
     }
+    // The protection the view was mapped with (the section's: read-write), not one assumed.
+    let protect = if info.AllocationProtect == 0 { PAGE_READWRITE } else { info.AllocationProtect };
     // SAFETY: a reserved page of a view of the pool's reserved section.
-    if unsafe { VirtualAlloc(page as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    if unsafe { VirtualAlloc(page as *const _, 0x1000, MEM_COMMIT, protect) }.is_null() {
         return false;
     }
     TOUCHED.fetch_add(1, Relaxed);

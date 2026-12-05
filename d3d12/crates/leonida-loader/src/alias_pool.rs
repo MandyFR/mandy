@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 pub const ALIAS_POOL_ENV: &str = "LEONIDA_ALIAS_POOL";
 
 /// The pool's pages of 64 KiB given to the title in place of the console's (2 GiB of addresses): the title
-/// turns the count into bytes in 32 bits.
+/// turns the count into bytes in 32 bits (`shl 16`). 0x8000 << 16 is 0x8000_0000: it fits 32 bits unsigned and
+/// not signed. Not verified here (no disassembly is read): CNF-Larp runs the title with this very count
+/// (`ALIAS_PAGES = 0x8000`), so the title does not take it as a signed value on the paths it measured; a
+/// tester who sees the pool refused or a break in the placer starts here.
 pub const POOL_PAGES: u32 = 0x8000;
 
 /// The build's places (1.0.2.1), from CNF-Larp's table for the same executable: RVAs and a few bytes.
@@ -45,6 +48,13 @@ static GIVEN: AtomicUsize = AtomicUsize::new(0);
 /// Whether the switch asks for the enlarged pool.
 pub fn asked() -> bool {
     std::env::var_os(ALIAS_POOL_ENV).is_some_and(|v| v != "0")
+}
+
+/// Whether an allocation of `n` physical pages is the pool's: the title was given [`POOL_PAGES`] by [`place`]
+/// (the console's own counts, 0x1290 and 0x2C60, are other numbers) and `n` is that.
+pub fn is_pool_allocation(n: usize) -> bool {
+    let given = pool_pages();
+    given != 0 && n == given
 }
 
 /// The pages of the pool the title was given in place of the console's, 0 when it was not enlarged.

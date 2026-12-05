@@ -938,6 +938,9 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// The live sections of the alias pool (`LEONIDA_ALIAS_POOL=1`).
+static POOL_SECTIONS: AtomicUsize = AtomicUsize::new(0);
+
 struct Section {
     handle: HANDLE,
     pages: usize,
@@ -1050,6 +1053,9 @@ impl Drop for Section {
                     Value: base as *mut c_void,
                 })
             };
+        }
+        if self.pool {
+            POOL_SECTIONS.fetch_sub(1, Ordering::AcqRel);
         }
         leonida_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
@@ -1301,7 +1307,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Leonida (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the allocation of the alias pool's size, which the loader
     // gave the title (`leonida_loader::alias_pool`), is the pool: its views are not committed at the mapping.
     // Under Wine a section is committed whole and free until touched, so nothing changes there.
-    let pool = !on_wine() && n == leonida_loader::alias_pool::pool_pages();
+    // One pool at a time (an explicit claim: [`POOL_SECTIONS`] counts the live sections of one): a second
+    // allocation of the same size while the first lives is made as any other.
+    let pool = !on_wine()
+        && leonida_loader::alias_pool::is_pool_allocation(n)
+        && POOL_SECTIONS.load(Ordering::Acquire) == 0;
     if pool {
         super::xmem_alias::enable();
     }
@@ -1340,6 +1350,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             pool,
         }));
+        if pool {
+            POOL_SECTIONS.fetch_add(1, Ordering::AcqRel);
+        }
     }
     tracing::debug!(
         n,

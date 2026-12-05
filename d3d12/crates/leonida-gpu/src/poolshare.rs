@@ -1,6 +1,7 @@
 //! The title's alias pool on the host: the host copies of its render targets share memory where the title has
-//! them share physical pages (`LEONIDA_ALIAS_POOL=1`, and only on a card whose budget is under 10 GiB; off
-//! otherwise, and then nothing here runs).
+//! them share physical pages. **Experimental, and it can corrupt the picture**: it runs only with
+//! `LEONIDA_ALIAS_POOL=1` and `LEONIDA_ALIAS_SHARE=1` both set (`LEONIDA_ALIAS_POOL=1` alone shares nothing,
+//! whatever the card's budget); otherwise nothing here runs.
 //!
 //! Ported from CNF-Larp `crates/larp-gpu/src/poolheap.rs` and `cardmem.rs` (`share_pool`, `SHARE_UNDER`;
 //! GPL-3.0-or-later, ported with Moon's leave), onto this layer's own tables: the pool's pages are those the
@@ -52,10 +53,12 @@ use windows::Win32::Graphics::Direct3D12::{
 /// `LEONIDA_ALIAS_POOL=1`: the alias pool enlarged (`leonida-loader`), its views left uncommitted (`leonida-hle`),
 /// its host copies shared (here).
 pub const ALIAS_POOL_ENV: &str = "LEONIDA_ALIAS_POOL";
-/// `LEONIDA_ALIAS_SHARE=1|0`: sharing forced on or off for the run, whatever the card (with [`ALIAS_POOL_ENV`]).
+/// EXPERIMENTAL, can corrupt the image: `LEONIDA_ALIAS_SHARE=1` (with `LEONIDA_ALIAS_POOL=1`) makes the host copies of the
+/// alias pool's render targets share memory where the title shares pages. Off by default, and never chosen by the card.
 const SHARE_ENV: &str = "LEONIDA_ALIAS_SHARE";
-/// The budget under which the pool's host copies share memory: as a Series S, with a host copy each, the layer
+/// The budget under which sharing was worth it for CNF (they switched it on by it; here only a tester does): as a Series S, with a host copy each, the layer
 /// held 9.4 to 9.7 GB on the card (CNF). The system's budget is under the card's size: a card of 10 GB has about 9.
+#[allow(dead_code)]
 const SHARE_UNDER: u64 = 10 << 30;
 /// The title's page.
 const PAGE: usize = 64 << 10;
@@ -66,24 +69,11 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os(ALIAS_POOL_ENV).is_some_and(|v| v != "0"))
 }
 
-/// Whether the copies share memory now: the switch, and a card budget under [`SHARE_UNDER`] (by the first
-/// figures there are, then for the run: the budget moves while the title runs, and a layout is not taken apart);
-/// `LEONIDA_ALIAS_SHARE` says it whatever the card.
+/// Whether the copies share memory: [`SHARE_ENV`] is `1` (nothing but that sets it: no automatic choice by the
+/// card's budget any more, [`SHARE_UNDER`] is what a tester aims at) and the switch is on. Read once.
 pub(crate) fn share() -> bool {
-    if !enabled() {
-        return false;
-    }
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if let Some(&on) = BY_BUDGET.get() {
-        return on;
-    }
-    match std::env::var(SHARE_ENV).as_deref() {
-        Ok("1") => return true,
-        Ok("0") => return false,
-        _ => {}
-    }
-    let Some([budget, ..]) = crate::host::host().and_then(|h| h.video_memory()) else { return false };
-    *BY_BUDGET.get_or_init(|| crate::card_budget::budget(budget) < SHARE_UNDER)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    enabled() && *ON.get_or_init(|| std::env::var(SHARE_ENV).is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The handles of the sections that are the pool's (`leonida-hle`, at its allocation).
