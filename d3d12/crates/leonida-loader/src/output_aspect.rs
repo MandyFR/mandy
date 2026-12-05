@@ -45,6 +45,12 @@ pub fn for_aspect(value: &str) -> Option<(u32, u32)> {
 /// when the SDR mode row is (`apps/leonida/src/run.rs`).
 pub const DISPLAY_MODE_ENV: &str = "LEONIDA_DISPLAY_MODE";
 
+/// The output size written into the title, `WxH`, for leonida-gpu's composer (`compose.rs`), which centres the
+/// title's 16:9 interface plane at its own shape in an output of another shape: set by `apps/leonida/src/run.rs` once
+/// [`applied`], taken away otherwise, so a value left in the environment does nothing. Darner #143's
+/// `DARNER_NATIVE_OUTPUT`.
+pub const OUTPUT_SIZE_ENV: &str = "LEONIDA_OUTPUT_ASPECT_SIZE";
+
 /// The sizes of the title's mode list (`.rdata` 0x615c0c0, 16 bytes a row): four 16:9 sizes, then the SDR mode.
 pub const LISTED_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 

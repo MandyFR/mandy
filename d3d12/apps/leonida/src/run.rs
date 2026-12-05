@@ -96,6 +96,29 @@ fn output_aspect_display_mode() {
     println!("display        mode {mode} listed for the title in place of 3840x2160 and reported as the display mode");
 }
 
+/// Leonida: the output size `LEONIDA_OUTPUT_ASPECT` wrote into the title, for leonida-gpu's composer, which centres
+/// the title's 16:9 interface in an output of another shape (`OUTPUT_SIZE_ENV`; after Darner (TrustNo1/Darner,
+/// GPL-3.0-or-later) #143, its `DARNER_NATIVE_OUTPUT`). Taken away when the aspect was not written, so a value left
+/// in the environment centres nothing. Before the title runs.
+#[cfg(windows)]
+fn output_aspect_size() {
+    use leonida_loader::output_aspect::{OUTPUT_SIZE_ENV, applied};
+    match applied() {
+        Some((w, h)) => {
+            // SAFETY: the title's code has not run yet, and nothing else reads the environment meanwhile.
+            unsafe { std::env::set_var(OUTPUT_SIZE_ENV, format!("{w}x{h}")) };
+        }
+        None if std::env::var_os(OUTPUT_SIZE_ENV).is_some() => {
+            println!(
+                "display        {OUTPUT_SIZE_ENV} left out: it is set here only when LEONIDA_OUTPUT_ASPECT is written"
+            );
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(OUTPUT_SIZE_ENV) };
+        }
+        None => {}
+    }
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -140,10 +163,11 @@ pub fn run(
     // where the console and the DLSS build are known, before the loader patches the image. Refused without DLSS.
     series_s_output(console);
     // Leonida: the Series X output's shape (`LEONIDA_OUTPUT_ASPECT`, after Darner #143), decided the same way; the
-    // display mode follows it once the loader has written it.
+    // display mode follows it once the loader has written it, and so does the interface's place in the picture.
     output_aspect(console);
     let image = leonida_loader::load(&prepared, &images)?;
     output_aspect_display_mode();
+    output_aspect_size();
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in

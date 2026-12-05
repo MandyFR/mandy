@@ -58,10 +58,26 @@ float clean1(float x) {
 float3 clean(float3 x) {
     return float3(clean1(x.r), clean1(x.g), clean1(x.b));
 }
+// Leonida: the interface plane's place in the picture (OVER_BOX: left, top, right, bottom as fractions of it), set
+// only when the pass is made for a 16:9 interface centred in an output of another shape (`overlay_box`,
+// LEONIDA_OUTPUT_ASPECT); outside the box there is no interface. Without OVER_BOX, OVER_AT is the full-screen sample
+// it always was, token for token, so the program is the same. After Darner (TrustNo1/Darner, GPL-3.0-or-later) #143
+// (its compose.rs `plane` and `Placement::center_legacy_ui`).
+#ifdef OVER_BOX
+float4 over_at(float2 uv) {
+    float4 place = OVER_BOX;
+    float2 f = (uv - place.xy) / (place.zw - place.xy);
+    if (any(f < 0) || any(f > 1)) return 0;
+    return over.SampleLevel(smooth_, f, 0);
+}
+#define OVER_AT(uv) over_at(uv)
+#else
+#define OVER_AT(uv) over.SampleLevel(smooth_, uv, 0)
+#endif
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float3 s = sharpened(v.uv);
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float4 o = OVER_AT(v.uv);
     return float4(clean(o.rgb + s * (1 - clean1(o.a))), 1);
 }
 "#;
@@ -75,7 +91,7 @@ const PQ_SOURCE: &str = r#"
 [RootSignature(RS)]
 float4 ps_pq(V v) : SV_Target {
     float3 s = sharpened(v.uv);
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float4 o = OVER_AT(v.uv);
     float a = clean1(o.a);
     float3 ui = a > 0 ? sdr_to_linear2020(o.rgb / a, PAPER_WHITE) : 0;
     return float4(clean(linear_to_pq(ui * a + pq_to_linear(clean(s)) * (1 - a))), 1);
@@ -88,12 +104,80 @@ pub(crate) fn pq_for(format: DXGI_FORMAT) -> bool {
 }
 
 /// [`source`] with the HDR10 entry point after it ([`PQ_SOURCE`]), its interface at `paper_white` nits.
-fn pq_source(sharpen: f32, clean: bool, paper_white: f32) -> String {
+fn pq_source(sharpen: f32, clean: bool, over_box: Option<[f32; 4]>, paper_white: f32) -> String {
     format!(
         "{}\n#define PAPER_WHITE {paper_white:.1}\n{}{PQ_SOURCE}",
-        source(sharpen, clean),
+        source(sharpen, clean, over_box),
         crate::host::hdr::HLSL
     )
+}
+
+/// Leonida: `LEONIDA_OUTPUT_ASPECT_SIZE=<width>x<height>`, the output size `LEONIDA_OUTPUT_ASPECT` wrote into the
+/// title. Not a setting: the runner (`apps/leonida/src/run.rs`, `output_aspect_size`) sets it once the loader has
+/// written the aspect, and takes it away otherwise. Read here only: with an output of another shape than 16:9 the
+/// title's 16:9 interface plane is centred in the picture at its own shape ([`overlay_box`]). After Darner
+/// (TrustNo1/Darner, GPL-3.0-or-later) #143 (`DARNER_NATIVE_OUTPUT`).
+const OUTPUT_ASPECT_SIZE_ENV: &str = "LEONIDA_OUTPUT_ASPECT_SIZE";
+
+/// `<width>x<height>` (or `X`), both above zero; anything else is no size.
+fn parse_size(value: Option<&str>) -> Option<(u32, u32)> {
+    let (w, h) = value?.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// The output the interface is centred in, from [`OUTPUT_ASPECT_SIZE_ENV`]'s `value`: a size of another shape than
+/// 16:9. Unset, not a size, or 16:9: `None`, and the composer is the one it was.
+fn centring_output(value: Option<&str>) -> Option<(u32, u32)> {
+    parse_size(value).filter(|&(w, h)| u64::from(w) * 9 != u64::from(h) * 16)
+}
+
+/// [`centring_output`] of the environment, read once (at the first two-plane present, after the runner set it).
+pub(crate) fn output_aspect() -> Option<(u32, u32)> {
+    static SIZE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let size = centring_output(std::env::var(OUTPUT_ASPECT_SIZE_ENV).ok().as_deref());
+        if let Some((width, height)) = size {
+            tracing::info!(
+                width,
+                height,
+                "LEONIDA_OUTPUT_ASPECT: the title's 16:9 interface plane is centred in the picture at its own shape"
+            );
+        }
+        size
+    })
+}
+
+/// Where a legacy 16:9 interface plane of `overlay` (width, height) goes in a picture of `picture`'s size: at its own
+/// shape, centred, the full height in a wider picture (21:9, 32:9: pillarboxed), the full width in a narrower one
+/// (16:10, 4:3: letterboxed), as left, top, right, bottom fractions of the picture. `None` when the plane is not 16:9
+/// or the picture is (within a pixel): it is stretched over the whole picture as before. Darner #143's
+/// `Placement::center_legacy_ui`, without its source and destination rectangles (Mandy's planes have none).
+pub(crate) fn center_legacy_ui(
+    (source_width, source_height): (u64, u32),
+    (width, height): (u32, u32),
+) -> Option<[f32; 4]> {
+    if source_height == 0 || source_width * 9 != u64::from(source_height) * 16 || width == 0 || height == 0 {
+        return None;
+    }
+    let band = (u64::from(height) * 16 + 4) / 9;
+    if band < u64::from(width) {
+        let left = (u64::from(width) - band) / 2;
+        return Some([left as f32 / width as f32, 0.0, (left + band) as f32 / width as f32, 1.0]);
+    }
+    let band = (u64::from(width) * 9 + 8) / 16;
+    if band >= u64::from(height) {
+        return None;
+    }
+    let top = (u64::from(height) - band) / 2;
+    Some([0.0, top as f32 / height as f32, 1.0, (top + band) as f32 / height as f32])
+}
+
+/// The interface plane's place for this present ([`center_legacy_ui`]), only while `LEONIDA_OUTPUT_ASPECT` gave
+/// the title an output of another shape than 16:9 ([`output_aspect`]); else `None`, as always before.
+pub(crate) fn overlay_box(overlay: (u64, u32), picture: (u32, u32)) -> Option<[f32; 4]> {
+    output_aspect()?;
+    center_legacy_ui(overlay, picture)
 }
 
 /// Whether the composer's clamp keeps a NaN from coming out black (`clean1` in [`SOURCE`]). On by default;
@@ -103,9 +187,13 @@ fn clean() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_COMPOSE_NAN").is_none_or(|v| v != "0"))
 }
 
-/// [`SOURCE`] with its two settings in front.
-fn source(sharpen: f32, clean: bool) -> String {
-    format!("#define SHARPEN {sharpen:.3}\n#define CLEAN {}\n{SOURCE}", u8::from(clean))
+/// [`SOURCE`] with its two settings in front, and the interface plane's place when it is centred (`OVER_BOX`,
+/// [`overlay_box`]; `None`: nothing more, the program it always was).
+fn source(sharpen: f32, clean: bool, over_box: Option<[f32; 4]>) -> String {
+    let place = over_box
+        .map(|[l, t, r, b]| format!("#define OVER_BOX float4({l:.8}, {t:.8}, {r:.8}, {b:.8})\n"))
+        .unwrap_or_default();
+    format!("#define SHARPEN {sharpen:.3}\n#define CLEAN {}\n{place}{SOURCE}", u8::from(clean))
 }
 
 /// Leonida: how much the scene is sharpened before the interface goes over it (`LEONIDA_SHARPEN`, 0 to 1;
@@ -129,6 +217,15 @@ pub(crate) struct Composer {
     step: u32,
     /// It writes PQ ([`pq_for`]).
     pq: bool,
+    /// Leonida: what a variant with the interface centred is made from (`LEONIDA_OUTPUT_ASPECT`, [`overlay_box`]):
+    /// the vertex program, the swap chain's format and the paper white the PQ program was made with.
+    vs: ID3DBlob,
+    format: DXGI_FORMAT,
+    paper_white: f32,
+    /// The pixel programs with the interface centred, by its place, made at the first present that needs one; `None`
+    /// when one could not be made (then the interface is stretched, as before). Empty unless the switch is applied;
+    /// kept as long as the composer, so no present in flight loses its pipeline.
+    centred: Vec<([f32; 4], Option<ID3D12PipelineState>)>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -136,7 +233,46 @@ unsafe impl Send for Composer {}
 unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
-    compile_source(&source(sharpen(), clean()), entry, target)
+    compile_source(&source(sharpen(), clean(), None), entry, target)
+}
+
+/// The composer's pipeline: the full-screen triangle `vs`, the pixel program `ps`, one target of `format`.
+fn pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: &ID3DBlob,
+    ps: &ID3DBlob,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<ID3D12PipelineState> {
+    // SAFETY: the blobs and the root signature live through the call.
+    unsafe {
+        let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: b.GetBufferPointer(),
+            BytecodeLength: b.GetBufferSize(),
+        };
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            VS: code(vs),
+            PS: code(ps),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = format;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        device.CreateGraphicsPipelineState(&desc)
+    }
 }
 
 fn compile_source(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
@@ -164,56 +300,33 @@ fn compile_source(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::R
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
         let pq = pq_for(format);
+        let white = if pq { crate::host::hdr::paper_white() } else { 0.0 };
         let (vs, ps) = if pq {
-            let white = crate::host::hdr::paper_white();
-            let source = pq_source(sharpen(), clean(), white);
+            let source = pq_source(sharpen(), clean(), None, white);
             tracing::info!(paper_white = white, "HDR: the composer writes PQ, the interface at paper white");
             (compile_source(&source, s!("vs"), s!("vs_5_1"))?, compile_source(&source, s!("ps_pq"), s!("ps_5_1"))?)
         } else {
             (compile(s!("vs"), s!("vs_5_1"))?, compile(s!("ps"), s!("ps_5_1"))?)
         };
-        // SAFETY: the blobs' own bytes, alive through the calls.
-        unsafe {
-            let bytes = |b: &ID3DBlob| {
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-            };
-            let device = &host.device;
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
-            let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: b.GetBufferPointer(),
-                BytecodeLength: b.GetBufferSize(),
-            };
-            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                VS: code(&vs),
-                PS: code(&ps),
-                SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
-                    ..Default::default()
-                },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                NumRenderTargets: 1,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                ..Default::default()
-            };
-            desc.RTVFormats[0] = format;
-            desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
-                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-            let pso = device.CreateGraphicsPipelineState(&desc)?;
-            Ok(Composer {
-                root,
-                pso,
-                views: Vec::new(),
-                step: device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
-                pq,
-            })
-        }
+        let device = &host.device;
+        // SAFETY: the blob's own bytes, alive through the call.
+        let root: ID3D12RootSignature = unsafe {
+            let bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
+            device.CreateRootSignature(0, bytes)?
+        };
+        let pso = pipeline(device, &root, &vs, &ps, format)?;
+        Ok(Composer {
+            root,
+            pso,
+            views: Vec::new(),
+            // SAFETY: a plain query.
+            step: unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) },
+            pq,
+            vs,
+            format,
+            paper_white: white,
+            centred: Vec::new(),
+        })
     }
 
     /// It writes PQ ([`pq_for`]).
@@ -221,10 +334,50 @@ impl Composer {
         self.pq
     }
 
+    /// Leonida: the pipeline with the interface at `place` ([`overlay_box`]), made the first time (a compile, once
+    /// per place: one place a run, as the output's size is). `None` when it could not be made, said once: the
+    /// interface is then stretched over the picture as before. The root signature is the stock one: the place is
+    /// in the program (`OVER_BOX`), not a constant. After Darner (TrustNo1/Darner, GPL-3.0-or-later) #143.
+    fn centred(&mut self, device: &ID3D12Device, place: [f32; 4]) -> Option<ID3D12PipelineState> {
+        if let Some((_, pso)) = self.centred.iter().find(|(p, _)| *p == place) {
+            return pso.clone();
+        }
+        let made = if self.pq {
+            compile_source(&pq_source(sharpen(), clean(), Some(place), self.paper_white), s!("ps_pq"), s!("ps_5_1"))
+        } else {
+            compile_source(&source(sharpen(), clean(), Some(place)), s!("ps"), s!("ps_5_1"))
+        }
+        .and_then(|ps| pipeline(device, &self.root, &self.vs, &ps, self.format));
+        let pso = match made {
+            Ok(pso) => {
+                tracing::info!(
+                    ?place,
+                    pq = self.pq,
+                    "the 16:9 interface centred in the picture (LEONIDA_OUTPUT_ASPECT)"
+                );
+                Some(pso)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    ?place,
+                    "the centred interface's pipeline was not made: the interface is stretched over the picture"
+                );
+                None
+            }
+        };
+        self.centred.push((place, pso.clone()));
+        pso
+    }
+
     /// Draws the two planes over `width` x `height` of `back` from (`left`, `top`).
     /// Each presenter command-list slot owns its own pair of SRVs. The swap
     /// chain may have several outstanding presents; the slot is selected by
     /// the completion fence, and its descriptors are only overwritten on reuse.
+    /// Leonida: `over_box`, the interface plane's place in the picture when it is centred ([`overlay_box`]); `None`
+    /// (always, unless `LEONIDA_OUTPUT_ASPECT` gave the title an output of another shape than 16:9): over all of it,
+    /// with the stock pipeline.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &mut self,
         host: &Host,
@@ -233,7 +386,9 @@ impl Composer {
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
         ((left, top), (width, height)): ((u32, u32), (u32, u32)),
+        over_box: Option<[f32; 4]>,
     ) -> windows::core::Result<()> {
+        let centred = over_box.and_then(|place| self.centred(&host.device, place));
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -276,7 +431,7 @@ impl Composer {
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
+            list.SetPipelineState(centred.as_ref().unwrap_or(&self.pso));
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -337,12 +492,12 @@ mod source_tests {
             unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec() }
         };
         for sharpen in [0.0, 0.6] {
-            let (with, without) = (bytes(&source(sharpen, true)), bytes(&source(sharpen, false)));
+            let (with, without) = (bytes(&source(sharpen, true, None)), bytes(&source(sharpen, false, None)));
             assert_ne!(with, without, "the clamp changed nothing at sharpen {sharpen}");
         }
-        compile_source(&source(0.6, true), s!("vs"), s!("vs_5_1")).expect("the vertex program compiles");
-        assert!(source(0.25, true).starts_with("#define SHARPEN 0.250\n#define CLEAN 1\n"));
-        assert!(source(0.0, false).contains("#define CLEAN 0\n"));
+        compile_source(&source(0.6, true, None), s!("vs"), s!("vs_5_1")).expect("the vertex program compiles");
+        assert!(source(0.25, true, None).starts_with("#define SHARPEN 0.250\n#define CLEAN 1\n"));
+        assert!(source(0.0, false, None).contains("#define CLEAN 0\n"));
     }
 
     /// The HDR10 entry point compiles (sharpened or not, either clamp), and the SDR program is the one it was:
@@ -350,14 +505,111 @@ mod source_tests {
     #[test]
     fn the_hdr10_composer_compiles_and_leaves_the_sdr_one_alone() {
         for (sharpen, clean) in [(0.0, true), (0.6, true), (0.6, false)] {
-            let hdr = pq_source(sharpen, clean, 150.0);
-            assert!(hdr.starts_with(&source(sharpen, clean)));
+            let hdr = pq_source(sharpen, clean, None, 150.0);
+            assert!(hdr.starts_with(&source(sharpen, clean, None)));
             assert!(hdr.contains("#define PAPER_WHITE 150.0\n"));
             compile_source(&hdr, s!("ps_pq"), s!("ps_5_1")).expect("the HDR10 pixel program compiles");
             compile_source(&hdr, s!("vs"), s!("vs_5_1")).expect("the vertex program compiles with it");
         }
-        assert!(!source(0.6, true).contains("ps_pq"), "the SDR source has no HDR code");
+        assert!(!source(0.6, true, None).contains("ps_pq"), "the SDR source has no HDR code");
         assert!(!pq_for(DXGI_FORMAT_R8G8B8A8_UNORM));
+    }
+
+    /// Leonida (`LEONIDA_OUTPUT_ASPECT`, after Darner (TrustNo1/Darner, GPL-3.0-or-later) #143): without a place for
+    /// the interface the SDR and HDR10 programs are byte for byte the ones that sample it over the whole picture, as
+    /// before; with one (21:9's) both compile and are other code.
+    #[test]
+    fn the_centred_interface_is_a_variant_and_the_stock_program_stays() {
+        let bytes = |source: &str, entry: PCSTR| {
+            let blob = compile_source(source, entry, s!("ps_5_1")).expect("the composer's pixel program compiles");
+            // SAFETY: the blob's own bytes, copied while it lives.
+            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec() }
+        };
+        // The sample as it was written before OVER_AT.
+        let stock = |source: String| source.replace("OVER_AT(v.uv)", "over.SampleLevel(smooth_, v.uv, 0)");
+        let place = center_legacy_ui((3840, 2160), (3440, 1440));
+        assert!(place.is_some());
+        for (sharpen, clean) in [(0.0, true), (0.6, true), (0.6, false)] {
+            let plain = source(sharpen, clean, None);
+            assert!(!plain.contains("#define OVER_BOX"), "nothing centred unless asked");
+            assert_eq!(bytes(&plain, s!("ps")), bytes(&stock(plain.clone()), s!("ps")));
+            let centred = source(sharpen, clean, place);
+            let head = format!("#define SHARPEN {sharpen:.3}\n#define CLEAN {}\n#define OVER_BOX ", u8::from(clean));
+            assert!(centred.starts_with(&head), "{centred:.120}");
+            assert_ne!(bytes(&centred, s!("ps")), bytes(&plain, s!("ps")), "the place changed nothing");
+            let hdr = pq_source(sharpen, clean, None, 150.0);
+            assert_eq!(bytes(&hdr, s!("ps_pq")), bytes(&stock(hdr.clone()), s!("ps_pq")));
+            let hdr_centred = pq_source(sharpen, clean, place, 150.0);
+            let changed = bytes(&hdr_centred, s!("ps_pq")) != bytes(&hdr, s!("ps_pq"));
+            assert!(changed, "the place changed nothing in HDR10");
+        }
+    }
+}
+
+/// Leonida: the place of the 16:9 interface in an output of another shape (`LEONIDA_OUTPUT_ASPECT`). Pure maths, no
+/// card. After Darner (TrustNo1/Darner, GPL-3.0-or-later) #143 (its `placement_tests` and draw.rs'
+/// `the_frontend_viewport_follows_the_native_output`).
+#[cfg(test)]
+mod placement_tests {
+    use super::{center_legacy_ui, centring_output, parse_size};
+
+    /// Darner's `legacy_ui_is_centered_at_its_original_aspect`, its destination read directly (Mandy's planes have
+    /// no source or destination rectangle, so its case of a plane the title placed itself does not apply).
+    #[test]
+    fn legacy_ui_is_centered_at_its_original_aspect() {
+        let overlay = (3840, 2160);
+        assert_eq!(center_legacy_ui(overlay, (3840, 1080)), Some([0.25, 0.0, 0.75, 1.0]));
+        assert_eq!(center_legacy_ui(overlay, (2560, 1440)), None);
+        // Narrower outputs: the full width, centred top to bottom.
+        assert_eq!(center_legacy_ui(overlay, (1920, 1440)), Some([0.0, 0.125, 1.0, 0.875]));
+        let sixteen_ten = center_legacy_ui(overlay, (2304, 1440)).unwrap();
+        assert_eq!([sixteen_ten[0], sixteen_ten[2]], [0.0, 1.0]);
+        assert!((sixteen_ten[1] - 72.0 / 1440.0).abs() < 1e-6, "{sixteen_ten:?}");
+        assert!((sixteen_ten[3] - 1368.0 / 1440.0).abs() < 1e-6, "{sixteen_ten:?}");
+        // A plane that is not 16:9 is left as it is.
+        assert_eq!(center_legacy_ui((3840, 1080), (3840, 1080)), None);
+        assert_eq!(center_legacy_ui((0, 0), (3440, 1440)), None);
+        assert_eq!(center_legacy_ui(overlay, (0, 1440)), None);
+    }
+
+    /// Every shape `LEONIDA_OUTPUT_ASPECT` gives (leonida-loader's `output_aspect::for_aspect`): the interface at
+    /// 16:9 within a pixel, centred, inside the picture, the full height when wider and the full width when narrower.
+    #[test]
+    fn each_output_aspect_gets_the_interface_at_16_9() {
+        let shapes = [((2304u32, 1440u32), false), ((3440, 1440), true), ((5120, 1440), true), ((1920, 1440), false)];
+        for (output, wide) in shapes {
+            let [l, t, r, b] = center_legacy_ui((3840, 2160), output).unwrap();
+            let (w, h) = ((r - l) * output.0 as f32, (b - t) * output.1 as f32);
+            assert!((w * 9.0 - h * 16.0).abs() <= 16.0, "{output:?}: {w}x{h}");
+            assert!([l, t, r, b].iter().all(|v| (0.0..=1.0).contains(v)), "{output:?}");
+            assert!((l - (1.0 - r)).abs() * output.0 as f32 <= 1.0, "{output:?}");
+            assert!((t - (1.0 - b)).abs() * output.1 as f32 <= 1.0, "{output:?}");
+            if wide {
+                assert_eq!((t, b), (0.0, 1.0), "{output:?}");
+            } else {
+                assert_eq!((l, r), (0.0, 1.0), "{output:?}");
+            }
+        }
+        // 3440x1440: 440 pixels each side; 5120x1440: a quarter each side.
+        assert_eq!(center_legacy_ui((3840, 2160), (3440, 1440)), Some([440.0 / 3440.0, 0.0, 3000.0 / 3440.0, 1.0]));
+        assert_eq!(center_legacy_ui((3840, 2160), (5120, 1440)), Some([0.25, 0.0, 0.75, 1.0]));
+    }
+
+    /// The output size is read as Darner's `DARNER_NATIVE_OUTPUT` (`the_frontend_viewport_follows_the_native_output`);
+    /// no size, or a 16:9 one, centres nothing.
+    #[test]
+    fn the_output_size_is_read_and_16_9_centres_nothing() {
+        assert_eq!(parse_size(Some("3440x1440")), Some((3440, 1440)));
+        assert_eq!(parse_size(Some(" 5120X1440 ")), Some((5120, 1440)));
+        for bad in ["", "3440", "x1440", "0x1440", "3440x-1", "wide"] {
+            assert_eq!(parse_size(Some(bad)), None, "{bad:?}");
+        }
+        assert_eq!(parse_size(None), None);
+        assert_eq!(centring_output(Some("3440x1440")), Some((3440, 1440)));
+        assert_eq!(centring_output(Some("1920x1440")), Some((1920, 1440)));
+        for off in [None, Some(""), Some("2560x1440"), Some("3840x2160"), Some("wide")] {
+            assert_eq!(centring_output(off), None, "{off:?}");
+        }
     }
 }
 
@@ -444,6 +696,7 @@ mod tests {
                     [(&base, format), (&overlay, format)],
                     &output,
                     ((0, 0), (3, 1)),
+                    None,
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(

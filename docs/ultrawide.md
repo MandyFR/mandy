@@ -190,7 +190,17 @@ up to the 21:9 class the render-target heap is grown to 3200 MB (and the heap ta
 pool stays 710 MB, so the title may stop at its pool check (0x2473e88); above it (32:9 at 1080 lines or more) the
 16:9 budgets are kept. Both are logged.
 
-Not in this step (Darner has them; each needs its own port): centring the 16:9 interface over the wider picture
-(`compose.rs` `Placement::center_legacy_ui`, `host.rs` `present_planes` and a second render target for the UI),
-removing the cinema bars and the menu sides, the F1 menu row, the Streamline UI tag, and the frontend viewport by the
-output's size (`draw.rs`). Until then the interface is drawn stretched or as the title lays it out.
+The interface. With the legacy UI flag set the title presents its interface as a 3840x2160 plane of its own over the
+output-sized scene, and the composer (`d3d12/crates/leonida-gpu/src/compose.rs`) put it over the whole picture,
+stretched. Once the loader has written the aspect, `apps/leonida/src/run.rs` sets `LEONIDA_OUTPUT_ASPECT_SIZE` to the
+output size (and removes a value left over otherwise); with a shape other than 16:9 the composer then puts the 16:9
+plane in the middle at its own shape: the full height in a wider output (21:9: 440 pixels each side at 3440x1440),
+the full width in a taller one (16:10, 4:3), the scene showing beside it (Darner's
+`Placement::center_legacy_ui`). The place is compiled into a second pixel program (`OVER_BOX`), made once at the
+first present that needs it; the root signature and the stock program are unchanged, so with the switch off or at
+16:9 the composer is byte for byte the one it was. Frame generation is not affected: with two planes DLSS-G is given
+no interface plane and FSR 3 the scene plane only (`host.rs` `present_planes`, `fg.rs` `present_start`).
+
+Not in this step (Darner has them; each needs its own port): removing the cinema bars and the menu sides, the F1 menu
+row, the Streamline UI tag (Mandy tags no interface plane yet), and the frontend viewport by the output's size
+(Mandy's `draw.rs` does not have Darner's 2560x1440 legacy-canvas viewport fix it builds on).

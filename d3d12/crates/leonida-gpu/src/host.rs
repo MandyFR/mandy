@@ -14491,6 +14491,18 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        // Leonida: with `LEONIDA_OUTPUT_ASPECT` written into the title and an output of another shape than 16:9, its
+        // 16:9 interface plane goes in the middle of the picture at its own shape (pillarboxed or letterboxed), not
+        // stretched over it (`compose::overlay_box`). `None` otherwise, and the composer draws as it always did.
+        // After Darner (TrustNo1/Darner, GPL-3.0-or-later) #143.
+        let over_box = match &planes {
+            Some((over, ..)) if crate::compose::output_aspect().is_some() => {
+                // SAFETY: a live overlay resource.
+                let over_desc = unsafe { over.GetDesc() };
+                crate::compose::overlay_box((over_desc.Width, over_desc.Height), (width, height))
+            }
+            _ => None,
+        };
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -14653,6 +14665,7 @@ impl Host {
                         [(texture, base_fmt), (over, over_fmt)],
                         &back,
                         ((placed.left, placed.top), (width, height)),
+                        over_box,
                     ) {
                         copy.close();
                         drop(back);
