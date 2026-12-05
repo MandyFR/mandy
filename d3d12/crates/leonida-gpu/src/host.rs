@@ -11097,6 +11097,9 @@ impl HostList {
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
+                    if crate::classes::on() {
+                        crate::classes::note(crate::classes::Kind::TitleCopy, dst, len, len);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
@@ -11130,6 +11133,9 @@ impl HostList {
                     }
                     crate::shadow::elide::cpu_read(src, len);
                     crate::port::filled(src, len);
+                    if crate::classes::on() {
+                        crate::classes::note(crate::classes::Kind::TitleCopy, dst, len, len);
+                    }
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -11141,6 +11147,9 @@ impl HostList {
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
+                    if crate::classes::on() {
+                        crate::classes::note(crate::classes::Kind::TitleCopy, p.dst, p.len, p.len);
+                    }
                     crate::shadow::elide::cpu_read(p.src, p.len);
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
@@ -11172,6 +11181,9 @@ impl HostList {
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
+                    if crate::classes::on() {
+                        crate::classes::note(crate::classes::Kind::Refresh, *address, *len, *len);
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         refreshes += 1;
@@ -13926,6 +13938,7 @@ impl Meter {
         tracing::debug!(target: "leonida_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        crate::classes::presented();
         self.stalls.presented(std::time::Instant::now());
         // A frame shown restarts the freeze report's clock (`LEONIDA_STALL_REPORT`).
         crate::stall::presented();

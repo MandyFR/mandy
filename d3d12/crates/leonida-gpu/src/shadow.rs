@@ -5996,6 +5996,9 @@ impl Shadow {
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
+        if crate::classes::on() {
+            crate::classes::note(crate::classes::Kind::Whole, from, to - from, to - from);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
@@ -6266,6 +6269,9 @@ impl Shadow {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if crate::classes::on() {
+            crate::classes::note(crate::classes::Kind::Copy, from, to - from, to - from);
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() {
@@ -6808,6 +6814,9 @@ impl Shadow {
                 self.note_landing(lo, hi);
             }
             put += merged;
+            if crate::classes::on() {
+                crate::classes::note(crate::classes::Kind::Land, self.start as usize + lo, hi - lo, merged as usize);
+            }
         }
         put
     }
@@ -6835,7 +6844,11 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        let put = unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        if crate::classes::on() {
+            crate::classes::note(crate::classes::Kind::Land, self.start as usize + at, n, put as usize);
+        }
+        put
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this

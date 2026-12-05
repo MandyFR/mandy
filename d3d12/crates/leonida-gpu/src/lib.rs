@@ -29,6 +29,7 @@ mod capture;
 mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod shown;
+pub mod classes;
 #[cfg(windows)]
 mod compose;
 pub mod console;
