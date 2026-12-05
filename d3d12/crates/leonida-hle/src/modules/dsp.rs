@@ -20,7 +20,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -53,6 +53,102 @@ fn gain() -> f32 {
 fn ramp_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_DSP_RAMP").is_some_and(|v| v == "1"))
+}
+
+/// Whether the clipping counters run (`LEONIDA_DSP_CLIP_STATS=1`; off unless set to 1).
+fn clip_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_DSP_CLIP_STATS").is_some_and(|v| v == "1"))
+}
+
+/// The seconds between two clip-stats log lines.
+const CLIP_REPORT_MS: u64 = 10_000;
+
+/// Counters of the convolutions' output samples (`LEONIDA_DSP_CLIP_STATS=1`),
+/// to tell without an ear whether the DSP clips, e.g. at gain 1 against 2.
+/// Relaxed atomics; reported and reset by whichever block comes 10 s after
+/// the last report.
+struct ClipStats {
+    over_one: AtomicU64,
+    over_099: AtomicU64,
+    samples: AtomicU64,
+    blocks: AtomicU64,
+    clipped_blocks: AtomicU64,
+    /// Bits of the largest |x| seen; for non-negative floats they order as the floats do.
+    peak_bits: AtomicU32,
+    /// Milliseconds since the first block at which a line was last written.
+    last_report_ms: AtomicU64,
+}
+
+impl ClipStats {
+    const fn new() -> Self {
+        Self {
+            over_one: AtomicU64::new(0),
+            over_099: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
+            blocks: AtomicU64::new(0),
+            clipped_blocks: AtomicU64::new(0),
+            peak_bits: AtomicU32::new(0),
+            last_report_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts one output block.
+    fn record(&self, block: &[f32]) {
+        let (mut over_one, mut over_099, mut peak) = (0u64, 0u64, 0f32);
+        for &x in block {
+            let a = x.abs();
+            over_one += u64::from(a > 1.0);
+            over_099 += u64::from(a > 0.99);
+            if a > peak {
+                peak = a;
+            }
+        }
+        self.samples.fetch_add(block.len() as u64, Ordering::Relaxed);
+        self.blocks.fetch_add(1, Ordering::Relaxed);
+        if over_one > 0 {
+            self.over_one.fetch_add(over_one, Ordering::Relaxed);
+            self.clipped_blocks.fetch_add(1, Ordering::Relaxed);
+        }
+        if over_099 > 0 {
+            self.over_099.fetch_add(over_099, Ordering::Relaxed);
+        }
+        // NaN fails `a > peak` and so never gets here; infinity does.
+        self.peak_bits.fetch_max(peak.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The log line for the counters so far, which are reset, once `now_ms`
+    /// is `CLIP_REPORT_MS` past the last line; `None` before that.
+    fn report(&self, now_ms: u64, gain: f32, ramp: bool) -> Option<String> {
+        let last = self.last_report_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < CLIP_REPORT_MS
+            || self.last_report_ms.compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return None;
+        }
+        let over_one = self.over_one.swap(0, Ordering::Relaxed);
+        let over_099 = self.over_099.swap(0, Ordering::Relaxed);
+        let samples = self.samples.swap(0, Ordering::Relaxed);
+        let blocks = self.clipped_blocks.swap(0, Ordering::Relaxed);
+        self.blocks.store(0, Ordering::Relaxed);
+        let peak = f32::from_bits(self.peak_bits.swap(0, Ordering::Relaxed));
+        Some(format!(
+            "dsp clip: {over_one} of {samples} samples over 1.0 ({over_099} over 0.99) in {blocks} blocks, peak {peak}, gain {gain}, ramp {}",
+            if ramp { "on" } else { "off" }
+        ))
+    }
+}
+
+static CLIP_STATS: ClipStats = ClipStats::new();
+
+/// Counts a finished output block and writes the line when due.
+fn clip_stats_block(block: &[f32]) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    CLIP_STATS.record(block);
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    if let Some(line) = CLIP_STATS.report(now_ms, gain(), ramp_on()) {
+        tracing::info!("{line}");
+    }
 }
 
 // Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-hle/src/modules/dsp.rs
@@ -305,6 +401,9 @@ pub extern "system" fn XDspSubmitCommand(
         } else {
             convolver.process(input, output, command.gains[0] * gain());
         }
+        if clip_stats_on() {
+            clip_stats_block(output);
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -405,6 +504,43 @@ mod tests {
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn clip_stats_count_a_clipping_block_and_not_a_quiet_one() {
+        let stats = ClipStats::new();
+        stats.record(&[0.5, -0.995, 1.0, 0.0]);
+        let line = stats.report(CLIP_REPORT_MS, 1.0, false).unwrap();
+        assert_eq!(line, "dsp clip: 0 of 4 samples over 1.0 (2 over 0.99) in 0 blocks, peak 1, gain 1, ramp off");
+        stats.record(&[0.2, -1.5, 2.0, 1.01]);
+        stats.record(&[0.1, 0.2]);
+        let line = stats.report(2 * CLIP_REPORT_MS, 2.0, true).unwrap();
+        assert_eq!(line, "dsp clip: 3 of 6 samples over 1.0 (3 over 0.99) in 1 blocks, peak 2, gain 2, ramp on");
+        // reset: the next period starts from nothing
+        let line = stats.report(3 * CLIP_REPORT_MS, 1.0, false).unwrap();
+        assert_eq!(line, "dsp clip: 0 of 0 samples over 1.0 (0 over 0.99) in 0 blocks, peak 0, gain 1, ramp off");
+    }
+
+    #[test]
+    fn clip_stats_report_at_most_every_ten_seconds() {
+        let stats = ClipStats::new();
+        stats.record(&[2.0]);
+        assert!(stats.report(CLIP_REPORT_MS - 1, 1.0, false).is_none());
+        assert!(stats.report(CLIP_REPORT_MS, 1.0, false).is_some());
+        assert!(stats.report(CLIP_REPORT_MS + 5_000, 1.0, false).is_none());
+        // a refused report keeps the counters
+        stats.record(&[2.0]);
+        stats.record(&[0.0]);
+        assert!(stats.report(2 * CLIP_REPORT_MS, 1.0, false).unwrap().contains("1 of 2 samples over 1.0"));
+    }
+
+    #[test]
+    fn clip_stats_are_off_without_the_switch() {
+        // not set in the test environment: nothing is counted by a submitted block
+        if std::env::var_os("LEONIDA_DSP_CLIP_STATS").is_none() {
+            assert!(!clip_stats_on());
+            assert_eq!(CLIP_STATS.samples.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]
