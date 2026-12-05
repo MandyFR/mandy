@@ -428,7 +428,7 @@
   "No connection: the download could not start. Check your internet, then try again.": "Keine Verbindung: Der Download konnte nicht starten. Prüfe deine Internetverbindung und versuche es erneut.",
   "Update server busy": "Update-Server ausgelastet",
   "The update server is busy, try again in a moment. Your game stays playable.": "Der Update-Server ist ausgelastet, versuche es gleich noch einmal. Dein Spiel bleibt spielbar.",
-  "Update source moved to git.leonida.now": "Update-Quelle nach git.leonida.now verschoben",
+  "Update source moved to clearfieldswimming.com": "Update-Quelle nach clearfieldswimming.com verschoben",
   "Download a zip instead": "Stattdessen ein Zip herunterladen",
   "Git could not be installed: {error}": "Git konnte nicht installiert werden: {error}",
   "Git is missing: the game starts on the runtime built earlier, but Update Mandy needs Git. Install it from the banner on the Play page.": "Git fehlt: Das Spiel startet mit der bereits gebauten Laufzeit, aber Mandy aktualisieren braucht Git. Installiere es über das Banner auf der Seite Spielen.",

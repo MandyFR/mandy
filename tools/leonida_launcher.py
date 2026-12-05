@@ -1844,7 +1844,7 @@ def state_for_line(state: str, line: str) -> str:
 
 # ---------------------------------------------------------------- updates
 
-REPO_URL = "https://git.leonida.now/leonida/mandy.git"   # what a zip copy becomes a clone of: the default source
+REPO_URL = "https://clearfieldswimming.com/leonida/mandy.git"   # what a zip copy becomes a clone of: the default source
 REPO_BRANCH = "main"
 # The installed app's mod manager runs on the Python it carries (python_command); this is the last resort.
 PYTHON_WINGET = ["install", "--id", "Python.Python.3.12", "-e", "--source", "winget", "--accept-package-agreements",
@@ -2281,11 +2281,13 @@ def repo_url_problem(url: str) -> str:
     return "Give an https, ssh or git address, like https://host/owner/name."
 
 
-DEFAULT_REPO = "https://git.leonida.now/leonida/mandy"   # what the Repository setting shows and Reset brings back
-# The project's earlier homes on GitHub (both taken down): a clone still following one of them, with no address of
-# the player's own set, is moved to DEFAULT_REPO (migrate_origin).
-OLD_DEFAULT_REPOS = ("https://github.com/ProjectLeonida/mandy", "https://github.com/OreoFR/leonida")
-MOVED_LINE = "Update source moved to git.leonida.now"
+DEFAULT_REPO = "https://clearfieldswimming.com/leonida/mandy"   # what the Repository setting shows and Reset brings back
+# The project's earlier homes: the two on GitHub (both taken down) and git.leonida.now, which forwards to
+# clearfieldswimming.com since 2026-12-05 and will go. A clone still following one of them, with no address of the
+# player's own set, is moved to DEFAULT_REPO (migrate_origin).
+OLD_DEFAULT_REPOS = ("https://github.com/ProjectLeonida/mandy", "https://github.com/OreoFR/leonida",
+                     "https://git.leonida.now/leonida/mandy")
+MOVED_LINE = "Update source moved to clearfieldswimming.com"
 
 
 def plain_repo(url: str) -> str:
@@ -2528,7 +2530,7 @@ def origin_change_due(old: str, new: str) -> bool:
 
 
 # Hosts known to run Gitea or Forgejo (their archive address is /archive/<branch>.zip), the project's own included.
-GITEA_HOSTS = ("codeberg.org", "git.leonida.now")
+GITEA_HOSTS = ("codeberg.org", "git.leonida.now", "clearfieldswimming.com")
 
 
 def gitea_probe(host: str, timeout: float = 5) -> bool:
@@ -3135,7 +3137,7 @@ def build_tools_command(winget: str | None) -> list[str]:
 
 # ---------------------------------------------------------------- the installed app's first start
 
-MAIN_ZIP = "https://git.leonida.now/leonida/mandy/archive/main.zip"   # archive_url(DEFAULT_REPO)
+MAIN_ZIP = "https://clearfieldswimming.com/leonida/mandy/archive/main.zip"   # archive_url(DEFAULT_REPO)
 
 
 def clone_command(git: str, folder: str, url: str = REPO_URL, branch: str = REPO_BRANCH) -> list[str]:
@@ -8468,7 +8470,7 @@ def run_gui() -> int:
                 try:
                     moved = migrate_origin(REPO, self.settings.get("repo_url") or "")
                     if moved:
-                        self.lines.put(("lines", None, [t("Update source moved to git.leonida.now") + "\n"]))
+                        self.lines.put(("lines", None, [t("Update source moved to clearfieldswimming.com") + "\n"]))
                     status = update_status(REPO, fetch=fetch, branch=followed_branch(self.settings, CHANNEL))
                 except Exception as exc:   # a broken git must not take the launcher down
                     status = {"kind": "error", "behind": 0, "detail": str(exc)[:300]}
@@ -8781,7 +8783,7 @@ def run_gui() -> int:
 
         def repo_row(self, card):
             """Mandy repository (update source): where Update Mandy and the update check go. Empty or the default
-            address leave origin alone; Reset to default brings git.leonida.now/leonida/mandy back."""
+            address leave origin alone; Reset to default brings clearfieldswimming.com/leonida/mandy back."""
             px = self.px
             line = tk.Frame(card, bg=PANEL)
             line.grid(row=card.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))

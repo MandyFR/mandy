@@ -481,7 +481,7 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   No answers it with an output line and leaves beta as it is. Picking that branch in the menu from beta does the same
   switch. An empty field is `main` again; an invalid name is refused with the usual message.
 - **A copy downloaded as a zip** has no `.git`. Its Updates card says so, with **Update Mandy**, which makes the
-  folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://git.leonida.now/leonida/mandy.git`,
+  folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://clearfieldswimming.com/leonida/mandy.git`,
   a fetch of `main`, a local `main` following it, and the index set to it with the files left as they are. Every
   tracked file that differs (the zip's older version or your own edit: they cannot be told apart) is then copied to
   `%LOCALAPPDATA%\Leonida\zip-copy-backup-<date>-<time>`, and `main`'s version is checked out over the tracked files.
@@ -513,9 +513,9 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   start too. Under Frame generation, FSR 3 chosen without AMD's files gives a note: PLAY downloads them first, or, with
   the setting off, where Tools fetches them.
 - **Mandy repository (update source)** (Settings > Game folders): where *Update Mandy* and the update check go, and
-  its branch. Empty, or the default `https://git.leonida.now/leonida/mandy` on `main`, changes nothing. A clone still following the
-  project's earlier GitHub homes (taken down) is moved to the default by itself at the next check or *Update Mandy*
-  ("Update source moved to git.leonida.now"); an address of your own is never touched. Another
+  its branch. Empty, or the default `https://clearfieldswimming.com/leonida/mandy` on `main`, changes nothing. A clone still following the
+  project's earlier homes (the two on GitHub, taken down, and `git.leonida.now`, which forwards here) is moved to the default by itself at the next check or *Update Mandy*
+  ("Update source moved to clearfieldswimming.com"); an address of your own is never touched. Another
   address (GitHub, GitLab, Codeberg, Gitea, Forgejo or any git server; never a user name or password in it) is set on
   the clone's `origin` at *Save*, and only `origin`; another branch is checked out at the next *Update Mandy*
   (`git fetch`, then `checkout` tracking `origin/<branch>` or `pull --ff-only`), never over local changes. Without
