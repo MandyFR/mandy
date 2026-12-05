@@ -1877,7 +1877,7 @@ impl Host {
 /// Reject it before creating a device in diagnostics' software-only mode.
 /// LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one.
 /// The value is part of the card's name, any case (`5060`, `RTX 5070`), or
-/// its index in DXGI's order (`#1`). Unset: Windows' default card. A value
+/// its index in DXGI's order (`#1`). Unset: the high-performance card. A value
 /// that matches no hardware card is logged with the list and ignored.
 fn chosen_adapter() -> Option<IDXGIAdapter1> {
     chosen_adapter_logged(true)
@@ -1885,7 +1885,7 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
 
 /// The vendor (`VendorId`) of the card the host device is made on, as
 /// `Host::new` chooses it (the software adapter when diagnostics ask for it,
-/// the card `LEONIDA_ADAPTER` names, else DXGI's first),
+/// the card `LEONIDA_ADAPTER` names, else the high-performance card),
 /// asked before any device is made and without a log line. `None`: not known.
 pub(crate) fn host_card_vendor() -> Option<u32> {
     if cfg!(feature = "diagnostics") && crate::switch::on("LEONIDA_D3D12_WARP") {
@@ -1902,12 +1902,38 @@ pub(crate) fn host_card_vendor() -> Option<u32> {
     }
 }
 
+/// With no `LEONIDA_ADAPTER`: the card Windows ranks as high performance
+/// (the discrete card of a hybrid laptop, not the small integrated one that
+/// is adapter 0), as long as it is a hardware card. `None` (Windows' default
+/// card) when DXGI cannot rank, as under some Wine builds (#3034).
+fn high_performance_adapter(log: bool) -> Option<IDXGIAdapter1> {
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return None;
+        }
+        if log {
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            tracing::info!(
+                adapter = %String::from_utf16_lossy(&desc.Description[..len]),
+                memory_mb = desc.DedicatedVideoMemory / (1024 * 1024),
+                "host device on the high-performance card"
+            );
+        }
+        Some(adapter)
+    }
+}
+
 /// [`chosen_adapter`], which says what it found only with `log`.
 fn chosen_adapter_logged(log: bool) -> Option<IDXGIAdapter1> {
-    let want = std::env::var("LEONIDA_ADAPTER").ok()?;
+    let want = std::env::var("LEONIDA_ADAPTER").unwrap_or_default();
     let want = want.trim();
     if want.is_empty() {
-        return None;
+        return high_performance_adapter(log);
     }
     // SAFETY: plain DXGI adapter queries.
     unsafe {
