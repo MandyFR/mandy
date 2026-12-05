@@ -295,11 +295,11 @@ fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, top: f32, h: f32, device
         ],
     };
     let dim = colour::with_alpha(colour::MUTED, 150);
-    // Short of room, the groups are kept by how much they are needed (move, page, change, close, confirm, the
+    // Short of room, the groups are kept by how much they are needed (move, page, close, change, confirm, the
     // opening combination) and shown in their order. The page key comes second: players did not find how to reach
-    // the other pages when it was the first to go (OreoFR, 2026-12-05).
+    // the other pages when it was the first to go (OreoFR, 2026-12-05). The key that closes the menu stays third.
     let need: [usize; 5] = match device {
-        Device::Keyboard => [0, 2, 1, 4, 3],
+        Device::Keyboard => [0, 2, 4, 1, 3],
         Device::Pad => [0, 1, 3, 2, 4],
     };
     let widths: Vec<f32> = groups.iter().map(|g| g.iter().map(|p| hint_width(f, s, p)).sum()).collect();
