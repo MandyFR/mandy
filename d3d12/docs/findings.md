@@ -2073,8 +2073,11 @@ runs are small: read them as this PC's, not as a rule.
     p90 29.7), and zero in only one frame of 1,153. The frame's median is 42.5 ms.
   - **So** on this PC the steady frame is paced by the frame fence: with two frames in flight, the thread that leads
     the chain works about half of each frame and waits the other half for the fence to reach the previous frame's
-    token, about 64 ms (1.5 frames) after it was handed in. Relief elsewhere (the faults' lock wait above, the
-    submitting thread's work) did not move the frame.
+    token, about 64 ms (1.5 frames) after it was handed in. The faults' lock wait above did not move the frame.
+    Cutting the submitting thread's work did, by less than the cut. #3537's switch (`LEONIDA_CARD_ON_SENDER`, off by
+    default), by turns with three others, two runs: the submitting thread's work -1.79 +-0.42 and -1.85 +-0.22 ms a
+    frame, the token's time to the fence -1.49 +-0.33 and -1.97 +-0.46, the median frame -0.45 +-0.30 and -0.67
+    +-0.27 (see #3537).
 - **The texture passes' time caps in the scene changes.** In the scene changes the submitting thread waits for the
   list ahead of the frame (its texture half, `State::heap_textures`) about 20 ms a frame on average. Against the
   default: `LEONIDA_TEXTURE_STAGE_MS=8` with `LEONIDA_TEXTURE_CATCHUP=0`, two pairs, that wait 20.7 and 19.1 ms
