@@ -6476,6 +6476,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::heap_twin::log(frames);
     crate::port_cbv::log(frames);
+    crate::fresh_stats::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -14001,6 +14002,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         crate::classes::presented();
+        crate::fresh_stats::presented();
         self.stalls.presented(std::time::Instant::now());
         // A frame shown restarts the freeze report's clock (`LEONIDA_STALL_REPORT`).
         crate::stall::presented();

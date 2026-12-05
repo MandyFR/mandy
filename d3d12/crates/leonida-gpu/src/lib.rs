@@ -95,6 +95,7 @@ mod port_journal;
 mod port;
 #[cfg(windows)]
 mod heap_twin;
+mod fresh_stats;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
