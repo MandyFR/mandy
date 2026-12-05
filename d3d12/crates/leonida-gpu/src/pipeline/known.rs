@@ -265,6 +265,36 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
     at
 }
 
+/// The stage named by its number in the files.
+pub(super) fn stage_name(n: u8) -> Option<&'static str> {
+    STAGES.get(usize::from(n)).copied()
+}
+
+/// Calls `f` with the stage, the place, the length and the bytes of each container of `known-shaders.bin`
+/// in `dir`, in file order; nothing if the file is not there. The whole file is read once, a container
+/// at a time. For the fingerprint index of method 0x1c8 ([`super::deserialized_graphics`]).
+pub(super) fn each_container(dir: &Path, mut f: impl FnMut(u8, u64, u32, &[u8])) {
+    let mut places = Vec::new();
+    walk_shaders(dir, |stage, _, place, size| places.push((stage, place, size)));
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut bytes = Vec::new();
+    for (stage, place, size) in places {
+        bytes.resize(size as usize, 0);
+        if file.seek(SeekFrom::Start(place)).is_ok() && file.read_exact(&mut bytes).is_ok() {
+            f(stage, place, size, &bytes);
+        }
+    }
+}
+
+/// The container of `size` bytes at `place` in `known-shaders.bin` of `dir`.
+pub(super) fn read_container(dir: &Path, place: u64, size: u32) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+    file.seek(SeekFrom::Start(place)).ok()?;
+    let mut bytes = vec![0u8; size as usize];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
 fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
