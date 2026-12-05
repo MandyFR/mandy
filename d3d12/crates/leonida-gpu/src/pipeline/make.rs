@@ -1447,8 +1447,14 @@ fn boosting() -> bool {
 /// A worker's own priority between boosts.
 fn base_priority(screens_only: bool) -> i32 {
     use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
-    let lowest = !screens_only && std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-    if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
+    if !screens_only && lowest_workers() { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
+}
+
+/// `LEONIDA_PIPELINE_LOWEST` (on unless `0`), read once: [`base_priority`] runs at every
+/// lowering of a boosted worker.
+fn lowest_workers() -> bool {
+    static LOWEST: OnceLock<bool> = OnceLock::new();
+    *LOWEST.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0"))
 }
 
 /// Serializes the count of waiting draws with the priority change it asks for: a wait that ends
@@ -1839,7 +1845,7 @@ fn spawn_worker(slot: usize, screens_only: bool) -> bool {
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself
             // (`LEONIDA_PIPELINE_LOWEST=0`: level with it, as before).
-            let lowest = !screens_only && std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let lowest = !screens_only && lowest_workers();
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
@@ -1852,6 +1858,8 @@ fn spawn_worker(slot: usize, screens_only: bool) -> bool {
                 // SAFETY: a plain call.
                 u64::from(unsafe { GetCurrentThreadId() }) | (u64::from(screens_only) << 32)
             };
+            // Whether a boost may have left this thread above its base.
+            let mut raised = false;
             loop {
                 let p = next(screens_only);
                 if boosting() {
@@ -1869,6 +1877,17 @@ fn spawn_worker(slot: usize, screens_only: bool) -> bool {
                         use windows::Win32::System::Threading::*;
                         let priority = if waited { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
+                    }
+                    raised = true;
+                } else if raised {
+                    // BOOST was cut (LEONIDA_AB) after a boost: a draw that was waiting when it
+                    // went off never lowers this thread (`wait_ends` is not called without it),
+                    // so the lowering always happens here.
+                    raised = false;
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(base_priority(screens_only)));
                     }
                 }
                 {
