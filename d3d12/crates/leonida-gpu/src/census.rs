@@ -80,7 +80,7 @@ fn tally(what: &'static str, at: &'static Location<'static>, lies: usize) -> &'s
             made: [const { AtomicU64::new(0) }; 2],
         }))
     });
-    *found
+    found
 }
 
 /// The object a counted thing holds: when the device releases it, the thing
