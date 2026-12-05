@@ -265,6 +265,36 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
     at
 }
 
+/// The stage named by its number in the files.
+pub(super) fn stage_name(n: u8) -> Option<&'static str> {
+    STAGES.get(usize::from(n)).copied()
+}
+
+/// Calls `f` with the stage, the place, the length and the bytes of each container of `known-shaders.bin`
+/// in `dir`, in file order; nothing if the file is not there. The whole file is read once, a container
+/// at a time. For the fingerprint index of method 0x1c8 ([`super::deserialized_graphics`]).
+pub(super) fn each_container(dir: &Path, mut f: impl FnMut(u8, u64, u32, &[u8])) {
+    let mut places = Vec::new();
+    walk_shaders(dir, |stage, _, place, size| places.push((stage, place, size)));
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut bytes = Vec::new();
+    for (stage, place, size) in places {
+        bytes.resize(size as usize, 0);
+        if file.seek(SeekFrom::Start(place)).is_ok() && file.read_exact(&mut bytes).is_ok() {
+            f(stage, place, size, &bytes);
+        }
+    }
+}
+
+/// The container of `size` bytes at `place` in `known-shaders.bin` of `dir`.
+pub(super) fn read_container(dir: &Path, place: u64, size: u32) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+    file.seek(SeekFrom::Start(place)).ok()?;
+    let mut bytes = vec![0u8; size as usize];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
 fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
@@ -293,6 +323,35 @@ pub fn keys(dir: &Path) -> Vec<String> {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
     all
+}
+
+/// `LEONIDA_WARM_BAD_FP=1` (off by default): `warm-bad.txt` lines carry the fingerprint
+/// ([`fingerprint`]) a pipeline ended a process on, and [`bad_keys`] keeps it out only under that
+/// one; the game's guard reads it the same way. Off: every line is out for good, as before.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; author of that file in
+/// Darner's history: trustno1-coder; Darner at https://git.gtahub.st/TrustNo1/Darner), GPL-3.0.
+pub fn bad_fp_on() -> bool {
+    std::env::var_os("LEONIDA_WARM_BAD_FP").is_some_and(|v| v == "1")
+}
+
+/// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
+/// <why>`, `<fingerprint> <key>`, or `<key> <why>` without one (out whatever the fingerprint).
+/// A pipeline that ended a process stays out until the translator or the driver changes.
+pub fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
+    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let first = words.next()?;
+            let second = words.next();
+            let (key, recorded) = match second {
+                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
+                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
+            };
+            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
+        })
+        .collect()
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the

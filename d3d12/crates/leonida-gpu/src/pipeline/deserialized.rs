@@ -1,5 +1,6 @@
 //! Device method 0x218: a compute pipeline the title loads precompiled.
-//! `LEONIDA_DESERIALIZED_PIPELINES=1` builds it; unset or `0` keeps the method failing as before.
+//! `LEONIDA_DESERIALIZED_PIPELINES=1` builds it (`3` also builds the graphics ones of method 0x1c8,
+//! see [`super::deserialized_graphics`]); unset or `0` keeps the methods failing as before.
 //!
 //! Clean-room: written from a behaviour note, the kit was not read by the
 //! author of this code.
@@ -20,7 +21,7 @@
 //!
 //! shortcut: the pipeline metadata is copied but not read, and the root
 //! signature word is ignored as in `create_compute`. The graphics method 0x1c8
-//! is not written (its render state is not decoded).
+//! is in [`super::deserialized_graphics`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -70,9 +71,9 @@ static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static UNKNOWN_INTERFACE: AtomicU64 = AtomicU64::new(0);
 static DISTINCT: AtomicU64 = AtomicU64::new(0);
 
-/// Whether `LEONIDA_DESERIALIZED_PIPELINES` turns the method on: `1` (compute)
-/// or `2` (the same for compute; the graphics measurement is not written).
-/// Unset, `0` or anything else is off.
+/// Whether `LEONIDA_DESERIALIZED_PIPELINES` turns the method on: `1` (compute),
+/// `2` (the same for compute; no graphics measurement was written) or `3` (compute and graphics,
+/// [`graphics_enabled`]). Unset, `0` or anything else is off.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -87,11 +88,34 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1" || v == "2")
+    value.is_some_and(|v| v == "1" || v == "2" || v == "3")
+}
+
+/// Whether the graphics method 0x1c8 is on: `LEONIDA_DESERIALIZED_PIPELINES=3` only.
+pub(crate) fn graphics_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = graphics_enabled_for(std::env::var_os("LEONIDA_DESERIALIZED_PIPELINES").as_deref());
+        tracing::info!(
+            on,
+            "deserialized pipelines {}: device method 0x1c8 (graphics)",
+            if on { "on" } else { "off" }
+        );
+        // The index of known-shaders.bin is read from now on, not at the first call.
+        #[cfg(windows)]
+        if on {
+            super::deserialized_graphics::start_file_index();
+        }
+        on
+    })
+}
+
+fn graphics_enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "3")
 }
 
 /// Reads `len` bytes of title memory at `at`; `None` if a page is not readable.
-fn read_title(at: usize, len: usize) -> Option<Vec<u8>> {
+pub(super) fn read_title(at: usize, len: usize) -> Option<Vec<u8>> {
     if at == 0 {
         return None;
     }
@@ -479,7 +503,7 @@ mod tests {
         assert_eq!(program(&by_hand), program(&container_bytes(&p)));
     }
 
-    /// T5: the switch is off unless set to 1 or 2; with it off the method
+    /// T5: the switch is off unless set to 1, 2 or 3 (graphics only with 3); with it off the method
     /// is `unknown_pipeline`, which answers `E_NOTIMPL` with `out` null.
     #[test]
     fn t5_off_keeps_the_old_answer() {
@@ -488,9 +512,14 @@ mod tests {
         for v in ["", "0", "off", "true", "11"] {
             assert!(!enabled_for(Some(OsStr::new(v))), "{v:?}");
         }
-        for v in ["1", "2"] {
+        for v in ["1", "2", "3"] {
             assert!(enabled_for(Some(OsStr::new(v))), "{v:?}");
         }
+        for v in ["", "0", "1", "2", "33", "on"] {
+            assert!(!graphics_enabled_for(Some(OsStr::new(v))), "{v:?}");
+        }
+        assert!(!graphics_enabled_for(None));
+        assert!(graphics_enabled_for(Some(OsStr::new("3"))));
         let mut out = 0x10 as This;
         let hr = crate::device::unknown_pipeline::<0x218>(
             std::ptr::null(),
@@ -502,8 +531,8 @@ mod tests {
         assert!(out.is_null());
     }
 
-    /// T6 concerns the graphics measurement (mode 2), which is not written:
-    /// the graphics method 0x1c8 is still `unknown_pipeline` and hands out nothing.
+    /// T6: `unknown_pipeline::<0x1c8>`, which the graphics method is with the switch below 3,
+    /// hands out nothing.
     #[test]
     fn t6_graphics_still_hands_out_nothing() {
         let mut out = 0x10 as This;

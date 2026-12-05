@@ -36,7 +36,7 @@ const STARTS: u32 = 5;
 /// most 30), `STARTS` times in a row without a pipeline made at most. Off: the first pipeline
 /// left is noted as bad whatever ended the process, as before.
 ///
-/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `after`, `failed_in_a_row`,
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `after`, `failed_in_a_row`,
 /// `pause`), GPL-3.0.
 fn start_retry_on() -> bool {
     std::env::var_os("LEONIDA_WARM_START_RETRY").is_some_and(|v| v == "1")
@@ -73,43 +73,19 @@ fn pause(tries: u32) -> Duration {
     Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
 }
 
-/// `LEONIDA_WARM_BAD_FP=1` (off by default): a pipeline that ended a process is quarantined in
-/// `warm-bad.txt` under the translator and driver it ended it on (`<key> fp=<fingerprint> <why>`;
-/// the key stays first, as the game's guard reads it), and the next precompile skips it only
-/// under that fingerprint: after a translator or driver change it is tried again, in a process of
-/// its own. Lines without a fingerprint (older ones, the game's guard) stay out whatever it is.
-/// Off: every line is a quarantine for good, as before. Not changed: the game's own guard
-/// (`pipeline/guard.rs`) still reads every line, so a pipeline kept out there is not made in a run
-/// either way, as it must not be where the compiler crashes the process.
+/// `LEONIDA_WARM_BAD_FP=1` (off by default, [`known::bad_fp_on`]): a pipeline that ended a process is
+/// quarantined in `warm-bad.txt` under the translator and driver it ended it on
+/// (`<key> fp=<fingerprint> <why>`; the key stays first), and the next precompile, and the game's
+/// guard (`pipeline/guard.rs`), skip it only under that fingerprint: after a translator or driver
+/// change it is tried again. Lines without a fingerprint stay out whatever it is.
 ///
-/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `bad_keys`; Darner's own source
-/// credits TaynanGT's Vice-Tay#316 and BlueCatsz's Belobug#294), GPL-3.0.
-fn bad_fp_on() -> bool {
-    std::env::var_os("LEONIDA_WARM_BAD_FP").is_some_and(|v| v == "1")
-}
-
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; Darner's own source
+/// credits TaynanGT's Vice-Tay#316 and BlueCatsz's Belobug#294; file by trustno1-coder,
+/// https://git.gtahub.st/TrustNo1/Darner), GPL-3.0.
 /// The line `warm-bad.txt` gets for `key` that ended a process (`why`), under `fingerprint` when
-/// [`bad_fp_on`].
+/// [`known::bad_fp_on`].
 fn bad_line(key: &str, why: &str, fingerprint: &str) -> String {
-    if bad_fp_on() { format!("{key} fp={fingerprint} {why}") } else { format!("{key} {why}") }
-}
-
-/// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
-/// <why>`, `<fingerprint> <key>`, or `<key> <why>` without one (out whatever the fingerprint).
-fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
-    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let first = words.next()?;
-            let second = words.next();
-            let (key, recorded) = match second {
-                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
-                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
-            };
-            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
-        })
-        .collect()
+    if known::bad_fp_on() { format!("{key} fp={fingerprint} {why}") } else { format!("{key} {why}") }
 }
 
 /// The fewest pipelines an earlier run's list (`early-pipelines.txt`) must hold for
@@ -127,7 +103,7 @@ const USED_LIST_MIN: usize = 1000;
 /// launcher's `-PrecompileAll` given by hand turns it off for that start. Off: every known
 /// pipeline, as before.
 ///
-/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `used_pipelines_recorded`,
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `used_pipelines_recorded`,
 /// apps/darner/src/main.rs `preload_used`), GPL-3.0.
 fn auto_used(early_list: &str, switch: Option<&str>) -> bool {
     if switch.map(str::trim) != Some("1") {
@@ -156,7 +132,7 @@ fn list_holds(list: &str, at_least: usize) -> bool {
 /// precompile does not end with one process alone on a pipeline of several seconds. Off: by key,
 /// as before.
 ///
-/// Ported from Darner (commit 75441c1, apps/darner/src/warm/schedule.rs, `DARNER_PRELOAD_SCHEDULE`;
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; schedule.rs by Jesper-Andersson, commit a1dde3c; at commit 75441c1, apps/darner/src/warm/schedule.rs, `DARNER_PRELOAD_SCHEDULE`;
 /// its chunks handed out as threads free up are already what this precompile does), GPL-3.0.
 fn schedule_on() -> bool {
     std::env::var_os("LEONIDA_PRELOAD_SCHEDULE").is_some_and(|v| v == "1")
@@ -199,7 +175,7 @@ const ROUNDS_MOST: usize = 5;
 /// the game; they go round again here, until each is answered (made, refused by the driver, or
 /// noted bad) or a pass answers none. Best with `LEONIDA_WARM_START_RETRY=1`.
 ///
-/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `ROUNDS`; its discussion #3217:
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `ROUNDS`; its discussion #3217:
 /// "I had to run the precompilation 2-3 times"), GPL-3.0.
 fn rounds_from(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |n| n.clamp(1, ROUNDS_MOST))
@@ -227,6 +203,68 @@ fn next_round(todo: &mut Vec<usize>, answered: &HashSet<usize>) -> Round {
     } else {
         Round::Again
     }
+}
+
+/// How a worker's go at a chunk ended.
+#[derive(Debug, PartialEq)]
+enum Drive {
+    /// The chunk is answered (or left as it was, for the next round).
+    Done,
+    /// Too many starts in a row failed: the worker takes no more chunks in this round.
+    Stop,
+}
+
+/// Has processes (`make`: `rest` -> how many it made, how it ended, the pipeline it had begun) make
+/// `chunk` until none is left, as a warm worker does. `bad(n, why)` is called for the pipeline a
+/// process ended on; `wait` for the pause before a start again. With `retry`
+/// (`LEONIDA_WARM_START_RETRY`) a process that ended before it began a pipeline is no pipeline's
+/// fault; without, the first one left is bad, as before.
+fn drive(
+    chunk: &[usize],
+    retry: bool,
+    mut make: impl FnMut(&[usize]) -> (usize, Option<String>, Option<usize>),
+    mut bad: impl FnMut(usize, &str),
+    mut wait: impl FnMut(Duration),
+) -> Drive {
+    let mut rest = chunk;
+    let mut failed_starts = 0;
+    while !rest.is_empty() {
+        let (made, ended, at) = make(rest);
+        rest = &rest[made.min(rest.len())..];
+        if retry {
+            match after(rest, ended.is_some(), at) {
+                After::Done => break,
+                After::Blame(i) => {
+                    bad(rest[i], &ended.unwrap_or_default());
+                    rest = &rest[i + 1..];
+                    failed_starts = 0;
+                }
+                After::Again => {
+                    failed_starts = failed_in_a_row(failed_starts, made);
+                    if failed_starts == 0 {
+                        continue;
+                    }
+                    let why = ended.unwrap_or_default();
+                    if failed_starts >= STARTS {
+                        say!("a process to make pipelines ended {STARTS} times before it began one ({why}): this worker stops");
+                        return Drive::Stop;
+                    }
+                    let delay = pause(failed_starts);
+                    say!("a process to make pipelines ended before it began one ({why}); again in {} s", delay.as_secs());
+                    wait(delay);
+                }
+            }
+            continue;
+        }
+        match (ended, rest.split_first()) {
+            (Some(why), Some((&n, after))) => {
+                bad(n, &why);
+                rest = after;
+            }
+            _ => break,
+        }
+    }
+    Drive::Done
 }
 
 fn folder() -> Result<PathBuf> {
@@ -261,8 +299,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = if bad_fp_on() {
-        bad_keys(&bad, &fingerprint)
+    let bad: HashSet<&str> = if known::bad_fp_on() {
+        known::bad_keys(&bad, &fingerprint)
     } else {
         bad.lines().filter_map(|l| l.split(' ').next()).collect()
     };
@@ -310,6 +348,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     };
     let mut names = std::collections::HashMap::new();
     let mut reused = Vec::new();
+    // `LEONIDA_WARM_TWINS`: the pipelines left out for the name of a pipeline made (its twins), by it.
+    let mut twins_of: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
     if content_on && (!all.is_empty() || !backfill.is_empty()) {
         let naming = Instant::now();
         let asked: Vec<usize> = all.iter().chain(&backfill).copied().collect();
@@ -319,8 +359,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         (all, reused) = by_name(&all, &names, &content_done);
         if twins_on() {
             let (kept, twins) = without_twins(&all, &names);
-            if twins > 0 {
-                say!("{twins} pipelines have the name of one made in this pass (LEONIDA_WARM_TWINS): made once");
+            if !twins.is_empty() {
+                say!("{} pipelines have the name of one made in this pass (LEONIDA_WARM_TWINS): made once", twins.len());
+            }
+            for (of, twin) in twins {
+                twins_of.entry(of).or_default().push(twin);
             }
             all = kept;
         }
@@ -366,10 +409,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             for _ in 0..jobs.min(chunks.len()) {
                 s.spawn(|| {
                     'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let mut rest = chunk;
-                        let mut failed_starts = 0;
-                        while !rest.is_empty() {
-                            let (made, ended, at) = child(rest, None, |n, ms, there| {
+                        let stop = drive(
+                            chunk,
+                            start_retry_on(),
+                            |rest| {
+                                child(rest, None, |n, ms, there| {
                                 if ms >= SLOW_MS {
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
@@ -388,50 +432,26 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                     if there && let Some(name) = names.get(&n) {
                                         let _ = writeln!(out, "{by_content} {name}");
                                     }
-                                }
-                            });
-                            rest = &rest[made.min(rest.len())..];
-                            if start_retry_on() {
-                                match after(rest, ended.is_some(), at) {
-                                    After::Done => break,
-                                    After::Blame(i) => {
-                                        let n = rest[i];
-                                        let why = ended.unwrap_or_default();
-                                        say!("pipeline {n} {}: {why}", keys[n]);
-                                        let _ = writeln!(lock(&bad_out), "{}", bad_line(&keys[n], &why, &fingerprint));
-                                        lock(&answered).insert(n);
-                                        lock(&state).2 += 1;
-                                        rest = &rest[i + 1..];
-                                        failed_starts = 0;
-                                    }
-                                    After::Again => {
-                                        failed_starts = failed_in_a_row(failed_starts, made);
-                                        if failed_starts == 0 {
-                                            continue;
+                                    // Its twins are made with it: marked now, so that they stay in `made_now`
+                                    // and go through the library step with it.
+                                    if there {
+                                        for &t in twins_of.get(&n).into_iter().flatten() {
+                                            let _ = writeln!(out, "{mark} {}", keys[t]);
                                         }
-                                        let why = ended.unwrap_or_default();
-                                        if failed_starts >= STARTS {
-                                            say!("a process to make pipelines ended {STARTS} times before it began one ({why}): this worker stops");
-                                            break 'chunks;
-                                        }
-                                        let delay = pause(failed_starts);
-                                        say!("a process to make pipelines ended before it began one ({why}); again in {} s", delay.as_secs());
-                                        std::thread::sleep(delay);
                                     }
                                 }
-                                continue;
-                            }
-                            match (ended, rest.split_first()) {
-                                (Some(why), Some((&n, after))) => {
-                                    // The one it was at.
-                                    say!("pipeline {n} {}: {why}", keys[n]);
-                                    let _ = writeln!(lock(&bad_out), "{}", bad_line(&keys[n], &why, &fingerprint));
-                                    lock(&answered).insert(n);
-                                    lock(&state).2 += 1;
-                                    rest = after;
-                                }
-                                _ => break,
-                            }
+                                })
+                            },
+                            |n, why| {
+                                say!("pipeline {n} {}: {why}", keys[n]);
+                                let _ = writeln!(lock(&bad_out), "{}", bad_line(&keys[n], why, &fingerprint));
+                                lock(&answered).insert(n);
+                                lock(&state).2 += 1;
+                            },
+                            std::thread::sleep,
+                        );
+                        if stop == Drive::Stop {
+                            break 'chunks;
                         }
                     }
                 });
@@ -537,24 +557,29 @@ fn by_name(
 /// `LEONIDA_WARM_TWINS=1` (off by default): of the pipelines to make that have the same name (the
 /// same translated code, root signature and state, [`known::names`]), only the first is made: the
 /// driver keeps a pipeline by what is in it, so the others would be found in its cache. Only with
-/// the marks by content (`LEONIDA_WARM_BY_CONTENT`, which names them). A twin is not marked done by
-/// itself; it is told apart again at the next precompile and found made by its name then.
+/// the marks by content (`LEONIDA_WARM_BY_CONTENT`, which names them). A twin is marked done
+/// (`warm-done.txt`, by key) as soon as the pipeline it was left out for is made, so that it goes
+/// through the library step with it.
 ///
-/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `to_make`, `twins`), GPL-3.0.
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `to_make`, `twins`), GPL-3.0.
 fn twins_on() -> bool {
     std::env::var_os("LEONIDA_WARM_TWINS").is_some_and(|v| v == "1")
 }
 
-/// `all` without the pipelines whose name (`names`) an earlier one of `all` has, and how many were
-/// left out. One with no name is kept.
-fn without_twins(all: &[usize], names: &std::collections::HashMap<usize, String>) -> (Vec<usize>, usize) {
-    let mut seen = HashSet::new();
-    let kept: Vec<usize> = all
-        .iter()
-        .copied()
-        .filter(|n| names.get(n).is_none_or(|name| seen.insert(name.as_str())))
-        .collect();
-    let twins = all.len() - kept.len();
+/// `all` without the pipelines whose name (`names`) an earlier one of `all` has, and the pairs
+/// (the one kept, the twin left out). One with no name is kept.
+fn without_twins(
+    all: &[usize],
+    names: &std::collections::HashMap<usize, String>,
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut first: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let (mut kept, mut twins) = (Vec::new(), Vec::new());
+    for &n in all {
+        match names.get(&n).map(|name| *first.entry(name.as_str()).or_insert(n)) {
+            Some(of) if of != n => twins.push((of, n)),
+            _ => kept.push(n),
+        }
+    }
     (kept, twins)
 }
 
@@ -1121,18 +1146,77 @@ cccc k3
 {fp} {a}
 not a key
 ");
-        let kept = bad_keys(&text, fp);
+        let kept = known::bad_keys(&text, fp);
         assert!(kept.contains(a));
         assert!(!kept.contains(b));
-        assert_eq!(bad_keys(&text, other).into_iter().collect::<Vec<_>>(), [b]);
+        assert_eq!(known::bad_keys(&text, other).into_iter().collect::<Vec<_>>(), [b]);
         // No fingerprint: out whatever it is, as the lines of older builds and of the game's guard.
         let plain = format!("{a} exit code: 1
 ");
-        assert!(bad_keys(&plain, other).contains(a));
+        assert!(known::bad_keys(&plain, other).contains(a));
         // A comment or a short word is no key.
-        assert!(bad_keys("# {a}
+        assert!(known::bad_keys("# {a}
 abc fp=00000000000000aa
 ", fp).is_empty());
+    }
+
+    #[test]
+    fn a_worker_waits_and_starts_again_then_stops_after_five_starts_that_made_none() {
+        // Again -> pause -> Again ... -> Stop (the 5th failed start), the pauses 2, 4, 8, 16 s.
+        let (mut calls, mut waits, mut blamed) = (0, Vec::new(), Vec::new());
+        let stop = drive(
+            &[1, 2, 3],
+            true,
+            |_| {
+                calls += 1;
+                (0, Some("exit code: 0xc0000142".into()), None)
+            },
+            |n, _| blamed.push(n),
+            |d| waits.push(d.as_secs()),
+        );
+        assert_eq!(stop, Drive::Stop);
+        assert_eq!(calls, 5);
+        assert_eq!(waits, [2, 4, 8, 16]);
+        assert!(blamed.is_empty());
+    }
+
+    #[test]
+    fn a_worker_that_made_progress_starts_the_count_again_and_blames_the_pipeline_it_was_at() {
+        let mut runs = vec![
+            // Made one, ended between pipelines: progress, no pause.
+            (1, Some("ended".to_owned()), None),
+            // Never began one: a pause.
+            (0, Some("ended".to_owned()), None),
+            // Began 3 and ended on it: bad, and the chunk goes on after it.
+            (0, Some("crash".to_owned()), Some(3)),
+            // The rest is made.
+            (1, None, None),
+        ]
+        .into_iter();
+        let (mut seen, mut waits, mut blamed) = (Vec::new(), Vec::new(), Vec::new());
+        let stop = drive(
+            &[1, 2, 3, 4],
+            true,
+            |rest| {
+                seen.push(rest.to_vec());
+                runs.next().unwrap()
+            },
+            |n, why| blamed.push((n, why.to_owned())),
+            |d| waits.push(d.as_secs()),
+        );
+        assert_eq!(stop, Drive::Done);
+        assert_eq!(seen, [vec![1, 2, 3, 4], vec![2, 3, 4], vec![2, 3, 4], vec![4]]);
+        assert_eq!(waits, [2]);
+        assert_eq!(blamed, [(3, "crash".to_owned())]);
+    }
+
+    #[test]
+    fn without_the_switch_the_first_pipeline_left_is_blamed_whatever_ended_the_process() {
+        let mut blamed = Vec::new();
+        let mut runs = vec![(0, Some("exit code: 0xc0000142".to_owned()), None), (1, None, None)].into_iter();
+        let stop = drive(&[7, 8], false, |_| runs.next().unwrap(), |n, _| blamed.push(n), |_| panic!("no pause"));
+        assert_eq!(stop, Drive::Done);
+        assert_eq!(blamed, [7]);
     }
 
     #[test]
@@ -1142,8 +1226,8 @@ abc fp=00000000000000aa
         // 4 has no name: kept, as by_name keeps it.
         let (kept, twins) = without_twins(&[1, 2, 3, 4, 5, 6], &names);
         assert_eq!(kept, [1, 2, 4, 6]);
-        assert_eq!(twins, 2);
-        assert_eq!(without_twins(&[], &names), (Vec::new(), 0));
+        assert_eq!(twins, [(1, 3), (2, 5)]);
+        assert_eq!(without_twins(&[], &names), (Vec::new(), Vec::new()));
     }
 
     #[test]
