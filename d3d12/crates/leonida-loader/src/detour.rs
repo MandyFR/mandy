@@ -158,23 +158,25 @@ pub unsafe fn detour(
     let jump = i32::try_from(relay as i64 - (target + 5) as i64)
         .map_err(|_| DetourError::Reach(relay))?;
 
-    // SAFETY: our page, executable whenever a detour in it can run (other
-    // slots of it may be running now); then the function's first bytes, by
-    // contract, made writable for the jump and given their protection back.
+    // SAFETY: the function's first bytes, by contract, made writable first (so a refusal leaves everything as
+    // it was, `original` too), then our page, executable whenever a detour in it can run (other slots of it may
+    // be running now); the jump goes in last, and the protections are given back.
     unsafe {
         let mut old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        let mut was = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            VirtualProtect(target as *const _, len, old, &mut was);
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
         FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
         pages[index].1 = used + SLOT;
         original.store(copy, Ordering::Release);
 
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(DetourError::Protect(target));
-        }
         let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
         // The jump, and traps over what is left of the last instruction.
         entry[0] = 0xE9;
@@ -355,7 +357,7 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     if stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
     }
-    let at = {
+    let to = {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
         let index = match pages.iter().position(serves) {
@@ -367,6 +369,9 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
             }
         };
         let (page, used) = pages[index];
+        // In reach of the call, before anything is written or a slot is used.
+        let to = i32::try_from((page + used) as i64 - (target + 5) as i64)
+            .map_err(|_| DetourError::Reach(page + used))?;
         // SAFETY: our page, executable whenever code in it can run.
         unsafe {
             let mut was = 0u32;
@@ -378,9 +383,8 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
             FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
         }
         pages[index].1 = used + SLOT;
-        page + used
+        to
     };
-    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
     let mut new = vec![0x90u8; old.len()];
     new[0] = 0xE8;
     new[1..5].copy_from_slice(&to.to_le_bytes());
@@ -560,5 +564,60 @@ mod tests {
         unsafe { call_stub(page, &[0xB8, 5, 0, 0, 0, 0xB9, 1, 0, 0, 0], &[0xB8, 9, 0, 0, 0, 0xC3]) }.unwrap();
         assert_eq!(call(page), 9);
         assert_eq!(bytes(page + 5, 5), [0x90; 5]);
+    }
+
+    #[test]
+    fn a_hook_out_of_reach_goes_through_a_relay_near_the_function() {
+        let page = page_with(&FIVE);
+        let hook = page + 0x1_0000_0000;
+        // SAFETY: whole instruction in our page, no thread in it; the function is not called.
+        unsafe { replace(page, &FIVE[..5], hook) }.unwrap();
+        let entry = bytes(page, 5);
+        assert_eq!(entry[0], 0xE9);
+        let rel = i32::from_le_bytes(entry[1..5].try_into().unwrap());
+        let relay = (page + 5).wrapping_add_signed(rel as isize);
+        assert_ne!(relay, hook);
+        assert!(relay.abs_diff(page) < 1 << 31);
+        let slot = bytes(relay, JUMP_LEN);
+        assert_eq!(slot[..6], JUMP);
+        assert_eq!(slot[6..], (hook as u64).to_le_bytes());
+    }
+
+    #[test]
+    fn a_displaced_operand_that_cannot_reach_its_datum_is_refused_before_anything_is_written() {
+        // mov eax, [rip + disp32]: the copy lies on one side of the function or the other, so one of the two
+        // extreme displacements cannot be kept in 32 bits.
+        let mut refused = 0;
+        for disp in [i32::MAX, i32::MIN] {
+            let mut code = vec![0x8B, 0x05];
+            code.extend_from_slice(&disp.to_le_bytes());
+            code.push(0xC3);
+            let page = page_with(&code);
+            static ORIG: AtomicUsize = AtomicUsize::new(0);
+            ORIG.store(0, Ordering::Relaxed);
+            // SAFETY: a whole instruction, the displacement at offset 2; the copy is never run.
+            let result = unsafe { detour(page, &code[..6], &[2], forty_two as *const () as usize, &ORIG) };
+            match result {
+                Err(DetourError::Reach(_)) => {
+                    refused += 1;
+                    assert_eq!(bytes(page, code.len()), code);
+                    assert_eq!(ORIG.load(Ordering::Relaxed), 0);
+                }
+                other => assert!(other.is_ok(), "{other:?}"),
+            }
+        }
+        assert!(refused >= 1);
+    }
+
+    #[test]
+    fn a_stub_over_other_bytes_writes_nothing() {
+        let page = page_with(&[0xB8, 5, 0, 0, 0, 0xC3]);
+        let used = || PAGES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.1).sum::<usize>();
+        let before = used();
+        // SAFETY: refused before it is read.
+        let e = unsafe { call_stub(page, &[0xB8, 6, 0, 0, 0], &[0xC3]) };
+        assert!(matches!(e, Err(DetourError::OtherCode(_))));
+        assert_eq!(bytes(page, 6), [0xB8, 5, 0, 0, 0, 0xC3]);
+        assert!(used() >= before);
     }
 }

@@ -135,19 +135,15 @@ mod tests {
         assert_eq!(band(10.0, &[], 1.0, 1), 2);
     }
 
+    /// One test for everything that touches the global drop: tests run in parallel.
     #[test]
-    fn the_hook_reads_the_titles_thresholds_by_pointer() {
+    fn the_hook_reads_the_titles_thresholds_by_pointer_and_the_drop_is_capped() {
         let t = [1.0f32, 4.0, 16.0];
         set(0);
         assert_eq!(stream_band(2.0, t.as_ptr(), 3, 1.0), 2);
         assert_eq!(stream_band(2.0, std::ptr::null(), 0, 1.0), 3);
         set(1);
         assert_eq!(stream_band(2.0, t.as_ptr(), 3, 1.0), 1);
-        set(0);
-    }
-
-    #[test]
-    fn the_drop_is_capped() {
         set(9);
         assert_eq!(current(), MOST);
         set(0);
