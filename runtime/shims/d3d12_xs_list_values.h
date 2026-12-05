@@ -1162,6 +1162,37 @@ private:
         namespace lvp = leonida::list_value_progress;
         const auto now = Clock::now();
         const std::uint64_t now_ms = GetTickCount64();
+        static const ULONGLONG gate_timeout_ms = []() -> ULONGLONG {
+            char buf[32]{};
+            std::size_t n = 0;
+            if (getenv_s(&n, buf, sizeof(buf), "LEONIDA_GATE_TIMEOUT_MS") != 0 || n <= 1) return 0;
+            return std::strtoull(buf, nullptr, 10);
+        }();
+        if (gate_timeout_ms > 0 && !gates_.empty()) {
+            // Only consider the front-most (lowest fence value) gate on each queue so timeline semaphores
+            // are NEVER signaled out of order.
+            std::vector<const void*> seen_queues;
+            std::size_t oldest = gates_.size();
+            ULONGLONG oldest_age = 0;
+            for (std::size_t i = 0; i < gates_.size(); ++i) {
+                const void* q = gates_[i].queue.get();
+                bool seen = false;
+                for (const void* sq : seen_queues)
+                    if (sq == q) { seen = true; break; }
+                if (seen) continue;
+                seen_queues.push_back(q);
+                if (gates_[i].action) continue;
+                const ULONGLONG age = now_ms >= gates_[i].held_ms ? (now_ms - gates_[i].held_ms) : 0;
+                if (age >= gate_timeout_ms && (oldest == gates_.size() || age > oldest_age)) {
+                    oldest = i;
+                    oldest_age = age;
+                }
+            }
+            if (oldest < gates_.size()) {
+                note_released(gates_[oldest], Reason::stalled, now);
+                return oldest;
+            }
+        }
         lvp::Activity activity;
         activity.releasing = landed_any || pending_releases_.load(std::memory_order_acquire) != 0;
         activity.title_submitting =

@@ -2987,6 +2987,27 @@ bool skip_compute(const std::string& name) {
     return false;
 }
 
+bool skip_graphics(const std::string& name) {
+    static const std::vector<std::string> parts = [] {
+        std::vector<std::string> out;
+        const DWORD need = GetEnvironmentVariableA("LEONIDA_SKIP_GRAPHICS", nullptr, 0);
+        if (need == 0) return out;
+        std::string text(need, '\0');
+        const DWORD n = GetEnvironmentVariableA("LEONIDA_SKIP_GRAPHICS", text.data(), need);
+        if (n == 0 || n >= need) return out;
+        text.resize(n);
+        for (std::size_t at = 0; at <= text.size();) {
+            const std::size_t end = std::min(text.find(',', at), text.size());
+            if (end > at) out.push_back(text.substr(at, end - at));
+            at = end + 1;
+        }
+        return out;
+    }();
+    for (const std::string& part : parts)
+        if (part == "all" || part == "*" || name.find(part) != std::string::npos) return true;
+    return false;
+}
+
 // Graphics pipelines are built at their first draw, not at CreatePipelineState (LEONIDA_LAZY_PIPELINES=0: at
 // creation, as before). The title creates ~50,000 graphics PSOs at startup and draws a small part of them; each live
 // VkPipeline and its shader modules cost the driver ~90 KiB of host memory, ~4.5 GiB for the whole set.
@@ -19351,8 +19372,11 @@ public:
         std::uint64_t spirv_bytes = 0;
         bool graphics_writes_buffer = false;
         bool graphics_reads_glc_buffer = false;
+        std::string skipped_graphics_name;
         for (Stage& stage : stages) {
             if (!stage.entry) continue;
+            if (skipped_graphics_name.empty() && skip_graphics(stage.entry->name))
+                skipped_graphics_name = stage.entry->name;
             if (stage.entry->writes_buffer) graphics_writes_buffer = true;
             if (stage.entry->reads_glc_buffer) graphics_reads_glc_buffer = true;
             // After the f16 link above, which can also edit the pixel shader's words.
@@ -19795,7 +19819,11 @@ public:
         recipe_.depth = depth;
         recipe_.blends = std::move(blends);
         recipe_.blend = blend;
-        if (!lazy_) {
+        if (!skipped_graphics_name.empty()) {
+            graphics_.skipped = true;
+            std::fprintf(stderr, "[rt] d3d12: graphics program %s is skipped (LEONIDA_SKIP_GRAPHICS): its draws are dropped\n",
+                         skipped_graphics_name.c_str());
+        } else if (!lazy_) {
             VkResult compile_status = VK_SUCCESS;
             const bool cache_only = device_.info.cold_graphics_compile;
             const ULONGLONG build_started = device_.order_log ? GetTickCount64() : 0;
