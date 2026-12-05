@@ -145,6 +145,15 @@ fn translate_all(shaders: &[Arc<Shader>]) -> bool {
     }
 }
 
+/// `translates` on `shaders`, false if it panics: the methods run on the title's thread in an
+/// `extern "system"` function, where a panic of the translator would end the process.
+fn translates_guarded(translates: &dyn Fn(&[Arc<Shader>]) -> bool, shaders: &[Arc<Shader>]) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translates(shaders))).unwrap_or_else(|_| {
+        tracing::error!("the translator panicked on a deserialized pipeline's shader; answered as not translated");
+        false
+    })
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);

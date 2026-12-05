@@ -471,7 +471,7 @@ fn make_with(
     let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     let hr = match build(desc) {
         // A shader that does not translate: `E_NOTIMPL` and `out` null, so the title keeps its fallback.
-        Ok(built) if !translates(&built.shaders) => {
+        Ok(built) if !super::translates_guarded(translates, &built.shaders) => {
             UNTRANSLATED.fetch_add(1, Ordering::Relaxed);
             E_NOTIMPL
         }
@@ -682,6 +682,19 @@ mod tests {
         let (hr, out) = call(&p);
         assert_eq!(hr, S_OK);
         assert!(!out.is_null());
+    }
+
+    /// A translator that panics is a stage that does not translate, not a dead process.
+    #[test]
+    fn panicking_translator_is_not_implemented() {
+        let (vs_print, ps_print) = ([0x73; 16], [0x74; 16]);
+        known_container("vertex", vs_print, None, 9);
+        known_container("pixel", ps_print, None, 10);
+        let words = pieces(false, Some(ps_print), vs_print).words();
+        let mut out = 0x10 as This;
+        let hr = make_with(words.as_ptr() as usize, iid(), &mut out, &|_| panic!("translator bug"));
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(out.is_null());
     }
 
     #[test]

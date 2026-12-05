@@ -261,7 +261,7 @@ fn make_with(
             let shaders = vec![super::shader("compute", &bytes)];
             // A shader that does not translate: the old answer (`E_NOTIMPL`, `out` null), so that the
             // title keeps its fallback. Success here would take it away and its draws would be lost.
-            if translates(&shaders) {
+            if super::translates_guarded(translates, &shaders) {
                 let hr = super::hand_out(
                     shaders,
                     #[cfg(windows)]
@@ -402,6 +402,17 @@ mod tests {
 
     fn body(words: &[u64; WORDS], out: &mut This) -> HRESULT {
         make_with(words.as_ptr() as usize, iid(), out, &|_| true)
+    }
+
+    /// A translator that panics is a shader that does not translate, not a dead process.
+    #[test]
+    fn t8_panicking_translator_is_not_implemented() {
+        let p = pieces();
+        let words = description(&p);
+        let mut out = 0x10 as This;
+        let hr = make_with(words.as_ptr() as usize, iid(), &mut out, &|_| panic!("translator bug"));
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(out.is_null());
     }
 
     /// A shader that does not translate: `E_NOTIMPL`, `out` null, counted, nothing handed out.
