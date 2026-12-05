@@ -16,7 +16,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
-use windows_sys::core::{PCSTR, PCWSTR, w};
+use windows_sys::core::{BOOL, PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
@@ -177,23 +177,114 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
         _ => asked,
     };
     let shaped = (width, height) != asked;
-    let mut area = RECT::default();
+    // Leonida: the display asked for ([`display_asked`]), for a top-level window; else the primary display.
+    let number = if parent.is_null() { display_asked() } else { None };
+    let chosen = number.and_then(work_area_of_display);
+    if let (Some(number), None) = (number, chosen) {
+        tracing::warn!(number, "LEONIDA_MONITOR names a display that is not connected: the primary one is used");
+    }
+    let mut area = chosen.unwrap_or_default();
     // SAFETY: `area` receives the primary monitor's work area.
-    let known =
-        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    let known = chosen.is_some()
+        || unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) } != 0;
     let limit = window_limit();
-    let fitted = fit_with_limit(&area, width, height, limit);
-    if !parent.is_null() || known == 0 || fitted == (width, height) {
+    let placed = place(&area, chosen.is_some(), (x, y), (width, height), limit);
+    if !parent.is_null() || !known || placed == (x, y, width, height) {
         if shaped {
             tracing::info!(?asked, to = ?(width, height), "title window given the shape LEONIDA_ASPECT asks for");
         }
         return (x, y, width, height);
     }
-    tracing::info!(?asked, width, height, to = ?fitted, ?limit, "title window fitted to the screen");
-    let (w, h) = fitted;
+    let fitted = (placed.2, placed.3);
+    match chosen.and(number) {
+        Some(number) => {
+            let at = (placed.0, placed.1);
+            tracing::info!(?asked, to = ?fitted, ?at, ?limit, number, "title window opened on the display asked for");
+        }
+        None => tracing::info!(?asked, width, height, to = ?fitted, ?limit, "title window fitted to the screen"),
+    }
+    placed
+}
+
+/// Leonida: where a top-level window asked for at `at` with `size` goes on a display whose work area is `area`:
+/// shrunk to fit it (and `limit`), keeping its proportions, and centred on it. A window that fits stays where and as
+/// it was asked for, unless the display was `chosen` ([`display_asked`]): then it is centred on that display too, or
+/// put at its corner where the title leaves the size to the system (`CW_USEDEFAULT`, or no size at all). With the
+/// corner the title's own place is gone, and with it a show state Windows reads from a `CW_USEDEFAULT` place.
+fn place(
+    area: &RECT,
+    chosen: bool,
+    at: (i32, i32),
+    size: (i32, i32),
+    limit: Option<(i32, i32)>,
+) -> (i32, i32, i32, i32) {
+    let (w, h) = fit_with_limit(area, size.0, size.1, limit);
+    if !chosen && (w, h) == size {
+        return (at.0, at.1, w, h);
+    }
+    if size.0 <= 0 || size.1 <= 0 {
+        return (area.left, area.top, w, h);
+    }
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// Leonida: `LEONIDA_MONITOR=<n>` opens the title's window on the display Windows names `\\.\DISPLAY<n>` (1 is
+/// the first; often the number Windows' display settings show, not always): fitted to that display's work area and
+/// centred on it, where a window that fits the primary display is otherwise left where the title asks for it; a
+/// window that starts borderless ([`fullscreen_asked`]) is then borderless over that display. Unset, not a number
+/// from 1, or a display that is not connected: the primary display, as before. Read where a window is made, a few
+/// times a run. The shape `auto` of the aspect switch is still the primary display's.
+fn display_asked() -> Option<u32> {
+    let value = std::env::var_os("LEONIDA_MONITOR")?;
+    let parsed = value.to_str().and_then(parse_display);
+    if parsed.is_none() {
+        tracing::warn!(?value, "ignoring invalid LEONIDA_MONITOR; expected a display number, 1 or more");
+    }
+    parsed
+}
+
+/// Leonida: a display number as [`display_asked`] takes it: a whole number from 1, spaces around it allowed.
+fn parse_display(value: &str) -> Option<u32> {
+    value.trim().parse().ok().filter(|&n| n > 0)
+}
+
+/// Leonida: the number Windows gives a display, from its device name (`\\.\DISPLAY2` is 2): the digits the name ends in.
+fn display_number(device: &[u16]) -> Option<u32> {
+    let len = device.iter().position(|&c| c == 0).unwrap_or(device.len());
+    let digits = device[..len].iter().rev().take_while(|&&c| (0x30..=0x39).contains(&c)).count();
+    String::from_utf16(&device[len - digits..len]).ok()?.parse().ok()
+}
+
+/// Leonida: the work area of the display Windows numbers `display`, in screen coordinates; none if none is connected.
+fn work_area_of_display(display: u32) -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
+    struct Search {
+        display: u32,
+        area: Option<RECT>,
+    }
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, search: LPARAM) -> BOOL {
+        // SAFETY: `search` is the caller's `Search`, alive for the whole enumeration; `info` has its size set.
+        unsafe {
+            let search = &mut *(search as *mut Search);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0
+                && display_number(&info.szDevice) == Some(search.display)
+            {
+                search.area = Some(info.monitorInfo.rcWork);
+                return 0;
+            }
+        }
+        1
+    }
+    let mut search = Search { display, area: None };
+    // SAFETY: the callback only reads the monitors and writes `search`, which outlives the call.
+    unsafe {
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(visit), (&raw mut search) as LPARAM);
+    }
+    search.area
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
@@ -928,6 +1019,77 @@ mod tests {
             }
             wm::DestroyWindow(a);
             wm::DestroyWindow(b);
+        }
+    }
+
+    /// The primary display: the number Windows gives it (the digits its device name ends in) and its work area.
+    fn primary_display() -> (u32, RECT) {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint,
+        };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: plain queries; `info` has its size set.
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            assert_ne!(GetMonitorInfoW(monitor, (&raw mut info).cast()), 0);
+        }
+        let name = String::from_utf16_lossy(&info.szDevice);
+        let name = name.trim_end_matches('\0');
+        let digits = &name[name.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |at| at + 1)..];
+        (digits.parse().expect("a display's device name ends in its number"), info.monitorInfo.rcWork)
+    }
+
+    /// A framed window made at `(20, 30)` with `LEONIDA_MONITOR` set to `value`, and its place; the variable is
+    /// as it was once the window is made, also when making it panics. Under [`BORDERLESS`], as the other tests
+    /// that look at a window's place.
+    fn framed_with_monitor(value: &str) -> (i32, i32, i32, i32) {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: as where it is set, below.
+                unsafe {
+                    match self.0.take() {
+                        Some(was) => std::env::set_var("LEONIDA_MONITOR", was),
+                        None => std::env::remove_var("LEONIDA_MONITOR"),
+                    }
+                }
+            }
+        }
+        let restore = Restore(std::env::var_os("LEONIDA_MONITOR"));
+        // SAFETY: on Windows the environment is read and written through the system's own calls under std's lock,
+        // so a test on another thread that makes a window meanwhile reads a whole value. The tests that check
+        // where their window is hold `BORDERLESS`, as the caller does; the others do not look at the place.
+        unsafe { std::env::set_var("LEONIDA_MONITOR", value) };
+        let hwnd = framed(20, 30);
+        drop(restore);
+        let rect = rect_of(hwnd);
+        // SAFETY: our window.
+        unsafe { wm::DestroyWindow(hwnd) };
+        rect
+    }
+
+    /// `LEONIDA_MONITOR=<n>` opens a top-level window centred on the work area of the display Windows numbers `n`,
+    /// at the size the title asks for when it fits there.
+    #[test]
+    fn a_window_opens_centred_on_the_display_asked_for() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let (number, work) = primary_display();
+        let left = work.left + (work.right - work.left - 320) / 2;
+        let top = work.top + (work.bottom - work.top - 200) / 2;
+        for value in [number.to_string(), format!(" {number} ")] {
+            assert_eq!(framed_with_monitor(&value), (left, top, left + 320, top + 200), "{value:?}");
+        }
+    }
+
+    /// A display that is not connected, and a value that is no display number, leave the window where the title
+    /// asks for it.
+    #[test]
+    fn a_window_stays_where_asked_without_a_display_to_open_on() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        for value in ["4000000000", "4294967296", "0", "-1", "two", " ", ""] {
+            assert_eq!(framed_with_monitor(value), (20, 30, 340, 230), "{value:?}");
         }
     }
 
