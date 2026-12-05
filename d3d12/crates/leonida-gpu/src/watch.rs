@@ -321,6 +321,11 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
 }
 
+/// [`parts_written`] of one page, without a list.
+pub(crate) fn part_written(page: usize, taken: u64) -> u16 {
+    journal().notes.parts_since(page, taken)
+}
+
 /// Numbers the askings; 0 is "never". Counted up with the journal held
 /// (shared will do: what notes an answer holds it alone).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

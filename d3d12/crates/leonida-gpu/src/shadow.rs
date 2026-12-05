@@ -66,7 +66,17 @@ fn refresh_dirty() -> bool {
 /// of ranges of one copy take in turn; and `nothing_new` says no for them
 /// without looking.
 fn partial_pages() -> bool {
+    #[cfg(test)]
+    if PARTIAL_PAGES_IN_TEST.get() {
+        return true;
+    }
     crate::asked!("LEONIDA_PARTIAL_PAGES")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`partial_pages`], for what this thread does.
+    static PARTIAL_PAGES_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The 4 KiB parts of a page.
@@ -223,7 +233,7 @@ impl CopiedState {
             }
             let oldest = (0..PAGE_PARTS).filter(|k| all >> k & 1 != 0).map(|k| parts[k]).min().unwrap_or(0);
             if oldest != 0 {
-                self.parts.remove(&idx);
+                // (`set` lets go of the parts' notes.)
                 self.set(idx, oldest);
             }
         }
@@ -244,6 +254,10 @@ impl CopiedState {
         if *slot == 0 && now != 0 {
             self.uncopied -= 1;
             self.uncopied_bits[index / 64] &= !(1u64 << (index % 64));
+            // Taken whole: its parts' notes ([`partial_pages`]) say nothing more.
+            if !self.parts.is_empty() {
+                self.parts.remove(&index);
+            }
         } else if *slot != 0 && now == 0 {
             self.uncopied += 1;
             self.uncopied_bits[index / 64] |= 1u64 << (index % 64);
@@ -3118,10 +3132,11 @@ fn take_blocks() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Since the last frame-rate line, of the end pages refreshes hold only in
-/// part and that were never taken whole: bytes copied, and bytes left out
-/// because their parts were in the copy and not written since
-/// ([`partial_pages`]).
+/// Diagnostics, since the last frame-rate line, with [`partial_pages`] on: of
+/// the end pages refreshes hold only in part and that were never taken
+/// whole, bytes copied, and bytes left out because their parts were in the
+/// copy and not written since.
+#[cfg(feature = "diagnostics")]
 pub(crate) static PARTIAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 // Write-combined title memory without write-back (`LEONIDA_WC_NO_BACK`). Ported from
@@ -6116,14 +6131,16 @@ impl Shadow {
         let partial = partial_pages() && ranged == 0;
         let (from, to) = if partial {
             let edges = copied.edges(base, start, end, from, to);
-            CopiedState::trim_edges(base, from, to, &edges, written, |page, taken| crate::watch::parts_written(&[(page, taken)])[0])
+            CopiedState::trim_edges(base, from, to, &edges, written, crate::watch::part_written)
         } else {
             (from, to)
         };
-        if (from, to) != asked {
+        #[cfg(feature = "diagnostics")]
+        if partial && (from, to) != asked {
             PARTIAL[1].fetch_add(((asked.1 - asked.0) - (to - from)) as u64, Ordering::Relaxed);
         }
-        if from < to && ranged == 0 {
+        #[cfg(feature = "diagnostics")]
+        if partial && from < to {
             // The ends held in part and never taken whole: copied below.
             let (lo, hi) = (from / PAGE - base, (to - 1) / PAGE - base);
             let mut edge_bytes = 0;
@@ -8793,6 +8810,46 @@ mod partial_pages_tests {
         refresh(&mut cp, at(1, 15), at(2, 1), 6, &[]);
         assert_eq!(cp.pages[2], 4);
         assert!(!cp.parts.contains_key(&2));
+    }
+
+    /// A page taken whole by `plan_stale` lets go of its parts' notes.
+    #[test]
+    fn a_page_taken_whole_forgets_its_parts() {
+        let mut cp = CopiedState::new(PAGES);
+        refresh(&mut cp, at(6, 3), at(7, 0), 1, &[]);
+        assert!(cp.parts.contains_key(&6));
+        refresh(&mut cp, at(6, 0), at(7, 0), 2, &[]);
+        assert_eq!(cp.pages[6], 2);
+        assert!(cp.parts.is_empty());
+    }
+
+    /// Through `Shadow::copy_stale` itself, on bytes of this process: three
+    /// ranges of one copy cutting pages, so that the two `ranged` slots hold
+    /// others when the first and the last come again. Off, their ends are
+    /// copied again with nothing written; on, nothing is, and the copy holds
+    /// title memory.
+    #[test]
+    fn copy_stale_takes_the_ends_once_with_the_switch() {
+        let room: Vec<u8> = (0..(PAGES + 1) * PAGE).map(|i| (i * 7 + 1) as u8).collect();
+        let title = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        let place = |page: usize, part: usize| title + page * PAGE + part * PART;
+        // Short, the longest, short: the slots hold the last and the longest.
+        let ranges = [(place(0, 1), place(1, 3)), (place(1, 8), place(4, 2)), (place(5, 4), place(5, 6))];
+        for on in [false, true] {
+            PARTIAL_PAGES_IN_TEST.set(on);
+            let mut side = vec![0u8; PAGES * PAGE];
+            let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, false);
+            for &(from, to) in &ranges {
+                assert_eq!(copy.copy_stale(from, to, 1, &[]), to - from, "on={on}: the first refresh copies all of it");
+            }
+            for &(from, to) in [ranges[0], ranges[2]].iter() {
+                let again = copy.copy_stale(from, to, 2, &[]);
+                assert_eq!(again, if on { 0 } else { to - from }, "on={on} [{from:#x}..{to:#x})");
+                assert_eq!(&side[from - title..to - title], &room[from - room.as_ptr() as usize..to - room.as_ptr() as usize]);
+            }
+            drop(copy);
+        }
+        PARTIAL_PAGES_IN_TEST.set(false);
     }
 
     /// A 4 KiB part a range holds only in part is not noted: it is copied

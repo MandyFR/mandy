@@ -52,7 +52,7 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
     tracing::info!(
-        "ends of refreshed ranges held in part, never taken whole, per frame (LEONIDA_PARTIAL_PAGES): {:.1} MB copied, \
+        "ends of refreshed ranges held in part, never taken whole, per frame (counted with LEONIDA_PARTIAL_PAGES on): {:.1} MB copied, \
          {:.1} MB known in the copy and left",
         mb(crate::shadow::PARTIAL[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
         mb(crate::shadow::PARTIAL[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
