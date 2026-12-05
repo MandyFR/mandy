@@ -11,7 +11,7 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -74,9 +74,24 @@ float4 over_at(float2 uv) {
 #else
 #define OVER_AT(uv) over.SampleLevel(smooth_, uv, 0)
 #endif
+// Leonida: the scene's look, set at each present as root constants (`Look`), so the F1 menu changes it without a new
+// pipeline: `exposure` multiplies the scene's linear light (2^EV, `EXPOSURE_ENV`; 1 is off) and `shadow_lift` raises
+// its dark pixels (`SHADOW_LIFT_ENV`, SDR only; 0 is off), both after the sharpening and before the interface goes
+// over it, so the interface keeps its own colour. With both off the scene is the one it was. After TrustNo1/Darner's
+// compose.rs (DARNER_EXPOSURE, DARNER_SHADOW_LIFT), GPL-3.0-or-later.
+cbuffer Look : register(b0) { float exposure; float shadow_lift; };
+// An SDR scene (gamma 2.2): exposed in linear light, then its darks lifted in display space, where bright and
+// saturated pixels are left alone (`dark` is 0 from half the range up).
+float3 looked(float3 s) {
+    if (exposure != 1.0) {
+        s = pow(clean(pow(max(s, 0), 2.2) * exposure), 1.0 / 2.2);
+    }
+    float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
+    return s + shadow_lift * dark * dark;
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
-    float3 s = sharpened(v.uv);
+    float3 s = looked(sharpened(v.uv));
     float4 o = OVER_AT(v.uv);
     return float4(clean(o.rgb + s * (1 - clean1(o.a))), 1);
 }
@@ -94,7 +109,8 @@ float4 ps_pq(V v) : SV_Target {
     float4 o = OVER_AT(v.uv);
     float a = clean1(o.a);
     float3 ui = a > 0 ? sdr_to_linear2020(o.rgb / a, PAPER_WHITE) : 0;
-    return float4(clean(linear_to_pq(ui * a + pq_to_linear(clean(s)) * (1 - a))), 1);
+    // Leonida: the exposure on the scene's linear light, under the interface (`EXPOSURE_ENV`; `Look` in SOURCE).
+    return float4(clean(linear_to_pq(ui * a + pq_to_linear(clean(s)) * exposure * (1 - a))), 1);
 }
 "#;
 
@@ -208,6 +224,75 @@ fn sharpen() -> f32 {
             .filter(|v| v.is_finite())
             .map_or(0.6, |v| v.clamp(0.0, 1.0))
     })
+}
+
+/// Leonida: the scene's exposure offset in EV (`LEONIDA_EXPOSURE`, -2 to +2; unset or 0: off), its linear light
+/// multiplied by 2^EV under the interface, in SDR and HDR10 alike. The value at the start; the F1 menu changes it while
+/// the game runs ([`set_exposure`]). After TrustNo1/Darner's `DARNER_EXPOSURE` (GPL-3.0-or-later).
+const EXPOSURE_ENV: &str = "LEONIDA_EXPOSURE";
+
+/// Leonida: how much the dark pixels of an SDR scene are raised (`LEONIDA_SHADOW_LIFT`, 0 to 0.3; unset or 0: off),
+/// by `lift * dark^2` in display space with `dark = saturate(1 - 2 * max(r, g, b))`, before the interface; highlights
+/// and the interface stay as they are, and an HDR10 scene is left alone. The value at the start; the F1 menu changes
+/// it while the game runs ([`set_shadow_lift`]). After TrustNo1/Darner's `DARNER_SHADOW_LIFT` (GPL-3.0-or-later).
+const SHADOW_LIFT_ENV: &str = "LEONIDA_SHADOW_LIFT";
+
+/// An EV offset from the switch's text: a finite number, clamped to -2..=2; anything else is 0. (Darner's.)
+fn parse_exposure(value: Option<&str>) -> f32 {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-2.0, 2.0)
+}
+
+/// A shadow lift from the switch's text: a finite number, clamped to 0..=0.3; anything else is 0. (Darner's.)
+fn parse_shadow_lift(value: Option<&str>) -> f32 {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 0.3)
+}
+
+/// The factor on linear light for an offset of `ev` stops: +1 EV doubles it, -1 EV halves it, 0 leaves it.
+fn exposure_scale(ev: f32) -> f32 {
+    ev.exp2()
+}
+
+/// The composer's `Look` constants now, as bits: the exposure's factor and the shadow lift. Read from the switches at
+/// the first present, then changed by the F1 menu: one load each per present.
+fn look() -> &'static [std::sync::atomic::AtomicU32; 2] {
+    use std::sync::atomic::AtomicU32;
+    static LOOK: std::sync::OnceLock<[AtomicU32; 2]> = std::sync::OnceLock::new();
+    LOOK.get_or_init(|| {
+        let ev = parse_exposure(std::env::var(EXPOSURE_ENV).ok().as_deref());
+        let lift = parse_shadow_lift(std::env::var(SHADOW_LIFT_ENV).ok().as_deref());
+        if ev != 0.0 || lift != 0.0 {
+            tracing::info!(exposure_ev = ev, shadow_lift = lift, "the scene's exposure and shadow lift (LEONIDA_EXPOSURE, LEONIDA_SHADOW_LIFT)");
+        }
+        [AtomicU32::new(exposure_scale(ev).to_bits()), AtomicU32::new(lift.to_bits())]
+    })
+}
+
+/// The F1 menu set `LEONIDA_EXPOSURE` to `value` (empty: off): the next present shows it.
+pub(crate) fn set_exposure(value: &str) {
+    let ev = parse_exposure(Some(value));
+    look()[0].store(exposure_scale(ev).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(exposure_ev = ev, "F1: the scene's exposure (LEONIDA_EXPOSURE)");
+}
+
+/// The F1 menu set `LEONIDA_SHADOW_LIFT` to `value` (empty: off): the next present shows it.
+pub(crate) fn set_shadow_lift(value: &str) {
+    let lift = parse_shadow_lift(Some(value));
+    look()[1].store(lift.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(shadow_lift = lift, "F1: the scene's shadow lift (LEONIDA_SHADOW_LIFT)");
+}
+
+/// The `Look` root constants for this present (root parameter 1 of the composer's signature).
+fn look_constants() -> [u32; 2] {
+    let [exposure, lift] = look();
+    [exposure.load(std::sync::atomic::Ordering::Relaxed), lift.load(std::sync::atomic::Ordering::Relaxed)]
 }
 
 pub(crate) struct Composer {
@@ -433,6 +518,9 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(centred.as_ref().unwrap_or(&self.pso));
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            // Leonida: the scene's exposure and shadow lift (`Look`: [`EXPOSURE_ENV`], [`SHADOW_LIFT_ENV`]).
+            let look = look_constants();
+            list.SetGraphicsRoot32BitConstants(1, look.len() as u32, look.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -542,6 +630,100 @@ mod source_tests {
             let hdr_centred = pq_source(sharpen, clean, place, 150.0);
             let changed = bytes(&hdr_centred, s!("ps_pq")) != bytes(&hdr, s!("ps_pq"));
             assert!(changed, "the place changed nothing in HDR10");
+        }
+    }
+}
+
+/// Leonida: the scene's exposure and shadow lift (`LEONIDA_EXPOSURE`, `LEONIDA_SHADOW_LIFT`). No card: the switches'
+/// reading, the factor, and the programs carrying the `Look` constants where Darner's (TrustNo1/Darner,
+/// GPL-3.0-or-later) `exposure_tests` have them.
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    #[test]
+    fn exposure_text_is_parsed_and_clamped() {
+        for (text, ev) in [
+            (None, 0.0),
+            (Some(""), 0.0),
+            (Some("abc"), 0.0),
+            (Some("NaN"), 0.0),
+            (Some("inf"), 0.0),
+            (Some("0"), 0.0),
+            (Some("-1"), -1.0),
+            (Some(" 0.5 "), 0.5),
+            (Some("+1"), 1.0),
+            (Some("1.25"), 1.25),
+            (Some("9"), 2.0),
+            (Some("-9"), -2.0),
+        ] {
+            assert_eq!(parse_exposure(text), ev, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn shadow_lift_text_is_parsed_and_clamped() {
+        for (text, lift) in [
+            (None, 0.0),
+            (Some(""), 0.0),
+            (Some("lots"), 0.0),
+            (Some("NaN"), 0.0),
+            (Some("0.15"), 0.15),
+            (Some(" 0.3 "), 0.3),
+            (Some("1"), 0.3),
+            (Some("-0.1"), 0.0),
+        ] {
+            assert_eq!(parse_shadow_lift(text), lift, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_exposure_factor_is_two_to_the_ev_and_one_when_off() {
+        assert_eq!(exposure_scale(0.0), 1.0, "off: the scene is the one it was");
+        assert_eq!(exposure_scale(1.0), 2.0);
+        assert_eq!(exposure_scale(-1.0), 0.5);
+        assert_eq!(exposure_scale(2.0), 4.0);
+        assert!((exposure_scale(0.5) - std::f32::consts::SQRT_2).abs() < 1e-6);
+        // Every value the F1 menu offers is in the switch's bounds.
+        for ev in ["-1", "-0.5", "", "0.5", "1"] {
+            assert!((-2.0..=2.0).contains(&parse_exposure(Some(ev))));
+        }
+    }
+
+    /// The shader's `looked` in f32: neutral when off, and the lift leaves bright and saturated pixels as they are.
+    #[test]
+    fn the_lift_raises_darks_only_and_off_changes_nothing() {
+        let looked = |s: [f32; 3], exposure: f32, lift: f32| {
+            let s = if exposure != 1.0 { s.map(|c| (c.max(0.0).powf(2.2) * exposure).clamp(0.0, 1.0).powf(1.0 / 2.2)) } else { s };
+            let dark = (1.0 - 2.0 * s[0].max(s[1]).max(s[2])).clamp(0.0, 1.0);
+            s.map(|c| c + lift * dark * dark)
+        };
+        for s in [[0.0, 0.0, 0.0], [0.1, 0.2, 0.05], [0.5, 0.5, 0.5], [1.0, 0.0, 0.0]] {
+            assert_eq!(looked(s, 1.0, 0.0), s, "off");
+            if s.iter().any(|&c| c >= 0.5) {
+                assert_eq!(looked(s, 1.0, 0.3), s, "a highlight is left alone");
+            }
+        }
+        assert_eq!(looked([0.0; 3], 1.0, 0.3), [0.3; 3], "black is raised by the whole lift");
+        let brighter = looked([0.2; 3], 2.0, 0.0)[0];
+        assert!((brighter - (0.2f32.powf(2.2) * 2.0).powf(1.0 / 2.2)).abs() < 1e-6 && brighter > 0.2);
+    }
+
+    /// Both programs read the `Look` constants from the root signature's constants and compile with them.
+    #[test]
+    fn the_programs_carry_the_look() {
+        assert!(SOURCE.contains("RootConstants(num32BitConstants=2, b0"));
+        assert!(SOURCE.contains("cbuffer Look : register(b0) { float exposure; float shadow_lift; };"));
+        assert!(SOURCE.contains("float3 s = looked(sharpened(v.uv));"));
+        assert!(PQ_SOURCE.contains("pq_to_linear(clean(s)) * exposure * (1 - a)"));
+        assert!(!PQ_SOURCE.contains("looked("), "no shadow lift on an HDR10 scene, as Darner");
+        // The descriptor table stays root parameter 0 (what `record` and other passes bind at 0).
+        let rs = SOURCE.lines().find(|l| l.starts_with("#define RS")).unwrap();
+        assert!(rs.find("DescriptorTable").unwrap() < rs.find("RootConstants").unwrap());
+        for sharpen in [0.0, 0.6] {
+            compile_source(&source(sharpen, true, None), s!("ps"), s!("ps_5_1")).expect("the SDR program compiles");
+            compile_source(&pq_source(sharpen, true, None, 150.0), s!("ps_pq"), s!("ps_5_1"))
+                .expect("the HDR10 program compiles");
         }
     }
 }

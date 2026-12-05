@@ -2253,6 +2253,35 @@ wrote it has a laptop panel Windows shows in SDR (DXGI: G22 P709, about 270 nits
   and with `LEONIDA_HDR_PAPER_WHITE` changed, the F1 menu and F3 panel, with and without frame generation. The same run with
   Windows HDR off must give one warning line and the SDR picture.
 
+## Exposure, shadow lift and the HDR state in F1/F3 (2026-12-05, D3D12-EXPOSURE-SHADOW-LIFT-HDR-STATE)
+
+Ported from TrustNo1/Darner (GPL-3.0-or-later, read at 75441c1): `DARNER_EXPOSURE` and `DARNER_SHADOW_LIFT` in its
+compose.rs, the display probe `display_hdr` of its host/hdr.rs, its F1 HDR row (`about_hdr`) and F3's "HDR N NITS".
+Not run in game on this side.
+
+- **`LEONIDA_EXPOSURE`** (EV, -2 to +2, default off) and **`LEONIDA_SHADOW_LIFT`** (0 to 0.3, default off), F1
+  Display page, group Brightness, live. The composer (`leonida-gpu/src/compose.rs`) takes them as two root constants
+  (`Look`, root parameter 1 after the descriptor table), set at each present from two atomics: a change in F1 makes no
+  new pipeline. Order as Darner's: the scene sampled and sharpened (`LEONIDA_SHARPEN`), then in SDR decoded (gamma
+  2.2), scaled by 2^EV, clamped and encoded, then `lift * dark^2` added (`dark = saturate(1 - 2 * max(rgb))`, so
+  pixels from half the range up and the interface are left alone), then the interface over it. In HDR10 the PQ scene is
+  decoded, scaled by 2^EV and blended with the interface at paper white before it is encoded; the lift is SDR only, as
+  in Darner. With both off the shader multiplies by 1 and adds 0: the same picture. The 10-bit composition under frame
+  generation uses the same SDR maths (only the buffer is wider).
+- **Not covered**: a frame without two planes is copied, not drawn, so it shows no exposure (Darner draws it then);
+  the title presents two planes in play. A picture without the interface for frame generation (another branch's
+  `record_scene_only`) binds the same root signature and must set the same two constants, or the generated frames
+  would differ in brightness from the shown ones.
+- **HDR state**: `host/hdr.rs` `status()`. With `LEONIDA_HDR` off nothing is asked (the first port's rule). On:
+  shown (the peak the title was told), waiting for an HDR scene plane, refused by the swap chain, or, when the title was
+  told SDR at the start, what Windows says now (`DisplayConfigGetDeviceInfo` advanced colour state of the display the
+  start went by, at most every 2 s): HDR turned on since the start, off in Windows, display cannot do HDR. F1 shows it
+  as the HDR10 row's help line (every build); the F3 panel (diagnostics builds) adds "HDR N nits" to the output row while
+  HDR is shown.
+- **Shown by default** (the beta's rule for new features, OreoFR 2026-12-05): the Brightness rows and the HDR state are
+  on unless `LEONIDA_MENU_BRIGHTNESS=0` (rows hidden; their values still apply) or `LEONIDA_HDR_STATE=0` (the row's
+  fixed help line, no peak in F3, Windows never asked). The values themselves start neutral (EV 0, lift 0).
+
 ## FSR 4 frame generation on AMD cards (2026-12-04, LEONIDA_FSR_FRAMEGEN=4)
 
 Ported from TrustNo1/Darner 5b835457d, 1fda65f3b, b314ddb48 and a48bcd47a (trustno1-coder, GPL-3.0-or-later).
