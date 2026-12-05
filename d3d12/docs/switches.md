@@ -201,6 +201,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CARD_BUFFERS_MIN_KB` | see the code |  | yes | yes | `leonida-gpu/shadow.rs` +1 | With the title's buffers of a megabyte and more on the card that is a hundred copies; with the small ones too (`LEONIDA_CARD_BUFFERS_MIN_KB=64`) it was 3,540 copies times 29 submissions, 2.4 ms a frame of the submitting... |
 | `LEONIDA_CARD_BUFFERS_MIN_MB` | see the code |  | yes |  | `leonida-gpu/shadow.rs` +1 | Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and optional explicit MiB overrides from `LEONIDA_CARD_BUFFERS_MIN_MB` / `LEONIDA_CARD_BUFFERS_MB`. |
 | `LEONIDA_CARD_COMPARE_JOIN` | on, `0` turns it off | yes |  |  | `leonida-gpu/host.rs` | Whether the compares of ranges of one copy in the card's memory whose pieces and result places follow each other go in one pass (`LEONIDA_CARD_COMPARE_JOIN=0`: a pass each, as before). |
+| `LEONIDA_CARD_FETCH` | off unless set and not `0` |  |  |  | `leonida-gpu/commit_breakdown.rs` +1 | Whether the compare's own list fetches the pieces it flagged into memory of the PC (`LEONIDA_CARD_FETCH=1`, off by default; on only with flights sent ahead, [`late`], and not with `LEONIDA_RELAY_COPY=1`). |
+| `LEONIDA_CARD_FETCH_MB` | see the code |  |  |  | `leonida-gpu/host.rs` | It holds a buffer of 64 MiB and one of 1 MiB in the PC's memory once the first card copy is made (`LEONIDA_CARD_FETCH_MB` for another size, 4 to 512), counted as `card_fetch_slots` in `LEONIDA_COMMIT_BREAKDOWN`. |
 | `LEONIDA_CARD_HASH_LEN` | see the code |  |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_CARD_HASH_LEN=0`: the whole buffer. |
 | `LEONIDA_CARD_QUEUE` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` | Whether [`card_dirty`] takes the copies that changed from that queue (`LEONIDA_CARD_QUEUE=0`: it goes through every copy in the card's memory, as before). |
 | `LEONIDA_CARD_REHASH_RUNS` | see the code |  | yes |  | `leonida-gpu/host.rs` +3 | ... are hashed in runs of pieces that touch, each piece once (`LEONIDA_CARD_REHASH_RUNS=1`; off by default), and not in a pass per range sent up.... |
@@ -292,7 +294,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_FAULT_BOOK_AT` | see the code |  |  |  | `leonida-gpu/faultbook.rs` | ...efresh, asked about), for 40 frames from each of the times `LEONIDA_FAULT_BOOK_AT` gives (seconds after the start; 150,210,270 unless given).... |
 | `LEONIDA_FENCE_BLOCK` | on, `0` turns it off | yes |  |  | `leonida-gpu/fence.rs` | `LEONIDA_FENCE_BLOCK=0` gives back what was before: fail at once (or after 250 ms when submissions are `late`). |
 | `LEONIDA_FENCE_CHECK` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_FENCE_CHECK=0`: goes on, as before. |
-| `LEONIDA_FETCH_CHECK` | see the code |  | yes | yes | `leonida-gpu/host/menu.rs` +3 | Pieces of card copies that came down while a later flight was writing them (`LEONIDA_FETCH_CHECK`, with `LEONIDA_RELAY_COPY`). |
+| `LEONIDA_FETCH_CHECK` | see the code |  | yes | yes | `leonida-gpu/host.rs` +4 | Pieces of card copies that came down while a later flight was writing them (`LEONIDA_FETCH_CHECK`, with `LEONIDA_RELAY_COPY`). |
 | `LEONIDA_FG_GBUFFER` | see the code |  |  | yes | `leonida-gpu/fg.rs` +1 | Whether the G-buffer pass's depth and velocity targets are frame generation's inputs where no upscale hands any over (`LEONIDA_FG_GBUFFER=0`: not, as before). |
 | `LEONIDA_FG_HUDLESS` | see the code |  |  |  | `leonida-gpu/fg.rs` | ...s `Present`. - [`before_target_draw`] (from `crate::draw`; `LEONIDA_FG_HUDLESS`, on, `0` off): the picture without the interface.... |
 | `LEONIDA_FG_LIMIT_FPS` | see the code |  | yes |  | `leonida-gpu/fg.rs` +1 | `LEONIDA_FG_LIMIT_FPS=&lt;n&gt;`: Reflex holds the frames **shown** to n a second (its frame limit, `frameLimitUs`), so that they come evenly; unset or 0: no limit, as before. |
@@ -383,7 +385,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_KEEP_SNAPSHOTS_MB` | see the code |  |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_KEEP_SNAPSHOTS_MB`, 256 unless set (it was 768: run 80, with kept snapshots beside copies in the card's memory, ran the PC out of memory in 27 s; kept snapshots are the PC's memory, all of it resident). |
 | `LEONIDA_KEEP_VIEWS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_KEEP_VIEWS=0` makes it null at once, as before. |
 | `LEONIDA_KNOWN_HOLES` | see the code |  |  |  | `leonida-gpu/watch.rs` | Whether placeholders are known for what they are (`LEONIDA_KNOWN_HOLES=0`: every hole is looked at at every asking, as before). |
-| `LEONIDA_LAND` | see the code |  |  |  | `leonida-gpu/land.rs` +1 | What shaders wrote goes into title memory on a few threads (`LEONIDA_LAND`, on by default; `=0` merges piece by piece on the thread that lands flights, as before). |
+| `LEONIDA_LAND` | see the code |  |  |  | `leonida-gpu/host.rs` +2 | What shaders wrote goes into title memory on a few threads (`LEONIDA_LAND`, on by default; `=0` merges piece by piece on the thread that lands flights, as before). |
 | `LEONIDA_LANDED_EXACT` | see the code | yes |  |  | `leonida-gpu/host.rs` | Whether a shader's write went into `[at, at + len)` lately: into a 4 KiB page of them in the last 600 frames, or with `LEONIDA_LANDED_EXACT=1` into those bytes, by cells of 8 (`crate::watch::landed_lately_exact`: this sp... |
 | `LEONIDA_LAND_ANYTIME` | see the code |  |  |  | `leonida-gpu/land.rs` | Whether a piece is put through a view of ours while the runtime changes a mapping too (`LEONIDA_LAND_ANYTIME=0`: through the title's address, as before). |
 | `LEONIDA_LAND_BESIDE` | see the code |  |  |  | `leonida-gpu/land.rs` | With `LEONIDA_LAND_BESIDE` (on by default) title memory that is a view of the title's physical pages is written through a view of our own of the same pages ([`crate::inplace::beside`]). |
@@ -896,3 +898,4 @@ Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`
 - `LEONIDA_SOFT_VIEWS`
+- `LEONIDA_UPCHECK`
