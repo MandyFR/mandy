@@ -844,6 +844,10 @@ pub(crate) fn kept_snapshot_bytes() -> u64 {
     KEPT_BYTES.load(Ordering::Relaxed)
 }
 
+/// Since the last frame line, with [`fetch_parts`]: bytes of pieces fetched
+/// (only their changed sub-ranges) and bytes merged into title memory.
+pub(crate) static PART_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
@@ -851,9 +855,10 @@ pub(crate) fn live_span_bytes() -> u64 {
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
-/// bytes and their "before" twins' bytes.
-pub(crate) fn card_stats() -> [u64; 10] {
-    let mut out = [0u64; 10];
+/// bytes and their "before" twins' bytes, and with [`fetch_parts`] the
+/// bytes fetched and merged of changed sub-ranges.
+pub(crate) fn card_stats() -> [u64; 12] {
+    let mut out = [0u64; 12];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
@@ -862,14 +867,16 @@ pub(crate) fn card_stats() -> [u64; 10] {
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    out[10] = PART_STATS[0].swap(0, Ordering::Relaxed);
+    out[11] = PART_STATS[1].swap(0, Ordering::Relaxed);
     out
 }
 
-/// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
-/// for each 64 KiB piece (a copy that does not start on a piece boundary
-/// has one piece more).
+/// The bytes of the hashes kept on the card for a copy of `size` bytes:
+/// [`card_hash_stride`] for each 64 KiB piece (a copy that does not start on
+/// a piece boundary has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
-    (size / PIECE as u64 + 2) * 16
+    (size / PIECE as u64 + 2) * card_hash_stride()
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -1550,6 +1557,80 @@ fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, u
     (lo.max(span.from as usize), hi.min(span.to as usize))
 }
 
+/// The parts of `[lo, hi)` (offsets in a copy) that a piece's compare says
+/// changed: bit `s` of `mask` is the sub-block that begins `s * PART` bytes
+/// after `block_base`, the first byte the compare hashed of the piece
+/// (`Shadow::card_hashed(piece).0`, widened to 16 bytes).
+///
+/// The result is clipped to `[lo, hi)`, in order and disjoint, and never
+/// crosses the piece's end: `[lo, hi)` is one piece's part in a span
+/// (`Shadow::card_piece`). The compare's last piece can run up to 15 bytes
+/// past 16 parts (hashing widens its ends to 16), so that tail is fetched
+/// whenever the piece is fetched: the whole-piece hash may have changed only
+/// there. When the copy starts in a 64 KiB piece on a byte that is not a
+/// multiple of 16, the widened whole hash also reads up to 15 bytes of the
+/// **next** piece; those bytes are that piece's (its own hash reads them
+/// too), and the sub-block grid and this planner never name them for the
+/// piece before. A mask with no bit set asks for the whole span: the piece was
+/// flagged by the whole-piece hash, so a part of it changed, and fetching it
+/// whole is what the code did before the mask (and it costs nothing for the
+/// rare change that lies only in the widened tail, or a sub-block hash that
+/// collided).
+pub(crate) fn changed_parts(block_base: usize, mask: u32, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    if lo >= hi {
+        return out;
+    }
+    if mask & ((1 << PARTS) - 1) == 0 {
+        out.push((lo, hi));
+        return out;
+    }
+    // (Not asked for by the callers, which cut at a piece's span: defensive.)
+    if lo < block_base {
+        let to = hi.min(block_base);
+        if lo < to {
+            push_joined(&mut out, lo, to);
+        }
+    }
+    for s in 0..PARTS {
+        if mask & (1 << s) == 0 {
+            continue;
+        }
+        let from = (block_base + s as usize * PART).max(lo);
+        let to = (block_base + (s as usize + 1) * PART).min(hi);
+        if from < to {
+            push_joined(&mut out, from, to);
+        }
+    }
+    let tail = block_base + PARTS as usize * PART;
+    if hi > tail {
+        let from = tail.max(lo);
+        if from < hi {
+            push_joined(&mut out, from, hi);
+        }
+    }
+    if out.is_empty() {
+        out.push((lo, hi));
+    }
+    out
+}
+
+/// A mask the compare stored, as the fetch reads it: a stored 0 is the
+/// compare's whole-piece request (a widened-tail change, or both sub-block
+/// hashes colliding), not "nothing changed". Read this before masks of
+/// several ranges are OR-ed, so that a whole request is not narrowed.
+pub(crate) fn whole_mask(mask: u32) -> u32 {
+    if mask & ((1 << PARTS) - 1) == 0 { u32::MAX } else { mask }
+}
+
+/// Adds `[from, to)` to `out`, joining it with the last range it touches.
+fn push_joined(out: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    match out.last_mut() {
+        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+        _ => out.push((from, to)),
+    }
+}
+
 /// The offsets [`Shadow::card_hashed`] gives, for a card's buffer of `size`
 /// bytes for title memory from `start` on.
 fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
@@ -1559,7 +1640,10 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{
+        CardSpan, PART, PARTS, PIECE, card_hashed_of, card_piece_of, card_span_of, changed_parts, joined, joined_piece_runs,
+        push_joined, whole_mask,
+    };
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -1632,6 +1716,146 @@ mod card_tests {
                 }
             }
         }
+    }
+
+    /// A mask's bits name the sub-blocks the compare hashed: 4 KiB from the
+    /// piece's first byte, 16 to a piece.
+    #[test]
+    fn part_bits_name_their_sub_blocks() {
+        let base = 0x1234_5000;
+        for s in 0..PARTS {
+            assert_eq!(
+                changed_parts(base, 1 << s, base, base + PIECE),
+                [(base + s as usize * PART, base + (s as usize + 1) * PART)],
+                "bit {s}"
+            );
+        }
+        assert_eq!(changed_parts(base, 0xffff, base, base + PIECE), [(base, base + PIECE)]);
+        // A piece the whole-piece hash flagged but the mask says nothing of
+        // is fetched whole, as before the mask existed (the widened tail
+        // past 16 parts included).
+        assert_eq!(changed_parts(base, 0, base + 123, base + 456), [(base + 123, base + 456)]);
+        let tail = base + PARTS as usize * PART;
+        assert_eq!(changed_parts(base, 0, base + 123, tail + 8), [(base + 123, tail + 8)]);
+        assert_eq!(changed_parts(base, 1, base, tail + 8), [(base, base + PART), (tail, tail + 8)]);
+        assert_eq!(changed_parts(base, 0, base, base), []);
+    }
+
+    /// Every changed byte of a piece is fetched once, whatever the skew, the
+    /// span's ends and the mask; no part crosses the piece's end.
+    #[test]
+    fn changed_parts_cover_each_changed_byte_once() {
+        let masks = [0u32, 1, 1 << 15, 0xffff, 0x5555, 0xaaaa, 0x0f0f, 0x1234];
+        // The last two starts are not 16-aligned: their pieces' copy offsets
+        // are not either, so the widened tail is exercised.
+        for start in [
+            0usize,
+            4096,
+            PIECE - 16,
+            PIECE,
+            3 * PIECE + 0x1f00,
+            0xd_b790_df00,
+            0x12_3456_7008,
+            0xd_b790_df08,
+        ] {
+            let len = 5 * PIECE + 4096;
+            for (from, to) in [(0, len), (0, 1), (16, PIECE), (PIECE - 4, PIECE + 4), (2 * PIECE, len), (12345, 4 * PIECE + 7)] {
+                let span = card_span_of(start, from, to);
+                for i in 0..span.pieces {
+                    let (lo, hi) = card_piece_of(start, len, &span, i);
+                    let (base, _) = card_hashed_of(start, len, span.first as usize + i as usize);
+                    // A piece's part in a span lies in one 64 KiB piece.
+                    assert_eq!((start + lo) / PIECE, (start + hi - 1) / PIECE, "{start:#x} {from} {to} piece {i}");
+                    for &mask in &masks {
+                        let parts = changed_parts(base, mask, lo, hi);
+                        // In order, disjoint, within the piece's part.
+                        assert!(parts.windows(2).all(|w| w[0].1 <= w[1].0), "{start:#x} {from} {to} piece {i} mask {mask:#x}: {parts:?}");
+                        assert!(parts.iter().all(|&(a, b)| lo <= a && a < b && b <= hi), "{start:#x} {from} {to} piece {i} mask {mask:#x}: {parts:?}");
+                        // What the mask and the tail name, cut to the span,
+                        // joined where it touches: what the fetch asks for. A
+                        // mask with no bit is the whole span.
+                        let mut want: Vec<(usize, usize)> = Vec::new();
+                        if mask & ((1 << PARTS) - 1) == 0 {
+                            want.push((lo, hi));
+                        } else {
+                            for s in 0..PARTS {
+                                if mask & (1 << s) == 0 {
+                                    continue;
+                                }
+                                let (a, b) = ((base + s as usize * PART).max(lo), (base + (s as usize + 1) * PART).min(hi));
+                                if a < b {
+                                    push_joined(&mut want, a, b);
+                                }
+                            }
+                            let tail = base + PARTS as usize * PART;
+                            if hi > tail {
+                                let a = tail.max(lo);
+                                if a < hi {
+                                    push_joined(&mut want, a, hi);
+                                }
+                            }
+                            if want.is_empty() {
+                                want.push((lo, hi));
+                            }
+                        }
+                        assert_eq!(parts, want, "{start:#x} {from} {to} piece {i} mask {mask:#x}");
+                        // Every byte the mask marks changed is in exactly one
+                        // part: none twice, none missed.
+                        let mut seen = vec![0u8; hi - lo];
+                        for &(a, b) in &parts {
+                            for at in a..b {
+                                seen[at - lo] += 1;
+                            }
+                        }
+                        for s in 0..PARTS {
+                            if mask & (1 << s) == 0 {
+                                continue;
+                            }
+                            let a = (base + s as usize * PART).max(lo);
+                            let b = (base + (s as usize + 1) * PART).min(hi);
+                            for at in a..b {
+                                assert_eq!(seen[at - lo], 1, "byte {at:#x} of piece {i}, mask {mask:#x}");
+                            }
+                        }
+                        assert!(seen.iter().all(|&n| n <= 1));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A copy that starts in a 64 KiB piece off a 16-byte boundary: an
+    /// interior piece's offset is not 16-aligned either, and its widened
+    /// whole hash runs past 16 sub-blocks. The tail is fetched with the last
+    /// sub-block, and a mask of 0 is still a whole-piece request.
+    #[test]
+    fn the_widened_tail_is_fetched_when_the_start_is_not_16_aligned() {
+        let start = 0x12_3456_7008usize;
+        let len = 3 * PIECE;
+        let span = card_span_of(start, 0, len);
+        let (lo, hi) = card_piece_of(start, len, &span, 1);
+        let (base, _) = card_hashed_of(start, len, span.first as usize + 1);
+        let tail = base + PARTS as usize * PART;
+        assert_ne!(lo % 16, 0, "the copy offset is not 16-aligned");
+        assert!(hi > tail, "the widened tail is in this piece: lo {lo:#x} hi {hi:#x} base {base:#x} tail {tail:#x}");
+        // An earlier sub-block is apart from the tail; the tail is fetched
+        // as its own part.
+        assert_eq!(changed_parts(base, 1, lo, hi), [(lo, base + PART), (tail, hi)]);
+        // The last sub-block touches the tail: one part, up to `hi`.
+        assert_eq!(changed_parts(base, 1 << 15, lo, hi), [(base + 15 * PART, hi)]);
+        // No bit: the compare's whole-piece request, not the tail alone.
+        assert_eq!(changed_parts(base, 0, lo, hi), [(lo, hi)]);
+    }
+
+    /// A stored 0 is a whole-piece request: OR-ing it with another range's
+    /// partial mask must not narrow it.
+    #[test]
+    fn a_zero_mask_is_a_whole_piece_request() {
+        assert_eq!(whole_mask(0), u32::MAX);
+        assert_eq!(whole_mask(1 << 5), 1 << 5);
+        assert_eq!(whole_mask(0xffff), 0xffff);
+        assert_eq!(whole_mask(0) | whole_mask(1 << 5), u32::MAX);
+        assert_eq!(whole_mask(1 << 5) | whole_mask(1 << 11), (1 << 5) | (1 << 11));
     }
 
     #[test]
@@ -2243,6 +2467,51 @@ mod difference_tests {
 
 /// The unit shader writes are looked for and put back in.
 const PIECE: usize = 64 << 10;
+
+/// A sub-block of a piece: the compare marks which of these changed, so that
+/// the copy-back fetches only them ([`fetch_parts`]). 4 KiB gives 16 bits a
+/// piece; the compare's pieces start on a 16-byte boundary, not a 4 KiB one,
+/// so a sub-block is a 4 KiB step from the piece's first byte, not from title
+/// memory's page grid.
+pub(crate) const PART: usize = 4 << 10;
+/// Sub-blocks in a piece: `PART` of them, [`PART`] bytes each.
+pub(crate) const PARTS: u32 = 16;
+
+/// Whether the copy-back fetches only the sub-blocks a piece's compare found
+/// changed (`LEONIDA_FETCH_PARTS=1`; off by default, so the whole-piece path
+/// is the one a run has measured).
+///
+/// Read once, and not by `LEONIDA_AB`: the hashes' stride in the compare's
+/// buffer follows it ([`card_hash_stride`]), and a switch that changed while
+/// the title ran would leave buffers made at one stride read at another.
+///
+/// What it costs: with the switch on the compare hashes each flagged piece a
+/// second time for its sub-blocks (~24 MB a frame on the measured frame) and
+/// the send-up pass hashes every piece sent up (~103 MB), so if writes scatter
+/// at 4 KiB it is a net loss. The card line's fetched/merged bytes and the
+/// fetch's wait are the run's deciding measurement. Off by default.
+pub(crate) fn fetch_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("LEONIDA_FETCH_PARTS").is_some_and(|v| v == "1");
+        // The fetch inside flights (`LEONIDA_CARD_FETCH`) reads the compare's hashes at the stride of 16 and
+        // binds the compare's root signature of that fetch; the two are not mixed, so with it asked this one is off.
+        if asked && crate::switch::on("LEONIDA_CARD_FETCH") {
+            tracing::warn!("LEONIDA_FETCH_PARTS=1 is not used: LEONIDA_CARD_FETCH=1 is asked, and the two are not combined");
+            return false;
+        }
+        asked
+    })
+}
+
+/// The bytes of the compare's hash buffer one piece takes: its whole-piece
+/// hash, and with [`fetch_parts`] a 64-bit hash (two 32-bit folds) of each of
+/// its [`PARTS`] sub-blocks after it.
+pub(crate) fn card_hash_stride() -> u64 {
+    const WHOLE: u64 = 16;
+    const OF_PART: u64 = 8;
+    if fetch_parts() { WHOLE + PARTS as u64 * OF_PART } else { WHOLE }
+}
 
 /// Calls `f` with `[from, to)` cut at multiples of [`PIECE`].
 fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
