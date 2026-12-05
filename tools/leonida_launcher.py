@@ -161,7 +161,7 @@ DEFAULTS: dict = {
     "check_updates": True,   # False: no automatic check while the window is open (auto_check_due); the one at
                              # every start runs whatever it says (older launchers saved False for some players)
     "language": "",          # the window's language, "" = the system's (system_language)
-    "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=1 (names what the card was doing when it stopped)
+    "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=light (names what the card was doing when it stopped)
     "advanced": "",          # LEONIDA_* variables for -More, "NAME=value" separated by ; or new lines
     "kbm_binds": "",         # the Controls page's binds: LEONIDA_KBM_BINDS, "scope:key=action;..." (kbm.rs syntax)
     "mouse_speed": "",       # LEONIDA_MOUSE_SENSITIVITY, "" = the runtime's 1 (the Controls page's slider)
@@ -815,7 +815,7 @@ def extra_variables(settings: dict, extra: dict | None = None) -> dict:
         values["LEONIDA_MOUSE_INVERT_Y"] = "1"
     values.update(parse_advanced(settings.get("advanced", ""))[0])
     if settings.get("dred"):
-        values["LEONIDA_D3D12_DRED"] = "1"
+        values["LEONIDA_D3D12_DRED"] = "light"
     values.update(extra or {})
     return values
 
@@ -7637,7 +7637,7 @@ def run_gui() -> int:
                 if box is not None:
                     if running:
                         self.dred_title.configure(text=t("Diagnostic start running"))
-                        self.dred_detail.configure(text=t("Log and DRED=1 · the next PLAY starts normally")
+                        self.dred_detail.configure(text=t("Log and DRED · the next PLAY starts normally")
                                                    if self.diagnostic else "\n".join(why))
                         self.dred_off.grid_remove()
                     elif on:
@@ -7816,7 +7816,7 @@ def run_gui() -> int:
             settings, extra = for_card(dict(self.settings), card), None
             if diagnostic:
                 settings["log"] = True
-                extra = {"LEONIDA_D3D12_DRED": "1"}
+                extra = {"LEONIDA_D3D12_DRED": "light"}
             # Beta, an AMD card FSR 4 is made for, and the FSR 4 switch off: the picture stretched as before.
             if CHANNEL == "beta" and not settings.get("fsr4", True) and any(fsr4_card(n) for n in card.get("names") or []):
                 extra = {**(extra or {}), "LEONIDA_UPSCALE": "stretch"}
@@ -7869,7 +7869,7 @@ def run_gui() -> int:
             if self.play_log is not None:
                 self.play_log.fail("a new start began before this one ended")
             self.collect_settings()
-            extra = {"LEONIDA_D3D12_DRED": "1"} if diagnostic else None
+            extra = {"LEONIDA_D3D12_DRED": "light"} if diagnostic else None
             settings = dict(self.settings, log=True) if diagnostic else dict(self.settings)
             try:
                 lines = launch_log_header(settings, extra=extra)
@@ -9363,7 +9363,7 @@ def run_gui() -> int:
                 "has no debug lines: Diagnostic mode writes them."))
             self.toggle(diag, "dred", t("Diagnostic mode"), t("Much slower: only to send a crash log"),
                         t("Every PLAY runs the diag build and writes a log, and when the graphics card stops the game "
-                          "the log says what it was doing (DRED=1). It costs many frames a second: the launcher is "
+                          "the log says what it was doing (DRED). It costs many frames a second: the launcher is "
                           "framed in red and the game shows a banner while it is on. A normal start runs the faster "
                           "release build, which does not trace crashes."))
             self.toggle(diag, "capture", t("Capture"), t("F9 saves a frame: runs the diag build"),
