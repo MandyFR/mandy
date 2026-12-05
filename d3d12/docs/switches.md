@@ -201,7 +201,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CARD_BUFFERS_MIN_KB` | see the code |  | yes | yes | `leonida-gpu/shadow.rs` +1 | With the title's buffers of a megabyte and more on the card that is a hundred copies; with the small ones too (`LEONIDA_CARD_BUFFERS_MIN_KB=64`) it was 3,540 copies times 29 submissions, 2.4 ms a frame of the submitting... |
 | `LEONIDA_CARD_BUFFERS_MIN_MB` | see the code |  | yes |  | `leonida-gpu/shadow.rs` +1 | Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and optional explicit MiB overrides from `LEONIDA_CARD_BUFFERS_MIN_MB` / `LEONIDA_CARD_BUFFERS_MB`. |
 | `LEONIDA_CARD_COMPARE_JOIN` | on, `0` turns it off | yes |  |  | `leonida-gpu/host.rs` | Whether the compares of ranges of one copy in the card's memory whose pieces and result places follow each other go in one pass (`LEONIDA_CARD_COMPARE_JOIN=0`: a pass each, as before). |
-| `LEONIDA_CARD_FETCH` | off unless set and not `0` |  |  |  | `leonida-gpu/commit_breakdown.rs` +2 | Whether the compare's own list fetches the pieces it flagged into memory of the PC (`LEONIDA_CARD_FETCH=1`, off by default; on only with flights sent ahead, [`late`], and not with `LEONIDA_RELAY_COPY=1`). |
+| `LEONIDA_CARD_FETCH` | off unless set and not `0` |  |  |  | `leonida-gpu/commit_breakdown.rs` +3 | Whether the compare's own list fetches the pieces it flagged into memory of the PC (`LEONIDA_CARD_FETCH=1`, off by default; on only with flights sent ahead, [`late`], and not with `LEONIDA_RELAY_COPY=1`). |
 | `LEONIDA_CARD_FETCH_MB` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | It holds a buffer of 64 MiB and one of 1 MiB in the PC's memory once the first card copy is made (`LEONIDA_CARD_FETCH_MB` for another size, 4 to 512), counted as `card_fetch_slots` in `LEONIDA_COMMIT_BREAKDOWN`. |
 | `LEONIDA_CARD_HASH_LEN` | see the code |  |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_CARD_HASH_LEN=0`: the whole buffer. |
 | `LEONIDA_CARD_QUEUE` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` | Whether [`card_dirty`] takes the copies that changed from that queue (`LEONIDA_CARD_QUEUE=0`: it goes through every copy in the card's memory, as before). |
@@ -296,6 +296,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_FENCE_BLOCK` | on, `0` turns it off | yes |  |  | `leonida-gpu/fence.rs` | `LEONIDA_FENCE_BLOCK=0` gives back what was before: fail at once (or after 250 ms when submissions are `late`). |
 | `LEONIDA_FENCE_CHECK` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_FENCE_CHECK=0`: goes on, as before. |
 | `LEONIDA_FETCH_CHECK` | see the code |  | yes | yes | `leonida-gpu/host.rs` +4 | Pieces of card copies that came down while a later flight was writing them (`LEONIDA_FETCH_CHECK`, with `LEONIDA_RELAY_COPY`). |
+| `LEONIDA_FETCH_PARTS` | see the code |  |  |  | `leonida-gpu/host.rs` +3 | Whether the copy-back fetches only the sub-blocks a piece's compare found changed (`LEONIDA_FETCH_PARTS=1`; off by default, so the whole-piece path is the one a run has measured). |
 | `LEONIDA_FG_BACK_BUFFERS` | see the code |  |  |  | `leonida-gpu/fg.rs` +1 | `LEONIDA_FG_BACK_BUFFERS=&lt;2..16&gt;`: the swap chain's back buffers when frame generation was asked for at the start (DLSS's through Streamline's swap chain, `LEONIDA_FRAME_GEN`, or FSR's, `LEONIDA_FSR_FRAMEGEN`), and the c... |
 | `LEONIDA_FG_GBUFFER` | see the code |  |  | yes | `leonida-gpu/fg.rs` +1 | Whether the G-buffer pass's depth and velocity targets are frame generation's inputs where no upscale hands any over (`LEONIDA_FG_GBUFFER=0`: not, as before). |
 | `LEONIDA_FG_HUDLESS` | see the code |  |  |  | `leonida-gpu/fg.rs` | ...s `Present`. - [`before_target_draw`] (from `crate::draw`; `LEONIDA_FG_HUDLESS`, on, `0` off): the picture without the interface.... |
@@ -584,6 +585,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SHOW_AFTER` | see the code |  | yes | yes | `leonida-gpu/descriptor/host.rs` +4 | Whether a title slot shows a texture that is new to it only once the submission with its upload has finished (`LEONIDA_SHOW_AFTER=1`; off). |
 | `LEONIDA_SHOW_NEW_LATER` | see the code | yes |  |  | `leonida-gpu/descriptor/host.rs` | ...e it may still run shows it only once those have finished (`LEONIDA_SHOW_NEW_LATER`, on; 0: at once, as before; A/B-able). [`show_after`] left out slots made "at once" from a draw's table, the texture pass's paths that a... |
 | `LEONIDA_SKIP_KEPT` | see the code |  |  |  | `leonida-gpu/pipeline.rs` | `LEONIDA_SKIP_KEPT=0` (diagnostics builds): looked up each time, as before. |
+| `LEONIDA_SKIP_MASKED_OUT` | off unless set and not `0` | yes |  |  | `leonida-gpu/draw.rs` | For the frame-rate line: the draws [`State::masked_out`] left out (`LEONIDA_SKIP_MASKED_OUT=1`). |
 | `LEONIDA_SKIP_PIPELINES` | see the code |  | yes |  | `leonida-gpu/drops.rs` +3 | Read in release builds too: the launcher's switches that leave a program out (motion blur, the water, hair shadow masks) are hashes in `LEONIDA_SKIP_PIPELINES`. |
 | `LEONIDA_SKIP_RT_SHADOW` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | Whether the traced shadow passes ([`RT_SHADOW_NAMES`]) are left out (`LEONIDA_SKIP_RT_SHADOW=1`; off by default: they run, as before). |
 | `LEONIDA_SKIP_TRY_A` | see the code | yes |  | yes | `leonida-gpu/pipeline.rs` | Timing experiment: the pipelines with a shader that `LEONIDA_SKIP_TRY_A`, `_B` or `_C` names (hashes, as for `LEONIDA_SKIP_PIPELINES`) are left out while that switch is on. |
@@ -665,6 +667,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_TRAIL` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_TRAIL=0`: nothing is kept and nothing is said. |
 | `LEONIDA_TRANSLATOR` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` |  |
 | `LEONIDA_TWIN_BIAS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_TWIN_BIAS=0`: null, as before (programs then add a bias of 0). |
+| `LEONIDA_TYPED_STORE_CHECK` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_TYPED_STORE_CHECK=0` makes every such view as before. |
 | `LEONIDA_UNDER_THREADS` | see the code |  |  | yes | `leonida-gpu/land.rs` | [`Pool::each`] on threads kept for the title's bytes under flights' writes (`LEONIDA_UNDER_THREADS`, 6 with this one). |
 | `LEONIDA_UNDER_WIDE` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` +1 | Whether the pages of [`Shadow::merge_under_writes`] are compared on several threads (`LEONIDA_UNDER_WIDE=0`: on the submitting one). |
 | `LEONIDA_UNDER_WORDS` | see the code |  |  |  | `leonida-gpu/host/send.rs` | Whether the title's bytes that go in under flights' writes (`Shadow::merge_under_writes`) go in by whole words (`LEONIDA_UNDER_WORDS=0`: by the bytes that changed, as before). |
@@ -684,6 +687,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_VIEW_EXTENT` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` +1 | `LEONIDA_VIEW_EXTENT=0` looks the copy up by the view's range alone, as before. |
 | `LEONIDA_VIEW_GUARD` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_VIEW_GUARD=0`: each address for itself, as before. |
 | `LEONIDA_VIEW_INLINE` | see the code |  |  |  | `leonida-gpu/descriptor.rs` +1 | `LEONIDA_VIEW_INLINE=0`: every view is an entry, as before. |
+| `LEONIDA_VIEW_RANGE_CHECK` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_VIEW_RANGE_CHECK=0` makes every such view as before. |
 | `LEONIDA_VIEW_SLOT_RETURN` | off unless set and not `0` |  |  |  | `leonida-gpu/commit_breakdown.rs` +6 | A view slot the title frees is given back by the host too (`LEONIDA_VIEW_SLOT_RETURN=1`, off by default). |
 | `LEONIDA_VIEW_THREADS` | see the code |  |  |  | `leonida-gpu/land.rs` | Calls `f` with every number below `count`, on this thread and on threads kept for making descriptors (`LEONIDA_VIEW_THREADS`, 4 with this one, 6 for records; 1: on this one alone). |
 | `LEONIDA_VIEW_THREADS_WIDE` | see the code | yes |  | yes | `leonida-gpu/land.rs` | Threads of the pool for the views picked by index ([`each_view`]): as before, and with `LEONIDA_VIEW_THREADS_WIDE=1`. |
@@ -819,6 +823,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
+| `LEONIDA_COUNTED_LOOPS` | see the code |  |  |  | `leonida-shader/emit/counted_tests.rs` +2 | `LEONIDA_COUNTED_LOOPS=1` (`counted.rs`): a loop that counts to a literal gets the limit its passes ask for (up to 8 times the stage's), not the stage's alone. |
 | `LEONIDA_CVT_SATURATE` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_CVT_SATURATE=0` restores the old lowering. |
 | `LEONIDA_DESC_WHY` | see the code |  |  |  | `leonida-shader/emit/lower.rs` |  |
 | `LEONIDA_DIV_FIXUP_ZERO_FIRST` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_DIV_FIXUP_ZERO_FIRST=0` restores the old lowering. |
@@ -842,12 +847,13 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_NAN_SCRUB_INF` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | Whether the scrub (`LEONIDA_NAN_SCRUB`) holds an infinity at the largest finite half-float of its sign, 65504, instead of making it 0 (on; `LEONIDA_NAN_SCRUB_INF=0`: 0, as before). |
 | `LEONIDA_NAN_SCRUB_STORE_INF` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | ...e scrub (`LEONIDA_NAN_SCRUB`) still makes NaN 0 there (on; `LEONIDA_NAN_SCRUB_STORE_INF=0`: as the colours, held at 65504 with its sign or 0 by [`nan_scrub_holds_infinity`], as before).... |
 | `LEONIDA_NULL_VIEW_SIZE` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | ...nd one level, as the console's empty descriptor reads (on; `LEONIDA_NULL_VIEW_SIZE=0`: the host's zeros less one, as before).... |
+| `LEONIDA_RAY_GUARDS` | see the code |  |  |  | `leonida-shader/emit/mod.rs` +2 | `LEONIDA_RAY_GUARDS=1` (off by default; unset or any other value: the lifted ray queries are emitted as before, byte for byte): with [`hw_rt`], a lifted `TraceRayInline` runs only for a ray DXR defines, else the lane mis... |
 | `LEONIDA_SCALAR_MINMAX_SCC` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_SCALAR_MINMAX_SCC=0` restores the old lowering. |
 | `LEONIDA_SEPARATE_SIZE_HANDLES` | see the code |  |  |  | `leonida-shader/emit/lower.rs` |  |
-| `LEONIDA_SHADER_LOOP_LIMIT` | see the code |  |  |  | `leonida-shader/emit/mod.rs` | With the `diagnostics` feature, `LEONIDA_SHADER_LOOP_LIMIT` (decimal or `0x` hex, at least 1) sets it instead. |
+| `LEONIDA_SHADER_LOOP_LIMIT` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | With the `diagnostics` feature, `LEONIDA_SHADER_LOOP_LIMIT` (decimal or `0x` hex, at least 1) sets it instead. |
 | `LEONIDA_SHADER_OPT` | see the code |  |  | yes | `leonida-shader/emit/bitcode/opt.rs` +2 | `LEONIDA_SHADER_OPT`: - unset: every pass but the wide loads (447). - `0`: none (the module as the lowering made it). - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants and identities, 4 one instruc... |
 | `LEONIDA_SHADER_SOURCE_HASH` | see the code |  |  |  | `leonida-shader/emit/mod.rs` +1 |  |
-| `LEONIDA_SHADER_SWITCHES` | see the code |  |  |  | `leonida-shader/emit/mesh_counts.rs` +3 |  |
+| `LEONIDA_SHADER_SWITCHES` | see the code |  |  |  | `leonida-shader/emit/counted_tests.rs` +5 |  |
 | `LEONIDA_WARP` | see the code |  |  |  | `leonida-shader/emit/diff_tests.rs` +1 | Set `LEONIDA_WARP=1` to draw on WARP. |
 | `LEONIDA_WAVE_WHY` | see the code |  |  | yes | `leonida-shader/emit/lds_flags.rs` +2 | `LEONIDA_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason) |
 | `LEONIDA_WAVE_WIDE_LAST` | see the code |  |  | yes | `leonida-shader/emit/mod.rs` | `LEONIDA_WAVE_WIDE_LAST=all` takes every group [`widen`] does, `0` none; `LEONIDA_WAVE_WIDE=0` turns the form off everywhere. |

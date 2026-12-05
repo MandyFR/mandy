@@ -3825,6 +3825,9 @@ struct CardWork {
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
+    /// With [`crate::shadow::fetch_parts`]: one dword per piece compared,
+    /// bit `s` where its 4 KiB sub-block `s` differs: PC memory, mapped.
+    masks: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
@@ -3921,13 +3924,22 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// to 16 bytes; buffers are multiples of 64 KiB, and a piece flagged for a
 /// byte just outside the range costs a fetch that finds nothing.
 ///
+/// With `stride` 144 (`crate::shadow::fetch_parts`), the shader also keeps a
+/// 64-bit hash (two 32-bit folds) of each of the piece's 16 sub-blocks of
+/// 4 KiB, and `masks` gets a dword per piece whose bit `s` says sub-block `s`
+/// differs: what the copy-back fetches of a piece. The sub-block grid starts
+/// at the piece's first byte (16-byte aligned, not 4 KiB aligned);
+/// `changed_parts` cuts it to a span. The whole-piece hash is unchanged, so
+/// `torn` reads it as before; with `torn` on the fetch stays whole-piece (its
+/// check hashes a whole piece of what came down).
+///
 /// A piece's 64 threads walk it side by side, each every 64th 16 bytes, and
 /// one of them hashes their 64 hashes: 64 steps after one another. One thread
 /// walked the piece before, 4,096 steps; the passes took 24.8 ms of a frame's
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
@@ -3935,13 +3947,20 @@ cbuffer Span : register(b0) {
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
     uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint stride;   // bytes a piece takes in `hashes`: 16, or 144 with sub-block hashes
 };
 ByteAddressBuffer now : register(t0);
-// 16 bytes per piece of the copy: the hash of its bytes when they were
-// last sent up (or hashed whole, the first time).
+// Per piece of the copy: 16 bytes, the hash of its bytes when they were last
+// sent up (or hashed whole, the first time); with `stride` 144 (`LEONIDA_FETCH_PARTS`),
+// a 64-bit hash (two 32-bit folds) of each of its 16 sub-blocks of 4 KiB follows.
 RWByteAddressBuffer hashes : register(u0);
+// One dword per piece compared, odd where a byte differs.
 RWByteAddressBuffer differs : register(u1);
+// With sub-block hashes: one dword per piece, bit `s` where its sub-block `s` differs.
+RWByteAddressBuffer masks : register(u2);
 groupshared uint4 parts[64];
+groupshared uint changed;
+groupshared uint sub_mask;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
@@ -3988,23 +4007,95 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
-    if (thread != 0u) return;
-    h = parts[0];
+    if (thread == 0u) {
+        uint4 whole = parts[0];
+        [loop]
+        for (uint i = 1u; i < 64u; ++i) {
+            whole = (whole ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            whole = whole.yzwx ^ (whole >> 15);
+        }
+        uint folded = whole.x ^ (whole.y * 3u) ^ (whole.z * 5u) ^ (whole.w * 7u);
+        uint differs_now = any(whole != hashes.Load4(piece * stride)) ? 1u : 0u;
+        changed = differs_now;
+        sub_mask = 0u;
+        if (compare != 0u) {
+            // The flag, and above it 31 bits of the hash (`torn`).
+            differs.Store(out_at + id.x * 4u, (folded << 1u) | differs_now);
+        }
+        // (Mode 2 too: the next compare of the piece finds what is written
+        // from here on. As before, the whole hash is stored even when equal.)
+        if (compare == 0u || compare == 2u) hashes.Store4(piece * stride, whole);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // No sub-block hashes: as this was before the mask.
+    if (stride == 16u) return;
+    // Only a piece that changed (or was just sent up) needs its sub-blocks.
+    if (compare != 0u && changed == 0u) return;
+    // Four threads a sub-block, each every fourth 16 bytes of its 4 KiB: the
+    // mask names 4 KiB steps from the piece's first byte.
+    uint sub = thread >> 2u;
+    uint lane = thread & 3u;
+    uint slo = lo + sub * 4096u;
+    uint shi = min(slo + 4096u, hi);
+    uint4 s = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint sat = slo + lane * 16u;
     [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+    for (; sat + 464u <= shi; sat += 512u) {
+        uint4 w0 = now.Load4(sat + 0u);
+        uint4 w1 = now.Load4(sat + 64u);
+        uint4 w2 = now.Load4(sat + 128u);
+        uint4 w3 = now.Load4(sat + 192u);
+        uint4 w4 = now.Load4(sat + 256u);
+        uint4 w5 = now.Load4(sat + 320u);
+        uint4 w6 = now.Load4(sat + 384u);
+        uint4 w7 = now.Load4(sat + 448u);
+        s = (s ^ w0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ w1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ w2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ w3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ w4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ w5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ w6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
+        s = (s ^ w7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
     }
-    if (compare != 0u) {
-        // The flag, and above it 31 bits of the hash (`torn`).
-        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
-        // With the copy-back on its own thread: the next compare of the
-        // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
-    } else {
-        hashes.Store4(piece * 16u, h);
+    [loop]
+    for (; sat < shi; sat += 64u) {
+        s = (s ^ now.Load4(sat)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        s = s.yzwx ^ (s >> 15);
     }
+    parts[thread] = s;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u) {
+        uint4 t = parts[thread];
+        t = (t ^ parts[thread + 1u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        t = t.yzwx ^ (t >> 15);
+        t = (t ^ parts[thread + 2u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        t = t.yzwx ^ (t >> 15);
+        t = (t ^ parts[thread + 3u]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        t = t.yzwx ^ (t >> 15);
+        // Two folds, 64 bits: one colliding 32-bit hash must not hide a
+        // changed sub-block while another sub-block's bit is set.
+        uint part_hash0 = t.x ^ (t.y * 3u) ^ (t.z * 5u) ^ (t.w * 7u);
+        uint part_hash1 = (t.x * 11u) ^ (t.y * 13u) ^ (t.z * 17u) ^ (t.w * 19u);
+        uint part_at = piece * stride + 16u + sub * 8u;
+        if (slo < hi && (part_hash0 != hashes.Load(part_at) || part_hash1 != hashes.Load(part_at + 4u))) {
+            InterlockedOr(sub_mask, 1u << sub);
+        }
+        if (compare == 0u || compare == 2u) {
+            hashes.Store(part_at, part_hash0);
+            hashes.Store(part_at + 4u, part_hash1);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u && compare != 0u) masks.Store(out_at + id.x * 4u, sub_mask);
 }
 "#;
 
@@ -4012,6 +4103,12 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
     torn::hash(bytes)
+}
+
+/// The two 32-bit hashes [`CARD_COMPARE`] stores of a piece's sub-block.
+#[cfg(test)]
+pub(crate) fn part_hash(bytes: &[u8], sub: usize) -> (u32, u32) {
+    torn::part_hash(bytes, sub)
 }
 
 /// One pass of [`CARD_COMPARE`] over a span's pieces, into `differs` from
@@ -4023,13 +4120,14 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// set, and the pieces lie in the buffer.
 unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    let stride = crate::shadow::card_hash_stride() as u32;
     let mut done = 0;
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode, stride];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -4224,6 +4322,7 @@ struct PendingCompare {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     differs: u64,
+    masks: u64,
     passes: Vec<ComparePass>,
     /// With [`card_fetch`]: the fetch inside the flight, recorded right behind the compare.
     fetch: Option<FetchSet>,
@@ -4239,6 +4338,7 @@ unsafe fn record_compare_passes(
     root: &ID3D12RootSignature,
     pso: &ID3D12PipelineState,
     differs: u64,
+    masks: u64,
     passes: &[ComparePass],
 ) {
     // SAFETY: as the function's contract says.
@@ -4256,6 +4356,7 @@ unsafe fn record_compare_passes(
         list.SetComputeRootSignature(root);
         list.SetPipelineState(pso);
         list.SetComputeRootUnorderedAccessView(3, differs);
+        list.SetComputeRootUnorderedAccessView(4, masks);
         for pass in passes {
             list.SetComputeRootShaderResourceView(1, pass.buffer);
             list.SetComputeRootUnorderedAccessView(2, pass.hashes);
@@ -4276,7 +4377,7 @@ impl PendingCompare {
             (|| -> windows::core::Result<ID3D12CommandList> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
-                record_compare_passes(list, &self.root, &self.pso, self.differs, &self.passes);
+                record_compare_passes(list, &self.root, &self.pso, self.differs, self.masks, &self.passes);
                 if let Some(fetch) = &self.fetch {
                     record_fetch_passes(list, fetch);
                 }
@@ -6633,6 +6734,7 @@ fn late_line(frames: f64) {
     preludes::line(frames);
     dynamic_wait_line(frames);
     crate::draw::waits_line(frames);
+    crate::draw::masked_line(frames);
     #[cfg(feature = "diagnostics")]
     crate::texture::alias_line(frames);
     #[cfg(feature = "diagnostics")]
@@ -7293,6 +7395,15 @@ impl Host {
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
+        // (With the switch off the shader never writes u2; the results
+        // buffer stands in for it, so nothing more is held.)
+        let (masks, mask_data) = if crate::shadow::fetch_parts() {
+            let (masks, mask_data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+            name(&masks, || "card compare sub-block masks".into());
+            (masks, mask_data)
+        } else {
+            (differs.clone(), data)
+        };
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
         unsafe {
@@ -7315,6 +7426,7 @@ impl Host {
                 root,
                 pso,
                 differs: (differs, data as usize, RESULTS),
+                masks: (masks, mask_data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
                 out: 0,
@@ -7531,6 +7643,7 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, work.masks.0.GetGPUVirtualAddress());
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
@@ -7758,13 +7871,16 @@ impl Host {
                         })
                     })
                     .collect();
-                // SAFETY: a plain query of a live buffer.
-                let differs = unsafe { work.differs.0.GetGPUVirtualAddress() };
+                // SAFETY: a plain query of live buffers.
+                let (differs, masks) = unsafe {
+                    (work.differs.0.GetGPUVirtualAddress(), work.masks.0.GetGPUVirtualAddress())
+                };
                 plan.pending = Some(PendingCompare {
                     list: check.clone(),
                     root: work.root.clone(),
                     pso: work.pso.clone(),
                     differs,
+                    masks,
                     passes: joined_compares(passes.into_iter(), compare_join()),
                     fetch,
                 });
@@ -7798,7 +7914,14 @@ impl Host {
                         })
                     });
                     let passes = joined_compares(passes, compare_join());
-                    record_compare_passes(list, &work.root, &work.pso, work.differs.0.GetGPUVirtualAddress(), &passes);
+                    record_compare_passes(
+                        list,
+                        &work.root,
+                        &work.pso,
+                        work.differs.0.GetGPUVirtualAddress(),
+                        work.masks.0.GetGPUVirtualAddress(),
+                        &passes,
+                    );
                     if let Some(fetch) = &fetch {
                         record_fetch_passes(list, fetch);
                     }
@@ -7917,7 +8040,9 @@ impl Host {
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up. `plans` come with the value signalled behind
     /// their flight. `meanwhile` is called while the fetch is on its way, if
-    /// there is one.
+    /// there is one. With [`crate::shadow::fetch_parts`] a flagged piece is
+    /// fetched in the sub-ranges its mask names, not whole; `torn` keeps the
+    /// whole-piece fetch (its check hashes a piece of what came down).
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         // With `card_fetch` the pieces are first looked for where the flights' own compare lists put them
@@ -7932,9 +8057,15 @@ impl Host {
             cardfetch::STATS[3].fetch_add(1, Ordering::Relaxed);
         }
         let gathering = std::time::Instant::now();
-        let differs = {
+        let (differs, masks) = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
+            match work.as_ref() {
+                Some(work) => (
+                    Some((work.differs.1, (work.differs.2 / 4) as usize)),
+                    Some((work.masks.1, (work.masks.2 / 4) as usize)),
+                ),
+                None => (None, None),
+            }
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
@@ -7945,10 +8076,71 @@ impl Host {
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        // SAFETY: the mapping of the masks, as `differs`'s.
+        let masks = masks.map(|(masks, dwords)| unsafe { std::slice::from_raw_parts(masks as *const u32, dwords) });
+        // The sub-block path is not taken with `torn`: its check hashes a
+        // whole piece of what came down, so the fetch it sees is whole.
+        //
+        // Why a part cannot miss a byte this flight wrote: the compare hashed
+        // the whole piece of this flight's range (`differs` flagged it), and
+        // each sub-block's mask bit comes from two 32-bit hashes of the same
+        // bytes, compared with both stored ones. A changed sub-block clears
+        // its bit only if both 32-bit folds collide at once (2^-64 per
+        // sub-block), and even then the union below keeps a whole-piece
+        // request whole: a stored 0 (a widened-tail change, or that
+        // collision) is read as `u32::MAX` before ranges are OR-ed, and a
+        // range the compare did not run is `u32::MAX` too. A changed byte is
+        // in a named sub-block or in the `hi` tail past 16 parts, which
+        // `changed_parts` fetches; with no bit set it fetches the span whole.
+        // The widened whole hash may read up to 15 bytes of the next piece
+        // when the copy start is not 16-aligned; those bytes belong to that
+        // piece, and the sub-block grid never names them for this one.
+        //
+        // A later flight that writes the same bytes may be at them while this
+        // fetch runs (`relay_copy`): its bytes are not this flight's to land,
+        // and its own landing's compare and fetch see them; if they fall in a
+        // part fetched here, the merge takes newer bytes, which `Had` and the
+        // sends' order (`card.skip`) already rule on. `Had`: a piece an
+        // earlier fetch holds whole is fetched whole (or skipped); a part it
+        // holds is checked as a part, and its longest-part-per-block record
+        // can only under-report (fetch again), never claim bytes it did not
+        // bring.
+        let parts_on = crate::shadow::fetch_parts() && !torn::on();
         if let Some(differs) = differs {
-            // Pieces caught while a later flight was at them (`torn`).
+            // The pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            // The mask of each piece, over every range and flight that
+            // declares it: two ranges' compares hash the same bytes, and the
+            // later one may have stored them (mode 2), so its dword says no
+            // change; the union is what changed. A range the compare did not
+            // do names no sub-block, so the piece is whole there.
+            let mut parts_of: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+            if parts_on {
+                for &(plan, _) in plans {
+                    for r in plan.ranges.iter().filter(|r| !r.picked) {
+                        let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                        for p in 0..r.span.pieces {
+                            let mask = if !r.compared {
+                                u32::MAX
+                            } else if differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                                // (Only a pass that flagged the piece wrote its
+                                // mask; a later pass that found the hash it
+                                // stored writes none.)
+                                let mask = masks.as_ref().and_then(|m| m.get((r.at + p) as usize).copied()).unwrap_or(u32::MAX);
+                                // A stored 0 is the compare's "fetch this piece
+                                // whole": it must not be OR-ed away by
+                                // another range's partial mask.
+                                crate::shadow::whole_mask(mask)
+                            } else {
+                                0
+                            };
+                            let at = parts_of.entry((copy, r.span.first + p)).or_insert(0);
+                            *at |= mask;
+                        }
+                    }
+                }
+            }
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
@@ -7975,20 +8167,47 @@ impl Host {
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
-                            let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
-                            if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
+                            let title = r.shadow.span().0 as usize;
+                            // A piece an earlier fetch holds whole is taken
+                            // whole, as before; else only its changed
+                            // sub-blocks when `parts_on`.
+                            let whole = (r.shadow.id(), title + lo, hi - lo);
+                            let had = fetch.as_ref().is_some_and(|f| f.had.holds(behind, whole));
+                            if had {
                                 land::count(land::stat::HAD, 1);
                                 land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
                                 if land::skip_on() {
                                     continue;
                                 }
                             }
-                            if upcheck::on() {
-                                upcheck::fetched(r.shadow.id(), lo);
+                            let parts: Vec<(usize, usize)> = if parts_on && !had {
+                                let mask = parts_of.get(&(copy, r.span.first + p)).copied().unwrap_or(u32::MAX);
+                                let (base, _) = r.shadow.card_hashed(r.span.first + p);
+                                crate::shadow::changed_parts(base, mask, lo, hi)
+                            } else {
+                                vec![(lo, hi)]
+                            };
+                            for (a, b) in parts {
+                                if a >= b || seen.contains(&(copy, a, b)) {
+                                    continue;
+                                }
+                                if parts_on && !had {
+                                    let key = (r.shadow.id(), title + a, b - a);
+                                    if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
+                                        land::count(land::stat::HAD, 1);
+                                        land::count(land::stat::HAD_BYTES, (b - a) as u64);
+                                        if land::skip_on() {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if upcheck::on() {
+                                    upcheck::fetched(r.shadow.id(), a);
+                                }
+                                seen.insert((copy, a, b));
+                                pieces.push((r.shadow.clone(), a, b, total));
+                                total += (b - a) as u64;
                             }
-                            seen.insert((copy, lo, hi));
-                            pieces.push((r.shadow.clone(), lo, hi, total));
-                            total += (hi - lo) as u64;
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
@@ -8123,10 +8342,15 @@ impl Host {
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
             use crate::shadow::CARD_STATS;
+            // (With `LEONIDA_FETCH_PARTS` these are fetched sub-ranges, not
+            // 64 KiB pieces: the line inflates. `PART_STATS` is the source.)
             CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
+            if parts_on {
+                crate::shadow::PART_STATS[0].fetch_add(total, Ordering::Relaxed);
+            }
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
@@ -8175,6 +8399,9 @@ impl Host {
         }
         land::spent(land::stat::CARD, merging);
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+        if parts_on {
+            crate::shadow::PART_STATS[1].fetch_add(written, Ordering::Relaxed);
+        }
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {
                 check.done(&mut f.suspects);
@@ -8516,6 +8743,34 @@ impl Host {
         // SAFETY: the mapping of the results, which the compare (it has
         // run) wrote.
         let differs = unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
+        // SAFETY: the mapping of the sub-block masks, as `differs`'s.
+        let masks = unsafe { std::slice::from_raw_parts(work.masks.1 as *const u32, (work.masks.2 / 4) as usize) };
+        let parts_on = crate::shadow::fetch_parts() && !torn::on();
+        // Each piece's mask over every range of this plan that declares it:
+        // the later range's compare may have stored the hashes and found no
+        // change, while the earlier one found the change. A range not
+        // compared names no sub-block, so its piece is whole.
+        let mut parts_of: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+        if parts_on {
+            for r in plan.ranges.iter().filter(|r| !r.picked) {
+                let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                for p in 0..r.span.pieces {
+                    let mask = if !r.compared {
+                        u32::MAX
+                    } else if differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                        // (Only a pass that flagged the piece wrote its mask.)
+                        let mask = masks.get((r.at + p) as usize).copied().unwrap_or(u32::MAX);
+                        // A stored 0 asks for the piece whole; the union must
+                        // not turn it into another range's partial mask.
+                        crate::shadow::whole_mask(mask)
+                    } else {
+                        0
+                    };
+                    let at = parts_of.entry((copy, r.span.first + p)).or_insert(0);
+                    *at |= mask;
+                }
+            }
+        }
         // The pieces to fetch: the range, the offsets in its copy, and
         // where the bytes come down.
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
@@ -8527,9 +8782,22 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
-                    pieces.push((i, lo, hi, total));
-                    total += (hi - lo) as u64;
+                if lo >= hi {
+                    continue;
+                }
+                let parts = if parts_on {
+                    let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                    let mask = parts_of.get(&(copy, r.span.first + p)).copied().unwrap_or(u32::MAX);
+                    let (base, _) = r.shadow.card_hashed(r.span.first + p);
+                    crate::shadow::changed_parts(base, mask, lo, hi)
+                } else {
+                    vec![(lo, hi)]
+                };
+                for (a, b) in parts {
+                    if a < b && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, a, b)) {
+                        pieces.push((i, a, b, total));
+                        total += (b - a) as u64;
+                    }
                 }
             }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
@@ -8573,6 +8841,9 @@ impl Host {
             }
             {
                 use crate::shadow::CARD_STATS;
+                // (With `LEONIDA_FETCH_PARTS` these are fetched sub-ranges,
+                // not 64 KiB pieces: the line inflates. `PART_STATS` is the
+                // source.)
                 CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
                 CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -8620,6 +8891,10 @@ impl Host {
                     written[i] += merged;
                 }
             }
+        }
+        if parts_on {
+            crate::shadow::PART_STATS[0].fetch_add(total, Ordering::Relaxed);
+            crate::shadow::PART_STATS[1].fetch_add(written.iter().map(|&w| w as u64).sum(), Ordering::Relaxed);
         }
         for (r, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
@@ -14844,6 +15119,18 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                // (`torn` keeps the whole-piece fetch, so the switch is on
+                // but parts are not used: say so rather than print 0 MB.)
+                let parts_used = crate::shadow::fetch_parts() && !torn::on();
+                if card[10] + card[11] > 0 || parts_used {
+                    tracing::info!(
+                        "copies in the card's memory, changed sub-ranges only (LEONIDA_FETCH_PARTS={}): {:.1} MB fetched, \
+                         {:.1} MB merged per frame",
+                        u8::from(parts_used),
+                        per_frame(10) / 1e6,
+                        per_frame(11) / 1e6,
+                    );
+                }
             }
             // Where the windows outside buffers lie (card or PC memory).
             crate::shadow::window_line();

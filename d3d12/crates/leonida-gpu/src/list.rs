@@ -1438,7 +1438,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 frame_ms: up.frame_ms,
                 mv_jittered: up.mv_jittered,
             };
-            done = crate::dlss::record(&host.device, &list.list, &inputs);
+            done = crate::dlss::record(&host.device, &list.list, &inputs, &|held| list.hold(held));
             by_dlss = done;
             if done {
                 // LOCAL (11/26): frame generation's depth and motion vectors (crate::fg).
