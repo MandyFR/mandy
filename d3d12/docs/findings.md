@@ -1168,7 +1168,7 @@ the card's own 55 ms.
   the frame's median -0.83 +-0.16 ms (run d69) and -0.94 +-0.52 (d73), the submitting thread -0.49 +-0.12 and
   -0.74 +-0.62, the card's busy time -0.76 +-0.20 and -0.07 +-0.44. The launcher starts six
   (`LEONIDA_THIN_THREADS=6`). Four against six and eight against six were measured later on an eight-core PC (see "An
-  eight-core PC with an 8 GB card and 16 GB of RAM"): six was the best there too.
+  eight-core PC with an 8 GB card and 16 GB of RAM"): there too six was as fast as eight or faster, and four slower.
 - **What a frame rate is measured against: the PC's own load.** After a power cut and restart (2026-11-29,
   16:55) the same build that stood at 16.2 to 17.3 frames a second at the waterside save (runs d62 to d69, 15:07)
   stood at 12.8 (d73, 17:06, no change of the layer in between): the process's CPU time 559 ms a frame against
@@ -1997,48 +1997,56 @@ refusal whatever the sizes.
 
 Ryzen 7 5700X (8 cores, 16 threads), RTX 3070 8 GB (driver 621.47), 16 GB of RAM with a 24 GB pagefile, Windows 11.
 Game gate runs of 600 s in the world from one save, the player standing, `-SeriesS -Dlss quality -NoFrameGen`, `main`
-at f4b0404e9 unless said. "Steady" is log seconds 480-660 (one scene); "scene changes" is 300-460 (cuts and credits).
-A/B by turns of 4 s (`LEONIDA_AB`), the effect from paired blocks of phases, two runs each. Numbers of runs are small:
-read them as this PC's, not as a rule.
+at f4b0404e9 unless a build is named. "Steady" is log seconds 480-660 (one scene); "scene changes" is 300-460 (cuts
+and credits). A/B by turns of 4 s (`LEONIDA_AB`), the effect from paired blocks of phases, two runs each. Numbers of
+runs are small: read them as this PC's, not as a rule.
 
-- **Where the steady frame goes.** About 40 ms a frame. The card is idle about 10 ms of it (the A/B phase lines'
-  "card idle"): it waits for the submitting thread, which does not wait for the card. A sampled profile of
-  `leonida-submit` over the steady scene (`LEONIDA_PROFILE=480,650,10`, 15,129 samples): preparing and sending
-  submissions (`send_late`, `submit_for`) 84 %; the list ahead of the frame 17.6 %, 13.3 of it running that list's own
-  parts and 4.2 waiting for it; a submission's refreshes of host copies (`Batch::refresh_spans`) 15.8 %, 15.1 of it
+- **Where the steady frame goes.** About 40 ms a frame. The card is idle about 10 ms of it (the A/B phase lines' "card
+  idle"): it waits for the submitting thread, which does not wait for the card. A sampled profile of `leonida-submit`
+  over the steady scene (`LEONIDA_PROFILE=480,650,10`, 15,129 samples; inclusive shares, they overlap): preparing and
+  sending submissions (`send_late`, `submit_for`) 84 %; the list ahead of the frame 17.6 %, 13.3 of it running that
+  list's own parts and 4.2 waiting for it; a submission's refreshes of host copies (`Batch::refresh_spans`) 15.8 %,
+  about 9.4 of it the submitting thread's own share (`Shadow::update`, `nothing_new`, `copy_mapped`) and about 4.7
   asleep in `shadow::wide_help` until the wide threads' share is done; the host's own lists before the title's
-  (`card_before`) 15.1 %; the title's bytes under the flights' writes (`stale_under_flights`, which is
+  (`card_before`) 15.1 %; the title's bytes under the flights' writes (`stale_under_flights`, 9.3 of it in
   `merge_under_writes`) 10.2 %; asking the write watch (`watch::ask_once`) 10.0 %; the presents' planes 6.6 %;
   `Shadow::update` 6.2 %. The four `leonida-wide` threads sleep 91 % of their samples; when they work it is the
   refreshes (`Shadow::update`, `nothing_new`, `copy_mapped`).
-- **The PC's threads, sampled from outside** (thread states four times a second, steady scene): the title's threads use
-  about 6.1 cores, the six list threads about 4.6 (running 80 % of the samples), the submitting thread 0.8 (running
-  73 %, ready without a core 3 %, waiting 23 %). On average about 2.1 threads of the process are ready with no core.
-- **Six list threads, here too.** `LEONIDA_THIN_PARK` (two of six parked by turns): the steady frame +1.82 +-0.10 and
-  +1.64 +-0.23 ms with four (the submitting thread works 4.2 and 5.0 ms less, the card idles 2.6 ms more: the lists
-  become the wall). `LEONIDA_THIN_THREADS=8` with two of eight parked by turns: six against eight -0.54 +-0.15 and
-  -0.15 +-0.19 ms. `LEONIDA_HELPER_PRIORITY` by turns: -0.03 +-0.09 and -0.40 +-0.21 ms.
-- **Waiting awake for the wide threads does not help.** With a build where `LEONIDA_AB` can switch
-  `LEONIDA_WIDE_SPIN` (100 us in its on phases): the steady frame +1.48 +-2.28 and +0.19 +-0.12 ms; the refreshes'
-  time -0.53 +-0.26 and +0.85 +-0.94 ms. The submitting thread's sleep in `wide_help` is the wide threads' work, not
-  the time it takes to wake it.
+- **The game's threads, sampled from outside** (thread states four times a second, steady scene): the title's threads
+  use about 6.1 cores, the six list threads about 4.6 (running 80 % of the samples), the submitting thread 0.8
+  (running 73 %, ready without a core 3 %, waiting 23 %). On average about 2.1 threads of the process are ready with
+  no core.
+- **Six list threads, here too.** `LEONIDA_THIN_PARK` (two of six parked by turns): the steady frame +1.84 +-0.10 and
+  +1.70 +-0.24 ms with four (the submitting thread works 4.2 and 5.0 ms less, the card idles 2.6-2.7 ms more: the
+  lists become the wall). `LEONIDA_THIN_THREADS=8` with two of eight parked by turns: six against eight -0.53 +-0.15
+  and -0.20 +-0.20 ms. `LEONIDA_HELPER_PRIORITY` by turns (on minus off; it is on by default): -0.03 +-0.09 and -0.40
+  +-0.21 ms.
+- **Waiting awake for the wide threads does not help.** With a branch build (on `main` d99bb4d7a) where `LEONIDA_AB`
+  can switch `LEONIDA_WIDE_SPIN` (100 us in its on phases): the steady frame +1.48 +-2.28 and +0.19 +-0.12 ms; the
+  refreshes' time over the whole run -0.53 +-0.26 and +0.85 +-0.94 ms. The submitting thread's sleep in `wide_help`
+  (about 2 ms a frame) is waiting for the wide threads' work, not for them to wake.
 - **The texture passes' time caps in the scene changes.** In the scene changes the submitting thread waits for the
   list ahead of the frame (its texture half, `State::heap_textures`) about 20 ms a frame on average. Against the
   default: `LEONIDA_TEXTURE_STAGE_MS=8` with `LEONIDA_TEXTURE_CATCHUP=0`, two pairs, that wait 20.7 and 19.1 ms
   against 6.7 and 7.8, the frame's mean 66.6 and 64.4 against 58.4 and 58.4 ms, p90 96.8 and 96.6 against 80.2 and
   78.1; #3510's values (`LEONIDA_TEXTURE_STAGE_MS=24`, `LEONIDA_TEXTURE_FRAME_MS=8`), two pairs, 21.3 and 19.3 against
-  10.3 and 7.0 ms, p90 98.6 and 95.4 against 88.9 and 78.7. The steady scene is the same either way (the wait about
-  2 ms). The cost: more slots waiting (at most 4,900-5,400 against 7,700-11,900) and textures shown a little later
-  after they are asked for (0.11-0.13 frame on average against 0.16-0.18; at most 2 frames in all).
-  With #3525's switch the frame ceiling alone (8 ms) by turns, six runs: in the scene changes the wait 7.5-10.1 ms in
-  its on phases against 14.7-20.0 in its off phases in four of them; in a fifth one wait of 758 ms in an on phase
-  lifts the mean (19.9 against 18.2; medians 3.8 against 6.1); the sixth lost the device in the scene changes.
-- **Memory.** The game's private memory reaches about 23.4 GB with 6.4 GB of it in RAM; about 9 GB of it is the
-  runtime's (title memory copies about 4.4 GB, the card's memory on the PC side about 4.8 GB). The long frames come
-  with paging: over five runs, seconds with a frame over 100 ms read in 21,000 to 29,000 pages a second, against
-  800 to 1,600 in seconds with frames up to 60 ms (correlation of the second's worst frame with pages read in +0.31 to
-  +0.62). That is correlation: a scene change causes both. #3498's rolling trim (`LEONIDA_ROLL_TRIM=120`, A B B A)
-  did not cut the long frames or the paging in the scene changes, and made the steady frame 2.5-2.7 % slower
-  ([comment 26950](https://clearfieldswimming.com/leonida/mandy/pulls/3498#issuecomment-26950)).
-- **#3434's blank picture** (the frames go on, the picture stays one flat colour from the credits on) came in 5 of about
-  45 runs of this save across these two days, with and without the texture caps.
+  10.3 and 7.0 ms, p90 98.6 and 95.4 against 88.9 and 78.7. The steady scene is the same either way (the wait about 2
+  ms). The cost: more slots waiting (at most 3,300-5,400 against 7,700-11,900) and textures shown a little later after
+  they are asked for (0.11-0.13 frame on average against 0.16-0.18; the longest 2 frames in every run but one default
+  run, 6). With #3525's build (on later `main`) the frame ceiling alone (8 ms) by turns, six runs: in the scene
+  changes the wait 7.5-10.1 ms in its on phases against 14.7-20.0 in its off phases in four of them; in a fifth, one
+  wait of 758 ms in an on phase lifts the mean (19.9 against 18.2; medians 3.8 against 6.1); the sixth lost the device
+  in the scene changes.
+- **Memory.** The game's private memory is about 23.3 GB in the steady scene (peaks 23.4-24.6), about 6 GB of it in
+  RAM. At least about 9 GB of it is the runtime's (title memory copies about 4.4 GB, the card's memory on the PC side
+  about 4.8 GB); the other ~14 GB, the title's and the runtime's, was not split. The long frames come with paging:
+  over five runs, seconds with a frame over 100 ms read in 21,000 to 29,000 pages a second across the PC, against 800
+  to 1,600 in seconds with frames up to 60 ms (correlation of the second's worst frame with pages read in +0.31 to
+  +0.62). That is correlation: a scene change causes both. #3498's rolling trim (the pull request's build,
+  `LEONIDA_ROLL_TRIM=120`, A B B A) did not cut the long frames or the paging in the scene changes, and made the
+  steady frame 2.5-2.7 % slower ([comment
+  26950](https://clearfieldswimming.com/leonida/mandy/pulls/3498#issuecomment-26950)).
+- **#3434's blank picture** (the frames go on, the picture stays one flat colour from the credits on) came in 5 of the
+  51 runs of this save from the evening of 2026-12-04 on that got past the credits (judged from their screenshots), on
+  `main` f4b0404e9 and on branch builds (#3466, #3498, #3525, the spin branch), with and without the texture caps. The
+  night before, on older builds, it came far more often (#3434: 5 of 9).
