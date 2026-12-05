@@ -11738,7 +11738,7 @@ fn split_line(frames: f64) {
          preludes made and recorded {:.1}), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (LEONIDA_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
-         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (LEONIDA_ASK_EARLY);          copy_range_search: {:.0} searches for the copies a CPU copy holds, {:.0} entries looked at, {:.2} ms (LEONIDA_COPY_RANGE_SEARCH is {})",
+         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (LEONIDA_ASK_EARLY); copy_range_search: {:.0} searches for the copies a CPU copy holds, {:.0} entries looked at, {:.2} ms (LEONIDA_COPY_RANGE_SEARCH is {})",
         ms[0],
         ms[8],
         ms[1],
