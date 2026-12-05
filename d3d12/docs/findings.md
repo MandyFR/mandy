@@ -1901,6 +1901,23 @@ a point), a CPU step of ours reading what shaders wrote there. Needs a resizable
 private memory and is copied as any other. To measure: in-game A/B, A without the variable and B with it, in the
 order A B B A, 600 s each, same save, BAR on, and the recordings looked at for those faults.
 
+## BLAS inputs read as copies, from Darner PR #23 (`LEONIDA_HWRT_BLAS_DIRECT`, off by default, 2026-12-05, not measured here)
+
+`hwrt.rs` can read what a BLAS is built from (quant24 vertices, meshlet indices, the plain index scan, an unaligned
+transform) as copies (`host::read_into`, a page that is not there fails the copy and nothing faults) instead of
+through raw pointers after a `VirtualQuery` question. A copy that fails, or is over 128 MB, goes the old way. The
+journal has a line `hardware RT BLAS inputs read as copies` (inputs by kind, MB copied, how many fell back). After
+Darner PR #23 by f41 (GPL-3.0, commit fa0b1fc; closed on their forge, merged in their mirror as fadbb6b).
+
+Darner's figures, not ours: RTX 5090, driving with hardware RT, 12-17 fps became 20-35, a meshlet index decode went
+from ~240 us to ~18 us, BLAS prep from ~200-700 to ~25 ms of CPU a second. Their cause was that `DARNER_SOFT_VIEWS`
+made a view of the host's before every such read (1,400-2,400 a 10 s, none with RT off). Leonida maps every view at
+once (`readable_len` makes nothing real), so that cause is not here and the gain is not expected as it stands: this
+may be neutral. What it does remove is a raw read of memory the title remaps under it. Not ported: the shared BLAS
+heaps, the meshlet arena and the larger BLAS budget of the same PR. To measure: `LEONIDA_AB=<s>,LEONIDA_HWRT_BLAS_DIRECT`
+on the same drive with traffic, "BLAS prep" and the meshlet and quant24 decode counts of the log, and that the
+fell-back count stays near 0.
+
 ## Card memory margin on small cards (`LEONIDA_VRAM_MARGIN_MB`, 2026-12-04)
 
 Not measured here yet: this note says what changed and what has to be measured before anyone leans on it.
