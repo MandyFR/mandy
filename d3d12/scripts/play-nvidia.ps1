@@ -954,9 +954,6 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') {
             Write-Host 'FSR 3 frame generation asked for: DLSS frame generation is left off (one or the other).'
             $settings.Remove('LEONIDA_FRAME_GEN')
         }
-        # Generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures: they
-        # are left a fifth of its budget (VIctory-NVIDIA's play.rs does the same for it), unless a share is set.
-        if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
     }
 }
 # Leonida: AMD's FSR 4 upscaler (-More @{LEONIDA_UPSCALE='fsr4'}), after Darner's: its DLL is looked for where FSR 3's
