@@ -62,6 +62,7 @@ its commit), plus the build below.
 | #3461 | `f5cadd592` | AMD cards only: the breakable glass's alpha prepass (pixel shader `cad3ecfdcdcf2a7d`) is not compiled, since AMD's driver compiler crashes on it (Darner's finding) | yes, on AMD cards only; unchanged on NVIDIA and Intel | `LEONIDA_AMD_GLASS_PREPASS=1` compiles it again |
 | #3462 | `785efadf7` | HDR10 output: with Windows HDR on for the screen, the picture is sent in HDR10 (PQ), the interface at a paper white of 150 nits; Windows HDR off = one warning line and SDR as before | yes (beta default), but it only acts when Windows HDR is on for that screen | `LEONIDA_HDR=0` (`LEONIDA_HDR_PAPER_WHITE`, `LEONIDA_HDR_MAX_NITS` tune it) |
 | #3465 | `55009cb48` | FSR frame generation can use FSR 4's generator 4.0.2 where the card is offered it (RDNA 4), else FSR 3.1's; F3 shows which one answered. Builds on #3404 | yes on AMD cards (`auto`, see below; AMD's files fetched once); unchanged on NVIDIA and Intel | `LEONIDA_FSR_FRAMEGEN=0`; `=1` keeps FSR 3 |
+| #3491 | `34b6c9109` | F3 and F1 in the launcher's look, translated, pad support; the F3 panel in every build (release too: without "Recording" and "Waits pipes", which only diagnostics measure); "compiling" counts real compiles only (20 ms or more), not pipelines loaded from a cache; no violet bar on top; FSR 4 and HDR10 labelled "not tested yet" in F1 | yes (F3 opens the new panel, F1 the new menu) | `LEONIDA_PANEL` (F3) as before |
 
 Switches are set in the launcher's Advanced mode (Settings) or with `-More @{NAME='value'}` on the play scripts.
 

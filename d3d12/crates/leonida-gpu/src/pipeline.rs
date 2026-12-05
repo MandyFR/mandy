@@ -941,6 +941,25 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Leonida: pipelines the driver really compiled (a making of 20 ms or more) in about the last two seconds: what
+/// the panel and the fps pill show as compiling. [`making`] counts the queue, which also holds pipelines that load
+/// from the driver's cache or the library at once, so a count of it showed hundreds "compiling" on a warm cache.
+#[cfg(windows)]
+pub(crate) fn compiling() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    static COUNT_AT: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let count = library::COMPILED.load(Relaxed);
+    if now.saturating_sub(AT_MS.load(Relaxed)) >= 2000 {
+        LAST.store(count.saturating_sub(COUNT_AT.swap(count, Relaxed)), Relaxed);
+        AT_MS.store(now, Relaxed);
+    }
+    // Those since the last window too, so that a compile shows at once.
+    LAST.load(Relaxed).max(count.saturating_sub(COUNT_AT.load(Relaxed)))
+}
+
 /// Host pipelines created or loaded from the library since the start.
 #[cfg(windows)]
 pub(crate) fn made() -> u64 {

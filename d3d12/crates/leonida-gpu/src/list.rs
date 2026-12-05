@@ -1341,6 +1341,8 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
     let t = |a: u64| -> This { a as This };
     let (colour, output) = (t(up.colour), t(up.output));
     let mut done = false;
+    #[cfg_attr(not(feature = "dlss"), allow(unused_mut))]
+    let mut by_dlss = false;
     with_state!(
         this,
         "a long list call: upscale",
@@ -1409,6 +1411,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 mv_jittered: up.mv_jittered,
             };
             done = crate::dlss::record(&host.device, &list.list, &inputs);
+            by_dlss = done;
             if done {
                 // LOCAL (11/26): frame generation's depth and motion vectors (crate::fg).
                 crate::fg::note_titles(up.depth, up.motion);
@@ -1426,6 +1429,16 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+            // Leonida: the sizes for the F3 panel, while it is shown (one load otherwise).
+            if crate::host::facts::upscale_wanted() {
+                // SAFETY: live resources.
+                let (scene, out) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                let scene = [
+                    if up.render[0] == 0 { scene.Width as u32 } else { up.render[0] },
+                    if up.render[1] == 0 { scene.Height } else { up.render[1] },
+                ];
+                crate::host::facts::note_upscale(by_dlss, scene, [out.Width as u32, out.Height]);
+            }
         }
         // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory
         // and every title texture placed in it, through which later passes may read what the upscale wrote.

@@ -1588,6 +1588,10 @@ mod host {
 
     /// Leonida: the buttons the trainer menu keeps from the title (XInput's bits), taken from a pad of ours.
     fn withhold(mut pad: PadState) -> PadState {
+        // Leonida: the F1 settings menu takes the whole pad while it is open.
+        if leonida_menu::pad_taken() {
+            return PadState::default();
+        }
         let mask = leonida_menu::withheld_pad();
         for (host, bit) in BUTTONS {
             if mask & host != 0 {
@@ -1614,6 +1618,10 @@ mod host {
             // Leonida: while the trainer menu (`leonida-menu`, F4) is open,
             // the buttons it reads are kept from the title.
             state.Gamepad.wButtons &= !leonida_menu::withheld_pad();
+            // Leonida: the F1 settings menu takes the whole pad while it is open (sticks and triggers too).
+            if leonida_menu::pad_taken() {
+                state.Gamepad = Default::default();
+            }
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             self.xin_last[slot] = Some(pad);
