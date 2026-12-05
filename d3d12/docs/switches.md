@@ -311,6 +311,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_FRAME_PEEK` | see the code |  |  |  | `leonida-gpu/draw.rs` | With `peek` the shared word is read first and written only when the frame changed (`LEONIDA_FRAME_PEEK=0`: swapped at every ask, as before). |
 | `LEONIDA_FRAME_PERIOD_LOG` | on, `0` turns it off | yes |  |  | `leonida-gpu/frame.rs` | Its meaning is not measured (it may be a divisor of the rate: 30 a second as a period of 2 at 60 Hz), so it is only logged, once per value (`LEONIDA_FRAME_PERIOD_LOG=0` does not). |
 | `LEONIDA_FRAME_TIMES` | see the code |  |  | yes | `leonida-gpu/capture.rs` +1 | Leonida: with `LEONIDA_FRAME_TIMES=&lt;file&gt;`, every present's number and time (microseconds since 1970) as a line `&lt;frame&gt; &lt;us&gt;`, written a second's worth at a time: the frame-rate line gives averages over five seconds, an... |
+| `LEONIDA_FRESH_TABLE_STATS` | see the code |  |  |  | `leonida-gpu/draw.rs` +1 | Counters of the "fresh" descriptor tables `State::tables` builds (`LEONIDA_FRESH_TABLE_STATS=1`, off by default). |
 | `LEONIDA_FRONTS_LEAN` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | ... thread ([`fronts_let_go`]), not on the submitting thread (`LEONIDA_FRONTS_LEAN=0`: as before; `LEONIDA_AB` can turn it on and off while the title runs).... |
 | `LEONIDA_FSR4_FLAGS` | see the code |  |  |  | `leonida-gpu/fsr4.rs` | `LEONIDA_FSR4_FLAGS=&lt;hex&gt;`: the FSR 4 context's creation flags instead of the title's (`ffx_upscale.h`'s `FfxApiCreateContextUpscaleFlags`, such as 0x68), for A/B runs; unset, the title's own. |
 | `LEONIDA_FSR_FRAMEGEN` | see the code |  | yes | yes | `leonida-gpu/fsr.rs` +5 | ... tree's presenter and to the inputs [`crate::fg`] keeps. - `LEONIDA_FSR_FRAMEGEN=1` at the start: the presenter's swap chain is FidelityFX's frame interpolation swap chain, and each present is told the depth and motion v... |
@@ -889,7 +890,6 @@ Read by test code alone, or made up by it, one per line:
 Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 
 - `LEONIDA_BVH_SIZE_ANSWER`
-- `LEONIDA_FRESH_TABLE_STATS`
 - `LEONIDA_PLAYER_PROBE_MAX`
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`

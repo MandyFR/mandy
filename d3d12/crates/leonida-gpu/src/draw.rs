@@ -6187,7 +6187,7 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         // (`LEONIDA_FRESH_TABLE_STATS`: what made each table fresh, by its root parameter; none otherwise.)
-        let mut why = crate::fresh_stats::on().then_some([0u8; 256]);
+        let mut why = crate::fresh_stats::on().then(|| [0u8; 256]);
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
