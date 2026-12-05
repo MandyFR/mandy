@@ -1633,6 +1633,13 @@ pub(crate) fn present_end(frame: u64) {
             Ok(st) => {
                 let per = if st.status.0 == 0 { st.numFramesActuallyPresented.clamp(1, 6) } else { 1 };
                 SHOWN.store(per, Ordering::Relaxed);
+                if per > 1 && !GENERATED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        index,
+                        per,
+                        "frame generation: first frames generated (its memory is now in the card's use)"
+                    );
+                }
                 if index.is_multiple_of(600) || (index / POLL).is_power_of_two() {
                     tracing::info!(
                         index,
@@ -1677,6 +1684,18 @@ pub(crate) fn shown_per_frame() -> u32 {
 /// Whether Streamline is presenting (the presenter's swap chain is its proxy).
 pub(crate) fn active() -> bool {
     state().is_some()
+}
+
+/// Streamline has said at least once that it generates frames ([`SHOWN`] above 1). Kept once set: what
+/// DLSS frame generation makes on the card stays there while the window is not focused or the F1 menu turns
+/// it off (nothing frees it), so it stays in the card's use.
+static GENERATED: AtomicBool = AtomicBool::new(false);
+
+/// Whether frame generation runs, so that its memory is in the card's use (`crate::resource::room_line`):
+/// FidelityFX's swap chain generating now (turned off, its context is destroyed and its memory freed), or
+/// Streamline presenting and having generated frames this run (see [`GENERATED`]).
+pub(crate) fn generating() -> bool {
+    crate::fsr::shown_per_frame().is_some() || active() && GENERATED.load(Ordering::Relaxed)
 }
 
 // ---- The picture without the interface ----------------------------------------------------------

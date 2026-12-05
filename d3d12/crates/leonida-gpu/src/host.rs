@@ -324,19 +324,31 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    vram_keep_below(budget, used, budget / 100 * 90)
+}
+
+/// [`vram_keep`] around the texture queue's line `line` (`crate::resource::room_line`) instead of 90 % of
+/// the budget: none go while `used` is 2 % of the budget under it or more, those idle 5 s go down to 5 %
+/// under it while it is under 5 % over it, those idle 1.5 s above that. At a line of 90 %: 88, 85 and
+/// 95 %, as [`vram_keep`]. Unless `LEONIDA_ROOM_LINE_FG=0` the sweep keeps to the line the queue is refused at
+/// (`crate::resource::let_go_idle`): at the launcher's 80 % for frame generation the queue was refused from
+/// 80 % while nothing idle went before 88 %, and the slots of new textures stayed null in between.
+/// Ported from Darner's `vram_keep_below` (`crates/darner-gpu/src/host.rs`, 75441c1).
+pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
-    let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    let step = budget / 100;
+    let aim = line.saturating_sub(5 * step);
+    if used < line.saturating_sub(2 * step) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(85))
+    } else if used < line.saturating_add(5 * step) {
+        (IDLE_MS, used.saturating_sub(aim))
     } else {
-        (SHORT_MS, used - share(85))
+        (SHORT_MS, used.saturating_sub(aim))
     }
 }
 
@@ -16664,6 +16676,54 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!((ms, bytes), (5_000, 5 * gib));
         assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+    }
+
+    /// The 88 / 85 / 95 % rule this was before [`super::vram_keep_below`], kept to check it against.
+    fn keep_as_before(budget: u64, used: u64) -> (u64, u64) {
+        if budget == 0 {
+            return (5_000, u64::MAX);
+        }
+        let share = |percent: u64| budget / 100 * percent;
+        if used < share(88) {
+            (600_000, u64::MAX)
+        } else if used < share(95) {
+            (5_000, used - share(85))
+        } else {
+            (1_500, used - share(85))
+        }
+    }
+
+    #[test]
+    fn the_keep_rule_at_a_line_of_90_percent_is_the_one_before() {
+        use super::{vram_keep, vram_keep_below};
+        const MIB: u64 = 1 << 20;
+        // Budgets of 8, 12 and 16 GB cards as `Host::video_memory` gives them (less its 512 MiB), odd ones
+        // and none; every use from empty to 120 % of the budget, in steps that fall between the percents.
+        for budget in [0, 100, 6_800 * MIB, 6_963 * MIB + 17, 11_200 * MIB, 15_200 * MIB, 24_000 * MIB] {
+            let mut used = 0;
+            while used <= budget / 100 * 120 + 1 {
+                let before = keep_as_before(budget, used);
+                assert_eq!(vram_keep(budget, used), before, "budget {budget}, used {used}");
+                assert_eq!(vram_keep_below(budget, used, budget / 100 * 90), before, "budget {budget}, used {used}");
+                used += (budget / 997).max(1);
+            }
+        }
+    }
+
+    #[test]
+    fn the_keep_rule_follows_the_line() {
+        use super::vram_keep_below;
+        let gib = 1 << 30;
+        // A line of 80 % (the launcher's with frame generation): from 78 % idle copies go, down to 75 %.
+        assert_eq!(vram_keep_below(100 * gib, 77 * gib, 80 * gib).0, 600_000);
+        assert_eq!(vram_keep_below(100 * gib, 79 * gib, 80 * gib), (5_000, 4 * gib));
+        assert_eq!(vram_keep_below(100 * gib, 86 * gib, 80 * gib), (1_500, 11 * gib));
+        // Darner's own figures at 93 %.
+        assert_eq!(vram_keep_below(100 * gib, 90 * gib, 93 * gib).0, 600_000);
+        assert_eq!(vram_keep_below(100 * gib, 92 * gib, 93 * gib), (5_000, 4 * gib));
+        assert_eq!(vram_keep_below(100 * gib, 99 * gib, 93 * gib), (1_500, 11 * gib));
+        // A line under 5 % of the budget lets everything idle go, not less.
+        assert_eq!(vram_keep_below(100 * gib, 3 * gib, 2 * gib), (5_000, 3 * gib));
     }
 
     #[test]

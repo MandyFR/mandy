@@ -2271,7 +2271,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         Some([budget, used, ..]) => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + targets_room_kept(memory);
             if crate::card_budget::enabled() {
                 // One target for every bound (`crate::card_budget`); the cap and the limit above still win.
                 let room = crate::card_budget::room(crate::card_budget::budget(budget), used);
@@ -2280,7 +2280,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
                 }
                 room
             } else {
-                used < budget / 100 * room_percent()
+                used < room_line(budget)
             }
         }
         None => filled < WITHOUT_BUDGET,
@@ -2317,16 +2317,29 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// targets grow by 64 MiB again (a new scene's), for as long again.
 /// Ported from trustno1-coder/VIctory-NVIDIA 21b040da (readmet3xt-lab),
 /// GPL-3.0; there the setting is on at 20,000, here it is off.
+///
+/// Unless `LEONIDA_TARGETS_ROOM_FROM_PEAK=0` (on by default, the beta's rule), and with
+/// `LEONIDA_CARD_ROOM_FOR_TARGETS_MB` not set, what is kept is sized by the
+/// most the targets have held this run instead ([`targets_kept_from_peak`]),
+/// of at most 2,560 MB on a budget of 8 GiB or less (`memory`, as
+/// `Host::video_memory` gives it), else 3,072 MB; the settle time is not
+/// looked at then.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static REQUESTED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let requested = *REQUESTED.get_or_init(|| {
         std::env::var("LEONIDA_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let most = requested.unwrap_or(3072 << 20);
+    // Every host texture's bytes less those of the copies the title fills.
+    let targets_now = || HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    if requested.is_none() && targets_room_from_peak() {
+        return targets_room_by_peak(memory.map(|[budget, ..]| budget), targets_now());
+    }
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -2334,8 +2347,6 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     });
-    // Every host texture's bytes less those of the copies the title fills.
-    let targets_now = || HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     if settle == 0 {
         return targets_kept(most, targets_now(), 0, 0);
     }
@@ -2361,6 +2372,78 @@ pub(crate) fn targets_room_kept() -> u64 {
         tracing::info!("{}", targets_line(given_up, most, targets, now));
     }
     kept
+}
+
+/// `LEONIDA_TARGETS_ROOM_FROM_PEAK` (on unless `0`; the beta's rule: a new path on, its switch to
+/// turn it off): the room [`targets_room_kept`] keeps for render targets is sized by the most they
+/// have held this run ([`targets_kept_from_peak`]) instead of being 3,072 MB less what they hold
+/// for the whole run. Ignored while `LEONIDA_CARD_ROOM_FOR_TARGETS_MB` is set, which keeps its flat
+/// rule; `LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS` only applies to that flat rule (or with `0`).
+#[cfg(windows)]
+fn targets_room_from_peak() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_TARGETS_ROOM_FROM_PEAK").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`targets_room_kept`] with `LEONIDA_TARGETS_ROOM_FROM_PEAK` on, with the
+/// targets holding `targets` bytes now on a card of budget `budget`: the
+/// run's peak is raised to them, and a line is written each time it grows by
+/// 256 MiB more, for a run to show what is kept.
+#[cfg(windows)]
+fn targets_room_by_peak(budget: Option<u64>, targets: u64) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const LOGGED_STEP: u64 = 256 << 20;
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
+    let most = targets_most_by_budget(budget);
+    let kept = targets_kept_from_peak(most, targets, peak);
+    let step = peak / LOGGED_STEP;
+    if LOGGED.fetch_max(step + 1, Relaxed) < step + 1 {
+        tracing::info!(
+            "render-target reserve (LEONIDA_TARGETS_ROOM_FROM_PEAK): targets {} MB, peak {} MB, \
+             {} MB kept (at most {} MB)",
+            targets >> 20,
+            peak >> 20,
+            kept >> 20,
+            most >> 20
+        );
+    }
+    kept
+}
+
+/// The most [`targets_kept_from_peak`] keeps on a card of budget `budget`
+/// (`Host::video_memory`'s, less its margin): 2,560 MiB on 8 GiB or less (an
+/// 8 GB card's budget is about 6.8 GB), else 3,072 MiB, as without a budget.
+/// Darner's `targets_room_kept`: the 3 GiB of larger cards starved the
+/// texture queue of 8 GB ones while their targets were still being made.
+#[cfg(any(windows, test))]
+fn targets_most_by_budget(budget: Option<u64>) -> u64 {
+    match budget {
+        Some(budget) if budget <= 8 << 30 => 2560 << 20,
+        _ => 3072 << 20,
+    }
+}
+
+/// What [`targets_room_kept`] keeps of `most` under
+/// `LEONIDA_TARGETS_ROOM_FROM_PEAK` on: half as much again as the targets have
+/// held at their most (`peak`), and at least 256 MiB, never more than `most`,
+/// less what they hold now (`targets`).
+///
+/// The flat 3,072 MB is only given back (with the settle time set) once the
+/// targets hold half of it, which the targets of a 720p world (the Series S
+/// profile) never do. Darner measured on an 8 GB card (RTX 4060 Laptop,
+/// 2026-11-27) targets of 390 MB, 2,675 MB kept for them the whole run, and
+/// the texture queue refused at 41 % of the card really used: the faces of
+/// passers-by black and the phone's screen empty. Sized by the peak, that run
+/// keeps 195 MB, and the targets of a 1440p world (peak 2.9 GB) keep what
+/// they had. Ported from Darner's `targets_kept_from_peak`
+/// (`crates/darner-gpu/src/resource.rs`, 75441c1).
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+    /// Room for targets to grow into while they are still being made.
+    const LEAST: u64 = 256 << 20;
+    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
 }
 
 /// Whether the reserve for render targets turns, and which way: `Some(true)`
@@ -2448,6 +2531,68 @@ pub(crate) fn room_lately() -> bool {
     let room = room(crate::host::host().and_then(|h| h.video_memory()));
     LAST.store((tenth << 1) | u64::from(room), Relaxed);
     room
+}
+
+/// `LEONIDA_ROOM_LINE_FG` (on unless `0`; the beta's rule: a new path on, its switch to turn it
+/// off): the sweep of idle host copies ([`let_go_idle`]) keeps to the line [`room`] refuses at
+/// ([`crate::host::vram_keep_below`]) instead of to 90 % of the budget, and once frame generation
+/// runs ([`crate::fg::generating`]) that line is raised ([`room_line_for`]). With `0`, as before:
+/// refused at [`room_percent`], idle copies kept until 88 %, whatever runs. At the default 90 %
+/// and without frame generation both rules are the same as before; they differ under the NVIDIA
+/// launcher's 80 % for frame generation, a share set by hand, or with frame generation running on
+/// a budget of 13 GiB or more. Ported from Darner (`crates/darner-gpu/src/host.rs`
+/// `vram_keep_below`, `resource.rs` `room_line_for`, 75441c1).
+#[cfg(windows)]
+fn room_line_fg() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_ROOM_LINE_FG").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The line [`room`] weighs the card's use against, in bytes of a budget of `budget`:
+/// [`room_percent`]'s share of it, raised once frame generation runs unless `LEONIDA_ROOM_LINE_FG=0`
+/// ([`room_line_for`]; one line in the log the first time it is).
+#[cfg(windows)]
+fn room_line(budget: u64) -> u64 {
+    if !room_line_fg() {
+        return budget / 100 * room_percent();
+    }
+    let line = room_line_for(budget, room_percent(), crate::fg::generating());
+    static RAISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if line > budget / 100 * room_percent() && !RAISED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            "texture room line (LEONIDA_ROOM_LINE_FG): frame generation runs, line raised from {} to \
+             {} MB of a {} MB budget",
+            (budget / 100 * room_percent()) >> 20,
+            line >> 20,
+            budget >> 20
+        );
+    }
+    line
+}
+
+/// [`room_line`] for a budget of `budget`, a share of `percent` and frame generation running or not
+/// (`framegen_live`). The launcher's 80 % with frame generation keeps its 1.5 to 2 GB free before it runs;
+/// once it runs, that memory is in the card's use the line is weighed against, so the room was kept twice.
+/// From a budget of 13 GiB up, once it runs, the line is [`line_for`] the budget less 512 MiB for what
+/// frame generation still makes, if that is higher; smaller cards keep their share. (Darner: an RTX 4080
+/// with frame generation 4x had a line of 11,764 MB of a 14,705 MB budget, 12,964 MB in use, 4,591
+/// textures refused and plants that came and went.)
+#[cfg(any(windows, test))]
+fn room_line_for(budget: u64, percent: u64, framegen_live: bool) -> u64 {
+    let line = budget / 100 * percent;
+    if framegen_live && budget >= 13 << 30 {
+        return line.max(line_for(budget).saturating_sub(512 << 20));
+    }
+    line
+}
+
+/// The budget less what is left free for the host's own needs that are made with no room test (render
+/// target bursts, buffer copies, upload buffers): 768 MiB or a twentieth of the budget, whichever is more;
+/// never under 90 % of it. Only [`room_line_for`]'s raise uses it here (Darner's `line_for`, where it is
+/// the line itself).
+#[cfg(any(windows, test))]
+fn line_for(budget: u64) -> u64 {
+    budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
@@ -2750,11 +2895,14 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + targets_room_kept(memory);
             // `LEONIDA_CARD_BUDGET=1`: the target rule instead of 88 / 85 / 95 percent
             // (`crate::card_budget`); the explicit limits below still tighten it.
             if crate::card_budget::enabled() {
                 crate::card_budget::keep(crate::card_budget::budget(budget), used)
+            } else if room_line_fg() {
+                // Around the line [`room`] refuses at, not around 90 % (`LEONIDA_ROOM_LINE_FG`).
+                crate::host::vram_keep_below(budget, used, room_line(budget))
             } else {
                 crate::host::vram_keep(budget, used)
             }
@@ -2874,7 +3022,7 @@ pub(crate) fn let_go_idle() {
             let kept = KINDS[1].load(Relaxed) + crate::tiles::given_total();
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + targets_room_kept(memory);
             crate::card_budget::look(memory, used, crate::pool::texture_room(), crate::shadow::card_side_bytes(), kept);
         }
     }
@@ -6133,6 +6281,72 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// `LEONIDA_ROOM_LINE_FG`'s line: the share as before without frame generation, and on 8 and 12 GB
+    /// cards with it; raised once it runs from a budget of 13 GiB up.
+    #[test]
+    fn the_room_line_is_raised_once_frame_generation_runs_on_large_cards() {
+        const MIB: u64 = 1 << 20;
+        // Budgets as `Host::video_memory` gives them (the card's, less its 512 MiB margin).
+        let (card8, card12, card16) = (6_800 * MIB, 11_200 * MIB, 15_200 * MIB);
+        for budget in [card8, card12, card16, 6_963 * MIB + 17, 24_000 * MIB] {
+            // Without frame generation: the share, as `room` weighed before, at 90 % and at any other.
+            for percent in [50, 80, 86, 90, 94, 97] {
+                assert_eq!(room_line_for(budget, percent, false), budget / 100 * percent);
+            }
+        }
+        // 8 and 12 GB cards keep the launcher's 80 % with frame generation running.
+        assert_eq!(room_line_for(card8, 80, true), card8 / 100 * 80);
+        assert_eq!(room_line_for(card12, 80, true), card12 / 100 * 80);
+        assert_eq!(room_line_for(card12, 90, true), card12 / 100 * 90);
+        assert_eq!(room_line_for((13 << 30) - 1, 80, true), ((13 << 30) - 1) / 100 * 80);
+        // 16 GB: 12,160 MB before it runs, 15,200 - 768 - 512 = 13,920 MB once it runs (91.6 %).
+        assert_eq!(room_line_for(card16, 80, false), 12_160 * MIB);
+        assert_eq!(room_line_for(card16, 80, true), 13_920 * MIB);
+        assert_eq!(room_line_for(card16, 90, true), 13_920 * MIB);
+        // Never lowered: a share set above the raised line stays.
+        assert_eq!(room_line_for(card16, 97, true), card16 / 100 * 97);
+        // From 13 GiB exactly; Darner's RTX 4080 (budget 14,705 MB): 11,764 MB, then 13,425 MB.
+        assert_eq!(room_line_for(13 << 30, 80, true), 12_032 * MIB);
+        assert_eq!(room_line_for(14_705 * MIB, 80, false), 14_705 * MIB / 100 * 80);
+        assert_eq!(room_line_for(14_705 * MIB, 80, true), 13_425 * MIB);
+        // `line_for`: never under 90 %; 768 MiB or a twentieth free above that.
+        assert_eq!(line_for(card8), card8 / 100 * 90);
+        assert_eq!(line_for(card16), 14_432 * MIB);
+        assert_eq!(line_for(24_000 * MIB), 22_800 * MIB);
+    }
+
+    /// `LEONIDA_TARGETS_ROOM_FROM_PEAK` (on by default): the room for render targets is half as
+    /// much again as their peak, at least 256 MiB, at most 2,560 MiB on budgets of 8 GiB or less
+    /// and 3,072 MiB above.
+    #[test]
+    fn room_for_targets_from_their_peak() {
+        const MIB: u64 = 1 << 20;
+        // The most kept, by budget.
+        assert_eq!(targets_most_by_budget(Some(6_800 * MIB)), 2_560 * MIB);
+        assert_eq!(targets_most_by_budget(Some(8 << 30)), 2_560 * MIB);
+        assert_eq!(targets_most_by_budget(Some((8 << 30) + 1)), 3_072 * MIB);
+        assert_eq!(targets_most_by_budget(Some(11_200 * MIB)), 3_072 * MIB);
+        assert_eq!(targets_most_by_budget(Some(15_200 * MIB)), 3_072 * MIB);
+        assert_eq!(targets_most_by_budget(None), 3_072 * MIB);
+        let card8 = targets_most_by_budget(Some(6_800 * MIB));
+        let card16 = targets_most_by_budget(Some(15_200 * MIB));
+        // Before the world: 256 MiB to grow into.
+        assert_eq!(targets_kept_from_peak(card8, 0, 0), 256 * MIB);
+        // Darner's 8 GB card with a 720p world: targets of 390 MB keep 195 MB (2,682 flat).
+        assert_eq!(targets_kept_from_peak(card8, 390 * MIB, 390 * MIB), 195 * MIB);
+        assert_eq!(targets_kept(3_072 * MIB, 390 * MIB, 0, 0), 2_682 * MIB);
+        // Targets of 1,402 MB (DLSS Quality's render size at 1440p): 701 MB kept (1,670 flat).
+        assert_eq!(targets_kept_from_peak(card8, 1_402 * MIB, 1_402 * MIB), 701 * MIB);
+        // 8 GB, 1440p targets (peak 2.9 GB): the 2,560 MiB cap is already held, nothing more kept.
+        assert_eq!(targets_kept_from_peak(card8, 2_900 * MIB, 2_900 * MIB), 0);
+        assert_eq!(targets_kept_from_peak(card8, 2_000 * MIB, 2_900 * MIB), 560 * MIB);
+        // 16 GB, same targets: what the flat rule kept (3,072 less what they hold).
+        assert_eq!(targets_kept_from_peak(card16, 2_900 * MIB, 2_900 * MIB), 172 * MIB);
+        assert_eq!(targets_kept(card16, 2_900 * MIB, 0, 0), 172 * MIB);
+        // Targets let go after their peak: the room for them to come back is kept.
+        assert_eq!(targets_kept_from_peak(card16, 1_000 * MIB, 2_000 * MIB), 2_000 * MIB);
     }
 
     /// The room kept for render targets goes once the world's targets are
