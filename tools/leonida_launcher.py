@@ -8347,7 +8347,7 @@ def run_gui() -> int:
             def read():
                 value, ink = nv_cache_status(nv_profile_answer(repo, "--cache"))
                 colours = {"ok": OK, "warn": WARN, "muted": MUTED}
-                self.after(0, lambda: (self.nv_cache_var.set(value), self.nv_cache_label.configure(fg=colours[ink])))
+                self.root.after(0, lambda: (self.nv_cache_var.set(value), self.nv_cache_label.configure(fg=colours[ink])))
             threading.Thread(target=read, daemon=True).start()
 
         def build_beta_auto_rows(self, card):
