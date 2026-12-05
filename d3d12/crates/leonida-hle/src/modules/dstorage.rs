@@ -18,6 +18,10 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//!
+//! A queue also holds markers (`EnqueueSetEvent`, `EnqueueSignal`): an event set, or a D3D12 fence signalled,
+//! once every request before them is done, failed or not; they take a place of the queue as a status does and
+//! are played outside the scheduler's lock.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -223,7 +227,16 @@ extern "system" fn create_queue(
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(
+            Object::new("dstorage queue", &QUEUE_VTABLE),
+            Queue {
+                id,
+                source_type: desc.source_type,
+                priority: desc.priority,
+                name: std::ffi::CString::new(name).unwrap_or_default(),
+                option: desc.unknown,
+            },
+        ),
     )
 }
 
@@ -518,9 +531,15 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// A queue object: its lane in the scheduler, and what it was created with (`Query` gives it back; the
+/// priority is the one given, the lane's class folds 2 into 1).
 struct Queue {
     id: u64,
+    source_type: u64,
+    priority: i8,
+    /// A copy of the name, which lives as long as the queue.
+    name: std::ffi::CString,
+    option: u64,
 }
 
 impl Drop for Queue {
@@ -586,6 +605,90 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// Events and fences to set once the requests before them are done, by sequence number.
+    markers: VecDeque<(u64, Marker)>,
+    /// Markers whose turn has come: played by [`Scheduler::play_due`], outside the lock.
+    due: Vec<Marker>,
+    /// The queue's error event (a manual-reset Windows event, 0: not made yet), the requests that failed
+    /// since the error record was read, and the first of them in queue order.
+    error_event: usize,
+    errors: u32,
+    first_error: Option<FirstError>,
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        if self.error_event != 0 {
+            // SAFETY: our own event.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.error_event as _) };
+        }
+    }
+}
+
+/// What a queue does once every request enqueued before it is done, failed or not.
+enum Marker {
+    /// `SetEvent` on this handle (the title's; neither closed nor reset by us).
+    Event(usize),
+    /// Set this fence (one of `leonida-gpu`'s, a reference held) to the value.
+    Fence(usize, u64),
+}
+
+/// The method at `slot` of a COM-style object, called with the object.
+fn fence_ref(fence: usize, slot: usize) {
+    // SAFETY: a fence object of ours: a method table first, AddRef at 1 and Release at 2.
+    unsafe {
+        let table = *(fence as *const *const extern "system" fn(usize) -> u32);
+        (*table.add(slot))(fence);
+    }
+}
+
+impl Marker {
+    /// Does what the marker is for, then lets go of what it held.
+    fn play(self) {
+        match self {
+            Marker::Event(handle) => {
+                // SAFETY: the handle was checked when enqueued; the title keeps it open until it has seen it set.
+                unsafe { windows_sys::Win32::System::Threading::SetEvent(handle as _) };
+            }
+            Marker::Fence(fence, value) => leonida_gpu::fence::signal_from_host(fence as *const c_void, value),
+        }
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        if let Marker::Fence(fence, _) = *self {
+            fence_ref(fence, 2);
+        }
+    }
+}
+
+/// The first failure of a queue since its error record was read, with what the record shows of its request.
+struct FirstError {
+    seq: u64,
+    hresult: HRESULT,
+    request: Request,
+    /// Copied when it failed: the title's strings may be gone by the time the record is read.
+    name: [u8; 64],
+    filename: [u16; 260],
+}
+
+impl FirstError {
+    fn of(seq: u64, hresult: HRESULT, request: &Request) -> FirstError {
+        let mut name = [0u8; 64];
+        let text = text(request.name);
+        let n = text.len().min(63);
+        name[..n].copy_from_slice(&text.as_bytes()[..n]);
+        let mut filename = [0u16; 260];
+        if request.options & MEMORY_SOURCE == 0 && !request.source.is_null() {
+            // SAFETY: a file object we created; the title keeps it open until its requests are done.
+            let file = unsafe { &*request.source.cast::<Instance<File>>() };
+            for (to, from) in filename[..259].iter_mut().zip(file.state.name.encode_utf16()) {
+                *to = from;
+            }
+        }
+        FirstError { seq, hresult, request: *request, name, filename }
+    }
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -649,7 +752,27 @@ fn scheduler() -> Option<&'static Scheduler> {
     Some(scheduler)
 }
 
+impl Lanes {
+    /// The markers whose turn has come, of all queues.
+    fn take_due(&mut self) -> Vec<Marker> {
+        self.lanes.values_mut().flat_map(|l| std::mem::take(&mut l.due)).collect()
+    }
+}
+
 impl Scheduler {
+    /// Plays the markers that are due, with the lock let go (a `SetEvent` or a fence set may wake a thread
+    /// that wants it), and takes it again.
+    fn play_due<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        let due = lanes.take_due();
+        if due.is_empty() {
+            return lanes;
+        }
+        drop(lanes);
+        due.into_iter().for_each(Marker::play);
+        self.finished.notify_all();
+        self.lock()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -853,6 +976,7 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        lanes = scheduler.play_due(lanes);
     }
 }
 
@@ -931,6 +1055,7 @@ impl Lanes {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+                lane.note_error(job.seq, hr, &job.request);
             }
             lane.flush();
         }
@@ -967,6 +1092,7 @@ impl Lanes {
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Marker(marker) => lane.markers.push_back((seq, marker)),
             }
         }
         lane.flush();
@@ -985,19 +1111,38 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            markers: VecDeque::new(),
+            due: Vec::new(),
+            error_event: 0,
+            errors: 0,
+            first_error: None,
         }
     }
 
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.markers.len() + self.running.len()
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
+    /// Whether a read before `seq` has not finished.
+    fn waits_before(&self, seq: u64) -> bool {
+        let waiting = self.reads.front().map(|r| r.0);
+        waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq)
+    }
+
+    /// Writes the status entries whose earlier reads have all finished, and readies the markers: their
+    /// action is played outside the lock ([`Scheduler::play_due`]).
     fn flush(&mut self) {
+        while let Some(&(seq, _)) = self.markers.front() {
+            if self.waits_before(seq) {
+                break;
+            }
+            if let Some((_, marker)) = self.markers.pop_front() {
+                self.due.push(marker);
+            }
+        }
         while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
+            if self.waits_before(seq) {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
@@ -1015,6 +1160,19 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+        }
+    }
+
+    /// A request failed: counted for the error record, kept if it is the first in queue order, and the
+    /// error event set.
+    fn note_error(&mut self, seq: u64, hresult: HRESULT, request: &Request) {
+        self.errors = self.errors.saturating_add(1);
+        if self.first_error.as_ref().is_none_or(|f| seq < f.seq) {
+            self.first_error = Some(FirstError::of(seq, hresult, request));
+        }
+        if self.error_event != 0 {
+            // SAFETY: our own event.
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(self.error_event as _) };
         }
     }
 }
@@ -1045,6 +1203,7 @@ fn close_lane(id: u64) {
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
+    lane.markers.clear(); // never played; releases their fences
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1093,6 +1252,8 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Read),
     Status(Status),
+    /// An event or a fence set once the commands before it are done.
+    Marker(Marker),
 }
 
 /// An enqueued request, and what the trace knows of it.
@@ -1176,7 +1337,7 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
     let reads = || {
         commands.iter().filter_map(|c| match c {
             Command::Read(read) => Some(read),
-            Command::Status(_) => None,
+            Command::Status(_) | Command::Marker(_) => None,
         })
     };
     let (mut to_pages, mut filled, mut empty) = (0, 0, 0);
@@ -1386,6 +1547,7 @@ fn queue(this: QueueRef, command: Command) {
             );
             lanes.submit(id, true);
             scheduler.work.notify_all();
+            lanes = scheduler.play_due(lanes);
             continue;
         }
         lanes = scheduler
@@ -1400,6 +1562,7 @@ fn queue(this: QueueRef, command: Command) {
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
         scheduler.work.notify_all();
+        drop(scheduler.play_due(lanes));
     }
 }
 
@@ -1418,6 +1581,7 @@ extern "system" fn submit(this: QueueRef) {
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
     scheduler.work.notify_all();
+    drop(scheduler.play_due(lanes));
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1426,6 +1590,212 @@ extern "system" fn submit(this: QueueRef) {
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
+}
+
+/// Slot 5 (0x28): `EnqueueSignal(fence, value)`. Sets the D3D12 fence to the value once every request
+/// enqueued before it is done, failed or not. Takes a reference on the fence, let go once it is set.
+extern "system" fn enqueue_signal(this: QueueRef, fence: *const c_void, value: u64) {
+    if fence.is_null() {
+        tracing::warn!("dstorage: a signal of no fence is ignored");
+        return;
+    }
+    first_new_slot(5, "EnqueueSignal");
+    fence_ref(fence as usize, 1);
+    queue(this, Command::Marker(Marker::Fence(fence as usize, value)));
+}
+
+/// Slot 12 (0x60): `EnqueueSetEvent(handle)`. As the signal: `SetEvent` once every earlier request is
+/// done. The event is the title's, neither closed nor reset here.
+extern "system" fn enqueue_set_event(this: QueueRef, handle: *mut c_void) {
+    if handle.is_null() || handle as isize == -1 {
+        tracing::warn!("dstorage: an event that is not a handle is ignored");
+        return;
+    }
+    first_new_slot(12, "EnqueueSetEvent");
+    queue(this, Command::Marker(Marker::Event(handle as usize)));
+}
+
+/// One log line per slot and run for the queue methods that were not written before.
+fn first_new_slot(slot: usize, method: &str) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let bit = 1u64 << slot;
+    if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(slot = format_args!("{:#x}", slot * 8), method, "dstorage: a queue method that was not written is called");
+    }
+}
+
+/// Slot 9 (0x48): `GetErrorEvent()`. A handle of the queue's error event, a new one at every call (the
+/// title closes what it is given): set when a request fails, reset when the error record is read.
+extern "system" fn get_error_event(this: QueueRef) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
+    first_new_slot(9, "GetErrorEvent");
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return std::ptr::null_mut();
+    };
+    let mut lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        return std::ptr::null_mut();
+    };
+    if lane.error_event == 0 {
+        // SAFETY: a plain manual-reset event, set if a request failed already.
+        lane.error_event = unsafe { CreateEventW(std::ptr::null(), 1, i32::from(lane.errors > 0), std::ptr::null()) } as usize;
+    }
+    let mut copy = std::ptr::null_mut();
+    // SAFETY: our event, duplicated into this process.
+    let done = unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, lane.error_event as _, me, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if done == 0 {
+        return std::ptr::null_mut();
+    }
+    copy
+}
+
+/// What `RetrieveErrorRecord` fills: 656 bytes.
+#[repr(C)]
+struct ErrorRecord {
+    failure_count: u32,
+    _unused: u32,
+    hresult: i32,
+    /// -1 none, 0 a request, 1 a status, 2 a fence, 3 an event.
+    command_type: i32,
+    body: ErrorBody,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RequestFailure {
+    options: u64,
+    destination: *mut c_void,
+    destination_size: u32,
+    filename: [u16; 260],
+    file_offset: u64,
+    source: *const c_void,
+    source_size: u32,
+    cancellation_tag: u64,
+    name: [u8; 64],
+}
+
+#[repr(C)]
+union ErrorBody {
+    request: RequestFailure,
+    bytes: [u8; 640],
+}
+
+const _: () = {
+    assert!(size_of::<ErrorRecord>() == 656);
+    assert!(std::mem::offset_of!(ErrorRecord, hresult) == 8);
+    assert!(std::mem::offset_of!(ErrorRecord, command_type) == 12);
+    assert!(std::mem::offset_of!(ErrorRecord, body) == 16);
+    assert!(std::mem::offset_of!(RequestFailure, destination) == 8);
+    assert!(std::mem::offset_of!(RequestFailure, destination_size) == 16);
+    assert!(std::mem::offset_of!(RequestFailure, filename) == 20);
+    assert!(std::mem::offset_of!(RequestFailure, file_offset) == 544);
+    assert!(std::mem::offset_of!(RequestFailure, source) == 552);
+    assert!(std::mem::offset_of!(RequestFailure, source_size) == 560);
+    assert!(std::mem::offset_of!(RequestFailure, cancellation_tag) == 568);
+    assert!(std::mem::offset_of!(RequestFailure, name) == 576);
+};
+
+/// Slot 10 (0x50): `RetrieveErrorRecord(record)`. The failures since the last call, and the first of
+/// them; command type -1 when there is none. Resets the error event.
+extern "system" fn retrieve_error_record(this: QueueRef, record: *mut ErrorRecord) {
+    if record.is_null() {
+        return;
+    }
+    first_new_slot(10, "RetrieveErrorRecord");
+    // SAFETY: the title passes room for a record.
+    unsafe { std::ptr::write_bytes(record, 0, 1) };
+    // SAFETY: as above; zeroed, so the -1 is the only field to set for "none".
+    let record = unsafe { &mut *record };
+    record.command_type = -1;
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        return;
+    };
+    if lane.error_event != 0 {
+        // SAFETY: our own event.
+        unsafe { windows_sys::Win32::System::Threading::ResetEvent(lane.error_event as _) };
+    }
+    let count = std::mem::take(&mut lane.errors);
+    let Some(first) = lane.first_error.take() else {
+        return;
+    };
+    let r = &first.request;
+    record.failure_count = count;
+    record.hresult = first.hresult;
+    record.command_type = 0;
+    record.body.request = RequestFailure {
+        options: r.options,
+        destination: r.destination,
+        destination_size: r.destination_size,
+        filename: first.filename,
+        file_offset: r.offset,
+        source: r.source,
+        source_size: r.source_size,
+        cancellation_tag: r.tag,
+        name: first.name,
+    };
+}
+
+/// Writes the queue's state into `info` (`Query1`: 40 bytes, with the option; `Query`: 32).
+fn fill_queue_info(this: QueueRef, info: *mut u8, with_option: bool) {
+    // SAFETY: a queue we created and the title still holds.
+    let queue = &unsafe { &*this }.state;
+    let (mut capacity, mut free, mut before_submit) = (0usize, 0usize, 0usize);
+    let lanes = scheduler().map(Scheduler::lock);
+    if let Some(lane) = lanes.as_ref().and_then(|l| l.lanes.get(&queue.id)) {
+        capacity = lane.capacity;
+        // One slot stays free, as in `queue`.
+        free = capacity.saturating_sub(1 + lane.entries());
+        before_submit = (capacity / 2).saturating_sub(lane.unsubmitted.len());
+    }
+    drop(lanes);
+    let (free, before_submit) = (free.min(0xffff) as u16, before_submit.min(0xffff) as u16);
+    let mut out = [0u8; 40];
+    out[0..8].copy_from_slice(&queue.source_type.to_le_bytes());
+    out[8..10].copy_from_slice(&(capacity.min(0xffff) as u16).to_le_bytes());
+    out[10] = queue.priority as u8;
+    out[16..24].copy_from_slice(&(queue.name.as_ptr() as u64).to_le_bytes());
+    let size = if with_option {
+        out[24..32].copy_from_slice(&queue.option.to_le_bytes());
+        out[32..34].copy_from_slice(&free.to_le_bytes());
+        out[34..36].copy_from_slice(&before_submit.to_le_bytes());
+        40
+    } else {
+        out[24..26].copy_from_slice(&free.to_le_bytes());
+        out[26..28].copy_from_slice(&before_submit.to_le_bytes());
+        32
+    };
+    // SAFETY: the title passes room for the structure it asks for.
+    unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), info, size) };
+}
+
+/// Slot 11 (0x58): `Query(info)`.
+extern "system" fn query_queue(this: QueueRef, info: *mut u8) {
+    if info.is_null() {
+        return;
+    }
+    first_new_slot(11, "Query");
+    fill_queue_info(this, info, false);
+}
+
+/// Slot 13 (0x68): `Query1(info)`.
+extern "system" fn query_queue1(this: QueueRef, info: *mut u8) {
+    if info.is_null() {
+        return;
+    }
+    first_new_slot(13, "Query1");
+    fill_queue_info(this, info, true);
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
@@ -1854,21 +2224,25 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     pages
 }
 
-/// Slots by the 2020 order, which the argument shapes at
-/// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
-static QUEUE_VTABLE: Methods<12> = Methods([
+/// Slots by the 2020 order, which the argument shapes at the title's call sites match, then the slots
+/// the console's newer interfaces added (12 and 13). A slot that returns a handle or fills a structure is
+/// never the generic missing method, which returns a small integer. The cases left (0 query interface,
+/// 7 cancel by tag) are the logged failure.
+static QUEUE_VTABLE: Methods<14> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
-    enqueue_request as *const (), // 0x18
-    enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
-    submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
-    close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    enqueue_request as *const (),        // 0x18
+    enqueue_status as *const (),         // 0x20
+    enqueue_signal as *const (),         // 0x28
+    submit as *const (),                 // 0x30
+    missing::<7> as *const (),           // 0x38 (2020: cancel by tag)
+    close as *const (),                  // 0x40
+    get_error_event as *const (),        // 0x48
+    retrieve_error_record as *const (),  // 0x50
+    query_queue as *const (),            // 0x58
+    enqueue_set_event as *const (),      // 0x60
+    query_queue1 as *const (),           // 0x68
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -2552,6 +2926,258 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    // The console queue's slots 5 and 9 to 13.
+
+    fn event() -> *mut c_void {
+        // SAFETY: a plain manual-reset event.
+        let event = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        event
+    }
+
+    fn is_set(event: *mut c_void, wait_ms: u32) -> bool {
+        // SAFETY: a valid event.
+        unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(event, wait_ms) == 0 }
+    }
+
+    fn enqueue_event(queue: *mut c_void, event: *mut c_void) {
+        let f: extern "system" fn(*mut c_void, *mut c_void) = call(queue, 0x60);
+        f(queue, event);
+    }
+
+    /// A request that fails: it reads past the end of a short file.
+    fn failing(file: *mut c_void, out: &mut [u8], name: &'static CStr) -> Request {
+        let mut r = request(0, out.as_mut_ptr().cast(), out.len(), file, 1 << 20, out.len());
+        r.name = name.as_ptr();
+        r
+    }
+
+    /// T5: the table has the console's 14 slots, and 12 and 13 are not the generic method.
+    #[test]
+    fn the_queue_table_has_fourteen_slots_and_the_new_ones_are_written() {
+        assert_eq!(QUEUE_VTABLE.0.len(), 14);
+        let missing_at = |slot: usize| match slot {
+            0 => missing::<0> as *const (),
+            7 => missing::<7> as *const (),
+            _ => std::ptr::null(),
+        };
+        for slot in [5, 9, 10, 11, 12, 13] {
+            assert_ne!(QUEUE_VTABLE.0[slot], missing::<5> as *const ());
+            assert_ne!(QUEUE_VTABLE.0[slot], missing_at(slot));
+        }
+        assert_eq!(QUEUE_VTABLE.0[12], enqueue_set_event as *const ());
+        assert_eq!(QUEUE_VTABLE.0[13], query_queue1 as *const ());
+    }
+
+    /// T6: an event is set once the reads before it are done, with their output already written; with
+    /// nothing before it, at the submit; and not before.
+    #[test]
+    fn an_event_is_set_after_the_reads_before_it() {
+        let data = pattern(64);
+        let (_dir, file) = file_with(&data);
+        let queue = new_queue(0);
+        let mut out = [0u8; 64];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 64, file, 0, 64));
+        let done = event();
+        enqueue_event(queue, done);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!is_set(done, 0), "set before the submit");
+        void(queue, 0x30);
+        assert!(is_set(done, 5000));
+        assert_eq!(out.as_slice(), data.as_slice());
+        let alone = event();
+        enqueue_event(queue, alone);
+        assert!(!is_set(alone, 0));
+        void(queue, 0x30);
+        assert!(is_set(alone, 5000));
+        void(queue, 0x40);
+    }
+
+    /// T7: a request that fails does not hold back the event after it, and a status before the event
+    /// has its code.
+    #[test]
+    fn an_event_is_set_after_a_failure_too() {
+        let (_dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        enqueue(queue, &failing(file, &mut out, c"short"));
+        enqueue_status(queue, array, 0);
+        let done = event();
+        enqueue_event(queue, done);
+        void(queue, 0x30);
+        assert!(is_set(done, 5000));
+        assert_ne!(wait(array, 0), S_OK);
+        void(queue, 0x40);
+    }
+
+    /// T8: a closed queue never sets it; a full one blocks the enqueue until room is made.
+    #[test]
+    fn an_event_on_a_closed_queue_is_dropped_and_a_full_queue_blocks() {
+        let queue = new_queue(0);
+        void(queue, 0x40);
+        let never = event();
+        enqueue_event(queue, never);
+        void(queue, 0x30);
+        assert!(!is_set(never, 50));
+        // Capacity 4: three places.
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let desc = QueueDesc { source_type: 0, capacity: 4, priority: 0, name: c"small".as_ptr(), unknown: 1 };
+        let mut small = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut small), S_OK);
+        let events: Vec<_> = (0..3).map(|_| event()).collect();
+        events.iter().for_each(|&e| enqueue_event(small, e));
+        // A marker takes a place as a status does: the fourth finds the queue full of commands nobody
+        // submitted, which submits itself (as `a_full_queue_submits_itself`), and the three before it go.
+        let fourth = event();
+        enqueue_event(small, fourth);
+        assert!(events.iter().all(|&e| is_set(e, 5000)));
+        assert!(!is_set(fourth, 0));
+        void(small, 0x30);
+        assert!(is_set(fourth, 5000));
+        void(small, 0x40);
+    }
+
+    /// T9: a fence is set to the value once the submit has run what is before it, not before.
+    #[test]
+    fn a_fence_is_signalled_at_the_submit() {
+        let fence = leonida_gpu::fence::new_from_host(0);
+        assert!(!fence.is_null());
+        let value = |f: *const c_void| {
+            // SAFETY: a fence of ours: GetCompletedValue is at 0x40.
+            let get: extern "system" fn(*const c_void) -> u64 = unsafe { std::mem::transmute(*(*(f as *const *const *const ())).add(8)) };
+            get(f)
+        };
+        let queue = new_queue(0);
+        let signal: extern "system" fn(*mut c_void, *const c_void, u64) = call(queue, 0x28);
+        signal(queue, fence, 7);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(value(fence), 0);
+        void(queue, 0x30);
+        let start = Instant::now();
+        while value(fence) != 7 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A null fence is ignored.
+        signal(queue, std::ptr::null(), 9);
+        void(queue, 0x40);
+    }
+
+    fn info(queue: *mut c_void, slot: usize) -> [u8; 40] {
+        let query: extern "system" fn(*mut c_void, *mut u8) = call(queue, slot);
+        let mut bytes = [0xaau8; 40];
+        query(queue, bytes.as_mut_ptr());
+        bytes
+    }
+
+    /// T10: a new queue of 128 has 127 places and 64 entries before it submits itself; ten requests later
+    /// 117 and 54. The priority is the one it was made with, the name a copy of ours, and `Query1` adds the
+    /// option and moves the counts.
+    #[test]
+    fn a_query_tells_what_the_queue_was_made_with_and_what_is_left() {
+        let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+            call(factory(), 0x50);
+        let name = std::ffi::CString::new("streaming").unwrap();
+        let desc = QueueDesc { source_type: 3, capacity: 128, priority: 2, name: name.as_ptr(), unknown: 5 };
+        let mut queue = std::ptr::null_mut();
+        assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+        let u16_at = |b: &[u8; 40], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let check = |b: &[u8; 40], free: u16, before: u16| {
+            assert_eq!(u64::from_le_bytes(b[0..8].try_into().unwrap()), 3);
+            assert_eq!(u16_at(b, 8), 128);
+            assert_eq!(b[10] as i8, 2);
+            let at = u64::from_le_bytes(b[16..24].try_into().unwrap()) as *const c_char;
+            assert_ne!(at, name.as_ptr());
+            // SAFETY: the queue's own copy of the name.
+            assert_eq!(unsafe { CStr::from_ptr(at) }, c"streaming");
+            let _ = (free, before);
+        };
+        let (q, q1) = (info(queue, 0x58), info(queue, 0x68));
+        check(&q, 127, 64);
+        check(&q1, 127, 64);
+        assert_eq!((u16_at(&q, 24), u16_at(&q, 26)), (127, 64));
+        assert_eq!(u64::from_le_bytes(q1[24..32].try_into().unwrap()), 5);
+        assert_eq!((u16_at(&q1, 32), u16_at(&q1, 34)), (127, 64));
+        // Query does not write past its 32 bytes.
+        assert_eq!(&q[32..], &[0xaa; 8]);
+        let out = [0u8; 4];
+        let r = request(0, out.as_ptr().cast_mut().cast(), 4, std::ptr::null(), 0, 0);
+        for _ in 0..10 {
+            enqueue(queue, &r);
+        }
+        let (q, q1) = (info(queue, 0x58), info(queue, 0x68));
+        assert_eq!((u16_at(&q, 24), u16_at(&q, 26)), (117, 54));
+        assert_eq!((u16_at(&q1, 32), u16_at(&q1, 34)), (117, 54));
+        void(queue, 0x40);
+    }
+
+    fn record(queue: *mut c_void) -> Box<ErrorRecord> {
+        let get: extern "system" fn(*mut c_void, *mut ErrorRecord) = call(queue, 0x50);
+        // SAFETY: all-ones is not a valid record, which is the point: every byte is to be overwritten.
+        let mut record: Box<ErrorRecord> = Box::new(unsafe { std::mem::zeroed() });
+        // SAFETY: plain data.
+        unsafe { std::ptr::write_bytes(&mut *record, 0xff, 1) };
+        get(queue, &mut *record);
+        record
+    }
+
+    /// T11: the error event is clear until a request fails, set after, and clear again once the record is
+    /// read; the record has the count, the code, the type and the name; the next one says none; closing
+    /// a handle we gave out does not harm the next one.
+    #[test]
+    fn the_error_event_and_record_follow_the_failures() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let (_dir, file) = file_with(&pattern(64));
+        let (queue, array) = (new_queue(0), status_array(1));
+        let get: extern "system" fn(*mut c_void) -> *mut c_void = call(queue, 0x48);
+        let first = get(queue);
+        assert!(!first.is_null() && !is_set(first, 0));
+        let mut out = [0u8; 16];
+        enqueue(queue, &failing(file, &mut out, c"the first"));
+        enqueue(queue, &failing(file, &mut out, c"the second"));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_ne!(wait(array, 0), S_OK);
+        assert!(is_set(first, 5000));
+        let r = record(queue);
+        assert_eq!(r.failure_count, 2);
+        assert_eq!(r.command_type, 0);
+        assert_eq!(r.hresult, END_OF_FILE);
+        // SAFETY: the request variant is the one written.
+        let body = unsafe { r.body.request };
+        assert_eq!(&body.name[..9], b"the first");
+        assert_eq!(body.file_offset, 1 << 20);
+        assert_eq!(body.destination_size, 16);
+        assert!(body.filename.iter().take_while(|&&c| c != 0).count() > 0);
+        assert!(!is_set(first, 0), "the event is clear once the record is read");
+        let again = record(queue);
+        assert_eq!((again.failure_count, again.command_type, again.hresult), (0, -1, 0));
+        // SAFETY: a handle we were given.
+        unsafe { CloseHandle(first) };
+        let second = get(queue);
+        assert!(!second.is_null() && !is_set(second, 0));
+        // SAFETY: as above.
+        unsafe { CloseHandle(second) };
+        void(queue, 0x40);
+    }
+
+    /// T13: the record's layout.
+    #[test]
+    fn the_error_record_is_656_bytes() {
+        assert_eq!(size_of::<ErrorRecord>(), 656);
+        assert_eq!(std::mem::offset_of!(ErrorRecord, failure_count), 0);
+        assert_eq!(std::mem::offset_of!(ErrorRecord, hresult), 8);
+        assert_eq!(std::mem::offset_of!(ErrorRecord, command_type), 12);
+        assert_eq!(std::mem::offset_of!(ErrorRecord, body), 16);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, filename), 36);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, file_offset), 560);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, source), 568);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, source_size), 576);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, cancellation_tag), 584);
+        assert_eq!(16 + std::mem::offset_of!(RequestFailure, name), 592);
     }
 
     #[test]
