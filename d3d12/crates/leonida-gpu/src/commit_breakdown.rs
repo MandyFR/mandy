@@ -193,6 +193,10 @@ fn process_and_system() -> (u64, u64) {
     (0, 0)
 }
 
+/// The post of the view slots the host let go of: a count, so its name ends in `_count` (`format_line` does not
+/// divide such a post by a mebibyte).
+const VIEW_SLOTS_RETURNED: &str = "view_slots_returned_count";
+
 /// The owners in this crate, each from a counter it keeps.
 #[cfg(windows)]
 fn own_posts() -> Vec<Post> {
@@ -259,7 +263,7 @@ fn own_posts() -> Vec<Post> {
         ),
         post("lists_count", alive[0].load(Relaxed), Detail),
         // View slots the title freed whose host slot let go of what it showed (`LEONIDA_VIEW_SLOT_RETURN`; a count).
-        post("view_slots_returned", crate::view_slot_return::released(), Detail),
+        post(VIEW_SLOTS_RETURNED, crate::view_slot_return::released(), Detail),
         // What the system gives the card from the PC's memory.
         post("pc_memory_shared_with_card", shared, Detail),
     ]
@@ -338,6 +342,13 @@ mod tests {
         ] {
             assert!(line.contains(part), "{part} not in {line}");
         }
+    }
+
+    #[test]
+    fn the_count_of_returned_view_slots_is_not_divided_into_megabytes() {
+        let posts = [Post { name: VIEW_SLOTS_RETURNED, bytes: 1234, class: Class::Detail }];
+        let line = format_line(&posts, 10 * MB, MB);
+        assert!(line.contains("[view_slots_returned_count=1234]"), "{line}");
     }
 
     #[test]
