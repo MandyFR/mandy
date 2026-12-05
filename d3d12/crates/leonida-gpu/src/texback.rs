@@ -373,9 +373,21 @@ static RANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `[at, end)` of title memory.
 enum Hold {
     Whole(#[allow(dead_code)] crate::watch::Reading),
-    Range(#[allow(dead_code)] crate::watch::RangeReading),
+    /// The range, and the thread's promise not to wait for a change of mapping elsewhere
+    /// ([`crate::watch::BoundedWaits`]).
+    Range(#[allow(dead_code)] crate::watch::RangeReading, #[allow(dead_code)] Option<crate::watch::BoundedWaits>),
 }
 
+/// Lock order under [`range_lock`]. The writer holds a named range (no [`crate::watch`] `MAPPING`
+/// lock, so a change of mapping elsewhere is under way beside it) and then the tickets' lock
+/// ([`TICKETS`]) for the copy. A change of mapping holds `MAPPING` for writing and asks the tickets'
+/// lock in `remapped`/`released`. If the copy failed and the writer waited for that change to end
+/// (`again_after_change`: a second a try), the change would wait for the writer's tickets' lock
+/// meanwhile: both stood still until the second ran out, with the title's thread of mapping holding
+/// `MAPPING`. Under a range the writer therefore does not wait for a change under way: a change that
+/// touches the range cannot be under way (it waits for the named read to end first), so a failed
+/// copy there is not a gap of one. The only wait left is the change's own, in `declare`, for the
+/// time of one read-back's write.
 fn reading_for(at: usize, end: usize) -> Hold {
     if !range_lock() {
         return Hold::Whole(crate::watch::title_memory_reading());
@@ -383,6 +395,10 @@ fn reading_for(at: usize, end: usize) -> Hold {
     let asked = std::time::Instant::now();
     let held = crate::watch::title_memory_reading_range(at, end.saturating_sub(at));
     let waited = asked.elapsed().as_micros() as u64;
+    if matches!(held, crate::watch::RangeReading::Whole(_)) {
+        // `LEONIDA_REMAP_SPANS=0`: the whole lock, as before, and not counted as a range.
+        return Hold::Range(held, None);
+    }
     let count = RANGED[0].fetch_add(1, Ordering::Relaxed) + 1;
     let total = RANGED[1].fetch_add(waited, Ordering::Relaxed) + waited;
     if count.is_power_of_two() || count.is_multiple_of(1024) {
@@ -392,7 +408,7 @@ fn reading_for(at: usize, end: usize) -> Hold {
             "texture read-backs written under a range lock, and the time they waited for it (LEONIDA_TEXBACK_RANGE_LOCK=1)"
         );
     }
-    Hold::Range(held)
+    Hold::Range(held, Some(crate::watch::BoundedWaits::begin()))
 }
 
 /// Of read-backs with these ranges and subresources, in order: those that
