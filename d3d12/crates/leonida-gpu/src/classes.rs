@@ -55,6 +55,8 @@ const KIND_NAMES: [&str; KINDS] = ["refresh", "copy", "whole", "titlecopy", "lan
 
 /// Counters per kind and class, in bytes, and the ranges `check` has said.
 pub(crate) struct Counters {
+    /// Lines said (read before the lock: nothing takes it once the cap is reached).
+    lines: AtomicU64,
     bytes: [[AtomicU64; NAMES.len()]; KINDS],
     frames: AtomicU64,
     said: Mutex<BTreeSet<(u8, u8, usize)>>,
@@ -64,6 +66,7 @@ impl Counters {
     pub(crate) const fn new() -> Counters {
         Counters {
             bytes: [const { [const { AtomicU64::new(0) }; NAMES.len()] }; KINDS],
+            lines: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             said: Mutex::new(BTreeSet::new()),
         }
@@ -95,10 +98,14 @@ impl Counters {
     /// `check` logs a range of the card-blind classes once per kind, class and MiB.
     fn said_once(&self, kind: Kind, class: u8, at: usize, len: usize) {
         debug_assert!(class == CPU || class == NOACCESS);
+        if self.lines.load(Relaxed) >= LOGGED_MAX as u64 {
+            return;
+        }
         let mut said = self.said.lock().unwrap_or_else(|e| e.into_inner());
         if said.len() >= LOGGED_MAX || !said.insert((kind as u8, class, at >> 20)) {
             return;
         }
+        self.lines.store(said.len() as u64, Relaxed);
         tracing::info!(
             "MEMCLASS_CHECK {} of the copy layer on {:#x}+{:#x} in class {}: the card does not read this memory ({} of {} lines)",
             KIND_NAMES[kind as usize],
@@ -180,19 +187,24 @@ pub(crate) fn note(kind: Kind, at: usize, len: usize, bytes: usize) {
 
 /// [`note`] of the pieces of `size` bytes at `addresses` (ascending: neighbours are one range).
 pub(crate) fn note_runs(kind: Kind, addresses: impl Iterator<Item = usize>, size: usize) {
+    runs(addresses, size, |from, len| note(kind, from, len, len));
+}
+
+/// The ranges `addresses` of pieces of `size` bytes make, neighbours joined, each to `put(start, len)`.
+fn runs(addresses: impl Iterator<Item = usize>, size: usize, mut put: impl FnMut(usize, usize)) {
     let mut run: Option<(usize, usize)> = None;
     for at in addresses {
         run = match run {
             Some((from, len)) if from + len == at => Some((from, len + size)),
             Some((from, len)) => {
-                note(kind, from, len, len);
+                put(from, len);
                 Some((at, size))
             }
             None => Some((at, size)),
         };
     }
     if let Some((from, len)) = run {
-        note(kind, from, len, len);
+        put(from, len);
     }
 }
 
@@ -315,6 +327,18 @@ mod tests {
         assert!(line.contains(" total=0.0/24.0/0.0/0.0/0.0/4.0/0.0"), "{line}");
         // Taken, they are back to 0.
         assert!(c.take().0.iter().flatten().all(|n| *n == 0));
+    }
+
+    #[test]
+    fn neighbouring_pages_make_one_run_and_separate_ones_two() {
+        let mut got = Vec::new();
+        runs([0x1000, 0x2000, 0x3000, 0x8000, 0x9000, 0x20000].into_iter(), 0x1000, |a, n| got.push((a, n)));
+        assert_eq!(got, [(0x1000, 0x3000), (0x8000, 0x2000), (0x20000, 0x1000)]);
+        got.clear();
+        runs(std::iter::empty(), 0x1000, |a, n| got.push((a, n)));
+        assert!(got.is_empty());
+        runs(std::iter::once(0x5000), 0x1000, |a, n| got.push((a, n)));
+        assert_eq!(got, [(0x5000, 0x1000)]);
     }
 
     #[test]

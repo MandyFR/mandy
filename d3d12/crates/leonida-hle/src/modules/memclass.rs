@@ -1,4 +1,4 @@
-//! Memory classes of the title's reserved memory, measured (`LEONIDA_CLASS_STATS=1`, off by default).
+//! Memory classes, measured (off by default): `LEONIDA_CLASS_STATS=1` says MEMCLASS_STATS and MEMCLASS_COPIES, `check` adds MEMCLASS_CHECK (copies of cpu or noaccess memory).
 //!
 //! What the title asks of each range it reserves says who reaches it and how: its XMem flags and its
 //! protection (the CPU bits of the host, 0x200 uncached, 0x400 write-combined, and the console's GPU
@@ -16,12 +16,15 @@
 //! `cpu` or `noaccess` class (`MEMCLASS_CHECK`). Neither changes what is done with the memory.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
 /// Seconds between two lines.
 const PERIOD: Duration = Duration::from_secs(10);
+/// Seconds between two snapshots of the table for the copy layer (a divisor of [`PERIOD`]).
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
 
 /// The console's GPU access bits of a protection (`0x800` none, `0x1000` read, `0x2000` read-write,
 /// `0x4000` execute, `0x8000` execute-read, `0x10000` execute-read-write).
@@ -208,6 +211,7 @@ impl Table {
     }
 
     /// The values `address` was asked for with, or `None`: no class.
+    #[cfg(test)]
     pub(crate) fn class_of(&self, address: usize) -> Option<(u64, u32)> {
         let (_, &(end, flags, protect)) = self.map.range(..=address).next_back()?;
         (address < end).then_some((flags, protect))
@@ -264,10 +268,49 @@ fn checking() -> bool {
     *CHECK
 }
 
-/// The class of `address` as an index into [`CLASSES`]: the hook `leonida-gpu` calls.
+/// A frozen copy of the table: `(start, end, class index)` by start. The hook reads it without a lock:
+/// `TABLE` is the lock of the title's own allocations and frees, which the copy threads must not meet.
+type Snap = Vec<(usize, usize, u8)>;
+
+/// The snapshot the hook reads (null until the first publication); owned by [`publish`].
+static SNAP: AtomicPtr<Snap> = AtomicPtr::new(std::ptr::null_mut());
+/// Snapshots kept after they were replaced, so that a reader that took the pointer just before still
+/// reads a live vector (a lookup lasts nanoseconds; the oldest is freed after this many publications).
+const GRACE: usize = 3;
+
+impl Table {
+    fn snapshot(&self) -> Snap {
+        self.map.iter().map(|(s, (e, f, p))| (*s, *e, classify(*f, *p).index() as u8)).collect()
+    }
+}
+
+/// Replaces the snapshot by the table as it is now; `retired` holds the replaced ones.
+fn publish(retired: &mut VecDeque<Box<Snap>>) {
+    let fresh = Box::into_raw(Box::new(table().snapshot()));
+    let old = SNAP.swap(fresh, Ordering::AcqRel);
+    if !old.is_null() {
+        // SAFETY: it came from `Box::into_raw` here and nothing else frees it.
+        retired.push_back(unsafe { Box::from_raw(old) });
+    }
+    while retired.len() > GRACE {
+        retired.pop_front();
+    }
+}
+
+/// The class index in `snap` of `address` (`Other`, the last, if no range holds it).
+fn lookup(snap: &Snap, address: u64) -> u8 {
+    let other = (CLASSES.len() - 1) as u8;
+    let Ok(address) = usize::try_from(address) else { return other };
+    let i = snap.partition_point(|r| r.0 <= address);
+    i.checked_sub(1).map(|i| snap[i]).filter(|r| address < r.1).map_or(other, |r| r.2)
+}
+
+/// The class of `address` as an index into [`CLASSES`]: the hook `leonida-gpu` calls, from the
+/// snapshot, without taking `TABLE` (it is up to a second old).
 pub(crate) fn class_index(address: u64) -> u8 {
-    let class = usize::try_from(address).map_or(Class::Other, class_at);
-    class.index() as u8
+    let snap = SNAP.load(Ordering::Acquire);
+    // SAFETY: published by `publish`, which frees a replaced one only after `GRACE` more publications.
+    unsafe { snap.as_ref() }.map_or((CLASSES.len() - 1) as u8, |s| lookup(s, address))
 }
 
 /// How the title's request touches the table.
@@ -306,11 +349,6 @@ pub(crate) fn freed(at: usize, len: usize) {
     }
 }
 
-/// The class of `address` (`Other` for memory never asked for here); for the GPU side to read.
-pub(crate) fn class_at(address: usize) -> Class {
-    table().class_of(address).map_or(Class::Other, |(f, p)| classify(f, p))
-}
-
 /// The line: per class `name=calls/asked MiB/freed MiB/live MiB/live 4 KiB pages`, then the totals
 /// (each is the sum of the classes above it).
 pub(crate) fn line() -> String {
@@ -339,11 +377,20 @@ pub(crate) fn line() -> String {
 fn start_log() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        let mut retired = VecDeque::new();
+        publish(&mut retired);
         leonida_gpu::classes::register(class_index, checking());
-        let spawned = std::thread::Builder::new().name("memclass".into()).spawn(|| {
+        let spawned = std::thread::Builder::new().name("memclass".into()).spawn(move || {
             let mut last = String::new();
+            let mut retired = retired;
+            let mut tick = 0u64;
             loop {
-                std::thread::sleep(PERIOD);
+                std::thread::sleep(SNAPSHOT_EVERY);
+                publish(&mut retired);
+                tick += 1;
+                if !tick.is_multiple_of(PERIOD.as_secs() / SNAPSHOT_EVERY.as_secs()) {
+                    continue;
+                }
                 let now = line();
                 if now != last {
                     tracing::info!("{now}");
@@ -365,6 +412,8 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1 << 20;
+    /// The tests that publish the one global snapshot take turns.
+    static SNAPSHOT_TESTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn protections_of_the_known_build_fall_in_their_classes() {
@@ -457,6 +506,7 @@ mod tests {
 
     #[test]
     fn the_hook_answers_with_the_index_of_the_class_the_gpu_names() {
+        let _turn = SNAPSHOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // Where the GPU side's names are the classes' own, in order.
         let names: Vec<&str> = CLASSES.iter().map(|c| c.name()).collect();
         assert_eq!(names, leonida_gpu::classes::NAMES);
@@ -469,6 +519,9 @@ mod tests {
                 table.set(base + i * 0x10_0000, 0x10_0000, *flags, *protect);
             }
         }
+        // The hook reads the snapshot, not the table: before a publication it knows nothing of them.
+        let mut retired = VecDeque::new();
+        publish(&mut retired);
         for (i, class) in CLASSES.iter().enumerate() {
             let at = (base + i * 0x10_0000) as u64;
             assert_eq!(usize::from(class_index(at)), i, "{}", class.name());
@@ -477,6 +530,38 @@ mod tests {
         // Memory never asked for is `other`, the last.
         assert_eq!(usize::from(class_index(base as u64 - 1)), CLASSES.len() - 1);
         assert_eq!(usize::from(class_index(u64::MAX)), CLASSES.len() - 1);
+    }
+
+    #[test]
+    fn the_hook_does_not_take_the_table_lock() {
+        let _turn = SNAPSHOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = VecDeque::new();
+        publish(&mut retired);
+        let held = table();
+        // With the title's lock held by another thread the hook still answers.
+        let answer = std::thread::spawn(|| class_index(0x1234)).join().unwrap();
+        assert_eq!(usize::from(answer), CLASSES.len() - 1);
+        drop(held);
+        for _ in 0..GRACE + 2 {
+            publish(&mut retired);
+        }
+        assert_eq!(retired.len(), GRACE, "the old snapshots are freed past the grace");
+    }
+
+    #[test]
+    fn a_snapshot_finds_ranges_and_holes() {
+        let mut table = Table::default();
+        table.set(0x1000, 0x1000, 1, 4);
+        table.set(0x3000, 0x1000, 7, 0x2004);
+        let snap = table.snapshot();
+        let (cpu, nc, other) = (0, Class::NonCoherentRw.index() as u8, (CLASSES.len() - 1) as u8);
+        assert_eq!(lookup(&snap, 0xfff), other);
+        assert_eq!(lookup(&snap, 0x1000), cpu);
+        assert_eq!(lookup(&snap, 0x1fff), cpu);
+        assert_eq!(lookup(&snap, 0x2000), other);
+        assert_eq!(lookup(&snap, 0x3fff), nc);
+        assert_eq!(lookup(&snap, 0x4000), other);
+        assert_eq!(lookup(&Vec::new(), 5), other);
     }
 
     #[test]
