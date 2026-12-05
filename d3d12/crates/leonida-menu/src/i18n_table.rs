@@ -210,5 +210,5 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("{made} / {of} precompiled", ["{made} / {of} précompilés", "{made} / {of} precompilados", "{made} / {of} pré-compilados", "{made} / {of} vorkompiliert"]),
     ("{n} compiling", ["{n} en compilation", "{n} compilando", "{n} a compilar", "{n} werden kompiliert"]),
     ("{n} threads", ["{n} threads", "{n} hilos", "{n} threads", "{n} Threads"]),
-    ("DIAGNOSTIC MODE: the game runs slower", ["MODE DIAGNOSTIC : le jeu tourne plus lentement", "MODO DIAGNÓSTICO: el juego va más lento", "MODO DIAGNÓSTICO: o jogo corre mais devagar", "DIAGNOSEMODUS: Das Spiel läuft langsamer"]),
+    ("Diagnostic mode: the game runs slower", ["Mode diagnostic : le jeu tourne plus lentement", "Modo diagnóstico: el juego va más lento", "Modo diagnóstico: o jogo corre mais devagar", "Diagnosemodus: Das Spiel läuft langsamer"]),
 ];

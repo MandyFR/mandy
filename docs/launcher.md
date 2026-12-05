@@ -373,10 +373,12 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
 - **Diagnostic mode** (Settings, one switch): every PLAY with `-Log` and `LEONIDA_D3D12_DRED=1`. While it is on, or
   while a diagnostic start runs, or while the next PLAY would run crash tracing beyond `faults` for another reason
   (`1` or `light` from the advanced options or the F1 menu's Crash breadcrumbs: the order play-nvidia.ps1 applies
-  them in, `dred_next_play`), the whole window is framed in red, the side bar shows **DIAGNOSTIC MODE** with
-  **Turn it off**, and Play says in one line what turned it on. Turn it off clears all three, so the next PLAY runs
-  the script's own `faults` (the faulting address only, next to nothing). In the game, `1` or `light` puts a red
-  "DIAGNOSTIC MODE" banner at the top of the picture, whatever F3 shows (`leonida-gpu` host/hud.rs `diag_mode`).
+  them in, `dred_next_play`), a thin red frame runs round the whole window, the side bar shows a **Diagnostic
+  mode** pill with **Turn off** under it, and Play has a compact note with a red bar: "Diagnostic mode on", one grey
+  line saying the value and what turned it on, and Turn off. Turn off clears all three, so the next PLAY runs
+  the script's own `faults` (the faulting address only, next to nothing). In the game, `1` or `light` puts a slim
+  red "Diagnostic mode: the game runs slower" pill at the top centre of the picture, whatever F3 shows
+  (`leonida-gpu` host/hud.rs `diag_mode`).
   A normal start shows none of it. The `diag` build every player runs is not this: it is the release code with
   the `diagnostics` feature, whose switches are off unless set.
 - **Copy my info** (the same three places): puts on the clipboard what a report needs and shows it first: the

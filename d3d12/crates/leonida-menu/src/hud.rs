@@ -286,27 +286,37 @@ pub fn paint_pill(data: &PillData, height: u32, fonts: &mut Type) -> Canvas {
 
 /// The diagnostic banner's words (English; [`paint_diag_banner`] shows them
 /// in the player's language).
-pub const DIAG_TEXT: &str = "DIAGNOSTIC MODE: the game runs slower";
+pub const DIAG_TEXT: &str = "Diagnostic mode: the game runs slower";
 
-/// The banner's sizes at a 1080-line picture, and its red.
-const BANNER_HEIGHT: f32 = 36.0;
-const BANNER_PAD: f32 = 18.0;
-const BANNER_PX: f32 = 19.0;
-const BANNER_RADIUS: f32 = 8.0;
-const BANNER_RED: Rgba = [0xdc, 0x26, 0x26, 240];
+/// The banner's sizes at a 1080-line picture (as high as the fps pill), and
+/// its colours: a softened red taken toward the overlays' violet ground, a
+/// little see-through, with a lighter hairline and a white dot.
+const BANNER_HEIGHT: f32 = 30.0;
+const BANNER_PAD: f32 = 14.0;
+const BANNER_DOT: f32 = 3.5;
+const BANNER_GAP: f32 = 8.0;
+const BANNER_PX: f32 = 16.0;
+const BANNER_RED: Rgba = [0xc4, 0x3e, 0x52, 222];
+const BANNER_EDGE: Rgba = [0xf2, 0x8c, 0x98, 110];
+const BANNER_INK: Rgba = [0xff, 0xff, 0xff, 0xff];
 
-/// Paints the diagnostic banner for a picture `height` lines high: white
-/// words on red, shown at the top while the crash tracing that costs frames
-/// is on (whatever F3 shows).
+/// Paints the diagnostic banner for a picture `height` lines high: a slim
+/// red pill with a white dot and the words, shown at the top while the crash
+/// tracing that costs frames is on (whatever F3 shows).
 pub fn paint_diag_banner(lang: Lang, height: u32, fonts: &mut Type) -> Canvas {
     let s = scale(height);
     let [text] = fonts.atlases([(Face::Bold, (BANNER_PX * s).round() as u32)]);
     let words = tr_in(lang, DIAG_TEXT);
-    let w = (text.measure(words) as f32 + 2.0 * BANNER_PAD * s).ceil() as u32;
+    let lead = BANNER_PAD * s + 2.0 * BANNER_DOT * s + BANNER_GAP * s;
+    let w = (lead + text.measure(words) as f32 + BANNER_PAD * s).ceil() as u32;
     let h = (BANNER_HEIGHT * s).round() as u32;
     let mut c = Canvas::new(w, h);
-    c.round_rect(Rect::new(0.0, 0.0, w as f32, h as f32), BANNER_RADIUS * s, BANNER_RED);
-    c.text(text, BANNER_PAD * s, baseline(text, 0.0, h as f32), words, [0xff, 0xff, 0xff, 0xff]);
+    let all = Rect::new(0.0, 0.0, w as f32, h as f32);
+    let radius = h as f32 / 2.0;
+    c.round_rect(all, radius, BANNER_RED);
+    c.outline(all, radius, 1.0, BANNER_EDGE);
+    c.dot(BANNER_PAD * s + BANNER_DOT * s, h as f32 / 2.0, BANNER_DOT * s, BANNER_INK);
+    c.text(text, lead, baseline(text, 0.0, h as f32), words, BANNER_INK);
     c
 }
 
@@ -671,6 +681,17 @@ mod tests {
         assert_eq!(diag_banner_origin((3840, 2160), 800), (1520, 24));
         // A banner wider than the picture starts at its left edge.
         assert_eq!(diag_banner_origin((300, 1080), 400).0, 0);
+    }
+
+    #[test]
+    fn the_diagnostic_banner_is_a_slim_pill() {
+        let mut fonts = Type::new(Box::new(Dots));
+        let c = paint_diag_banner(Lang::Fr, 1080, &mut fonts);
+        // As high as the fps pill; its corners see-through, its middle red.
+        assert_eq!(c.h, 30);
+        assert_eq!(c.at(0, 0)[3], 0);
+        assert!(c.at(c.w / 2, 2)[3] > 200);
+        assert_eq!(paint_diag_banner(Lang::Fr, 2160, &mut fonts).h, 60);
     }
 
     #[test]

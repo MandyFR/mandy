@@ -624,12 +624,12 @@
   "FSR 4 (AMD)": "FSR 4 (AMD)",
   "On supported AMD cards, not tested yet": "En tarjetas AMD compatibles, aún sin probar",
   "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. Off: the picture is stretched as before.": "La beta usa por sí sola el FSR 4 de AMD en Radeon RX 6000, 7000 y 9000 y gráficos Radeon recientes cuando no se eligió ningún escalador. Desactivado: la imagen se estira como antes.",
-  "Turn it off": "Desactivarlo",
   "the advanced options": "las opciones avanzadas",
   "the F1 menu, Crash breadcrumbs": "el menú F1, Rastro de fallos",
   "Diagnostic mode": "Modo diagnóstico",
-  "DIAGNOSTIC MODE": "MODO DIAGNÓSTICO",
-  "Settings, Diagnostic mode": "Ajustes, Modo diagnóstico",
-  "Diagnostic start: a log and the whole crash tracing (DRED=1), much slower. The next PLAY starts normally.": "Inicio de diagnóstico: un registro y el rastreo completo de fallos (DRED=1), mucho más lento. El próximo JUGAR inicia normalmente.",
-  "Diagnostic mode (DRED={value}, from {where}): the game runs much slower. Only to send a crash log.": "Modo diagnóstico (DRED={value}, desde {where}): el juego va mucho más lento. Solo para enviar un registro de fallo."
+  "Turn off": "Desactivar",
+  "Diagnostic mode on": "Modo diagnóstico activo",
+  "DRED={value} · turned on in {where} · the game runs slower": "DRED={value} · activado en {where} · el juego va más lento",
+  "Diagnostic start running": "Inicio de diagnóstico en curso",
+  "Log and DRED=1 · the next PLAY starts normally": "Registro y DRED=1 · el próximo JUGAR inicia normalmente"
 }

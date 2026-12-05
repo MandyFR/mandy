@@ -5801,6 +5801,27 @@ def run_gui() -> int:
         return canvas.create_polygon(points, smooth=True, **kw)
 
     BETA_TEXT = blend(VIOLET, "#ffffff", 0.45)   # the beta accent for text on the dark surfaces
+    # Diagnostic mode's one red (refresh_dred): DANGER taken a little toward the PLAY pill's pink and the window's
+    # ground, for the thin frame round the window, the side bar's pill and the bar of Play's note.
+    DIAG_RED = blend(blend(DANGER, PINK, 0.15), BG, 0.06)
+    DIAG_TEXT = blend(DIAG_RED, "#ffffff", 0.5)   # its words on the dark surfaces
+
+    class DiagPill(tk.Canvas):
+        """The side bar's Diagnostic mode pill: a dark pill with a thin red border, a red dot and the words in normal
+        case, drawn as BranchPill is."""
+
+        def __init__(self, parent, text, k):
+            import tkinter.font as tkfont
+            font = tkfont.Font(family="Segoe UI Semibold", size=9)
+            ground = parent["bg"]
+            h = int(26 * k)
+            w = int(23 * k) + font.measure(text) + int(12 * k)
+            super().__init__(parent, width=w, height=h, bg=ground, highlightthickness=0)
+            round_rect(self, 1, 1, w - 2, h - 2, (h - 3) // 2, fill=blend(ground, DIAG_RED, 0.14),
+                       outline=blend(ground, DIAG_RED, 0.6))
+            cx, cy, r = int(13 * k), h // 2, max(2, int(3.5 * k))
+            self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=DIAG_RED, outline="")
+            self.create_text(int(23 * k), cy, text=text, anchor="w", fill=DIAG_TEXT, font=font)
 
     def branch_dot(value):
         """The dot before a branch's name: green main, violet beta, grey a custom branch."""
@@ -6739,16 +6760,16 @@ def run_gui() -> int:
                      padx=0, pady=0).pack(fill="x", padx=px(16), pady=(px(16), 0))
             tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
-            # Diagnostic mode's tag (refresh_dred): white on red, Turn it off under it. Empty for a normal start.
+            # Diagnostic mode's pill (refresh_dred) and a quiet Turn off under its words. Empty for a normal start.
             self.dred_tag = tk.Frame(nav, bg=NAV)
-            self.dred_tag.pack(fill="x", padx=px(12))
-            self.dred_tag_label = tk.Label(self.dred_tag, text=t("DIAGNOSTIC MODE"), bg=DANGER, fg="#ffffff",
-                                           font=("Segoe UI", 10, "bold"), padx=px(8), pady=px(4))
-            self.dred_tag_off = tk.Label(self.dred_tag, text=t("Turn it off"), bg=NAV, fg=TEXT,
-                                         font=("Segoe UI", 9, "underline"), cursor="hand2", anchor="w", padx=px(2),
-                                         takefocus=1)
+            self.dred_tag.pack(fill="x", padx=px(16))
+            self.dred_tag_label = DiagPill(self.dred_tag, t("Diagnostic mode"), self.k)
+            self.dred_tag_off = tk.Label(self.dred_tag, text=t("Turn off"), bg=NAV, fg=MUTED, font=("Segoe UI", 8),
+                                         cursor="hand2", anchor="w", padx=0, pady=0, takefocus=1)
             for key in ("<Button-1>", "<Return>", "<space>"):
                 self.dred_tag_off.bind(key, lambda _e: self.dred_turn_off())
+            self.dred_tag_off.bind("<Enter>", lambda e: e.widget.configure(fg=TEXT, font=("Segoe UI", 8, "underline")))
+            self.dred_tag_off.bind("<Leave>", lambda e: e.widget.configure(fg=MUTED, font=("Segoe UI", 8)))
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
                      "Saves": t("Saves"), "Tools": t("Tools"), "News": t("What's new"), "Help": t("Help"),
                      "About": t("About")}
@@ -7019,14 +7040,27 @@ def run_gui() -> int:
                                      lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             self.fg_memory_play.grid_remove()
             play.next_row += 1
-            # Diagnostic mode (refresh_dred): the whole window framed in red and the side bar's tag; here, one line
-            # saying what turned it on. Hidden for a normal start.
-            self.dred_line = tk.Label(play, text="", bg=PANEL, fg=DANGER, font=("Segoe UI", 9, "bold"), anchor="w",
-                                      justify="left", wraplength=px(420))
-            self.dred_line.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
-                                pady=(px(4), 0))
-            self.dred_line.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
-            self.dred_line.grid_remove()
+            # Diagnostic mode (refresh_dred): the whole window framed in red and the side bar's pill; here, a compact
+            # note with a thin red bar, a short title, one grey line saying what turned it on and Turn off on the
+            # right. Hidden for a normal start.
+            note = blend(PANEL, DIAG_RED, 0.06)
+            self.dred_box = tk.Frame(play, bg=note)
+            self.dred_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))
+            self.dred_box.columnconfigure(1, weight=1)
+            tk.Frame(self.dred_box, bg=DIAG_RED, width=px(3)).grid(row=0, column=0, rowspan=2, sticky="ns")
+            self.dred_title = tk.Label(self.dred_box, text="", bg=note, fg=TEXT, font=("Segoe UI Semibold", 10),
+                                       anchor="w", padx=0, pady=0)
+            self.dred_title.grid(row=0, column=1, sticky="ew", padx=(px(12), px(12)), pady=(px(8), 0))
+            self.dred_detail = tk.Label(self.dred_box, text="", bg=note, fg=MUTED, font=("Segoe UI", 8), anchor="w",
+                                        justify="left", wraplength=px(320), padx=0, pady=0)
+            self.dred_detail.grid(row=1, column=1, sticky="ew", padx=(px(12), px(12)), pady=(0, px(8)))
+            self.dred_detail.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(120), e.width - 4)))
+            self.dred_off = QuietButton(self.dred_box, t("Turn off"), self.dred_turn_off, self.k)
+            self.dred_off.configure(font=("Segoe UI", 9), padx=px(12), pady=px(4), takefocus=1)
+            for key in ("<Return>", "<space>"):
+                self.dred_off.bind(key, lambda _e: self.dred_turn_off())
+            self.dred_off.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, px(12)))
+            self.dred_box.grid_remove()
             play.next_row += 1
             # What PLAY passes, so a player sees the options before starting (Settings changes them).
             self.options_var = tk.StringVar()
@@ -7500,9 +7534,9 @@ def run_gui() -> int:
         def refresh_dred(self):
             """Diagnostic mode, shown while a diagnostic start runs or while the next PLAY would run crash tracing
             beyond `faults` (Settings' Diagnostic mode, the advanced options or the F1 menu: dred_next_play), which
-            costs many frames a second: the whole window framed in red, the side bar's tag with Turn it off, and on
-            Play one line saying what turned it on. The game shows its own banner then (host/hud.rs). Nothing of
-            it for a normal start."""
+            costs many frames a second: a thin red frame round the whole window, the side bar's pill with Turn off,
+            and on Play a compact note saying what turned it on, with Turn off. The game shows its own banner then
+            (host/hud.rs). Nothing of it for a normal start."""
             tag = getattr(self, "dred_tag", None)
             if tag is None:
                 return
@@ -7510,37 +7544,42 @@ def run_gui() -> int:
             value, source = dred_next_play(self.settings, menu)
             running = self.process is not None and getattr(self, "kind", "") == "game" and self.diagnostic
             on = running or dred_is_heavy(value)
-            where = {"setting": t("Settings, Diagnostic mode"), "advanced": t("the advanced options"),
+            where = {"setting": t("Settings"), "advanced": t("the advanced options"),
                      "menu": t("the F1 menu, Crash breadcrumbs")}.get(source, "")
-            line = getattr(self, "dred_line", None)
+            box = getattr(self, "dred_box", None)
+            px = self.px
             try:
-                border = self.px(5) if on else 0
-                self.root.configure(background=DANGER if on else BG, padx=border, pady=border)
+                border = px(3) if on else 0
+                self.root.configure(background=DIAG_RED if on else BG, padx=border, pady=border)
                 if on:
-                    self.dred_tag_label.pack(fill="x", pady=(0, self.px(2)))
+                    self.dred_tag_label.pack(anchor="w", pady=(0, px(16) if running else px(4)))
                     if running:
                         self.dred_tag_off.pack_forget()
                     else:
-                        self.dred_tag_off.pack(fill="x", pady=(0, self.px(12)))
+                        self.dred_tag_off.pack(anchor="w", padx=(px(23), 0), pady=(0, px(16)))
                 else:
                     self.dred_tag_label.pack_forget()
                     self.dred_tag_off.pack_forget()
-                if line is not None:
+                if box is not None:
                     if running:
-                        line.configure(text=t("Diagnostic start: a log and the whole crash tracing (DRED=1), much "
-                                              "slower. The next PLAY starts normally."))
+                        self.dred_title.configure(text=t("Diagnostic start running"))
+                        self.dred_detail.configure(text=t("Log and DRED=1 · the next PLAY starts normally"))
+                        self.dred_off.grid_remove()
                     elif on:
-                        line.configure(text=t("Diagnostic mode (DRED={value}, from {where}): the game runs much "
-                                              "slower. Only to send a crash log.", value=value, where=where))
+                        self.dred_title.configure(text=t("Diagnostic mode on"))
+                        self.dred_detail.configure(text=t(
+                            "DRED={value} · turned on in {where} · the game runs slower", value=value,
+                            where=where))
+                        self.dred_off.grid()
                     if on:
-                        line.grid()
+                        box.grid()
                     else:
-                        line.grid_remove()
+                        box.grid_remove()
             except tk.TclError:
                 pass
 
         def dred_turn_off(self):
-            """Diagnostic mode's Turn it off: the next PLAY back to the start script's `faults`. Clears Settings'
+            """Diagnostic mode's Turn off: the next PLAY back to the start script's `faults`. Clears Settings'
             Diagnostic mode, takes LEONIDA_D3D12_DRED out of the advanced options and out of the F1 menu's file, whichever
             set it, and saves."""
             if self.process is not None and getattr(self, "kind", "") == "game":
@@ -7565,7 +7604,7 @@ def run_gui() -> int:
             self.render_menu_settings(force=True)
             self.refresh_hint()
             if problems:
-                messagebox.showwarning(t("Turn it off"), "\n".join(problems))
+                messagebox.showwarning(t("Turn off"), "\n".join(problems))
 
         def show_auto(self, pick):
             """The Play card's line for the Auto preset the first start applied (`pick`: auto_pick)."""
