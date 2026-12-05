@@ -25,6 +25,54 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+/// Processes in a row that end before they begin a pipeline after which a worker stops: they
+/// did not start for want of something the system has (0xc0000142, the PC out of resources),
+/// and no pipeline is to blame.
+const STARTS: u32 = 5;
+
+/// `LEONIDA_WARM_START_RETRY=1` (off by default): a process that ends before it began a
+/// pipeline (no `at N` line) is not blamed on the first pipeline left: that one is not put in
+/// `warm-bad.txt` for good, and the process is started again after a pause (2, 4, 8 ... s, at
+/// most 30), `STARTS` times in a row without a pipeline made at most. Off: the first pipeline
+/// left is noted as bad whatever ended the process, as before.
+///
+/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `after`, `failed_in_a_row`,
+/// `pause`), GPL-3.0.
+fn start_retry_on() -> bool {
+    std::env::var_os("LEONIDA_WARM_START_RETRY").is_some_and(|v| v == "1")
+}
+
+/// What a worker does after a process of its own ended with `rest` left, `ended` badly or not,
+/// and `at` the pipeline it had begun and not made.
+#[derive(Debug, PartialEq)]
+enum After {
+    /// Nothing left, or it ended well.
+    Done,
+    /// The pipeline at this place in `rest` ended it: noted as bad, and the rest goes on after it.
+    Blame(usize),
+    /// It ended before it began one: no pipeline is noted, and it is tried again after a pause.
+    Again,
+}
+
+fn after(rest: &[usize], ended: bool, at: Option<usize>) -> After {
+    if !ended || rest.is_empty() {
+        return After::Done;
+    }
+    at.and_then(|n| rest.iter().position(|&m| m == n)).map_or(After::Again, After::Blame)
+}
+
+/// Processes in a row that ended without a pipeline made, after one that made `made` and ended
+/// between pipelines ([`After::Again`]): one that made progress is no failed start, and the count
+/// begins again.
+fn failed_in_a_row(before: u32, made: usize) -> u32 {
+    if made > 0 { 0 } else { before + 1 }
+}
+
+/// The pause before the `tries`th start again: 2, 4, 8 ... seconds, at most 30.
+fn pause(tries: u32) -> Duration {
+    Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = leonida_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -135,10 +183,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
+                    let mut failed_starts = 0;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, None, |n, ms, there| {
+                        let (made, ended, at) = child(rest, None, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -159,6 +208,35 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             }
                         });
                         rest = &rest[made.min(rest.len())..];
+                        if start_retry_on() {
+                            match after(rest, ended.is_some(), at) {
+                                After::Done => break,
+                                After::Blame(i) => {
+                                    let n = rest[i];
+                                    let why = ended.unwrap_or_default();
+                                    say!("pipeline {n} {}: {why}", keys[n]);
+                                    let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                    lock(&state).2 += 1;
+                                    rest = &rest[i + 1..];
+                                    failed_starts = 0;
+                                }
+                                After::Again => {
+                                    failed_starts = failed_in_a_row(failed_starts, made);
+                                    if failed_starts == 0 {
+                                        continue;
+                                    }
+                                    let why = ended.unwrap_or_default();
+                                    if failed_starts >= STARTS {
+                                        say!("a process to make pipelines ended {STARTS} times before it began one ({why}): this worker stops");
+                                        break 'chunks;
+                                    }
+                                    let delay = pause(failed_starts);
+                                    say!("a process to make pipelines ended before it began one ({why}); again in {} s", delay.as_secs());
+                                    std::thread::sleep(delay);
+                                }
+                            }
+                            continue;
+                        }
                         match (ended, rest.split_first()) {
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
@@ -312,7 +390,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
         say!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
         return;
     }
-    let (_, ended) = child(todo, Some(&listed), |n, _, kept| {
+    let (_, ended, _) = child(todo, Some(&listed), |n, _, kept| {
         if kept {
             there.push(n);
         }
@@ -476,12 +554,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Has a process make `these`; how many it made, and how it ended if not well.
+/// Has a process make `these`; how many it made, how it ended if not well, and the pipeline it had
+/// begun and not made (none: it ended between them, or before it began any).
 fn child(
     these: &[usize],
     store: Option<&Path>,
     each: impl FnMut(usize, f64, bool),
-) -> (usize, Option<String>) {
+) -> (usize, Option<String>, Option<usize>) {
     // (The store's list is in a file: thousands of numbers do not fit a command line.)
     let list = match store {
         Some(file) => format!("@{}", file.display()),
@@ -505,22 +584,38 @@ fn child(
             .spawn()
     });
     let Ok(process) = spawned else {
-        return (these.len(), None);
+        return (these.len(), None, None);
     };
-    collect_child(process, these.len(), LONGEST, each)
+    let at = AtomicUsize::new(NO_PIPELINE);
+    let (made, ended) = collect_child_at(process, these.len(), LONGEST, &at, each);
+    (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
 }
 
+/// `at` while the process has begun no pipeline it has not made.
+const NO_PIPELINE: usize = usize::MAX;
+
+#[cfg(test)]
 fn collect_child(
     process: Child,
     total: usize,
     quiet_limit: Duration,
+    each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>) {
+    collect_child_at(process, total, quiet_limit, &AtomicUsize::new(NO_PIPELINE), each)
+}
+
+fn collect_child_at(
+    process: Child,
+    total: usize,
+    quiet_limit: Duration,
+    at: &AtomicUsize,
     mut each: impl FnMut(usize, f64, bool),
 ) -> (usize, Option<String>) {
     let (progress, reports) = mpsc::channel();
     std::thread::scope(|scope| {
         // Keep the watchdog running while a progress callback is writing a receipt or waiting for the log.
         let watcher = scope.spawn(move || {
-            watch_child(process, total, quiet_limit, |n, ms, there| {
+            watch_child(process, total, quiet_limit, at, |n, ms, there| {
                 let _ = progress.send((n, ms, there));
             })
         });
@@ -535,6 +630,7 @@ fn watch_child(
     mut process: Child,
     total: usize,
     quiet_limit: Duration,
+    at: &AtomicUsize,
     mut report: impl FnMut(usize, f64, bool),
 ) -> (usize, Option<String>) {
     const STACK_OVERFLOW: &str = "compiler process stack overflow";
@@ -549,11 +645,17 @@ fn watch_child(
         if let Ok(line) = std::str::from_utf8(line) {
             heard.set(Instant::now());
             let mut words = line.trim_end_matches('\r').split(' ');
-            if words.next() == Some("made")
+            let word = words.next();
+            if word == Some("at") {
+                if let Some(n) = words.next().and_then(|n| n.parse::<usize>().ok()) {
+                    at.store(n, Ordering::Relaxed);
+                }
+            } else if word == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
                 made += 1;
+                at.store(NO_PIPELINE, Ordering::Relaxed);
                 report(n, ms, there == "1");
             }
         }
@@ -782,6 +884,39 @@ cccc k3
         assert!(!into_library(true, false, false, true, true));
         // Neither made nor kept: nothing to store.
         assert!(!into_library(false, false, true, false, true));
+    }
+
+    #[test]
+    fn a_process_that_never_began_one_is_no_pipelines_fault() {
+        let rest = [4, 5, 6];
+        assert_eq!(after(&rest, false, Some(5)), After::Done);
+        assert_eq!(after(&[], true, None), After::Done);
+        assert_eq!(after(&rest, true, Some(5)), After::Blame(1));
+        assert_eq!(after(&rest, true, None), After::Again);
+        // A pipeline that is not among those left (made, or another chunk's) is no one's fault.
+        assert_eq!(after(&rest, true, Some(9)), After::Again);
+    }
+
+    #[test]
+    fn failed_starts_count_in_a_row_and_pauses_are_bounded() {
+        assert_eq!(failed_in_a_row(0, 0), 1);
+        assert_eq!(failed_in_a_row(3, 0), 4);
+        assert_eq!(failed_in_a_row(3, 2), 0);
+        assert_eq!(pause(1), Duration::from_secs(2));
+        assert_eq!(pause(3), Duration::from_secs(8));
+        assert_eq!(pause(5), Duration::from_secs(30));
+        assert_eq!(pause(40), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_process_that_began_a_pipeline_tells_which() {
+        // The fixture child prints "made 7" then "at 8" and ends badly.
+        let at = AtomicUsize::new(NO_PIPELINE);
+        let process = fixture_command("exit").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (made, ended) = collect_child_at(process, 2, Duration::from_secs(8), &at, |_, _, _| {});
+        assert_eq!(made, 1);
+        assert!(ended.is_some());
+        assert_eq!(at.load(Ordering::Relaxed), 8);
     }
 
     #[test]
