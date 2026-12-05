@@ -1058,29 +1058,6 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
-/// The aliasing barrier that goes before the title's transition of a texture whose host copy is placed in a heap
-/// the alias pool's copies share (`crate::poolshare`, `LEONIDA_ALIAS_SHARE=1`): the title changes the state of a
-/// resource it takes into use, and whatever shares its memory is done with by then.
-///
-/// What Mandy sees of the title's barriers: the legacy ones ([`barrier`]), translated here, and not the enhanced
-/// ones, where a title names the undefined layout it puts a resource back to ([`barrier_groups`] only waits for
-/// shader writes). So the point where the title ends one resource and begins the next that shares its pages is
-/// not seen, and no discard is recorded (it would wipe a target the title reads again later in the frame): the
-/// transition is the only place to put the barrier, and sharing stays experimental.
-#[cfg(windows)]
-fn shared_copy_aliasing(b: &Barrier) -> Option<Barrier> {
-    // (`share`, not `enabled`: with the pool alone no copy is shared and no transition pays for the look.)
-    if b.kind != 0 || b.first.is_null() || !crate::poolshare::share() {
-        return None;
-    }
-    let texture = crate::resource::host_resource(b.first)?;
-    if !crate::poolshare::is_shared(texture) {
-        return None;
-    }
-    use windows::core::Interface;
-    Some(Barrier { kind: 1, flags: 0, first: std::ptr::null(), second: texture.as_raw() as u64, last: 0 })
-}
-
 /// Leonida: with the title's unordered access barrier on a depth texture that has a stencil plane, the same
 /// barrier on its depth plane's twin ([`crate::resource::twin_plane_resource`]), which shaders write through
 /// unordered access views of that plane as well; [`host_barrier`] names the colour twin alone.
@@ -1191,10 +1168,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             let mut host: Vec<Barrier> = barriers
                 .iter()
                 .flat_map(|b| {
-                    shared_copy_aliasing(b)
-                        .into_iter()
-                        .chain(host_barrier(list, b))
-                        .chain(plane_twin_barrier(b))
+                    // (No aliasing barrier before a shared copy's transition: that made undefined a target the
+                    // title had just drawn. `crate::poolshare::take_into_use` decides, in the prelude.)
+                    host_barrier(list, b).into_iter().chain(plane_twin_barrier(b))
                 })
                 .collect();
             // Buffers have host copies, not resources the barrier can name:

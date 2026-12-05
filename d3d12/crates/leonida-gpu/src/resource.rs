@@ -3536,7 +3536,7 @@ fn host_texture_as(
             // The alias pool's host copies share memory where the title has them share pages
             // (`LEONIDA_ALIAS_POOL=1`, `crate::poolshare`): placed in the heap of the layout, which holds it.
             let shared = at.and_then(|at| {
-                let (heap, offset) = crate::poolshare::texture(at, &base_desc)?;
+                let (heap, offset, size) = crate::poolshare::texture(at, &base_desc)?;
                 let mut placed: Option<ID3D12Resource> = None;
                 // (In the unsafe block above: a placement in a heap of ours of a description the layout was made for.)
                 let made = host.device.CreatePlacedResource(
@@ -3548,7 +3548,10 @@ fn host_texture_as(
                     &mut placed,
                 );
                 match placed {
-                    Some(t) if made.is_ok() && crate::poolshare::hold(&t, &heap) => Some(t),
+                    Some(t) if made.is_ok() && crate::poolshare::hold(&t, &heap) => {
+                        crate::poolshare::placed(&t, &heap, offset, size);
+                        Some(t)
+                    }
                     _ => {
                         crate::poolshare::refused();
                         None

@@ -21,9 +21,13 @@
 //! undefined state when it is done with it and takes the next one that shares its pages into use from undefined
 //! with a clear or a discard. The title says that in its enhanced barriers, which Mandy does not translate
 //! (`list::barrier_groups` only waits for shader writes); it sees the legacy transitions (`list::barrier`). So the
-//! point is not observed: an aliasing barrier is recorded before each legacy transition of a shared copy
-//! (`list::shared_copy_aliasing`) and first in a submission's prelude (`host::prelude_steps`), and no discard is
-//! recorded, since one would wipe a target the title reads again later. A picture that shows a target holding
+//! point is not observed. What Mandy does instead is [`Activations`]: a shared copy is taken into use at the start of
+//! a submission's prelude, and only if a copy that overlaps it in its heap was taken into use in a later
+//! submission than its own last one does it get an aliasing barrier and, when it is a render target or a depth
+//! texture, a discard (D3D12 leaves its contents and its DCC/HTILE metadata undefined until one, which showed as
+//! multicoloured noise and green streaks). A copy nothing overlapped since is left alone: the aliasing barrier
+//! of the earlier version, before each of its transitions and at each submission, made undefined a target the
+//! title had just drawn or read again from one submission to the next. A picture that shows a target holding
 //! another's pixels is this assumption failing. Hence the switch: experimental, off, never chosen by the card.
 //!
 //! **Not ported**: the host copies of buffers (CNF placed them too; here a buffer's copy stays its own, and
@@ -55,7 +59,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
     D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
 
@@ -123,6 +127,8 @@ struct Member {
 struct Place {
     heap: usize,
     offset: u64,
+    /// Its size in the heap.
+    size: u64,
     key: Key,
     /// The physical pages under the member when the layout was made: the title may map its pool again, and the
     /// overlaps were chosen from these.
@@ -198,7 +204,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 
 /// Where the host copy of the texture at `address`, of host description `desc`, is placed. `None`: it is made
 /// with memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     if !share() {
         return None;
     }
@@ -234,7 +240,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
         return None;
     }
     COUNT[PLACED].fetch_add(1, Relaxed);
-    let found = Some((layout.heaps[place.heap].clone(), place.offset));
+    let found = Some((layout.heaps[place.heap].clone(), place.offset, place.size));
     drop(g);
     said();
     found
@@ -309,8 +315,7 @@ pub(crate) fn is_shared(resource: &ID3D12Resource) -> bool {
     unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok() && size > 0
 }
 
-/// The aliasing barrier a shared copy needs before its first use of a submission: whatever shares its memory is
-/// done with.
+/// The aliasing barrier a shared copy needs when it is taken into use after one it overlaps ([`Activations`]).
 pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -326,6 +331,90 @@ pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> windows::Win32::Grap
                 pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
             }),
         },
+    }
+}
+
+/// Where a placed host copy lies in its heap, and when it was last taken into use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    heap: usize,
+    from: u64,
+    to: u64,
+    /// The submission it was last taken into use in (0: never).
+    used: u64,
+}
+
+/// The placed host copies of the alias pool, by resource, and which of them were taken into use after which
+/// (generic over the key so that the logic is tested without a device).
+#[derive(Default)]
+struct Activations<K: std::hash::Hash + Eq + Copy> {
+    spans: HashMap<K, Span>,
+    /// The submissions counted so far.
+    seq: u64,
+}
+
+impl<K: std::hash::Hash + Eq + Copy> Activations<K> {
+    fn place(&mut self, key: K, heap: usize, from: u64, size: u64) {
+        self.spans.insert(key, Span { heap, from, to: from + size, used: 0 });
+    }
+
+    /// One submission takes `keys` into use. For each, whether memory it shares was used by an overlapping copy
+    /// in a submission after its own last (or any, if it never was): its contents are then undefined and it needs
+    /// an aliasing barrier and a discard. Copies of the same submission do not count against each other (they
+    /// are told apart by no point of the submission's prelude), and a copy alone on its memory never needs one.
+    fn take(&mut self, keys: &[K]) -> Vec<bool> {
+        self.seq += 1;
+        let now = self.seq;
+        let needs: Vec<bool> = keys
+            .iter()
+            .map(|k| {
+                let Some(me) = self.spans.get(k).copied() else { return false };
+                self.spans.iter().any(|(other, s)| {
+                    other != k && s.heap == me.heap && s.from < me.to && me.from < s.to && s.used > me.used
+                })
+            })
+            .collect();
+        for k in keys {
+            if let Some(s) = self.spans.get_mut(k) {
+                s.used = now;
+            }
+        }
+        needs
+    }
+}
+
+static ACTIVATIONS: Mutex<Option<Activations<usize>>> = Mutex::new(None);
+
+/// `resource` was placed in `heap` at `offset` for `size` bytes ([`hold`] succeeded).
+pub(crate) fn placed(resource: &ID3D12Resource, heap: &ID3D12Heap, offset: u64, size: u64) {
+    use windows::core::Interface;
+    let heap = heap.as_raw() as usize;
+    ACTIVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Activations::default)
+        .place(resource.as_raw() as usize, heap, offset, size);
+}
+
+/// A submission takes `textures` (shared host copies) into use: which of them need an aliasing barrier and, for a
+/// render target or a depth texture, a discard before anything else touches them ([`Activations::take`]).
+pub(crate) fn take_into_use(textures: &[&ID3D12Resource]) -> Vec<bool> {
+    use windows::core::Interface;
+    let keys: Vec<usize> = textures.iter().map(|t| t.as_raw() as usize).collect();
+    ACTIVATIONS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Activations::default).take(&keys)
+}
+
+/// The state a discard of `texture` is recorded in, `None` for a texture that is neither a render target nor a
+/// depth texture (a discard is only asked of those: the aliasing barrier is all the others need).
+pub(crate) fn discard_state(flags: D3D12_RESOURCE_FLAGS) -> Option<u32> {
+    const RENDER_TARGET: u32 = 0x4;
+    const DEPTH_WRITE: u32 = 0x10;
+    if flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != D3D12_RESOURCE_FLAGS(0) {
+        Some(DEPTH_WRITE)
+    } else if flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET != D3D12_RESOURCE_FLAGS(0) {
+        Some(RENDER_TARGET)
+    } else {
+        None
     }
 }
 
@@ -485,7 +574,7 @@ fn lay_out(members: &BTreeMap<usize, Member>) -> Result<Layout<ID3D12Heap>, Why>
     let places = addresses
         .iter()
         .enumerate()
-        .map(|(i, &a)| (a, Place { heap: items[i].heap, offset: offsets[i], key: key(&members[&a].desc), pages: pages[i].clone() }))
+        .map(|(i, &a)| (a, Place { heap: items[i].heap, offset: offsets[i], size: items[i].size, key: key(&members[&a].desc), pages: pages[i].clone() }))
         .collect();
     Ok(Layout { heaps, places })
 }
@@ -651,5 +740,45 @@ mod tests {
         assert!(is_pool(0x7001) && !is_pool(0x7002));
         section_gone(0x7001);
         assert!(!is_pool(0x7001));
+    }
+
+    #[test]
+    fn a_copy_nothing_overlapped_is_left_alone() {
+        let mut a = Activations::<u32>::default();
+        a.place(1, 7, 0, 100);
+        a.place(2, 7, 100, 100);
+        assert_eq!(a.take(&[1]), vec![false]);
+        assert_eq!(a.take(&[2]), vec![false]);
+        assert_eq!(a.take(&[1, 2]), vec![false, false], "disjoint in the heap, or in another one");
+    }
+
+    #[test]
+    fn a_copy_over_one_used_since_is_discarded_and_only_once() {
+        let mut a = Activations::<u32>::default();
+        a.place(1, 7, 0, 100);
+        a.place(2, 7, 50, 100);
+        a.place(3, 8, 0, 100);
+        assert_eq!(a.take(&[1]), vec![false], "nothing used the memory before");
+        assert_eq!(a.take(&[2]), vec![true], "1 used it, 2 never did");
+        assert_eq!(a.take(&[2]), vec![false], "used again with nothing in between: contents kept");
+        assert_eq!(a.take(&[1]), vec![true], "2 used it since");
+        assert_eq!(a.take(&[1, 3]), vec![false, false]);
+    }
+
+    #[test]
+    fn copies_of_one_submission_do_not_count_against_each_other() {
+        let mut a = Activations::<u32>::default();
+        a.place(1, 7, 0, 100);
+        a.place(2, 7, 0, 100);
+        assert_eq!(a.take(&[1, 2]), vec![false, false]);
+        assert_eq!(a.take(&[1]), vec![false], "2 was used in the same submission as 1's last");
+        assert_eq!(a.take(&[2]), vec![true]);
+    }
+
+    #[test]
+    fn only_render_targets_and_depth_textures_are_discarded() {
+        assert_eq!(discard_state(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), Some(0x4));
+        assert_eq!(discard_state(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), Some(0x10));
+        assert_eq!(discard_state(D3D12_RESOURCE_FLAGS(0)), None);
     }
 }

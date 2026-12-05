@@ -2283,6 +2283,9 @@ struct PreludePlan {
     /// The copies (depth texture, twin, whether into the twin).
     syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    /// Shared copies to discard after their aliasing barrier: (the copy, the state it is in, the state a discard
+    /// of it is recorded in).
+    discards: Vec<(ID3D12Resource, u32, u32)>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
     uploads: Vec<crate::texture::Upload>,
@@ -2292,6 +2295,7 @@ struct PreludePlan {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum PreludeStep {
     Aliasing,
+    Discard,
     ToCopy,
     Twin(usize),
     Upload(usize),
@@ -2302,10 +2306,13 @@ enum PreludeStep {
 /// textures cut from a block and those of the alias pool's shared host copies: an aliasing barrier makes what
 /// the resource holds undefined, so none may come after a copy into it), then the copies' state changes, the
 /// twins' copies, the uploads, and last the states the list starts with.
-fn prelude_steps(aliasing: bool, to_copy: bool, syncs: usize, uploads: usize, barriers: bool) -> Vec<PreludeStep> {
+fn prelude_steps(aliasing: bool, discard: bool, to_copy: bool, syncs: usize, uploads: usize, barriers: bool) -> Vec<PreludeStep> {
     let mut steps = Vec::new();
     if aliasing {
         steps.push(PreludeStep::Aliasing);
+    }
+    if discard {
+        steps.push(PreludeStep::Discard);
     }
     if to_copy {
         steps.push(PreludeStep::ToCopy);
@@ -2324,22 +2331,24 @@ mod prelude_order_tests {
 
     #[test]
     fn aliasing_barriers_come_before_every_copy_and_the_list_s_states_last() {
-        let steps = prelude_steps(true, true, 2, 3, true);
+        let steps = prelude_steps(true, true, true, 2, 3, true);
         assert_eq!(steps.first(), Some(&PreludeStep::Aliasing));
         assert_eq!(steps.last(), Some(&PreludeStep::Barriers));
         let alias = steps.iter().position(|s| *s == PreludeStep::Aliasing).unwrap();
         for (at, step) in steps.iter().enumerate() {
-            if matches!(step, PreludeStep::Twin(_) | PreludeStep::Upload(_) | PreludeStep::ToCopy) {
+            if matches!(step, PreludeStep::Twin(_) | PreludeStep::Upload(_) | PreludeStep::ToCopy | PreludeStep::Discard) {
                 assert!(alias < at, "{step:?} recorded before the aliasing barriers");
             }
         }
-        assert_eq!(steps.len(), 1 + 1 + 2 + 3 + 1);
+        assert_eq!(steps.len(), 1 + 1 + 1 + 2 + 3 + 1);
+        let discard = steps.iter().position(|s| *s == PreludeStep::Discard).unwrap();
+        assert_eq!(discard, alias + 1, "the discard follows the aliasing barrier at once, before any use");
     }
 
     #[test]
     fn nothing_is_recorded_that_there_is_not() {
-        assert!(prelude_steps(false, false, 0, 0, false).is_empty());
-        assert_eq!(prelude_steps(false, false, 0, 1, false), vec![PreludeStep::Upload(0)]);
+        assert!(prelude_steps(false, false, false, 0, 0, false).is_empty());
+        assert_eq!(prelude_steps(false, false, false, 0, 1, false), vec![PreludeStep::Upload(0)]);
     }
 }
 
@@ -10737,8 +10746,25 @@ impl HostList {
         // after whatever shares its memory is done with: the barrier is first in the prelude ([`prelude_steps`]).
         // (With the aliasing barriers of the uploads' first copies: recorded before every copy of the prelude, so
         // that what a copy puts in a texture is not made undefined by a barrier recorded after it.)
+        // Only a copy over memory another copy used since its own last use gets one, and with it a discard if it is
+        // a render target or a depth texture: what it held, and its compression metadata, are undefined until then.
+        let mut discards = Vec::new();
         if crate::poolshare::enabled() {
-            aliasing.extend(states.values().filter(|(_, _, copy)| copy.shared).map(|(_, _, copy)| crate::poolshare::aliasing_barrier(&copy.texture)));
+            let shared: Vec<_> = states.values().filter(|(_, _, copy)| copy.shared).map(|(_, _, copy)| copy).collect();
+            let textures: Vec<&ID3D12Resource> = shared.iter().map(|copy| &copy.texture).collect();
+            for (copy, needs) in shared.iter().zip(crate::poolshare::take_into_use(&textures)) {
+                if !needs {
+                    continue;
+                }
+                aliasing.push(crate::poolshare::aliasing_barrier(&copy.texture));
+                // SAFETY: a plain query on a live resource.
+                let flags = unsafe { copy.texture.GetDesc() }.Flags;
+                if let Some(state) = crate::poolshare::discard_state(flags) {
+                    // From the state it is in now, which is where the list's own transitions start from.
+                    let real = copy.state.load(Ordering::Relaxed);
+                    discards.push((copy.texture.clone(), real, state));
+                }
+            }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
@@ -10746,15 +10772,15 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && aliasing.is_empty() && discards.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        Some(PreludePlan { syncs, aliasing, to_copy, barriers, uploads })
+        Some(PreludePlan { syncs, aliasing, discards, to_copy, barriers, uploads })
     }
 
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.
     fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
-        let PreludePlan { syncs, aliasing, to_copy, barriers, uploads } = plan;
+        let PreludePlan { syncs, aliasing, discards, to_copy, barriers, uploads } = plan;
         // (Made, if it is the list's first, and recorded: `SPLIT`.)
         #[cfg(feature = "diagnostics")]
         let preluding = std::time::Instant::now();
@@ -10776,9 +10802,23 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
-                for step in prelude_steps(!aliasing.is_empty(), !to_copy.is_empty(), syncs.len(), uploads.len(), !barriers.is_empty()) {
+                for step in prelude_steps(!aliasing.is_empty(), !discards.is_empty(), !to_copy.is_empty(), syncs.len(), uploads.len(), !barriers.is_empty()) {
                     match step {
                         PreludeStep::Aliasing => list.ResourceBarrier(aliasing),
+                        PreludeStep::Discard => {
+                            // Into a state a discard is allowed in, discarded, and back where the list's own
+                            // transitions expect it.
+                            let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
+                            for (texture, real, wanted) in discards {
+                                if real != wanted {
+                                    list.ResourceBarrier(&[transition(texture, state(*real), state(*wanted))]);
+                                }
+                                list.DiscardResource(texture, None);
+                                if real != wanted {
+                                    list.ResourceBarrier(&[transition(texture, state(*wanted), state(*real))]);
+                                }
+                            }
+                        }
                         PreludeStep::ToCopy => list.ResourceBarrier(to_copy),
                         PreludeStep::Twin(n) => {
                             let (depth, twin, colour) = &syncs[n];
