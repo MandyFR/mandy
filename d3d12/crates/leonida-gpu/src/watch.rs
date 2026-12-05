@@ -4002,11 +4002,23 @@ pub(crate) fn changes() -> u64 {
 /// said `since`. If the runtime changed a mapping in that time, the pages
 /// may have been away for that moment only ([`MAPPING`]): again, when the
 /// change is done. Whether `f` did it.
-pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> bool {
+pub(crate) fn again_after_change(since: u64, f: impl FnMut() -> bool) -> bool {
+    again_after_change_by(since, bounded_waits(), changes, f)
+}
+
+/// [`again_after_change`] with `changes` and the thread's [`bounded_waits`] given.
+///
+/// Bounded, a change of mapping under way is not waited for: a read or write of a range this thread
+/// holds by name ([`title_memory_reading_range`]) cannot have met a change that touches it (none
+/// began or goes on there while it is held), so what failed is not a gap of such a change, and
+/// waiting for one elsewhere would only make this thread, which may hold the tickets' lock
+/// (`texback`), stand in the way of that change (it takes that lock to tell what it unmaps) for up to
+/// a second a try.
+fn again_after_change_by(since: u64, bounded: bool, changes: impl Fn() -> u64, mut f: impl FnMut() -> bool) -> bool {
     let mut since = since;
     for _ in 0..4 {
-        let now = change_done();
-        if now == since {
+        let now = if bounded { changes() } else { change_done_by(&changes) };
+        if now == since || bounded && !now.is_multiple_of(2) {
             return false;
         }
         since = now;
@@ -4015,6 +4027,34 @@ pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> boo
         }
     }
     false
+}
+
+thread_local! {
+    /// How many named range holds ([`BoundedWaits`]) this thread has taken.
+    static BOUNDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread holds a range by name and so does not wait for changes of mapping elsewhere
+/// ([`again_after_change_by`]).
+pub(crate) fn bounded_waits() -> bool {
+    BOUNDED.get() > 0
+}
+
+/// While it lives, [`again_after_change`] on this thread waits for no change of mapping.
+#[must_use]
+pub(crate) struct BoundedWaits;
+
+impl BoundedWaits {
+    pub(crate) fn begin() -> BoundedWaits {
+        BOUNDED.set(BOUNDED.get() + 1);
+        BoundedWaits
+    }
+}
+
+impl Drop for BoundedWaits {
+    fn drop(&mut self) {
+        BOUNDED.set(BOUNDED.get().saturating_sub(1));
+    }
 }
 
 /// Returns when the change of a mapping that is under way, if one is, is
@@ -4034,7 +4074,7 @@ pub(crate) fn change_over() {
 }
 
 /// [`changes`], when no change is under way (or one has been for a second).
-fn change_done() -> u64 {
+fn change_done_by(changes: &impl Fn() -> u64) -> u64 {
     let mut tries = 0;
     let mut started = None;
     loop {
@@ -4920,6 +4960,44 @@ mod parts_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A thread that holds a range by name does not stand for a second behind a change of mapping
+    /// elsewhere after a failed copy (the tickets' lock it may hold is one that change asks for); one that
+    /// holds nothing waits for the change to end, as before.
+    #[test]
+    fn a_bounded_retry_does_not_wait_for_a_change_under_way() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // A change is under way (odd) for good, as far as this thread sees.
+        let under_way = AtomicU64::new(7);
+        let tries = AtomicU64::new(0);
+        let began = std::time::Instant::now();
+        let again = again_after_change_by(6, true, || under_way.load(Ordering::SeqCst), || {
+            tries.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        assert!(!again && tries.load(Ordering::SeqCst) == 0, "no retry while a change is under way");
+        assert!(began.elapsed().as_millis() < 500, "and no wait for it");
+        // A change that ended since: one retry, with no wait either.
+        let done = AtomicU64::new(8);
+        assert!(again_after_change_by(6, true, || done.load(Ordering::SeqCst), || true));
+        assert!(!again_after_change_by(8, true, || done.load(Ordering::SeqCst), || true));
+        // Unbounded, the change under way is waited for; it ends after a moment here.
+        let moving = AtomicU64::new(7);
+        let ends = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                moving.store(8, Ordering::SeqCst);
+            });
+            again_after_change_by(6, false, || moving.load(Ordering::SeqCst), || true)
+        });
+        assert!(ends);
+        // The thread's own state.
+        assert!(!bounded_waits());
+        let held = BoundedWaits::begin();
+        assert!(bounded_waits());
+        drop(held);
+        assert!(!bounded_waits());
+    }
+
     use super::*;
 
     /// The frame line takes what came since its last take and leaves the total, which an A/B
