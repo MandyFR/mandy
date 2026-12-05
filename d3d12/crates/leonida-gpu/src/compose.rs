@@ -63,7 +63,11 @@ float3 clean(float3 x) {
 // LEONIDA_OUTPUT_ASPECT); outside the box there is no interface. Without OVER_BOX, OVER_AT is the full-screen sample
 // it always was, token for token, so the program is the same. After Darner (TrustNo1/Darner, GPL-3.0-or-later) #143
 // (its compose.rs `plane` and `Placement::center_legacy_ui`).
-#ifdef OVER_BOX
+// Leonida: SCENE_ONLY (`LEONIDA_FG_HUDLESS_PLANES`, `Composer::record_scene_only`): no interface at all, the scene
+// sharpened and clamped as under it, for frame generation's picture without the interface.
+#if defined(SCENE_ONLY)
+#define OVER_AT(uv) float4(0, 0, 0, 0)
+#elif defined(OVER_BOX)
 float4 over_at(float2 uv) {
     float4 place = OVER_BOX;
     float2 f = (uv - place.xy) / (place.zw - place.xy);
@@ -311,6 +315,12 @@ pub(crate) struct Composer {
     /// when one could not be made (then the interface is stretched, as before). Empty unless the switch is applied;
     /// kept as long as the composer, so no present in flight loses its pipeline.
     centred: Vec<([f32; 4], Option<ID3D12PipelineState>)>,
+    /// Leonida: the pipeline that draws the scene alone (`SCENE_ONLY`, [`Composer::record_scene_only`]), made at the
+    /// first present that asks for it; `Some(None)` when it could not be made (said once, nothing tagged).
+    scene_only: Option<Option<ID3D12PipelineState>>,
+    /// Leonida: per presenter slot (as `views`), the texture the scene alone is drawn into and its size; another
+    /// size makes it again (the swap chain's buffers were made again then, after every submission finished).
+    hudless: Vec<Option<(ID3D12Resource, [u32; 2])>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -411,6 +421,8 @@ impl Composer {
             format,
             paper_white: white,
             centred: Vec::new(),
+            scene_only: None,
+            hudless: Vec::new(),
         })
     }
 
@@ -543,6 +555,119 @@ impl Composer {
         }
         Ok(())
     }
+
+    /// Leonida (`LEONIDA_FG_HUDLESS_PLANES`): right after [`Composer::record`] of the same `slot` into the same open
+    /// `list`, with the scene plane still a shader resource: the scene alone, sharpened and clamped (and in PQ) as
+    /// under the interface, drawn into a texture of ours of the swap chain's format and `size` (the back buffer's,
+    /// the picture filling it). That is the back buffer without the title's interface, which frame generation is
+    /// given as `kBufferTypeHUDLessColor`. The texture is left a copy's destination, the state the tag says.
+    /// `None` when the pipeline or the texture could not be made (said once). Ported from Darner (TrustNo1/Darner,
+    /// GPL-3.0-or-later) `streamline.rs` `present_begins`, which tags its scene plane itself: here the scene is
+    /// sharpened and composed into 10 bits under Streamline, so the plane as it is would not be the back buffer.
+    pub(crate) fn record_scene_only(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        size: [u32; 2],
+    ) -> Option<ID3D12Resource> {
+        if self.scene_only.is_none() {
+            let source = if self.pq {
+                pq_source(sharpen(), clean(), None, self.paper_white)
+            } else {
+                source(sharpen(), clean(), None)
+            };
+            let entry = if self.pq { s!("ps_pq") } else { s!("ps") };
+            let made = compile_source(&format!("#define SCENE_ONLY 1\n{source}"), entry, s!("ps_5_1"))
+                .and_then(|ps| pipeline(&host.device, &self.root, &self.vs, &ps, self.format));
+            self.scene_only = Some(match made {
+                Ok(pso) => Some(pso),
+                Err(err) => {
+                    tracing::warn!(%err, "frame generation: the scene-alone pipeline was not made; no picture without the interface is tagged (LEONIDA_FG_HUDLESS_PLANES)");
+                    None
+                }
+            });
+        }
+        let pso = self.scene_only.clone().flatten()?;
+        while self.hudless.len() <= slot {
+            self.hudless.push(None);
+        }
+        if self.hudless[slot].as_ref().is_none_or(|(_, made)| *made != size) {
+            match scene_texture(&host.device, size, self.format) {
+                Ok(texture) => self.hudless[slot] = Some((texture, size)),
+                Err(err) => {
+                    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(%err, ?size, "frame generation: no texture for the scene alone; no picture without the interface is tagged (LEONIDA_FG_HUDLESS_PLANES)");
+                    }
+                    return None;
+                }
+            }
+        }
+        let (texture, _) = self.hudless[slot].clone()?;
+        let views = self.views.get(slot)?;
+        let [width, height] = size;
+        // SAFETY: an open list; the views of this slot were just written by `record`; live textures; ours is a
+        // copy's destination between presents and a render target only here.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let rtv = host.rtv(Some(&texture), None);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.SetDescriptorHeaps(&[Some(views.clone())]);
+            list.SetGraphicsRootSignature(&self.root);
+            list.SetPipelineState(&pso);
+            list.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: width as f32,
+                Height: height as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.DrawInstanced(3, 1, 0, 0);
+            list.ResourceBarrier(&[crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+        Some(texture)
+    }
+}
+
+/// Leonida: a render target of `size` and `format` on the card for [`Composer::record_scene_only`], made a copy's
+/// destination.
+fn scene_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)? };
+    let made = made.ok_or_else(windows::core::Error::empty)?;
+    #[cfg(feature = "diagnostics")]
+    crate::census::made(&made, "the scene alone of two planes (frame generation's picture without the interface)");
+    Ok(made)
 }
 
 /// Select a legal float-sampled view of a display plane, preserving a typed
@@ -600,6 +725,17 @@ mod source_tests {
             compile_source(&hdr, s!("vs"), s!("vs_5_1")).expect("the vertex program compiles with it");
         }
         assert!(!source(0.6, true, None).contains("ps_pq"), "the SDR source has no HDR code");
+        // Leonida (`LEONIDA_FG_HUDLESS_PLANES`): the scene alone compiles in both, and is other code than with the
+        // interface over it.
+        let bytes = |source: &str, entry: PCSTR| {
+            let blob = compile_source(source, entry, s!("ps_5_1")).expect("the scene-alone program compiles");
+            // SAFETY: the blob's own bytes, copied while it lives.
+            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec() }
+        };
+        for (plain, entry) in [(source(0.6, true, None), s!("ps")), (pq_source(0.6, true, None, 150.0), s!("ps_pq"))] {
+            let alone = format!("#define SCENE_ONLY 1\n{plain}");
+            assert_ne!(bytes(&alone, entry), bytes(&plain, entry), "SCENE_ONLY changed nothing");
+        }
         assert!(!pq_for(DXGI_FORMAT_R8G8B8A8_UNORM));
     }
 
