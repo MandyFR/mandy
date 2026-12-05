@@ -112,6 +112,43 @@ fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
         .collect()
 }
 
+/// The fewest pipelines an earlier run's list (`early-pipelines.txt`) must hold for
+/// `LEONIDA_WARM_AUTO_USED` to warm only those (`LEONIDA_WARM_USED_MIN`). A run that reached the
+/// world leaves 2,000 to 4,000; one that ended at the menu or crashed at the start leaves a few,
+/// and warming only those left every other pipeline to be made while playing (Darner v2026.11.29:
+/// "1 to make" of 60,672, its discussion #3156).
+const USED_LIST_MIN: usize = 1000;
+
+/// `LEONIDA_WARM_AUTO_USED=1` (off by default): a precompile that was not asked for `--used` makes
+/// only the pipelines earlier runs drew with when the list of them holds at least
+/// [`USED_LIST_MIN`] (`LEONIDA_WARM_USED_MIN`), as if `--used` was given: Darner measured 28 to 31
+/// minutes for these (about 7,500 pipelines, early and slow) against 47 for every known one. The
+/// pipelines never drawn with are left to the game, and to the driver's own compiler there. The
+/// launcher's `-PrecompileAll` given by hand turns it off for that start. Off: every known
+/// pipeline, as before.
+///
+/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `used_pipelines_recorded`,
+/// apps/darner/src/main.rs `preload_used`), GPL-3.0.
+fn auto_used(early_list: &str, switch: Option<&str>) -> bool {
+    if switch.map(str::trim) != Some("1") {
+        return false;
+    }
+    let least = std::env::var("LEONIDA_WARM_USED_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(USED_LIST_MIN);
+    let enough = list_holds(early_list, least);
+    if enough {
+        say!("LEONIDA_WARM_AUTO_USED=1: only the pipelines earlier runs drew with (the list holds {least} or more)");
+    } else {
+        say!("LEONIDA_WARM_AUTO_USED=1: the list of pipelines earlier runs drew with holds fewer than {least}: every known pipeline");
+    }
+    enough
+}
+
+/// Whether `list` (a pipeline key to a line) holds at least `at_least` of them (one at least).
+fn list_holds(list: &str, at_least: usize) -> bool {
+    let at_least = at_least.max(1);
+    list.lines().filter(|line| !line.trim().is_empty()).take(at_least).count() >= at_least
+}
+
 /// Most passes `LEONIDA_WARM_ROUNDS` may ask for.
 const ROUNDS_MOST: usize = 5;
 
@@ -189,6 +226,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.lines().filter_map(|l| l.split(' ').next()).collect()
     };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let used = used || auto_used(&early, std::env::var("LEONIDA_WARM_AUTO_USED").ok().as_deref());
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
@@ -1056,6 +1094,28 @@ abc fp=00000000000000aa
         assert_eq!(kept, [1, 2, 4, 6]);
         assert_eq!(twins, 2);
         assert_eq!(without_twins(&[], &names), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn the_used_list_must_be_long_enough_to_warm_only_it() {
+        let list: String = (0..1000).map(|n| format!("{n:032x}
+")).collect();
+        assert!(list_holds(&list, 1000));
+        assert!(!list_holds(&list, 1001));
+        assert!(!list_holds("", 1));
+        assert!(!list_holds("
+
+  
+", 1));
+        // Never "enough" with a list of none, however small the least: one at least.
+        assert!(!list_holds("", 0));
+        // Off unless the switch says 1: no look at the list.
+        assert!(!auto_used(&list, None));
+        assert!(!auto_used(&list, Some("0")));
+        assert!(auto_used(&list, Some("1")));
+        assert!(!auto_used("a
+b
+", Some("1")));
     }
 
     #[test]
