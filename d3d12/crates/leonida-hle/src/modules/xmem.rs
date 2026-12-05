@@ -1915,6 +1915,30 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 1;
     }
     lift_thread();
+    if scatter_freed_gathered() {
+        // What is unmapped leaves the ray tracing's tables once, at the end.
+        return leonida_gpu::title_memory_freed_gathered(|| scatter_pages(addresses, n, pages));
+    }
+    scatter_pages(addresses, n, pages)
+}
+
+/// Whether [`XMemMapPhysicalPagesScatter`] runs within
+/// `leonida_gpu::title_memory_freed_gathered`, as [`map_aliases`] does: the
+/// views it unmaps leave the hardware ray tracing's tables in one walk at the
+/// end of the call rather than one walk per page
+/// (`LEONIDA_HWRT_FREED_GATHERED_SCATTER`, off unless set and not `0`; it
+/// also needs `LEONIDA_HWRT_FREED_GATHERED`, on unless `0`). Darner measured
+/// each walk at about 80 us a page after a few minutes of driving, calls of
+/// 400-7,000 pages taking 20-114 ms on the title's thread (RTX 5090). After
+/// TrustNo1/Darner #334 (GPL-3.0-or-later).
+fn scatter_freed_gathered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HWRT_FREED_GATHERED_SCATTER").is_some_and(|v| v != "0"))
+}
+
+/// [`XMemMapPhysicalPagesScatter`] once its addresses are known not to be all
+/// in the private graphics heap.
+fn scatter_pages(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)

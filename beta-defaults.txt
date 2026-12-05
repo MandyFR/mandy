@@ -37,3 +37,18 @@ LEONIDA_TITLE_AFFINITY_FREE=1
 # out-of-game D3D12 test on an RTX 3090: correct pixels 0 -> 1024 of 1024; not measured in game yet.
 # LEONIDA_DSTORAGE_ALIAS_REFRESH=0 turns it off.
 LEONIDA_DSTORAGE_ALIAS_REFRESH=1
+
+# RT tables once per scatter mapping (2026-12-05, after Darner #334): with hardware ray tracing, the pages one
+# XMemMapPhysicalPagesScatter call unmaps leave the RT tables in one walk at the end of the call, not one walk a page
+# (Darner, RTX 5090, driving: 400-7,000-page calls took 20-114 ms on the title's thread, 97 % of it in those walks).
+# Not measured here yet. Also needs LEONIDA_HWRT_FREED_GATHERED (on by default). LEONIDA_HWRT_FREED_GATHERED_SCATTER=0
+# turns it off.
+LEONIDA_HWRT_FREED_GATHERED_SCATTER=1
+# Title thread priority ceiling (2026-12-05, after Darner's `title_priority` cap; patch by enlighted-agent): the title's
+# requests from normal to highest are held at normal (0); time critical, lower ones and background modes are kept.
+# 0, not -1: at -1 a capped thread that maps the title's memory is raised to +1 again by the streaming lift. A/B within
+# one run (1200 s, cycling this and the title affinity), RTX 3090 + i9-13900K: +0.63 frames/s [+0.28; +0.98], p99
+# -4.4 ms; pooled over 2 runs (18 cycles): +1.02 [+0.49; +1.55], affinity +0.51 [+0.06; +0.96], interaction -0.22
+# [-1.31; +0.87]. 16-17 threads lowered; the 28 asking below normal or time critical are left alone.
+# LEONIDA_TITLE_PRIORITY_MAX unset, empty or any value other than -1, 0, 1 or 2 turns it off.
+LEONIDA_TITLE_PRIORITY_MAX=0

@@ -425,13 +425,565 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// [`title_priorities`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("LEONIDA_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
-    // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    title_priorities::asked(thread, priority)
+}
+
+/// Whether the thread of `handle` (ours) still runs: its handle not yet signalled, whatever
+/// code it may end with.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn alive(handle: usize) -> bool {
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+    // SAFETY: a handle of ours to a thread, waited on for no time.
+    unsafe { WaitForSingleObject(handle as _, 0) == WAIT_TIMEOUT }
+}
+
+/// Closes a handle of ours (dropped with it, so closed once); false, to drop it in a retain.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn close(handle: usize) -> bool {
+    // SAFETY: a handle of ours, closed once.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
+    false
+}
+
+/// The title's thread priorities ([`title_priority`]), held at a ceiling with
+/// `LEONIDA_TITLE_PRIORITY_MAX=-1|0|1|2` (off by default; another value leaves it off): the
+/// title's requests from normal to highest are held at it; time critical (its audio thread),
+/// the lower ones and the background modes are kept. Darner saw ten of the title's job threads
+/// ask for "highest" and spin while they wait, above the submitting thread's helpers (which
+/// run above normal here too).
+/// The requests held are logged at every power of two of their count. With -1, a held thread
+/// that maps the title's memory is lifted above normal again by the streaming threads' lift
+/// (xmem's `lift_thread`): -1 is no ceiling for those.
+///
+/// Where the A/B switch list names it, each title thread whose priority the host set (not for
+/// a background mode) is noted with a handle of ours and set again at each change: held at the
+/// ceiling, or as it asked ([`title_priority`]'s mapping kept). A thread below normal or time
+/// critical by its own ask is left as it is: no ceiling holds it, and the streaming threads'
+/// lift (xmem's `lift_thread`) raises the one that maps the title's memory above normal, which
+/// a change would undo until its next mapping. Threads that ended or can no longer be set are
+/// dropped then. Each setting again is logged with how many were set, how many of them it
+/// lowered and raised (their priority read just before) with the highest and each priority
+/// those had asked for, how many were left as they are, how many were dropped, and how many
+/// threads could not be noted (no id, no handle of ours) since the start.
+/// A change that falls in one of our raises for the length of a remap (`watch`) has the raise
+/// put back the priority from before the change, until the thread asks again or the next change.
+///
+/// After `effective_title_priority` of the branch test/prio-ceiling-main (by ubiquitarianism),
+/// itself after TrustNo1/Darner's `title_priority` cap (<https://git.gtahub.st/TrustNo1/Darner>,
+/// release v2026.12.04.01, darner-hle kernel.rs, GPL-3.0-or-later; its launcher sets 0), with
+/// which the frame measured about 4 ms shorter in the heavy part of a Series S bench there.
+/// Measured by Enlighted on an RTX 3090 + i9-13900K on this tree, ceiling 0, 1200 s A/B within one
+/// run cycling this and the title affinity (`LEONIDA_TITLE_AFFINITY_FREE`): +0.63 frames/s
+/// [+0.28; +0.98], p99 -4.4 ms. Pooled over 2 runs (18 cycles): this +1.02 [+0.49; +1.55], the
+/// affinity +0.51 [+0.06; +0.96], their interaction -0.22 [-1.31; +0.87]. 16-17 threads lowered
+/// when on, raised back when off; the 28 that ask below normal or time critical are left alone.
+mod title_priorities {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use windows_sys::Win32::System::Threading::{
+        GetThreadId, GetThreadPriority, OpenThread, SetThreadPriority as host_set, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_INFORMATION, THREAD_SYNCHRONIZE,
+    };
+
+    use super::{alive, close, title_priority};
+
+    /// The switch ([`title_priorities`](self)).
+    pub(super) const MAX: &str = "LEONIDA_TITLE_PRIORITY_MAX";
+
+    /// The background mode requests (begin, end): not priorities, never noted.
+    const BACKGROUND: [i32; 2] = [0x1_0000, 0x2_0000];
+
+    /// Requests held at the ceiling since the start.
+    static HELD: AtomicU32 = AtomicU32::new(0);
+
+    /// Threads that could not be noted since the start: no id from the title's handle, or no
+    /// handle of ours.
+    static UNNOTED: AtomicU32 = AtomicU32::new(0);
+
+    /// A title thread whose priority was set: its id, a handle of ours to it, and the
+    /// priority it asked for.
+    pub(super) struct Noted {
+        id: u32,
+        handle: usize,
+        asked: i32,
+    }
+
+    /// The title's threads, noted while the switch changes as the title runs.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    static NOTED: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
+
+    /// The title's call, as the switch has it now.
+    pub(super) fn asked(thread: *mut c_void, priority: i32) -> i32 {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if leonida_gpu::switched(MAX).is_some() {
+            static HUNG: std::sync::Once = std::sync::Once::new();
+            HUNG.call_once(|| {
+                if matches!(ceiling_from_start(), None | Some(2)) {
+                    tracing::warn!(
+                        "the A/B switch list names the title's thread priority ceiling, and none is set or it is \
+                         highest: its phases are alike"
+                    );
+                }
+                leonida_gpu::ab_on_change(set_again);
+            });
+            return asked_noted(&NOTED, thread, priority, as_set(), ceiling_now);
+        }
+        set(thread, priority, as_set(), ceiling_from_start())
+    }
+
+    /// The ceiling the switch gives now where the A/B switch list names it: its variable's
+    /// while it is on, none while it is off.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fn ceiling_now() -> Option<i32> {
+        ceiling_while(leonida_gpu::switched(MAX), ceiling_from_start())
+    }
+
+    /// The ceiling `set` while the A/B switch is on (`switched`), none otherwise.
+    #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(dead_code))]
+    fn ceiling_while(switched: Option<bool>, set: Option<i32>) -> Option<i32> {
+        if switched == Some(true) { set } else { None }
+    }
+
+    /// `LEONIDA_TITLE_PRIORITIES=0` ([`title_priority`]), read once.
+    fn as_set() -> bool {
+        static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AS_SET.get_or_init(|| std::env::var_os("LEONIDA_TITLE_PRIORITIES").is_some_and(|v| v == "0"))
+    }
+
+    /// The ceiling from its variable, read once (and logged when set).
+    fn ceiling_from_start() -> Option<i32> {
+        static CEILING: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+        *CEILING.get_or_init(|| {
+            let ceiling = std::env::var(MAX).ok().and_then(|value| title_priority_limit(&value));
+            if let Some(ceiling) = ceiling {
+                tracing::info!(ceiling, "the title's thread priorities from normal to highest are held at a ceiling");
+            }
+            ceiling
+        })
+    }
+
+    /// The ceiling from its variable's value: Windows' ordinary priorities from below normal
+    /// through highest. A value outside that range leaves it unset.
+    pub(super) fn title_priority_limit(value: &str) -> Option<i32> {
+        value.trim().parse().ok().filter(|n| (-1..=2).contains(n))
+    }
+
+    /// The priority a title thread gets for `asked`: [`title_priority`]'s (or `asked` itself if
+    /// `as_set`), then held at `limit` if it is normal to highest.
+    pub(super) fn effective_title_priority(asked: i32, as_set: bool, limit: Option<i32>) -> i32 {
+        let priority = if as_set { asked } else { title_priority(asked) };
+        match (priority, limit) {
+            // Cap normal, above-normal and highest requests. Time-critical audio
+            // and background mode commands keep their requested values.
+            (0..=2, Some(limit)) => priority.min(limit),
+            _ => priority,
+        }
+    }
+
+    /// `asked` given to `thread` as the title's rules and `ceiling` have it.
+    fn set(thread: *mut c_void, asked: i32, as_set: bool, ceiling: Option<i32>) -> i32 {
+        let given = effective_title_priority(asked, as_set, ceiling);
+        if given != effective_title_priority(asked, as_set, None) {
+            let held = HELD.fetch_add(1, Relaxed) + 1;
+            if held.is_power_of_two() {
+                tracing::info!(held, "title thread priority requests held at the ceiling");
+            }
+        }
+        // SAFETY: the title passes a thread handle.
+        unsafe { host_set(thread, given) }
+    }
+
+    /// The title's call where the A/B switch list names the switch: `asked` given to `thread`
+    /// with the ceiling `ceiling` says, which is read under `noted`'s lock, then `thread` noted
+    /// in `noted` with it for the changes to come if the host took it (a background mode request
+    /// is not noted). A change's setting again takes that lock too, so this call comes wholly
+    /// before that setting or after it.
+    #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn asked_noted(
+        noted: &Mutex<Vec<Noted>>,
+        thread: *mut c_void,
+        asked: i32,
+        as_set: bool,
+        ceiling: impl FnOnce() -> Option<i32>,
+    ) -> i32 {
+        let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+        let done = set(thread, asked, as_set, ceiling());
+        if done != 0 && !BACKGROUND.contains(&asked) {
+            note(&mut noted, thread, asked);
+        }
+        done
+    }
+
+    /// Notes in `noted` that `thread` asked for `asked`, with a handle of ours that can set it,
+    /// whatever the title's may do. Threads that ended are dropped at the next change
+    /// ([`set_all`]): while we hold a handle to a thread its id is not given again, so an id
+    /// names one thread here.
+    #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(dead_code))]
+    fn note(noted: &mut Vec<Noted>, thread: *mut c_void, asked: i32) {
+        // SAFETY: the title's thread handle, as it passed it (a pseudo handle names the caller).
+        let id = unsafe { GetThreadId(thread) };
+        if id == 0 {
+            UNNOTED.fetch_add(1, Relaxed);
+            return;
+        }
+        if let Some(n) = noted.iter_mut().find(|n| n.id == id) {
+            n.asked = asked;
+            return;
+        }
+        // The full right to set: Wine refuses a priority change through the limited one. The
+        // right to ask, to read the priority a change finds.
+        let rights = THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
+        // SAFETY: a thread of this process, by its id; the handle is ours until it is dropped.
+        let ours = unsafe { OpenThread(rights, 0, id) };
+        if ours.is_null() {
+            UNNOTED.fetch_add(1, Relaxed);
+        } else {
+            noted.push(Noted { id, handle: ours as usize, asked });
+        }
+    }
+
+    /// What a setting again did ([`set_all`]): the threads set, and of them those whose priority
+    /// it lowered and those it raised (as read just before), with what those asked for.
+    #[derive(Debug, Default, PartialEq)]
+    pub(super) struct Again {
+        pub(super) set: usize,
+        /// Threads left as they are: below normal or time critical by their own ask.
+        pub(super) left: usize,
+        pub(super) lowered: usize,
+        pub(super) raised: usize,
+        /// The highest priority the threads lowered or raised had asked for.
+        pub(super) asked_most: Option<i32>,
+        /// The priorities the threads lowered or raised had asked for, and how many asked each.
+        pub(super) asked: std::collections::BTreeMap<i32, usize>,
+    }
+
+    /// `GetThreadPriority`'s answer when it fails (`THREAD_PRIORITY_ERROR_RETURN`).
+    const PRIORITY_UNKNOWN: i32 = i32::MAX;
+
+    /// Sets each thread of `noted` again as it asked, held at `ceiling` ([`effective_title_priority`]),
+    /// its priority read just before; one below normal or time critical by its own ask is left as
+    /// it is. Threads that ended, or can no longer be set, are dropped.
+    #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn set_all(noted: &mut Vec<Noted>, as_set: bool, ceiling: Option<i32>) -> Again {
+        let mut again = Again::default();
+        noted.retain(|n| {
+            if !alive(n.handle) {
+                return close(n.handle);
+            }
+            if !(0..=2).contains(&effective_title_priority(n.asked, as_set, None)) {
+                again.left += 1;
+                return true;
+            }
+            let given = effective_title_priority(n.asked, as_set, ceiling);
+            // SAFETY: a handle of ours to a title thread, with the right to ask.
+            let had = unsafe { GetThreadPriority(n.handle as _) };
+            // SAFETY: a handle of ours to a title thread.
+            if unsafe { host_set(n.handle as _, given) } == 0 {
+                return close(n.handle);
+            }
+            again.set += 1;
+            if had != PRIORITY_UNKNOWN && had != given {
+                if had > given {
+                    again.lowered += 1;
+                } else {
+                    again.raised += 1;
+                }
+                again.asked_most = again.asked_most.max(Some(n.asked));
+                *again.asked.entry(n.asked).or_default() += 1;
+            }
+            true
+        });
+        again
+    }
+
+    /// Hung on the switch's changes: every noted thread set again as the switch says now
+    /// ([`set_again_in`]).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fn set_again(switch: &str, _: bool) {
+        if let Some((ceiling, again, dropped)) = set_again_in(switch, &NOTED, as_set(), ceiling_now) {
+            let unnoted = UNNOTED.load(Relaxed);
+            let Again { set, left, lowered, raised, asked_most, asked } = again;
+            tracing::info!(
+                ceiling = ?ceiling,
+                set,
+                left,
+                lowered,
+                raised,
+                asked_most = ?asked_most,
+                asked = ?asked,
+                dropped,
+                unnoted,
+                "the title's thread priorities set again"
+            );
+        }
+    }
+
+    /// [`set_again`] with `noted`: nothing for a switch other than ours; else each noted thread
+    /// set again with the ceiling `ceiling` gives, read under `noted`'s lock as the title's calls
+    /// read it (so the last setting done follows the last change). That ceiling, what the setting
+    /// did ([`Again`]), and how many threads were dropped.
+    #[cfg_attr(not(all(windows, feature = "diagnostics")), allow(dead_code))]
+    fn set_again_in(
+        switch: &str,
+        noted: &Mutex<Vec<Noted>>,
+        as_set: bool,
+        ceiling: impl FnOnce() -> Option<i32>,
+    ) -> Option<(Option<i32>, Again, usize)> {
+        if switch != MAX {
+            return None;
+        }
+        let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+        let ceiling = ceiling();
+        let before = noted.len();
+        let again = set_all(&mut noted, as_set, ceiling);
+        let dropped = before - noted.len();
+        Some((ceiling, again, dropped))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+
+        /// A thread of the test's that waits until the sender is dropped.
+        fn waiting() -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            (tx, std::thread::spawn(move || _ = rx.recv()))
+        }
+
+        fn priority(thread: *mut c_void) -> i32 {
+            // SAFETY: a running thread's handle.
+            unsafe { GetThreadPriority(thread) }
+        }
+
+        #[test]
+        fn title_priority_ceiling_only_changes_ordinary_priorities() {
+            let asked = [-15, -2, -1, 0, 1, 2, 3, 15, 0x1_0000, 0x2_0000];
+            let priorities = |as_set, limit| asked.map(|n| effective_title_priority(n, as_set, limit));
+            assert_eq!(priorities(true, None), asked);
+            assert_eq!(priorities(false, None), [-1, -1, -1, 0, 1, 2, 3, 15, 0x1_0000, 0x2_0000]);
+            assert_eq!(priorities(true, Some(0)), [-15, -2, -1, 0, 0, 0, 3, 15, 0x1_0000, 0x2_0000]);
+            assert_eq!(priorities(false, Some(0)), [-1, -1, -1, 0, 0, 0, 3, 15, 0x1_0000, 0x2_0000]);
+            assert_eq!(priorities(false, Some(-1)), [-1, -1, -1, -1, -1, -1, 3, 15, 0x1_0000, 0x2_0000]);
+            assert_eq!(priorities(false, Some(1)), [-1, -1, -1, 0, 1, 1, 3, 15, 0x1_0000, 0x2_0000]);
+            assert_eq!(priorities(true, Some(2)), asked);
+        }
+
+        #[test]
+        fn title_priority_ceiling_requires_an_explicit_valid_value() {
+            for value in -1..=2 {
+                assert_eq!(title_priority_limit(&format!(" {value} ")), Some(value));
+            }
+            for value in ["", "-2", "3", "false", "999999999999"] {
+                assert_eq!(title_priority_limit(value), None);
+            }
+        }
+
+        #[test]
+        fn under_the_switch_list_a_thread_is_noted_and_set_again_at_each_change() {
+            let (wake, worker) = waiting();
+            let thread = worker.as_raw_handle();
+            let noted = Mutex::new(Vec::new());
+            assert_ne!(asked_noted(&noted, thread, 2, false, || Some(1)), 0);
+            assert_eq!(priority(thread), 1, "held at the ceiling");
+            let mut list = noted.lock().unwrap();
+            assert_eq!(set_all(&mut list, false, None).set, 1);
+            assert_eq!(priority(thread), 2, "as it asked, the switch off");
+            assert_eq!(set_all(&mut list, false, Some(1)).set, 1);
+            assert_eq!(priority(thread), 1, "held again, the switch on");
+            drop(wake);
+            worker.join().unwrap();
+            assert_eq!(set_all(&mut list, false, None).set, 0, "a thread that ended is dropped");
+            assert!(list.is_empty());
+        }
+
+        #[test]
+        fn a_later_request_replaces_the_noted_one() {
+            let (wake, worker) = waiting();
+            let thread = worker.as_raw_handle();
+            let noted = Mutex::new(Vec::new());
+            assert_ne!(asked_noted(&noted, thread, 2, false, || None), 0);
+            assert_ne!(asked_noted(&noted, thread, -1, false, || None), 0);
+            let mut list = noted.lock().unwrap();
+            assert_eq!(list.len(), 1, "one thread, noted once");
+            let again = set_all(&mut list, false, Some(1));
+            assert_eq!((again.set, again.left), (0, 1), "below normal, as it asked last: left");
+            assert_eq!(priority(thread), -1, "below normal, as it asked last");
+            drop(wake);
+            worker.join().unwrap();
+        }
+
+        #[test]
+        fn a_request_the_host_refuses_is_not_noted() {
+            let (wake, worker) = waiting();
+            let noted = Mutex::new(Vec::new());
+            assert_eq!(asked_noted(&noted, worker.as_raw_handle(), 7, false, || Some(0)), 0);
+            assert!(noted.lock().unwrap().is_empty());
+            drop(wake);
+            worker.join().unwrap();
+        }
+
+        /// The ceiling is read under the lock a change's setting again takes.
+        #[test]
+        fn the_ceiling_is_read_under_the_lock() {
+            let (wake, worker) = waiting();
+            let noted = Mutex::new(Vec::new());
+            let locked = std::cell::Cell::new(false);
+            let ceiling = || {
+                locked.set(noted.try_lock().is_err());
+                Some(0)
+            };
+            assert_ne!(asked_noted(&noted, worker.as_raw_handle(), 1, false, ceiling), 0);
+            assert!(locked.get());
+            drop(wake);
+            worker.join().unwrap();
+        }
+
+        /// A thread below normal by its own ask (by the title's rules, or idle as the title sets
+        /// them) is left as it is at a change, whichever way: no ceiling holds it, and the
+        /// streaming threads' lift may have raised it above normal.
+        #[test]
+        fn a_thread_below_normal_by_its_ask_is_left_as_it_is() {
+            let (wake, worker) = waiting();
+            let thread = worker.as_raw_handle();
+            let noted = Mutex::new(Vec::new());
+            assert_ne!(asked_noted(&noted, thread, -15, false, || None), 0);
+            assert_eq!(priority(thread), -1, "below normal, by the title's rules");
+            // As xmem's `lift_thread` does.
+            // SAFETY: the test's thread, still running.
+            assert_ne!(unsafe { host_set(thread, 1) }, 0);
+            let mut list = noted.lock().unwrap();
+            for ceiling in [Some(0), None, Some(-1)] {
+                let again = set_all(&mut list, false, ceiling);
+                assert_eq!((again.set, again.left, again.lowered), (0, 1, 0), "{ceiling:?}");
+                assert_eq!(priority(thread), 1, "lifted, and left so ({ceiling:?})");
+            }
+            assert_eq!(set_all(&mut list, true, Some(0)).left, 1, "idle as set: left too");
+            assert_eq!(priority(thread), 1);
+            drop(list);
+            drop(wake);
+            worker.join().unwrap();
+        }
+
+        /// A thread is set again through a handle of ours: the one the title passed may be gone.
+        #[test]
+        fn a_thread_is_set_again_through_a_handle_of_ours() {
+            use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let (wake, worker) = waiting();
+            let thread = worker.as_raw_handle();
+            let mut title = std::ptr::null_mut();
+            // SAFETY: a handle of this process to the test's thread, duplicated in this process.
+            let duplicated = unsafe {
+                DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &mut title, 0, 0, DUPLICATE_SAME_ACCESS)
+            };
+            assert_ne!(duplicated, 0);
+            let noted = Mutex::new(Vec::new());
+            assert_ne!(asked_noted(&noted, title, 2, false, || None), 0);
+            // SAFETY: the duplicate, closed once.
+            unsafe { CloseHandle(title) };
+            let mut list = noted.lock().unwrap();
+            assert_eq!(set_all(&mut list, false, Some(1)).set, 1);
+            assert_eq!(priority(thread), 1);
+            drop(list);
+            drop(wake);
+            worker.join().unwrap();
+        }
+
+        /// A change of another switch sets nothing again; one of ours sets each noted thread with
+        /// the ceiling it reads then, and drops the threads that ended.
+        #[test]
+        fn only_a_change_of_the_switch_sets_the_threads_again() {
+            let (wake, worker) = waiting();
+            let thread = worker.as_raw_handle();
+            let noted = Mutex::new(Vec::new());
+            assert_ne!(asked_noted(&noted, thread, 2, false, || None), 0);
+            assert_eq!(set_again_in("LEONIDA_X", &noted, false, || Some(1)), None);
+            assert_eq!(priority(thread), 2, "another switch");
+            let set = |ceiling| set_again_in(MAX, &noted, false, move || ceiling).map(|(c, a, d)| (c, a.set, d));
+            assert_eq!(set(Some(1)), Some((Some(1), 1, 0)));
+            assert_eq!(priority(thread), 1, "ours");
+            drop(wake);
+            worker.join().unwrap();
+            assert_eq!(set(None), Some((None, 0, 1)), "the thread that ended");
+        }
+
+        /// A change counts the threads whose priority it lowered, held at the ceiling, and those it
+        /// raised back, with what they asked for; one that finds them as they are counts none.
+        #[test]
+        fn a_change_counts_the_threads_it_lowers_and_raises() {
+            let ((wake_a, a), (wake_b, b)) = (waiting(), waiting());
+            let noted = Mutex::new(Vec::new());
+            assert_ne!(asked_noted(&noted, a.as_raw_handle(), 2, false, || None), 0);
+            assert_ne!(asked_noted(&noted, b.as_raw_handle(), 0, false, || None), 0);
+            let mut list = noted.lock().unwrap();
+            let changed = |lowered, raised, asked: &[(i32, usize)]| Again {
+                set: 2,
+                left: 0,
+                lowered,
+                raised,
+                asked_most: asked.iter().map(|&(n, _)| n).max(),
+                asked: asked.iter().copied().collect(),
+            };
+            let lowered = set_all(&mut list, false, Some(0));
+            assert_eq!(lowered, changed(1, 0, &[(2, 1)]), "the one that asked for highest, lowered");
+            assert_eq!(priority(a.as_raw_handle()), 0);
+            assert_eq!(set_all(&mut list, false, Some(0)), changed(0, 0, &[]), "as they are");
+            assert_eq!(set_all(&mut list, false, None), changed(0, 1, &[(2, 1)]), "raised back");
+            assert_eq!(priority(a.as_raw_handle()), 2);
+            drop(list);
+            drop((wake_a, wake_b));
+            a.join().unwrap();
+            b.join().unwrap();
+        }
+
+        /// The priority a change finds is read, not worked out: a thread raised by another hand
+        /// since it asked is counted as lowered.
+        #[test]
+        fn a_change_reads_the_priority_it_finds() {
+            let (wake, worker) = waiting();
+            let thread = worker.as_raw_handle();
+            let noted = Mutex::new(Vec::new());
+            assert_ne!(asked_noted(&noted, thread, 1, false, || None), 0);
+            assert_eq!(priority(thread), 1);
+            // SAFETY: the test's thread, still running.
+            assert_ne!(unsafe { host_set(thread, 2) }, 0);
+            let mut list = noted.lock().unwrap();
+            let again = set_all(&mut list, false, None);
+            assert_eq!((again.lowered, again.raised, again.asked_most), (1, 0, Some(1)));
+            assert_eq!(priority(thread), 1);
+            drop(list);
+            drop(wake);
+            worker.join().unwrap();
+        }
+
+        #[test]
+        fn the_ceiling_holds_while_the_switch_is_on() {
+            assert_eq!(ceiling_while(Some(true), Some(0)), Some(0));
+            assert_eq!(ceiling_while(Some(false), Some(0)), None);
+            assert_eq!(ceiling_while(None, Some(0)), None);
+            assert_eq!(ceiling_while(Some(true), None), None);
+        }
+
+        #[test]
+        fn background_mode_requests_are_passed_on_and_not_noted() {
+            std::thread::spawn(|| {
+                let noted = Mutex::new(Vec::new());
+                // SAFETY: a pseudo handle to this thread.
+                let me = unsafe { GetCurrentThread() };
+                assert_ne!(asked_noted(&noted, me, 0x1_0000, false, || Some(0)), 0);
+                assert_ne!(asked_noted(&noted, me, 0x2_0000, false, || Some(0)), 0);
+                assert!(noted.lock().unwrap().is_empty());
+            })
+            .join()
+            .unwrap();
+        }
+    }
 }
 
 /// [`title_affinity`].
@@ -471,13 +1023,14 @@ mod title_affinity {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetProcessAffinityMask, GetProcessGroupAffinity, GetThreadGroupAffinity, GetThreadId,
         OpenThread, SetThreadGroupAffinity as host_set, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
-        THREAD_SYNCHRONIZE, WaitForSingleObject,
+        THREAD_SYNCHRONIZE,
     };
+
+    use super::{alive, close};
 
     /// The switch ([`title_affinity`](self)).
     pub(super) const FREE: &str = "LEONIDA_TITLE_AFFINITY_FREE";
@@ -664,22 +1217,6 @@ mod title_affinity {
             placed || close(n.handle)
         });
         noted.len()
-    }
-
-    /// Whether the thread of `handle` (ours) still runs: its handle not yet signalled, whatever
-    /// code it may end with.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    fn alive(handle: usize) -> bool {
-        // SAFETY: a handle of ours to a thread, waited on for no time.
-        unsafe { WaitForSingleObject(handle as _, 0) == WAIT_TIMEOUT }
-    }
-
-    /// Closes a handle of ours (dropped with it, so closed once); false, to drop it in a retain.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    fn close(handle: usize) -> bool {
-        // SAFETY: a handle of ours, closed once.
-        unsafe { CloseHandle(handle as _) };
-        false
     }
 
     /// Hung on the switch's changes: every noted thread placed again as the switch says now,
