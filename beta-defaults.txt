@@ -68,7 +68,9 @@ LEONIDA_PIPELINE_BOOK=1
 # COMPUTE_WAIT and BOOST go together: fixed in 263e5e3cd (wait bounded at 3 s, priority always lowered again).
 LEONIDA_PIPELINE_COMPUTE_WAIT=1
 LEONIDA_PIPELINE_BOOST=1
-LEONIDA_DESERIALIZED_PIPELINES=3
+# LEONIDA_DESERIALIZED_PIPELINES stays off: with =3 a tester's RTX 5090 showed a grey world with only the HUD
+# (8 190 of 8 192 graphics pipelines rebuilt from the cache, 2026-12-05). Back only after a 300 s gate with the
+# picture checked.
 LEONIDA_COPY_RANGE_SEARCH=1
 LEONIDA_REMAP_SKIP_SAME=1
 LEONIDA_TEXBACK_RANGE_LOCK=1
