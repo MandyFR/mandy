@@ -26,3 +26,9 @@ LEONIDA_ALLOCATOR_TRIM=1
 # LEONIDA_TEXTURE_STAGE_MS=250 and LEONIDA_TEXTURE_FRAME_MS=0 put it back.
 LEONIDA_TEXTURE_STAGE_MS=24
 LEONIDA_TEXTURE_FRAME_MS=8
+
+# Darner PR #433, adapted (2026-12-05): a DirectStorage read to a plain address is also reported written at the title's
+# other views of the same physical pages, so a placed texture made at another view is uploaded again. Darner's
+# out-of-game D3D12 test on an RTX 3090: correct pixels 0 -> 1024 of 1024; not measured in game yet.
+# LEONIDA_DSTORAGE_ALIAS_REFRESH=0 turns it off.
+LEONIDA_DSTORAGE_ALIAS_REFRESH=1

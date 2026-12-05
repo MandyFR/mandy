@@ -444,6 +444,47 @@ pub(crate) fn shown_anywhere_else(start: usize, end: usize, most: usize) -> Opti
     Some(out)
 }
 
+/// The other title addresses of the bytes `[at, at + len)`: for each 64 KiB
+/// page of the range that a view shows, the same bytes in every other view
+/// of that physical page, as `(address, bytes)` ranges (cut to what was
+/// written in each page, so a texture beside them on the page is not
+/// touched; a range that continues one already found is joined to it).
+/// Empty when no page is shown twice. A write through one address (a
+/// DirectStorage read to a plain address) is a write of all of them: a
+/// placed texture can name any. Adapted from Darner PR #433
+/// (TrustNo1/Darner, GPL-3.0), whose `stream_written` walks `pages_of` the
+/// same way.
+pub fn title_memory_aliases(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let v = views();
+    if at >= end || v.pages_twice == 0 {
+        return out;
+    }
+    let mut page = at & !(K64 - 1);
+    while page < end {
+        let from = at.max(page);
+        let bytes = end.min(page.saturating_add(K64)) - from;
+        let shown = v.views.range(..=page).next_back().and_then(|(&base, &(size, section, offset))| {
+            let within = page - base;
+            if within < size { v.pages.get(&(section, offset + within as u64)) } else { None }
+        });
+        for &other in shown.into_iter().flatten().filter(|&&other| other != page) {
+            let start = other + (from - page);
+            if let Some(last) = out.iter_mut().find(|r| r.0 + r.1 == start) {
+                last.1 += bytes;
+            } else {
+                out.push((start, bytes));
+            }
+        }
+        match page.checked_add(K64) {
+            Some(next) => page = next,
+            None => break,
+        }
+    }
+    out
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
@@ -1385,6 +1426,39 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+
+    /// Darner PR #433, adapted: two title views of one section's pages. A
+    /// write through one is found at the other, at the same offset in the
+    /// page and no wider; a page shown once has no other address.
+    #[test]
+    fn a_write_through_one_view_names_the_same_bytes_in_the_other() {
+        const K64: usize = 64 << 10;
+        // Addresses and a section handle nothing else uses: only the record is asked.
+        let (section, a, b) = (0x433_0001usize, 0x7ff2_4330_0000usize, 0x7ff2_4340_0000usize);
+        // `a` shows pages 0 and 1, `b` shows page 1 then page 0, so a write
+        // over both pages at `a` is two ranges at `b`; page 5 only at `a`.
+        super::title_memory_view(a, 2 * K64, section, 0);
+        super::title_memory_view(b, K64, section, K64 as u64);
+        super::title_memory_view(b + K64, K64, section, 0);
+        super::title_memory_view(a + 4 * K64, K64, section, 5 * K64 as u64);
+        assert_eq!(super::title_memory_aliases(a + 100, 50), vec![(b + K64 + 100, 50)]);
+        assert_eq!(super::title_memory_aliases(b + 100, 50), vec![(a + K64 + 100, 50)]);
+        assert_eq!(super::title_memory_aliases(a + K64 - 10, 20), vec![(b + 2 * K64 - 10, 10), (b, 10)]);
+        assert_eq!(super::title_memory_aliases(b, 2 * K64), vec![(a + K64, K64), (a, K64)]);
+        assert_eq!(super::title_memory_aliases(a + 4 * K64, K64), vec![]);
+        assert_eq!(super::title_memory_aliases(a, 0), vec![]);
+        // Once `b` is gone, nothing else shows `a`'s pages.
+        super::views_gone(b, 2 * K64);
+        assert_eq!(super::title_memory_aliases(a, 2 * K64), vec![]);
+        // A view `c` of both pages in order: the pieces at it continue each
+        // other and are one range.
+        let c = 0x7ff2_4350_0000usize;
+        super::title_memory_view(c, 2 * K64, section, 0);
+        assert_eq!(super::title_memory_aliases(a + K64 - 10, 20), vec![(c + K64 - 10, 20)]);
+        assert_eq!(super::title_memory_aliases(a, 2 * K64), vec![(c, 2 * K64)]);
+        super::views_gone(c, 2 * K64);
+        super::views_gone(a, 5 * K64);
     }
 
     #[test]
