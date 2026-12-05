@@ -1,6 +1,14 @@
 //! Device method 0x1c8: a graphics pipeline (pixel, vertex or mesh stages) the title loads precompiled.
-//! `LEONIDA_DESERIALIZED_PIPELINES=3` builds it (and the compute ones of method 0x218); unset, `0`, `1`
-//! or `2` keep the method failing as before (`out` null, `E_NOTIMPL`).
+//! `LEONIDA_DESERIALIZED_PIPELINES=3` builds it, and the compute ones of method 0x218 with it (`1` and `2`
+//! build 0x218 only); unset, `0`, `1` or `2` keep this method failing as before (`out` null, `E_NOTIMPL`),
+//! and the switch is off by default. A pipeline with a stage that does not translate is answered `E_NOTIMPL`
+//! too (counted as `refused_shader_not_translated`), so that the title keeps its fallback.
+//!
+//! Five states differ from the normal path (`create_stream`) and are why the switch stays off: alpha to
+//! coverage (always off), the strip cut (always disabled), the rasterizer's MSAA fields (all 0), the sense
+//! of `FACE` (`FrontCounterClockwise = !FACE`, not checked in a world frame) and the order of the input
+//! elements (the C++ runtime's, while `docs/fspx.md` reads the other: 4,935 elements read differently in one
+//! run). They are not corrected here.
 //!
 //! Clean-room: written from the repository's own FSPX notes and a behaviour note; the kit was not read
 //! by the author of this code.
@@ -104,6 +112,8 @@ static CALLS: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
 static REFUSED: [AtomicU64; CAUSES.len()] = [const { AtomicU64::new(0) }; CAUSES.len()];
 static UNKNOWN_INTERFACE: AtomicU64 = AtomicU64::new(0);
+/// Descriptions with a stage that does not translate, answered `E_NOTIMPL`.
+static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static MESH: AtomicU64 = AtomicU64::new(0);
 /// Fingerprints of stages that no container answered (a stage of a refused call, one each).
 static NOT_FOUND: AtomicU64 = AtomicU64::new(0);
@@ -442,6 +452,16 @@ pub(crate) extern "system" fn deserialize_graphics(
 
 /// The method with the switch taken as on.
 fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
+    make_with(desc, iid, out, &super::translate_all)
+}
+
+/// [`make`] with the check that the shaders translate given (a test's stand-in for the translator).
+fn make_with(
+    desc: usize,
+    iid: *const Iid,
+    out: *mut This,
+    translates: &dyn Fn(&[std::sync::Arc<super::Shader>]) -> bool,
+) -> HRESULT {
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
@@ -450,6 +470,11 @@ fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
     wait_for_index();
     let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     let hr = match build(desc) {
+        // A shader that does not translate: `E_NOTIMPL` and `out` null, so the title keeps its fallback.
+        Ok(built) if !super::translates_guarded(translates, &built.shaders) => {
+            UNTRANSLATED.fetch_add(1, Ordering::Relaxed);
+            E_NOTIMPL
+        }
         Ok(built) => {
             let hr = super::hand_out(built.shaders, Some(built.state), iid, out);
             if hr == E_NOINTERFACE {
@@ -483,6 +508,7 @@ fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
             refused_container_not_found = refused(Cause::NotFound),
             refused_stage_mismatch = refused(Cause::StageMismatch),
             refused_unknown_interface = get(&UNKNOWN_INTERFACE),
+            refused_shader_not_translated = get(&UNTRANSLATED),
             fingerprints_not_found = get(&NOT_FOUND),
             found_in_run = get(&FOUND_RUN),
             found_in_file = get(&FOUND_FILE),
@@ -505,6 +531,11 @@ fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
 mod tests {
     use super::*;
     use crate::object::S_FALSE;
+
+    /// The method with a translator that accepts every shader (the tests' containers are not real code).
+    fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
+        make_with(desc, iid, out, &|_| true)
+    }
 
     fn put(b: &mut [u8], at: usize, v: u32) {
         b[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -626,6 +657,44 @@ mod tests {
         let mut out = std::ptr::null();
         let hr = make(words.as_ptr() as usize, iid(), &mut out);
         (hr, out)
+    }
+
+    /// A stage that does not translate: `E_NOTIMPL`, `out` null, counted, nothing handed out.
+    #[test]
+    fn untranslatable_stage_is_not_implemented() {
+        let (vs_print, ps_print) = ([0x71; 16], [0x72; 16]);
+        known_container("vertex", vs_print, None, 7);
+        known_container("pixel", ps_print, None, 8);
+        let p = pieces(false, Some(ps_print), vs_print);
+        let words = p.words();
+        let before = UNTRANSLATED.load(Ordering::Relaxed);
+        let mut out = 0x10 as This;
+        let seen = std::cell::Cell::new(0);
+        let hr = make_with(words.as_ptr() as usize, iid(), &mut out, &|shaders| {
+            seen.set(shaders.len());
+            false
+        });
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(out.is_null());
+        assert_eq!(seen.get(), 2);
+        assert!(UNTRANSLATED.load(Ordering::Relaxed) > before);
+        // The same description is made when the stages translate.
+        let (hr, out) = call(&p);
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null());
+    }
+
+    /// A translator that panics is a stage that does not translate, not a dead process.
+    #[test]
+    fn panicking_translator_is_not_implemented() {
+        let (vs_print, ps_print) = ([0x73; 16], [0x74; 16]);
+        known_container("vertex", vs_print, None, 9);
+        known_container("pixel", ps_print, None, 10);
+        let words = pieces(false, Some(ps_print), vs_print).words();
+        let mut out = 0x10 as This;
+        let hr = make_with(words.as_ptr() as usize, iid(), &mut out, &|_| panic!("translator bug"));
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(out.is_null());
     }
 
     #[test]

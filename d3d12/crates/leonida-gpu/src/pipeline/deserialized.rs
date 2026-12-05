@@ -1,6 +1,10 @@
 //! Device method 0x218: a compute pipeline the title loads precompiled.
-//! `LEONIDA_DESERIALIZED_PIPELINES=1` builds it (`3` also builds the graphics ones of method 0x1c8,
-//! see [`super::deserialized_graphics`]); unset or `0` keeps the methods failing as before.
+//!
+//! `LEONIDA_DESERIALIZED_PIPELINES` (off by default; unset, `0` or anything else keeps both methods failing as
+//! before): `1` and `2` build the compute pipelines of 0x218 only; `3` builds both 0x218 and the graphics
+//! pipelines of method 0x1c8 (see [`super::deserialized_graphics`]). The graphics method still differs from the
+//! normal path in five states (alpha-to-coverage, strip cut, the MSAA rasterizer fields, the sense of `FACE`, the
+//! order of the input elements), listed in `switches.md`: they are why `3` stays off.
 //!
 //! Clean-room: written from a behaviour note, the kit was not read by the
 //! author of this code.
@@ -13,7 +17,9 @@
 //! [`leonida_shader::native_programs`] already reads, so the pieces are copied
 //! into a container made the same way for the same input (an `ACCC` part
 //! holding an `FSPX`), and that container takes the path of `create_compute`:
-//! shared by content, translated at the first dispatch.
+//! shared by content. The shader is translated at the creation (on the title's thread; the result is kept,
+//! so the first dispatch finds it made): one that does not translate is answered `E_NOTIMPL` with `out`
+//! null, as with the switch off, and the title keeps its fallback for it.
 //!
 //! Off by default: the method then fails exactly as it did (`out` null,
 //! `E_NOTIMPL`), because the title goes without these pipelines, and answering
@@ -27,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use leonida_shader::dxbc::{self, FourCC};
 
-use crate::object::{E_INVALIDARG, E_NOINTERFACE, HRESULT, Iid, S_OK, This};
+use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HRESULT, Iid, S_OK, This};
 
 /// Words of the description, 8 bytes each.
 const WORDS: usize = 9;
@@ -69,6 +75,8 @@ static CALLS: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
 static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static UNKNOWN_INTERFACE: AtomicU64 = AtomicU64::new(0);
+/// Descriptions whose shader does not translate, answered `E_NOTIMPL`.
+static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static DISTINCT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `LEONIDA_DESERIALIZED_PIPELINES` turns the method on: `1` (compute),
@@ -221,6 +229,16 @@ pub(crate) extern "system" fn deserialize_compute(
 
 /// The method with the switch taken as on.
 fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
+    make_with(desc, iid, out, &super::translate_all)
+}
+
+/// [`make`] with the check that the shaders translate given (a test's stand-in for the translator).
+fn make_with(
+    desc: usize,
+    iid: *const Iid,
+    out: *mut This,
+    translates: &dyn Fn(&[std::sync::Arc<super::Shader>]) -> bool,
+) -> HRESULT {
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
@@ -240,20 +258,27 @@ fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
             if new {
                 DISTINCT.fetch_add(1, Ordering::Relaxed);
             }
-            let shader = super::shader("compute", &bytes);
-            let hr = super::hand_out(
-                vec![shader],
-                #[cfg(windows)]
-                None,
-                iid,
-                out,
-            );
-            if hr == E_NOINTERFACE {
-                UNKNOWN_INTERFACE.fetch_add(1, Ordering::Relaxed);
-            } else if hr == S_OK {
-                MADE.fetch_add(1, Ordering::Relaxed);
+            let shaders = vec![super::shader("compute", &bytes)];
+            // A shader that does not translate: the old answer (`E_NOTIMPL`, `out` null), so that the
+            // title keeps its fallback. Success here would take it away and its draws would be lost.
+            if super::translates_guarded(translates, &shaders) {
+                let hr = super::hand_out(
+                    shaders,
+                    #[cfg(windows)]
+                    None,
+                    iid,
+                    out,
+                );
+                if hr == E_NOINTERFACE {
+                    UNKNOWN_INTERFACE.fetch_add(1, Ordering::Relaxed);
+                } else if hr == S_OK {
+                    MADE.fetch_add(1, Ordering::Relaxed);
+                }
+                hr
+            } else {
+                UNTRANSLATED.fetch_add(1, Ordering::Relaxed);
+                E_NOTIMPL
             }
-            hr
         }
         Err(why) => {
             REFUSED[REFUSALS.iter().position(|r| r.0 == why).unwrap_or(0)]
@@ -271,6 +296,7 @@ fn make(desc: usize, iid: *const Iid, out: *mut This) -> HRESULT {
             refused_unreadable = refused(2),
             refused_code_size_disagrees = refused(3),
             refused_unknown_interface = UNKNOWN_INTERFACE.load(Ordering::Relaxed),
+            refused_shader_not_translated = UNTRANSLATED.load(Ordering::Relaxed),
             distinct_containers = DISTINCT.load(Ordering::Relaxed),
             "deserialized compute pipelines (0x218)"
         );
@@ -375,7 +401,41 @@ mod tests {
     }
 
     fn body(words: &[u64; WORDS], out: &mut This) -> HRESULT {
-        make(words.as_ptr() as usize, iid(), out)
+        make_with(words.as_ptr() as usize, iid(), out, &|_| true)
+    }
+
+    /// A translator that panics is a shader that does not translate, not a dead process.
+    #[test]
+    fn t8_panicking_translator_is_not_implemented() {
+        let p = pieces();
+        let words = description(&p);
+        let mut out = 0x10 as This;
+        let hr = make_with(words.as_ptr() as usize, iid(), &mut out, &|_| panic!("translator bug"));
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(out.is_null());
+    }
+
+    /// A shader that does not translate: `E_NOTIMPL`, `out` null, counted, nothing handed out.
+    #[test]
+    fn t7_untranslatable_shader_is_not_implemented() {
+        let p = pieces();
+        let words = description(&p);
+        let before = UNTRANSLATED.load(Ordering::Relaxed);
+        let mut out = 0x10 as This;
+        let seen = std::cell::Cell::new(0);
+        let hr = make_with(words.as_ptr() as usize, iid(), &mut out, &|shaders| {
+            seen.set(shaders.len());
+            assert_eq!(shaders[0].stage, "compute");
+            false
+        });
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(out.is_null());
+        assert_eq!(seen.get(), 1);
+        assert!(UNTRANSLATED.load(Ordering::Relaxed) > before);
+        // The same description with a translator that accepts it is made.
+        let mut out = std::ptr::null();
+        assert_eq!(body(&words, &mut out), S_OK);
+        assert!(!out.is_null());
     }
 
     /// T2: every refusal, with `out` left null.
@@ -416,13 +476,13 @@ mod tests {
         assert!(out.is_null());
         // Out null with a known interface: S_FALSE, nothing handed out.
         assert_eq!(
-            make(good.as_ptr() as usize, iid(), std::ptr::null_mut()),
+            make_with(good.as_ptr() as usize, iid(), std::ptr::null_mut(), &|_| true),
             S_FALSE
         );
         // An unknown interface: refused, out null.
         let mut out = std::ptr::null();
         let unknown: Iid = crate::object::guid(1, 2, 3, [4; 8]);
-        assert_eq!(make(good.as_ptr() as usize, &unknown, &mut out), E_NOINTERFACE);
+        assert_eq!(make_with(good.as_ptr() as usize, &unknown, &mut out, &|_| true), E_NOINTERFACE);
         assert!(out.is_null());
     }
 
