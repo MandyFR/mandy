@@ -4131,12 +4131,19 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
+            BUFFER_SRV_ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if views.recording != recording {
                 // (Copies still noted read slots about to be made anew.)
                 flush_listed();
                 views.recording = recording;
-                views.made.clear();
                 views.cast_serials.clear();
+                if buffer_srv_cache() {
+                    // Buffer views stay for the next recording, to be checked when asked for ([`carry_verdict`]).
+                    views.carry_over();
+                } else {
+                    views.made.clear();
+                    views.slots.reset();
+                }
             }
             let twins = self.twins.get(index as usize).is_some();
             let stale_at = if views.cast_serials.is_empty() {
@@ -4178,20 +4185,72 @@ impl HostHeap {
                     }
                 }
             }
+            // A view kept from an earlier recording is checked once in this one: still the view
+            // the record names, and the host's buffers as they were when it was made.
+            let carried = views.made.get(&words).map(|m| m.seen != recording);
+            match carried {
+                Some(true) => {
+                    let now = view_at(words[1], words[2]);
+                    let stamp = crate::shadow::change_stamp();
+                    let existing = views.made.get_mut(&words);
+                    let verdict = existing
+                        .as_deref()
+                        .map(|m| carry_verdict(&m.view, m.stamp, now.as_ref(), stamp));
+                    match (existing, verdict) {
+                        (Some(m), Some(CarryVerdict::Fresh)) => {
+                            m.seen = recording;
+                            // (What the list knew of it was of the other recording.)
+                            m.listed.ready = (0, 0, false);
+                            m.listed.tabled = None;
+                            m.listed.aliased = false;
+                            BUFFER_SRV_CARRIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        (Some(m), _) => {
+                            let at = m.at;
+                            // (Copies noted before still read the slot.)
+                            flush_listed();
+                            views.made.remove(&words);
+                            views.slots.give(at);
+                            BUFFER_SRV_INVALIDATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(false) => {
+                    BUFFER_SRV_SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                None => {}
+            }
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw; the host
                 // structure of a ray-tracing structure's view may change with a
                 // build in the same list.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || (crate::hwrt::active() && tlas_view_va(&view).is_some()) {
+                if matches!(view, View::Constant(..)) || (crate::hwrt::active() && tlas_view_va(&view).is_some()) {
                     return None;
                 }
+                let at = match views.take_slot() {
+                    Some(at) => at,
+                    None if buffer_srv_cache() && !views.made.is_empty() => {
+                        // Full of views kept: begin again.
+                        flush_listed();
+                        BUFFER_SRV_INVALIDATED.fetch_add(views.made.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        views.made.clear();
+                        views.slots.reset();
+                        views.take_slot()?
+                    }
+                    None => return None,
+                };
                 let twin = twinned(&view);
+                // (Read before the view is made: a change during it makes the view stale by this count.)
+                let stamp = crate::shadow::change_stamp();
                 let (kept, cast_serial) = make_twinned_info(&view, views.slot(at), Some(views.slot(at + 1)));
                 // (The twin's bias goes with the record's copies.)
                 let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
-                let kept = kept?;
+                let Some(kept) = kept else {
+                    views.slots.give(at);
+                    return None;
+                };
                 if let Some(cs) = cast_serial {
                     views.cast_serials.insert(words, cs);
                 }
@@ -4202,7 +4261,12 @@ impl HostHeap {
                     tabled: None,
                     aliased: false,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                let carry = carries_over(&view);
+                BUFFER_SRV_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                views.made.insert(
+                    words,
+                    ListView { view, at, twin, stride_word, kept, listed, stamp, seen: recording, carry },
+                );
             }
             let made = &views.made[&words];
             self.copy_listed(index, views.slot(made.at));
@@ -8932,6 +8996,111 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    /// The host's buffers' change count ([`crate::shadow::change_stamp`]) before it was made.
+    stamp: (u64, u64),
+    /// The recording that made it or last checked it ([`carry_verdict`]).
+    seen: u64,
+    /// A buffer's shader view, which stays for the recordings after ([`carries_over`]).
+    carry: bool,
+}
+
+/// The slots of [`ListViews`]'s heap, two to a view (the view and its raw twin): taken, and given back by
+/// a view that goes while the others stay.
+#[derive(Default)]
+struct SlotPool {
+    next: u32,
+    free: Vec<u32>,
+}
+
+impl SlotPool {
+    /// A free view's first slot, if the heap has `limit` slots.
+    fn take_within(&mut self, limit: u32) -> Option<u32> {
+        if let Some(at) = self.free.pop() {
+            return Some(at);
+        }
+        let at = self.next;
+        (at + 1 < limit).then(|| {
+            self.next += 2;
+            at
+        })
+    }
+
+    fn give(&mut self, at: u32) {
+        self.free.push(at);
+    }
+
+    fn reset(&mut self) {
+        self.next = 0;
+        self.free.clear();
+    }
+}
+
+/// What a view kept from an earlier recording is, asked again ([`carry_verdict`]).
+#[derive(Debug, PartialEq, Eq)]
+enum CarryVerdict {
+    /// The same view, and the host's buffers the same: its descriptor is as it was.
+    Fresh,
+    /// A buffer came, went or got its copy since: the descriptor may name a copy that is not the one now.
+    Buffers,
+    /// The record names another view now (the title wrote the slot again, or let its resource go).
+    Changed,
+    /// The record names no view now.
+    Gone,
+}
+
+/// Whether the descriptor made for `kept` (when the host's buffers counted `then`) is still the one to make for
+/// the record that now names `now`, when they count `stamp`. The whole view is the key: resource or
+/// address, shape (offset, size, stride, format, flags) are all in it.
+fn carry_verdict(kept: &View, then: (u64, u64), now: Option<&View>, stamp: (u64, u64)) -> CarryVerdict {
+    match now {
+        None => CarryVerdict::Gone,
+        Some(now) if now != kept => CarryVerdict::Changed,
+        Some(_) if then != stamp => CarryVerdict::Buffers,
+        Some(_) => CarryVerdict::Fresh,
+    }
+}
+
+/// Whether the descriptor of `view` is kept for the recordings after the one that made it: a shader view of a
+/// buffer, which is the host copy's and the view's alone. Not textures (their copies change with uploads and
+/// what the list brought up to date), not unordered access, not a constant buffer (its bytes go with each
+/// draw), not a ray-tracing structure.
+fn carries_over(view: &View) -> bool {
+    match view {
+        View::Placed(false, resource, _) => resource[0] == 1,
+        View::Shader(r, _) => {
+            tlas_view_va(view).is_none() && crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether the buffer views a list made stay for the next recordings of the thread
+/// (`LEONIDA_BUFFER_SRV_CACHE=1`, or by turns with `LEONIDA_AB`; off by default). `State::tables` made
+/// a view each table held again in each recording; this keeps a buffer's shader view while the host's
+/// buffers, and the view the record names, are as they were ([`carry_verdict`]). Measured against
+/// `LEONIDA_AB=<seconds>,LEONIDA_BUFFER_SRV_CACHE` by the `buffer view cache` line of the log.
+pub(crate) fn buffer_srv_cache() -> bool {
+    crate::asked!("LEONIDA_BUFFER_SRV_CACHE")
+}
+
+static BUFFER_SRV_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUFFER_SRV_SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUFFER_SRV_CARRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUFFER_SRV_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUFFER_SRV_INVALIDATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `buffer view cache (on|off): views asked for, served by the recording's own, carried from an earlier
+/// recording, made, invalidated` since the last call.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn buffer_srv_cache_line() -> String {
+    let [asked, served, carried, made, invalidated] =
+        [&BUFFER_SRV_ASKED, &BUFFER_SRV_SERVED, &BUFFER_SRV_CARRIED, &BUFFER_SRV_MADE, &BUFFER_SRV_INVALIDATED]
+            .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    format!(
+        "buffer view cache ({}): {asked} views asked, {served} served by the recording's own, {carried} carried from \
+         an earlier recording, {made} made, {invalidated} invalidated",
+        if buffer_srv_cache() { "on" } else { "off" }
+    )
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -8951,10 +9120,23 @@ struct ListViews {
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     cast_serials: std::collections::HashMap<[u32; 3], u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    slots: SlotPool,
 }
 
 impl ListViews {
     const SLOTS: u32 = 8192;
+
+    /// Begins a recording that keeps the buffer views of the one before ([`buffer_srv_cache`]): the other
+    /// views go, and their slots with them.
+    fn carry_over(&mut self) {
+        let ListViews { made, slots, .. } = self;
+        made.retain(|_, m| {
+            if !m.carry {
+                slots.give(m.at);
+            }
+            m.carry
+        });
+    }
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -8977,8 +9159,14 @@ impl ListViews {
                 start,
                 made: Default::default(),
                 cast_serials: Default::default(),
+                slots: SlotPool::default(),
             })
         }
+    }
+
+    /// The first of two slots for a view and its twin, if there are any.
+    fn take_slot(&mut self) -> Option<u32> {
+        self.slots.take_within(Self::SLOTS)
     }
 
     fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -9172,5 +9360,88 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+}
+
+#[cfg(test)]
+mod buffer_srv_cache_tests {
+    use super::*;
+
+    fn placed(unordered: bool, kind: u32, address: u64, first: u32, count: u32, stride: u32) -> View {
+        let mut resource = [0; 14];
+        resource[0] = kind;
+        let mut desc = [0; 16];
+        desc[2] = first;
+        desc[3] = count;
+        desc[4] = stride;
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(unordered, resource, desc)
+    }
+
+    #[test]
+    fn a_buffer_shader_view_is_kept_and_nothing_else_of_placed_memory() {
+        assert!(carries_over(&placed(false, 1, 0x1000, 0, 4, 16)));
+        // a texture the title placed, unordered access, a constant buffer
+        assert!(!carries_over(&placed(false, 2, 0x1000, 0, 4, 16)));
+        assert!(!carries_over(&placed(true, 1, 0x1000, 0, 4, 16)));
+        assert!(!carries_over(&View::Constant(0x1000, 256)));
+        assert!(!carries_over(&View::Sampler([0; 13])));
+    }
+
+    #[test]
+    fn the_same_view_and_buffers_are_served() {
+        let view = placed(false, 1, 0x1000, 0, 4, 16);
+        assert_eq!(carry_verdict(&view, (3, 5), Some(&view.clone()), (3, 5)), CarryVerdict::Fresh);
+    }
+
+    #[test]
+    fn every_part_of_the_view_is_in_the_key() {
+        let kept = placed(false, 1, 0x1000, 8, 4, 16);
+        let others = [
+            placed(false, 1, 0x2000, 8, 4, 16), // address
+            placed(false, 1, 0x1000, 9, 4, 16), // offset (first element)
+            placed(false, 1, 0x1000, 8, 5, 16), // size (elements)
+            placed(false, 1, 0x1000, 8, 4, 32), // stride
+        ];
+        for other in &others {
+            assert_eq!(carry_verdict(&kept, (1, 1), Some(other), (1, 1)), CarryVerdict::Changed);
+        }
+        let mut format = kept.clone();
+        if let View::Placed(_, _, desc) = &mut format {
+            desc[1] ^= 1; // dimension/format words of the title's description
+            desc[5] ^= 1; // flags
+        }
+        assert_eq!(carry_verdict(&kept, (1, 1), Some(&format), (1, 1)), CarryVerdict::Changed);
+        let shader = View::Shader(0x10, Some([1; 10]));
+        let shader_other = View::Shader(0x20, Some([1; 10]));
+        assert_eq!(carry_verdict(&shader, (1, 1), Some(&shader_other), (1, 1)), CarryVerdict::Changed);
+    }
+
+    #[test]
+    fn a_change_of_the_hosts_buffers_or_windows_makes_it_stale() {
+        let view = placed(false, 1, 0x1000, 0, 4, 16);
+        assert_eq!(carry_verdict(&view, (3, 5), Some(&view), (4, 5)), CarryVerdict::Buffers);
+        assert_eq!(carry_verdict(&view, (3, 5), Some(&view), (3, 6)), CarryVerdict::Buffers);
+    }
+
+    #[test]
+    fn a_record_that_names_nothing_now_is_gone_even_if_the_counts_are_the_same() {
+        let view = placed(false, 1, 0x1000, 0, 4, 16);
+        assert_eq!(carry_verdict(&view, (3, 5), None, (3, 5)), CarryVerdict::Gone);
+    }
+
+    #[test]
+    fn slots_given_back_are_taken_again_before_new_ones() {
+        let mut pool = SlotPool::default();
+        assert_eq!([pool.take_within(8), pool.take_within(8), pool.take_within(8)], [Some(0), Some(2), Some(4)]);
+        pool.give(2);
+        assert_eq!(pool.take_within(8), Some(2));
+        assert_eq!(pool.take_within(8), Some(6));
+        // 8 slots hold four views; none left, and a twin never lands past the end
+        assert_eq!(pool.take_within(8), None);
+        assert_eq!(SlotPool { next: 7, free: vec![] }.take_within(8), None);
+        pool.reset();
+        assert_eq!(pool.take_within(8), Some(0));
     }
 }

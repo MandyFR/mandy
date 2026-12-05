@@ -7136,6 +7136,12 @@ fn table_counts() -> (u64, u64) {
     (BUFFERS_CHANGED.load(Ordering::SeqCst), LOOSE_CHANGED.load(Ordering::SeqCst))
 }
 
+/// How often the host's buffers and loose windows changed ([`BUFFERS_CHANGED`], [`LOOSE_CHANGED`]): a descriptor made
+/// of a copy found here is the copy's while this is the same (read before the copy is looked for).
+pub(crate) fn change_stamp() -> (u64, u64) {
+    table_counts()
+}
+
 /// What this thread remembers of an ask of memory outside buffers, if
 /// neither table changed since `counts` (read before the ask was looked at).
 fn found_window(address: u64, len: u64, counts: (u64, u64)) -> Option<Arc<Shadow>> {

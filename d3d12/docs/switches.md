@@ -167,6 +167,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_BATCH_WHY` | off unless set and not `0` |  |  | yes | `leonida-gpu/draw.rs` +3 | ... frame with it against 928 without (run d311 against d275, `LEONIDA_BATCH_WHY`): what ended them, 793 a frame "views picked from the heap" (the meshlet culling passes and the 934 `CS_RaytracingResolve` dispatches a frame... |
 | `LEONIDA_BIND_CACHE` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_BIND_CACHE=0` sets them every time. |
 | `LEONIDA_BOOK` | see the code |  |  |  | `leonida-gpu/book.rs` | The book is kept with device-removed data on (`LEONIDA_D3D12_DRED`) or the check; `LEONIDA_BOOK=0` keeps none. |
+| `LEONIDA_BUFFER_SRV_CACHE` | off unless set and not `0` | yes |  |  | `leonida-gpu/descriptor/host.rs` | Whether the buffer views a list made stay for the next recordings of the thread (`LEONIDA_BUFFER_SRV_CACHE=1`, or by turns with `LEONIDA_AB`; off by default). |
 | `LEONIDA_BUILD_COMMIT` | see the code |  |  |  | `leonida-gpu/host/facts.rs` |  |
 | `LEONIDA_BURY_LAG` | see the code |  |  |  | `leonida-gpu/host.rs` | Objects let go while nothing runs wait as well: lists recorded and not yet sent may name them. `LEONIDA_BURY_LAG=0`: not. |
 | `LEONIDA_BVH_BOUNDS` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | Whether the structure builder's accesses through its root views stay near them, and a size in a structure's header that cannot be one counts as none (`LEONIDA_BVH_BOUNDS=0`: neither). |

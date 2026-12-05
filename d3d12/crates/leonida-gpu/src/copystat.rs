@@ -1337,6 +1337,7 @@ pub(crate) fn log(frames: f64) {
         skipped.iter().sum::<u64>() as f64 / frames,
         (issued.iter().sum::<u64>() + skipped.iter().sum::<u64>()) as f64 / frames,
     );
+    tracing::info!("{}", crate::descriptor::host::buffer_srv_cache_line());
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     let [runs, runs_failed] = [0, 1].map(|n| crate::watch::UNGUARD_RUNS[n].load(std::sync::atomic::Ordering::Relaxed));
