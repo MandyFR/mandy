@@ -1917,7 +1917,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     lift_thread();
     if scatter_freed_gathered() {
         // What is unmapped leaves the ray tracing's tables once, at the end.
-        return leonida_gpu::title_memory_freed_gathered(|| scatter_pages(addresses, n, pages));
+        return leonida_gpu::title_memory_scatter_freed_gathered(|| scatter_pages(addresses, n, pages));
     }
     scatter_pages(addresses, n, pages)
 }

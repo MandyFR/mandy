@@ -1348,7 +1348,7 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
-        crate::watch::lock_waits(frames as f64)
+        crate::watch::lock_waits(frames)
     );
     if let Some(line) = crate::host::fronts_line() {
         tracing::info!("{line}");
