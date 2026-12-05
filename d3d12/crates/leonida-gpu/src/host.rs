@@ -1777,6 +1777,9 @@ fn create() -> windows::core::Result<Host> {
         // First seen as a frame-time experiment: while those threads ran, the same shot took 1,000-1,200 ms a
         // frame, and 830-950 ms from the moment they stopped (run 54, 08:32:01 to 08:32:06).
         let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|desc| desc.VendorId);
+        // What [`host_card_vendor`] answers from now on: the card the device is really on, which is not the
+        // chosen one when that refused the device and Windows' default card took it.
+        let _ = DEVICE_VENDOR.set(vendor);
         let work = background_work(std::env::var_os("LEONIDA_D3D12_BACKGROUND").as_deref(), vendor, developer_mode);
         apply_background_processing(work, || {
             device.cast::<ID3D12Device6>()?.SetBackgroundProcessingMode(
@@ -1888,11 +1891,24 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
 /// The vendor (`VendorId`) of the card the host device is made on, as
 /// `Host::new` chooses it (the software adapter when diagnostics ask for it,
 /// the card `LEONIDA_ADAPTER` names, else the high-performance card),
-/// asked before any device is made and without a log line. `None`: not known.
+/// and, once the device is made, the card it is really on. Without a log line. `None`: not known.
 pub(crate) fn host_card_vendor() -> Option<u32> {
     if cfg!(feature = "diagnostics") && crate::switch::on("LEONIDA_D3D12_WARP") {
         return None;
     }
+    vendor_in_effect(DEVICE_VENDOR.get().copied(), predicted_card_vendor)
+}
+
+/// The vendor of the card the host device was made on, once it is made.
+static DEVICE_VENDOR: OnceLock<Option<u32>> = OnceLock::new();
+
+/// The vendor of the card the device is on if it is made, else the one it will be asked of.
+fn vendor_in_effect(made: Option<Option<u32>>, predicted: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    made.unwrap_or_else(predicted)
+}
+
+/// The vendor of the card `Host::new` will try first, before any device is made.
+fn predicted_card_vendor() -> Option<u32> {
     if let Some(adapter) = chosen_adapter_logged(false) {
         // SAFETY: a plain query.
         return unsafe { adapter.GetDesc1() }.ok().map(|d| d.VendorId);
@@ -4891,6 +4907,20 @@ mod relay_tests {
         assert_eq!(super::planes_format(false, true, false), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(super::planes_format(true, false, false), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(super::planes_format(true, true, true), DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    /// The vendor asked after the device is made is that of the card it is on,
+    /// even when the card chosen first (another vendor) refused it.
+    #[test]
+    fn the_vendor_is_that_of_the_card_the_device_is_on() {
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        // Before the device: the prediction (the chosen card).
+        assert_eq!(super::vendor_in_effect(None, || Some(NVIDIA)), Some(NVIDIA));
+        // After a fallback to the default card: the card really used, and no prediction asked.
+        assert_eq!(super::vendor_in_effect(Some(Some(AMD)), || panic!("not asked")), Some(AMD));
+        // A device whose card is not known stays unknown.
+        assert_eq!(super::vendor_in_effect(Some(None), || Some(NVIDIA)), None);
     }
 
     /// A card that refuses the device is replaced by the default card; one that
