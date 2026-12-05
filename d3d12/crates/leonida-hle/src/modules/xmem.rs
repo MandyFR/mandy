@@ -2053,9 +2053,25 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // Ported from Darner (GPL-3.0), PR #411, merge commit 31dd9176fe.
+    // The address and the page count are the title's own, and adding them is
+    // not something it keeps inside the address space: a range at the top of
+    // it wraps, and the views starting inside the range would then be
+    // searched backwards ([`unmap`]), which `BTreeMap` panics on. A range
+    // that ends outside the address space is refused the way an unknown page
+    // is below, before anything is touched. The page count times the page is
+    // bounded with it: the product can wrap first.
+    let Some(len) = n.checked_mul(PAGE).filter(|&len| base.checked_add(len).is_some()) else {
+        tracing::warn!(
+            n,
+            address = format_args!("{base:#x}"),
+            "XMemMapPhysicalPages: range past the top of the address space, nothing changed"
+        );
+        return std::ptr::null_mut();
+    };
     // In the private graphics heap ([`private_heap`]): its memory stays, the
     // physical pages the title gives for it stay unused.
-    if in_private_heap(base, n * PAGE) {
+    if in_private_heap(base, len) {
         return address;
     }
     // Read before any lock is taken: a fault in title memory may wait for
@@ -2094,13 +2110,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     if class == RemapClass::Identical && remap_skip_same() {
         // Nothing to unmap or map: the same pages show at the same addresses, always read-write. What
         // the unmapping and the mapping would have told is told ([`told_for_same`]).
-        told_for_same(&physical, base, n * PAGE, tell_gpu);
+        told_for_same(&physical, base, len, tell_gpu);
         if let Some(tally) = &mut tally {
             tally.skipped = true;
         }
         return address;
     }
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, len);
     let Some(pages) = pages else {
         return address;
     };
@@ -3035,7 +3051,14 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let end = base + len;
+    // Ported from Darner (GPL-3.0), PR #411 (31dd9176fe): the range must end
+    // inside the address space, or the views starting inside the wrapped
+    // range would be searched backwards, which `BTreeMap` panics on.
+    // `XMemMapPhysicalPages` refuses such a call before it gets here; this
+    // keeps every other caller from killing the process.
+    let Some(end) = base.checked_add(len) else {
+        return;
+    };
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let first = physical
@@ -4143,6 +4166,22 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// Ported from Darner (GPL-3.0), PR #411: a range past the top of the
+    /// address space is refused (null), not added: the sum wraps and the
+    /// views searched inside it would run backwards, which panics.
+    #[test]
+    fn a_mapping_past_the_top_of_the_address_space_is_refused() {
+        let pages = allocate(2);
+        let top = (usize::MAX & !(PAGE - 1)) as *mut c_void;
+        assert!(XMemMapPhysicalPages(top, 1, pages.as_ptr()).is_null());
+        // The byte count itself wraps: `n * PAGE`.
+        assert!(XMemMapPhysicalPages(PAGE as *mut c_void, usize::MAX / PAGE + 1, std::ptr::null()).is_null());
+        let mut physical = physical();
+        unmap(&mut physical, usize::MAX - 5, 100);
+        drop(physical);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     #[test]
