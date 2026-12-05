@@ -15,6 +15,20 @@ sys.path.insert(0, str(RUNNER.parent))
 import run_standalone_tests as runner  # noqa: E402
 
 
+_SAVED_OLD_PYTHON = os.environ.get("LEONIDA_ALLOW_OLD_PYTHON")
+
+
+def setUpModule():
+    os.environ["LEONIDA_ALLOW_OLD_PYTHON"] = "1"
+
+
+def tearDownModule():
+    if _SAVED_OLD_PYTHON is None:
+        os.environ.pop("LEONIDA_ALLOW_OLD_PYTHON", None)
+    else:
+        os.environ["LEONIDA_ALLOW_OLD_PYTHON"] = _SAVED_OLD_PYTHON
+
+
 class StandaloneRunnerTest(unittest.TestCase):
     def run_cli(self, cwd, paths, jobs, timeout=None):
         command = [sys.executable, "-I", str(RUNNER), "-j", str(jobs)]
@@ -139,6 +153,15 @@ class StandaloneRunnerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("test_slow.py timed out after 1 s", result.stdout)
         self.assertIn("1 files, 1 files failed", result.stdout)
+
+    @unittest.skipUnless(sys.version_info < (3, 12), "needs an unsupported Python")
+    def test_unsupported_python_is_refused(self):
+        env = dict(os.environ)
+        env.pop("LEONIDA_ALLOW_OLD_PYTHON", None)
+        result = subprocess.run([sys.executable, "-I", str(RUNNER)], input="", text=True,
+                                capture_output=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("Python 3.12 or newer is required", result.stderr)
 
     def test_launch_failure_does_not_hide_other_tests(self):
         with mock.patch.object(runner.subprocess, "run", side_effect=OSError("unavailable")):
