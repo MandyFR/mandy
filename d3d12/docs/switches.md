@@ -103,6 +103,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_WARM_ROUNDS` | see the code |  |  |  | `leonida/warm.rs` | Most passes `LEONIDA_WARM_ROUNDS` may ask for. |
 | `LEONIDA_WARM_SECONDS` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_WARM_SECONDS=&lt;n&gt;`: stop taking new shaders after n seconds (what is done stays in the cache; the next warm-up goes on from there). |
 | `LEONIDA_WARM_START_RETRY` | see the code |  |  |  | `leonida/warm.rs` | `LEONIDA_WARM_START_RETRY=1` (off by default): a process that ends before it began a pipeline (no `at N` line) is not blamed on the first pipeline left: that one is not put in `warm-bad.txt` for good, and the process is... |
+| `LEONIDA_WARM_TWINS` | see the code |  |  |  | `leonida/warm.rs` | `LEONIDA_WARM_TWINS=1` (off by default): of the pipelines to make that have the same name (the same translated code, root signature and state, [`known::names`]), only the first is made: the driver keeps a pipeline by wha... |
 | `LEONIDA_WATCH` | see the code |  |  |  | `leonida/run.rs` | `LEONIDA_WATCH=&lt;rva&gt;,...` (hex) logs the u32 at each title+rva whenever it changes, polled every 5 ms (an engine's state, say). |
 | `LEONIDA_WINDOWS_BUILD` | see the code |  |  |  | `leonida/agility.rs` | `LEONIDA_WINDOWS_BUILD` stands in for it (to try Windows 10's path). |
 

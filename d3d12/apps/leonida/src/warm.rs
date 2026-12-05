@@ -229,6 +229,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         let unnamed = named.iter().filter(|n| n.is_none()).count();
         names = asked.iter().copied().zip(named).filter_map(|(n, name)| Some((n, name?))).collect();
         (all, reused) = by_name(&all, &names, &content_done);
+        if twins_on() {
+            let (kept, twins) = without_twins(&all, &names);
+            if twins > 0 {
+                say!("{twins} pipelines have the name of one made in this pass (LEONIDA_WARM_TWINS): made once");
+            }
+            all = kept;
+        }
         let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?;
         for n in &reused {
             writeln!(out, "{mark} {}", keys[*n])?;
@@ -437,6 +444,30 @@ fn by_name(
     done: &HashSet<&str>,
 ) -> (Vec<usize>, Vec<usize>) {
     all.iter().copied().partition(|n| !names.get(n).is_some_and(|name| done.contains(name.as_str())))
+}
+
+/// `LEONIDA_WARM_TWINS=1` (off by default): of the pipelines to make that have the same name (the
+/// same translated code, root signature and state, [`known::names`]), only the first is made: the
+/// driver keeps a pipeline by what is in it, so the others would be found in its cache. Only with
+/// the marks by content (`LEONIDA_WARM_BY_CONTENT`, which names them). A twin is not marked done by
+/// itself; it is told apart again at the next precompile and found made by its name then.
+///
+/// Ported from Darner (commit 75441c1, apps/darner/src/warm.rs `to_make`, `twins`), GPL-3.0.
+fn twins_on() -> bool {
+    std::env::var_os("LEONIDA_WARM_TWINS").is_some_and(|v| v == "1")
+}
+
+/// `all` without the pipelines whose name (`names`) an earlier one of `all` has, and how many were
+/// left out. One with no name is kept.
+fn without_twins(all: &[usize], names: &std::collections::HashMap<usize, String>) -> (Vec<usize>, usize) {
+    let mut seen = HashSet::new();
+    let kept: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|n| names.get(n).is_none_or(|name| seen.insert(name.as_str())))
+        .collect();
+    let twins = all.len() - kept.len();
+    (kept, twins)
 }
 
 /// Leonida: the keys `library-done.txt` notes in the pipeline library for this translation; none
@@ -1014,6 +1045,17 @@ not a key
         assert!(bad_keys("# {a}
 abc fp=00000000000000aa
 ", fp).is_empty());
+    }
+
+    #[test]
+    fn pipelines_of_one_name_are_made_once() {
+        let names: std::collections::HashMap<usize, String> =
+            [(1, "a"), (2, "b"), (3, "a"), (5, "b"), (6, "c")].into_iter().map(|(n, s)| (n, s.to_owned())).collect();
+        // 4 has no name: kept, as by_name keeps it.
+        let (kept, twins) = without_twins(&[1, 2, 3, 4, 5, 6], &names);
+        assert_eq!(kept, [1, 2, 4, 6]);
+        assert_eq!(twins, 2);
+        assert_eq!(without_twins(&[], &names), (Vec::new(), 0));
     }
 
     #[test]
