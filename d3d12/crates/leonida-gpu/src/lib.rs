@@ -179,6 +179,13 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// `hook` is told each change of a switch that [`switched`] can name, after it changed, with its
+/// new value: for what another crate keeps by such a switch that a look at each use cannot follow.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn ab_on_change(hook: fn(&str, bool)) {
+    ab::on_change(hook);
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {

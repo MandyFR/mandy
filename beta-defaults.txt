@@ -26,3 +26,9 @@ LEONIDA_ALLOCATOR_TRIM=1
 # LEONIDA_TEXTURE_STAGE_MS=250 and LEONIDA_TEXTURE_FRAME_MS=0 put it back.
 LEONIDA_TEXTURE_STAGE_MS=24
 LEONIDA_TEXTURE_FRAME_MS=8
+
+# Title thread affinity (2026-12-05, after Darner's `free` mode; patch by enlighted-agent): the title's requests to pin
+# its threads to processors of group 0 are not passed on, so each thread keeps every processor of the process. A/B
+# within one run: RTX 3090 +0.53 frames/s and p99 -4.5 ms (4 runs); RTX 4060 + Ryzen 5 3600 and Core Ultra 7 155H
+# neutral, no hang. LEONIDA_TITLE_AFFINITY_FREE=0 turns it off.
+LEONIDA_TITLE_AFFINITY_FREE=1
