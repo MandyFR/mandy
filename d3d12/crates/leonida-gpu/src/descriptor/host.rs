@@ -4125,6 +4125,11 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        // The staging cache is shared across destination heaps, so the
+        // process-wide setting decides whether it makes raw twins: with
+        // `LEONIDA_RAW_VIEWS=0` it makes none. After TrustNo1/Darner
+        // `85176de559` (#231, GPL-3.0-or-later).
+        let stage_raw_twins = raw_twins();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -4150,8 +4155,9 @@ impl HostHeap {
             if let Some((at, view)) = stale_at {
                 // (Copies still noted under `batch_descriptors()` read `views.slot(at)` before it is overwritten.)
                 flush_listed();
-                let (s0, s1) = (views.slot(at), views.slot(at + 1));
-                let (kept, cast_serial) = make_twinned_info(&view, s0, Some(s1));
+                let s0 = views.slot(at);
+                let s1 = stage_raw_twins.then(|| views.slot(at + 1));
+                let (kept, cast_serial) = make_twinned_info(&view, s0, s1);
                 let bias = take_twin_bias();
                 let Some(kept) = kept else {
                     null_for(&view, s0);
@@ -4187,8 +4193,9 @@ impl HostHeap {
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || (crate::hwrt::active() && tlas_view_va(&view).is_some()) {
                     return None;
                 }
-                let twin = twinned(&view);
-                let (kept, cast_serial) = make_twinned_info(&view, views.slot(at), Some(views.slot(at + 1)));
+                let twin_slot = stage_raw_twins.then(|| views.slot(at + 1));
+                let twin = twin_slot.is_some() && twinned(&view);
+                let (kept, cast_serial) = make_twinned_info(&view, views.slot(at), twin_slot);
                 // (The twin's bias goes with the record's copies.)
                 let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
                 let kept = kept?;
