@@ -33,6 +33,8 @@ use std::time::Duration;
 /// The layout of an entry and what a key means. Raise it when either, or a stage before the decoder
 /// (the zlib inflate), changes.
 const FORMAT: u32 = 1;
+/// The file a run writes in its folder when it opens it.
+const USED: &str = ".used";
 const MAGIC: [u8; 4] = *b"LBPC";
 /// Magic, format, decoded length, short hash.
 const HEADER: usize = 4 + 4 + 8 + 8;
@@ -44,6 +46,13 @@ const MIN_ENTRY: usize = 16 << 10;
 /// Write errors in a row, other than a full disk, after which writing stops.
 const MAX_ERRORS: u32 = 8;
 const REPORT_EVERY: Duration = Duration::from_secs(10);
+/// A folder of another decoder, not used for this long, is deleted. Two builds that share a data folder
+/// (a release and a beta) keep each other's entries until one of them is left alone this long.
+const STALE_AFTER: Duration = Duration::from_secs(14 * 24 * 3600);
+/// A temporary file older than this belongs to a run that died; younger ones may be another process's.
+const TEMP_STALE: Duration = Duration::from_secs(3600);
+/// Entries used since the writer last looked, whose files' dates it brings up to date.
+const MAX_TOUCHES: usize = 4096;
 
 type Key = [u8; 16];
 
@@ -168,6 +177,8 @@ impl Index {
 struct Queue {
     items: VecDeque<(Key, Vec<u8>)>,
     keys: HashSet<Key>,
+    /// Entries served: the writer brings their files' dates up to date, so that the ones in use stay.
+    touches: Vec<Key>,
     bytes: u64,
     /// The writer is writing an item.
     busy: bool,
@@ -179,6 +190,8 @@ type Writer = Box<dyn Fn(&Path, &[u8]) -> std::io::Result<()> + Send + Sync>;
 pub(crate) struct Cache {
     dir: PathBuf,
     cap: u64,
+    stale_after: Duration,
+    min_entry: std::sync::atomic::AtomicUsize,
     ready: AtomicBool,
     /// Cleared when the disk is full or writes keep failing.
     writing: AtomicBool,
@@ -206,13 +219,15 @@ impl Cache {
     /// Opens the cache of the decoder `version` under `dir`. The folder is read (and the folders of other
     /// decoders deleted) on a thread of its own; until then nothing is served or stored.
     pub(crate) fn open(dir: &Path, cap: u64, version: Key) -> Arc<Cache> {
-        Cache::open_with(dir, cap, version, Box::new(write_atomically))
+        Cache::open_with(dir, cap, version, STALE_AFTER, Box::new(write_atomically))
     }
 
-    fn open_with(dir: &Path, cap: u64, version: Key, write_file: Writer) -> Arc<Cache> {
+    fn open_with(dir: &Path, cap: u64, version: Key, stale_after: Duration, write_file: Writer) -> Arc<Cache> {
         let cache = Arc::new(Cache {
             dir: dir.join(format!("v{}", hex(&version[..8]))),
             cap,
+            stale_after,
+            min_entry: std::sync::atomic::AtomicUsize::new(MIN_ENTRY),
             ready: AtomicBool::new(false),
             writing: AtomicBool::new(true),
             index: Mutex::new(Index::default()),
@@ -242,7 +257,8 @@ impl Cache {
         cache
     }
 
-    /// Deletes the folders of other decoders, then reads the entries of ours.
+    /// Deletes the folders of other decoders that nobody has used for a long time, then reads the entries
+    /// of ours.
     fn scan(&self, root: &Path) {
         let ours = self.dir.file_name().map(|n| n.to_os_string());
         if let Ok(read) = std::fs::read_dir(root) {
@@ -250,8 +266,8 @@ impl Cache {
                 let name = entry.file_name();
                 let text = name.to_string_lossy();
                 let is_version = text.len() == 17 && text.starts_with('v') && text[1..].bytes().all(|b| b.is_ascii_hexdigit());
-                if is_version && Some(&name) != ours.as_ref() && entry.path().is_dir() {
-                    tracing::info!(dir = %text, "bcpack cache: another decoder's entries deleted");
+                if is_version && Some(&name) != ours.as_ref() && entry.path().is_dir() && self.stale(&entry.path()) {
+                    tracing::info!(dir = %text, "bcpack cache: an unused decoder's entries deleted");
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
             }
@@ -261,13 +277,18 @@ impl Cache {
             self.writing.store(false, Relaxed);
             return;
         }
+        // Says that this folder is in use (its own date, the entries' dates are brought up to date apart).
+        let _ = std::fs::File::create(self.dir.join(USED));
         let mut found = Vec::new();
         if let Ok(read) = std::fs::read_dir(&self.dir) {
             for entry in read.flatten() {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.ends_with(".tmp") {
-                    let _ = std::fs::remove_file(&path);
+                    // Another process may be writing it.
+                    if age(&path).is_some_and(|a| a >= TEMP_STALE) {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     continue;
                 }
                 let Some(key) = name.strip_suffix(".bin").and_then(parse_key) else { continue };
@@ -292,6 +313,18 @@ impl Cache {
         self.ready.store(true, Relaxed);
     }
 
+    /// Whether nobody has used a decoder's folder for [`STALE_AFTER`]: by the later of its own date and
+    /// that of the file its users write when they open it.
+    fn stale(&self, dir: &Path) -> bool {
+        let used = age(&dir.join(USED));
+        let own = age(dir);
+        match (used, own) {
+            (Some(a), Some(b)) => a.min(b) >= self.stale_after,
+            (Some(a), None) | (None, Some(a)) => a >= self.stale_after,
+            (None, None) => false,
+        }
+    }
+
     fn path(&self, key: &Key) -> PathBuf {
         self.dir.join(format!("{}.bin", hex(key)))
     }
@@ -306,8 +339,11 @@ impl Cache {
         }
     }
 
-    /// Fills `out` with the entry of `key` if there is one that checks out. A corrupt entry is deleted.
-    pub(crate) fn get(&self, key: &Key, out: &mut [u8]) -> bool {
+    /// Reads the entry of `key`, of `len` bytes, into `scratch` if there is one that checks out. It is
+    /// read and checked in `scratch` (the caller's own memory), not in the title's destination: that
+    /// can be write-combined, slow to read back, and must never hold an entry that fails. A corrupt
+    /// entry is deleted.
+    pub(crate) fn get_into(&self, key: &Key, scratch: &mut Vec<u8>, len: usize) -> bool {
         if !self.ready.load(Relaxed) {
             self.unready.fetch_add(1, Relaxed);
             return false;
@@ -316,10 +352,18 @@ impl Cache {
             self.misses.fetch_add(1, Relaxed);
             return false;
         }
-        match self.read(key, out) {
+        scratch.clear();
+        scratch.resize(len, 0);
+        match self.read(key, scratch) {
             Ok(()) => {
                 self.hits.fetch_add(1, Relaxed);
-                self.read_bytes.fetch_add(out.len() as u64, Relaxed);
+                self.read_bytes.fetch_add(len as u64, Relaxed);
+                let mut queue = lock(&self.queue);
+                if queue.touches.len() < MAX_TOUCHES {
+                    queue.touches.push(*key);
+                    drop(queue);
+                    self.wake.notify_one();
+                }
                 true
             }
             Err(error) => {
@@ -331,6 +375,45 @@ impl Cache {
                 false
             }
         }
+    }
+
+    /// Whether a result of `len` bytes is worth a lookup and a file.
+    pub(crate) fn worth(&self, len: usize) -> bool {
+        len >= self.min_entry.load(Relaxed)
+    }
+
+    /// For tests: every size is worth it.
+    #[cfg(test)]
+    pub(crate) fn allow_small(&self) {
+        self.min_entry.store(0, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits.load(Relaxed)
+    }
+
+    /// For tests: flips a byte of the data of every stored entry.
+    #[cfg(test)]
+    pub(crate) fn damage_all(&self) {
+        for entry in std::fs::read_dir(&self.dir).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".bin") {
+                let mut file = std::fs::read(entry.path()).unwrap();
+                *file.last_mut().unwrap() ^= 0x55;
+                std::fs::write(entry.path(), file).unwrap();
+            }
+        }
+    }
+
+    /// For tests: the entry into `out`.
+    #[cfg(test)]
+    fn get(&self, key: &Key, out: &mut [u8]) -> bool {
+        let mut scratch = Vec::new();
+        let hit = self.get_into(key, &mut scratch, out.len());
+        if hit {
+            out.copy_from_slice(&scratch);
+        }
+        hit
     }
 
     fn read(&self, key: &Key, out: &mut [u8]) -> std::io::Result<()> {
@@ -352,10 +435,10 @@ impl Cache {
         Ok(())
     }
 
-    /// Queues `bytes` (copied) as the entry of `key`, unless it is stored or queued already, the cache
-    /// has stopped writing, or the queue is full.
-    pub(crate) fn put(&self, key: &Key, bytes: &[u8]) {
-        if bytes.len() < MIN_ENTRY || bytes.len() as u64 > self.cap || !self.ready.load(Relaxed) || !self.writing.load(Relaxed) {
+    /// Queues `bytes` (taken, not copied) as the entry of `key`, unless it is stored or queued already,
+    /// the cache has stopped writing, or the queue is full.
+    pub(crate) fn put(&self, key: &Key, bytes: Vec<u8>) {
+        if !self.worth(bytes.len()) || bytes.len() as u64 > self.cap || !self.ready.load(Relaxed) || !self.writing.load(Relaxed) {
             return;
         }
         if lock(&self.index).entries.contains_key(key) {
@@ -371,7 +454,7 @@ impl Cache {
         }
         queue.bytes += bytes.len() as u64;
         queue.keys.insert(*key);
-        queue.items.push_back((*key, bytes.to_vec()));
+        queue.items.push_back((*key, bytes));
         drop(queue);
         self.wake.notify_one();
     }
@@ -381,18 +464,26 @@ impl Cache {
         let mut reported = (Report::default(), None);
         let mut errors_in_a_row = 0;
         loop {
-            let item = {
+            let (item, touches) = {
                 let mut queue = lock(&self.queue);
                 queue.busy = false;
-                if queue.items.is_empty() {
+                if queue.items.is_empty() && queue.touches.is_empty() {
                     self.idle.notify_all();
                     let (guard, _) = self.wake.wait_timeout(queue, REPORT_EVERY).unwrap_or_else(|e| e.into_inner());
                     queue = guard;
                 }
+                let touches = std::mem::take(&mut queue.touches);
                 let item = queue.items.pop_front();
                 queue.busy = item.is_some();
-                item
+                (item, touches)
             };
+            for key in &touches {
+                // The date of use, which the next run orders the entries by.
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(self.path(key))
+                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            }
             let Some((key, bytes)) = item else {
                 self.report(&mut reported);
                 continue;
@@ -440,12 +531,12 @@ impl Cache {
 
     /// Waits until the folder is read and the queue written. For tests.
     #[cfg(test)]
-    fn settle(&self) {
+    pub(crate) fn settle(&self) {
         while !self.ready.load(Relaxed) {
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut queue = lock(&self.queue);
-        while !queue.items.is_empty() || queue.busy {
+        while !queue.items.is_empty() || !queue.touches.is_empty() || queue.busy {
             queue = self.idle.wait_timeout(queue, Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
@@ -490,6 +581,11 @@ struct Report {
     written: u64,
 }
 
+/// How long ago a file or folder was modified.
+fn age(path: &Path) -> Option<Duration> {
+    std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
+}
+
 fn data_hash(bytes: &[u8]) -> [u8; 8] {
     short(blake3::hash(bytes))
 }
@@ -512,7 +608,9 @@ fn is_disk_full(error: &std::io::Error) -> bool {
 
 /// Writes `bytes` to `path` through a temporary name next to it, then renames it into place.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = path.with_extension("tmp");
+    // Named for this process and this write, so that two processes on one folder never share one.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Relaxed)));
     let result = (|| {
         let mut file = std::fs::File::create(&temp)?;
         file.write_all(bytes)?;
@@ -572,7 +670,7 @@ mod tests {
             cache.settle();
             let mut out = vec![0; data.len()];
             assert!(!cache.get(&key_of(1), &mut out));
-            cache.put(&key_of(1), &data);
+            cache.put(&key_of(1), data.clone());
             cache.settle();
             assert!(cache.get(&key_of(1), &mut out));
             assert_eq!(out, data);
@@ -595,7 +693,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path(), 1 << 30, V);
         cache.settle();
-        cache.put(&key_of(1), &bytes(1, MIN_ENTRY - 1));
+        cache.put(&key_of(1), bytes(1, MIN_ENTRY - 1));
         cache.settle();
         assert_eq!(lock(&cache.index).entries.len(), 0);
     }
@@ -611,7 +709,7 @@ mod tests {
         let cache = Cache::open(dir.path(), 1 << 30, V);
         cache.settle();
         for n in 1..=4 {
-            cache.put(&key_of(n), &data);
+            cache.put(&key_of(n), data.clone());
         }
         cache.settle();
         // 1: a flipped byte of data; 2: cut short; 3: a bad header; 4: untouched.
@@ -639,21 +737,6 @@ mod tests {
     }
 
     #[test]
-    fn a_temporary_file_left_by_a_killed_run_is_removed_and_never_served() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::open(dir.path(), 1 << 30, V);
-        cache.settle();
-        let folder = cache.dir.clone();
-        drop(cache);
-        let stray = folder.join(format!("{}.tmp", hex(&key_of(9))));
-        std::fs::write(&stray, bytes(1, 1000)).unwrap();
-        let cache = Cache::open(dir.path(), 1 << 30, V);
-        cache.settle();
-        assert!(!stray.exists());
-        assert_eq!(lock(&cache.index).entries.len(), 0);
-    }
-
-    #[test]
     fn the_oldest_entries_go_when_the_folder_is_over_its_size() {
         let dir = tempfile::tempdir().unwrap();
         let data = bytes(3, 100_000);
@@ -661,13 +744,13 @@ mod tests {
         let cache = Cache::open(dir.path(), one * 3, V);
         cache.settle();
         for n in 1..=3 {
-            cache.put(&key_of(n), &data);
+            cache.put(&key_of(n), data.clone());
             cache.settle();
         }
         // 1 is used again: 2 is now the oldest.
         let mut out = vec![0; data.len()];
         assert!(cache.get(&key_of(1), &mut out));
-        cache.put(&key_of(4), &data);
+        cache.put(&key_of(4), data.clone());
         cache.settle();
         assert!(!entry_path(&cache, &key_of(2)).exists());
         for n in [1, 3, 4] {
@@ -683,22 +766,112 @@ mod tests {
         assert!(lock(&cache.index).total <= one);
     }
 
+    /// Opens a decoder's folder with a file or two, as an earlier run would have left it.
+    fn left_by(root: &Path, version: Key, data: &[u8]) -> PathBuf {
+        let old = Cache::open(root, 1 << 30, version);
+        old.settle();
+        old.put(&key_of(1), data.to_vec());
+        old.settle();
+        old.dir.clone()
+    }
+
     #[test]
-    fn another_decoder_ignores_and_deletes_the_old_entries() {
+    fn another_decoder_ignores_the_old_entries_and_keeps_them_while_they_are_in_use() {
         let dir = tempfile::tempdir().unwrap();
         let data = bytes(4, 50_000);
-        let old = Cache::open(dir.path(), 1 << 30, [1; 16]);
-        old.settle();
-        old.put(&key_of(1), &data);
-        old.settle();
-        let old_dir = old.dir.clone();
-        assert!(old_dir.exists());
-        drop(old);
+        let old_dir = left_by(dir.path(), [1; 16], &data);
         let new = Cache::open(dir.path(), 1 << 30, [2; 16]);
         new.settle();
         let mut out = vec![0; data.len()];
         assert!(!new.get(&key_of(1), &mut out));
+        // A release and a beta on one data folder do not empty each other.
+        assert!(old_dir.exists());
+        assert!(old_dir.join(USED).exists());
+    }
+
+    #[test]
+    fn a_decoder_folder_nobody_has_used_for_long_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = bytes(4, 50_000);
+        let old_dir = left_by(dir.path(), [1; 16], &data);
+        let new = Cache::open_with(dir.path(), 1 << 30, [2; 16], Duration::ZERO, Box::new(write_atomically));
+        new.settle();
         assert!(!old_dir.exists());
+        assert!(new.dir.exists());
+    }
+
+    #[test]
+    fn a_young_temporary_file_is_left_to_its_writer_and_an_old_one_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 1 << 30, V);
+        cache.settle();
+        let folder = cache.dir.clone();
+        drop(cache);
+        let young = folder.join(format!("{}.1.2.tmp", hex(&key_of(8))));
+        let old = folder.join(format!("{}.3.4.tmp", hex(&key_of(9))));
+        std::fs::write(&young, bytes(1, 1000)).unwrap();
+        std::fs::write(&old, bytes(1, 1000)).unwrap();
+        let long_ago = std::time::SystemTime::now() - TEMP_STALE - Duration::from_secs(60);
+        std::fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(long_ago).unwrap();
+        let cache = Cache::open(dir.path(), 1 << 30, V);
+        cache.settle();
+        assert!(young.exists());
+        assert!(!old.exists());
+        assert_eq!(lock(&cache.index).entries.len(), 0);
+    }
+
+    #[test]
+    fn two_processes_on_one_folder_do_not_break_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = bytes(8, 30_000);
+        let (a, b) = (Cache::open(dir.path(), 1 << 30, V), Cache::open(dir.path(), 1 << 30, V));
+        a.settle();
+        b.settle();
+        for n in 1..=20 {
+            a.put(&key_of(n), data.clone());
+            b.put(&key_of(n), data.clone());
+        }
+        a.settle();
+        b.settle();
+        let c = Cache::open(dir.path(), 1 << 30, V);
+        c.settle();
+        let mut out = vec![0; data.len()];
+        for n in 1..=20 {
+            assert!(c.get(&key_of(n), &mut out), "entry {n}");
+            assert_eq!(out, data);
+        }
+        let temps = std::fs::read_dir(&c.dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(temps, 0);
+        assert_eq!(a.write_errors.load(Relaxed) + b.write_errors.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_hit_brings_the_files_date_up_so_that_the_next_run_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = bytes(9, 30_000);
+        let one = (HEADER + data.len()) as u64;
+        let cache = Cache::open(dir.path(), 1 << 30, V);
+        cache.settle();
+        for n in 1..=2 {
+            cache.put(&key_of(n), data.clone());
+            cache.settle();
+        }
+        // Both look a week old; entry 1 is then used.
+        let week_ago = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+        for n in 1..=2 {
+            let f = std::fs::OpenOptions::new().write(true).open(cache.path(&key_of(n))).unwrap();
+            f.set_modified(week_ago + Duration::from_secs(n.into())).unwrap();
+        }
+        let mut out = vec![0; data.len()];
+        assert!(cache.get(&key_of(1), &mut out));
+        cache.settle();
+        assert!(age(&cache.path(&key_of(1))).unwrap() < Duration::from_secs(3600));
+        drop(cache);
+        // The next run has room for one: entry 2, the one not used, goes.
+        let cache = Cache::open(dir.path(), one, V);
+        cache.settle();
+        assert!(cache.path(&key_of(1)).exists());
+        assert!(!cache.path(&key_of(2)).exists());
     }
 
     #[test]
@@ -711,6 +884,7 @@ mod tests {
             dir.path(),
             1 << 30,
             V,
+            STALE_AFTER,
             Box::new(move |path, bytes| {
                 // The first entry fits; then the disk is full.
                 if counted.fetch_add(1, Relaxed) == 0 {
@@ -722,7 +896,7 @@ mod tests {
         );
         cache.settle();
         for n in 1..=5 {
-            cache.put(&key_of(n), &data);
+            cache.put(&key_of(n), data.clone());
             cache.settle();
         }
         assert!(!cache.writing.load(Relaxed));
@@ -742,12 +916,13 @@ mod tests {
             dir.path(),
             1 << 30,
             V,
+            STALE_AFTER,
             Box::new(|_, _| Err(std::io::Error::from_raw_os_error(5))),
         );
         cache.settle();
         for n in 0..u8::try_from(MAX_ERRORS).unwrap() {
             assert!(cache.writing.load(Relaxed));
-            cache.put(&key_of(n), &data);
+            cache.put(&key_of(n), data.clone());
             cache.settle();
         }
         assert!(!cache.writing.load(Relaxed));
@@ -761,7 +936,7 @@ mod tests {
         cache.settle();
         // Hold the writer's side: fill the queue's count by hand.
         lock(&cache.queue).bytes = QUEUE_BYTES - 10;
-        cache.put(&key_of(1), &bytes(1, 20_000));
+        cache.put(&key_of(1), bytes(1, 20_000));
         assert_eq!(cache.not_stored.load(Relaxed), 1);
         assert!(lock(&cache.queue).items.is_empty());
         lock(&cache.queue).bytes = 0;
@@ -773,10 +948,10 @@ mod tests {
         let data = bytes(7, 20_000);
         let cache = Cache::open(dir.path(), 1 << 30, V);
         cache.settle();
-        cache.put(&key_of(1), &data);
-        cache.put(&key_of(1), &data);
+        cache.put(&key_of(1), data.clone());
+        cache.put(&key_of(1), data.clone());
         cache.settle();
-        cache.put(&key_of(1), &data);
+        cache.put(&key_of(1), data.clone());
         cache.settle();
         assert_eq!(cache.written_bytes.load(Relaxed), (HEADER + data.len()) as u64);
     }
