@@ -305,7 +305,7 @@ trait Source: Send {
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
     /// Leonida: the same, as a job that needs no access to the source, to run after its lock is let go (the
-    /// driver call of `LEONIDA_RUMBLE_THREAD`). None: the source needs itself for it, `rumble` is called.
+    /// driver call of the rumble thread). None: the source needs itself for it, `rumble` is called.
     fn rumble_job(&mut self, _slot: usize, _low: u16, _high: u16) -> Option<Box<dyn FnOnce() + Send>> {
         None
     }
@@ -669,9 +669,14 @@ impl Hub {
         hub.poll();
         if hub.rumble_deferred.load(Ordering::Relaxed) {
             let thread = std::thread::spawn(move || {
+                let mut logged = false;
                 loop {
                     std::thread::park();
-                    hub.apply_rumble();
+                    // A panic (the Sony writer) is logged once and must not end the thread.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.apply_rumble())).is_err() && !logged {
+                        logged = true;
+                        tracing::error!("rumble thread: setting the motors panicked; carrying on");
+                    }
                 }
             });
             let _ = hub.rumble_thread.set(thread.thread().clone());
