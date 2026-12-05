@@ -2033,6 +2033,10 @@ static READING: AtomicU64 = AtomicU64::new(0);
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
 
+/// Reads the host refused, since the start: a test waits for one to open the page it was refused.
+#[cfg(test)]
+static REFUSED_READS: AtomicU64 = AtomicU64::new(0);
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
@@ -2062,6 +2066,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // opening it and the kernel's write fails the read (and a busy host
         // can refuse one): opened again and tried again, since the title
         // never learns of a failed read.
+        #[cfg(test)]
+        REFUSED_READS.fetch_add(1, Ordering::SeqCst);
         tracing::warn!(
             %error,
             offset = request.offset,
@@ -2662,8 +2668,14 @@ mod tests {
             unsafe { VirtualProtect((at + 4096) as *const _, 4096, to, &mut old) }
         };
         assert_ne!(protect(PAGE_READONLY), 0);
+        // Opens the page once a read was refused (no sleep to outrun a slow machine); the 5 s
+        // is only so a read that is never refused cannot hang the test.
+        let refused = REFUSED_READS.load(Ordering::SeqCst);
         let opener = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            let waiting = std::time::Instant::now();
+            while REFUSED_READS.load(Ordering::SeqCst) == refused && waiting.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
