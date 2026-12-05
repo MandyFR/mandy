@@ -612,11 +612,5 @@
   "The file check could not run: {error}": "La vérification n'a pas pu se faire : {error}",
   "Copy the whole game again from your own Xbox, then check again.": "Copiez à nouveau tout le jeu depuis votre propre Xbox, puis vérifiez encore.",
   "{n} other files in the folder (caches, logs) are not in the list: that is fine.": "{n} autres fichiers du dossier (caches, journaux) ne sont pas dans la liste : c'est normal.",
-  "The game files are being checked: wait until the check ends, or cancel it in Tools.": "Les fichiers du jeu sont en cours de vérification : attendez la fin, ou annulez-la dans Outils.",
-  "FSR 4 (AMD)": "FSR 4 (AMD)",
-  "Automatic on supported AMD cards, not tested yet": "Automatique sur les cartes AMD compatibles, pas encore testé",
-  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. LEONIDA_UPSCALE=stretch in Advanced turns it off.": "La beta utilise d'elle-même le FSR 4 d'AMD sur les Radeon RX 6000, 7000 et 9000 et les Radeon intégrées récentes quand aucun upscaler n'a été choisi. LEONIDA_UPSCALE=stretch dans Avancé le coupe.",
-  "HDR10": "HDR10",
-  "On when Windows HDR is on, not tested yet": "Actif si le HDR de Windows est activé, pas encore testé",
-  "The beta sends HDR10 when Windows has HDR on for the screen; otherwise the picture is SDR as before. LEONIDA_HDR=0 in Advanced turns it off.": "La beta envoie du HDR10 quand le HDR de Windows est activé pour l'écran ; sinon l'image reste en SDR comme avant. LEONIDA_HDR=0 dans Avancé le coupe."
+  "The game files are being checked: wait until the check ends, or cancel it in Tools.": "Les fichiers du jeu sont en cours de vérification : attendez la fin, ou annulez-la dans Outils."
 }

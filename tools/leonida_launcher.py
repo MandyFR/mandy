@@ -8036,22 +8036,6 @@ def run_gui() -> int:
         def d3d12_label(self, value):
             return next((c["label"] for c in self.d3d12_choices if c["value"] == value), value)
 
-        def build_beta_auto_rows(self, card):
-            """Beta branch only (BETA.md, #3404/#3465/#3462): what the beta turns on by itself, shown as it is, with
-            no choice to make, and said to be untested: AMD's FSR 4 on the AMD cards it is made for, and HDR10 output
-            where Windows has HDR on for the display (play-nvidia.ps1 and beta-defaults.txt decide)."""
-            for label, value, tip in (
-                (t("FSR 4 (AMD)"), t("Automatic on supported AMD cards, not tested yet"),
-                 t("The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics "
-                   "when no upscaler was chosen. LEONIDA_UPSCALE=stretch in Advanced turns it off.")),
-                (t("HDR10"), t("On when Windows HDR is on, not tested yet"),
-                 t("The beta sends HDR10 when Windows has HDR on for the screen; otherwise the picture is SDR as "
-                   "before. LEONIDA_HDR=0 in Advanced turns it off.")),
-            ):
-                def make(parent, value=value):
-                    return tk.Label(parent, text=value, bg=PANEL, fg=MUTED, font=("Segoe UI", 10))
-                self.option(card, label, None, make, tip=tip)
-
         def build_d3d12_row(self, card):
             px = self.px
             facts = self.d3d12_facts()
@@ -9021,7 +9005,6 @@ def run_gui() -> int:
             # with ray tracing is not: the script's 20 GB rule reads the largest card of the registry (card_facts).
             self.vars["adapter"].trace_add("write", lambda *_: self.apply_rules())
             self.build_d3d12_row(diag)   # the Direct3D 12 runtime of this copy (LAUNCHER-D3D12-RUNTIME)
-            self.build_beta_auto_rows(diag)   # beta only: what the beta turns on by itself (FSR 4, HDR10), untested
             self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
             self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Names what the GPU was doing when it stopped"),
                         t("When the graphics card stops the game, the log says what it was doing."))
