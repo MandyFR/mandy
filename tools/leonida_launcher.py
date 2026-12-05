@@ -820,6 +820,29 @@ def extra_variables(settings: dict, extra: dict | None = None) -> dict:
     return values
 
 
+DRED_VARIABLE = "LEONIDA_D3D12_DRED"
+
+
+def dred_is_heavy(value: str) -> bool:
+    """Whether a LEONIDA_D3D12_DRED value records the graphics card's breadcrumbs: `light`, or any other value but `0`
+    (the whole tracing with markers and texts: leonida-gpu host.rs dred_on, dred_light). That costs many frames a
+    second, so a normal PLAY keeps play-nvidia.ps1's own `faults` (the faulting address only, next to nothing).
+    `faults`, `0` and unset are not heavy."""
+    return (value or "").strip() not in ("", "0", "faults")
+
+
+def dred_next_play(settings: dict, menu: dict) -> tuple[str, str]:
+    """The LEONIDA_D3D12_DRED a normal PLAY runs with and where it comes from, in play-nvidia.ps1's order: the
+    launcher's -More over the F1 menu's file (`menu`: read_menu_settings) over the script's own `faults`. The source is
+    "setting" (Settings' Crash tracing), "advanced" (the advanced options), "menu" or "default"."""
+    own = extra_variables(settings)
+    if DRED_VARIABLE in own:
+        return own[DRED_VARIABLE], ("setting" if settings.get("dred") else "advanced")
+    if DRED_VARIABLE in menu:
+        return menu[DRED_VARIABLE], "menu"
+    return "faults", "default"
+
+
 # ---------------------------------------------------------------- the Controls page (LEONIDA_KBM_BINDS)
 
 # The runtime's own words for LEONIDA_KBM_BINDS (d3d12/crates/leonida-hle/src/modules/gameinput/kbm.rs: key_named,
@@ -6986,6 +7009,29 @@ def run_gui() -> int:
                                      lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             self.fg_memory_play.grid_remove()
             play.next_row += 1
+            # Diagnostic mode in big letters: while a diagnostic start runs, or while the next PLAY would run crash
+            # tracing beyond `faults` (dred_next_play, dred_is_heavy), which costs many frames a second. Turn it
+            # off puts the normal start back. refresh_dred shows or hides it.
+            self.dred_box = tk.Frame(play, bg=DANGER, padx=px(12), pady=px(8))
+            self.dred_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(8), 0))
+            self.dred_box.columnconfigure(0, weight=1)
+            self.dred_title = tk.Label(self.dred_box, text="", bg=DANGER, fg="#ffffff",
+                                       font=("Segoe UI", 14, "bold"), anchor="w", justify="left",
+                                       wraplength=px(380), padx=0)
+            self.dred_title.grid(row=0, column=0, columnspan=2, sticky="ew")
+            self.dred_title.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(140), e.width - 4)))
+            self.dred_detail = tk.Label(self.dred_box, text="", bg=DANGER, fg="#ffffff", font=("Segoe UI", 9),
+                                        anchor="w", justify="left", wraplength=px(380), padx=0)
+            self.dred_detail.grid(row=1, column=0, sticky="ew", pady=(px(2), 0))
+            self.dred_detail.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(140), e.width - 4)))
+            self.dred_off = tk.Label(self.dred_box, text=t("Turn it off"), bg="#ffffff", fg=DANGER,
+                                     font=("Segoe UI", 10, "bold"), padx=px(12), pady=px(4), cursor="hand2",
+                                     takefocus=1)
+            self.dred_off.grid(row=1, column=1, sticky="e", padx=(px(12), 0))
+            for key in ("<Button-1>", "<Return>", "<space>"):
+                self.dred_off.bind(key, lambda _e: self.dred_turn_off())
+            self.dred_box.grid_remove()
+            play.next_row += 1
             # What PLAY passes, so a player sees the options before starting (Settings changes them).
             self.options_var = tk.StringVar()
             options = tk.Label(play, textvariable=self.options_var, bg=PANEL, fg=MUTED, font=("Consolas", 8),
@@ -7052,6 +7098,7 @@ def run_gui() -> int:
             # does frame generation with ray tracing on Settings (apply_rules), as the menu's ray tracing and frame
             # generation do (launch_values).
             self.refresh_memory()
+            self.refresh_dred()
             self.apply_rules()
             px = self.px
             box = getattr(self, "menu_box", None)
@@ -7452,6 +7499,65 @@ def run_gui() -> int:
                 self.options_var.set(t("Options: {switches}", switches=" ".join(args) or t("the defaults")))
             except (AttributeError, tk.TclError):
                 pass
+            self.refresh_dred()
+
+        def refresh_dred(self):
+            """The Play card's diagnostic banner: shown while a diagnostic start runs, or while the next PLAY would run
+            crash tracing beyond `faults` (from Settings, the advanced options or the F1 menu), with what turns it on
+            and Turn it off; hidden for a normal start."""
+            box = getattr(self, "dred_box", None)
+            if box is None:
+                return
+            menu = self.menu_shown if getattr(self, "menu_shown", None) is not None else read_menu_settings(REPO)
+            value, source = dred_next_play(self.settings, menu)
+            where = {"setting": t("Settings, Crash tracing (DRED)"), "advanced": t("the advanced options"),
+                     "menu": t("the F1 menu, Crash breadcrumbs")}.get(source, "")
+            try:
+                if self.process is not None and getattr(self, "kind", "") == "game" and self.diagnostic:
+                    self.dred_title.configure(text=t("DIAGNOSTIC MODE: the game runs much slower"))
+                    self.dred_detail.configure(text=t(
+                        "This start writes a log and the whole crash tracing (DRED=1). The next PLAY starts normally."))
+                    self.dred_off.grid_remove()
+                elif dred_is_heavy(value):
+                    self.dred_title.configure(text=t("DIAGNOSTIC MODE ON: the game will run much slower"))
+                    self.dred_detail.configure(text=t(
+                        "Crash tracing DRED={value} is on, from {where}. Leave it on only to send a crash log: a "
+                        "normal start uses DRED=faults, which costs next to nothing.", value=value, where=where))
+                    self.dred_off.grid()
+                else:
+                    box.grid_remove()
+                    return
+                box.grid()
+            except tk.TclError:
+                pass
+
+        def dred_turn_off(self):
+            """The banner's Turn it off: the next PLAY back to the start script's `faults`. Clears Settings' Crash
+            tracing, takes LEONIDA_D3D12_DRED out of the advanced options and out of the F1 menu's file, whichever
+            set it, and saves."""
+            if self.process is not None and getattr(self, "kind", "") == "game":
+                return
+            self.settings["dred"] = False
+            if "dred" in self.vars:
+                self.vars["dred"].set(False)
+            if DRED_VARIABLE in parse_advanced(self.settings.get("advanced", ""))[0]:
+                self.settings["advanced"] = merge_advanced(self.settings.get("advanced", ""), {DRED_VARIABLE: None})
+            if "advanced" in self.vars and DRED_VARIABLE in parse_advanced(self.vars["advanced"].get())[0]:
+                self.vars["advanced"].set(merge_advanced(self.vars["advanced"].get(), {DRED_VARIABLE: None}))
+            problems = []
+            try:
+                save_settings(self.settings)
+            except OSError as exc:
+                problems.append(t("Could not save: {error}", error=exc))
+            if dred_is_heavy(read_menu_settings(REPO).get(DRED_VARIABLE, "")):
+                try:
+                    write_menu_settings({DRED_VARIABLE: None}, REPO)
+                except OSError as exc:
+                    problems.append(t("Could not save: {error}", error=exc))
+            self.render_menu_settings(force=True)
+            self.refresh_hint()
+            if problems:
+                messagebox.showwarning(t("Turn it off"), "\n".join(problems))
 
         def show_auto(self, pick):
             """The Play card's line for the Auto preset the first start applied (`pick`: auto_pick)."""
@@ -7560,7 +7666,8 @@ def run_gui() -> int:
             if self.process is not None:
                 return
             if messagebox.askokcancel(t("Run in diagnostic mode"), t(
-                    "This starts the game with a log file and crash tracing (DRED), a little slower. When the game "
+                    "This starts the game with a log file and the whole crash tracing (DRED), much slower: use it "
+                    "only to send a crash log. When the game "
                     "closes or stops, the logs folder opens: send the newest file with your report.")):
                 self.play(diagnostic=True)
 
@@ -7821,6 +7928,7 @@ def run_gui() -> int:
                     pass
                 # Nothing counts as changed now: the F1 menu's values stand again for the next PLAY (launch_values).
                 self.apply_rules()
+                self.refresh_dred()
 
         def fetch_chain(self, names, then):
             """PLAY's fetches of the files the card needs (needed_files), one after another in the Output panel, then
@@ -9120,8 +9228,9 @@ def run_gui() -> int:
             if CHANNEL == "beta":   # on the beta copy: what the beta turns on by itself (FSR 4, HDR10), untested
                 self.build_beta_auto_rows(diag)
             self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
-            self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Names what the GPU was doing when it stopped"),
-                        t("When the graphics card stops the game, the log says what it was doing."))
+            self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Much slower: only to send a crash log"),
+                        t("When the graphics card stops the game, the log says what it was doing. It costs many frames "
+                          "a second: a normal start keeps DRED=faults, which costs next to nothing."))
             self.toggle(diag, "capture", t("Capture"), t("F9 saves a frame (-Capture)"))
             line = tk.Frame(diag, bg=PANEL)
             line.grid(row=diag.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))

@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1927,6 +1928,46 @@ class AdvancedOptionTests(unittest.TestCase):
         self.assertEqual((got["language"], got["dred"], got["advanced"], got["no_frame_gen"]), ("", False, "", False))
         kept = launcher.normalise({"language": "fr", "dred": True, "advanced": "LEONIDA_A=1"})
         self.assertEqual((kept["language"], kept["dred"], kept["advanced"]), ("fr", True, "LEONIDA_A=1"))
+
+
+class DredBannerTests(unittest.TestCase):
+    """The Play card's diagnostic banner: which LEONIDA_D3D12_DRED a normal PLAY runs (dred_next_play) and whether it
+    costs frames (dred_is_heavy)."""
+
+    def test_heavy_values(self):
+        for value in ("1", "light", "yes", " light "):
+            self.assertTrue(launcher.dred_is_heavy(value), value)
+        for value in ("faults", "0", "", None, " faults "):
+            self.assertFalse(launcher.dred_is_heavy(value), value)
+
+    def test_a_normal_start_runs_faults(self):
+        self.assertEqual(launcher.dred_next_play(settings(), {}), ("faults", "default"))
+        # The start script's own value: what a normal start runs when nothing else sets it.
+        text = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn("LEONIDA_D3D12_DRED = 'faults'", text)
+
+    def test_the_launcher_wins_over_the_menu_and_the_menu_over_the_script(self):
+        menu = {"LEONIDA_D3D12_DRED": "light"}
+        self.assertEqual(launcher.dred_next_play(settings(), menu), ("light", "menu"))
+        self.assertEqual(launcher.dred_next_play(settings(), {"LEONIDA_D3D12_DRED": ""}), ("", "menu"))
+        self.assertEqual(launcher.dred_next_play(settings(dred=True), menu), ("1", "setting"))
+        self.assertEqual(launcher.dred_next_play(settings(advanced="LEONIDA_D3D12_DRED=faults"), menu),
+                         ("faults", "advanced"))
+        # Settings' Crash tracing goes over the advanced options (extra_variables).
+        self.assertEqual(launcher.dred_next_play(settings(dred=True, advanced="LEONIDA_D3D12_DRED=light"), {}),
+                         ("1", "setting"))
+
+    def test_turning_off_the_advanced_value_leaves_the_rest(self):
+        text = "LEONIDA_A=1; LEONIDA_D3D12_DRED=1; LEONIDA_B=2"
+        self.assertEqual(launcher.merge_advanced(text, {launcher.DRED_VARIABLE: None}), "LEONIDA_A=1; LEONIDA_B=2")
+
+    def test_every_menu_value_is_known(self):
+        # The F1 menu's choices for the same variable: each is either heavy (the banner shows) or off.
+        text = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "host" / "menu.rs").read_text(encoding="utf-8")
+        line = next(x for x in text.splitlines() if '"LEONIDA_D3D12_DRED"' in x)
+        values = re.findall(r'\("([^"]*)", "', line)
+        self.assertTrue(values)
+        self.assertEqual([v for v in values if not launcher.dred_is_heavy(v)], [""])
 
 
 class NewControlsTests(unittest.TestCase):
