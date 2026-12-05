@@ -137,7 +137,7 @@ const ITEMS: &[Item] = &[
     // switches while it runs either way.
     Item { var: "LEONIDA_FULLSCREEN", label: "Fullscreen (no border)", help: "Alt+Enter switches while the game runs", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
     // Leonida: HDR10 output (`super::hdr`), only on a display Windows shows in HDR; else SDR as before.
-    Item { var: "LEONIDA_HDR", label: "HDR10 (not tested yet)", help: "Turn on Windows HDR for this display first", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
+    Item { var: "LEONIDA_HDR", label: "HDR10", help: "Needs Windows HDR on; applies at the next start", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
     // The title's own pace is 60 with the loader's frame-rate patch (`leonida-loader`'s `vipatch.rs`), which is always on.
     Item { var: "LEONIDA_FPS_CAP", label: "Frame rate cap", help: "The game's own pace is 60", values: &[("", "Game"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "None")], live: true, page: Page::Display, group: "Frame rate" },
     Item { var: "LEONIDA_FPS_LINE", label: "Fps at the top (F3 pill)", help: "A small frame-rate pill in the top left corner", values: &[("1", "On"), ("0", "Off")], live: true, page: Page::StatsPanel, group: "On screen" },
