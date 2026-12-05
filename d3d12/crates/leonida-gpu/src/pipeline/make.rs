@@ -80,6 +80,11 @@ pub(crate) struct Pending {
     /// draws are waiting for it this moment ([`boost`]).
     maker: AtomicU64,
     waiters: AtomicU32,
+    /// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs (`warmed`, `RELEASED`): made ahead of any ask
+    /// and let go ([`Pending::lets_go`]); its blob is in the library, a first draw makes it again from there.
+    warmed: AtomicBool,
+    /// Made on a thread that needs the host pipeline now ([`now`]): never let go.
+    needed: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -247,6 +252,8 @@ impl Pending {
             was_sibling: AtomicBool::new(false),
             maker: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
+            warmed: AtomicBool::new(false),
+            needed: AtomicBool::new(false),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -277,6 +284,34 @@ impl Pending {
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
+    }
+
+    /// Whether a graphics pipeline just made, with its blob in the library, is let go instead of kept
+    /// ([`let_go_warmed`]): nothing has asked for it, it is not on the early list, not a sibling made ahead for
+    /// the draws about to come, and no thread waits for it. Decided under the queue's lock, where a first ask
+    /// queues it ([`start`]); when it is, the pipeline stands as not queued again, and a later ask makes it from
+    /// the library. Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:139-175 (`warmed`), GPL-3.0-or-later.
+    fn lets_go(&self) -> bool {
+        if self.used.load(Ordering::Relaxed)
+            || self.needed.load(Ordering::Relaxed)
+            || self.sibling.load(Ordering::Relaxed)
+            || self.scene_input
+            || self.waiters.load(Ordering::SeqCst) > 0
+            || super::library::listed(&self.key)
+        {
+            return false;
+        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.used.load(Ordering::Relaxed) {
+            return false;
+        }
+        // (A request queued meanwhile is kept: it is waited for.)
+        if matches!(self.queue_state.load(Ordering::Relaxed), REQUESTED | AWAITED) {
+            return false;
+        }
+        self.warmed.store(true, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        true
     }
 
     /// [`Pending::make`] by `build`. A build that panics (a shader the
@@ -310,6 +345,11 @@ impl Pending {
                 // (Dropped when this block ends: the claim goes back and the
                 // waiters wake, also if the build unwinds.)
                 let _claim = Claim { p: self, me };
+                let release = self.graphics.is_some() && !self.shaders.is_empty() && let_go_warmed();
+                if release {
+                    // (Clears what an earlier pipeline on this thread left.)
+                    let _ = super::library::take_last_kept();
+                }
                 let made = if guard::bad_key(&self.key) {
                     tracing::warn!(
                         pipeline = %self.key,
@@ -328,6 +368,14 @@ impl Pending {
                         }
                     }
                 };
+                if release && made.is_some() && super::library::take_last_kept() && self.lets_go() {
+                    LET_GO.fetch_add(1, Ordering::Relaxed);
+                    drop(made);
+                    break;
+                }
+                if release && made.is_some() {
+                    KEPT_GRAPHICS.fetch_add(1, Ordering::Relaxed);
+                }
                 let _ = self.made.set(made);
                 break;
             }
@@ -699,8 +747,41 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     if p.left_out.is_some() {
         return false;
     }
+    p.needed.store(true, Ordering::Relaxed);
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// `LEONIDA_PIPELINE_LET_GO_WARMED=1` (off by default): a graphics pipeline a worker made ahead of any draw (not on
+/// the early list, not a sibling) is let go once it is in the pipeline library, and one a draw asks for later is
+/// made again from the library (a load, milliseconds), instead of every such pipeline staying in memory for the
+/// run (CNF-Larp measured 95,000 kept at 11.7 GB, make.rs:14-24). Compute pipelines are kept.
+///
+/// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:116-175 (`warmed`, `RELEASED`), GPL-3.0-or-later.
+/// Not ported: `blobs::unless_on_disk` (blobs.rs:314), which skips creating a pipeline whose blob file exists. The
+/// library has no test of presence but its load, which is the creation (under a millisecond from the library,
+/// `library::COMPILE_MS`), so there is nothing cheaper to skip.
+fn let_go_warmed() -> bool {
+    crate::asked!("LEONIDA_PIPELINE_LET_GO_WARMED")
+}
+
+/// Graphics pipelines let go after they were made, and graphics pipelines kept (the switch on), since the start.
+static LET_GO: AtomicU64 = AtomicU64::new(0);
+static KEPT_GRAPHICS: AtomicU64 = AtomicU64::new(0);
+
+/// What the "host pipelines all made" line says of memory: pipelines let go, graphics pipelines kept, and the
+/// process's private memory in MB (what the kept ones weigh is not known one by one).
+fn kept_counts() -> (u64, u64, u64) {
+    (LET_GO.load(Ordering::Relaxed), KEPT_GRAPHICS.load(Ordering::Relaxed), private_mb())
+}
+
+fn private_mb() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.PagefileUsage as u64) >> 20
 }
 
 /// `LEONIDA_PIPELINE_PREFETCH=1` (off by default): at the title's first
@@ -912,6 +993,7 @@ fn siblings_of(p: &Arc<Pending>, family: &[std::sync::Weak<Pending>], most: usiz
                 && q.left_out.is_none()
                 && q.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
                 && q.made.get().is_none()
+                && !q.warmed.load(Ordering::Relaxed)
         })
         .take(most)
         .collect()
@@ -2015,6 +2097,9 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            let_go = kept_counts().0,
+            kept_graphics = kept_counts().1,
+            private_mb = kept_counts().2,
             "host pipelines all made"
         );
     }
@@ -2751,6 +2836,52 @@ mod tests {
         });
         assert_eq!(builds.load(Ordering::SeqCst), 1, "one build for two callers");
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A pipeline made ahead of any ask is let go and stands as not queued; one asked for, awaited, needed
+    /// at once, made ahead as a sibling, or requested meanwhile is kept.
+    #[test]
+    fn a_pipeline_made_ahead_of_any_ask_is_let_go() {
+        let making = || {
+            let p = Pending::new(Vec::new(), None);
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p
+        };
+        let p = making();
+        assert!(p.lets_go());
+        assert!(p.warmed.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "a later ask queues it again");
+
+        let asked = making();
+        asked.used.store(true, Ordering::Relaxed);
+        assert!(!asked.lets_go());
+        let needed = making();
+        needed.needed.store(true, Ordering::Relaxed);
+        assert!(!needed.lets_go());
+        let sibling = making();
+        sibling.sibling.store(true, Ordering::Relaxed);
+        assert!(!sibling.lets_go());
+        let awaited = making();
+        awaited.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert!(!awaited.lets_go());
+        let waited = making();
+        waited.waiters.store(1, Ordering::SeqCst);
+        assert!(!waited.lets_go());
+        assert_eq!(asked.queue_state.load(Ordering::Relaxed), MAKING, "a kept pipeline's state is not touched");
+    }
+
+    /// A let-go pipeline is not offered again as a sibling, and a request makes it afresh and keeps it.
+    #[test]
+    fn a_let_go_pipeline_is_not_a_sibling_candidate_but_a_request_makes_it_again() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(p.lets_go());
+        let other = Arc::new(Pending::new(Vec::new(), None));
+        let family = [Arc::downgrade(&p)];
+        assert!(siblings_of(&other, &family, 8).is_empty() || p.key == other.key);
+        p.used.store(true, Ordering::Relaxed);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!p.lets_go(), "once asked for, it stays");
     }
 
     /// A caller that finds the pipeline building waits until the build ends;
