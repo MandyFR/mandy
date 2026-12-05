@@ -1010,6 +1010,31 @@ void main() {
         TURN.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The class gate has to be in `on()`, not just `begin()`: `begin`'s
+    /// `None` also means "no WARP turn". With a strict switch asking for the
+    /// other class, `on` must return before opening a device, so this needs
+    /// no adapter to prove.
+    #[test]
+    fn a_strict_switch_never_opens_the_wrong_adapter() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (switch, software) in [
+            ("hardware", true),
+            ("card", true),
+            ("warp", false),
+            ("software", false),
+        ] {
+            // SAFETY: this test owns the variable for its duration, under LOCK.
+            unsafe { std::env::set_var("LEONIDA_TEST_ADAPTER", switch) };
+            assert!(
+                WarpHarness::on(software).is_none(),
+                "switch={switch} software={software} opened the wrong adapter"
+            );
+        }
+        // SAFETY: the variable was set by this test, still under LOCK.
+        unsafe { std::env::remove_var("LEONIDA_TEST_ADAPTER") };
+    }
+
     impl WarpHarness {
         fn new() -> Option<Self> {
             Self::on(true)
@@ -1026,6 +1051,11 @@ void main() {
 
         /// On the software adapter, or the first one (for measurements).
         fn on(software: bool) -> Option<Self> {
+            // `begin`'s `None` also means "no WARP turn", so it cannot carry
+            // the class gate: check here, before opening any device.
+            if tests_adapter_class(software, strict_test_adapter()).is_none() {
+                return None;
+            }
             let turn = Self::begin(software);
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
