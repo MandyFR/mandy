@@ -149,6 +149,7 @@ mod texture;
 pub mod timeline;
 #[cfg(windows)]
 pub mod title_range;
+mod tablewrites;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]

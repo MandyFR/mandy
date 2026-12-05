@@ -515,6 +515,8 @@ pub(crate) fn sync_heaps() {
                 // SAFETY: the parts are ranges of the heap apart from one
                 // another, and only records that lie whole in one are its.
                 unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                // A record the title wrote as bytes moves its slot's counter too (`crate::tablewrites`).
+                crate::tablewrites::synced(start, step, &changed);
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -2095,6 +2097,8 @@ fn record(handle: u64, view: View) {
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
+    crate::tablewrites::written(handle, 12);
+    #[cfg(windows)]
     mirror(handle);
 }
 
@@ -2365,6 +2369,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
+        #[cfg(windows)]
+        crate::tablewrites::written(dst, len);
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
