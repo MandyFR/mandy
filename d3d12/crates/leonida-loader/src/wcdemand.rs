@@ -9,22 +9,27 @@
 //! `XMemVirtualAlloc`, which leaves out `MEM_COMMIT`), and two entries of the title's allocator class are
 //! detoured ([`place`], `detour.rs`: the build's hash and the entries' first bytes are compared before
 //! anything is written): the pages of an allocation are committed when the allocator hands it out
-//! ([`allocated`]), and when it is freed the pages no live neighbour shares are given back ([`freeing`]).
+//! ([`allocated`]), and when it is freed the pages no live neighbour shares are given back ten seconds later
+//! ([`freeing`], `reap`: the host's deferred copies of title memory read a range after the title's free until
+//! their lists are done).
 //! The process then holds what the title has allocated, not the console's worst case. The size the title is
 //! given is not changed (CNF's larger heap is not ported here).
 //!
-//! The pages are given back before the allocator hears of the free: until then no other allocation can be
-//! handed their range.
+//! The system calls are made under one lock of their own, never under the map of live allocations, and the
+//! first and last page of a freed span stay committed (an allocator may write a header into a page it shares).
 //!
 //! On the console a freed range stays readable. An access of the heap outside a live allocation (the title's
 //! after a free, or the host's copy of title memory that reads a range just freed) faults; the handler commits
-//! the page and has the instruction run again, and the count is in the journal line. A page committed that way
+//! the page and has the instruction run again, and the count is in the journal line. Only a page that is
+//! reserved and not committed is the handler's: a read-only guard of `watch.rs` or a fault of `safecopy` on
+//! a committed page goes on to its own handler. A read of a freed range that was given back is counted apart
+//! (`read_faults`). A page committed that way
 //! stays until the heap's range is allocated and freed again.
 //!
 //! Untested in a run: the switch is off. A tester watches `committed`, `peak` and `faults` in the line
 //! `write-combined heap` (every 10 s), and the process's commit (`Game RAM`) against the same run without it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -58,8 +63,9 @@ static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
 /// Live allocations by address: their lengths.
 static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
-/// Bytes committed now, the most, pages the handler committed, commits the host refused.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Bytes committed now, the most, pages the handler committed, commits the host refused, reads among the pages
+/// the handler committed.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// When the line was last said, in milliseconds since the first call.
 static SAID_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -174,6 +180,27 @@ fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Serializes the commits and decommits against each other: an allocation inserts itself into [`LIVE`] and
+/// commits under it, and the reaper works out what it gives back and gives it back under it, so a page a
+/// neighbour has just been handed is never decommitted after the neighbour's commit. The `LIVE` map's own lock
+/// is held only for the map, never across a system call.
+static PAGES: Mutex<()> = Mutex::new(());
+/// Frees waiting to give their pages back: when, the address, the length.
+static PENDING: Mutex<VecDeque<(u64, usize, usize)>> = Mutex::new(VecDeque::new());
+/// How long a freed allocation's pages stay committed. The host's copies of title memory (the shadow of a
+/// buffer, a texture's upload) are read after the title's free until the lists that use them are done, which
+/// takes a few frames; this is far past that, and a freed range handed out again in the meantime just keeps its
+/// pages.
+const DEFER_MS: u64 = 10_000;
+/// Pages kept at each end of a freed span: an allocator may write a header of a range it is about to hand out
+/// into a page this free shares, before the caller has the address and before it is live here.
+const EDGE: usize = PAGE;
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages are committed before the caller
 /// has the address.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
@@ -182,48 +209,95 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     }
     let len = len.max(1);
     let (from, to) = pages_of(at, len);
-    let mut live = live();
-    live.insert(at, len);
-    // SAFETY: pages of the heap's reservation; committing a committed page leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-    if done.is_null() {
-        let error = std::io::Error::last_os_error();
-        COUNTS[3].fetch_add(1, Relaxed);
-        tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
-        return;
+    {
+        let _pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        live().insert(at, len);
+        // SAFETY: pages of the heap's reservation; committing a committed page leaves it as it is.
+        let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+        if done.is_null() {
+            COUNTS[3].fetch_add(1, Relaxed);
+            LAST_ERROR.store(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as usize, Relaxed);
+        } else {
+            let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
+            COUNTS[1].fetch_max(now, Relaxed);
+        }
     }
-    let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
-    COUNTS[1].fetch_max(now, Relaxed);
-    drop(live);
+    reap();
     say();
 }
 
-/// The allocator object `allocator` is about to free the allocation at `at`: the pages no live neighbour
-/// shares are given back.
+/// The allocator object `allocator` is about to free the allocation at `at`: its pages are given back
+/// [`DEFER_MS`] later, those no live neighbour shares then.
 pub fn freeing(allocator: usize, at: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let Some(len) = live().remove(&at) else {
         return;
     };
-    let (page_from, page_to) = pages_of(at, len);
-    // What the commit counted and this does not give back stays counted with the neighbours that share it: the
-    // figure is pages, not bytes asked for, and a page two allocations share was counted by each.
-    let counted = (page_to - page_from) as u64;
-    let _ = COUNTS[0].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(counted)));
-    if let Some((from, to)) = release_span(&live, at, len) {
-        // SAFETY: whole pages of the heap's reservation that no live allocation reaches; the allocator has not
-        // freed the range yet, so none is handed it meanwhile.
-        unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push_back((now_ms(), at, len));
+}
+
+/// Gives back the pages of the frees that have waited [`DEFER_MS`], by whole pages no live allocation reaches
+/// (and not the [`EDGE`] pages of the span). Skipped when another thread is at it.
+fn reap() {
+    let Ok(_pages) = PAGES.try_lock() else { return };
+    loop {
+        let due = {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            match pending.front() {
+                Some(&(when, at, len)) if now_ms().saturating_sub(when) >= DEFER_MS => {
+                    pending.pop_front();
+                    Some((at, len))
+                }
+                _ => None,
+            }
+        };
+        let Some((at, len)) = due else { return };
+        // What a later free still waits to give back covers its pages as a live allocation does: an
+        // allocation taken and freed again inside the delay has its own.
+        let mut held = live().clone();
+        for &(_, a, n) in PENDING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            held.entry(a).or_insert(n);
+        }
+        let span = release_span(&held, at, len).and_then(|(from, to)| trim_edges(from, to));
+        if let Some((from, to)) = span {
+            // SAFETY: whole pages of the heap's reservation that no live allocation reaches; `PAGES` is held,
+            // so no allocation is committing meanwhile.
+            unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
+            let _ = COUNTS[0].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub((to - from) as u64)));
+        }
     }
 }
 
+/// `[from, to)` less [`EDGE`] at each end; `None` if nothing is left.
+fn trim_edges(from: usize, to: usize) -> Option<(usize, usize)> {
+    (to > from && to - from > 2 * EDGE).then_some((from + EDGE, to - EDGE))
+}
+
+/// Sets a page committed that faulted while only reserved. Returns whether it was: a page in any other state
+/// (committed with a protection the title or `watch.rs` set, for one) is not this module's fault to mend.
+fn recover_page(at: usize, protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_RESERVE, VirtualQuery};
+    let page = at & !(PAGE - 1);
+    // SAFETY: a query of the address space; the record is ours.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let got = unsafe { VirtualQuery(page as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if got == 0 || info.State != MEM_RESERVE {
+        return false;
+    }
+    // SAFETY: a page of the heap's reservation.
+    !unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, protect) }.is_null()
+}
+
+static LAST_ERROR: AtomicUsize = AtomicUsize::new(0);
+/// The first accesses outside a live allocation: address, instruction, write (1) or read (0); said by [`say`].
+static EVENTS: [[AtomicUsize; 3]; 8] = [const { [const { AtomicUsize::new(0) }; 3] }; 8];
+static EVENTS_SAID: AtomicUsize = AtomicUsize::new(0);
+
 /// The journal line, at most every 10 s, from [`allocated`].
 fn say() {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let ms = now_ms();
     let before = SAID_AT.load(Relaxed);
     if ms.saturating_sub(before) < 10_000 || SAID_AT.compare_exchange(before, ms, Relaxed, Relaxed).is_err() {
         return;
@@ -232,10 +306,23 @@ fn say() {
         committed_mb = COUNTS[0].load(Relaxed) >> 20,
         peak_mb = COUNTS[1].load(Relaxed) >> 20,
         faults = COUNTS[2].load(Relaxed),
+        read_faults = COUNTS[4].load(Relaxed),
         refused = COUNTS[3].load(Relaxed),
+        last_error = LAST_ERROR.load(Relaxed),
         "write-combined heap (on demand): pages committed for live allocations, the most, pages the handler committed \
-         for an access outside one, commits the host refused"
+         for an access outside one (of them, reads: a host copy of freed memory, or the title after a free), commits \
+         the host refused"
     );
+    let seen = COUNTS[2].load(Relaxed).min(EVENTS.len() as u64) as usize;
+    let said = EVENTS_SAID.swap(seen, Relaxed);
+    for e in &EVENTS[said.min(seen)..seen] {
+        tracing::warn!(
+            at = format_args!("{:#x}", e[0].load(Relaxed)),
+            code = format_args!("{:#x}", e[1].load(Relaxed)),
+            write = e[2].load(Relaxed) == 1,
+            "write-combined heap: an access outside a live allocation, its page committed"
+        );
+    }
 }
 
 /// Installs the handler for an access of the heap outside a live allocation, once.
@@ -254,19 +341,20 @@ fn install() {
         if what > 1 || !in_range(at) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let page = at & !(PAGE - 1);
-        // SAFETY: a page of the heap's reservation. No lock is taken: a free giving the same page back at this
-        // moment leaves it to fault once more.
-        if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
+        // Only a page that is reserved and not committed is ours: the read-only guards of `watch.rs` and the
+        // faults of `safecopy` on a page with another state go to their handlers.
+        // No lock and no log here, only counts.
+        if !recover_page(at, PROTECT.load(Relaxed) as u32) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        if COUNTS[2].fetch_add(1, Relaxed) < 8 {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = what == 1,
-                "write-combined heap: an access outside a live allocation, its page committed"
-            );
+        let n = COUNTS[2].fetch_add(1, Relaxed) as usize;
+        if what == 0 {
+            COUNTS[4].fetch_add(1, Relaxed);
+        }
+        if let Some(e) = EVENTS.get(n) {
+            e[1].store(r.ExceptionAddress as usize, Relaxed);
+            e[2].store(what, Relaxed);
+            e[0].store(at, Relaxed);
         }
         EXCEPTION_CONTINUE_EXECUTION
     }
@@ -325,5 +413,32 @@ mod tests {
         freeing(1, 0x1000);
         assert!(live().is_empty());
         assert!(!in_range(0x1000));
+    }
+
+    #[test]
+    fn only_a_reserved_page_is_committed_by_the_handler() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: a region of our own, released at the end.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            // A committed read-only page (`watch.rs`'s guard) is not the handler's: the fault goes on.
+            assert!(!VirtualAlloc(base as *const _, PAGE, MEM_COMMIT, PAGE_READONLY).is_null());
+            assert!(!recover_page(base, PAGE_READWRITE));
+            // A reserved page is committed, and then it is no longer one.
+            assert!(recover_page(base + PAGE, PAGE_READWRITE));
+            assert!(!recover_page(base + PAGE, PAGE_READWRITE));
+            *((base + PAGE) as *mut u8) = 1;
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_freed_span_keeps_its_edge_pages() {
+        assert_eq!(trim_edges(0x10_0000, 0x10_8000), Some((0x10_1000, 0x10_7000)));
+        assert_eq!(trim_edges(0x10_0000, 0x10_2000), None);
+        assert_eq!(trim_edges(0x10_0000, 0x10_3000), Some((0x10_1000, 0x10_2000)));
     }
 }
