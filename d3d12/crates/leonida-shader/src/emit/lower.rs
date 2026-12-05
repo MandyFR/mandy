@@ -644,6 +644,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: BTreeMap<usize, (V, Vec<(V, usize)>)>,
+    /// With `LEONIDA_COUNTED_LOOPS=1`: the passes a loop that counts to a literal makes, by header
+    /// (its limit is [`Self::loop_cap_for`]).
+    loop_passes: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// Mesh loops whose latches jump back unconditionally and that stop at the limit through
@@ -3122,6 +3125,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: BTreeMap::new(),
+            loop_passes: HashMap::new(),
             abort: None,
             exit_caps: HashMap::new(),
             pack,
@@ -3885,14 +3889,24 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
         // ray queries (no longer loops) nor blocks inside them (a callback's
         // own loops get their counters in `emit_ray_query`).
+        // With `LEONIDA_COUNTED_LOOPS=1` a loop that counts to a literal (`super::counted`, ported from
+        // CNF-Larp, GPL-3.0-or-later) keeps its counter but gets the limit its passes ask for
+        // ([`Self::loop_cap_for`]), not the stage's alone.
+        let mut counted = None;
         for &b in &order {
             if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
                 continue;
             }
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+            let header = p.blocks[b].preds.iter().any(|&q| back(q));
+            if header && super::counted_loops() {
+                let passes = counted
+                    .get_or_insert_with(|| super::counted::Counted::new(p))
+                    .passes(b, back);
+                if let Some(n) = passes {
+                    self.loop_passes.insert(b, n);
+                }
+            }
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -15864,7 +15878,7 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(next, Tag::Counter);
-        let limit = self.loop_cap();
+        let limit = self.loop_cap_for(h);
         let limit = self.s.m.i32(limit);
         let t = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(t, Tag::Counter);
@@ -15886,7 +15900,7 @@ impl<'a> Lower<'a> {
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
         let next = self.count_on(to);
-        let limit = self.loop_cap();
+        let limit = self.loop_cap_for(to);
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
@@ -15927,6 +15941,19 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
+        }
+    }
+
+    /// The limit of loop `h`: the stage's ([`Self::loop_cap`]), or for a loop that counts to a literal
+    /// (`LEONIDA_COUNTED_LOOPS=1`) the passes it makes where they are more, but never past 8 times
+    /// the stage's (pixel 1,024, vertex and mesh 2,048, compute 32,768): the three pixel programs of
+    /// 1,024 samples a pixel CNF found fit, and two such loops nested stay bounded. A limit named by
+    /// `LEONIDA_SHADER_LOOP_LIMIT` is kept.
+    fn loop_cap_for(&self, h: usize) -> u32 {
+        let base = self.loop_cap();
+        match self.loop_passes.get(&h) {
+            Some(&n) if super::loop_limit() == LOOP_LIMIT => base.max(n.min(base * 8)),
+            _ => base,
         }
     }
 
