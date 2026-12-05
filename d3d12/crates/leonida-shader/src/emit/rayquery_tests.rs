@@ -540,3 +540,14 @@ fn the_ray_guard_tells_the_rays_dxr_does_not_define() {
     }
     assert!(ran > 0, "no SM 6.6 device available");
 }
+
+/// A lane the guard turned away misses as DXR's own miss does: no hit, barycentrics 0, and t left at
+/// the TMax from before the loop (not 0, which would read as a hit at the origin: a black shadow).
+/// (No hand-written program is lifted here: the lifter needs the title's whole traversal loop.)
+#[test]
+fn a_guarded_miss_keeps_tmax_and_zeroes_only_the_hit_and_barycentrics() {
+    use super::lower::rayquery::{LiveOutKind as K, zeroed_on_guarded_miss as zeroed};
+    assert!(zeroed(K::CommittedHitSentinel) && zeroed(K::CommittedBaryU) && zeroed(K::CommittedBaryV));
+    assert!(!zeroed(K::CommittedRayT), "t stays TMax");
+    assert!(!zeroed(K::CommittedFrontFace) && !zeroed(K::IterOverflowZero));
+}

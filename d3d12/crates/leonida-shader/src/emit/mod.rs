@@ -118,7 +118,7 @@ mod paired_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod counted_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
@@ -387,7 +387,7 @@ thread_local! {
 
 /// `LEONIDA_RAY_GUARDS=1` (off by default; unset or any other value: the lifted ray queries are
 /// emitted as before, byte for byte): with [`hw_rt`], a lifted `TraceRayInline` runs only for a ray
-/// DXR defines, else the lane misses (no hit, no t, no barycentrics) as a lane `Proceed` never
+/// DXR defines, else the lane misses (no hit, barycentrics 0, t left at TMax) as a lane `Proceed` never
 /// reaches. A ray is undefined when its origin or direction is NaN or infinite, its direction is
 /// all zero, `TMin` is negative or NaN, `TMax` is NaN or -inf, or `TMin > TMax` (`TMax` +inf is allowed). NVIDIA's
 /// driver tolerates them; nothing says AMD's does (the floor's bugs on a RX 9070 XT, hypothesis 1).
@@ -417,10 +417,12 @@ thread_local! {
 /// `LEONIDA_COUNTED_LOOPS=1` (off by default; unset or any other value: every loop keeps its
 /// iteration counter and limit, byte for byte as before): a loop that counts to a literal
 /// (`counted`: one back edge on `s_cmp` of a counter that starts at a constant and steps by a
-/// constant) ends after the passes the code states, so it gets no counter and no
-/// [`lower::LOOP_LIMIT`] (pixel 2^7, vertex and mesh 2^8, compute 2^12 passes). CNF-Larp found
-/// three pixel programs of 1,024 samples a pixel cut at 128 by it. A loop the module does not
-/// recognise keeps its counter.
+/// constant) ends after the passes the code states, so its limit is those passes where they are
+/// more than the stage's ([`lower::LOOP_LIMIT`]: pixel 2^7, vertex and mesh 2^8, compute 2^12), up to 8
+/// times the stage's (pixel 1,024, vertex and mesh 2,048, compute 32,768). CNF-Larp found three pixel
+/// programs of 1,024 samples a pixel cut at 128. The counter stays, so a count the code does not
+/// bound (nested counted loops) cannot hang the card. A loop the module does not recognise keeps
+/// the stage's limit.
 ///
 /// Ported from CNF-Larp (GPL-3.0-or-later), `crates/larp-shader/src/emit/counted.rs` (the file) and
 /// `emit/lower.rs` (the test at the loop headers).

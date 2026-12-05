@@ -78,6 +78,13 @@ pub(crate) fn ray_valid(
     s.m.bin(block, Bin::And, valid, moving)
 }
 
+/// The live-outs a lane the ray guard turned away gets 0 for: the hit sentinel and the barycentrics.
+/// Not the committed t: a real miss gives TMax (DXR starts the query from it), which is the value
+/// from before the loop (`live_inits`).
+pub(crate) fn zeroed_on_guarded_miss(kind: LiveOutKind) -> bool {
+    matches!(kind, LiveOutKind::CommittedHitSentinel | LiveOutKind::CommittedBaryU | LiveOutKind::CommittedBaryV)
+}
+
 /// Whether diagnostic lifting logs are enabled (`LEONIDA_HW_RT_WHY=1`).
 fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -127,7 +134,7 @@ pub(super) enum PreboundLane {
 
 /// How a lifted query's live-out SSA value is materialized after `Proceed()`.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum LiveOutKind {
+pub(crate) enum LiveOutKind {
     CommittedRayT,
     CommittedHitSentinel,
     CommittedBaryU,
@@ -6930,16 +6937,10 @@ impl<'a> Lower<'a> {
                         .and_then(|hp| self.i32_of(hp).ok())
                         .unwrap_or(zero),
                 };
-                // A lane the guard turned away (active, ray undefined) is a clean miss: no hit,
-                // t and barycentrics 0, never the registers' stale or undefined words.
-                let iv = if valid.is_some()
-                    && matches!(
-                        kind,
-                        LiveOutKind::CommittedRayT
-                            | LiveOutKind::CommittedHitSentinel
-                            | LiveOutKind::CommittedBaryU
-                            | LiveOutKind::CommittedBaryV
-                    ) {
+                // A lane the guard turned away (active, ray undefined) is a clean miss: no hit and
+                // barycentrics 0, never the registers' stale or undefined words. Its t stays the
+                // TMax from before the loop, as a real miss gives (DXR starts from TMax).
+                let iv = if valid.is_some() && zeroed_on_guarded_miss(kind) {
                     match active_cond {
                         Some(a) => self.s.m.select(entry_blk, a, zero, iv),
                         None => zero,

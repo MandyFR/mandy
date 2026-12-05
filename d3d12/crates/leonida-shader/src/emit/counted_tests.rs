@@ -1,10 +1,10 @@
-//! `LEONIDA_COUNTED_LOOPS=1` (`counted.rs`): a loop that counts to a literal gets no iteration
-//! counter and no loop limit. The programs are written by hand, as words (nothing of the game):
+//! `LEONIDA_COUNTED_LOOPS=1` (`counted.rs`): a loop that counts to a literal gets the limit its
+//! passes ask for (up to 8 times the stage's), not the stage's alone. The programs are written by hand, as words (nothing of the game):
 //!
 //! ```text
 //!     s_mov_b32 s0, 0
 //! L:  s_add_u32 s0, s0, 1
-//!     s_cmp_lt_u32 s0, <bound>        ; 200 (a literal), or s1 (data: not counted)
+//!     s_cmp_lt_u32 s0, <bound>        ; 10000 (a literal), or s1 (data: not counted)
 //!     s_cbranch_scc1 L
 //!     s_endpgm
 //! ```
@@ -17,7 +17,9 @@ use crate::{io, ir, resource, structure};
 
 const MOV: u32 = 0xBE80_0380; // s_mov_b32 s0, 0
 const ADD: u32 = 0x8000_8100; // s_add_u32 s0, s0, 1
-const CMP_LITERAL: [u32; 2] = [0xBF0A_FF00, 200]; // s_cmp_lt_u32 s0, 200
+const CMP_LITERAL: [u32; 2] = [0xBF0A_FF00, 10_000]; // s_cmp_lt_u32 s0, 10000
+const CMP_SMALL: [u32; 2] = [0xBF0A_FF00, 100]; // s_cmp_lt_u32 s0, 100
+const CMP_HUGE: [u32; 2] = [0xBF0A_FF00, 1_000_000]; // s_cmp_lt_u32 s0, 1000000
 const CMP_S1: [u32; 1] = [0xBF0A_0100]; // s_cmp_lt_u32 s0, s1
 const END: u32 = 0xBF81_0000;
 
@@ -79,7 +81,7 @@ fn passes(words: &[u32]) -> Option<u32> {
 
 #[test]
 fn a_loop_counting_to_a_literal_is_told_with_its_passes() {
-    assert_eq!(passes(&loop_program(&CMP_LITERAL)), Some(200));
+    assert_eq!(passes(&loop_program(&CMP_LITERAL)), Some(10_000));
 }
 
 #[test]
@@ -87,23 +89,24 @@ fn a_loop_counting_to_a_register_is_not_counted() {
     assert_eq!(passes(&loop_program(&CMP_S1)), None);
 }
 
-/// Off (unset, or asked off) is the program before the switch; on, only a counted loop changes
-/// (its counter and limit are gone).
+/// Off (unset, or asked off) is the program before the switch. On, a counted loop past the stage's
+/// limit (compute: 4,096) gets the limit its passes ask for, a huge count is held at 8 times the stage's
+/// (never removed), and a loop within the limit or not counted is what it was.
 #[test]
-fn only_with_the_switch_on_does_a_counted_loop_lose_its_counter() {
-    let counted = loop_program(&CMP_LITERAL);
-    let data = loop_program(&CMP_S1);
-    let (unset, off, on) = {
-        let a = { let _g = Counted::on(None); lowered(&counted) };
-        let b = { let _g = Counted::on(Some(false)); lowered(&counted) };
-        let c = { let _g = Counted::on(Some(true)); lowered(&counted) };
-        (a, b, c)
+fn only_with_the_switch_on_does_a_counted_loop_past_the_limit_change() {
+    let run = |on: Option<bool>, cmp: &[u32]| {
+        let _g = Counted::on(on);
+        lowered(&loop_program(cmp))
     };
-    assert_eq!(unset, off, "off is unset");
-    assert_ne!(off, on, "on: the counter and the limit are gone");
-    let data_on = { let _g = Counted::on(Some(true)); lowered(&data) };
-    let data_off = { let _g = Counted::on(Some(false)); lowered(&data) };
-    assert_eq!(data_on, data_off, "a loop that is not counted keeps its counter");
+    let unset = run(None, &CMP_LITERAL);
+    assert_eq!(unset, run(Some(false), &CMP_LITERAL), "off is unset");
+    let ten_thousand = run(Some(true), &CMP_LITERAL);
+    assert_ne!(unset, ten_thousand, "on: the limit is the 10,000 passes");
+    let huge = run(Some(true), &CMP_HUGE);
+    assert_ne!(huge, run(Some(false), &CMP_HUGE), "a huge count changes too: held at 32,768");
+    assert_ne!(huge, ten_thousand, "and the limit follows the passes");
+    assert_eq!(run(Some(true), &CMP_SMALL), run(Some(false), &CMP_SMALL), "within the stage's limit: unchanged");
+    assert_eq!(run(Some(true), &CMP_S1), run(Some(false), &CMP_S1), "not counted: unchanged");
 }
 
 #[test]

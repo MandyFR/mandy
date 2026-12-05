@@ -1,4 +1,5 @@
-// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-shader/src/emit/counted.rs, unchanged but for this line.
+// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-shader/src/emit/counted.rs. Leonida: the lowering
+// does not drop the counter of a counted loop; it raises its limit to the passes (`lower::loop_cap_for`).
 //! Loops that count to a literal: a loop whose one back edge is taken on a
 //! compare of a counter with a constant, where the counter starts at a
 //! constant and is stepped by a constant once a pass, ends after a number
