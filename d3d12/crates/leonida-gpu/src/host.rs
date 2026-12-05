@@ -13857,7 +13857,69 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// The swap chain's back buffers unless [`fg_back_buffers_asked`] sets more.
 const BUFFERS: u32 = 2;
+
+/// `LEONIDA_FG_BACK_BUFFERS=<2..16>`: the swap chain's back buffers when frame generation was asked for at the
+/// start (DLSS's through Streamline's swap chain, `LEONIDA_FRAME_GEN`, or FSR's, `LEONIDA_FSR_FRAMEGEN`), and the
+/// count DLSS-G is told (`numBackBuffers`); unset or out of range: [`BUFFERS`], as before. Without frame generation
+/// the swap chain keeps [`BUFFERS`] whatever the switch says. 16 is DXGI's most for a flip-model swap chain.
+///
+/// From TrustNo1/Darner 75441c1 (trustno1-coder, `host.rs` `BUFFERS` and `streamline.rs`'s DLSS-G options),
+/// GPL-3.0-or-later: 8 there, for multi-frame generation, which presents several made frames for each rendered one
+/// and with two flip-discard buffers waits for a free one between them. Off here until it has run in the game: each
+/// buffer is a whole picture on the card (2560x1440 at 4 bytes a pixel: 14.7 MB; 8 instead of 2: 88 MB more).
+fn fg_back_buffers_asked() -> Option<u32> {
+    static N: OnceLock<Option<u32>> = OnceLock::new();
+    *N.get_or_init(|| back_buffers_from(std::env::var("LEONIDA_FG_BACK_BUFFERS").ok().as_deref()))
+}
+
+/// [`fg_back_buffers_asked`] from the switch's value.
+fn back_buffers_from(value: Option<&str>) -> Option<u32> {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=16).contains(n))
+}
+
+/// The back buffers a swap chain is made with: the switch's count while frame generation is set up (`generating`),
+/// else [`BUFFERS`]. `ResizeBuffers` keeps the count the swap chain was made with ([`Presenter::buffers`]).
+fn swap_buffers_for(asked: Option<u32>, generating: bool) -> u32 {
+    match asked {
+        Some(n) if generating => n,
+        _ => BUFFERS,
+    }
+}
+
+/// The back buffers DLSS-G is told (`numBackBuffers`, `crate::fg`): the count Streamline's swap chain was made with
+/// when [`fg_back_buffers_asked`] set it; 0 (unset, Streamline's own guess) otherwise, as before.
+static FG_BUFFERS_TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// [`FG_BUFFERS_TOLD`].
+pub(crate) fn fg_back_buffers() -> u32 {
+    FG_BUFFERS_TOLD.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod fg_back_buffer_tests {
+    use super::{BUFFERS, back_buffers_from, swap_buffers_for};
+
+    #[test]
+    fn the_switch_takes_two_to_sixteen() {
+        assert_eq!(back_buffers_from(None), None);
+        assert_eq!(back_buffers_from(Some("")), None);
+        assert_eq!(back_buffers_from(Some("1")), None);
+        assert_eq!(back_buffers_from(Some("17")), None);
+        assert_eq!(back_buffers_from(Some("eight")), None);
+        assert_eq!(back_buffers_from(Some(" 8 ")), Some(8));
+        assert_eq!(back_buffers_from(Some("16")), Some(16));
+    }
+
+    #[test]
+    fn more_back_buffers_only_with_frame_generation() {
+        assert_eq!(swap_buffers_for(None, false), BUFFERS);
+        assert_eq!(swap_buffers_for(None, true), BUFFERS);
+        assert_eq!(swap_buffers_for(Some(8), false), BUFFERS);
+        assert_eq!(swap_buffers_for(Some(8), true), 8);
+    }
+}
 
 /// The format two presented planes are composed into: 8 bits a channel, or
 /// 10 while Streamline presents (`streamline`) unless `ten` is off. DLSS
@@ -13912,6 +13974,8 @@ struct Presenter {
     tearing: bool,
     /// Presents ask for that; off for the rest of the run once such a present is refused.
     presents_tearing: bool,
+    /// The back buffers it was made with ([`swap_buffers_for`]), kept for `ResizeBuffers`.
+    buffers: u32,
 }
 
 /// Whether the swap chain shows a frame as soon as it is presented, not at the screen's next
@@ -14600,7 +14664,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, placed.width, placed.height, format, chain_flags(p.tearing))
+                    .ResizeBuffers(p.buffers, placed.width, placed.height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -14976,6 +15040,14 @@ impl Host {
             }
             // LOCAL (11/26): with `LEONIDA_FRAME_GEN`, Streamline's proxy factory (crate::fg).
             let factory = crate::fg::start(&self.device, factory);
+            // Leonida: more back buffers for frame generation with `LEONIDA_FG_BACK_BUFFERS` ([`fg_back_buffers_asked`]).
+            let buffers = swap_buffers_for(fg_back_buffers_asked(), crate::fg::active() || crate::fsr::asked_at_start());
+            if buffers != BUFFERS {
+                tracing::info!(buffers, "swap chain: {buffers} back buffers for frame generation (LEONIDA_FG_BACK_BUFFERS)");
+            }
+            if crate::fg::active() {
+                FG_BUFFERS_TOLD.store(if buffers != BUFFERS { buffers } else { 0 }, Ordering::Relaxed);
+            }
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -14985,7 +15057,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
@@ -15034,6 +15106,7 @@ impl Host {
                 lua: trainer::Overlay::idle(),
                 tearing,
                 presents_tearing: tearing,
+                buffers,
             })
         }
     }

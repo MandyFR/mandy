@@ -1425,6 +1425,8 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 mode: if want == 0 { sl::DLSSGMode::eOff } else { sl::DLSSGMode::eOn },
                 numFramesToGenerate: want.max(1),
                 flags: sl::DLSSGFlags::eRetainResourcesWhenOff,
+                // The swap chain's back buffers with `LEONIDA_FG_BACK_BUFFERS` (`crate::host`); 0, unset, without it.
+                numBackBuffers: crate::host::fg_back_buffers(),
                 ..Default::default()
             };
             let r = fg.sl.dlssg_set_options(&VIEWPORT, &options);
@@ -2245,6 +2247,10 @@ pub(crate) struct Inputs {
     pub(crate) motion: (ID3D12Resource, u32),
     /// An upscale ran since the last present.
     pub(crate) fresh: bool,
+    /// The motion vectors still hold the camera's jitter (what DLSS-G is told, `motionVectorsJittered`).
+    pub(crate) mv_jittered: bool,
+    /// They are an upscale's (the title's FidelityFX dispatch), not the G-buffer pass's ([`gbuffer`]).
+    pub(crate) from_upscale: bool,
 }
 
 /// Leonida: at a present without Streamline ([`present_start`] takes them with it): [`Inputs`], if anything was
@@ -2278,6 +2284,8 @@ pub(crate) fn inputs_for_present() -> Option<Inputs> {
         depth: look(l.depth)?,
         motion: look(l.motion)?,
         fresh,
+        mv_jittered: l.mv_jittered,
+        from_upscale: UPSCALE_TAGS.load(Ordering::Relaxed),
     })
 }
 

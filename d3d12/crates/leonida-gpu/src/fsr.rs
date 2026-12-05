@@ -63,9 +63,15 @@ const GET_PROVIDER_VERSION: u64 = 6;
 const FSR4_GENERATOR: &str = "4.0.2";
 const FSR4_SWAP_CHAIN: &str = "4.0.0";
 
-// Context creation flags.
+// Context creation flags (`FfxApiCreateContextFramegenerationFlags`).
+const FG_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+const FG_MV_JITTER_CANCELLATION: u32 = 1 << 2;
 const FG_DEPTH_INVERTED: u32 = 1 << 3;
+const FG_DEPTH_INFINITE: u32 = 1 << 4;
 const FG_HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+// The title's upscale context flags (`FfxApiCreateContextUpscaleFlags`, `crate::list::upscale_create_flags`).
+const UPSCALE_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+const UPSCALE_DEPTH_INFINITE: u32 = 1 << 4;
 // Dispatch flags (`LEONIDA_FSR_FRAMEGEN_DEBUG=1`).
 const FG_DRAW_DEBUG_TEAR_LINES: u32 = 1 << 0;
 const FG_DRAW_DEBUG_PACING_LINES: u32 = 1 << 4;
@@ -407,6 +413,11 @@ fn kind_of(value: Option<&str>, amd: impl FnOnce() -> bool) -> Kind {
 fn asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| kind_of(std::env::var("LEONIDA_FSR_FRAMEGEN").ok().as_deref(), || false) != Kind::Off)
+}
+
+/// [`asked`], for the presenter (its back buffers, `crate::host`).
+pub(crate) fn asked_at_start() -> bool {
+    asked()
 }
 
 /// Whether generation is wanted now: the F1 menu unsets `LEONIDA_FSR_FRAMEGEN` to turn it off while running. Read
@@ -834,7 +845,9 @@ pub(crate) fn before_present(
     let Some(live) = guard.as_mut() else { return };
     if let Some(inputs) = &fresh {
         let render = inputs.render;
-        let flags = create_flags(inputs.near > inputs.far, format);
+        let title = (title_flags_on() && inputs.from_upscale)
+            .then(|| (crate::list::upscale_create_flags().unwrap_or(0), inputs.mv_jittered));
+        let flags = create_flags(inputs.near > inputs.far, format, title);
         // A context made for other sizes or formats goes first (a frame without its colour without the
         // interface keeps the context as it is).
         let stale = live.framegen.as_ref().is_some_and(|(_, (s, r, f, fl, h))| {
@@ -855,6 +868,7 @@ pub(crate) fn before_present(
                         format = format.0,
                         hudless_format = hudless_format.0,
                         flags = format_args!("{flags:#x}"),
+                        title_upscale_flags = ?crate::list::upscale_create_flags(),
                         "FSR 3 frame generation: its context was made"
                     );
                     live.framegen = Some((context, (size, render, format, flags, hudless_format)));
@@ -1028,8 +1042,12 @@ fn create_context(
 }
 
 /// The context's flags: inverted depth (the upscale's near beyond its far, as [`crate::fg`] reads it), and high
-/// dynamic range for a float back buffer only (what is presented is after the title's tone mapping).
-fn create_flags(depth_inverted: bool, format: DXGI_FORMAT) -> u32 {
+/// dynamic range for a float back buffer only (what is presented is after the title's tone mapping). With
+/// [`title_flags_on`] and inputs from the title's upscale, `title` holds the flags it made its upscale context with
+/// and whether its motion vectors hold the jitter (`crate::list::Upscale::mv_jittered`, what DLSS-G is told); the
+/// context then also takes what they say of the inputs: motion vectors at the display's size, jitter in them, and
+/// infinite depth (the same meanings, `FfxApiCreateContextUpscaleFlags` bits 1 and 4).
+fn create_flags(depth_inverted: bool, format: DXGI_FORMAT, title: Option<(u32, bool)>) -> u32 {
     let mut flags = 0;
     if depth_inverted {
         flags |= FG_DEPTH_INVERTED;
@@ -1037,7 +1055,31 @@ fn create_flags(depth_inverted: bool, format: DXGI_FORMAT) -> u32 {
     if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
         flags |= FG_HIGH_DYNAMIC_RANGE;
     }
+    if let Some((upscale, mv_jittered)) = title {
+        if upscale & UPSCALE_DISPLAY_RESOLUTION_MV != 0 {
+            flags |= FG_DISPLAY_RESOLUTION_MV;
+        }
+        if mv_jittered {
+            flags |= FG_MV_JITTER_CANCELLATION;
+        }
+        if upscale & UPSCALE_DEPTH_INFINITE != 0 {
+            flags |= FG_DEPTH_INFINITE;
+        }
+    }
     flags
+}
+
+/// `LEONIDA_FSR_FRAMEGEN_TITLE_FLAGS=1`: FSR frame generation's context is made with what the title's upscale says
+/// of its inputs ([`create_flags`]: motion vectors at the display's size, jitter in them, infinite depth), as DLSS
+/// and DLSS-G already take the jitter; unset or `0`: inverted depth and high dynamic range only, as before. The
+/// G-buffer pass's inputs (Series X without `LEONIDA_FSR_UPSCALER`) are never told these. Off until it has run in
+/// the game: the Series X probe (`docs/findings.md`, runs d155 to d194) saw the title's upscale flags 0x0, where it
+/// changes nothing; on Series S they are not yet written down (the context's line in the log names them,
+/// `title_upscale_flags`). From TrustNo1/Darner 75441c1 (trustno1-coder, `streamline/fsr.rs` `create_flags`),
+/// GPL-3.0-or-later.
+fn title_flags_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_FSR_FRAMEGEN_TITLE_FLAGS"))
 }
 
 /// `LEONIDA_FSR_FRAMEGEN_DEBUG=1`: tear and pacing lines drawn.
@@ -1216,8 +1258,24 @@ mod tests {
 
     #[test]
     fn flags_from_depth_and_back_buffer() {
-        assert_eq!(create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
-        assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM), FG_DEPTH_INVERTED);
-        assert_eq!(create_flags(true, DXGI_FORMAT_R16G16B16A16_FLOAT), FG_DEPTH_INVERTED | FG_HIGH_DYNAMIC_RANGE);
+        assert_eq!(create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM, None), 0);
+        assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM, None), FG_DEPTH_INVERTED);
+        assert_eq!(create_flags(true, DXGI_FORMAT_R16G16B16A16_FLOAT, None), FG_DEPTH_INVERTED | FG_HIGH_DYNAMIC_RANGE);
+    }
+
+    #[test]
+    fn flags_from_the_titles_upscale() {
+        // Without the switch (`None`): the title's flags change nothing.
+        assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM, None), FG_DEPTH_INVERTED);
+        // Its flags 0x0 and unjittered motion vectors (Series X's probe): nothing more.
+        assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM, Some((0, false))), FG_DEPTH_INVERTED);
+        // Display-size motion vectors, jitter in them, infinite depth; its other bits (high dynamic range, inverted
+        // depth, automatic exposure, dynamic resolution) are not taken: those stay ours.
+        assert_eq!(
+            create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM, Some((0x7f, true))),
+            FG_DISPLAY_RESOLUTION_MV | FG_MV_JITTER_CANCELLATION | FG_DEPTH_INFINITE
+        );
+        // The jitter follows `mv_jittered`, not the title's bit 2.
+        assert_eq!(create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM, Some((1 << 2, false))), 0);
     }
 }
