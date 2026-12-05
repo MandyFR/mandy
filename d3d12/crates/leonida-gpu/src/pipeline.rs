@@ -1350,6 +1350,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+mod deserialized;
+pub(crate) use deserialized::deserialize_compute;
 #[cfg(windows)]
 mod guard;
 #[cfg(windows)]

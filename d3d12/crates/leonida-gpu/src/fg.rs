@@ -396,6 +396,8 @@ mod follow_tests {
     }
 }
 
+mod alone;
+
 /// `LEONIDA_FG_REFLEX=0`: Reflex left off and its sleep not taken (to tell its cost from the rest).
 fn reflex_on() -> bool {
     reflex_mode() != sl::ReflexMode::eOff
@@ -1003,6 +1005,8 @@ pub(crate) fn started_for_test(device: &ID3D12Device) -> bool {
 /// factory to make it from, the proxy if frame generation is wanted and could start.
 pub(crate) fn start(device: &ID3D12Device, factory: IDXGIFactory2) -> IDXGIFactory2 {
     if wanted() == 0 {
+        // No generated frames: Reflex alone, if `LEONIDA_REFLEX` asks, and the swap chain stays the native one.
+        alone::start(device);
         return factory;
     }
     let state = STATE.get_or_init(|| match init(device) {
@@ -1333,7 +1337,7 @@ fn effective_frames(asked: u32, most: u32, has_inputs: bool, mapped: bool, curre
 /// of the picture without the interface ([`before_target_draw`]) of `presented`, the host texture
 /// presented when it is one plane (`None`: two planes composed).
 pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
-    let Some(fg) = state() else { return };
+    let Some(fg) = state() else { return alone::present_start() };
     // The G-buffer pass of the frame this present shows (submitted before it).
     gbuffer_at_present();
     let mut s = fg.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1568,7 +1572,7 @@ fn reset_stale_on() -> bool {
 /// next frame's index, Reflex's sleep (without `LEONIDA_FG_MARKERS=1`: with it the sleep is at
 /// the title's frame start, [`frame_begins`]), and now and then what the generator says of itself.
 pub(crate) fn present_end(frame: u64) {
-    let Some(fg) = state() else { return };
+    let Some(fg) = state() else { return alone::present_end() };
     // (Only the presenter takes it: held as before, the sleep without the switch included.)
     let _state = fg.state.lock().unwrap_or_else(|e| e.into_inner());
     let index = FRAME.load(Ordering::Relaxed);

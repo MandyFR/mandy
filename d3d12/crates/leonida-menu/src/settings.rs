@@ -295,11 +295,12 @@ fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, top: f32, h: f32, device
         ],
     };
     let dim = colour::with_alpha(colour::MUTED, 150);
-    // Short of room, the groups are kept by how much they are needed (move, change, close, confirm, page, the
-    // opening combination) and shown in their order.
+    // Short of room, the groups are kept by how much they are needed (move, page, close, change, confirm, the
+    // opening combination) and shown in their order. The page key comes second: players did not find how to reach
+    // the other pages when it was the first to go (OreoFR, 2026-12-05). The key that closes the menu stays third.
     let need: [usize; 5] = match device {
-        Device::Keyboard => [0, 1, 4, 3, 2],
-        Device::Pad => [0, 3, 2, 1, 4],
+        Device::Keyboard => [0, 2, 4, 1, 3],
+        Device::Pad => [0, 1, 3, 2, 4],
     };
     let widths: Vec<f32> = groups.iter().map(|g| g.iter().map(|p| hint_width(f, s, p)).sum()).collect();
     let mut kept = [false; 5];
@@ -422,6 +423,14 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
         let name = fit(f.rail, name, rail_w - x - 12.0 * s);
         c.text(f.rail, x + 3.0 * s, baseline(f.rail, row.y0, row.h()), &name, if on { colour::TEXT } else { colour::MUTED });
         y += RAIL_ROW * s;
+    }
+    // Under the pages, the key that turns them, so it shows even when the bar of hints is short of room.
+    let turn = match view.device {
+        Device::Keyboard => format!("Tab \u{b7} {}", f.tr("Page")),
+        Device::Pad => format!("LB / RB \u{b7} {}", f.tr("Page")),
+    };
+    if y + 18.0 * s < footer_top {
+        c.text(f.help, x + 3.0 * s, y + 14.0 * s, &fit(f.help, &turn, rail_w - x - 12.0 * s), colour::MUTED);
     }
     // The page.
     let left = rail_w + MAIN_PAD_X * s;

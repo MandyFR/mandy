@@ -983,9 +983,6 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $precompileUsedOnly = if ($PSBoundParameters.ContainsKey('PrecompileAll')) { -not $PrecompileAll } else { $PrecompileUsed }
-# Leonida: LEONIDA_WARM_AUTO_USED=1 (off by default) makes the precompile warm only the pipelines earlier runs drew with once
-# the list is long enough; -PrecompileAll given by hand keeps every known pipeline for this start.
-if ($PSBoundParameters.ContainsKey('PrecompileAll') -and $PrecompileAll) { $env:LEONIDA_WARM_AUTO_USED = '0' }
 # A value in single quotes for the restart's command line. PowerShell also takes the typographic quotes (U+2018,
 # U+2019, U+201A, U+201B) for one, so each is doubled, not only the ASCII one: a folder named with one ended the string.
 function ConvertTo-Quoted([string]$text) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'" }
@@ -1056,6 +1053,12 @@ Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyC
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_PYTHON'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+# Begin of the warm auto-used block.
+# Leonida: LEONIDA_WARM_AUTO_USED=1 (beta defaults, -More or the menu; off otherwise) makes the precompile warm only the
+# pipelines earlier runs drew with once the list is long enough. -PrecompileAll given by hand keeps every known pipeline
+# for this start: set in $settings, which is what reaches the environment below (an Env: assignment here is cleared above).
+if ($PSBoundParameters.ContainsKey('PrecompileAll') -and $PrecompileAll) { $settings.LEONIDA_WARM_AUTO_USED = '0' }
+# End of the warm auto-used block.
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 # Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
 # pc_prompt_glyphs.gfx and ps_prompt_glyphs.gfx in their place (docs/prompt_glyphs.md), or ps_live_prompt_glyphs.gfx
@@ -1205,7 +1208,11 @@ if (-not $NoPrecompile) {
             $warmArgs += '--used'
             Write-Host 'Precompiling the pipelines earlier runs drew with ...'
         } else {
-            Write-Host 'Precompiling every pipeline recorded in earlier runs ...'
+            if ($env:LEONIDA_WARM_AUTO_USED -eq '1') {
+                Write-Host 'Precompiling the pipelines earlier runs drew with when enough are listed (LEONIDA_WARM_AUTO_USED; -PrecompileAll warms every one) ...'
+            } else {
+                Write-Host 'Precompiling every pipeline recorded in earlier runs ...'
+            }
             Write-Host '  The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited.'
             Write-Host '  Parallel compilers can use several GB of system RAM. Use -PrecompileUsed for a smaller warm-up.'
         }

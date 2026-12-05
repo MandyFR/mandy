@@ -4290,7 +4290,15 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// unless `0`: `crate::hwrt::freed_gathered`). After Darner
 /// (TrustNo1/Darner, GPL-3.0-or-later) commit 7a9d3fd by f41.
 pub fn title_memory_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
-    let _freed = FreedGathered::begin();
+    let _freed = FreedGathered::begin(crate::hwrt::FreedBy::Aliases);
+    f()
+}
+
+/// [`title_memory_freed_gathered`] for `XMemMapPhysicalPagesScatter`
+/// (`LEONIDA_HWRT_FREED_GATHERED_SCATTER`): the same, counted apart in the
+/// hardware RT's 5 s lines (`crate::hwrt::report_line`).
+pub fn title_memory_scatter_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
+    let _freed = FreedGathered::begin(crate::hwrt::FreedBy::Scatter);
     f()
 }
 
@@ -4315,16 +4323,17 @@ fn freed_later(at: usize, len: usize) -> bool {
 }
 
 /// [`FREED`] for the time it lives; the outermost hands the ranges to the ray
-/// tracing as it goes, after the copy's changes and before its call returns.
-struct FreedGathered(bool);
+/// tracing as it goes, after the copy's changes and before its call returns
+/// (counted as the outermost copy's kind).
+struct FreedGathered(bool, crate::hwrt::FreedBy);
 
 impl FreedGathered {
-    fn begin() -> Self {
+    fn begin(by: crate::hwrt::FreedBy) -> Self {
         let on = crate::hwrt::freed_gathered();
         if on {
             FREED.with(|f| f.borrow_mut().0 += 1);
         }
-        Self(on)
+        Self(on, by)
     }
 }
 
@@ -4341,7 +4350,8 @@ impl Drop for FreedGathered {
         if !freed.is_empty() {
             #[cfg(test)]
             HANDED.with(|h| h.borrow_mut().push(freed.clone()));
-            crate::hwrt::title_memory_freed_many(&freed);
+            crate::hwrt::note_freed_scope(self.1);
+            crate::hwrt::title_memory_freed_many(&freed, self.1);
         }
     }
 }
@@ -5373,12 +5383,14 @@ mod tests {
     #[test]
     fn a_page_mapping_copys_unmapped_views_wait_for_its_end() {
         assert!(!freed_later(0x1000, 0x1000), "outside a copy: at once");
+        // `LEONIDA_HWRT_FREED_GATHERED=0`: no copy holds anything back.
+        let on = crate::hwrt::freed_gathered();
         let held = title_memory_freed_gathered(|| {
-            assert!(freed_later(0x1000, 0x1000));
-            title_memory_freed_gathered(|| assert!(freed_later(0x3000, 0x2000)));
+            assert_eq!(freed_later(0x1000, 0x1000), on);
+            title_memory_freed_gathered(|| assert_eq!(freed_later(0x3000, 0x2000), on));
             FREED.with(|f| f.borrow().clone())
         });
-        if crate::hwrt::freed_gathered() {
+        if on {
             assert_eq!(held, (1, vec![(0x1000, 0x1000), (0x3000, 0x2000)]), "the inner copy's end hands nothing on");
         }
         assert_eq!(FREED.with(|f| f.borrow().clone()), (0, Vec::new()), "the outermost took them");
@@ -5412,6 +5424,31 @@ mod tests {
             title_memory_unmapping(at as usize, len as usize);
         }
         assert_eq!(handed(), each.iter().map(|&r| vec![r]).collect::<Vec<_>>(), "outside a copy: a walk each");
+        // The 5 s line's counters (`crate::hwrt::freed_walks`): an
+        // `XMemMapPhysicalPagesScatter` copy over the N counts one copy, N
+        // ranges, one walk. No other test counts scatter copies; the page
+        // walks are shared with tests on other threads (at least N).
+        use crate::hwrt::{FreedBy, freed_walks};
+        let (sc, pg) = (FreedBy::Scatter as usize, FreedBy::Page as usize);
+        let before = freed_walks();
+        title_memory_scatter_freed_gathered(|| {
+            for &(at, len) in &each {
+                title_memory_unmapping(at as usize, len as usize);
+            }
+        });
+        let after = freed_walks();
+        let delta = |what: usize, by: usize| after[what][by] - before[what][by];
+        if crate::hwrt::freed_gathered() {
+            assert_eq!(handed(), vec![each.clone()]);
+            assert_eq!((delta(0, sc), delta(1, sc), delta(2, sc)), (1, N as u64, 1), "one copy, N ranges, one walk");
+        } else {
+            assert_eq!(handed().len(), N);
+            assert_eq!((delta(0, sc), delta(1, sc), delta(2, sc)), (0, 0, 0), "switched off: nothing gathered");
+            assert!(delta(2, pg) >= N as u64, "switched off: a walk each");
+        }
+        title_memory_unmapping(each[0].0 as usize, each[0].1 as usize);
+        assert!(freed_walks()[2][pg] > after[2][pg], "outside a copy: a page walk");
+        handed();
         // SAFETY: our placeholders, nothing mapped in them.
         unsafe {
             for block in 0..N {
