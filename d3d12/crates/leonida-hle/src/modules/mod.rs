@@ -19,6 +19,8 @@ pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 #[cfg(windows)]
+pub mod bcpack_cache;
+#[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
 pub mod ffx;

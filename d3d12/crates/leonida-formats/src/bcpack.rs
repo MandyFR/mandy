@@ -146,6 +146,11 @@ impl Reader<'_> {
     }
 }
 
+/// What fixes the decoder's output: its source and its tables. A cache of decoded results
+/// (`leonida-hle`'s `bcpack_cache`) hashes these into its key, so a change to either makes
+/// every older entry unreachable.
+pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), include_bytes!("bcpack-tables.bin")];
+
 impl Tables {
     /// The tables Leonida ships with.
     pub fn builtin() -> Result<Tables, Error> {

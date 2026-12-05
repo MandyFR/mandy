@@ -1816,7 +1816,15 @@ extern "system" fn query_queue1(this: QueueRef, info: *mut u8) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
+/// The decoder's version, for the BCPack cache's keys.
+static BCPACK_VERSION: OnceLock<[u8; 16]> = OnceLock::new();
+
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    execute_with(request, super::bcpack_cache::global())
+}
+
+/// [`execute`] with the BCPack cache it uses (none: off).
+fn execute_with(request: &Request, cache: Option<&super::bcpack_cache::Cache>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1865,23 +1873,61 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let _reading = leonida_gpu::timeline::span("streaming: reading the source");
         read_source(request).map_err(|hr| fail(hr, "reading the source"))?
     };
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let _inflating = leonida_gpu::timeline::span("streaming: inflating");
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
+    // Leonida (ported from CNF-Larp `larp-hle/src/modules/dstorage/store.rs`): with
+    // `LEONIDA_BCPACK_CACHE=1`, what this request's compressed bytes decoded to on an earlier run.
+    // The cache is read and written through a buffer of ours, never the destination: the title's
+    // memory can be write-combined (slow to read back), and a bad entry must not land in it.
+    let cache = cache.filter(|c| bc != 0 && c.worth(size));
+    let cache_key = cache.map(|_| {
+        let version = BCPACK_VERSION.get_or_init(super::bcpack_cache::decoder_version);
+        super::bcpack_cache::key(
+            version,
+            options & (ZLIB | BCPACK),
+            request.intermediate_size,
+            request.destination_size,
+            &source,
+        )
+    });
+    let mut scratch: Vec<u8> = Vec::new();
+    // The console's order: zlib first, then BCPack. (Only when the cache has no answer.)
+    let mut unpacked: Option<Vec<u8>> = None;
     into_destination(request, size, |out| match tables {
         Some(tables) => {
+            let cached = cache.zip(cache_key.as_ref());
+            if let Some((cache, key)) = cached {
+                let _reading = leonida_gpu::timeline::span("streaming: BCPack cache read");
+                if cache.get_into(key, &mut scratch, out.len()) {
+                    out.copy_from_slice(&scratch);
+                    return Ok(out.len());
+                }
+            }
+            let packed: &[u8] = if options & ZLIB != 0 {
+                if unpacked.is_none() {
+                    let _inflating = leonida_gpu::timeline::span("streaming: inflating");
+                    let mut packed = vec![0; request.intermediate_size as usize];
+                    let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+                    packed.truncate(n);
+                    unpacked = Some(packed);
+                }
+                unpacked.as_deref().unwrap_or_default()
+            } else {
+                &source
+            };
             let _unpacking = leonida_gpu::timeline::span("streaming: unpacking BCPack");
-            bcpack_dump(bc, &source, out.len());
-            bcpack::decode(bc, &source, out, tables)
-                .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            bcpack_dump(bc, packed, out.len());
+            let Some((cache, key)) = cached else {
+                return bcpack::decode(bc, packed, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()));
+            };
+            // Decoded into our own buffer, copied once to the destination, and the buffer handed to
+            // the cache's writer thread.
+            scratch.clear();
+            scratch.resize(out.len(), 0);
+            bcpack::decode(bc, packed, &mut scratch, tables).map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+            out.copy_from_slice(&scratch);
+            cache.put(key, std::mem::take(&mut scratch));
+            Ok(out.len())
         }
         None => {
             let _inflating = leonida_gpu::timeline::span("streaming: inflating");
@@ -2940,6 +2986,44 @@ mod tests {
         enqueue_status(queue, array, 0);
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, bc4_blocks());
+    }
+
+    /// A BCPack request through [`execute_with`], and the cache's part in it, with data made by hand.
+    #[test]
+    fn a_cache_hit_gives_the_bytes_a_decode_gives() {
+        with_test_tables();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = super::super::bcpack_cache::Cache::open(cache_dir.path(), 1 << 30, [3; 16]);
+        cache.allow_small();
+        cache.settle();
+        let zlib = compress_zlib(&BC4_STREAM);
+        for (options, source, intermediate) in [(ZLIB | 4 << 1, zlib, BC4_STREAM.len() as u32), (4 << 1, BC4_STREAM.to_vec(), 0)] {
+            let (_dir, file) = file_with(&source);
+            let mut r = request(options, std::ptr::null_mut(), 16, file, 0, source.len());
+            r.intermediate_size = intermediate;
+            let mut run = |cache: Option<&super::super::bcpack_cache::Cache>| {
+                let mut out = [0u8; 16];
+                r.destination = out.as_mut_ptr().cast();
+                execute_with(&r, cache).unwrap();
+                out
+            };
+            let plain = run(None);
+            assert_eq!(plain, bc4_blocks());
+            // The first time through the cache: a miss, decoded and stored.
+            assert_eq!(run(Some(&cache)), plain);
+            cache.settle();
+            let hits = cache.hits();
+            // The second: a hit, the same bytes.
+            assert_eq!(run(Some(&cache)), plain);
+            assert_eq!(cache.hits(), hits + 1, "options {options:#x}");
+        }
+        // An entry that was damaged is not used: the request still gets the right bytes.
+        cache.damage_all();
+        let (_dir, file) = file_with(&BC4_STREAM);
+        let mut out = [0u8; 16];
+        let r = request(4 << 1, out.as_mut_ptr().cast(), 16, file, 0, BC4_STREAM.len());
+        execute_with(&r, Some(&cache)).unwrap();
         assert_eq!(out, bc4_blocks());
     }
 
