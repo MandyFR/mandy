@@ -46,6 +46,29 @@ fn gain() -> f32 {
     })
 }
 
+/// Whether a command's two gains are a ramp over the block (`LEONIDA_DSP_RAMP=1`)
+/// instead of the first one held for the whole block (the default).
+fn ramp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_DSP_RAMP").is_some_and(|v| v == "1"))
+}
+
+// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-hle/src/modules/dsp.rs
+// (`ramp`), itself based on CNF-Larp.
+/// `XDspCommand`'s scales: frame `i` of the block is multiplied by
+/// `begin + i * (end - begin) / frames` (both 1.0: unchanged).
+fn ramp(output: &mut [f32], frames: u32, channels: u32, [begin, end]: [f32; 2]) {
+    if (begin, end) == (1.0, 1.0) || frames == 0 {
+        return;
+    }
+    let step = (end - begin) / frames as f32;
+    let channels = channels.max(1) as usize;
+    for (i, frame) in output.chunks_mut(channels).enumerate() {
+        let scale = begin + i as f32 * step;
+        frame.iter_mut().for_each(|s| *s *= scale);
+    }
+}
+
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
@@ -247,7 +270,12 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
-        convolver.process(input, output, command.gains[0] * gain());
+        if ramp_on() {
+            convolver.process(input, output, gain());
+            ramp(output, stream.frames, stream.channels, command.gains);
+        } else {
+            convolver.process(input, output, command.gains[0] * gain());
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -351,6 +379,22 @@ mod tests {
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn ramp_scales_each_frame_from_begin_towards_end() {
+        let mut block = vec![1f32; 4];
+        ramp(&mut block, 4, 1, [0.0, 1.0]);
+        assert_eq!(block, [0.0, 0.25, 0.5, 0.75]);
+        // stereo: both channels of a frame share a scale
+        let mut stereo = vec![2f32; 8];
+        ramp(&mut stereo, 4, 2, [1.0, 0.0]);
+        assert_eq!(stereo, [2.0, 2.0, 1.5, 1.5, 1.0, 1.0, 0.5, 0.5]);
+        // unity gains leave the block as it was, bit for bit
+        let mut same = vec![0.1f32, -0.7, 3.0];
+        let before = same.clone();
+        ramp(&mut same, 3, 1, [1.0, 1.0]);
+        assert_eq!(same, before);
     }
 
     #[test]
