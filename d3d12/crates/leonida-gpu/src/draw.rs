@@ -1574,6 +1574,8 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The R9G9B9E5 views of a table found while its key is made ([`State::tables`]), kept for the next one.
+    cast_scratch: Vec<(u32, View)>,
     /// The views of tables read in place that this list brought up to date for a shader that reads them, by a hash
     /// of the record's words, the tested depth target and the side ([`entry_once`]): the list's epoch then, whether
     /// the view was of that depth target, and whether it showed an aliased texture.
@@ -3560,18 +3562,23 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            // (Ported from CNF-Larp crates/larp-gpu/src/draw.rs, "zero allocation in bind": two slots on the
+            // stack in place of a vector made at every change of heaps.)
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut heaps_len = 0;
             if let Some(h) = view_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[heaps_len] = Some(h);
+                heaps_len += 1;
             }
             if let Some(h) = sampler_heap {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[heaps_len] = Some(h);
+                heaps_len += 1;
             }
-            if !heaps.is_empty() {
+            if heaps_len != 0 {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.SetDescriptorHeaps(&heaps[..heaps_len]) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -6307,31 +6314,27 @@ impl State {
                 self.views_untold |= untold;
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            // (Ported from CNF-Larp crates/larp-gpu/src/draw.rs `Scratch`: on the stack, no allocation
+            // for the usual few indices.)
+            let mut selected: Few<u32, 16> = Few::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
             // The descriptors the shader moves halves through are made too,
             // and the table reaches them: they may lie past the range starts
             // the entries give (a range of several views names only its
             // first; review on #927).
-            selected.extend(
-                half.iter()
-                    .filter(|&&(s, _)| s == slot)
-                    .map(|&(_, at)| at / 8),
-            );
-            selected.sort_unstable();
-            selected.dedup();
+            for &(_, at) in half.iter().filter(|&&(s, _)| s == slot) {
+                selected.push(at / 8);
+            }
+            selected.sort_dedup();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -6359,9 +6362,11 @@ impl State {
                         h.add([u32::MAX - 1, slot.into(), k]);
                     }
                 }
-                let mut cast_views = Vec::new();
+                // (Kept in the state from one bind to the next: ported from CNF-Larp crates/larp-gpu/src/draw.rs
+                // `Scratch`, `mem::take` and back, in place of a vector made for each table.)
+                let mut cast_views = std::mem::take(&mut self.cast_scratch);
                 crate::descriptor::host::table_r9g9b9e5_views(table, n, &mut cast_views);
-                for (k, view) in cast_views {
+                for (k, view) in cast_views.drain(..) {
                     if !(check_cast_conflict && cast_conflict(table + u64::from(k) * 32))
                         && let Some(cs) = crate::descriptor::host::view_cast_serial(&view)
                     {
@@ -6369,6 +6374,7 @@ impl State {
                         h.add([u32::MAX - 3, slot.into(), (cs >> 32) as u32]);
                     }
                 }
+                self.cast_scratch = cast_views;
                 (if content { std::ptr::from_ref(heap) as u64 | 1 } else { table }, n, h.0)
             };
             // The title's own slots of this table.
@@ -6417,7 +6423,7 @@ impl State {
                         aliased |= readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -8152,6 +8158,27 @@ impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
 }
 
 impl<T: Copy, const N: usize> Few<T, N> {
+    /// Sorted, without the repeats: `Vec::sort_unstable` then `Vec::dedup`.
+    fn sort_dedup(&mut self)
+    where
+        T: Ord,
+    {
+        if self.many.is_empty() {
+            self.few[..self.len].sort_unstable();
+            let mut kept = 0;
+            for at in 0..self.len {
+                if kept == 0 || self.few[kept - 1] != self.few[at] {
+                    self.few[kept] = self.few[at];
+                    kept += 1;
+                }
+            }
+            self.len = kept;
+        } else {
+            self.many.sort_unstable();
+            self.many.dedup();
+        }
+    }
+
     fn push(&mut self, what: T) {
         if self.many.is_empty() && self.len < N {
             self.few[self.len] = what;
@@ -8810,7 +8837,33 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_of_frame, is_depth_srv, staging_budget_per_frame};
+    use super::{Few, first_of_frame, is_depth_srv, staging_budget_per_frame};
+
+    /// `Few::sort_dedup` gives what the vector it replaced gave (`sort_unstable`, `dedup`), inline and spilled over.
+    #[test]
+    fn few_sort_dedup_is_the_vector_sort_dedup() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for len in 0..40usize {
+            for modulus in [1u32, 3, 9, 100] {
+                let mut few: Few<u32, 16> = Few::default();
+                let mut vec = Vec::new();
+                for _ in 0..len {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let v = (seed % u64::from(modulus)) as u32;
+                    few.push(v);
+                    vec.push(v);
+                }
+                few.sort_dedup();
+                vec.sort_unstable();
+                vec.dedup();
+                assert_eq!(&*few, &vec[..], "len {len} modulus {modulus}");
+                assert_eq!(few.last(), vec.last());
+                assert_eq!(few.is_empty(), vec.is_empty());
+            }
+        }
+    }
 
     /// A frame is new once, with the look before the swap and without it; the look leaves
     /// the word as it is when the frame is the one it holds.
