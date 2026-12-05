@@ -100,6 +100,10 @@ def main(argv=None):
     parser.add_argument("--shard", type=shard_spec, default=(0, 1), metavar="K/N",
                         help="run only every N-th path, starting at the K-th (default: 0/1, all)")
     args = parser.parse_args(argv)
+    if sys.version_info < (3, 12) and os.environ.get("LEONIDA_ALLOW_OLD_PYTHON") != "1":
+        print(f"Python 3.12 or newer is required; this is {sys.version.split()[0]} at {sys.executable}. "
+              "Use py -3.12 or python3.12.", file=sys.stderr)
+        return 3
     # Unicode line separators can occur in filenames. Only stdin's newlines separate paths.
     paths = [path for path in sys.stdin.read().split("\n") if path]
     index, count = args.shard
