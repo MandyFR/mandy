@@ -840,6 +840,32 @@ pub(crate) fn precompiling() -> bool {
     PRECOMPILING.load(Ordering::Relaxed)
 }
 
+/// `LEONIDA_PRECOMPILE_STUCK=1` (off by default): the hold on the title ends early when a few pipelines of the book
+/// are left and none has been made for `LEONIDA_PRECOMPILE_STUCK_S` (90; 10 to 600) seconds: a compile that does not
+/// end (the driver's compiler in a loop) then costs those seconds, not the whole bound
+/// (`LEONIDA_PRECOMPILE_ALL_MAX_S`). Taken as at the bound: the book's pipelines still waiting leave the queue.
+///
+/// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-gpu/src/pipeline/make.rs (`STUCK_LEFT`, `STUCK_AFTER`),
+/// itself based on CNF-Larp; there the release is on by default, here it is a switch.
+fn precompile_stuck_release() -> bool {
+    crate::asked!("LEONIDA_PRECOMPILE_STUCK")
+}
+
+/// Pipelines left at most for the hold to count as stuck.
+const STUCK_LEFT: u64 = 16;
+
+/// How long without a pipeline made makes the hold stuck (`LEONIDA_PRECOMPILE_STUCK_S`).
+fn stuck_after() -> Duration {
+    let asked = std::env::var("LEONIDA_PRECOMPILE_STUCK_S").ok();
+    Duration::from_secs(asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(90).clamp(10, 600))
+}
+
+/// Whether the precompilation is stuck: `waiting` pipelines are left (1 to [`STUCK_LEFT`]) and none was made for
+/// `idle`, which reaches `after`.
+fn is_stuck(waiting: u64, idle: Duration, after: Duration) -> bool {
+    (1..=STUCK_LEFT).contains(&waiting) && idle >= after
+}
+
 /// Pipelines described from the book and started in one batch.
 const PRECOMPILE_BATCH: usize = 4096;
 
@@ -964,8 +990,20 @@ fn precompile(dir: &std::path::Path, armed: Instant, hold: &Hold) {
     // Started all it will: the hold ends when the queue is empty for 3 s, or at the bound.
     let mut empty_since: Option<Instant> = None;
     let mut said = Instant::now();
+    let stuck = precompile_stuck_release().then(stuck_after);
+    let mut progress = (PRECOMPILED.load(Ordering::Relaxed), Instant::now());
     while !stopped {
         let waiting = WAITING.load(Ordering::Relaxed);
+        let made = PRECOMPILED.load(Ordering::Relaxed);
+        if made != progress.0 {
+            progress = (made, Instant::now());
+        } else if let Some(after) = stuck
+            && is_stuck(waiting, progress.1.elapsed(), after)
+        {
+            tracing::warn!(waiting, idle_s = progress.1.elapsed().as_secs(), "precompilation of the book: stuck, the title goes on without the rest (LEONIDA_PRECOMPILE_STUCK=1)");
+            stopped = true;
+            break;
+        }
         if waiting == 0 {
             let since = *empty_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(3) {
@@ -2108,6 +2146,28 @@ fn next(screens_only: bool) -> Arc<Pending> {
     }
 }
 
+/// As [`next`], for a worker that may have no work any more: an `extra` worker (`precompile_all_cores`) gives up,
+/// with nothing taken, as soon as the hold on the title is over (checked under the queue's lock before each take, and
+/// every 200 ms while it waits).
+fn next_for(screens_only: bool, extra: bool) -> Option<Arc<Pending>> {
+    if !extra {
+        return Some(next(screens_only));
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if !precompiling() {
+            return None;
+        }
+        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+            return Some(p);
+        }
+        queue = AVAILABLE
+            .wait_timeout(queue, Duration::from_millis(200))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
 /// Stack of each pipeline worker: room for the driver's shader compiler,
 /// which runs on it. On Windows this is reserved address space, committed
 /// only as used; Wine commits the whole of it (see [`pipeline_stack`]).
@@ -2161,6 +2221,23 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+/// `LEONIDA_PRECOMPILE_ALL_CORES=1` (off by default, with `LEONIDA_PRECOMPILE_ALL=1`): while the title is held for the
+/// precompilation of the book, every processor makes pipelines (workers beyond the usual count, idle outside the hold)
+/// and the workers run at normal priority instead of below it. After the hold they go back. A worker the compiler's crash
+/// replaces ([`worker_lost`]) is an extra one too (the flag is kept by slot, [`guard::is_extra`]). With
+/// `LEONIDA_PIPELINE_BOOST=1` the priority is set at every pipeline: the hold's normal priority is given there too.
+///
+/// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-gpu/src/pipeline/make.rs (`workers`, `holding_input`),
+/// itself based on CNF-Larp.
+fn precompile_all_cores() -> bool {
+    precompile_all() && crate::asked!("LEONIDA_PRECOMPILE_ALL_CORES")
+}
+
+/// The workers to add to `usual` for every processor to work (at most 32 in all).
+fn extra_workers(usual: usize, processors: usize) -> usize {
+    processors.clamp(usual, 32) - usual
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -2179,8 +2256,18 @@ fn workers() -> bool {
         guard::start(worker_lost);
         for i in 0..workers + screens {
             let slot = guard::next_slot();
-            if spawn_worker(slot, i >= workers) {
+            if spawn_worker(slot, i >= workers, false) {
                 running = true;
+            }
+        }
+        // More for the hold, every processor in all (`LEONIDA_PRECOMPILE_ALL_CORES=1`).
+        if precompile_all_cores() {
+            let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+            let extra = extra_workers(workers, processors);
+            tracing::info!(extra, "pipeline workers: more while the title is held (LEONIDA_PRECOMPILE_ALL_CORES=1)");
+            for _ in 0..extra {
+                let slot = guard::next_slot();
+                spawn_worker(slot, false, true);
             }
         }
         running
@@ -2190,13 +2277,15 @@ fn workers() -> bool {
 /// Starts one worker: one for passes over the screen alone, or one of the
 /// others. The guard gives it a slot, and another worker takes its place if
 /// the driver's compiler crashes under it ([`worker_lost`]).
-fn spawn_worker(slot: usize, screens_only: bool) -> bool {
+fn spawn_worker(slot: usize, screens_only: bool, extra: bool) -> bool {
+    guard::set_extra(slot, extra);
     let spawned = worker_builder(slot)
         .spawn(move || {
             guard::attach(slot);
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself
             // (`LEONIDA_PIPELINE_LOWEST=0`: level with it, as before).
+            let all_cores = precompile_all_cores();
             let lowest = !screens_only && lowest_workers();
             // SAFETY: a plain call on our own thread.
             unsafe {
@@ -2212,8 +2301,17 @@ fn spawn_worker(slot: usize, screens_only: bool) -> bool {
             };
             // Whether a boost may have left this thread above its base.
             let mut raised = false;
+            // Whether the hold on the title has put this thread at normal priority (`precompile_all_cores`).
+            let mut held_up = false;
             loop {
-                let p = next(screens_only);
+                if extra && !precompiling() {
+                    // Only for the hold.
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                let Some(p) = next_for(screens_only, extra) else { continue };
+                // Judged after the take, which may have waited through the end of the hold.
+                let held = all_cores && precompiling();
                 if boosting() {
                     // Set at every pipeline: a waiting draw may have raised this thread during the last one.
                     // (Under the order of the waits: a draw begins to wait before or after this, not
@@ -2227,19 +2325,23 @@ fn spawn_worker(slot: usize, screens_only: bool) -> bool {
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
-                        let priority = if waited { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
+                        // (The boost sets the priority at every pipeline, so the hold's normal priority is given here too.)
+                        let priority = if waited || held { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
+                    held_up = held;
                     raised = true;
-                } else if raised {
+                } else if raised || held_up != held {
                     // BOOST was cut (LEONIDA_AB) after a boost: a draw that was waiting when it
                     // went off never lowers this thread (`wait_ends` is not called without it),
-                    // so the lowering always happens here.
+                    // so the lowering always happens here. Also where the hold's priority begins or ends.
                     raised = false;
+                    held_up = held;
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(base_priority(screens_only)));
+                        let priority = if held { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY(base_priority(screens_only)) };
+                        let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
                 }
                 {
@@ -2321,7 +2423,7 @@ fn worker_lost(slot: usize, p: Arc<Pending>, screens_only: bool) {
     WAITING.fetch_sub(1, Ordering::Relaxed);
     // (No save here: the library's locks may be the parked worker's, and the
     // next pipeline made saves anyway.)
-    if !spawn_worker(slot, screens_only) {
+    if !spawn_worker(slot, screens_only, guard::is_extra(slot)) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }
@@ -3125,9 +3227,44 @@ mod tests {
         assert!(!p.lets_go(), "once asked for, it stays");
     }
 
+    #[test]
+    fn the_hold_is_stuck_only_with_a_few_left_and_none_made_for_long() {
+        let after = Duration::from_secs(90);
+        assert!(is_stuck(1, after, after));
+        assert!(is_stuck(STUCK_LEFT, Duration::from_secs(200), after));
+        assert!(!is_stuck(0, Duration::from_secs(200), after), "nothing left is the normal end");
+        assert!(!is_stuck(STUCK_LEFT + 1, Duration::from_secs(200), after), "many left: still working");
+        assert!(!is_stuck(3, Duration::from_secs(89), after));
+    }
+
+    /// The tests that read or set the hold on the title (a process-wide flag) run one at a time.
+    static HOLD_TESTS: Mutex<()> = Mutex::new(());
+
+    /// An extra worker takes nothing once the hold is over, and its flag passes to the worker that replaces it.
+    #[test]
+    fn an_extra_worker_takes_nothing_outside_the_hold_and_its_replacement_is_extra() {
+        let _serial = HOLD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!precompiling());
+        assert!(next_for(false, true).is_none());
+        assert!(next_for(true, true).is_none());
+        guard::set_extra(100, true);
+        assert!(guard::is_extra(100));
+        guard::set_extra(100, false);
+        assert!(!guard::is_extra(100));
+    }
+
+    #[test]
+    fn every_processor_works_in_the_hold_up_to_32() {
+        assert_eq!(extra_workers(10, 16), 6);
+        assert_eq!(extra_workers(16, 24), 8);
+        assert_eq!(extra_workers(16, 64), 16);
+        assert_eq!(extra_workers(10, 4), 0, "never fewer than the usual");
+    }
+
     /// The hold on the title's input goes with the thread that holds it, also when that panics.
     #[test]
     fn the_hold_is_let_go_when_its_thread_ends_or_panics() {
+        let _serial = HOLD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let hold = Hold::arm();
         assert!(crate::PIPELINES_HOLD_INPUT.load(Ordering::Relaxed) && precompiling());
         hold.give_input();
