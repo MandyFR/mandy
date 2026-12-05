@@ -88,6 +88,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod poolshare;
+#[cfg(windows)]
 mod port_journal;
 #[cfg(windows)]
 mod port;
@@ -198,6 +200,8 @@ pub fn ab_on_change(hook: fn(&str, bool)) {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
+#[cfg(windows)]
+pub use poolshare::alias_pool_section;
 #[cfg(windows)]
 pub use inplace::{title_memory_aliases, title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

@@ -330,6 +330,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    crate::poolshare::section_gone(section);
     let whole = {
         let mut v = views_mut();
         v.whole.remove(&section)
@@ -340,6 +341,28 @@ pub fn title_memory_section_gone(section: usize) {
         // (`crate::watch::title_memory_reading`), which came before this.
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
     }
+}
+
+/// The 64 KiB physical pages `(section, offset)` that the views of sections `pool` accepts show at each page of
+/// `[at, end)` (`at` on a page), in address order; pages no such view shows are left out. Asked without waiting:
+/// `None` while the runtime changes its views.
+pub(crate) fn pages_under(at: usize, end: usize, pool: impl Fn(usize) -> bool) -> Option<Vec<(usize, u64)>> {
+    let v = VIEWS.try_read().ok()?;
+    let mut pages = Vec::new();
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+    for (&base, &(len, section, offset)) in first.into_iter().filter_map(|b| v.views.get_key_value(&b)).chain(v.views.range(at.saturating_add(1)..end)) {
+        if !pool(section) {
+            continue;
+        }
+        let from = base.max(at);
+        let to = (base + len).min(end);
+        let mut page = from;
+        while page < to {
+            pages.push((section, offset + (page - base) as u64));
+            page += K64 - page % K64;
+        }
+    }
+    Some(pages)
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -1400,6 +1423,24 @@ pub(crate) mod tests {
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
     /// views from elsewhere it is scattered; over a gap it has holes.
+    #[test]
+    fn the_pages_under_a_range_are_those_of_the_pool_views() {
+        const K64: usize = 64 << 10;
+        // Addresses and handles nothing else uses.
+        let at = 0x7ff2_0000_0000_usize;
+        // The pool's section 91 at two places, one of them showing the page the other does; section 92 is not the pool's.
+        super::title_memory_view(at, 2 * K64, 91, 3 * K64 as u64);
+        super::title_memory_view(at + 4 * K64, K64, 91, 4 * K64 as u64);
+        super::title_memory_view(at + 6 * K64, K64, 92, 0);
+        let pool = |s: usize| s == 91;
+        let pages = super::pages_under(at, at + 8 * K64, pool).unwrap();
+        assert_eq!(pages, vec![(91, 3 * K64 as u64), (91, 4 * K64 as u64), (91, 4 * K64 as u64)]);
+        // A range inside a view: its page only.
+        assert_eq!(super::pages_under(at + K64, at + 2 * K64, pool).unwrap(), vec![(91, 4 * K64 as u64)]);
+        // Where nothing is shown: nothing.
+        assert!(super::pages_under(at + 2 * K64, at + 4 * K64, pool).unwrap().is_empty());
+    }
+
     #[test]
     fn the_views_say_how_much_of_a_range_is_there() {
         const K64: usize = 64 << 10;

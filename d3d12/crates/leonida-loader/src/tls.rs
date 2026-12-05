@@ -170,6 +170,28 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
     bail!("no free page near the image for TLS thunks")
 }
 
+/// `len` writable, zeroed bytes within `rel32` reach of `[base, base + size)`, leaked like [`near`]'s page.
+///
+/// Ported from CNF-Larp `crates/larp-loader/src/tls.rs` `near_block` (GPL-3.0-or-later, with Moon's leave).
+pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
+    const GRANULE: usize = 0x1_0000;
+    if size >= 1 << 30 {
+        bail!("image too large for a block of ours within rel32 reach");
+    }
+    let above = (base + size).next_multiple_of(GRANULE);
+    for k in 0..(1usize << 14) {
+        for hint in [base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE), Some(above + k * GRANULE)] {
+            let Some(hint) = hint else { continue };
+            // SAFETY: a fresh allocation at a free address, or null.
+            let p = unsafe { VirtualAlloc(hint as *const c_void, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            if !p.is_null() {
+                return Ok(p.cast());
+            }
+        }
+    }
+    bail!("no free block near the image")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

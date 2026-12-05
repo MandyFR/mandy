@@ -48,6 +48,8 @@ pub mod xgameui;
 pub(crate) mod memclass;
 #[cfg(windows)]
 pub mod xmem;
+#[cfg(windows)]
+pub(crate) mod xmem_alias;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;

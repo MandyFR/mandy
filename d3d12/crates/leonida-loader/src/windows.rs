@@ -131,6 +131,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if unsafe { crate::wcdemand::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("write-combined heap on demand ({})", crate::wcdemand::WC_ON_DEMAND_ENV);
     }
+    // Leonida: the alias pool enlarged (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the page count of its allocation and
+    // its table of page numbers, placed only for the 1.0.2.1 hash and the bytes they replace.
+    // SAFETY: just mapped, and no title code has run.
+    if unsafe { crate::alias_pool::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("alias pool enlarged ({})", crate::alias_pool::ALIAS_POOL_ENV);
+    }
     // Leonida: the game patches after VI-Patch (`vipatch.rs`, docs/vi_patch.md), for the title's executable
     // only (its DLLs come here too): 60 frames a second always, the others by their switches.
     if !loaded.info.is_dll() {
