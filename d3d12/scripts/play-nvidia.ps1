@@ -1000,7 +1000,8 @@ if (-not $NoPrecompile) {
             # A runtime that cannot be run at all (a file that is not an executable) throws PowerShell's own
             # ApplicationFailedException here, whatever the ErrorActionPreference: said and stepped over, so the
             # start below reports it in this script's words instead of ending on that error.
-            Write-Host '  The runtime could not be started: nothing was precompiled.'
+            Write-Host ("  The runtime could not be started ({0}, {1}): nothing was precompiled." -f
+                $_.Exception.GetType().Name, $leonida)
         }
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
@@ -1084,7 +1085,8 @@ if (-not $NoPrecompile) {
                 ForEach-Object { Write-Host "  $_" }
         } catch {
             # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.
-            Write-Host '  The runtime could not be started: no pipeline was warmed.'
+            Write-Host ("  The runtime could not be started ({0}, {1}): no pipeline was warmed." -f
+                $_.Exception.GetType().Name, $leonida)
         }
         if ($dxNoted -and (Test-Path $pipelineDir)) {
             # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
