@@ -308,7 +308,7 @@ def _sload_const_offset(sym, ins):
     return off & ~3
 
 
-def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
+def _step_state(sym, scale, ptr_stride, vscale, ins, events=None, *, writes=None):
     """Advance symbolic SGPR origin/constants and descriptor-stride state by one instruction."""
     op = base_op(ins["op"])
     a = ins["args"]
@@ -440,8 +440,9 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
             else:
                 vscale.pop(r, None)
 
-    # Update SGPR symbolic state for writes.
-    _, writes = _split_operands(ins)
+    # Dataflow already resolved the writes for its must-write set.
+    if writes is None:
+        _, writes = _split_operands(ins)
     if not writes:
         return
 
@@ -674,7 +675,7 @@ def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=(), extr
             if base_op(ins["op"]) == "s_endpgm":
                 break
             _, writes = _split_operands(ins)
-            _step_state(sym, scale, pstride, vscale, ins, events=None)
+            _step_state(sym, scale, pstride, vscale, ins, writes=writes)
             written.update(writes)
         out_w = frozenset(written)
         for s in succ[b]:
@@ -732,7 +733,7 @@ def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=(), extr
             for r in reads:
                 if r in user_range and r not in written:
                     rbw.add(r)
-            _step_state(sym, scale, pstride, vscale, ins, events=events)
+            _step_state(sym, scale, pstride, vscale, ins, events=events, writes=writes)
             written.update(writes)
 
     # Assign the strongest observed kind to each read-before-write user SGPR.
