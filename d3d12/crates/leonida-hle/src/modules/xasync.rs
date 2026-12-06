@@ -1417,7 +1417,7 @@ mod tests {
             callback: None,
             internal: [0; 4],
         };
-        let id = 1_usize as *const c_void;
+        let id = std::ptr::dangling::<c_void>();
         assert_eq!(
             pending_with(&mut block, id, move || {
                 let _ = gate.recv();
