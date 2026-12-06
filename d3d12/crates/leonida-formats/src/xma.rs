@@ -546,6 +546,16 @@ impl Channel {
     }
 }
 
+/// The state a [`Decoder`] takes from one frame into the next, so another
+/// decoder can go on with the stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carry {
+    /// Each channel's last block length (an unused channel's as new).
+    pub block_len: [u16; 2],
+    /// Half a frame of overlap per channel, interleaved.
+    pub samples: Vec<i16>,
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -669,6 +679,47 @@ impl Decoder {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
         result
+    }
+
+    /// What this decoder takes into its next frame: each channel's last
+    /// block length and the half frame of overlap still to be added to. The
+    /// console's XMA contexts of one voice hand it on through an overlap
+    /// buffer.
+    pub fn carry(&self) -> Carry {
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
+        for i in 0..FRAME_SAMPLES / 2 {
+            for c in 0..self.channels {
+                samples.push(to_i16(self.ch[c].out[i]));
+            }
+        }
+        Carry {
+            block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16),
+            samples,
+        }
+    }
+
+    /// Goes on from what a decoder of the same channel count carried
+    /// ([`Decoder::carry`]). False, and the decoder left as new, for a carry
+    /// of another channel count or a block length no frame has.
+    pub fn resume(&mut self, carry: &Carry) -> bool {
+        self.reset();
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
+            return false;
+        }
+        let lengths_ok = (0..self.channels).all(|c| {
+            let len = usize::from(carry.block_len[c]);
+            (MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) && len.is_power_of_two()
+        });
+        if !lengths_ok {
+            return false;
+        }
+        for c in 0..self.channels {
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
+            for i in 0..FRAME_SAMPLES / 2 {
+                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+            }
+        }
+        true
     }
 
     /// The overlap left after the last frame, then silence: half a frame of
@@ -1179,6 +1230,57 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decoder resumed from another's carry has the same overlap (to one
+    /// 16-bit step) and block lengths, so it flushes the same tail; a carry
+    /// of another channel count or with a block length no frame has is
+    /// refused.
+    #[test]
+    fn a_carried_stream_goes_on_in_another_decoder() {
+        let mut first = Decoder::new(2, 48_000);
+        for c in 0..2 {
+            first.ch[c].prev_block_len = 256 >> c;
+            let gain = if c == 0 { 0.5 } else { -0.125 };
+            for i in 0..FRAME_SAMPLES / 2 {
+                first.ch[c].out[i] = (i as f32 / 40.0).sin() * gain;
+            }
+        }
+        let carry = first.carry();
+        assert_eq!(carry.block_len, [256, 128]);
+        assert_eq!(carry.samples.len(), FRAME_SAMPLES);
+        let mut next = Decoder::new(2, 48_000);
+        assert!(next.resume(&carry));
+        assert_eq!(
+            [next.ch[0].prev_block_len, next.ch[1].prev_block_len],
+            [256, 128]
+        );
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        first.flush(&mut a);
+        next.flush(&mut b);
+        assert_eq!(a.len(), b.len());
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1),
+            "the same tail"
+        );
+        assert!(a.iter().any(|&s| s != 0));
+
+        assert!(
+            !Decoder::new(1, 48_000).resume(&carry),
+            "another channel count"
+        );
+        let bad = Carry {
+            block_len: [100, 256],
+            ..carry
+        };
+        let mut refused = Decoder::new(2, 48_000);
+        assert!(!refused.resume(&bad), "not a block length");
+        let mut tail = Vec::new();
+        refused.flush(&mut tail);
+        assert!(
+            tail.iter().all(|&s| s == 0),
+            "a refused carry leaves the decoder as new"
+        );
+    }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {

@@ -1,3 +1,5 @@
+// Portions adapted from a GPL-3.0-or-later port, commit 1250552d, modified 2026-12-06.
+
 //! The console's audio hardware (`AcpHal.dll`):
 //!
 //! * the APU heap: host memory with 32-bit device addresses;
@@ -308,9 +310,19 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+//
+// The overlap buffer (word 8) links one voice's consecutive contexts: the
+// title copies its address from one context to the next. By default each
+// context decodes from a cold state and flushes its tail into its output,
+// and the buffer is ignored. With `LEONIDA_XMA_CARRY=1`, a context with a
+// buffer that runs out of input keeps its decoder's state (`xma::Carry`) on
+// our side, under the buffer's address, instead of flushing it; a context
+// enabled with that address within `CARRY_LIFETIME` goes on from it, so the
+// seam is not decoded from a cold state. Nothing is written to the buffer.
+// shortcut: with the switch on, a voice that ends on a context with an
+// overlap buffer loses its last half frame (5 ms at 48 kHz), and a buffer
+// reused at once for another sound inherits the carry; neither is told
+// apart from a voice going on.
 
 use leonida_formats::xma;
 
@@ -325,8 +337,77 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
+/// The context's sample rate (word 1, bits 27-28).
+fn sample_rate(context: Context) -> u32 {
+    const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+    RATES[context.field(1, 27, 2) as usize]
+}
+
+/// `LEONIDA_XMA_CARRY=1` carries the decoder's state from one context of a
+/// voice to the next through the overlap buffer address (word 8); off by
+/// default, and then each context ends by flushing its tail into its output.
+fn carry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_XMA_CARRY").is_some_and(|v| v != "0"))
+}
+
+/// How long a kept carry waits for the voice's next context. Consecutive
+/// contexts of one voice follow within a ring's worth of output (tens of
+/// milliseconds); a buffer met again later belongs to another sound.
+const CARRY_LIFETIME: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Carries kept, by overlap buffer address. Host-side: nothing is written to
+/// the title's buffer, whose size and use on the console are not measured.
+struct Kept {
+    carry: xma::Carry,
+    channels: usize,
+    at: Instant,
+}
+
+static CARRIES: Mutex<BTreeMap<u32, Kept>> = Mutex::new(BTreeMap::new());
+
+/// Keeps what `decoder` carries for the context's overlap buffer; false
+/// when the context has none.
+fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
+    let address = context.get(8);
+    if address == 0 {
+        return false;
+    }
+    let mut carries = lock(&CARRIES);
+    // Carries nobody went on from are another sound's by now.
+    carries.retain(|_, kept| kept.at.elapsed() < CARRY_LIFETIME);
+    carries.insert(
+        address,
+        Kept {
+            carry: decoder.carry(),
+            channels: decoder.channels(),
+            at: Instant::now(),
+        },
+    );
+    true
+}
+
+/// A decoder that goes on from the carry kept for the context's overlap
+/// buffer, if one of the same channel count was kept there lately. Taken
+/// once: a buffer is gone on from by one context only.
+fn resume_carry(context: Context) -> Option<xma::Decoder> {
+    let address = context.get(8);
+    if address == 0 {
+        return None;
+    }
+    let kept = lock(&CARRIES).remove(&address)?;
+    let channels = context.channels();
+    if kept.channels != channels || kept.at.elapsed() >= CARRY_LIFETIME {
+        return None;
+    }
+    let mut decoder = xma::Decoder::new(channels, sample_rate(context));
+    decoder.resume(&kept.carry).then_some(decoder)
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
+    /// Whether this voice hands its decoder state on (`LEONIDA_XMA_CARRY`).
+    carry: bool,
     pcm: VecDeque<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
@@ -431,8 +512,16 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        // With `LEONIDA_XMA_CARRY`, goes on from the context before it, if
+        // that one left its carry; else from a cold state.
+        let carry = carry_on();
+        let decoder = if carry { resume_carry(context) } else { None };
+        if decoder.is_some() {
+            tracing::debug!(index, "XMA voice goes on from its overlap buffer");
+        }
         *slot = Some(Voice {
-            decoder: None,
+            decoder,
+            carry,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -596,8 +685,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder {
+            // Out of input: the overlap tail, then nothing. With the carry
+            // on and an overlap buffer, the decoder's state is kept for the
+            // voice's next context instead (the decoder keeps it too, should
+            // the title refill this one).
+            if let Some(decoder) = &mut voice.decoder
+                && !(voice.carry && save_carry(context, decoder))
+            {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
                 voice.pcm.extend(tail);
@@ -629,10 +723,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| xma::Decoder::new(channels, sample_rate(context)));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
@@ -1063,6 +1156,107 @@ mod tests {
         data
     }
 
+    /// A voice for `decode` alone, as `enable` makes one.
+    fn idle_voice(carry: bool) -> Voice {
+        Voice {
+            decoder: None,
+            carry,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        }
+    }
+
+    /// Without the carry (the default) a context flushes its tail and leaves
+    /// the overlap buffer alone. With it, a context with an overlap buffer
+    /// keeps its decoder's carry instead of flushing; the voice's next
+    /// context, given the same buffer address, goes on from it, once; a
+    /// context of another channel count does not.
+    #[test]
+    fn consecutive_contexts_go_on_through_the_overlap_buffer() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let (mut overlap, mut overlap_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut overlap, &mut overlap_apu, 0x800, 0x100, 1),
+            S_OK
+        );
+        // SAFETY: just allocated.
+        unsafe { overlap.cast::<u8>().write_bytes(0x5a, 0x800) };
+
+        let run = |carry: bool| {
+            let mut words = [0u32; 16];
+            let context = Context(words.as_mut_ptr());
+            // Two packets, input 0 valid, 48 kHz mono, an overlap buffer.
+            context.set(0, 2 | 1 << 20 | 4 << 22);
+            context.set(1, 1 << 31 | 3 << 27);
+            context.set(2, 32);
+            context.set(5, input_apu);
+            context.set(8, overlap_apu);
+            let mut voice = idle_voice(carry);
+            for _ in 0..32 {
+                if !decode(context, &mut voice) || voice.ended {
+                    break;
+                }
+            }
+            assert!(voice.ended);
+            voice
+        };
+        let mut next = [0u32; 16];
+        let following = Context(next.as_mut_ptr());
+        following.set(1, 3 << 27);
+        following.set(8, overlap_apu);
+
+        // Off: six frames, then the half-frame tail; nothing kept.
+        let cold = run(false);
+        assert_eq!(
+            cold.pcm.len(),
+            6 * xma::FRAME_SAMPLES + xma::FRAME_SAMPLES / 2
+        );
+        assert!(resume_carry(following).is_none());
+
+        // On: six frames, and the tail kept for the next context.
+        let voice = run(true);
+        assert_eq!(voice.pcm.len(), 6 * xma::FRAME_SAMPLES);
+        let resumed = resume_carry(following).expect("the carry is taken");
+        assert_eq!(resumed.channels(), 1);
+        assert!(resume_carry(following).is_none(), "gone on from once");
+
+        // A context of another channel count does not take it.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(8, overlap_apu);
+        assert!(save_carry(context, voice.decoder.as_ref().unwrap()));
+        following.set(1, 1 << 29 | 3 << 27);
+        assert!(resume_carry(following).is_none(), "another channel count");
+
+        // No buffer, nothing kept.
+        context.set(8, 0);
+        assert!(!save_carry(context, voice.decoder.as_ref().unwrap()));
+
+        // The title's buffer is never written.
+        // SAFETY: the buffer allocated above.
+        let buffer = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), 0x800) };
+        assert!(buffer.iter().all(|&b| b == 0x5a));
+        ApuFree(input);
+        ApuFree(overlap);
+    }
+
     /// A read block past the end of the ring (6 on a ring of four) is block
     /// 2 of it: a stream that loops forever fills blocks 0 and 1 and the
     /// pass ends. It used to fill the ring for good, holding the voice.
@@ -1351,6 +1545,7 @@ mod tests {
         context.set(5, input_apu);
         let mut voice = Voice {
             decoder: None,
+            carry: false,
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
