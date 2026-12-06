@@ -257,9 +257,18 @@ pub const MOST_HIGH: f32 = 0.75;
 /// The scale for a picture of `width` by `height`: by its height, and smaller when the menu would take more than
 /// [`MOST_WIDE`] of its width or [`MOST_HIGH`] of its height.
 pub fn scale_for(width: u32, height: u32) -> f32 {
+    scale_for_shown(width, height, None)
+}
+
+/// Leonida: [`scale_for`] for a picture of `width` by `height` shown at `shown` on screen (physical pixels; `None`:
+/// unknown, [`scale_for`]): the menu takes the room on screen [`scale`] gives the shown height, in the picture's pixels
+/// ([`crate::shown::scale_on`]), so a 1920x1080 buffer on a 3840x2160 screen and a 3840x2160 one in a 1920x1080 window
+/// show it alike. The [`MOST_WIDE`] and [`MOST_HIGH`] shares are of the shown size: the same shares of the picture,
+/// which is stretched over it whole.
+pub fn scale_for_shown(width: u32, height: u32, shown: Option<(u32, u32)>) -> f32 {
     let by_width = width.max(1) as f32 * MOST_WIDE / size::WIDTH;
     let by_height = height.max(1) as f32 * MOST_HIGH / size::HEIGHT;
-    scale(height).min(by_width).min(by_height)
+    crate::shown::scale_on(height, shown.map(|s| s.1), scale).min(by_width).min(by_height)
 }
 
 /// Where the menu stands on a picture of that size: in the middle.
@@ -967,6 +976,34 @@ mod tests {
             assert!(s * size::WIDTH <= w as f32 * MOST_WIDE + 0.5 && s * size::HEIGHT <= h as f32 * MOST_HIGH + 0.5, "{w}x{h}");
         }
         assert!(scale_for(3840, 2160) <= scale(2160));
+    }
+
+    /// The menu's height on screen, in physical pixels, for a picture of `size` shown at `shown`.
+    fn on_screen(size: (u32, u32), shown: (u32, u32)) -> f32 {
+        scale_for_shown(size.0, size.1, Some(shown)) * size::HEIGHT * shown.1 as f32 / size.1 as f32
+    }
+
+    #[test]
+    fn the_menu_takes_the_same_room_on_screen_whatever_the_buffer() {
+        let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+        // A 1920x1080 buffer on a 3840x2160 screen: as a 3840x2160 buffer there.
+        assert!(close(on_screen((1920, 1080), (3840, 2160)), on_screen((3840, 2160), (3840, 2160))));
+        assert!(close(scale_for_shown(1920, 1080, Some((3840, 2160))), scale_for(3840, 2160) / 2.0));
+        // A 3840x2160 buffer in a 1920x1080 window: as a 1920x1080 buffer there.
+        assert!(close(on_screen((3840, 2160), (1920, 1080)), on_screen((1920, 1080), (1920, 1080))));
+        assert!(close(scale_for_shown(3840, 2160, Some((1920, 1080))), scale_for(1920, 1080) * 2.0));
+        // 2560x1440 and 3840x2160 buffers on a 3440x1440 screen: alike, held by the height share, not the width's.
+        let a = on_screen((3440, 1440), (3440, 1440));
+        assert!(close(a, on_screen((2560, 1440), (3440, 1440))) && close(a, on_screen((3840, 2160), (3440, 1440))));
+        assert!(scale_for_shown(3440, 1440, Some((3440, 1440))) * size::WIDTH < 3440.0 * MOST_WIDE);
+        // The shares hold in the picture: a 2880-line buffer on a 1440-line screen is not held at the 2.5 ceiling.
+        let s = scale_for_shown(5120, 2880, Some((2560, 1440)));
+        assert!(close(s, 2.0 * scale_for(2560, 1440)) && s > scale(2880));
+        assert!(s * size::HEIGHT <= 2880.0 * MOST_HIGH + 0.5 && s * size::WIDTH <= 5120.0 * MOST_WIDE + 0.5);
+        // Unknown: as before.
+        for (w, h) in [(1280, 720), (1920, 1080), (3440, 1440), (3840, 2160)] {
+            assert_eq!(scale_for_shown(w, h, None), scale_for(w, h));
+        }
     }
 
     #[test]

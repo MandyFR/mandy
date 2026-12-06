@@ -264,9 +264,15 @@ pub fn pill_origin(height: u32) -> (i32, i32) {
     (m, m)
 }
 
-/// The scale of the overlays for a picture `height` lines high (1 at 1080).
+/// The scale of the overlays for a picture `height` lines high (1 at 1080 shown on screen): for the height it is shown
+/// at, as the renderer gave it ([`crate::shown`]), in the picture's pixels; the picture's own height when unknown.
 pub fn scale(height: u32) -> f32 {
-    (height.max(1) as f32 / 1080.0).max(0.5)
+    scale_shown(height, crate::shown::get().map(|s| s.1))
+}
+
+/// [`scale`] for a picture `height` lines high shown `shown` lines high on screen (`None`: unknown).
+pub fn scale_shown(height: u32, shown: Option<u32>) -> f32 {
+    crate::shown::scale_on(height, shown, |h| (h.max(1) as f32 / 1080.0).max(0.5))
 }
 
 /// The badge colours: ground and text.
@@ -506,12 +512,17 @@ pub fn graph_points(values: &[f32], range: Option<(f32, f32)>, (x0, x1): (f32, f
         .collect()
 }
 
-/// The panel's scale on a picture `height` lines high: as the picture's,
-/// smaller when it would not fit between its margins.
+/// The full panel's size against the other overlays: a fifth smaller (OreoFR, 2026-12-06). Not the pill's.
+pub const PANEL_SIZE: f32 = 0.8;
+
+/// The panel's scale on a picture `height` lines high: [`PANEL_SIZE`] of the
+/// picture's, smaller when it would not fit between its margins (those at the
+/// picture's own scale).
 pub fn panel_scale(data: &PanelData, height: u32) -> f32 {
     let s = scale(height);
     let room = height as f32 - 2.0 * panel::MARGIN * s;
     let tall = panel_height(data, 1.0);
+    let s = s * PANEL_SIZE;
     if tall * s > room { (room / tall).max(0.3) } else { s }
 }
 
@@ -824,8 +835,8 @@ mod tests {
             lang: Lang::En,
         };
         let c = paint_panel(&data, 1080, &mut fonts);
-        assert_eq!(c.h as f32, panel_height(&data, 1.0));
-        assert_eq!(c.w, panel::WIDTH as i32);
+        assert_eq!(c.h, panel_height(&data, PANEL_SIZE) as i32);
+        assert_eq!(c.w, (panel::WIDTH * PANEL_SIZE).round() as i32, "a fifth smaller than the overlays' scale");
         // Too tall for a short picture: smaller, between the margins.
         let small = panel_scale(&data, 200);
         assert!(small < scale(200) && panel_height(&data, 1.0) * small <= 200.0 - 2.0 * panel::MARGIN * scale(200) + 1.0);
@@ -834,5 +845,22 @@ mod tests {
         assert!(c.at(c.w / 2, c.h / 2)[3] >= colour::GROUND[3]);
         let l = layers(c, 1.0);
         assert_eq!(l.pixels.len(), (l.width * l.height * 8) as usize);
+    }
+
+    #[test]
+    fn the_overlays_take_the_same_room_on_screen_whatever_the_buffer() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // A 1080-line buffer on a 2160-line screen: what a 2160-line buffer gets there, in the buffer's pixels.
+        assert!(close(scale_shown(1080, Some(2160)) * 2.0, scale_shown(2160, Some(2160))));
+        // A 2160-line buffer in a 1080-line window: twice the 1080-line buffer's.
+        assert!(close(scale_shown(2160, Some(1080)), 2.0 * scale_shown(1080, None)));
+        // 3440x1440 shown 1440 high, from a 2160-line buffer: 1.5 times its 1440-line one.
+        assert!(close(scale_shown(2160, Some(1440)), 1.5 * scale_shown(1440, Some(1440))));
+        // The floor holds for the shown height: a 270-line buffer on a 1080-line screen is not held at 0.5.
+        assert!(close(scale_shown(270, Some(1080)), 0.25));
+        // Unknown: as before.
+        for h in [200, 720, 1080, 1440, 2160] {
+            assert_eq!(scale_shown(h, None), (h as f32 / 1080.0).max(0.5));
+        }
     }
 }

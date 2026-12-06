@@ -16258,6 +16258,9 @@ impl Host {
             // Leonida: while the F1 menu is open the game's picture behind it is blurred and darkened, in the buffer
             // itself (the real frame under frame generation), before the overlays (`menu_blur`).
             p.menu.backdrop(self, copy, &back, shown, format);
+            // Leonida: the F1 menu and F3's pictures are scaled for the size the picture is shown at on screen, so
+            // they take the same room whatever the buffer's size (`menu::shown_size`, `leonida_menu::shown`).
+            leonida_menu::shown::set(menu::shown_size());
             let target = layer.as_ref().unwrap_or(&back);
             p.panel.draw(self, copy, target, shown, format);
             p.hud.draw(self, copy, target, shown, format);

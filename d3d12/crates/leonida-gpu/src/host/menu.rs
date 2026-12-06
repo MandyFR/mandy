@@ -548,6 +548,62 @@ fn read_screen_size() -> Option<(u32, u32)> {
     on_window.or_else(|| mode(std::ptr::null()))
 }
 
+/// Leonida: the size the presented picture is shown at on screen: the game window's client area in physical pixels
+/// (its monitor's display mode over the monitor's rectangle, as [`read_screen_size`] reads the monitor, for a process
+/// that is not DPI aware); none when the window or its monitor is not read, or the window is minimised. Read at most
+/// every second: asked at every present.
+pub(super) fn shown_size() -> Option<(u32, u32)> {
+    static LAST: Mutex<Option<(Instant, Option<(u32, u32)>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, size)) = *last
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return size;
+    }
+    let size = read_shown_size();
+    *last = Some((Instant::now(), size));
+    size
+}
+
+fn read_shown_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MONITORINFOEXW, MonitorFromWindow,
+    };
+    let window = super::title_window()?;
+    let mut client = RECT::default();
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: plain queries on our own window; the outputs are ours with their sizes set.
+    let ok = unsafe {
+        let monitor = MonitorFromWindow(window.0, MONITOR_DEFAULTTONEAREST);
+        GetClientRect(window.0, &mut client) != 0
+            && !monitor.is_null()
+            && GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) != 0
+            && EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let r = info.monitorInfo.rcMonitor;
+    shown_physical(
+        (client.right - client.left, client.bottom - client.top),
+        (r.right - r.left, r.bottom - r.top),
+        (dm.dmPelsWidth, dm.dmPelsHeight),
+    )
+}
+
+/// The client area `client` in physical pixels, the monitor being `monitor` in the window's coordinates and `mode` in
+/// physical pixels (the two differ for a process that is not DPI aware on a scaled screen); none for an empty one.
+fn shown_physical(client: (i32, i32), monitor: (i32, i32), mode: (u32, u32)) -> Option<(u32, u32)> {
+    if client.0 <= 0 || client.1 <= 0 || monitor.0 <= 0 || monitor.1 <= 0 || mode.0 == 0 || mode.1 == 0 {
+        return None;
+    }
+    let along = |c: i32, m: i32, p: u32| ((i64::from(c) * i64::from(p) + i64::from(m) / 2) / i64::from(m)) as u32;
+    Some((along(client.0, monitor.0, mode.0), along(client.1, monitor.1, mode.1)))
+}
+
 /// The items of page `page`, as indices into [`ITEMS`].
 fn items_of(page: Page) -> Vec<usize> {
     ITEMS.iter().enumerate().filter(|(_, i)| i.page == page).map(|(n, _)| n).collect()
@@ -1096,6 +1152,8 @@ pub(super) struct Menu {
     painter: hud::Painter,
     overlay: trainer::Overlay,
     size: (u32, u32),
+    /// Leonida: the size the picture was shown at when last painted (`shown_size`).
+    shown: Option<(u32, u32)>,
     /// Leonida: the mouse: what it is over, the first entry shown when the wheel moved the list, where the parts of
     /// the newest picture stand (the painter's thread writes it), and where that picture stands on the picture.
     hover: Option<Spot>,
@@ -1140,6 +1198,7 @@ impl Menu {
             painter: hud::Painter::new("F1 menu painter"),
             overlay: trainer::Overlay::idle(),
             size: (1920, 1080),
+            shown: None,
             hover: None,
             first: None,
             layout: Arc::new(Mutex::new(Layout::default())),
@@ -1910,7 +1969,12 @@ impl Menu {
         // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
         let open = Self::open();
         if self.styled() {
-            self.size = (width, height);
+            // (Repainted when the window is shown at another size: the menu's scale follows it, `shown_size`.)
+            let shown = leonida_menu::shown::get();
+            if (self.size, self.shown) != ((width, height), shown) {
+                self.changed = true;
+            }
+            (self.size, self.shown) = ((width, height), shown);
             if !open {
                 if self.painted.take().is_some() || self.changed {
                     self.painter.clear();
@@ -1923,8 +1987,9 @@ impl Menu {
                 let view = self.view();
                 let laid_out = Arc::clone(&self.layout);
                 self.painter.submit(Box::new(move |fonts| {
-                    // A window over the game, at most 70 % of its width and 75 % of its height.
-                    let s = leonida_menu::settings::scale_for(width, height);
+                    // A window over the game, at most 70 % of its width and 75 % of its height, the same size on
+                    // screen whatever the picture's (`shown_size`).
+                    let s = leonida_menu::settings::scale_for_shown(width, height, shown);
                     let (canvas, _, layout) = leonida_menu::settings::paint_scaled(&view, s, fonts);
                     *laid_out.lock().unwrap_or_else(|e| e.into_inner()) = layout;
                     leonida_menu::hud::layers(canvas, s)
@@ -2115,6 +2180,20 @@ fn restart_process(play: &std::ffi::OsStr, args: &str) -> std::process::Command 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_read_in_physical_pixels() {
+        // DPI aware, or a screen at 100 %: the client area as it is.
+        assert_eq!(shown_physical((1920, 1080), (1920, 1080), (1920, 1080)), Some((1920, 1080)));
+        // Not DPI aware on a 3840x2160 screen at 150 %: the 2560x1440 the window is told is 3840x2160.
+        assert_eq!(shown_physical((2560, 1440), (2560, 1440), (3840, 2160)), Some((3840, 2160)));
+        // A window over part of that screen.
+        assert_eq!(shown_physical((1280, 720), (2560, 1440), (3840, 2160)), Some((1920, 1080)));
+        // Minimised or nothing read: unknown.
+        assert_eq!(shown_physical((0, 0), (1920, 1080), (1920, 1080)), None);
+        assert_eq!(shown_physical((1920, 1080), (0, 0), (1920, 1080)), None);
+        assert_eq!(shown_physical((1920, 1080), (1920, 1080), (0, 0)), None);
+    }
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {

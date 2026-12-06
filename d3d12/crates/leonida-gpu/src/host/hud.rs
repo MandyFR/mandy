@@ -278,7 +278,7 @@ pub(super) struct Hud {
     /// the picture height it was painted for (0: not yet).
     banner: Painter,
     banner_overlay: trainer::Overlay,
-    banner_for: u32,
+    banner_for: (u32, Option<(u32, u32)>),
 }
 
 // SAFETY: as `trainer::Overlay`: free-threaded objects, used under the presenter's lock.
@@ -298,7 +298,7 @@ impl Hud {
             logged: now,
             banner: Painter::new("diagnostic banner painter"),
             banner_overlay: trainer::Overlay::idle(),
-            banner_for: 0,
+            banner_for: (0, None),
         }
     }
 
@@ -306,8 +306,9 @@ impl Hud {
     pub(super) fn frame(&mut self, height: u32) {
         // The diagnostic banner, painted once for each picture height (in
         // the classic look too).
-        if diag_mode() && height > 0 && self.banner_for != height {
-            self.banner_for = height;
+        let shown = leonida_menu::shown::get();
+        if diag_mode() && height > 0 && self.banner_for != (height, shown) {
+            self.banner_for = (height, shown);
             let lang = leonida_menu::i18n::current();
             self.banner.submit(Box::new(move |fonts| {
                 hud::layers(hud::paint_diag_banner(lang, height, fonts), hud::scale(height))
