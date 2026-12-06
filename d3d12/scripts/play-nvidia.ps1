@@ -1346,8 +1346,17 @@ if (-not $NoPrecompile) {
                 ForEach-Object { $noted[$_.Name] = $_.Length }
             if ($noted.Count) { $noted.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)".TrimEnd() } | Set-Content -Path $dxNoted -Encoding ascii }
         }
+        # Leonida: 4 GB is full only under the driver's default Shader Cache Size. Set to Unlimited, a file grows past
+        # it and keeps what is compiled: an RTX 3090 on Unlimited was told "full" at 4 GB and its next start would
+        # have emptied this game's cache and made all 83,554 pipelines again (2026-12-06). The driver is asked first
+        # (`leonida nv-profile --cache`, 0: Unlimited); without an answer the size alone tells, as before.
+        $nvUnlimited = $false
+        if ($env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
+            & $leonida nv-profile --cache 2>$null | Out-Null
+            $nvUnlimited = $LASTEXITCODE -eq 0
+        }
         $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
-                $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
+                -not $nvUnlimited -and $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
         if ($dxFull.Count) {
             Write-Warning ("NVIDIA's shader cache for this game is full ($($dxFull[0].FullName), 4 GB): what was compiled just now " +
                 "is not kept, and the game will compile it again while it runs. Set 'Shader Cache Size' to Unlimited in the " +
