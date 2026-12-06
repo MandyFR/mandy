@@ -15349,6 +15349,15 @@ impl Meter {
                 );
             }
         }
+        {
+            let [kept, written] =
+                [0, 1].map(|i| crate::descriptor::host::STRIDE_WRITES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if kept + written > 0.0 {
+                tracing::info!(
+                    "view heap stride writes per frame (LEONIDA_STRIDES_HELD=1): {kept:.0} left out (the slot held the word), {written:.0} written"
+                );
+            }
+        }
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
