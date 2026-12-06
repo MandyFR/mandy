@@ -129,6 +129,7 @@ mod low_commit;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+pub mod bufobj;
 #[cfg(windows)]
 mod stretch;
 #[cfg(all(windows, feature = "dlss"))]

@@ -3597,6 +3597,26 @@ fn set_streamed_sink() {
     });
 }
 
+/// `LEONIDA_BUFOBJ_FINALS=1`: the loader's buffer object events (`leonida_loader::bufobj`) go to the GPU layer's
+/// class of buffer objects final between unlocks (`leonida_gpu::bufobj`).
+#[cfg(windows)]
+fn set_bufobj_sink() {
+    use leonida_gpu::bufobj as gpu;
+    use leonida_loader::bufobj as title;
+    fn buffer(b: title::Buffer) -> gpu::Buffer {
+        gpu::Buffer { memory: b.memory, len: b.len, bind: b.bind, mem_flags: b.mem_flags }
+    }
+    fn lock(l: title::Lock) -> gpu::Lock {
+        gpu::Lock { ptr: l.ptr, size: l.size, mode: l.mode, buffer: l.buffer.map(buffer) }
+    }
+    title::set_sink(title::Sink {
+        created: |b, data| gpu::created(buffer(b), data),
+        locked: |l| gpu::locked(lock(l)),
+        unlocking: |l| gpu::unlocking(lock(l)),
+        released: gpu::released,
+    });
+}
+
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
@@ -3608,6 +3628,12 @@ pub(crate) fn module() -> HleModule {
     #[cfg(windows)]
     if leonida_loader::rootsize::asked() {
         leonida_loader::rootsize::set_sink(leonida_gpu::rootsize::learned, leonida_gpu::rootsize::hooked);
+    }
+    // The loader's detours of the title's buffer object functions tell the GPU layer their events
+    // (`LEONIDA_BUFOBJ_FINALS=1`).
+    #[cfg(windows)]
+    if leonida_loader::bufobj::asked() {
+        set_bufobj_sink();
     }
     HleModule {
         name: "xmem",

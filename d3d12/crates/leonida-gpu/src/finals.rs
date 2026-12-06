@@ -137,6 +137,8 @@ pub(crate) enum Ended {
     Released,
     /// A write of ours: a file or storage read, a title copy, what shaders wrote put back.
     Written,
+    /// The title opened a write lock over it (`crate::bufobj`, counted there).
+    Opened,
 }
 
 /// Takes the final ranges sharing a byte with `[from, to)` out of the registry and counts them under `why`.
@@ -149,7 +151,7 @@ fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: Op
         match why {
             Some(Ended::Released) => COUNTS[ENDED_BY_TITLE].fetch_add(1, Relaxed),
             Some(Ended::Written) => COUNTS[ENDED_BY_US].fetch_add(1, Relaxed),
-            None => 0,
+            Some(Ended::Opened) | None => 0,
         };
     }
 }
