@@ -3143,7 +3143,7 @@ mod wide_tests {
 /// whose bytes are the GPU's and differ from the title's as read: only
 /// those are to be written, so a title write that lands between the read
 /// and the write elsewhere in the stretch stays (upstream VIctory #2009).
-/// `mask` is scratch.
+/// `was` takes the stretch as `read` gave it, before the merge.
 /// Appends contiguous differing byte runs encoded by bitmask `diff` starting
 /// at `base`, coalescing with an immediately preceding run in `runs`.
 #[inline]
@@ -3227,7 +3227,7 @@ fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
-    _mask: &mut Vec<u8>,
+    was: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
 ) -> Option<(usize, usize)> {
@@ -3244,6 +3244,12 @@ fn back_piece(
     if !read(first, title) {
         return None;
     }
+    // Title memory as read, before the merge below puts the card's bytes in:
+    // what the caller's write is compared with (`put_changed`). It was left
+    // empty, and the caller's `&was[..n]` panicked on the submitting thread
+    // for any copy in the PC's memory that a shader had written (no relay).
+    was.clear();
+    was.extend_from_slice(title);
     // Where the shader and the title both changed a byte while the GPU ran,
     // the title's stays: the shader computed its byte from the copy's older
     // data (one cleared a bit of a record the title had already replaced,
@@ -4227,6 +4233,8 @@ mod merge_tests {
             true
         };
         assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((5, 5)));
+        // The bytes the title held, for the put: not left empty.
+        assert_eq!(mask, title_memory[5..10]);
         assert_eq!(asked, Some((5, 5)));
         let mut wanted = title_memory[5..10].to_vec();
         wanted[0] = gpu[5];
@@ -5742,9 +5750,8 @@ impl Shadow {
                 };
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
                 if !runs.is_empty() {
-                    written += put_changed(start + at + first, &was[..n], &title[..n]);
+                    written += put_changed(start + at + first, &mask[..n], &title[..n]);
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
