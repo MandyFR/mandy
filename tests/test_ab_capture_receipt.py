@@ -187,6 +187,23 @@ class ReceiptProducerTests(unittest.TestCase):
         code, result = self.compare(a, b)
         self.assertEqual((code, result["status"], result["unexpected_differences"]), (1, "Different", ["PreparedTtpf"]))
 
+        with self.subTest("modified ZIP member"):
+            damaged = self.root / "damaged" / a.name
+            damaged.parent.mkdir()
+            # Repack with a valid ZIP CRC and the original checksum index.
+            with zipfile.ZipFile(a) as source, zipfile.ZipFile(damaged, "w") as archive:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name == "input.txt":
+                        data = bytes([data[0] ^ 1]) + data[1:]
+                    archive.writestr(name, data)
+            with zipfile.ZipFile(damaged) as archive:
+                self.assertIsNone(archive.testzip())
+            code, result = self.compare(damaged, b, "--expect", "PreparedTtpf")
+            self.assertEqual((code, result["status"]), (2, "Incomplete"))
+            self.assertEqual(result["arms"]["A"]["issues"], ["ChecksumMismatch"])
+            self.assertTrue(result["arms"]["B"]["complete"])
+
     @unittest.skipUnless(CHECKER.is_file(), "#3502 checker is unavailable")
     def test_generated_incomplete_captures_keep_observed_exit_evidence(self):
         b, _ = self.produce("B", "generated-b")
