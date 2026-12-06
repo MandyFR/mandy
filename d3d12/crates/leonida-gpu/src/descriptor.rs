@@ -2123,7 +2123,13 @@ pub(crate) fn make_waiting() {
             let Some(index) = heap.index(handle) else {
                 continue;
             };
-            let same = match view(handle) {
+            // The record is read through the kernel, as `sync_heaps` reads them: a placed heap
+            // lies in title memory, and a page the title unmapped while the heap is still
+            // registered fails the read here instead of faulting the submitting thread.
+            let Some(words) = record_copied(handle) else {
+                continue;
+            };
+            let same = match view_of_words(words) {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
@@ -2226,6 +2232,30 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+/// The three words of the record at `handle`, read through the kernel into a copy
+/// (`crate::host::read_into`): `None` where its page is not readable (a placed heap whose pages
+/// the title unmapped). For the threads that are not the title's own call.
+#[cfg(windows)]
+fn record_copied(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 12];
+    if !crate::host::read_into(handle as *const u8, &mut bytes) {
+        return None;
+    }
+    Some(std::array::from_fn(|n| u32::from_le_bytes([bytes[4 * n], bytes[4 * n + 1], bytes[4 * n + 2], bytes[4 * n + 3]])))
+}
+
+/// The view the record words `words` name, as [`view`] reads them in place.
+#[cfg(windows)]
+fn view_of_words([tag, i, generation]: [u32; 3]) -> Option<View> {
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -2606,6 +2636,25 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// `make_waiting` reads a waiting slot's record through a copy: a record that is there gives its
+    /// words, one whose page is gone (reserved, not committed) gives nothing instead of a fault.
+    #[cfg(windows)]
+    #[test]
+    fn a_waiting_record_is_read_through_a_copy() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        let record = [VIEW_TAG, 7, 9, 0u32];
+        assert_eq!(record_copied(record.as_ptr() as u64), Some([VIEW_TAG, 7, 9]));
+        assert_eq!(record_copied(0), None);
+        // SAFETY: a fresh reservation of one page, nothing committed, released below.
+        let gone = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!gone.is_null());
+        assert_eq!(record_copied(gone as u64), None, "an unreadable slot faulted or read as a record");
+        // A record that is not a view's names none.
+        assert!(view_of_words([0, 7, 9]).is_none());
+        // SAFETY: ours, made above.
+        unsafe { VirtualFree(gone, 0, MEM_RELEASE) };
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.
