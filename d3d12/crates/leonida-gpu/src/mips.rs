@@ -1846,6 +1846,8 @@ thread_local! {
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let _zone = leonida_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
+    // Put on the card when the title placed it, not at its first draw (the frame line of `LEONIDA_EVENT_MEMORY`).
+    crate::event_bilan::sent_at_place(l.size);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
@@ -2465,6 +2467,7 @@ static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 /// neither (said once).
 pub(crate) fn given_up(discarded: u64, reset: u64, refused: u64) {
     GIVEN_UP.fetch_add(discarded + reset, Relaxed);
+    crate::event_bilan::given_up(discarded, reset, refused);
     add(DISCARDED_BYTES, discarded);
     add(RESET_BYTES, reset);
     if refused > 0 {

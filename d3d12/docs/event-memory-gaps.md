@@ -489,3 +489,12 @@ places none of the three and the pager is no longer off by default; `LEONIDA_EVE
   checked division, `std::ptr::eq`): same behaviour.
 - Not copied: the model's `crate::hooks::{resource_at, lock_at}` are the buffer objects' own (`wcheap_events`, now `pub`);
   the model's title TLS block reader is `title_tls_block` in `event_mips`, from `leonida_loader::title_tls_index`.
+
+## Texture block, step 4: the line (`leonida-gpu` `event_bilan`, `mips`, `hostmem`)
+
+`event_bilan::line`, at most once a second at the info level with `LEONIDA_EVENT_MEMORY`, now also says the card's memory of
+the blocks: the streamed textures' pool (the host textures' heaps with their free part, `hostmem` account) with the kept mip
+textures among them, and the pieces' buffers. Its other figures are fed from the block: the megabytes given back and the
+pages given up (`mips::given_up`, which also tells the bilan), and the textures sent at the place (`mips::hand_out_loaded`).
+The `hostmem` account's two figures that were 0 for lack of the allocator's counts (`texheap::bytes`, the kept mip textures'
+bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the account reads as before.

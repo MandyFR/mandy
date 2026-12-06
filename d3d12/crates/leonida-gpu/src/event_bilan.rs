@@ -4,6 +4,8 @@
 //!   system took them back (a discard, or a reset where the discard was refused), and the bytes it refused.
 //! - **Textures sent at the place**: loaded textures put on the card when the title placed them, not at their
 //!   first draw ([`sent_at_place`]).
+//! - **The blocks' memory on the card**: the streamed textures' (the host textures' heaps and the kept mip textures) and
+//!   the pieces' buffers (`crate::hostmem` account, `crate::texheap`).
 //! - The arena's committed bytes, to read against the process's private memory.
 //!
 //! Nothing is written with the switch off, or while none of these has anything to say.
@@ -57,16 +59,25 @@ pub(crate) fn line() {
         return;
     }
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    // The blocks' memory on the card: the streamed textures' pool (the host textures' heaps and what they hold) and the
+    // pieces' buffers.
+    let account = crate::hostmem::now();
+    let card = crate::hostmem::Place::Card as usize;
+    let streamed = account.pools[crate::hostmem::Pool::Streamed as usize][card] + account.streamed_free;
+    let pieces = account.pools[crate::hostmem::Pool::Geometry as usize][card];
     tracing::info!(
         "event memory (LEONIDA_EVENT_MEMORY) since the start: {:.1} MB given back to the system ({:.1} MB by a discard, \
          {:.1} MB by a reset), {} pages abandoned (given_up; {} more pages of 4 KiB refused by the system), {sent} \
-         textures sent at the place ({:.1} MB); the streaming arena holds {:.1} MB committed",
+         textures sent at the place ({:.1} MB); on the card the streamed textures hold {:.1} MB ({:.1} MB of it kept mip textures)          and the pieces' buffers {:.1} MB; the streaming arena holds {:.1} MB committed",
         mb(back),
         mb(DISCARDED.load(Relaxed)),
         mb(RESET.load(Relaxed)),
         back / 4096,
         refused / 4096,
         mb(SENT_BYTES.load(Relaxed)),
+        mb(streamed),
+        mb(crate::mips::kept_bytes()),
+        mb(pieces),
         mb(committed),
     );
 }

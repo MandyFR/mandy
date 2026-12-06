@@ -337,7 +337,7 @@ pub(crate) fn now() -> Account {
     }
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
-    let [heaps, taken] = [0u64; 2];
+    let [heaps, taken] = crate::texheap::bytes().unwrap_or([0; 2]);
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
@@ -402,7 +402,7 @@ pub(crate) fn second() {
 fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
-    let kept = 0;
+    let kept = crate::mips::kept_bytes();
     let list = |place: Place| {
         a.largest(place)
             .iter()
