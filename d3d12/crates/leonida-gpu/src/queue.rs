@@ -64,6 +64,12 @@ enum Held {
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// One caller of [`release_held`] at a time, so a queue's submissions keep
+/// their order; a queue's last release takes it too, so no pass holds a copy
+/// of [`WAITING`] with a queue freed meanwhile.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -323,8 +329,6 @@ pub(crate) fn release_held(all: bool) {
         behind::wake();
         return;
     }
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -334,7 +338,8 @@ pub(crate) fn release_held(all: bool) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
+            // SAFETY: a live queue: its last release waits for `RELEASING`
+            // (held here) and takes it off the list.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
@@ -886,6 +891,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
+    // The last reference: a pass of `release_held` may have copied the list
+    // of waiting queues with this one in it, so the queue is freed and taken
+    // off the list between passes, never during one.
+    #[cfg(windows)]
+    let _between = (!this.is_null() && object::refs(this) == 1).then(|| lock(&RELEASING));
     let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
     if left == 0 {
@@ -1990,6 +2000,40 @@ mod tests {
             7
         );
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+    }
+
+    /// A queue's last release waits for a pass over the waiting queues to
+    /// end (the pass may hold a copy of the list with the queue in it); a
+    /// release that is not the last does not.
+    #[cfg(windows)]
+    #[test]
+    fn a_queue_is_freed_between_passes_over_the_waiting_queues() {
+        let null = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        assert_eq!(object::add_ref(q), 2);
+        let pass = lock(&RELEASING);
+        // Not the last reference: no wait.
+        assert_eq!(release(q), 1);
+        let q = q as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let last = std::thread::spawn(move || {
+            let left = release(q as This);
+            tx.send(left).expect("sent");
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+            "the last release waits for the pass"
+        );
+        drop(pass);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(0));
+        last.join().expect("joined");
     }
 
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
