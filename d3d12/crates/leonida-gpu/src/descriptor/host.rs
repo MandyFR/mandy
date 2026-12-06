@@ -755,76 +755,129 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
+    if neutral_retry() {
+        static KEPT: Retry<&'static ID3D12Resource> = Retry::new();
+        return retry_once_a_second(&KEPT, std::time::Instant::now, || make_neutral().map(|t| &*Box::leak(Box::new(t))));
+    }
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
-        .get_or_init(|| {
-            let host = host()?;
-            let device = &host.device;
-            let (from, data) = host.upload_buffer(256)?;
-            // SAFETY: the buffer's mapping; plain creation and recording,
-            // waited for before what it names goes.
-            unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
-                let mut made: Option<ID3D12Resource> = None;
-                device
-                    .CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                            Width: 1,
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            ..Default::default()
-                        },
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut made,
-                    )
-                    .ok()?;
-                let made = made?;
-                #[cfg(feature = "diagnostics")]
-                crate::census::made(&made, "the grey texture shown for one not there yet");
-                let queue: ID3D12CommandQueue = device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
-                    .ok()?;
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
-                let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: 1,
-                        Height: 1,
-                        Depth: 1,
-                        RowPitch: 256,
-                    },
-                };
-                let source = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&from),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
-                list.Close().ok()?;
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
-                queue.Signal(&fence, 1).ok()?;
-                // (Without an event: this waits.)
-                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
-                Some(made)
-            }
-        })
-        .as_ref()
+    TEXTURE.get_or_init(make_neutral).as_ref()
+}
+
+/// `LEONIDA_NEUTRAL_RETRY=1`: a failed making of the gray texture is not kept for the whole run; it is tried
+/// again, at most once a second. Off by default: one failure is then kept for good.
+fn neutral_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_NEUTRAL_RETRY").is_some_and(|v| v != "0"))
+}
+
+/// What a made-once value remembers: the value once made (read without a lock), and while it is missing
+/// when the last try failed.
+struct Retry<T> {
+    kept: std::sync::OnceLock<T>,
+    failed_at: Mutex<Option<std::time::Instant>>,
+}
+
+impl<T> Retry<T> {
+    const fn new() -> Self {
+        Self { kept: std::sync::OnceLock::new(), failed_at: Mutex::new(None) }
+    }
+}
+
+/// The value kept in `cell`, made by `make` if not yet; after a failure `make` is not run again before a
+/// second has passed since it, so a slot asking every frame costs one attempt a second. Once made, the
+/// value is read with neither the lock nor the clock (`now`).
+fn retry_once_a_second<T: Copy>(
+    cell: &Retry<T>,
+    now: impl FnOnce() -> std::time::Instant,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(&kept) = cell.kept.get() {
+        return Some(kept);
+    }
+    let now = now();
+    let mut failed_at = cell.failed_at.lock().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have made it while this one waited for the lock.
+    if let Some(&kept) = cell.kept.get() {
+        return Some(kept);
+    }
+    if failed_at.is_some_and(|at| now.saturating_duration_since(at) < std::time::Duration::from_secs(1)) {
+        return None;
+    }
+    if let Some(made) = make() {
+        *failed_at = None;
+        return Some(*cell.kept.get_or_init(|| made));
+    }
+    *failed_at = Some(now);
+    None
+}
+
+/// Makes the gray texture, or `None` if the host or the device refuses.
+fn make_neutral() -> Option<ID3D12Resource> {
+    let host = host()?;
+    let device = &host.device;
+    let (from, data) = host.upload_buffer(256)?;
+    // SAFETY: the buffer's mapping; plain creation and recording,
+    // waited for before what it names goes.
+    unsafe {
+        std::ptr::write_bytes(data, 0x80, 256);
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        #[cfg(feature = "diagnostics")]
+        crate::census::made(&made, "the grey texture shown for one not there yet");
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&made),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        // (Without an event: this waits.)
+        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+        Some(made)
+    }
 }
 
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
@@ -7400,6 +7453,39 @@ mod listed_raw_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed making of the gray texture is tried again, but not twice within a second, and a made one is kept.
+    #[test]
+    fn gray_texture_failure_is_retried_at_most_once_a_second() {
+        use std::time::{Duration, Instant};
+        let cell = Retry::<u32>::new();
+        let start = Instant::now();
+        let mut tries = 0;
+        let clock_reads = std::cell::Cell::new(0);
+        let mut ask = |at: Duration, works: bool| {
+            retry_once_a_second(
+                &cell,
+                || {
+                    clock_reads.set(clock_reads.get() + 1);
+                    start + at
+                },
+                || {
+                    tries += 1;
+                    works.then_some(7)
+                },
+            )
+        };
+        assert_eq!(ask(Duration::ZERO, false), None);
+        assert_eq!(ask(Duration::from_millis(500), true), None, "within a second of the failure: not tried");
+        assert_eq!(ask(Duration::from_millis(999), true), None);
+        assert_eq!(ask(Duration::from_millis(1000), false), None, "a second on: tried again, fails again");
+        assert_eq!(ask(Duration::from_millis(1900), true), None, "and the wait starts over");
+        assert_eq!(ask(Duration::from_millis(2000), true), Some(7), "the next try works");
+        let reads = clock_reads.get();
+        assert_eq!(ask(Duration::from_millis(2001), false), Some(7), "kept: not made again");
+        assert_eq!(clock_reads.get(), reads, "once made, neither the clock nor the lock is taken");
+        assert_eq!(tries, 3);
+    }
 
     /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
     /// shader clamps to 2,047 (`leonida-shader`, `emit/shader.rs`) stays inside it; the slots past
