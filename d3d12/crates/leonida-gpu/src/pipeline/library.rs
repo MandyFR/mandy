@@ -49,7 +49,7 @@
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `LEONIDA_LIBRARY_HANDLE=0`: closed, as before.
 //!
-//! With `LEONIDA_PIPELINE_BLOBS` on (the default) none of the above is used:
+//! With `LEONIDA_PIPELINE_BLOBS=1` (off by default) none of the above is used:
 //! the named host pipelines are kept one blob each ([`super::blobs`]), under
 //! the same names, and the library is neither loaded nor saved. [`pipeline`]
 //! and [`kept`] choose; the counters, the early list and [`save`] serve both.
@@ -82,15 +82,122 @@ pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 /// nor loaded from the library. What the panel and the fps pill call "compiling" (the queue also holds pipelines
 /// that load in a fraction of a millisecond).
 pub(crate) static COMPILED: AtomicU64 = AtomicU64::new(0);
+/// Leonida: of [`MADE`], those asked for by a name that was not kept (not in the library, no blob), and those
+/// with no name: left to the driver's own cache (a pipeline with static samplers whose places are not kept, see
+/// [`super::places`]). The library and the blobs count both alike, for a comparison of the two.
+pub(crate) static MISSED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static UNNAMED: AtomicU64 = AtomicU64::new(0);
 /// A making at least this long is taken for a compile: a pipeline the driver's cache has, or the library's, is
 /// made in well under a millisecond.
 const COMPILE_MS: u128 = 20;
 
 /// Leonida: [`COMPILED`] counts `began`'s making when it took long enough to be a compile.
 fn note_made(began: std::time::Instant) {
-    if began.elapsed().as_millis() >= COMPILE_MS {
+    note_took(began.elapsed());
+}
+
+/// Leonida: [`COMPILED`] counts a making that took `took`, when it took long enough to be a compile.
+fn note_took(took: std::time::Duration) {
+    if took.as_millis() >= COMPILE_MS {
         COMPILED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Kinds of [`name`] that wrap another name or name a check's pipeline: they leave [`SHAPE`] as it was.
+const NOT_SHAPES: [&str; 2] = ["static samplers placed", "static sampler place"];
+/// The bytes of a kind [`SHAPE`] keeps, at most.
+const KIND_MOST: usize = 32;
+
+std::thread_local! {
+    /// Leonida: the shape of the last pipeline [`name`] named on this thread (a hash of its kind and shaders,
+    /// not its root signature nor its state) and its kind, for the misses' report ([`note_miss`]). Plain data,
+    /// no destructor.
+    static SHAPE: std::cell::Cell<([u8; 16], [u8; KIND_MOST], usize)> =
+        const { std::cell::Cell::new(([0; 16], [0; KIND_MOST], 0)) };
+    /// Leonida: the title pipeline this thread makes a host pipeline for ([`making_title`]): 0 none, 1 one on the
+    /// early list at the start of the run, 2 one new to it. Plain data, no destructor.
+    static TITLE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Leonida: the shape [`name`] last gave on this thread, and its kind; `None` before any.
+pub(super) fn shape() -> Option<([u8; 16], String)> {
+    let (shape, kind, len) = SHAPE.with(std::cell::Cell::get);
+    (len > 0).then(|| (shape, String::from_utf8_lossy(&kind[..len.min(KIND_MOST)]).into_owned()))
+}
+
+/// Leonida: runs `f`, which makes the host pipeline of the title pipeline `key`, with the misses it meets
+/// counted as that title pipeline's ([`note_miss`]).
+pub(crate) fn making_title<T>(key: &str, f: impl FnOnce() -> T) -> T {
+    TITLE.with(|t| t.set(if listed_at_start(key) { 1 } else { 2 }));
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            TITLE.with(|t| t.set(0));
+        }
+    }
+    let _back = Back;
+    f()
+}
+
+/// Misses reported at the end of a run, at most by name.
+const MISSES_LISTED: usize = 20;
+/// Misses kept for the report, at most (their shape and name).
+const MISSES_MOST: usize = 100_000;
+
+/// Leonida: this run's misses ([`MISSED`]): by the title pipeline they were made for (none, on the early list at
+/// the start, new to it), the first [`MISSES_LISTED`] by kind and name, and each one's shape and name.
+#[derive(Default)]
+struct Misses {
+    by_title: [u64; 3],
+    listed: Vec<String>,
+    shapes: Vec<([u8; 16], String)>,
+}
+
+static MISSES: Mutex<Option<Misses>> = Mutex::new(None);
+
+/// Leonida: the pipeline named `name` was asked for and not kept: counted ([`MISSED`]) and noted for the report.
+fn note_miss(name: &str) {
+    MISSED.fetch_add(1, Ordering::Relaxed);
+    let title = TITLE.with(std::cell::Cell::get);
+    let shape = shape();
+    let mut misses = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    let misses = misses.get_or_insert_with(Misses::default);
+    misses.by_title[usize::from(title.min(2))] += 1;
+    if misses.listed.len() < MISSES_LISTED {
+        let kind = shape.as_ref().map_or("?", |(_, kind)| kind.as_str());
+        let title = ["no title pipeline", "title listed", "title new"][usize::from(title.min(2))];
+        misses.listed.push(format!("{kind} {name} ({title})"));
+    }
+    if let Some((shape, _)) = shape
+        && misses.shapes.len() < MISSES_MOST
+    {
+        misses.shapes.push((shape, name.to_owned()));
+    }
+}
+
+/// Leonida: the report of this run's misses, one line: how many, for which title pipelines, how many have the
+/// same kind and shaders kept by an earlier run under another name (with the blobs), and the first by name.
+fn misses_text() -> String {
+    let misses = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(misses) = misses.as_ref() else {
+        return "none".to_owned();
+    };
+    let [none, listed, new] = misses.by_title;
+    let elsewhere = match kept() {
+        Some(Kept::Blobs(store)) => match store.kept_elsewhere(&misses.shapes) {
+            Some((n, first)) => {
+                let first = first.map_or(String::new(), |(miss, other)| format!(", first {miss} was {other}"));
+                format!("{n} of {} with the same kind and shaders kept by an earlier run under another name{first}", misses.shapes.len())
+            }
+            None => "no index of the blobs yet".to_owned(),
+        },
+        _ => "not looked at with the library".to_owned(),
+    };
+    format!(
+        "{} (title pipeline new to the early list {new}, on it {listed}, none {none}); {elsewhere}; first: {}",
+        none + listed + new,
+        misses.listed.join("; ")
+    )
 }
 
 std::thread_local! {
@@ -611,7 +718,7 @@ impl Kept {
                 if let Ok(blob) = super::blobs::blob_of(pso).map(Vec::into_boxed_slice)
                     && !blob.is_empty()
                 {
-                    store.keep(name, std::sync::Arc::from(blob), true);
+                    store.keep(name, std::sync::Arc::from(blob), true, None);
                 }
             }
         }
@@ -726,6 +833,9 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(part);
     }
     let name = h.finalize().to_hex()[..32].to_owned();
+    if !NOT_SHAPES.contains(&kind) {
+        SHAPE.with(|s| s.set(shape_of(kind, code)));
+    }
     if NAMING.with(std::cell::Cell::get) {
         let me = std::thread::current().id();
         let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
@@ -734,6 +844,24 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         }
     }
     name
+}
+
+/// The shape of a pipeline of `kind` and `code` ([`SHAPE`]).
+fn shape_of(kind: &str, code: &[&[u8]]) -> ([u8; 16], [u8; KIND_MOST], usize) {
+    let mut h = blake3::Hasher::new();
+    for part in [kind.as_bytes()].into_iter().chain(code.iter().copied()) {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    let mut shape = [0; 16];
+    shape.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    let mut end = kind.len().min(KIND_MOST);
+    while !kind.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bytes = [0; KIND_MOST];
+    bytes[..end].copy_from_slice(&kind.as_bytes()[..end]);
+    (shape, bytes, end)
 }
 
 /// `blob` as a description's `CachedPSO`: none for `None`.
@@ -789,6 +917,9 @@ pub(crate) fn pipeline(
     }
     let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
         MADE.fetch_add(1, Ordering::Relaxed);
+        if name.is_none() {
+            UNNAMED.fetch_add(1, Ordering::Relaxed);
+        }
         let began = std::time::Instant::now();
         let made = create(None);
         note_made(began);
@@ -826,6 +957,7 @@ pub(crate) fn pipeline(
         made?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
+    note_miss(name);
     crate::host::trail(|| {
         let label = label_text();
         format!(
@@ -861,7 +993,7 @@ fn from_blobs(
     let began = std::time::Instant::now();
     let made = {
         let _call = call("make, from its blob if kept", name);
-        super::blobs::make(store, name, &create, super::blobs::blob_of)
+        super::blobs::make(store, name, shape().map(|(shape, _)| shape), &create, super::blobs::blob_of)
     };
     let (pso, came) = made?;
     match came {
@@ -873,9 +1005,11 @@ fn from_blobs(
                 format!("pipeline blobs: made {label} from its blob in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
         }
-        super::blobs::Came::Made { why, kept } => {
+        super::blobs::Came::Made { why, kept, took } => {
             MADE.fetch_add(1, Ordering::Relaxed);
-            note_made(began);
+            note_miss(name);
+            // The making alone: a disk read or a blob the driver refused is no compile.
+            note_took(took);
             if kept {
                 LAST_KEPT.with(|k| k.set(true));
             }
@@ -979,7 +1113,7 @@ pub(crate) fn save(now: bool) {
         if now {
             // At the end of a run, a while; while the book is made at the menu, or by `leonida warm`, as long as
             // the writer takes within a minute.
-            let most = std::time::Duration::from_secs(if super::make::precompiling() { 60 } else { 2 });
+            let most = std::time::Duration::from_secs(if super::make::precompiling() { 60 } else { 15 });
             if !super::blobs::flush(most) {
                 tracing::warn!(waited_s = most.as_secs(), "pipeline blobs: the writer has not written all it was given (what it has not written is made again by the next run)");
             }
@@ -992,10 +1126,14 @@ pub(crate) fn save(now: bool) {
                 // Nothing to write (a run whose pipelines were all kept): the summary all the same.
                 tracing::info!(
                     made = MADE.load(Ordering::Relaxed),
+                    missed = MISSED.load(Ordering::Relaxed),
+                    unnamed = UNNAMED.load(Ordering::Relaxed),
+                    compiled = COMPILED.load(Ordering::Relaxed),
                     loaded = LOADED.load(Ordering::Relaxed),
                     "pipeline blobs: nothing new to write: {}",
                     super::blobs::summary()
                 );
+                tracing::info!("pipeline misses this run: {}", misses_text());
             }
             return;
         }
@@ -1082,6 +1220,9 @@ pub(crate) fn save(now: bool) {
             written_bytes = bytes,
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
+            missed = MISSED.load(Ordering::Relaxed),
+            unnamed = UNNAMED.load(Ordering::Relaxed),
+            compiled = COMPILED.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             "pipeline blobs saved: {}",
@@ -1091,11 +1232,17 @@ pub(crate) fn save(now: bool) {
             bytes,
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
+            missed = MISSED.load(Ordering::Relaxed),
+            unnamed = UNNAMED.load(Ordering::Relaxed),
+            compiled = COMPILED.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+    }
+    if now {
+        tracing::info!("pipeline misses this run: {}", misses_text());
     }
 }
 
@@ -1218,6 +1365,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        let _ = EARLY_AT_START.set(set.clone());
         *used = Some(set);
     }
     used
@@ -1252,6 +1400,15 @@ pub(crate) fn note_used(key: &str) -> bool {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
     new
+}
+
+/// The early list as it was read at the start of the run.
+static EARLY_AT_START: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Whether the early list held `key` at the start of the run: a title pipeline an earlier run drew with.
+fn listed_at_start(key: &str) -> bool {
+    drop(used());
+    EARLY_AT_START.get().is_some_and(|s| s.contains(key))
 }
 
 /// Whether the early list holds `key` (not counting `LEONIDA_EARLY_ALL`).
