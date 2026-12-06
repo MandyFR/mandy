@@ -2306,7 +2306,7 @@ fn hudless_copy_at_present(on: bool, presented: Option<&ID3D12Resource>) -> Opti
         }
         return None;
     }
-    let Some(presented) = presented else { return None };
+    let presented = presented?;
     let texture = presented.as_raw() as usize;
     PRESENTED_TEXTURES.note(texture);
     match lock(&COPIES).presented(texture) {
