@@ -169,6 +169,10 @@ pub fn run(
     // display mode follows it once the loader has written it, and so does the interface's place in the picture.
     output_aspect(console);
     let image = leonida_loader::load(&prepared, &images)?;
+    // Leonida: texture events, phase 0 (`LEONIDA_TEX_EVENTS=check`): the title's counts beside the layer's reads.
+    if leonida_loader::mip_counts::on() {
+        leonida_gpu::texcheck::set_title_counts(leonida_loader::mip_counts::counts);
+    }
     output_aspect_display_mode();
     output_aspect_size();
     // The program is mapped from the copy `load` wrote: the file's bytes

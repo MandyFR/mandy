@@ -109,6 +109,8 @@ mod land;
 pub mod list;
 #[cfg(windows)]
 pub mod nvprofile;
+// Leonida: LEONIDA_TEX_EVENTS=check, texture memory read against the title's streaming events (phase 0).
+pub mod texcheck;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
