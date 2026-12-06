@@ -4547,6 +4547,123 @@ impl CardPlan {
     }
 }
 
+/// Whether per-shadow card-hash buffers (`Host::card_before`) are sub-allocated from
+/// shared 4 MiB default-heap UAV slabs instead of calling `CreateCommittedResource` per
+/// shadow (`LEONIDA_CARD_HASH_POOL`, on by default; `=0` allocates a committed UAV buffer
+/// per shadow; A/B-able in one run with `LEONIDA_AB=<s>,LEONIDA_CARD_HASH_POOL`).
+///
+/// Each shadow's hash buffer is `(size / 64 KiB + 2) * 16` bytes (48 bytes for a 64 KiB
+/// buffer, 1 KiB for a 4 MiB buffer) and is only bound as a root UAV address
+/// (`SetComputeRootUnorderedAccessView`). Sub-allocating 256-byte-aligned slices from
+/// shared 4 MiB UAV slabs avoids kernel `CreateCommittedResource` stalls on `leonida-submit`
+/// and avoids rounding every small hash buffer up to a 64 KiB committed allocation.
+fn card_hash_pool() -> bool {
+    crate::toggled!("LEONIDA_CARD_HASH_POOL")
+}
+
+/// 4 MiB default-heap UAV slab for sub-allocated card hash ranges.
+const CARD_HASH_SLAB_BYTES: u64 = 4 << 20;
+/// Size classes: 256 B, 512 B, 1 KiB, ..., 64 KiB (9 classes).
+const CARD_HASH_CLASSES: usize = 9;
+const CARD_HASH_MIN_ALIGN: u64 = 256;
+const CARD_HASH_MAX_POOLED: u64 = CARD_HASH_MIN_ALIGN << (CARD_HASH_CLASSES - 1);
+
+/// Maps a requested byte length to `(size_class, slot_bytes)` if poolable.
+fn card_hash_class(bytes: u64) -> Option<(usize, u64)> {
+    if bytes > CARD_HASH_MAX_POOLED {
+        return None;
+    }
+    let slot = bytes.max(CARD_HASH_MIN_ALIGN).next_power_of_two();
+    let class = (slot.trailing_zeros() - CARD_HASH_MIN_ALIGN.trailing_zeros()) as usize;
+    Some((class, slot))
+}
+
+struct CardHashSlab {
+    _buffer: ID3D12Resource,
+}
+
+// SAFETY: ID3D12Resource is free-threaded.
+unsafe impl Send for CardHashSlab {}
+unsafe impl Sync for CardHashSlab {}
+
+/// Pure slab/free-list allocator state (generic over slab handle so unit tests
+/// can exercise every allocation, reuse, alignment, and slab-rollover path without D3D12).
+struct HashSlabAllocator<S> {
+    slabs: Vec<(S, u64)>,
+    used: u64,
+    free: [Vec<(usize, u64)>; CARD_HASH_CLASSES],
+}
+
+impl<S: Clone> HashSlabAllocator<S> {
+    const fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            used: CARD_HASH_SLAB_BYTES,
+            free: [const { Vec::new() }; CARD_HASH_CLASSES],
+        }
+    }
+
+    fn alloc(&mut self, class: usize, slot_bytes: u64, make_slab: impl FnOnce(u64) -> Option<(S, u64)>) -> Option<(S, usize, u64, u64)> {
+        if let Some((slab_id, offset)) = self.free[class].pop() {
+            let (slab, base_va) = &self.slabs[slab_id];
+            return Some((slab.clone(), slab_id, offset, base_va + offset));
+        }
+        let next = self.used.next_multiple_of(CARD_HASH_MIN_ALIGN);
+        if next + slot_bytes <= CARD_HASH_SLAB_BYTES && !self.slabs.is_empty() {
+            let slab_id = self.slabs.len() - 1;
+            self.used = next + slot_bytes;
+            let (slab, base_va) = &self.slabs[slab_id];
+            return Some((slab.clone(), slab_id, next, base_va + next));
+        }
+        let (slab, base_va) = make_slab(CARD_HASH_SLAB_BYTES)?;
+        let slab_id = self.slabs.len();
+        self.slabs.push((slab.clone(), base_va));
+        self.used = slot_bytes;
+        Some((slab, slab_id, 0, base_va))
+    }
+
+    fn free(&mut self, class: usize, slab_id: usize, offset: u64) {
+        self.free[class].push((slab_id, offset));
+    }
+}
+
+static CARD_HASH_POOL: Mutex<HashSlabAllocator<std::sync::Arc<CardHashSlab>>> = Mutex::new(HashSlabAllocator::new());
+
+enum CardHashBacking {
+    Standalone { _buffer: ID3D12Resource },
+    Pooled {
+        _slab: std::sync::Arc<CardHashSlab>,
+        slab_id: usize,
+        offset: u64,
+        class: usize,
+    },
+}
+
+// SAFETY: ID3D12Resource is free-threaded; pool free-list access is mutex-guarded.
+unsafe impl Send for CardHashBacking {}
+unsafe impl Sync for CardHashBacking {}
+
+impl Drop for CardHashBacking {
+    fn drop(&mut self) {
+        if let CardHashBacking::Pooled { slab_id, offset, class, .. } = *self {
+            CARD_HASH_POOL.lock().unwrap_or_else(|e| e.into_inner()).free(class, slab_id, offset);
+        }
+    }
+}
+
+/// GPU memory holding the 128-bit piece hashes of one card-side [`crate::shadow::Shadow`].
+#[derive(Clone)]
+pub(crate) struct CardHash {
+    va: u64,
+    _backing: std::sync::Arc<CardHashBacking>,
+}
+
+impl CardHash {
+    pub(crate) fn gpu_va(&self) -> u64 {
+        self.va
+    }
+}
+
 /// Whether the compare of a submission sent ahead is recorded by the sender thread
 /// (`LEONIDA_COMPARE_ON_SENDER=1`, off by default; only where submissions are sent ahead by the sender
 /// thread, [`Host::send_late`], which sends the compare anyway; A/B-able in one run with
@@ -5306,6 +5423,56 @@ mod relay_tests {
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    #[test]
+    fn card_hash_slab_allocator_aligns_reuses_and_rolls_over() {
+        use super::{CARD_HASH_MIN_ALIGN, CARD_HASH_SLAB_BYTES, HashSlabAllocator, card_hash_class};
+        assert_eq!(card_hash_class(0), Some((0, 256)));
+        assert_eq!(card_hash_class(48), Some((0, 256)));
+        assert_eq!(card_hash_class(256), Some((0, 256)));
+        assert_eq!(card_hash_class(257), Some((1, 512)));
+        assert_eq!(card_hash_class(1056), Some((3, 2048)));
+        assert_eq!(card_hash_class(65536), Some((8, 65536)));
+        assert_eq!(card_hash_class(65537), None);
+
+        let mut pool: HashSlabAllocator<u32> = HashSlabAllocator::new();
+        let next_slab = std::cell::Cell::new(0u32);
+        let make = |size: u64| {
+            assert_eq!(size, CARD_HASH_SLAB_BYTES);
+            let id = next_slab.get();
+            next_slab.set(id + 1);
+            Some((id, 0x1000_0000 + u64::from(id) * CARD_HASH_SLAB_BYTES))
+        };
+        let (c0, s0) = card_hash_class(48).unwrap();
+        let (slab_a, id_a, off_a, va_a) = pool.alloc(c0, s0, make).unwrap();
+        let (slab_b, id_b, off_b, va_b) = pool.alloc(c0, s0, make).unwrap();
+        assert_eq!((slab_a, id_a, off_a), (0, 0, 0));
+        assert_eq!((slab_b, id_b, off_b), (0, 0, 256));
+        assert_eq!(va_b - va_a, 256);
+        assert_eq!(va_a % CARD_HASH_MIN_ALIGN, 0);
+        assert_eq!(va_b % CARD_HASH_MIN_ALIGN, 0);
+        assert_eq!(next_slab.get(), 1);
+
+        // Free and reallocate: must reuse the exact freed slot without creating a new slab.
+        pool.free(c0, id_a, off_a);
+        let (_, id_c, off_c, va_c) = pool.alloc(c0, s0, make).unwrap();
+        assert_eq!((id_c, off_c, va_c), (id_a, off_a, va_a));
+        assert_eq!(next_slab.get(), 1);
+
+        // Fill the rest of slab 0 with 64 KiB slots to force a rollover to slab 1.
+        let (c8, s8) = card_hash_class(65536).unwrap();
+        let mut rolled = false;
+        for _ in 0..70 {
+            let (_, sid, off, va) = pool.alloc(c8, s8, make).unwrap();
+            assert_eq!(va % CARD_HASH_MIN_ALIGN, 0);
+            if sid == 1 {
+                assert_eq!(off, 0);
+                rolled = true;
+                break;
+            }
+        }
+        assert!(rolled && next_slab.get() == 2);
     }
 }
 
@@ -7861,11 +8028,7 @@ impl Host {
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
-            if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
-                Some(before)
-            }) {
+            if shadow.card_make_before(|size| self.card_hash_buffer(crate::shadow::card_hash_bytes(size))) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
@@ -7957,7 +8120,7 @@ impl Host {
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.gpu_va());
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -8182,7 +8345,7 @@ impl Host {
                             return None;
                         };
                         // SAFETY: plain queries of live buffers.
-                        let (buffer, hashes) = unsafe { (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress()) };
+                        let (buffer, hashes) = (unsafe { r.shadow.buffer.GetGPUVirtualAddress() }, before.gpu_va());
                         Some(ComparePass {
                             buffer,
                             hashes,
@@ -8226,7 +8389,7 @@ impl Host {
                         };
                         Some(ComparePass {
                             buffer: r.shadow.buffer.GetGPUVirtualAddress(),
-                            hashes: before.GetGPUVirtualAddress(),
+                            hashes: before.gpu_va(),
                             size: size as u32,
                             span: r.span,
                             at: r.at,
@@ -16923,6 +17086,36 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Allocates GPU memory for a card-side shadow's 128-bit piece hashes:
+    /// sub-allocated from a shared 4 MiB UAV slab when [`card_hash_pool`] is on
+    /// and `bytes <= 64 KiB`, or a standalone committed UAV buffer otherwise.
+    fn card_hash_buffer(&self, bytes: u64) -> Option<CardHash> {
+        if card_hash_pool()
+            && let Some((class, slot_bytes)) = card_hash_class(bytes)
+        {
+            let mut pool = CARD_HASH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let made = pool.alloc(class, slot_bytes, |slab_bytes| {
+                let buffer = self.uav_buffer(slab_bytes)?;
+                name(&buffer, || "title buffers on the card, slab of piece hashes".into());
+                // SAFETY: plain query of a live default-heap buffer.
+                let base_va = unsafe { buffer.GetGPUVirtualAddress() };
+                Some((std::sync::Arc::new(CardHashSlab { _buffer: buffer }), base_va))
+            });
+            drop(pool);
+            if let Some((slab, slab_id, offset, va)) = made {
+                return Some(CardHash {
+                    va,
+                    _backing: std::sync::Arc::new(CardHashBacking::Pooled { _slab: slab, slab_id, offset, class }),
+                });
+            }
+        }
+        let before = self.uav_buffer(bytes)?;
+        name(&before, || "title buffer on the card, hashes of its pieces".into());
+        // SAFETY: plain query of a live buffer.
+        let va = unsafe { before.GetGPUVirtualAddress() };
+        Some(CardHash { va, _backing: std::sync::Arc::new(CardHashBacking::Standalone { _buffer: before }) })
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
