@@ -145,6 +145,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Leonida: the start's advice in the log (NVIDIA shader heap, memory below its rating); read-only,
+        // `LEONIDA_NO_ADVISOR=1` skips it.
+        crate::advisor::check();
     }
     // A title that relaunched itself: the old process must be gone first.
     leonida_hle::modules::lifecycle::wait_for_previous();

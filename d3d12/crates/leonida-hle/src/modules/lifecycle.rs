@@ -1,3 +1,4 @@
+// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 5b171e5, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 //! The title's life cycle. A console title is never told it is closing:
 //! quitting it or launching a new game first constrains it (its
 //! constrained-change routines run), then suspends it (its suspend routines
@@ -355,6 +356,34 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    detach_ime(hwnd);
+}
+
+/// `LEONIDA_IME_DETACH=1`: the system's input method is taken off the title's windows, so that a CJK input method
+/// does not open its candidate window or take the movement and Shift keys while playing. Off by default.
+pub const IME_DETACH_ENV: &str = "LEONIDA_IME_DETACH";
+
+/// Whether [`IME_DETACH_ENV`]'s value asks for the detach: set to anything but `0`.
+fn ime_detach_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty() && v.trim() != "0")
+}
+
+/// Takes the input method off `hwnd` when [`IME_DETACH_ENV`] asks for it; again at each focus, since an input
+/// method may attach itself back.
+fn detach_ime(hwnd: HWND) {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if hwnd.is_null() || !*ASKED.get_or_init(|| ime_detach_asked(std::env::var(IME_DETACH_ENV).ok().as_deref())) {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> BOOL;
+    }
+    // SAFETY: a window of this thread; a null input context with no flag takes the input method off this window
+    // only.
+    unsafe {
+        ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
 }
 
 /// Leonida: a title window as it was before it went borderless (its styles and place on the screen), to be put back.
@@ -500,6 +529,9 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    if message == wm::WM_SETFOCUS {
+        detach_ime(hwnd);
     }
     // Leonida: mouse look holds the mouse (gameinput): no cursor over the picture.
     if message == wm::WM_SETCURSOR
@@ -1245,5 +1277,13 @@ mod tests {
             wm::DestroyWindow(hwnd);
             assert!(!is_borderless(hwnd), "forgotten with the window");
         }
+    }
+
+    #[test]
+    fn the_ime_stays_attached_unless_asked() {
+        assert!(!ime_detach_asked(None));
+        assert!(!ime_detach_asked(Some("")));
+        assert!(!ime_detach_asked(Some(" 0 ")));
+        assert!(ime_detach_asked(Some("1")));
     }
 }

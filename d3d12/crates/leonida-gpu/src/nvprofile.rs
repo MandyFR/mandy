@@ -438,6 +438,22 @@ pub fn check(exes: &[String]) -> Result<bool> {
     Ok(true)
 }
 
+/// The first of `exes` whose shader heap is not raised, with its heap (`None` where no profile sets it); `None`
+/// when all are raised. Reads the driver's settings and writes nothing (the start's advice).
+pub fn first_unraised(exes: &[String]) -> Result<Option<(String, Option<u32>)>> {
+    let drs = Drs::open()?;
+    for exe in exes {
+        let heap = match drs.profile_of(exe)? {
+            Some((handle, _)) => drs.heap(handle)?,
+            None => None,
+        };
+        if !is_raised(heap) {
+            return Ok(Some((exe.clone(), heap)));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a heap value is one [`install`] would leave as it is (1 GiB or more).
 pub fn is_raised(heap: Option<u32>) -> bool {
     heap.is_some_and(|bytes| bytes >= bytes_of(SIZES_MB[0]))
