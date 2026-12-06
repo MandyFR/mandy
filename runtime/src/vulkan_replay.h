@@ -944,6 +944,7 @@ struct GraphicsPipeline {
     std::uint32_t samples = 1;  // rasterizationSamples; every bound attachment must have this count
     VkSampleCountFlags sample_grid_1 = 0, sample_grid_4 = 0;
     bool async_build = false;
+    bool skipped = false;  // never built on request (LEONIDA_SKIP_GRAPHICS): its draws are dropped
     bool nonunit_vertex_divisor = false;  // an actual instance divisor > 1, not a zero-stride emulation
     std::uint64_t estimate = 0;  // as ComputePipeline::estimate
     bool reads_glc_buffer = false;  // true when any stage emits coherent glc/dlc buffer loads needing a pre-draw barrier
@@ -3212,6 +3213,10 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
             pattern->samples != pipeline->samples || !(counts & pattern->samples)) return unsupported_at(__LINE__);
         unbound |= GraphicsPipeline::custom_samples;
     }
+    if (pipeline->skipped) {
+        p.skipped = true;
+        return ReplayResult::success;
+    }
     if (pipeline->requested) pipeline->requested(pipeline->request_context, unbound);
     if (unbound || !p.pipeline) {
         const bool indirect_rect_variant = arguments && (unbound & GraphicsPipeline::rectangle_stage);
@@ -3714,7 +3719,7 @@ inline void collect_unbuilt_pipelines(std::span<const CommandList* const> lists,
             if (const auto draw = draw_command(command); draw.state) {
                 if (!vk.graphics_pipeline) continue;
                 const GraphicsPipeline* pipeline = vk.graphics_pipeline(draw.state->pipeline);
-                if (!pipeline || pipeline->async_build || !pipeline->variant || !pipeline->built) continue;
+                if (!pipeline || pipeline->async_build || pipeline->skipped || !pipeline->variant || !pipeline->built) continue;
                 if (pipeline->mesh != draw.state->mesh) continue;
                 if (pipeline->color_formats.size() > detail::max_render_targets) continue;
                 if (draw.arguments && pipeline->nonunit_vertex_divisor) continue;
