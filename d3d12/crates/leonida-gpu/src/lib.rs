@@ -106,6 +106,11 @@ mod port;
 #[cfg(windows)]
 mod heap_twin;
 pub mod event_memory;
+pub(crate) mod regions;
+pub(crate) mod event_bufobj;
+pub mod wcheap;
+#[cfg(windows)]
+mod objfeed;
 #[cfg(windows)]
 mod staging;
 #[cfg(windows)]
@@ -263,6 +268,12 @@ pub fn title_heap_private(at: usize, len: usize) {
 #[cfg(windows)]
 pub fn event_heap_reserved(kind: u32, at: usize, size: usize) {
     heapfeed::reserved(kind, at, size);
+}
+
+/// The title reserved `size` bytes at `at` with these arguments of `XMemVirtualAlloc`: with `LEONIDA_EVENT_MEMORY`,
+/// the write-combined heap's and the GPU coherent reservations are noted for the buffer objects (`regions`).
+pub fn title_memory_reserved(at: usize, size: usize, kind: u32, flags: u64, protect: u32) {
+    regions::reserved(at, size, kind, flags, protect);
 }
 
 /// What the loader's detours of the title's announcements that its graphics heap is written call

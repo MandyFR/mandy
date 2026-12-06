@@ -1,0 +1,370 @@
+//! The card side of the buffer objects of `crate::event_bufobj` (`LEONIDA_EVENT_MEMORY`): each object, at its first use,
+//! gets a buffer of its own in the card's memory over a default heap, which stands for its title range
+//! ([`place_for`], `crate::port::place_for`); the object's bytes go up from title memory then, and again whole at
+//! each close of a write lock on it ([`written`]), through upload memory (`crate::staging`) and a copy queued for
+//! the next host submission. Ahead of every submission the copies queued so far are recorded in one list that goes
+//! first among the submission's lists ([`send`]). Nothing is refreshed, snapshotted, compared or written back:
+//! title memory stays the truth of the object, and the card's side is never written by shaders (an object whose
+//! list declares shader writes leaves the class, [`let_go`]).
+//!
+//! The lock protects what the feed holds; upload memory is made with no lock held (every submission takes the
+//! lock, [`send`]) and the range it was made for is worked out again under the lock before it is cut.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
+
+use crate::event_bufobj::{Closed, Object};
+use crate::staging::{Made, Piece, Staging, Want};
+
+/// An object's card side: a default heap and one buffer over all of it.
+struct Card {
+    heap: ID3D12Heap,
+    buffer: ID3D12Resource,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Card {}
+// SAFETY: as above.
+unsafe impl Sync for Card {}
+
+/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut from arena `arena`) to the start of
+/// `dst`, which is the card side of an object.
+struct Queued {
+    buffer: ID3D12Resource,
+    offset: u64,
+    arena: Option<usize>,
+    dst: ID3D12Resource,
+    len: u64,
+}
+
+/// What the feed holds, under one lock.
+struct Feed {
+    /// The objects that have a card side, by start.
+    cards: BTreeMap<usize, (Arc<Object>, Arc<Card>)>,
+    queued: Vec<Queued>,
+    staging: Staging,
+}
+
+static FEED: Mutex<Feed> = Mutex::new(Feed {
+    cards: BTreeMap::new(),
+    queued: Vec::new(),
+    staging: Staging::new("upload memory of buffer objects", uploads_made),
+});
+
+/// Whether copies are queued (asked at every submission).
+static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Upload buffers made for the feed since the start: arenas, buffers of their own; and their bytes.
+static MADE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn uploads_made(arena: bool, bytes: u64) {
+    let i = usize::from(!arena);
+    MADE[i].fetch_add(1, Ordering::Relaxed);
+    MADE[2 + i].fetch_add(bytes, Ordering::Relaxed);
+}
+
+fn feed() -> std::sync::MutexGuard<'static, Feed> {
+    FEED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Copies `len` bytes of title memory at `src` into `dst` (upload memory of ours); a range the kernel cannot read
+/// either is zeros.
+fn take(src: usize, dst: *mut u8, len: usize) {
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only by this thread under the feed's lock.
+    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    if !crate::host::read_into(src as *const u8, into) {
+        into.fill(0);
+    }
+}
+
+impl Feed {
+    /// The whole of `object`'s title bytes into upload memory, and their copy into `card` queued, in this one
+    /// section of the lock. `made`: upload memory made for this object's [`Want`], taken first. `Err`: it needs
+    /// upload memory not yet made, and nothing was taken or queued.
+    fn queue(&mut self, object: &Object, card: &Card, made: &mut Option<Made>) -> Result<(), Want> {
+        let len = object.len as u64;
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        take(object.start, data, object.len);
+        self.queued.push(Queued { buffer, offset, arena, dst: card.buffer.clone(), len });
+        QUEUED.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Makes `object`'s card side: a default heap of its bytes (64 KiB aligned) and a buffer over all of it.
+fn make_card(device: &ID3D12Device, object: &Object) -> Result<Card, String> {
+    let bytes = (object.len as u64).next_multiple_of(64 << 10);
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: bytes,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no default heap of {bytes} bytes: {e}"))?;
+    let heap = heap.ok_or("no heap")?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation in a live heap.
+    unsafe { device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
+        .map_err(|e| format!("no buffer: {e}"))?;
+    let buffer = made.ok_or("no buffer")?;
+    let start = object.start;
+    crate::host::name(&buffer, || format!("buffer object {start:#x}+{:#x}", object.len));
+    Ok(Card { heap, buffer })
+}
+
+/// Title memory `[start, start + len)` placed in the card side of the buffer object of the class that holds all of
+/// it, made (and filled whole from title memory) at the first ask; `None` leaves the caller to do what it did
+/// before (`crate::port::place_for`).
+pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inplace::Placed> {
+    if !crate::event_memory::on() || !crate::event_bufobj::any() {
+        return None;
+    }
+    let object = crate::event_bufobj::class_holding(start as usize, len as usize)?;
+    let host = crate::host::host()?;
+    let card = card_of(&host.device, &object)?;
+    let bias = start - object.start as u64;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { card.buffer.GetGPUVirtualAddress() } + bias;
+    crate::inplace::counted(window, len);
+    Some(crate::inplace::Placed { buffer: card.buffer.clone(), heap: card.heap.clone(), gpu, bias })
+}
+
+/// The card side of `object`, made if it has none: its whole range goes up with the feed's lock held, so an
+/// unlock is either before it, and inside it, or after it, and queued.
+fn card_of(device: &ID3D12Device, object: &Arc<Object>) -> Option<Arc<Card>> {
+    let mut made: Option<Made> = None;
+    let mut new: Option<Arc<Card>> = None;
+    loop {
+        let mut feed = feed();
+        if let Some((o, card)) = feed.cards.get(&object.start)
+            && Arc::ptr_eq(o, object)
+        {
+            return Some(card.clone());
+        }
+        // Gone or left the class while upload memory was made: no card side.
+        if !object.in_class() {
+            return None;
+        }
+        if new.is_none() {
+            // Made under the lock: the host's call is a plain creation and does not wait on a submission.
+            match make_card(device, object) {
+                Ok(card) => new = Some(Arc::new(card)),
+                Err(why) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::warn!("buffer objects: no card side ({why}); mirrored as before (said once)"));
+                    return None;
+                }
+            }
+        }
+        let card = new.clone()?;
+        match feed.queue(object, &card, &mut made) {
+            Ok(()) => {
+                feed.cards.insert(object.start, (object.clone(), card.clone()));
+                drop(feed);
+                drop(made);
+                crate::event_bufobj::first_use(object.len);
+                return Some(card);
+            }
+            Err(want) => {
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        crate::event_bufobj::no_upload();
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A write lock on `object` closed: its whole bytes go up to its card side, and how many. Before its first use
+/// (no card side) nothing does.
+pub(crate) fn written(object: &Arc<Object>) -> (Closed, usize) {
+    let mut made: Option<Made> = None;
+    loop {
+        let mut feed = feed();
+        let Some((o, card)) = feed.cards.get(&object.start).map(|(o, c)| (o.clone(), c.clone())) else {
+            return (Closed::BeforeUse, 0);
+        };
+        if !Arc::ptr_eq(&o, object) {
+            return (Closed::BeforeUse, 0);
+        }
+        match feed.queue(object, &card, &mut made) {
+            Ok(()) => return (Closed::Sent, object.len),
+            Err(want) => {
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        crate::event_bufobj::no_upload();
+                        return (Closed::BeforeUse, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `object` is gone or left the class: its card side is let go, and the copies placed over it
+/// (`crate::shadow::in_place_let_go`) go with it, so the next ask makes the copy of before.
+pub(crate) fn let_go(object: &Arc<Object>) {
+    let had = {
+        let mut feed = feed();
+        match feed.cards.get(&object.start) {
+            Some((o, _)) if Arc::ptr_eq(o, object) => feed.cards.remove(&object.start),
+            _ => None,
+        }
+    };
+    if let Some((_, card)) = had {
+        // Queued copies hold their destination; the host keeps the card side until the submissions that use it
+        // have finished.
+        crate::host::retire(card);
+        crate::shadow::in_place_let_go(object.start as u64, object.len as u64);
+    }
+}
+
+/// Whether copies wait for a submission ([`send`]).
+pub(crate) fn queued() -> bool {
+    QUEUED.load(Ordering::Acquire)
+}
+
+/// A list that records the copies, and the submission that last carried it.
+struct Recorder {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    sent_in: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the recorders are used under their lock only.
+unsafe impl Send for Recorder {}
+
+static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
+
+/// Ahead of host submission `number`'s lists: every copy queued so far, in the order queued, recorded in one list
+/// that goes first among the submission's lists (the staging pieces taken by `number`). `None` when nothing is
+/// queued (always, with the switch off).
+pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandList> {
+    if !queued() {
+        return None;
+    }
+    let queued = {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        let queued = std::mem::take(&mut feed.queued);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        queued
+    };
+    if queued.is_empty() {
+        return None;
+    }
+    let list = record(device, &queued, number);
+    // A buffer of its own is kept until this submission has finished; an arena's piece by its arena.
+    for q in queued {
+        if q.arena.is_none() {
+            crate::host::retire(q.buffer);
+        }
+    }
+    match list {
+        Ok(list) => Some(list),
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("buffer objects: no list for their copies ({e}); they did not go up (said once)"));
+            None
+        }
+    }
+}
+
+fn record(device: &ID3D12Device, queued: &[Queued], number: u64) -> windows::core::Result<ID3D12CommandList> {
+    let finished = crate::host::finished_submission();
+    let mut recorders = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match recorders.iter().position(|r| r.sent_in <= finished) {
+        Some(at) => {
+            let r = &recorders[at];
+            // SAFETY: the card is done with what the allocator held.
+            unsafe {
+                r.allocator.Reset()?;
+                r.list.Reset(&r.allocator, None)?;
+            }
+            at
+        }
+        None => {
+            // SAFETY: plain creation; the list is open.
+            let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)? };
+            // SAFETY: as above.
+            let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)? };
+            crate::host::name(&list, || "buffer objects' copies".to_string());
+            recorders.push(Recorder { allocator, list, sent_in: 0 });
+            recorders.len() - 1
+        }
+    };
+    let list = recorders[at].list.clone();
+    let mut targets: Vec<ID3D12Resource> = Vec::new();
+    for q in queued {
+        // SAFETY: both buffers live; a card side is promoted to COPY_DEST by its first copy (a buffer in COMMON).
+        unsafe { list.CopyBufferRegion(&q.dst, 0, &q.buffer, q.offset, q.len) };
+        if !targets.iter().any(|t| t.as_raw() == q.dst.as_raw()) {
+            targets.push(q.dst.clone());
+        }
+    }
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+        targets.iter().map(|t| crate::host::transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)).collect();
+    barriers.push(D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    });
+    // SAFETY: the barriers borrow the card sides, which outlive the call (`targets`).
+    unsafe {
+        list.ResourceBarrier(&barriers);
+        list.Close()?;
+    }
+    recorders[at].sent_in = number;
+    list.cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_placed_or_sent_without_the_switch() {
+        assert!(place_for(0x1000, 16, false).is_none());
+        assert!(!queued());
+    }
+
+    #[test]
+    fn an_object_without_a_card_side_has_nothing_to_send_up() {
+        let o = Object::new(0x5000_0000_0000, 0x100, 0x8, 0x4, crate::event_bufobj::Heap::WcHeap, false);
+        assert_eq!(written(&o), (Closed::BeforeUse, 0));
+        // Letting go what has no card side does nothing.
+        let_go(&o);
+    }
+}

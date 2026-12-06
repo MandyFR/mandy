@@ -5552,6 +5552,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // Shaders writing a buffer object of the class is a fault of the class's rule: it leaves (`crate::event_bufobj`).
+        crate::event_bufobj::shader_writes(address as usize, len as usize);
         // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
         crate::finals::written(address as usize, len as usize);
         // `LEONIDA_NONCOHERENT_NO_BACK` just turned off (`LEONIDA_AB`): the copies that left bytes on the card
@@ -7817,6 +7819,12 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+}
+
+/// Whether a registered title buffer shares a byte with `[start, start + len)`.
+pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
+    let (start, end) = (start as u64, (start + len.max(1)) as u64);
+    buffers_read().range(..(end, 0)).rev().take(256).any(|(key, entry)| key.0 < end && entry.end > start && key.0 < entry.end)
 }
 
 /// The title released it; lists that still hold its copy keep it alive.

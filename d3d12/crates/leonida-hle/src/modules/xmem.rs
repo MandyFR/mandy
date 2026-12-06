@@ -449,6 +449,8 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // The write-combined heap and the GPU coherent reservations, for the buffer objects (`LEONIDA_EVENT_MEMORY`).
+    leonida_gpu::title_memory_reserved(at as usize, size, kind, flags, protect);
     if at.is_null() && fallback_error_on() {
         // The host's error, kept (the logging above asked the host for more and can change it),
         // and for a refused commit of 2 MiB pages the one that makes the title retry.
@@ -3685,10 +3687,42 @@ fn set_heap_sink() {
     });
 }
 
+/// `LEONIDA_EVENT_MEMORY`: the title's creations, locks and releases of buffers, which `leonida_loader::wcheap_events`
+/// hears, go to the GPU layer's buffer objects (`leonida_gpu::wcheap`).
+fn set_buffer_object_sink() {
+    use leonida_gpu::wcheap as gpu;
+    use leonida_loader::wcheap_events as told;
+    if !leonida_loader::heap_events::asked() {
+        return;
+    }
+    fn resource(r: told::Resource) -> gpu::Resource {
+        gpu::Resource { mem_flags: r.mem_flags, bind: r.bind, memory: r.memory, len: r.len }
+    }
+    fn lock(l: told::Lock) -> gpu::Lock {
+        gpu::Lock { ptr: l.ptr, size: l.size, mode: l.mode, resource: l.resource.map(resource) }
+    }
+    told::set_sink(told::Sink {
+        creating: gpu::creating,
+        created: |r, data| gpu::created(resource(r), data),
+        created_borrowed: |r| gpu::created_borrowed(resource(r)),
+        create_ended: gpu::create_ended,
+        locked: |l| gpu::locked(lock(l)),
+        unlocking: |l| gpu::unlocking(lock(l)),
+        released: gpu::released,
+        buffer_releasing: |r| gpu::buffer_releasing(resource(r)),
+        ring_filling: gpu::ring_filling,
+        object_rings_making: gpu::object_rings_making,
+        borrowed_releases_seen: gpu::borrowed_releases_seen,
+    });
+}
+
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
     #[cfg(windows)]
-    set_heap_sink();
+    {
+        set_heap_sink();
+        set_buffer_object_sink();
+    }
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]
     leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);

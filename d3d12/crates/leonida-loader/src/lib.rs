@@ -72,6 +72,8 @@ pub mod heap_events;
 mod heap_layout;
 #[cfg(windows)]
 pub mod heap_sink;
+#[cfg(windows)]
+pub mod wcheap_events;
 // Leonida: two faults of the title fixed in its code: the audio mix's lock without an output (`LEONIDA_AUDIO_MIX_UNLOCK`,
 // on unless 0) and the rain height range read with its view (`LEONIDA_RAIN_RANGE=1`).
 #[cfg(windows)]

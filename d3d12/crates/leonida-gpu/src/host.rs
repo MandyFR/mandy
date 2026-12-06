@@ -7322,6 +7322,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::heap_twin::log(frames);
     crate::heapfeed::line(frames);
+    crate::event_bufobj::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);
     crate::port_cbv::log(frames);
@@ -10426,6 +10427,11 @@ impl Host {
             lists.insert(0, Some(fed));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
+        // And the buffer objects' copies (`crate::objfeed`), ahead of everything.
+        if let Some(sent) = crate::objfeed::send(&self.device, this_submission) {
+            lists.insert(0, Some(sent));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
         let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
             let at = lists.len();
             lists.push(Some(list));
@@ -12717,6 +12723,8 @@ impl HostList {
                     crate::heap_feed::ours(dst, len, crate::heap_feed::Ours::Copy);
                     // And into the fed graphics heap's card buffer (`crate::heapfeed`).
                     crate::heapfeed::layer_wrote(dst, len);
+                    // A buffer object of the class there is mirrored from now on (`crate::event_bufobj`).
+                    crate::event_bufobj::layer_writes(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
