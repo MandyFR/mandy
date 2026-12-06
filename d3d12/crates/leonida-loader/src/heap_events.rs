@@ -1487,7 +1487,7 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
             }
         }
     }
-    heapfeed::hooked();
+    heapfeed::hooks_in();
     tracing::info!("{EVENT_MEMORY_ENV}: all 17 heap event hooks in; the title's statements that a range of the graphics heap is written are heard");
     true
 }

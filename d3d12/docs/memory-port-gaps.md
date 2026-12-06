@@ -50,3 +50,15 @@ the class stays empty with the switch on and nothing changes). Where ours differ
 - A class leave lets the copies placed over the object go (`shadow::in_place_let_go`); what shaders of a list that
   declared writes then write stays in the card side that list holds, and does not come back (the class's rule says
   none does).
+
+### The detours of the buffer objects' events (`leonida-loader` `wcheap_events`)
+
+- Placed from the same table of the 1.0.2.1 image (RVAs and first bytes as they are), with `LEONIDA_EVENT_MEMORY`.
+  The creation and the lock are wrapped (the function runs, and its result is told), not replaced whole as the model
+  replaces them with its own lines inside; the unlock, the two releases, the ring fill and the creation of the object
+  rings are wrapped the same way. The creation of the rings whose members the GPU owns and the lock of the ring
+  watched by the diagnostics are not detoured (not ported).
+- Told only when the first five (release, unlock, ring fill, lock, creation) are all in; a failure there leaves the
+  placed ones calling their functions and telling nothing. The release of a buffer on borrowed memory is optional.
+- The sink is given when the runtime's modules are made, after the image is loaded, so both the heap events' "all
+  hooks in" and the borrowed release are told to the layer when the second of hook and sink is there.

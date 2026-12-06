@@ -49,15 +49,31 @@ static SINK: OnceLock<Sink> = OnceLock::new();
 /// Sets the entries (once; a second call is ignored).
 pub fn set(sink: Sink) {
     let _ = SINK.set(sink);
+    told_hooked();
+}
+
+/// Whether every hook of the heap events is in (`heap_events::place`).
+static HOOKS_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The hooks are all in. The sink is given when the runtime's modules are made, after the image is loaded, so the
+/// layer is told when both are there, whichever comes last.
+pub(crate) fn hooks_in() {
+    HOOKS_IN.store(true, std::sync::atomic::Ordering::Release);
+    told_hooked();
+}
+
+fn told_hooked() {
+    static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if HOOKS_IN.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(s) = SINK.get()
+        && !TOLD.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        (s.hooked)();
+    }
 }
 
 pub(crate) fn on() -> bool {
     SINK.get().is_some_and(|s| (s.on)())
-}
-pub(crate) fn hooked() {
-    if let Some(s) = SINK.get() {
-        (s.hooked)();
-    }
 }
 pub(crate) fn written(address: usize, len: usize, event: Event) {
     if let Some(s) = SINK.get() {
