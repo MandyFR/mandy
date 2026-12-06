@@ -969,6 +969,7 @@ void main() {
         fence: ID3D12Fence,
         submitted: u64,
         event: HANDLE,
+        clamp: Clamp,
         worker: Clamp,
         /// `warp_turn` taken when the software adapter was wanted, given up
         /// last.
@@ -1095,6 +1096,7 @@ void main() {
                     fence,
                     submitted: 0,
                     event,
+                    clamp,
                     worker,
                     _turn: turn,
                 })
@@ -2544,7 +2546,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // 5 records of `dst_buf` out for inspection, then record Call #2
         // (`eff_count = 2` out of `MAX = 4096`) reusing `dst_buf` in the same list!
         assert!(record_clamp_as(
-            &warp.worker,
+            &warp.clamp,
             &warp.list,
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
@@ -2591,7 +2593,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // The scratch buffer goes straight from arguments back to unordered
         // access.
         assert!(record_clamp_as(
-            &warp.worker,
+            &warp.clamp,
             &warp.list,
             (&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
             budget_gpu,
@@ -2711,7 +2713,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 std::ptr::write_bytes(readback_ptr, 0, total);
             }
             assert!(record_clamp_as(
-                &warp.worker,
+                &warp.clamp,
                 &warp.list,
                 (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
                 budget_gpu,
@@ -2795,7 +2797,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         }
 
         assert!(record_clamp_as(
-            &warp.worker,
+            &warp.clamp,
             &warp.list,
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
@@ -3186,7 +3188,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let mut state = D3D12_RESOURCE_STATE_COMMON;
         for (groups, src) in windows.iter().zip(&sources) {
             assert!(record_clamp_as(
-                &warp.worker,
+                &warp.clamp,
                 &warp.list,
                 (&dst_buf, state),
                 budget_gpu,
@@ -3384,7 +3386,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
-                        assert!(record_clamp_as(&gpu.worker, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
                     }
                     gpu.list.SetComputeRootSignature(&worker.root);
                     gpu.list.SetPipelineState(&worker.pso);
@@ -3482,7 +3484,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
-                        assert!(record_clamp_as(&warp.worker, &warp.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&warp.clamp, &warp.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
                     }
                     warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     warp.list.CopyBufferRegion(&back, 0, &dst, 0, 12);
@@ -3622,7 +3624,7 @@ void main(uint3 g : SV_GroupID) {
             table.place_packed(1, 32, 2, pack).expect("a place")
         } else {
             assert!(record_clamp_packed(
-                &warp.worker,
+                &warp.clamp,
                 &warp.list,
                 (&dst, D3D12_RESOURCE_STATE_COMMON),
                 budget_gpu,
@@ -3696,7 +3698,7 @@ void main(uint3 g : SV_GroupID) {
                 src_ptr.cast::<u32>().add(w).write_volatile(word);
             }
         }
-        assert!(record_clamp_packed(&warp.worker, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, (&_src, 0), None, (2, 16, 1), false, 0));
+        assert!(record_clamp_packed(&warp.clamp, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, (&_src, 0), None, (2, 16, 1), false, 0));
         // SAFETY: an open list; the record is readable as arguments.
         unsafe {
             warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -3785,7 +3787,7 @@ void main(uint3 g : SV_GroupID) {
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
                 } else {
                     assert!(record_clamp_as(
-                        &warp.worker,
+                        &warp.clamp,
                         &warp.list,
                         (&dst, D3D12_RESOURCE_STATE_COMMON),
                         budget_gpu,
@@ -4061,7 +4063,7 @@ void main() {
                 let mut table = batch::Table::default();
                 for i in 0..EXECUTIONS {
                     if run == 0 {
-                        assert!(record_clamp_as(&gpu.worker, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
                         batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k, batch::Wait::All);
@@ -4656,6 +4658,40 @@ void work() {
             let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1).max(1);
             (ticks as f64 * 1e6 / frequency as f64 / f64::from(drawn.max(1)), recording)
         }
+    }
+
+    #[test]
+    #[ignore = "a measurement on the card: run it by name with --ignored --nocapture"]
+    fn bare_command_cost() {
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("no hardware adapter, or our shaders did not compile; skipped");
+            return;
+        };
+        eprintln!("bare command cost on {}: {DRAWS} one-triangle draws into {WIDTH}x{HEIGHT}, three batches each", rig.card);
+        // The first batch pays for whatever the driver does at first use.
+        rig.batch(Between::Nothing, 1);
+        let variants = [
+            ("(a) nothing changes between draws", Between::Nothing, 1),
+            ("(b) another pipeline every draw", Between::Pipeline, 1),
+            ("(c) a barrier pair on a second texture every draw", Between::BarrierPair, 1),
+            ("(d) the tested depth texture moved between write and read every draw", Between::DepthMove, 1),
+            ("(e) another pair of descriptor heaps every draw", Between::Heaps, 1),
+            ("(f) another colour target every draw", Between::Targets, 1),
+            ("(g) nothing changes, in 100 lists run one by one", Between::Nothing, 100),
+            ("(h) a compute pass of ours of one group before every draw", Between::Compute, 1),
+            ("(i) the same pass between two waits for earlier shader writes", Between::ComputeWithWaits, 1),
+        ];
+        let mut least = Vec::new();
+        for (name, between, lists) in variants {
+            let mut runs: Vec<(f64, f64)> = (0..3).map(|_| rig.batch(between, lists)).collect();
+            runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            eprintln!(
+                "{name}: {:.2} microseconds a draw on the card (the three: {:.2}, {:.2}, {:.2}); recording took {:.1} ms",
+                runs[0].0, runs[0].0, runs[1].0, runs[2].0, runs[0].1
+            );
+            least.push(runs[0].0);
+        }
+        assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
     }
 
 }
