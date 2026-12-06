@@ -26,6 +26,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +5 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
+| `LEONIDA_CARD_BUDGET_MB` | see the code |  |  |  | `leonida/run.rs` +1 | The card's budget the launch asks for (`LEONIDA_CARD_BUDGET_MB`), and the texture detail the loader's replacement of the title's band choice takes off (`LEONIDA_TEXTURE_DETAIL`), for the card's memory. |
 | `LEONIDA_CRASH_SAVE` | see the code |  |  |  | `leonida/run.rs` | `LEONIDA_CRASH_SAVE=&lt;rva&gt;:&lt;len&gt;,...` (hex) writes those title ranges to `crash-&lt;rva&gt;.bin` in the cache dir on a crash. |
 | `LEONIDA_D3D12_DRED` | off unless set and not `0` |  | yes | yes | `leonida/replay.rs` +9 | Whether device-removed data is on (`LEONIDA_D3D12_DRED`, diagnostics builds). |
 | `LEONIDA_DLSS_DIR` | see the code |  | yes |  | `leonida/leonida.rs` +4 | ... `LEONIDA_DLSS_SDK`, and `nvngx_dlss.dll` is looked for in `LEONIDA_DLSS_DIR` (else beside the executable).... |
@@ -101,6 +102,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SUBRENDER_WORKERS` | see the code |  |  |  | `leonida/run.rs` +2 | More recording threads than the title's build has: six to eight, as `LEONIDA_SUBRENDER_WORKERS` asks (5, the default, leaves the title as it is). |
 | `LEONIDA_TELEPORT` | see the code |  |  |  | `leonida/player.rs` +1 | Nothing leaves the machine; nothing of the title is stored here. - `LEONIDA_TELEPORT=&lt;delay s&gt;,&lt;x&gt;,&lt;y&gt;,&lt;z&gt;[,&lt;hold ms&gt;]` teleports once, that many seconds after start (the menu's Teleport page and `leonida.teleport` do th... |
 | `LEONIDA_TELEPORT_LIFT` | see the code |  |  |  | `leonida/player.rs` | ...port page and `leonida.teleport` do the same on demand). - `LEONIDA_TELEPORT_LIFT=&lt;metres&gt;` is added to the target's z (a few metres above the ground, so a position slightly under it does not trap the player). - `LEONIDA... |
+| `LEONIDA_TEXTURE_DETAIL` | see the code |  |  |  | `leonida/run.rs` +3 | Environment variable `LEONIDA_TEXTURE_DETAIL`: 0 (default, the title's own choice), 1 or 2 levels below it. |
 | `LEONIDA_TEX_EVENTS` | see the code |  |  |  | `leonida/run.rs` +5 | Phase 0 of texture events (`LEONIDA_TEX_EVENTS=check`, off by default; no effect on the picture): how many bytes of title texture memory the layer reads to find changes ([`crate::texture`]'s refresh) while the title's ow... |
 | `LEONIDA_TITLE_RANGE` | see the code |  |  |  | `leonida/main.rs` +2 | The addresses translated shaders reach, held for the title (`LEONIDA_TITLE_RANGE`). |
 | `LEONIDA_TRANSLATE_ONLY` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_TRANSLATE_ONLY=&lt;hash prefix&gt;,...` translates those containers alone. |
@@ -209,7 +211,6 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CARD_ACCOUNTING` | see the code |  |  |  | `leonida-gpu/draw.rs` +1 | Off unless `LEONIDA_CARD_ACCOUNTING=1`; then at the first pass that finds the card without room, and every five seconds after it. |
 | `LEONIDA_CARD_ALL` | see the code |  |  |  | `leonida-gpu/host/place.rs` +2 | One in the card's memory, one in the PC's (one side without `LEONIDA_CARD_ALL`). |
 | `LEONIDA_CARD_BUDGET` | see the code |  |  |  | `leonida-gpu/card_budget.rs` +2 | The card's memory as one budget (`LEONIDA_CARD_BUDGET=1`, off by default). |
-| `LEONIDA_CARD_BUDGET_MB` | see the code |  |  |  | `leonida-gpu/card_budget.rs` | `LEONIDA_VRAM_MARGIN_MB` still comes off the budget first (it is part of what `Host::video_memory` reports), and `LEONIDA_CARD_BUDGET_MB=&lt;n&gt;` may name a lower budget still, for a card others share or to try a small card... |
 | `LEONIDA_CARD_BUFFERS` | see the code |  |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_CARD_BUFFERS=0` keeps every copy in the PC's memory, as before. |
 | `LEONIDA_CARD_BUFFERS_MB` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +2 | Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and optional explicit MiB overrides from `LEONIDA_CARD_BUFFERS_MIN_MB` / `LEONIDA_CARD_BUFFERS_MB`. |
 | `LEONIDA_CARD_BUFFERS_MIN_KB` | see the code |  | yes | yes | `leonida-gpu/shadow.rs` +1 | With the title's buffers of a megabyte and more on the card that is a hundred copies; with the small ones too (`LEONIDA_CARD_BUFFERS_MIN_KB=64`) it was 3,540 copies times 29 submissions, 2.4 ms a frame of the submitting... |
@@ -863,7 +864,6 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_RAIN_RANGE` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | The path is never taken while the title has an output, so normal runs are unchanged. **The rain height range** (`LEONIDA_RAIN_RANGE=1`, off by default). |
 | `LEONIDA_SIM_MAX_STEP_MS` | see the code |  |  |  | `leonida-loader/hooks.rs` +1 | The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them. |
 | `LEONIDA_STACKS` | see the code |  |  |  | `leonida-loader/profile.rs` +1 | `LEONIDA_STACKS=&lt;seconds&gt;[,&lt;seconds&gt;...]` prints each thread's unwound stack as `module+rva` that many seconds after [`dump_stacks_on_schedule`], to find what a title waits on. |
-| `LEONIDA_TEXTURE_DETAIL` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | Environment variable `LEONIDA_TEXTURE_DETAIL`: 0 (default, the title's own choice), 1 or 2 levels below it. |
 
 ## leonida-lua
 
