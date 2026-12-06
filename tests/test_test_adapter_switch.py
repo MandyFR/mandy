@@ -23,9 +23,14 @@ class AdapterClassTest(unittest.TestCase):
             "no decision on an adapter class",
         )
         self.assertIn(
-            "tests_adapter_class(software, strict_test_adapter())",
+            "Self::on_with(software, strict_test_adapter())",
             text,
-            "the harness does not ask the decision",
+            "on() does not hand the switch to the gated harness",
+        )
+        self.assertIn(
+            "if tests_adapter_class(software, strict).is_none()",
+            text,
+            "the harness does not ask the decision before opening a device",
         )
 
     def test_the_unset_case_is_the_old_skip(self):

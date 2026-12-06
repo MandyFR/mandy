@@ -809,6 +809,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_SAVE_CHILD`
 - `LEONIDA_SAVE_OP`
 - `LEONIDA_SAVE_STOP`
+- `LEONIDA_TEST_ADAPTER`
 - `LEONIDA_TEST_D3D_DEBUG`
 - `LEONIDA_TEST_FOLDER`
 - `LEONIDA_TEST_KEYS`

@@ -1016,12 +1016,9 @@ void main() {
     /// needs no adapter -- and touches no process state other tests read.
     #[test]
     fn a_strict_switch_never_opens_the_wrong_adapter() {
-        for (strict, software) in [
-            (Some(false), true), // hardware/card, from a WarpHarness::new
-            (Some(false), true), // card
-            (Some(true), false), // warp, from a hardware harness
-            (Some(true), false), // software
-        ] {
+        // hardware and card both mean Some(false); warp and software both
+        // mean Some(true), so there are only two wrong-class cases.
+        for (strict, software) in [(Some(false), true), (Some(true), false)] {
             assert!(
                 WarpHarness::on_with(software, strict).is_none(),
                 "strict={strict:?} software={software} opened the wrong adapter"
