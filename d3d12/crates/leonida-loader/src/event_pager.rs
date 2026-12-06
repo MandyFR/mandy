@@ -152,9 +152,22 @@ fn sink() -> &'static Sink {
     SINK.get().expect("set before the replacements are placed")
 }
 
-/// Whether `LEONIDA_EVENT_MEMORY` asks for the arena (the same switch the heap events read).
+/// The switch that keeps the title's own pager with the event memory on.
+pub const EVENT_PAGER_ENV: &str = "LEONIDA_EVENT_PAGER";
+
+/// Diagnostics: `LEONIDA_EVENT_PAGER=0` keeps the title's streaming pager with `LEONIDA_EVENT_MEMORY` on, to isolate
+/// the pager from the rest of the event memory (read once at the start; on by default with the event memory): none of
+/// the five replacements is placed, no sink is set, and what needs the arena takes the path it takes when the
+/// replacements are not placed.
+pub fn pager_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(EVENT_PAGER_ENV).is_none_or(|v| v != "0"))
+}
+
+/// Whether `LEONIDA_EVENT_MEMORY` asks for the arena (the same switch the heap events read) and
+/// `LEONIDA_EVENT_PAGER=0` does not keep the title's pager.
 pub fn asked() -> bool {
-    crate::heap_events::asked()
+    crate::heap_events::asked() && pager_wanted()
 }
 
 /// In place of the pager's init (window size, pool size): see the module comment.
@@ -288,6 +301,9 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// `base` is the mapped image whose original BLAKE3 is `hash`, and no title code is running yet.
 pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     if !asked() {
+        if crate::heap_events::asked() {
+            tracing::info!("event memory: the title's streaming pager is kept ({EVENT_PAGER_ENV}=0)");
+        }
         return false;
     }
     if !crate::hooks::is_build_1_0_2_1(hash) {
