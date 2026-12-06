@@ -12204,8 +12204,6 @@ impl HostList {
                     }
                     let started = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    // The fed graphics heap is told, as of the title's own writes (`crate::heap_feed`).
-                    crate::heap_feed::ours(dst, len, crate::heap_feed::Ours::Fill);
                     (started, len)
                 }
                 Step::Placed(p) => {
@@ -14244,14 +14242,12 @@ impl Batch {
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                crate::heap_feed::ours(dst, len, crate::heap_feed::Ours::Fill);
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
                 for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    crate::heap_feed::ours(dst, len, crate::heap_feed::Ours::Fill);
                 }
             });
         }

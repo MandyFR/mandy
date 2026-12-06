@@ -103,7 +103,7 @@ const EVENTS: [&str; 15] = [
     "instance lists",
     "copies of ours",
     "remaps",
-    "fills of ours",
+    "(unused)",
     "placed copies of ours",
     "landings",
     "textures back",
@@ -116,8 +116,6 @@ const REMAP: usize = 10;
 pub(crate) enum Ours {
     /// A copy of the title's that a submission's step ran on the CPU (`Step::Copy`).
     Copy,
-    /// A fill of the title's that a step ran on the CPU (`Step::Fill`).
-    Fill,
     /// A copy at its place that title memory took at the submission (`Placed::prepare`).
     Placed,
     /// What shaders wrote, put into title memory (`crate::land`: the copy-back and the relay).
@@ -130,7 +128,6 @@ impl Ours {
     fn event(self) -> usize {
         match self {
             Ours::Copy => 9,
-            Ours::Fill => 11,
             Ours::Placed => 12,
             Ours::Land => 13,
             Ours::TexBack => 14,
