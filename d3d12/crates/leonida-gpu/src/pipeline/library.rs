@@ -759,6 +759,11 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    // One save at a time, from the serialisation to the rename: two share the staging file, and a second one
+    // truncated it while the first renamed it over the library (a save cut off by its time bound at the menu,
+    // then the end of the run's).
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     // A write that failed or had no room while the book was made is not tried again until the end of the run.
     if super::make::precompiling() && HOLD_WRITE_FAILED.load(Ordering::Relaxed) {
         return;
