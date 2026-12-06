@@ -480,6 +480,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    if recycle_batched() {
+        recycle_batch(lists, ran);
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -520,6 +524,85 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
     }
+}
+
+/// Whether [`recycle`] takes the pools' locks once for a batch of lists
+/// instead of twice for each (`LEONIDA_RECYCLE_BATCH=1`; off by default).
+/// The lists are reset outside the locks either way, and those the pools have
+/// no room for are let go as before. After the recycle batching of another
+/// port of this build (its list reuse path, which also cleared each list
+/// once instead of twice: ours is reset once already); not measured on this
+/// tree. The lists are recycled on the reaper thread here, not the
+/// submitting one.
+#[cfg(windows)]
+fn recycle_batched() -> bool {
+    crate::asked!("LEONIDA_RECYCLE_BATCH")
+}
+
+/// [`recycle`] with [`recycle_batched`]: the room the pools have is read once,
+/// the lists that get some are reset, and each pool's lock is taken once to
+/// put them there.
+#[cfg(windows)]
+fn recycle_batch(lists: Vec<Detached>, ran: &[usize]) {
+    let closed_room =
+        if closed_ahead() { CLOSED_MOST.saturating_sub(IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len()) } else { 0 };
+    let idle_room = IDLE_MOST.0.saturating_sub(IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len());
+    let mut closed = Vec::new();
+    let mut idle = Vec::new();
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        // The descriptor slots and the upload memory its commands named.
+        drop(_state);
+        drop(_uploads);
+        if !ran.contains(&i) {
+            continue;
+        }
+        if closed.len() < closed_room {
+            host.reset();
+            host.close_empty();
+            closed.push(Closed(host));
+        } else if idle.len() < idle_room {
+            host.reset();
+            let bytes = host.scratch_kept();
+            idle.push((host, bytes));
+        }
+    }
+    let turned_away = {
+        let mut turned_away = Vec::new();
+        if !closed.is_empty() {
+            let mut pool = IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+            for list in closed {
+                if pool.len() < CLOSED_MOST {
+                    pool.push(list);
+                } else {
+                    turned_away.push(list.0);
+                }
+            }
+        }
+        if !idle.is_empty() {
+            let now = crate::host::now_ms();
+            let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (host, bytes) in idle {
+                if pool.0.len() < IDLE_MOST.0 && pool.1 + bytes <= IDLE_MOST.1 {
+                    pool.0.push(Idle(host, bytes, now));
+                    pool.1 += bytes;
+                } else {
+                    turned_away.push(host);
+                }
+            }
+            // (`LEONIDA_ALLOCATOR_TRIM=1`) As [`recycle`] does, once for the batch.
+            if let Some(secs) = crate::host::allocator_trim() {
+                let n = stale(pool.0.iter().map(|i| i.2), now, secs * 1000);
+                let gone: Vec<Idle> = pool.0.drain(..n).collect();
+                pool.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                crate::host::ALLOCATOR_TRIMS[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                drop(pool);
+                turned_away.extend(gone.into_iter().map(|i| i.0));
+            }
+        }
+        turned_away
+    };
+    // Let go of outside the locks.
+    drop(turned_away);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
