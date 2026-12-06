@@ -796,6 +796,39 @@ mod tests {
     /// The borderless tests share [`WINDOWED`] and the monitor: one at a time.
     static BORDERLESS: Mutex<()> = Mutex::new(());
 
+    /// Whether this session shows windows at all. A service window station has no desktop, and
+    /// there `ShowWindow` leaves `IsWindowVisible` 0 for every window, a plain `STATIC` one
+    /// included and with `SW_SHOW` as well as `SW_SHOWNOACTIVATE` (measured: station
+    /// `Service-0x0-…`). The test below checks that Alt+Enter leaves a window shown, so where no
+    /// window can be shown at all it would be measuring the session instead of our code.
+    fn session_shows_windows() -> bool {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("shown?"),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            64,
+            64,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return false;
+        }
+        // SAFETY: our window, owned by this thread.
+        unsafe {
+            wm::ShowWindow(hwnd, wm::SW_SHOW);
+            let visible = wm::IsWindowVisible(hwnd) != 0;
+            wm::DestroyWindow(hwnd);
+            visible
+        }
+    }
+
     /// Alt+Enter takes a framed window borderless over its monitor and back to its frame and place; a held key's
     /// repeats and a plain Enter do not switch it.
     #[test]
@@ -852,6 +885,13 @@ mod tests {
     #[test]
     fn borderless_from_the_start_stays_shown_when_framed_again() {
         let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        // Said, not silent: where the session shows no window at all, the two "stays shown" checks
+        // would read 0 for a window that our code did leave shown, and the style check below still
+        // says what Alt+Enter did.
+        let shows = session_shows_windows();
+        if !shows {
+            eprintln!("this session shows no window (a service window station): only the style is checked");
+        }
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
             0,
@@ -872,11 +912,15 @@ mod tests {
         unsafe {
             assert!(set_borderless(hwnd, true));
             wm::ShowWindow(hwnd, wm::SW_SHOWNOACTIVATE);
-            assert_ne!(wm::IsWindowVisible(hwnd), 0);
+            if shows {
+                assert_ne!(wm::IsWindowVisible(hwnd), 0);
+            }
             wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x0D, 1 << 29);
             let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
             assert_ne!(style & wm::WS_CAPTION, 0);
-            assert_ne!(wm::IsWindowVisible(hwnd), 0, "hidden again by the style it had before it was shown");
+            if shows {
+                assert_ne!(wm::IsWindowVisible(hwnd), 0, "hidden again by the style it had before it was shown");
+            }
             wm::DestroyWindow(hwnd);
         }
     }
