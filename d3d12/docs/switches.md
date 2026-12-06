@@ -121,6 +121,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_DATA_DIR` | see the code |  |  |  | `leonida-core/config.rs` +3 | The folder is `bcpack-cache` under the player's data folder (`LEONIDA_DATA_DIR`), in a subfolder named for the decoder's version: another decoder ignores the old entries and deletes that subfolder. |
 | `LEONIDA_LOG` | see the code |  | yes |  | `leonida-core/logging.rs` +2 | Filter with `LEONIDA_LOG` (falls back to `RUST_LOG`), e.g. |
 | `LEONIDA_TEST_TITLES` | see the code |  |  |  | `leonida-core/config.rs` |  |
+| `LEONIDA_TIMELINE` | see the code |  |  | yes | `leonida-core/title_stats.rs` +3 | ...every thread that ran them ([`frame_line`]); - a timeline (`LEONIDA_TIMELINE`, in `leonida-gpu`) installs a [`set_sink`]: every entry then also becomes a span of its category's name, so the summary names what it used to... |
+| `LEONIDA_TITLE_THREAD_STATS` | see the code |  |  |  | `leonida-core/title_stats.rs` +4 | Two consumers, both off by default: - `LEONIDA_TITLE_THREAD_STATS=1` logs one line per presented frame: for each category, the entries and the milliseconds they took, summed over every thread that ran them ([`frame_line`... |
 
 ## leonida-gpu
 
@@ -670,7 +672,6 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_THIN_THREADS` | see the code |  |  | yes | `leonida-gpu/list/thin.rs` +1 | `LEONIDA_THIN_THREADS` (1 to 32) when it is a number, else half the logical processors, 4 to 8 (`asked`: the variable; `logical`: the processors; [`default_threads`]). |
 | `LEONIDA_THREAD_DIMENSIONS` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_THREAD_DIMENSIONS=0`: such counts are taken for groups, as before. |
 | `LEONIDA_THREAD_TICKET` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +2 | `LEONIDA_THREAD_TICKET=0`: the flat id of the wave's first lane rounded down, as before. |
-| `LEONIDA_TIMELINE` | see the code |  |  | yes | `leonida-gpu/timeline.rs` +2 | `LEONIDA_TIMELINE=&lt;file&gt;` writes one timeline from the first present after `LEONIDA_TIMELINE_AT` seconds (60) on and for `LEONIDA_TIMELINE_FRAMES` frames (3); `LEONIDA_TIMELINE=&lt;from s&gt;[+&lt;from s&gt;..],&lt;frames&gt;,&lt;file&gt;` writ... |
 | `LEONIDA_TIMELINE_AT` | see the code |  |  |  | `leonida-gpu/timeline.rs` +1 | Immediate arming with LEONIDA_TIMELINE_AT=0, uppercase .JSON extension, and non-multiple-of-1000 frequency rounding up. |
 | `LEONIDA_TIMELINE_FRAMES` | see the code |  |  |  | `leonida-gpu/timeline.rs` +1 | Valid stall mode: plain path with spaces, commas and Unicode; default 60s warm-up; LEONIDA_TIMELINE_FRAMES ignored in stall mode. |
 | `LEONIDA_TIMELINE_STALL_MS` | see the code |  |  | yes | `leonida-gpu/timeline.rs` +2 | Stall mode (`LEONIDA_TIMELINE_STALL_MS`) feeds the same events into a preallocated rolling `VecDeque` (`ROLLING_CAPACITY` entries, ~4 MiB on x64) behind a non-blocking `Mutex::try_lock()` producer path guarded by a plain... |
@@ -943,5 +944,4 @@ Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`
 - `LEONIDA_SOFT_VIEWS`
-- `LEONIDA_TITLE_THREAD_STATS`
 - `LEONIDA_UPCHECK`
