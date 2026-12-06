@@ -1,3 +1,5 @@
+// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
+
 //! The title's alias pool on the host: the host copies of its render targets share memory where the title has
 //! them share physical pages. **Experimental, and it can corrupt the picture**: it runs only with
 //! `LEONIDA_ALIAS_POOL=1` and `LEONIDA_ALIAS_SHARE=1` both set (`LEONIDA_ALIAS_POOL=1` alone shares nothing,

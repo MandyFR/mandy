@@ -1,3 +1,5 @@
+// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
+
 //! The title's view finish job kept from turning for ever (`LEONIDA_VIEW_FINISH_GUARD=1`, off by default).
 //!
 //! The job looks up each object of a view's list in the frame's instance map with a probe that never stops at an

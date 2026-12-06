@@ -1,3 +1,5 @@
+// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 08b651b, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
+
 //! XTaskQueue and XAsync: the runtime's callback queues and async-call
 //! blocks, served as the task-queue provider's object from `QueryApiImpl`.
 //!

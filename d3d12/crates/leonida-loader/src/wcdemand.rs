@@ -1,3 +1,5 @@
+// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
+
 //! The title's write-combined heap, committed as it is used (`LEONIDA_WC_ON_DEMAND=1`, off by default).
 //!
 //! The title commits the whole heap at start (the console's size for it) and its allocator hands out ranges of
