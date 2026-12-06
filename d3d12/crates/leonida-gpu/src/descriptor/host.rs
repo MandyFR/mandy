@@ -6039,16 +6039,17 @@ fn in_texture<T>(texture: &ID3D12Resource, desc: &mut T, at: usize, unordered: b
 
 /// [`in_texture`] on the numbers: a texture of `mips` levels and `depth` slices (or depth).
 /// False if the view's first mip or slice is outside it; else true, with the counts cut to
-/// what the texture has (a count of 0 is left: some views take it, a render target's).
+/// what the texture has (-1 is left); a count of 0 is refused, as D3D12 does for these views.
 fn view_in_range(mips: u32, depth: u32, words: &mut [u32; 10], at: usize, unordered: bool) -> bool {
     let mips = mips.max(1);
     let depth = depth.max(1);
     // The first inside `of`; the count cut to what is left.
     let cut = |first: u32, count: &mut u32, of: u32| {
-        if first >= of {
+        // D3D12 refuses a count of 0 (levels, slices) in these views.
+        if first >= of || *count == 0 {
             return false;
         }
-        if *count != 0 && *count != u32::MAX && *count > of - first {
+        if *count != u32::MAX && *count > of - first {
             *count = of - first;
         }
         true
@@ -9502,7 +9503,7 @@ mod bake_flip_tests {
         let mut v = srv(4, [3, 1, 0, 0]);
         assert!(!view_in_range(3, 1, &mut v, 4, false), "first level past the last");
         let mut v = srv(4, [0, 0, 0, 0]);
-        assert!(view_in_range(3, 1, &mut v, 4, false) && v[5] == 0, "a count of 0 is left");
+        assert!(!view_in_range(3, 1, &mut v, 4, false), "no levels");
         let mut v = srv(5, [0, 3, 2, 4]);
         assert!(view_in_range(3, 6, &mut v, 4, false) && v == srv(5, [0, 3, 2, 4]));
         let mut v = srv(5, [1, 9, 2, 5]);
