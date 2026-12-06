@@ -863,16 +863,33 @@ impl Probe {
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             let value = self.fence.GetCompletedValue().wrapping_add(1);
             self.queue.Signal(&self.fence, value)?;
-            let event = CreateEventW(None, false, false, None)?;
-            let waited = self
-                .fence
-                .SetEventOnCompletion(value, event)
-                .map(|()| WaitForSingleObject(event, 30_000));
-            let _ = windows::Win32::Foundation::CloseHandle(event);
+            // The list's allocator, buffers and pipelines are let go by the
+            // callers once this returns: not while the card may still read
+            // them (an early return at 30 s freed them under it, a page fault
+            // that removes the whole device). So the wait goes on until the
+            // card is through or the device is removed (its fence is then at
+            // the end); without an event the fence is polled.
+            let event = CreateEventW(None, false, false, None).ok();
+            let armed = event.filter(|e| self.fence.SetEventOnCompletion(value, *e).is_ok());
+            let began = std::time::Instant::now();
+            let mut said = false;
+            while self.fence.GetCompletedValue() < value && self.device.GetDeviceRemovedReason().is_ok() {
+                match armed {
+                    Some(e) => {
+                        WaitForSingleObject(e, 1_000);
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+                if !said && began.elapsed() >= std::time::Duration::from_secs(30) {
+                    said = true;
+                    tracing::warn!("the static sampler check waits for the card past 30 s; its resources are kept until it is through");
+                }
+            }
+            if let Some(e) = event {
+                let _ = windows::Win32::Foundation::CloseHandle(e);
+            }
             // A removed device's fence is at the end already.
-            if waited? != windows::Win32::Foundation::WAIT_OBJECT_0
-                || self.fence.GetCompletedValue() != value
-            {
+            if self.fence.GetCompletedValue() != value {
                 return Err(self
                     .device
                     .GetDeviceRemovedReason()
