@@ -4214,6 +4214,16 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // A buffer object of the class there leaves it (`crate::event_bufobj`), as for every write of the layer's own.
+    crate::event_bufobj::layer_writes(at, title.len());
+    let put = put_changed_in(at, title, merged);
+    // And what lies in the fed graphics heap goes up to its card buffer, whose truth is title memory (`crate::heapfeed`).
+    crate::heapfeed::layer_wrote(at, title.len());
+    put
+}
+
+/// [`put_changed`] without the notices of a write of the layer's own.
+fn put_changed_in(at: usize, title: &[u8], merged: &[u8]) -> usize {
     crate::watch::landing(at, title.len());
     crate::watch::landing_cells_whole(at, title.len());
     if !exact_back() {
@@ -5485,9 +5495,9 @@ impl Shadow {
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
-    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize);
+        list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
     /// The bytes of the host buffer.

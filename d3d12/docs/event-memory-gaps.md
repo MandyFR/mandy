@@ -8,8 +8,15 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 
 ## Graphics heap (`leonida-gpu` `heapfeed`, `staging`; `leonida-loader` `heap_events`, `heap_layout`, `heap_sink`)
 
-- The shadow copy of the heap that port keeps is replaced by our own default-heap card buffer (made at the first
-  placement from the reservation `event_heap_reserved` notes).
+- The shadow copy of the heap that port keeps (the heap's one copy in its `shadow`, found by title address for every
+  title buffer in the heap) is replaced by our own default-heap card buffer, made at the first placement from the
+  reservation `event_heap_reserved` notes: by `Host::uav_buffer_in_heap` in the account's `FedHeap` pool, as the
+  model makes its copy's buffer, and each title buffer or window in the heap is a buffer placed in that heap by
+  `Host::uav_buffer_from` (the in-place form of `inplace`, `heapfeed::place_for`). Not ported, and not imposed by our
+  runtime: the heap's copy as a `Shadow` (`fed`, the lookup answering with it, `fed_for`, `holding`, `copy_holding`),
+  which would make every bind of a buffer in the heap resolve to the one copy at its place instead of a placed
+  buffer of its own. Ours was made first; the change is `shadow` (9,495 lines here against 226 KB there,
+  a different lookup) and every caller of `Shadow::refresh`, which has no asker parameter here.
 - The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
   the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
   wait at a value already signalled, put once before the lists of the submission that follows the copies
@@ -35,66 +42,58 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   and the lines that said a differing range in full with its addresses; asks of more than 1 MiB are counted, not
   compared, and unordered views and copy destinations are not told apart from reads (both ask for a refresh). The views
   the source keeps on the heap's buffer are not made.
+- Not ported: the heap view (`HostHeap::heap_view`, `fed_bytes`, the list dword's `BYTES_IN_HEAP` and
+  `CONSTANTS_IN_HEAP` bits, `heap_view_slot`, `CONSTANTS_REACH`): a raw view of the card buffer at the first dynamic
+  slot of a view heap, by which a shader reads a table's constants and a buffer view's bytes at an offset in the heap,
+  with no view made at the bind. Measured here: it rests on the model's lists of view slots (`SLOT_TABLES`, a table's
+  user-data dword is the offset of its list in a raw buffer the host binds for the stage, and `HostShader::slot_views`),
+  and neither `leonida-shader` nor `descriptor` has them (no `SLOT_TABLES`, `slot_views` or `CONSTANTS_IN_HEAP` in the
+  tree; the translator reads title memory by pages through `SLOT_MEMORY`, and the draw makes its tables' views itself),
+  so an offset in the heap would have no reader. It is the port of that layer, not an adaptation of one call: the
+  translator's lowering of table reads (`lower.rs`, `shader.rs`, `opt.rs`), the model's `descriptor/stage.rs` (107 KB,
+  no counterpart here), the table fill in `descriptor/host.rs` and the binds of `draw.rs`. Its change of the translator
+  invalidates the shader cache, which is accepted.
+- The asker of each range in `check` is ported: `Shadow::refresh` and `HostList::defer_refresh` take an `Ask` (`askwhy`: the
+  asker's kind and the bytes the title's call declares; zero-sized outside diagnostics builds) from every caller (`draw`,
+  `host/place`, `host/card_steps`, `hwrt`, `memory`), and `heapfeed` has `Binding` (the program whose stage binds), `Submitting`
+  (the title queue of the submission) and `Released` (a part a queue held), with a line by reader. Differences: the model's
+  `fed_read` is `HostList::defer_refresh` noting the range itself here; the model's report on top of `Ask` (the units of a
+  batch with their reservations, creations and bytes said written, 39 KB) is not ported; stages are named "compute" and
+  "graphics stage" (ours has no stage kind at the bind), and `Submitting` is set at the title queue's `ExecuteCommandLists`
+  and at a held part's release, so a submission posted to another thread (`queue::behind`) has no queue known; `refresh_exact`
+  (the model's by-size step) does not exist here.
+- Not ported: `titleviews::shown` as a condition of feeding (the runtime's views must show all the heap's memory) and
+  `safecopy::copy_known` for the feed's takes (ours reads through `host::read_into`, which is `safecopy::copy` with the
+  kernel's read as the fall back: the same effect where the runtime's views are as expected, no check that they are).
+- The layer's own writes into title memory go up to the card buffer as announcements do (`heapfeed::layer_wrote`,
+  `Event::Layer`): the values a list writes when it has run (`queue::Written::write`, as the model), what shaders wrote
+  put back (`shadow::put_changed`, which also makes a buffer object of the class there leave it), and a title copy
+  carried out in memory (`host`'s copy step, which already did). Where ours differs: the model has one choke point for
+  such writes (`watch::our_write`, which also tells the final ranges, the buffer objects and the textures, and opens
+  the guarded blocks once for the whole cover of a merge's runs); ours has no such function (`watch::landing` and
+  `watch::writing` open the guards, the final ranges are told by `watch::writing`'s own calls), so the three sites call
+  `layer_wrote` themselves and `put_changed` announces the chunk it was given, not the cover of the runs it wrote (more
+  bytes, never fewer). The other places where the layer writes title memory (`land`, `texback`, the placed buffers' CPU copy,
+  `host/place`) announce too, the way the model's `our_write` does (the buffer object class there leaves it, the fed heap
+  is told); the readbacks of the model's `copyback` are not here (see the taken buffers below).
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not
   called).
-- The diagnostics hook on the ray-tracing hit record is not ported.
-
----
-
-<!-- From perf/event-memory-faithful (its memory-port-gaps.md, renamed here: beta2 keeps its own memory-port-gaps.md). -->
-
-## Title memory kept by the title's own announcements: what differs from the model it follows
-
-`LEONIDA_EVENT_MEMORY=1` (or `check`, see `event_memory.rs`) keeps a class of title memory from the moments the
-title states a range of it written, instead of watching its pages. Off by default, and exclusive with
-`LEONIDA_VIEW_FINISH_GUARD` (the guard is not placed when this switch is on) and with `LEONIDA_HEAP_TWIN` (the
-heap is not fed when the twin keeps it). The code of each module was ported from another PC port of the same
-title (GPL-3.0-or-later, credited in the README); this page lists where ours differs.
-
-## Graphics heap (`leonida-gpu` `heapfeed`, `staging`; `leonida-loader` `heap_events`, `heap_layout`, `heap_sink`)
-
-- The shadow copy of the heap that port keeps is replaced by our own default-heap card buffer (made at the first
-  placement from the reservation `title_heap_reserved` notes).
-- The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
-  the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
-  wait at a value already signalled, put once before the lists of the submission that follows the copies
-  (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
-  it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
-  their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
-  (a barrier between runs in one list). The buffer objects' copies (`objfeed`) go there too. Where ours differs: the aliasing barrier the lists' queue took
-  after the copies (the title's buffers placed over the heap are used where the copies went in through the heap's
-  one buffer) is one list made once, sent first among a submission's lists when copies went; our runs take a quick
-  path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
-  is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
-  for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
-  finished, as in the port. `LEONIDA_EVENT_COPY_QUEUE=0` sends the copies as before, in a list at the head. The
-  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
-  sent, megabytes, lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
-  time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
-- `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
-  the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
-  the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
-  them (`Follow`, settled counts) and the bytes that differ at a flip crossed with the ranges lists read since the flip
-  before. The lines are at info, one a second at most, counters and names of parts only. Left out against the model
-  followed: the asker's kind and program of each range (our binds do not tell them), the host queue and released parts,
-  and the lines that said a differing range in full with its addresses; asks of more than 1 MiB are counted, not
-  compared, and unordered views and copy destinations are not told apart from reads (both ask for a refresh). The views
-  the source keeps on the heap's buffer are not made.
-- Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
-- The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
-  format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not
-  called).
-- The diagnostics hook on the ray-tracing hit record is not ported.
+- The diagnostics hook on the ray-tracing hit records' builder is ported (`heap_events::hit_record_built`, with the material bind's
+  `table_looked`, both diagnostics builds only; `leonida_gpu::tableslots`, its report line among the frame lines): the
+  slots a material's texture-index table names are counted by what the record at each names. Differences: `Named`
+  and `named` read the view heap's record as `descriptor` here holds it (`Outside` is a handle in no shader-visible view
+  heap, `Ended` a record whose view is gone), and the held-back slots come from `view_slot_return::waits`, the
+  model's `slotfree` being our `view_slot_return`.
 
 ## Buffer objects (`leonida-gpu` `regions`, `event_bufobj`, `wcheap`, `objfeed`)
 
 Buffers of the write-combined and coherent heaps that the CPU writes and the GPU only reads are objects of a class
 kept from the title's creations, locks and releases. The entries `wcheap::{creating, created, create_ended,
 created_borrowed, locked, unlocking, released, buffer_releasing, ring_filling, object_rings_making,
-borrowed_releases_seen}` are the ones the loader's detours of those functions call (not placed yet: until they are,
-the class stays empty with the switch on and nothing changes). Where ours differs from the model followed:
+borrowed_releases_seen}` are the ones the loader's detours of those functions call (placed by `wcheap_events`, below;
+without the switch nothing is placed). Where ours differs from the model followed:
 
 - The model's copy for an object is a host copy made inside its `shadow`, whose upload memory and per-object lookup
   go through that module. Ours is `objfeed`: a card buffer of the object's own over a default heap, made at the
@@ -110,6 +109,15 @@ the class stays empty with the switch on and nothing changes). Where ours differ
 - Buffers the GPU owns (a GPU-write bind), the readback objects, the final ranges of the heap (`finals` class), the
   alias pool's ownership and the committed-heap table are not ported: such buffers stay mirrored as before and keep
   their page watching. `regions` keeps only the two classes the objects lie in.
+- What the buffers the GPU owns need, measured against the model (`taken` buffers: the ring members made inside four
+  detoured creations whose members shaders write, whose write lock's close sends the whole member up and whose shader
+  writes stay on the card; readback objects; the ranges the card alone writes): not ported, and not imposed by our
+  runtime. The model's `wcheap` is 65 KB against our 269 lines, its `regions` 69 KB against our 113 lines, its
+  `bufobj` with `rings` and `seen` 66 KB against our `event_bufobj` and `objfeed`, and it leans on `copyback`
+  (readback objects, about 90 KB over four files), `cardzones` (41 KB) and `writers` (20 KB), none of which is
+  here under those names (`finals` is, as another feature's module). Until they are, a ring member with a GPU-write bind stays mirrored
+  with page watching, as without the switch; the four creations' entries are in the model's hook table
+  (`taken_rings`) and are not in `heap_layout`.
 - No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame line (`event_bufobj::line`)
   counts creations, uploads and leaves.
 - The per-thread state is plain `Cell`s (no destructor), which is why the creation's object is not kept in a
@@ -161,8 +169,8 @@ in the lines below, each with its reason. Nothing in the layer takes a reserved 
 streamed geometry, is a later step, and it is the pieces that test the switch before they ask for a reserved buffer,
 as nothing in `Sparse::new` does).
 
-- `sparse`: the two switches `LARP_RT_WHOLE` and `LARP_WINE_NO_SPARSE` are `LEONIDA_RT_WHOLE` and
-  `LEONIDA_WINE_NO_SPARSE`. Reason: the other port's name may not appear.
+- `sparse`: the model's two environment switches (one that keeps ray-tracing structures whole, one that turns sparse
+  buffers off under Wine) are `LEONIDA_RT_WHOLE` and `LEONIDA_WINE_NO_SPARSE`. Reason: our own switch names.
 - `sparse`: `crate::host::on_wine` is added to `host.rs` as the model has it. No difference.
 - `host.rs`: `Host::tiles_send(unmaps, send)` and `Host::geometry_tiles_sent()` have the model's signatures. The queue set
   differs: ours runs the lists and the mappings on one host queue (`send` is given it, so the model's wait of its
@@ -179,13 +187,13 @@ as nothing in `Sparse::new` does).
 
 ### What the rest of the block rests on (not ported)
 
-The model's gain is the RAM of textures the title loads whole (`tex_init_loaded_q`'s textures): their bytes go to the
+The model's gain is the RAM of textures the title loads whole (the textures its loader function for whole textures makes): their bytes go to the
 card when the title places them and the pages that hold only such bytes are given back to the system
 (`DiscardVirtualMemory`, `MEM_RESET` where it refuses). That is one design, not five independent modules; each
 piece rests on the next:
 
 1. The pages can be given back only if they are ordinary private memory. The model replaces the title's pager
-   (`xmem_pager_init`, `alloc_resource_map`, `free_resource_map`, `span_encode`, the read-back destination) with an
+   (its init, its two resource map entries, its span encoding, the read-back destination) with an
    arena of private memory published as both windows. Ours leaves the pager to the title, which maps its pool's
    pages as sections of the runtime (`leonida-hle` `xmem`): a discard on a section's view frees nothing.
 2. A texture bytes are on the card from the place only because the place constructor is replaced whole and hands the
@@ -218,7 +226,7 @@ draw of every texture the title loaded. About 17,000 lines of the model remain, 
   party allocator is a decision for the maintainer before the copy, not an adaptation.
 - **Edits in existing modules** (count of references to the block): `host` 35, `descriptor` 19, `resource` 18,
   `shadow` 6, `list` 3, `draw` 3. `frame` and `object` none.
-- **Front end:** the model's `apps/larp` `mips.rs` (2,756 lines) and `crates/larp-game` `mips.rs` (454) replace the
+- **Front end:** the model's front end's mip module (2,756 lines) and its game-side table of mip functions (454) replace the
   title's mip functions; here that is `leonida-loader` (a hook table like `event_pager.rs`) with a sink set by
   `leonida-hle`, as the pager's.
 - **Order to resume:** (1) decide `texheap`; (2) match ours `texture` to the model's seven calls; (3) copy `mips`,
@@ -356,3 +364,5 @@ Where the files differ from the model, because our runtime is shaped otherwise:
   (the copy left them out): nothing replaces them, ours has no `rt`.
 - Four lints of our configuration were met in the copied code and fixed as the lint asks (`contains_key` then
   `insert`, a collapsible `if`, `is_multiple_of`, `sort_by_key`): same behaviour.
+
+Until pieces and mips (the textures block) are ported, the pager is not placed (`LEONIDA_EVENT_PAGER=1` is off by default); afterwards they are placed together, in the order pieces -> pager -> mips. The pager alone crashes the title at start (a read at address 0).

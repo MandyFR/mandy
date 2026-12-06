@@ -109,6 +109,13 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// When the stats line was said last, in [`crate::host::coarse_ms`].
 static SAID_AT: AtomicU64 = AtomicU64::new(0);
 
+/// Diagnostics: whether the title freed the view slot at `handle` and the host has not looked at it again yet (a slot held
+/// back from the title's pool, as `crate::tableslots` says).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn waits(handle: u64) -> bool {
+    LINE.lock().unwrap_or_else(|e| e.into_inner()).times.contains_key(&handle)
+}
+
 /// How many view slots the host let go of since the start (a post of `LEONIDA_COMMIT_BREAKDOWN`).
 pub fn released() -> u64 {
     COUNT[RELEASED].load(Relaxed)

@@ -3,6 +3,8 @@
 //! the layer's (`leonida-gpu` `pager`), reached through the sink `leonida-hle` sets ([`set_sink`]): this crate does
 //! not depend on `leonida-gpu`.
 //!
+//! Until pieces and mips (the textures block) are ported, the pager is not placed; then they are placed together, in the order pieces -> pager -> mips (`LEONIDA_EVENT_PAGER=1`, off by default).
+//!
 //! Only RVAs and the first bytes of five functions, in the hook format of the others here. All or none: every
 //! entry is compared before the first is written, and a build whose entries are not the code the table names is
 //! left with its own pager (a line says so, and nothing else of the event memory that needs the arena is placed).
@@ -152,9 +154,23 @@ fn sink() -> &'static Sink {
     SINK.get().expect("set before the replacements are placed")
 }
 
-/// Whether `LEONIDA_EVENT_MEMORY` asks for the arena (the same switch the heap events read).
+/// The switch that places the pager's replacements (off by default).
+pub const EVENT_PAGER_ENV: &str = "LEONIDA_EVENT_PAGER";
+
+/// `LEONIDA_EVENT_PAGER=1` places the pager's replacements with `LEONIDA_EVENT_MEMORY` on (read once at the start; off by
+/// default): until pieces and mips (the textures block) are ported, the pager is not placed; then they are placed
+/// together, in the order pieces -> pager -> mips. Placed alone the pager crashes the title at start (a read at address
+/// 0), as the paths that leave the windows A and B and the pool are not covered. With it off none of the five
+/// replacements is placed, no sink is set, and what needs the arena takes the path it takes when they are not placed.
+pub fn pager_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(EVENT_PAGER_ENV).is_some_and(|v| v == "1"))
+}
+
+/// Whether `LEONIDA_EVENT_MEMORY` asks for the arena (the same switch the heap events read) and
+/// `LEONIDA_EVENT_PAGER=1` asks for the replacement.
 pub fn asked() -> bool {
-    crate::heap_events::asked()
+    crate::heap_events::asked() && pager_wanted()
 }
 
 /// In place of the pager's init (window size, pool size): see the module comment.
@@ -288,6 +304,9 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// `base` is the mapped image whose original BLAKE3 is `hash`, and no title code is running yet.
 pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     if !asked() {
+        if crate::heap_events::asked() {
+            tracing::info!("event memory: the title's streaming pager is kept by default until pieces and mips are in ({EVENT_PAGER_ENV}=1 places it)");
+        }
         return false;
     }
     if !crate::hooks::is_build_1_0_2_1(hash) {

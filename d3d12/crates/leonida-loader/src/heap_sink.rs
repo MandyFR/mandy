@@ -42,7 +42,18 @@ pub struct Sink {
     pub regions: fn(&[Region]),
     pub transient_pool: fn((usize, usize)),
     pub flipped: fn(),
+    /// Diagnostics: a material's texture-index table named for the card, at [`TABLE_BIND`] or [`TABLE_HIT`]: the place, the
+    /// material, the table, the record of view slot 0 and the table's slots.
+    #[cfg(feature = "diagnostics")]
+    pub table: fn(usize, usize, usize, u64, &[u32]),
 }
+
+/// Where the title names a material's table for the card: a draw's bind.
+#[cfg(feature = "diagnostics")]
+pub const TABLE_BIND: usize = 0;
+/// Where the title names a material's table for the card: a ray-tracing hit record.
+#[cfg(feature = "diagnostics")]
+pub const TABLE_HIT: usize = 1;
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 
@@ -98,5 +109,11 @@ pub(crate) fn transient_pool(range: (usize, usize)) {
 pub(crate) fn flipped() {
     if let Some(s) = SINK.get() {
         (s.flipped)();
+    }
+}
+#[cfg(feature = "diagnostics")]
+pub(crate) fn table(place: usize, material: usize, table: usize, base: u64, slots: &[u32]) {
+    if let Some(s) = SINK.get() {
+        (s.table)(place, material, table, base, slots);
     }
 }

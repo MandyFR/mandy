@@ -824,6 +824,9 @@ unsafe fn piece_at(
         // is not the copy the shaders wrote.
         if done.dwords > 0 {
             crate::heap_feed::ours(title + from, n, crate::heap_feed::Ours::Land);
+            // And to the heap fed by the title's announcements (`crate::heapfeed`), where a buffer object of the class leaves it.
+            crate::event_bufobj::layer_writes(title + from, n);
+            crate::heapfeed::layer_wrote(title + from, n);
         }
         if done.dwords > 0 && cells != [0u64; 8] {
             landed.push(((title + from) / PAGE, cells));

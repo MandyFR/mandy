@@ -176,9 +176,12 @@ mod staging;
 mod copy_queue;
 #[cfg(windows)]
 mod heapfeed;
+mod askwhy;
 mod fresh_stats;
 #[cfg(windows)]
 pub mod view_slot_return;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod tableslots;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
