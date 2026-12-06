@@ -3539,7 +3539,7 @@ mod tests {
 
         // Direct check: after REUSE merges `a & c1` into `c1 & a`, `chains()` must see
         // `(c1 & a) & c2` as already canonical (no ping-pong with `REUSE`).
-        assert!(m.merge(REUSE));
+        assert!(m.merge(REUSE, &mut MergeWalk::default()));
         assert!(
             !m.chains(),
             "commuted (c1 & a) & c2 is already canonical and must not rewrite again"
