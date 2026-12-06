@@ -203,6 +203,11 @@ watching. Where ours differs:
 - `Out::Readback` (the class's reason) stands for the model's `Out::ReadbackObject`.
 - Not ported: the model's hardware test of the object (`readbacks/tests.rs`, needs `barriers` and a device); three
   tests of the registry and the close's hash stand in.
+- The buffer `title_hash` reads title memory into is a table under a lock indexed by the thread's id (`SCRATCH`, at
+  most 64 buffers), taken out for a hash and put back after it, as the texture block's read buffer (`texevents`
+  `READ`); the model's is a `thread_local!` with a destructor. `title_hash` runs on the title's threads (a creation, a
+  lock's close), where a thread-exit callback of ours makes the title abort with `0xC0000409`. Same bytes read and
+  hashed.
 - **The textures' readback buffers** (`copyback::buffers`, `mapped`, `writes`, the textures' half of
   `copyback::behind`, `list::copy_into_block`, `barriers::bracket` / `record_textures`) are ported, with
   `LEONIDA_EVENT_MEMORY`. Where ours differs:
