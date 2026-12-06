@@ -70,7 +70,8 @@ fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Fina
 }
 
 /// Counts for the commit breakdown and the journal: ranges made, ended by a write of ours, ended by the title's
-/// release; ranges final now and their bytes; bytes of refresh asks passed over; bytes a copy took once; bytes of
+/// release; ranges final now and their bytes; bytes of refresh asks passed over (a sum over refreshes: the same held
+/// bytes count again at each refresh that passes them, work saved and not memory); bytes a copy took once; bytes of
 /// host copies let go early because they lay in final ranges; ranges whose bytes changed (the check).
 static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const MADE: usize = 0;
@@ -200,9 +201,12 @@ pub(crate) fn make(start: usize, end: usize, origin: usize) -> u64 {
 /// guards see the write, as everywhere else. Addresses in the pager's window A are found at their window-B
 /// address too (`crate::streamed::alias`).
 pub(crate) fn written(at: usize, len: usize) {
-    if len == 0 || !touches(at, at.saturating_add(len)) {
+    if len == 0 {
         return;
     }
+    // Each address is looked up on its own ([`end`] answers without a lock outside the span). The registry's span
+    // is in window B: a write into window A lies outside it, and a test of `at` alone before the alias was taken
+    // left the chunk final while we wrote it (`LEONIDA_STREAMED_FINALS_CHECK` counted those writes as the title's).
     let to = at.saturating_add(len);
     end(at, to, Ended::Written);
     if let Some(bound) = crate::streamed::alias(at) {
@@ -485,17 +489,17 @@ pub(crate) fn line() -> Option<String> {
     const MB: f64 = 1_048_576.0;
     Some(format!(
         "streamed final ranges: {} now ({:.1} MB), {} made, {} ended by the title's releases, {} by writes of ours; \
-         copies took {:.1} MB once, {:.1} MB of refresh asks passed over, {:.1} MB held now, {:.1} MB of host copies let go early; \
-         {} write-watch asks avoided since the start, {} in the last whole frame and {:.0} a frame on average;          {} ranges whose bytes changed while final (the check, expected 0)",
+         copies took {:.1} MB once, {:.1} MB held now, {:.1} MB of host copies let go early;          refreshes passed over {:.1} GB of held bytes in all ({:.1} MB a frame on average; the same bytes count at each          refresh); {} write-watch asks avoided since the start, {} in the last whole frame and {:.0} a frame on average;          {} ranges whose bytes changed while final (the check, expected 0)",
         s.ranges,
         s.range_bytes as f64 / MB,
         COUNTS[MADE].load(Relaxed),
         COUNTS[ENDED_BY_TITLE].load(Relaxed),
         COUNTS[ENDED_BY_US].load(Relaxed),
         s.taken as f64 / MB,
-        s.skipped as f64 / MB,
         s.held as f64 / MB,
         s.let_go as f64 / MB,
+        s.skipped as f64 / (MB * 1024.0),
+        per_frame(s.skipped) / MB,
         s.asks_avoided,
         FRAME_ASKS[2].load(Relaxed),
         per_frame(s.asks_avoided),
@@ -592,6 +596,9 @@ fn check_passed(f: &Arc<Final>) {
 #[cfg(test)]
 pub(crate) fn clear_for_tests() {
     finals_mut().clear();
+    // The span too: a span left wide by an earlier test hid a lookup that a run's narrow span misses.
+    SPAN[0].store(usize::MAX, Relaxed);
+    SPAN[1].store(0, Relaxed);
     for c in COUNTS.iter().chain(&FRAME_ASKS) {
         c.store(0, Relaxed);
     }
@@ -789,6 +796,7 @@ mod tests {
         // (Other tests may move the frame counter meanwhile: the last frame's own count is not pinned.)
         assert!(said.contains("4 write-watch asks avoided since the start, "), "{said}");
         assert!(said.contains(" in the last whole frame and "), "{said}");
-        assert!(said.contains("MB of refresh asks passed over"), "{said}");
+        assert!(said.contains("GB of held bytes in all ("), "{said}");
+        assert!(!said.contains("MB of refresh asks passed over"), "a sum over refreshes is not a size: {said}");
     }
 }

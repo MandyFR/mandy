@@ -6853,9 +6853,14 @@ impl State {
                                         }
                                         continue;
                                     }
-                                    crate::port_cbv::copied(false);
+                                    // (No raw twin of the slot: no host view heap of 2^22 views.)
+                                    crate::port_cbv::copied(if host.has_twin(index) {
+                                        crate::port_cbv::Copied::Unaligned
+                                    } else {
+                                        crate::port_cbv::Copied::NoRawTwin
+                                    });
                                 }
-                                None => crate::port_cbv::copied(true),
+                                None => crate::port_cbv::copied(crate::port_cbv::Copied::NotInPlace),
                             }
                         }
                         let slot = (std::ptr::from_ref(heap) as usize, index);

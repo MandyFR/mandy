@@ -52,8 +52,42 @@ pub(crate) fn in_place_on() -> bool {
 /// Since the last line: tables' constant buffers given in place, their bytes;
 /// copied as before because not in place, because not on 16 bytes; title
 /// slots' constant buffers whose twin is a raw view; tables with a constant buffer left in place
-/// ([`tables_in_place`]); such tables that stayed fresh because a constant buffer was not readable in place.
-static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// ([`tables_in_place`]); such tables that stayed fresh because a constant buffer was not readable in place;
+/// shadows let go, slots made again; copied as before because the slot has no raw twin ([`Copied::NoRawTwin`]).
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Why a table's constant buffer was copied as before instead of given to the card in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Copied {
+    /// No shadow of its memory, or one that is a copy, not title memory in place.
+    NotInPlace,
+    /// In place, but not on 16 bytes in its buffer (or cut to nothing by its end).
+    Unaligned,
+    /// In place, but the slot has no raw twin to show it through: the host took no view heap of
+    /// 2^22 views ([`crate::descriptor::host`]'s `probe_view_limit`; NVIDIA stops at about a million),
+    /// so `raw_views` is 0 and nothing can be read in place, nor any table left in place.
+    NoRawTwin,
+}
+
+impl Copied {
+    /// Its counter in [`STATS`].
+    fn slot(self) -> usize {
+        match self {
+            Copied::NotInPlace => 2,
+            Copied::Unaligned => 3,
+            Copied::NoRawTwin => 9,
+        }
+    }
+}
+
+/// The start-up warning when renderer port 5 is on (`port_on`) but the host view heaps have no raw twins
+/// (`twins`): every table's constant buffer is then copied as before, and [`tables_in_place`] does
+/// nothing. `None` otherwise.
+pub(crate) fn twinless_warning(port_on: bool, twins: bool) -> Option<&'static str> {
+    (port_on && !twins).then_some(
+        "renderer port 5 (LEONIDA_PORT_CBV=1) without raw twins: the host takes no view heap of 2^22 views, so no          constant buffer is read in place and tables in place (E1) leave every table fresh",
+    )
+}
 
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
@@ -61,10 +95,9 @@ pub(crate) fn in_place(size: u32) {
     STATS[1].fetch_add(u64::from(size), Relaxed);
 }
 
-/// A table's constant buffer was copied as before: `aligned` false when it
-/// is in place but not on 16 bytes.
-pub(crate) fn copied(aligned: bool) {
-    STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
+/// A table's constant buffer was copied as before, for the reason `why`.
+pub(crate) fn copied(why: Copied) {
+    STATS[why.slot()].fetch_add(1, Relaxed);
 }
 
 /// `n` shadows held in place were let go because the title's memory changed, or a title slot's constant buffer
@@ -135,11 +168,12 @@ pub(crate) fn log(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
         "renderer port 5 (LEONIDA_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes, {:.0} with no raw twin of their slot;          {:.0} title slots' constant buffers with a raw twin",
         s[0],
         s[1] / 1024.0,
         s[2],
         s[3],
+        s[9],
         s[4],
     );
     if tables_in_place() {
@@ -204,6 +238,23 @@ mod tests {
         assert!(!readable_in_place(Some(&View::Constant(0x3500_0010, 0)), found(0x10, 4096)));
         assert!(!readable_in_place(Some(&View::Shader(1, None)), found(0x10, 4096)));
         assert!(!readable_in_place(None, found(0x10, 4096)));
+    }
+
+    #[test]
+    fn each_reason_to_copy_has_its_own_counter() {
+        let slots = [Copied::NotInPlace, Copied::Unaligned, Copied::NoRawTwin].map(Copied::slot);
+        assert_eq!(slots, [2, 3, 9]);
+        // None of them is a counter of something else (given in place, its bytes, twins, tables, let go).
+        assert!(slots.iter().all(|&s| ![0, 1, 4, 5, 6, 7, 8].contains(&s)));
+        assert!(slots.iter().all(|&s| s < STATS.len()));
+    }
+
+    #[test]
+    fn port_five_without_raw_twins_says_so_at_start() {
+        // The RTX 3090 case: port 5 on, no heap of 2^22 views, so no raw twins.
+        assert!(twinless_warning(true, false).is_some_and(|w| w.contains("tables in place")));
+        assert_eq!(twinless_warning(true, true), None);
+        assert_eq!(twinless_warning(false, false), None);
     }
 
     #[test]
