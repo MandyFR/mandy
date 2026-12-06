@@ -80,8 +80,8 @@ fn main() {
                 lines: vec![
                     row("VRAM", "11.1 / 13.1 GB", colour::WARN),
                     Line::Bar(0.85, colour::WARN),
-                    row("Game RAM \u{b7} shared", "23.8 GB \u{b7} 1.3 GB", colour::TEXT),
-                    row("Free RAM \u{b7} RAM + page file left", "4.3 / 31 GB \u{b7} 16.2 GB", colour::TEXT),
+                    row("Game RAM", "21.4 GB", colour::TEXT),
+                    row("Free RAM", "4.3 / 31 GB", colour::TEXT),
                 ],
             },
             Section {
