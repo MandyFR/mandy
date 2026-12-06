@@ -108,6 +108,8 @@ mod shader;
 mod threading;
 #[cfg(all(test, windows))]
 mod twin_bias_tests;
+#[cfg(test)]
+mod page_cross_tests;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
