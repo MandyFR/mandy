@@ -9,9 +9,14 @@
 //! place of the texture's memory. A read never waits for a copy: the title reads the Mapped targets a frame after
 //! recording their write, with no fence (the targets alternate between two, so what it reads on the console is the
 //! previous write of the same target), and a wait at the Map would hold the recording thread until the card
-//! finished the frame before. Ours differs from the model where the title's own functions that read a texture's
-//! memory by address (the ocean's region maps, the water query's targets, the water sets A and B) are replaced by
-//! the model's front end and ours has no such replacements: those textures keep `crate::texback`.
+//! finished the frame before. The title also reaches a buffer by address: the water's targets and the readback items
+//! over a texture the card writes, where the title took the texture's own memory (the loader's `event_copyback`
+//! replaces those functions with `LEONIDA_EVENT_MEMORY`; when it could not place them, those textures keep
+//! `crate::texback`).
+//!
+//! In diagnostics builds the title's read points judge the buffer they read: a read Map, the water's samplers and the
+//! query step, whether a copy into it had run, or one two frames old or more is still in the air ([`check`],
+//! `buffers::judge_read`).
 //!
 //! **Readback objects** ([`Readback`](readbacks::Readback)): the buffers the title creates with the readback mark and
 //! a GPU-write bind, in either heap (the readback rings). Each is taken as the GPU's at its creation
@@ -29,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
 
-pub(crate) mod buffers;
+pub mod buffers;
 pub(crate) mod readbacks;
 
 macro_rules! once {
@@ -64,7 +69,13 @@ const MAP_NO_LOCK: usize = 3;
 const MAP_BUFFER: usize = 4;
 const MAP_REFUSED: usize = 5;
 const MAP_OFFSET: usize = 6;
-const N: usize = 7;
+/// The water samplers' calls the check saw (diagnostics), by set; of set B's, those of a slot whose written flag is
+/// not set (the title reads zeros by its own rule).
+#[cfg(feature = "diagnostics")]
+const WATER_READS: usize = 7; // + set
+#[cfg(feature = "diagnostics")]
+const WATER_UNWRITTEN: usize = 9;
+const N: usize = 10;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -220,6 +231,59 @@ pub(crate) fn ran(backs: Vec<Back>) {
     }
 }
 
+// ----- The check -----
+
+#[cfg(feature = "diagnostics")]
+pub mod check {
+    use super::{WATER_READS, WATER_UNWRITTEN, add, buffers};
+
+    /// The title reads the readback buffer at `address` (`buffers`): the water query step's read of its target.
+    pub fn read_buffer(address: usize) {
+        buffers::judge_read(address);
+    }
+
+    /// The region map sampler begins with `query`: the views' count is at query+12, their addresses at +24 and +120,
+    /// 32 bytes apart; each a region map's readback buffer (`buffers`).
+    pub fn read_views(query: usize) {
+        if query == 0 {
+            return;
+        }
+        // SAFETY: the title's query object, which the sampler reads.
+        unsafe {
+            let count = (query as *const u8).add(12).cast::<u32>().read_unaligned().min(3) as usize;
+            for k in 0..count {
+                for at in [24 + 32 * k, 120 + 32 * k] {
+                    buffers::judge_read((query as *const u8).add(at).cast::<usize>().read_unaligned());
+                }
+            }
+        }
+    }
+
+    /// Which water set a sampler reads.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WaterSet {
+        /// The shallow-water composite.
+        A = 0,
+        /// The compressed height fields' ring.
+        B = 1,
+    }
+
+    /// A water sampler of the title's CPU reads the targets at `cpus` (one slot's: set B's ring slot it reads, set A's
+    /// current and previous slots), each a readback buffer (`buffers`); `written` is set B's slot flag (record+0x30 ==
+    /// 1; `None` for set A). Each call is counted; each target judged (`buffers::judge_read`), unless the title reads
+    /// zeros by its own rule.
+    pub fn read_water(set: WaterSet, cpus: &[usize], written: Option<bool>) {
+        add(WATER_READS + set as usize, 1);
+        if written == Some(false) {
+            add(WATER_UNWRITTEN, 1);
+            return;
+        }
+        for &cpu in cpus {
+            buffers::judge_read(cpu);
+        }
+    }
+}
+
 // ----- The report -----
 
 /// The frame lines (diagnostics; `crate::copystat`).
@@ -235,7 +299,11 @@ pub(crate) fn report(frames: f64) {
     };
     let per = |i: usize| d[i] as f64 / frames;
     tracing::debug!(
-        "  texture Maps per frame: of a read lock of a texture the host writes or wrote {:.2}: answered with its          readback buffer {:.2}, with title memory as the buffer was refused {:.2}, as the lock's offset is not 0          {:.2}; of a read lock of one the title fills and the host never wrote, left alone {:.2}; of a lock that may          write {:.2}; not through a lock of the title's, mode not known {:.2}; since the start answered with the          buffer {}, refused {}, an offset {}; the Map waits for no copy (0 ms)",
+        "  texture Maps per frame: of a read lock of a texture the host writes or wrote {:.2}: answered with its \
+         readback buffer {:.2}, with title memory as the buffer was refused {:.2}, as the lock's offset is not 0 \
+         {:.2}; of a read lock of one the title fills and the host never wrote, left alone {:.2}; of a lock that may \
+         write {:.2}; not through a lock of the title's, mode not known {:.2}; since the start answered with the \
+         buffer {}, refused {}, an offset {}; the Map waits for no copy (0 ms)",
         per(MAP_READ),
         per(MAP_BUFFER),
         per(MAP_REFUSED),
@@ -249,6 +317,16 @@ pub(crate) fn report(frames: f64) {
     );
     buffers::report(frames);
     readbacks::report(frames);
+    tracing::debug!(
+        "  copies back checked, the CPU water query's samplers per frame: set B (the height fields' ring) {:.1}, of them \
+         of a slot whose written flag is not set {:.2} (zeros by the title's rule); set A (the composite) {:.1}; since \
+         the start {} / {}",
+        per(WATER_READS + 1),
+        per(WATER_UNWRITTEN),
+        per(WATER_READS),
+        ever[WATER_READS + 1],
+        ever[WATER_READS],
+    );
 }
 
 #[cfg(test)]
@@ -268,5 +346,18 @@ mod tests {
     #[test]
     fn a_map_with_no_out_pointer_has_no_lock_mode() {
         assert_eq!(lock_mode(std::ptr::null_mut(), std::ptr::null_mut()), None);
+    }
+
+    /// The water samplers' calls are counted by set; a set B slot whose written flag is not set is counted apart and
+    /// its pointers are not judged (the title reads zeros there by its own rule). Null pointers: nothing is judged.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_water_sampler_is_counted_by_set_and_an_unwritten_slot_apart() {
+        let ever = |i: usize| EVER[i].load(Relaxed);
+        let (a, b, unwritten) = (ever(WATER_READS), ever(WATER_READS + 1), ever(WATER_UNWRITTEN));
+        check::read_water(check::WaterSet::B, &[0, 0], Some(false));
+        check::read_water(check::WaterSet::B, &[0, 0], Some(true));
+        check::read_water(check::WaterSet::A, &[0; 6], None);
+        assert_eq!((ever(WATER_READS) - a, ever(WATER_READS + 1) - b, ever(WATER_UNWRITTEN) - unwritten), (1, 2, 1));
     }
 }

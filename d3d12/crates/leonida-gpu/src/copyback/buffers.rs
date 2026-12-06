@@ -11,8 +11,12 @@
 //!
 //! **By address** ([`Case::RegionMap`], [`Case::QueryTarget`], [`Case::WaterTarget`]): the water's CPU reads go
 //! through the texture's memory on the console (the ocean's region maps, the water query's targets, the water sets A
-//! and B), by title functions the model's front end replaces whole. Ours has no such replacements, nothing here asks
-//! for these cases, and those textures keep `crate::texback`.
+//! and B). Every one of them is one level in the console's plain layout, whose rows are aligned to 256 bytes as a
+//! copy's rows into a buffer are, so the title's readers find each texel in a copy of the level into a buffer where
+//! they looked for it in the texture's memory. The loader's front end (`leonida_loader::event_copyback`, with
+//! `LEONIDA_EVENT_MEMORY`) replaces those functions whole and retargets the query step's one call; each asks here for
+//! the texture's buffer by its resource object ([`texture_buffer`]). When the front end could not be placed nothing
+//! asks for these cases, and those textures keep `crate::texback`.
 //!
 //! **The buffer** ([`Kept`]): one per texture, in the readback heap, mapped for its life and zeros until its first
 //! copy; its rows whole (a reader of the last row at the row pitch stays inside it). It is filled behind each
@@ -28,9 +32,9 @@
 //! texture in place, two or three frames after their request. Such an item gets a buffer of the item's size, rows in
 //! order at the item's row pitch, as its copy destination and source; its copy of the item's level is recorded in
 //! the title's list ([`item_copy`], `crate::list::copy_into_block`), the texture's content at that place in the
-//! list, where the console's read in place found its content at the read. Nothing here asks for an item's block
-//! (the title's functions that do are replaced by the model's front end), so the functions of the item are not
-//! called yet.
+//! list, where the console's read in place found its content at the read. The loader's replacement of the read-back
+//! destination asks for the block (`leonida_loader::event_pager`, only with the front end of the copies back placed,
+//! which replaces the item's copy and free around it: [`item_copy`], [`item_free`]).
 //!
 //! **Released** with its texture (the title's release of the resource object, [`forget`]) or with its item
 //! ([`item_free`]), once no submission in flight copies into it ([`release`]). Nothing is kept mapped for a pointer
@@ -64,7 +68,6 @@ macro_rules! once_by {
 /// What the title reads a buffer for: counts only, the mechanism is one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[allow(dead_code)] // the cases the model's front end asks for have no caller here
 pub enum Case {
     /// An ocean region map's CPU view.
     RegionMap = 0,
@@ -263,7 +266,7 @@ fn add(i: usize, n: u64) {
 /// ask (the row pitch and rows of the host texture's one level in a copy).
 /// `Err` says why there is none: the texture is no resource of ours,
 /// depth or multisampled, at a handle, or has no host copy or buffer.
-pub(crate) fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
+pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
     add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
         add(AGAIN, 1);
@@ -506,8 +509,7 @@ pub(super) fn ran(k: &Kept, frame: u64) {
 /// resolve, and has a host copy. Any other (the title's loaded and mip
 /// textures, at handles, which the layer's replacements of rows 32 and 35
 /// give their images; the title's own fallback textures) is the title's.
-#[allow(dead_code)] // see the module's comment
-pub(crate) fn card_written(resource: usize) -> bool {
+pub fn card_written(resource: usize) -> bool {
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {
         return false;
@@ -526,8 +528,7 @@ pub(crate) fn card_written(resource: usize) -> bool {
 /// ([`card_written`]) of the title's level `level` and slice `slice`,
 /// rows at the item's pitch `pitch`, at least `size` bytes: its address.
 /// `Err` says why there is none.
-#[allow(dead_code)] // see the module's comment
-pub(crate) fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
+pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
     let host = crate::host::host().ok_or("no host")?;
@@ -566,8 +567,7 @@ pub(crate) fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, si
 /// The title records its copy of an item's level at the item's destination `block`, in title list `list`: the copy of
 /// the texture's level into the block, recorded there (`crate::list::copy_into_block`).
 /// False if `block` is no block of ours.
-#[allow(dead_code)] // see the module's comment
-pub(crate) fn item_copy(list: usize, block: usize) -> bool {
+pub fn item_copy(list: usize, block: usize) -> bool {
     let found =
         kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
@@ -586,8 +586,7 @@ pub(crate) fn item_copy(list: usize, block: usize) -> bool {
 
 /// The title frees an item's copy destination `block`: the block goes
 /// ([`release`]). False if `block` is no block of ours.
-#[allow(dead_code)] // see the module's comment
-pub(crate) fn item_free(block: usize) -> bool {
+pub fn item_free(block: usize) -> bool {
     let Some(b) = kept_mut().items.remove(&block) else {
         return false;
     };

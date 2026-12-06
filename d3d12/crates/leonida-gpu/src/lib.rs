@@ -174,7 +174,7 @@ mod objfeed;
 mod staging;
 #[cfg(windows)]
 mod copy_queue;
-mod copyback;
+pub mod copyback;
 #[cfg(windows)]
 mod barriers;
 #[cfg(windows)]

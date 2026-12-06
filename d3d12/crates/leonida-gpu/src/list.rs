@@ -2282,7 +2282,6 @@ fn read_back(
 /// title list `this` where it stands, as a read back of [`copy_texture_region`]'s. False if there is no list or host
 /// copy.
 #[cfg(windows)]
-#[allow(dead_code)] // asked by `item_copy`, which nothing calls here (see `crate::copyback::buffers`)
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
