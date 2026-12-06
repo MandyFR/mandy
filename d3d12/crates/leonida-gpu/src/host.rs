@@ -17895,6 +17895,9 @@ mod refresh_tests {
     #[test]
     fn landings_title_writes_and_light_refreshes_at_once() {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        if !crate::safecopy::has_avx2() {
+            return;
+        }
         assert!(crate::safecopy::on());
         const LEN: usize = 24 * PAGE;
         let rounds: usize = std::env::var("LEONIDA_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);

@@ -335,11 +335,24 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     all
 }
 
+/// Whether the processor has AVX2, which the put, merge and difference loops
+/// of this file need.
+pub(crate) fn has_avx2() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
 /// Whether copies are made here and not by the kernel.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LEONIDA_SAFE_COPY").is_none_or(|v| v != "0");
+        let mut on = std::env::var_os("LEONIDA_SAFE_COPY").is_none_or(|v| v != "0");
+        if on && !has_avx2() {
+            // The put, merge and difference loops below are AVX2: without it
+            // they would fault on an illegal instruction. Copies go through
+            // the kernel instead.
+            tracing::warn!("no AVX2 on this processor: copies of the title's memory go through the kernel (safe copy off)");
+            on = false;
+        }
         if on {
             crate::watch::install();
         }
@@ -430,6 +443,9 @@ mod tests {
     /// every alignment and length; a page that is not there fails.
     #[test]
     fn only_changed_dwords_are_put() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let pages = Pages::new(3 << 12);
         for at in [0usize, 1, 2, 3, 4, 13, 4090] {
@@ -483,6 +499,9 @@ mod tests {
     /// memory and in what it held, no dword without one is stored.
     #[test]
     fn a_merge_puts_what_the_card_changed_and_nothing_else() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let pages = Pages::new(1 << 12);
         let mut seed = 1u32;
@@ -545,6 +564,9 @@ mod tests {
     /// byte, so the write watch sends the title's byte up next time.
     #[test]
     fn a_merge_keeps_the_title_byte_when_both_wrote_it() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let pages = Pages::new(1 << 12);
         // 1 and 3 take the byte path, 32 and up the AVX2 blocks.
@@ -570,6 +592,9 @@ mod tests {
     /// written counts the same.
     #[test]
     fn a_merge_into_missing_memory_fails() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let pages = Pages::new(1 << 13);
         let mut old = 0;
@@ -610,6 +635,9 @@ mod tests {
     /// none of their writes is lost or undone.
     #[test]
     fn merges_undo_no_write_of_other_threads() {
+        if !has_avx2() {
+            return;
+        }
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         assert!(on());
         let pages = Pages::new(1 << 12);
@@ -664,6 +692,9 @@ mod tests {
 
     #[test]
     fn differences_are_seen_wherever_they_are() {
+        if !has_avx2() {
+            return;
+        }
         for len in [0usize, 1, 31, 32, 33, 127, 128, 129, 200] {
             let a = vec![7u8; len];
             // SAFETY: the vectors' bytes.
@@ -813,6 +844,9 @@ mod tests {
     /// A put into a guard page fails, and the page stays a guard page.
     #[test]
     fn a_guard_page_in_the_destination_fails_a_put_and_stays_guarded() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let pages = guard_second_page();
         let at = pages.0.addr() + 4096;
@@ -825,6 +859,9 @@ mod tests {
     /// A merge into a guard page fails, and the page stays a guard page.
     #[test]
     fn a_guard_page_in_the_destination_fails_a_merge_and_stays_guarded() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let pages = guard_second_page();
         let at = pages.0.addr() + 4096;
