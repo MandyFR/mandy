@@ -58,6 +58,13 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV `t<SLOT_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader that
+/// reads a 64-bit title address (a ray-tracing structure's or buffer view's)
+/// out of a descriptor it picks from the view heap or a descriptor table at
+/// a computed index: a raw buffer of [`SLOT_STRIDES_COUNT`] pairs of dwords
+/// (`low`, `high`) the host keeps, pair `i` the title address of the view at
+/// heap slot `i` (`0, 0` without one).
+pub const SLOT_ADDRESSES: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride. (24 bits: a
 /// console buffer's stride field has 14; bits 24..27 hold [`VIEW_BIAS_MASK`].)
 pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
@@ -212,6 +219,12 @@ pub const USER_PACK_GROUPS: u32 = 0x109;
 /// metadata's `slot` and `dword` are 0. (0x108 in trustno1-coder/VIctory-NVIDIA, where it was
 /// free; here it is [`USER_PACK_Y`].)
 pub const USER_PIXEL_MASK: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host computes: the byte offset in its
+/// descriptor heap (`handle - heap.start`) of the title's descriptor table in root parameter
+/// `slot`, unreplaced when the host snapshots that table's static entries into dynamic slots
+/// (`leonida_gpu::draw::State::tables`): what [`SLOT_ADDRESSES`] reads index from when a
+/// shader picks a descriptor from a table by a computed index.
+pub const USER_TABLE_BASE: u32 = 0x10b;
 
 /// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
 /// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits

@@ -705,3 +705,453 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickedAddress {
+    HeapDwordx4,
+    HeapDwordx8,
+    HeapBranchPhiDwordx8,
+    HeapSplitOffset4,
+    HeapLoopSplitOffset4,
+    TableDwordx4,
+    HeapGlobalDwordx4,
+}
+
+fn picked_address_program(kind: PickedAddress) -> NativeProgram {
+    let mut w = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+        0xE038_1000,
+        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+        0xE038_1010,
+        0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+        0xE038_1020,
+        0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+        0xE030_1030,
+        0x8002_1114, // buffer_load_dword v17, v20, s[8:11], 0 offen offset:48
+    ];
+    for k in 0..4u32 {
+        w.push(0x7E00_0200 | (13 + k) << 17 | (0x81 + k)); // v_mov_b32 v13+k, 1+k
+    }
+    match kind {
+        PickedAddress::HeapDwordx4 | PickedAddress::HeapDwordx8 | PickedAddress::TableDwordx4 => {
+            w.push(0x8F12_8500); // s_lshl_b32 s18, s0, 5
+            let load = match kind {
+                PickedAddress::HeapDwordx4 => 0xF408_0703,  // s_load_dwordx4 s[28:31], s[6:7], s18
+                PickedAddress::HeapDwordx8 => 0xF40C_0703,  // s_load_dwordx8 s[28:35], s[6:7], s18
+                PickedAddress::TableDwordx4 => 0xF408_0702, // s_load_dwordx4 s[28:31], s[4:5], s18
+                _ => unreachable!(),
+            };
+            w.extend([
+                load,
+                0x2400_0000,
+                0x871D_FF1D,
+                0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
+                0x901E_831C, // s_lshr_b32 s30, s28, 3
+                0x8F1F_9D1D, // s_lshl_b32 s31, s29, 29
+                0x881E_1F1E, // s_or_b32 s30, s30, s31
+                0x901F_831D, // s_lshr_b32 s31, s29, 3
+                0x4A02_021E, // v_add_nc_u32 v1, s30, v1
+                0x7E04_021F, // v_mov_b32 v2, s31
+            ]);
+        }
+        PickedAddress::HeapBranchPhiDwordx8 => {
+            // `s29` is masked inside the branch while `s28` flows directly into
+            // the merge block's `b.phis` before shifting/combining after join.
+            w.extend([
+                0x8F12_8500, // s_lshl_b32 s18, s0, 5
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0005, // s_cbranch_scc1 +5 -> alt
+                0xF40C_0703,
+                0x2400_0000, // s_load_dwordx8 s[28:35], s[6:7], s18
+                0x871D_FF1D,
+                0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
+                0xBF82_0002, // s_branch +2 -> join
+                0xBE9C_0380, // alt: s_mov_b32 s28, 0
+                0xBE9D_0380, //      s_mov_b32 s29, 0
+                0x901E_831C, // join: s_lshr_b32 s30, s28, 3
+                0x8F1F_9D1D, //       s_lshl_b32 s31, s29, 29
+                0x881E_1F1E, //       s_or_b32 s30, s30, s31
+                0x901F_831D, //       s_lshr_b32 s31, s29, 3
+                0x4A02_021E, //       v_add_nc_u32 v1, s30, v1
+                0x7E04_021F, //       v_mov_b32 v2, s31
+            ]);
+        }
+        PickedAddress::HeapSplitOffset4 => {
+            // Loads `lo` (`s28`) at `+0` and `hi` (`s29`) via `((s0 << 5) | 4) | 4`.
+            w.extend([
+                0x8F12_8500, // s_lshl_b32 s18, s0, 5
+                0x8813_8412, // s_or_b32 s19, s18, 4
+                0x8813_8413, // s_or_b32 s19, s19, 4 (overlapping OR bit stays +4)
+                0xF400_0703,
+                0x2400_0000, // s_load_dword s28, s[6:7], s18
+                0xF400_0743,
+                0x2600_0000, // s_load_dword s29, s[6:7], s19
+                0x871D_FF1D,
+                0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
+                0x901E_831C, // s_lshr_b32 s30, s28, 3
+                0x8F1F_9D1D, // s_lshl_b32 s31, s29, 29
+                0x881E_1F1E, // s_or_b32 s30, s30, s31
+                0x901F_831D, // s_lshr_b32 s31, s29, 3
+                0x4A02_021E, // v_add_nc_u32 v1, s30, v1
+                0x7E04_021F, // v_mov_b32 v2, s31
+            ]);
+        }
+        PickedAddress::HeapLoopSplitOffset4 => {
+            // Loads `lo` (`s28`) at `+0` and `hi` (`s29`) through a loop-carried
+            // `+4` phi (`phi((s0 << 5) | 4, phi + 32)`).
+            w.extend([
+                0x8F12_8500, // s_lshl_b32 s18, s0, 5
+                0xF400_0703,
+                0x2400_0000, // s_load_dword s28, s[6:7], s18
+                0x8813_8412, // s_or_b32 s19, s18, 4
+                0xF400_0743,
+                0x2600_0000, // loop: s_load_dword s29, s[6:7], s19
+                0x8013_A013, //       s_add_u32 s19, s19, 32
+                0xBF06_FF00,
+                0x0000_0063, //       s_cmp_eq_u32 s0, 99
+                0xBF85_FFFA, //       s_cbranch_scc1 -6 -> loop
+                0x871D_FF1D,
+                0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
+                0x901E_831C, // s_lshr_b32 s30, s28, 3
+                0x8F1F_9D1D, // s_lshl_b32 s31, s29, 29
+                0x881E_1F1E, // s_or_b32 s30, s30, s31
+                0x901F_831D, // s_lshr_b32 s31, s29, 3
+                0x4A02_021E, // v_add_nc_u32 v1, s30, v1
+                0x7E04_021F, // v_mov_b32 v2, s31
+            ]);
+        }
+        PickedAddress::HeapGlobalDwordx4 => {
+            w.extend([
+                0x362C_0081, // v_and_b32 v22, 1, v0
+                0x4A2C_2C00, // v_add_nc_u32 v22, s0, v22
+                0x342C_2C85, // v_lshlrev_b32 v22, 5, v22
+                0xDC38_8000,
+                0x1206_0016, // global_load_dwordx4 v[18:21], v22, s[6:7]
+                0x3626_26FF,
+                0x0000_FFFF, // v_and_b32 v19, 0xffff, v19
+                0x2C2C_2483, // v_lshrrev_b32 v22, 3, v18
+                0x342E_269D, // v_lshlrev_b32 v23, 29, v19
+                0x382C_2F16, // v_or_b32 v22, v22, v23
+                0x4A02_0316, // v_add_nc_u32 v1, v22, v1
+                0x2C04_2683, // v_lshrrev_b32 v2, 3, v19
+            ]);
+        }
+    }
+    w.extend([
+        0xBE98_0380, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF,
+        0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+        0xBE94_037E, // s_mov_b32 s20, exec_lo
+        0x7DAA_2280, // v_cmpx_ne_u32 exec_lo, 0, v17
+        0xF19C_9F07,
+        0x0000_0D01 | (24 >> 2) << 16,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A, // image_bvh64_intersect_ray v[13:16], [v1..v12], s[24:27]
+        0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        0x342A_0084, // v_lshlrev_b32 v21, 4, v0
+        0xE078_1000,
+        0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ]);
+    let table = |kind, at| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: at,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 24,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: 2,
+            },
+        ],
+        used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 7 << 1,
+            threads: [THREADS, 1, 1],
+        }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+#[test]
+fn a_structure_address_picked_by_computed_index_translates_and_runs_on_the_card() {
+    const BASE_41BIT: u64 = 0x312_3400_0000;
+    const PICKED_SLOT: u32 = 19;
+    const TABLE_BASE_SLOT: u32 = 8;
+    const ALL_KINDS: [PickedAddress; 7] = [
+        PickedAddress::HeapDwordx4,
+        PickedAddress::HeapDwordx8,
+        PickedAddress::HeapBranchPhiDwordx8,
+        PickedAddress::HeapSplitOffset4,
+        PickedAddress::HeapLoopSplitOffset4,
+        PickedAddress::TableDwordx4,
+        PickedAddress::HeapGlobalDwordx4,
+    ];
+    let structure = BASE_41BIT + u64::from(NODES);
+
+    for kind in ALL_KINDS {
+        // Without the stand-in: lowers through both `SLOT_ADDRESSES` and `SLOT_MEMORY`,
+        // and does not request the full bindless `SLOT_STRIDES` buffer sweep.
+        let (full, _) = build_compute_shader(&picked_address_program(kind))
+            .expect("computed-index structure address lowers");
+        assert!(full.root_srvs.contains(&super::SLOT_ADDRESSES));
+        assert!(full.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(!full.root_srvs.contains(&super::SLOT_STRIDES));
+        if kind == PickedAddress::TableDwordx4 {
+            assert!(
+                full.user_data
+                    .iter()
+                    .any(|u| u.root == RootType::Other(super::USER_TABLE_BASE) && u.slot == 1),
+                "TableDwordx4 must lower table base via USER_TABLE_BASE"
+            );
+        }
+    }
+
+    // Negative checks:
+    // 1)Loop-carried `(s0 << 5) | 8` (`phi + 32`, dword 2) is refused.
+    let mut bad_loop_plus8 = picked_address_program(PickedAddress::HeapLoopSplitOffset4);
+    let or4_pat = 0x8813_8412u32.to_le_bytes();
+    let pos = bad_loop_plus8
+        .code
+        .chunks_exact(4)
+        .position(|c| c == or4_pat)
+        .expect("s_or_b32 s19, s18, 4 present");
+    bad_loop_plus8.code[4 * pos..4 * pos + 4].copy_from_slice(&0x8813_8812u32.to_le_bytes());
+    match build_compute_shader(&bad_loop_plus8) {
+        Err(ShaderError::Unsupported { what, .. }) => {
+            assert_eq!(what, "a descriptor read only as data");
+        }
+        other => panic!("expected refusal on loop +8 offset, got {:?}", other.map(|_| ())),
+    }
+
+    // 2) Non-32-stride loop (`phi((s0 << 5) | 4, phi + 4)`) is refused.
+    let mut bad_loop_stride4 = picked_address_program(PickedAddress::HeapLoopSplitOffset4);
+    let add32_pat = 0x8013_A013u32.to_le_bytes();
+    let apos = bad_loop_stride4
+        .code
+        .chunks_exact(4)
+        .position(|c| c == add32_pat)
+        .expect("s_add_u32 s19, s19, 32 present");
+    bad_loop_stride4.code[4 * apos..4 * apos + 4].copy_from_slice(&0x8013_8413u32.to_le_bytes());
+    match build_compute_shader(&bad_loop_stride4) {
+        Err(ShaderError::Unsupported { what, .. }) => {
+            assert_eq!(what, "a descriptor read only as data");
+        }
+        other => panic!("expected refusal on phi + 4 loop stride, got {:?}", other.map(|_| ())),
+    }
+
+    // 3) Unaligned `v0 << 2` per-lane `global_load_dwordx4` is refused.
+    let mut bad_unaligned_global = picked_address_program(PickedAddress::HeapGlobalDwordx4);
+    let g_prefix: Vec<u8> = [0x362C_0081u32, 0x4A2C_2C00, 0x342C_2C85]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let upos = bad_unaligned_global
+        .code
+        .windows(g_prefix.len())
+        .position(|w| w == g_prefix)
+        .expect("HeapGlobalDwordx4 prefix present");
+    let unaligned_seq: Vec<u8> = [
+        0x342C_0082u32, // v_lshlrev_b32 v22, 2, v0 (4-byte stride, not 32-byte)
+        0xBF80_0000,
+        0xBF80_0000,
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    bad_unaligned_global.code[upos..upos + unaligned_seq.len()].copy_from_slice(&unaligned_seq);
+    assert!(
+        build_compute_shader(&bad_unaligned_global).is_err(),
+        "unaligned v0 << 2 global_load must be refused"
+    );
+
+    // Fixed-offset `Table` `global_load_dwordx4` (`a.dynamic.is_none()`) lowers via
+    // `USER_VIEW_ADDRESS` rather than `SLOT_ADDRESSES`.
+    let mut fixed_global = picked_address_program(PickedAddress::HeapGlobalDwordx4);
+    fixed_global.used.push(UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 16,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    });
+    let pat_global = [
+        0x362C_0081u32,
+        0x4A2C_2C00,
+        0x342C_2C85,
+        0xDC38_8000,
+        0x1206_0016,
+    ];
+    let pat_bytes: Vec<u8> = pat_global.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let gpos = fixed_global
+        .code
+        .windows(pat_bytes.len())
+        .position(|w| w == pat_bytes)
+        .expect("HeapGlobalDwordx4 sequence present");
+    let fixed_seq: [u32; 5] = [
+        0x7E2C_0280, // v_mov_b32 v22, 0
+        0xBF80_0000, // s_nop 0
+        0xBF80_0000, // s_nop 0
+        0xDC38_8040,
+        0x1204_0016, // global_load_dwordx4 v[18:21], v22, s[4:5] offset:64
+    ];
+    let fixed_bytes: Vec<u8> = fixed_seq.iter().flat_map(|w| w.to_le_bytes()).collect();
+    fixed_global.code[gpos..gpos + fixed_bytes.len()].copy_from_slice(&fixed_bytes);
+    let (fixed_shader, _) = build_compute_shader(&fixed_global).expect("fixed-offset global_load lowers");
+    assert!(!fixed_shader.root_srvs.contains(&super::SLOT_ADDRESSES));
+    assert!(fixed_shader.user_data.iter().any(|u| {
+        u.root == RootType::Other(super::USER_VIEW_ADDRESS) && u.slot == 1 && u.dword == 16
+    }));
+
+    let _memory = Memory::at(BASE_41BIT);
+    let (scene, batches) = scene();
+    let scene_bytes = (scene.words.len() as u64 * 4).next_multiple_of(256);
+    let pad_words = (scene_bytes as usize / 4) - scene.words.len() + 64; // +256-byte zero gap
+    let alt_nodes_offset = u64::from(NODES) + (scene.words.len() + pad_words) as u64 * 4;
+    let structure_even = structure - 256;
+    let structure_odd = BASE_41BIT + alt_nodes_offset;
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        for kind in ALL_KINDS {
+            let (shader, _) = build_compute_shader(&picked_address_program(kind))
+                .expect("lowers with TEST_MEMORY");
+            assert_eq!(shader.root_srvs, vec![super::SLOT_ADDRESSES]);
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label} {kind:?}: compute_pipeline failed: {e}"));
+            let mut user = vec![0u32; shader.user_data_dwords().max(6) as usize];
+            for u in &shader.user_data {
+                if u.root == RootType::Constants && u.slot == 0 && u.dword == 0 {
+                    user[u.index as usize] = PICKED_SLOT;
+                } else if u.root == RootType::Other(super::USER_TABLE_BASE) && u.slot == 1 {
+                    // Decoupled from `RootType::Table` (which stays 0 so `Host` binds
+                    // the ray SRV at slot 0 and output UAV at slot 1).
+                    user[u.index as usize] = TABLE_BASE_SLOT * 32;
+                }
+            }
+            let mut address_table = vec![0u32; 64 * 2];
+            match kind {
+                PickedAddress::TableDwordx4 => {
+                    // Slot 19 is deliberately left 0; only `TABLE_BASE_SLOT + 19` is populated.
+                    let s = (TABLE_BASE_SLOT + PICKED_SLOT) as usize;
+                    address_table[2 * s] = structure as u32;
+                    address_table[2 * s + 1] = ((structure >> 32) as u32) | 0xABCD_0000;
+                }
+                PickedAddress::HeapGlobalDwordx4 => {
+                    // Distinct 42-bit structure addresses per lane parity.
+                    let s0 = PICKED_SLOT as usize;
+                    let s1 = s0 + 1;
+                    address_table[2 * s0] = structure_even as u32;
+                    address_table[2 * s0 + 1] = ((structure_even >> 32) as u32) | 0xABCD_0000;
+                    address_table[2 * s1] = structure_odd as u32;
+                    address_table[2 * s1 + 1] = ((structure_odd >> 32) as u32) | 0xDEAD_0000;
+                }
+                _ => {
+                    let s = PICKED_SLOT as usize;
+                    address_table[2 * s] = structure as u32;
+                    address_table[2 * s + 1] = ((structure >> 32) as u32) | 0xABCD_0000;
+                }
+            }
+            for (b, batch) in batches.iter().enumerate() {
+                let mut data = buffer(&scene, batch, 0);
+                if kind == PickedAddress::HeapGlobalDwordx4 {
+                    data.extend(std::iter::repeat_n(0u32, pad_words));
+                    data.extend(&scene.words);
+                    for (t, case) in batch.iter().enumerate() {
+                        if t % 2 == 0 && case.is_some() {
+                            // Even threads use `structure_even = structure - 256` (+32 8-byte units).
+                            let r = &mut data[t * (RECORD / 4) as usize..][..2];
+                            let p = (u64::from(r[0]) | u64::from(r[1]) << 32) + (256 >> 3);
+                            (r[0], r[1]) = (p as u32, (p >> 32) as u32);
+                        }
+                    }
+                }
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(user.clone())),
+                                (
+                                    1,
+                                    Root::View {
+                                        srv: true,
+                                        data: address_table.clone(),
+                                    },
+                                ),
+                            ],
+                            views: &[
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label} {kind:?}: dispatch failed: {e}"));
+                for t in 0..THREADS as usize {
+                    let want = match batch.get(t) {
+                        Some(c) => expected(&scene, c, true),
+                        None => BEFORE,
+                    };
+                    let got = &out[0][4 * t..4 * t + 4];
+                    assert_eq!(got, want, "{label} {kind:?} batch {b} thread {t}");
+                }
+            }
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
