@@ -7600,6 +7600,20 @@ fn quick_windows() -> bool {
 /// How often [`LOOSE`] was taken to lose a window (before it is looked at).
 static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// How often [`loose`] put a new window into [`LOOSE`] (with [`tails`] a new window can be the answer to an ask
+/// another window answered before).
+static LOOSE_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// A count that moves whenever the copy [`find`] gives for an address may have changed: a change of the table of
+/// buffers' copies, a window let go or a window made. While it stands, an ask answered before is answered the same
+/// (`LEONIDA_FAST_BIND`, `crate::draw`: a root view bound before stands).
+pub(crate) fn answers() -> u64 {
+    BUFFERS_CHANGED
+        .load(Ordering::SeqCst)
+        .wrapping_add(LOOSE_CHANGED.load(Ordering::SeqCst))
+        .wrapping_add(LOOSE_MADE.load(Ordering::SeqCst))
+}
+
 /// [`LOOSE`] to take a window out of. As [`buffers`]: the count goes up once
 /// the lock is held and before anything is looked at, so a thread that took
 /// an answer out of its memory and finds the count as it was has an answer
@@ -8183,6 +8197,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
         drop(map);
         elide::made(&shadow);
         return Some(shadow);
@@ -8199,6 +8214,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
         drop(map);
         elide::made(&shadow);
         return Some(shadow);
@@ -8245,6 +8261,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
     drop(map);
     elide::made(&shadow);
     Some(shadow)

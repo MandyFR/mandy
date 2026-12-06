@@ -2337,6 +2337,10 @@ pub(crate) struct HostList {
     resets: std::sync::atomic::AtomicU64,
     /// A number no other list has had, whatever its address (a list made where another was is another).
     serial: u64,
+    /// How often what the list's refreshes and declared writes stand on was emptied (`Deferred::title_written`,
+    /// after a step that writes title memory): while it and [`HostList::resets`] stand, a refresh the list asked
+    /// for is among its steps already ([`HostList::refresh_key`]).
+    refreshes: std::sync::atomic::AtomicU64,
     /// Leonida: the number of the copy of the picture without the interface the list recorded
     /// (`crate::fg::before_target_draw`), 0: none; taken when the list is submitted.
     hudless: std::sync::atomic::AtomicU64,
@@ -7439,6 +7443,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 resets: std::sync::atomic::AtomicU64::new(0),
                 serial: next_list_serial(),
+                refreshes: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 gbuffer: Mutex::new(None),
                 gate: std::sync::atomic::AtomicU64::new(0),
@@ -11463,6 +11468,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
+        self.refreshes.fetch_add(1, Ordering::Relaxed);
         self.changed_something();
     }
 
@@ -11986,6 +11992,13 @@ impl HostList {
         self.serial
     }
 
+    /// What the list's refreshes are at: its serial, its resets and how often what it refreshed was emptied since
+    /// (a step that writes title memory). While the key is the same, a refresh or a declared write the list
+    /// asked for is among its steps already (`LEONIDA_FAST_BIND`, `crate::draw`).
+    pub(crate) fn refresh_key(&self) -> (u64, u64, u64) {
+        (self.serial, self.resets.load(Ordering::Relaxed), self.refreshes.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {
         let mut deferred = self.deferred();
         if !deferred.kept_once.insert(resource.as_raw() as usize) {
@@ -12072,6 +12085,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
+        self.refreshes.fetch_add(1, Ordering::Relaxed);
         drop(deferred);
         self.changed_something();
     }

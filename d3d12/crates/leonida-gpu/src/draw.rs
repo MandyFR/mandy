@@ -1662,6 +1662,31 @@ pub(crate) struct State {
     /// The root arguments and the vertex and index buffers the host list
     /// has, so that equal ones are not recorded again (`crate::rootcache`).
     cache: crate::rootcache::Cache,
+    /// [`fast_bind`] as the last bind saw it: a change drops what the roots'
+    /// bookkeeping below holds ([`State::invalidate_roots`]).
+    fast_bind_was: bool,
+    /// Per bind point (graphics, compute): bit `slot` is set when the title
+    /// set root slot `slot` since the last bind that ran to the end
+    /// ([`fast_bind`]).
+    dirty_roots: [u64; 2],
+    /// Per bind point: what the roots' resolution stood on when the last
+    /// bind that ran to the end began ([`BindEpoch`]).
+    last_bind_epoch: [BindEpoch; 2],
+    /// Per bind point: the host pipeline of that bind.
+    last_bind_pso: [usize; 2],
+    /// Per bind point: the root UAVs that bind bound, with the copy each
+    /// showed, so that one left as it was still declares what its shader
+    /// writes ([`CachedUav`]).
+    cached_uavs: [Vec<CachedUav>; 2],
+    /// The pipelines [`HostList::bind_pipeline`] was told of in the host
+    /// list's recording `kept_psos_list` (serial, resets): the list keeps a
+    /// pipeline once, so another bind of it asks nothing under the list's
+    /// lock ([`fast_bind`]).
+    kept_psos_list: (u64, u64),
+    kept_psos: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Binds, root views bound, root views left as they were and
+    /// nanoseconds in bind, not yet added to [`BIND_STATS`].
+    bind_stats: [u64; 4],
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1797,6 +1822,7 @@ pub(crate) fn indirect_runs_line(frames: f64) {
 impl Drop for State {
     fn drop(&mut self) {
         crate::descriptor::release_dynamic_many(&self.dynamic);
+        self.flush_bind_stats();
     }
 }
 
@@ -1825,6 +1851,8 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        // (The one-view tables of root views were among the slots.)
+        self.invalidate_roots();
         self.tables_gone = true;
     }
 }
@@ -1971,6 +1999,56 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a bind leaves the root views the title has not set since the
+/// last bind of the same pipeline as that bind left them
+/// (`LEONIDA_FAST_BIND=1`; off by default). Without, every bind finds each
+/// root view's host copy again, asks its refresh and sets it: some 75,000
+/// times a frame on the title's recording threads, nearly all of them to
+/// what the bind before found. With it, a bind point keeps a bit per root
+/// slot the title set since its last bind that ran to the end, and what
+/// that bind stood on ([`BindEpoch`]): the host list's recording and its
+/// refreshes, the answers of the host copies' tables and the frame. While
+/// all of them and the pipeline stand, a root view whose bit is clear is
+/// left as it is: its copy, its refresh and its argument are those of the
+/// bind before (a root UAV still declares what its shader writes,
+/// [`CachedUav`]). A root signature or heaps set, a pass of ours on the
+/// list, a new host list and the list's tables given back mark every root
+/// again. Also: a pipeline is told to the list once per recording.
+/// After the dirty-root fast bind of another port of this build (its bind
+/// cost 49 ms a frame on the recording threads before). Not measured on
+/// this tree. The frame-rate line counts binds, root views bound and left
+/// as they were, and the time in bind (with the variable set, either way).
+pub(crate) fn fast_bind() -> bool {
+    crate::asked!("LEONIDA_FAST_BIND")
+}
+
+/// Whether binds are counted and timed for the frame-rate line
+/// ([`BIND_STATS`]): `LEONIDA_FAST_BIND` set, whatever its value (so both
+/// halves of an A/B have the line), and in diagnostics builds.
+fn bind_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") || std::env::var_os("LEONIDA_FAST_BIND").is_some())
+}
+
+/// Since the last frame-rate line ([`bind_stats_on`]): binds, root views
+/// bound, root views left as they were ([`fast_bind`]) and nanoseconds in
+/// bind, all threads.
+pub(crate) static BIND_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What the roots of a bind stood on ([`fast_bind`]): the host list's
+/// serial, resets and refreshes ([`HostList::refresh_key`]), the answers of
+/// the host copies' tables ([`crate::shadow::answers`]) and the frame.
+type BindEpoch = (u64, u64, u64, u64, u64);
+
+/// A root UAV a bind bound ([`State::cached_uavs`]): its root slot and
+/// parameter, and the copy, address and bytes it showed (none: a null
+/// view).
+struct CachedUav {
+    slot: u8,
+    param: u32,
+    shadow: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+}
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
 /// the spans and refreshes of their copies, the texture side.
@@ -3020,6 +3098,40 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Every root of both bind points is bound in full at their next binds
+    /// ([`fast_bind`]).
+    fn invalidate_roots(&mut self) {
+        self.invalidate_roots_bp(0);
+        self.invalidate_roots_bp(1);
+    }
+
+    /// Every root of bind point `bp` (0 graphics, 1 compute) is bound in full
+    /// at its next bind ([`fast_bind`]).
+    fn invalidate_roots_bp(&mut self, bp: usize) {
+        self.dirty_roots[bp] = !0;
+        self.last_bind_epoch[bp] = (0, 0, 0, 0, 0);
+        self.last_bind_pso[bp] = 0;
+        self.cached_uavs[bp].clear();
+    }
+
+    /// The title set root slot `slot` of a bind point ([`fast_bind`]).
+    #[inline]
+    fn mark_root_dirty(&mut self, compute: bool, slot: u32) {
+        if slot < 64 {
+            self.dirty_roots[usize::from(compute)] |= 1u64 << slot;
+        }
+    }
+
+    /// Adds what [`State::bind_stats`] holds to [`BIND_STATS`].
+    fn flush_bind_stats(&mut self) {
+        if self.bind_stats[0] == 0 {
+            return;
+        }
+        for (total, n) in BIND_STATS.iter().zip(std::mem::take(&mut self.bind_stats)) {
+            total.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
@@ -3125,6 +3237,7 @@ impl State {
             self.root_calls += 1;
         }
         set(self.roots(compute), slot, Root::Table(handle));
+        self.mark_root_dirty(compute, slot);
     }
 
     /// A root view at `address`, with the engine's `size` for it (`crate::rootsize`; 0: none).
@@ -3134,6 +3247,7 @@ impl State {
             self.root_calls += 1;
         }
         set(self.roots(compute), slot, Root::View(address, size));
+        self.mark_root_dirty(compute, slot);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -3153,6 +3267,7 @@ impl State {
             }
             c[offset as usize..end].copy_from_slice(values);
         }
+        self.mark_root_dirty(compute, slot);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -3349,6 +3464,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.cache.clear();
+        self.invalidate_roots();
+        self.kept_psos_list = (0, 0);
+        self.kept_psos.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3651,6 +3769,28 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if !bind_stats_on() {
+            return self.bind_all(list, p, compute);
+        }
+        let started = std::time::Instant::now();
+        let bound = self.bind_all(list, p, compute);
+        self.bind_stats[0] += 1;
+        self.bind_stats[3] += started.elapsed().as_nanos() as u64;
+        if self.bind_stats[0] >= 256 {
+            self.flush_bind_stats();
+        }
+        bound
+    }
+
+    /// [`State::bind`], not counted.
+    fn bind_all(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // One reading of the switch for the whole bind; a change since the
+        // last drops what the roots' bookkeeping holds.
+        let fast_bind = fast_bind();
+        if fast_bind != self.fast_bind_was {
+            self.fast_bind_was = fast_bind;
+            self.invalidate_roots();
+        }
         // What the dynamic slots made from here on show is this list's to keep
         // (`crate::descriptor::host::keep_by_list`).
         let _keeping = crate::descriptor::host::keeping(list);
@@ -3743,7 +3883,9 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
             self.cache.heaps_changed();
+            self.invalidate_roots();
         }
+        let bp = usize::from(compute);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -3757,6 +3899,7 @@ impl State {
             self.host_roots[usize::from(compute)] = root;
             // A root signature set drops the arguments of its side.
             self.cache.side_changed(compute);
+            self.invalidate_roots_bp(bp);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -3764,13 +3907,42 @@ impl State {
             (Some((amplified, _)), true) => amplified,
             _ => &p.pso,
         };
-        if self.host_pipeline != pso.as_raw() as usize {
+        let pso_raw = pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(pso) };
-            self.host_pipeline = pso.as_raw() as usize;
+            self.host_pipeline = pso_raw;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, pso, &p.root);
+            if fast_bind {
+                // Told to the list once per recording: it keeps a pipeline
+                // once ([`HostList::bind_pipeline`]), under its lock.
+                let id = (list.serial(), list.resets());
+                if self.kept_psos_list != id {
+                    self.kept_psos.clear();
+                    self.kept_psos_list = id;
+                }
+                if self.kept_psos.insert(pso_raw) {
+                    list.bind_pipeline(&p.name, pso, &p.root);
+                }
+            } else {
+                list.bind_pipeline(&p.name, pso, &p.root);
+            }
         }
+        // What the roots stand on, sampled before any is resolved: a change
+        // while they are (a copy made) leaves the next bind's roots dirty.
+        let epoch: BindEpoch = if fast_bind {
+            let (serial, resets, refreshes) = list.refresh_key();
+            (serial, resets, refreshes, crate::shadow::answers(), crate::frame::current())
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        if !fast_bind || self.last_bind_pso[bp] != pso_raw || self.last_bind_epoch[bp] != epoch {
+            self.dirty_roots[bp] = !0;
+            self.cached_uavs[bp].clear();
+        }
+        let dirty_mask = self.dirty_roots[bp];
+        // The roots to bind in full again at the next bind whatever it finds.
+        let mut keep_dirty: u64 = 0;
         let _written_cast_sources = self.begin_written_cast_sources(p, compute);
         for stage in &p.stages {
             let t = stage.translated();
@@ -3921,6 +4093,13 @@ impl State {
                         }
                         continue;
                     }
+                    // Not set by the title since a bind that stands: as that
+                    // bind left it ([`fast_bind`]).
+                    if fast_bind && slot < 64 && dirty_mask & (1u64 << slot) == 0 {
+                        self.bind_stats[2] += 1;
+                        continue;
+                    }
+                    self.bind_stats[1] += 1;
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -3944,6 +4123,10 @@ impl State {
                     // The engine's size bounds a shader resource view's refresh only.
                     let size = if srv { size } else { 0 };
                     let Some(mut gpu) = root_view(list, address, srv, size) else {
+                        // Nothing bound: looked at again next time.
+                        if slot < 64 {
+                            keep_dirty |= 1u64 << slot;
+                        }
                         continue;
                     };
                     if biased {
@@ -3973,6 +4156,22 @@ impl State {
                     }
                     continue;
                 }
+                // Not set by the title since a bind that stands: as that bind
+                // left it, its shader's writes declared again ([`fast_bind`]).
+                if fast_bind
+                    && slot < 64
+                    && dirty_mask & (1u64 << slot) == 0
+                    && let Some(cached) = self.cached_uavs[bp].iter().find(|c| c.slot == slot && c.param == param)
+                {
+                    if writes && let Some((s, a, len)) = &cached.shadow {
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::wide_write(*a, *len, self.pipeline);
+                        s.gpu_writes(list, *a, *len);
+                    }
+                    self.bind_stats[2] += 1;
+                    continue;
+                }
+                self.bind_stats[1] += 1;
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::View(address, _)) => Some(address),
                     _ => {
@@ -3980,10 +4179,24 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                let Some(bound_uav) = self.root_uav(list, address, param, compute, writes) else {
                     return false;
+                };
+                if fast_bind && slot < 64 {
+                    if let Some(kept) = self.cached_uavs[bp].iter_mut().find(|c| c.slot == slot && c.param == param) {
+                        kept.shadow = bound_uav;
+                    } else {
+                        self.cached_uavs[bp].push(CachedUav { slot, param, shadow: bound_uav });
+                    }
                 }
             }
+        }
+        if fast_bind {
+            // The epoch sampled at the start: a change while the roots were
+            // resolved leaves the next bind's roots dirty.
+            self.last_bind_epoch[bp] = epoch;
+            self.last_bind_pso[bp] = pso_raw;
+            self.dirty_roots[bp] = keep_dirty;
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -4001,6 +4214,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.cache.side_changed(true);
+        self.invalidate_roots_bp(1);
     }
 
     /// Sets a root view (`kind`: constant buffer, shader resource or
@@ -4044,8 +4258,11 @@ impl State {
     /// address not on 16 bytes), or as a root descriptor with
     /// `LEONIDA_ROOT_SRV_DIRECT=1` (the dispatch is dropped then if there
     /// is nothing to bind). With `writes`, what the shader stored is copied
-    /// back into title memory when the list has run. False if the draw
-    /// must be dropped.
+    /// back into title memory when the list has run. `None` if the draw
+    /// must be dropped; else the copy, address and bytes bound (none: a null
+    /// view), for a later bind that leaves the root as it is
+    /// ([`CachedUav`]).
+    ///
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer
     /// (`LEONIDA_ROOT_UAV_MB` sets a limit for all three).
@@ -4056,7 +4273,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
-    ) -> bool {
+    ) -> Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
@@ -4075,7 +4292,7 @@ impl State {
             }
             Some(s)
         };
-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| -> u64 {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
@@ -4083,20 +4300,21 @@ impl State {
                 crate::host::wide_write(a, len, self.pipeline);
                 s.gpu_writes(list, a, len);
             }
+            len
         };
         if !crate::pipeline::host::bounded_root_srvs() {
             let Some((a, s)) = address.and_then(|a| Some((a, find(a)?))) else {
                 once!("a root UAV with nothing to bind: the draw is dropped");
-                return false;
+                return None;
             };
-            ready(a, &s);
+            let len = ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
             // An open list; the address is in a live buffer.
             self.put_view(&list.list, compute, crate::rootcache::Kind::Uav, param, gpu);
-            return true;
+            return Some(Some((s, a, len)));
         }
         let heap = match self.heaps[0] {
             0 => None,
@@ -4104,7 +4322,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
-            return false;
+            return None;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
@@ -4113,7 +4331,7 @@ impl State {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = crate::host::table_slots(host, 1) else {
                     crate::drops::note(host.refusal(1));
-                    return false;
+                    return None;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
@@ -4136,13 +4354,14 @@ impl State {
                 (index, shadow)
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
+        let bound = shadow.map(|(a, s)| {
+            let len = ready(a, &s);
+            (s, a, len)
+        });
         let handle = host.gpu_handle(index);
         // An open list; the slot is in the bound view heap.
         self.put_table(&list.list, compute, param, handle);
-        true
+        Some(bound)
     }
 
     /// Binds a root SRV as a one-view table
@@ -5593,6 +5812,7 @@ impl State {
             let recorded = self.ambient(list, p, role);
             // Its passes set a compute root signature and pipeline of their own.
             self.cache.side_changed(true);
+            self.invalidate_roots_bp(1);
             if recorded {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
@@ -7881,6 +8101,7 @@ impl State {
                 SAID.call_once(|| tracing::info!(?role, "a stand-in's program is dispatched indirectly: the pass follows it there"));
                 let recorded = self.ambient(list, p, role);
                 self.cache.side_changed(true);
+                self.invalidate_roots_bp(1);
                 if recorded {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
@@ -8351,6 +8572,31 @@ mod cache_tests {
         s.cache.on_for_test();
         assert!(s.cache.constants(false, 0, &[1, 2]));
         assert_eq!(s.host_roots, [0; 2]);
+    }
+
+    /// `LEONIDA_FAST_BIND`: the title's root sets mark their slot on their
+    /// bind point only; our passes on the compute side and a list's tables
+    /// given back mark every root again.
+    #[test]
+    fn fast_bind_marks_the_roots_the_title_sets_and_drops_them_with_the_list() {
+        let mut s = State::default();
+        s.dirty_roots = [0; 2];
+        s.last_bind_pso = [5, 6];
+        s.last_bind_epoch = [(1, 2, 3, 4, 5); 2];
+        s.set_view(false, 3, 0x1000, 0);
+        s.set_table(true, 1, 0x2000);
+        s.set_constants(true, 70, &[1], 0);
+        assert_eq!(s.dirty_roots, [1 << 3, 1 << 1]);
+        s.cached_uavs[1].push(CachedUav { slot: 2, param: 0, shadow: None });
+        s.clamped();
+        assert_eq!((s.dirty_roots[0], s.dirty_roots[1]), (1 << 3, !0));
+        assert_eq!((s.last_bind_pso, s.last_bind_epoch[0]), ([5, 0], (1, 2, 3, 4, 5)));
+        assert!(s.cached_uavs[1].is_empty());
+        s.dirty_roots = [0; 2];
+        s.dynamic.clear();
+        s.tables_done();
+        assert_eq!(s.dirty_roots, [!0; 2]);
+        assert_eq!(s.last_bind_pso, [0; 2]);
     }
 }
 
