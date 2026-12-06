@@ -558,9 +558,14 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
-    /// Held from taking the due markers (under `lanes`) to having played them: two threads never play
-    /// markers out of their queue order, so a fence set by the host never goes back to an older value.
-    playing: Mutex<()>,
+    /// Due markers are played by turns: a batch takes its number under `lanes` ([`Scheduler::play_due`])
+    /// and is played once every batch numbered before it has been, `lanes` let go meanwhile. Two threads
+    /// never play markers out of their queue order, so a fence set by the host never goes back to an older
+    /// value, and no worker waits on `lanes` for another thread's markers.
+    turns: AtomicU64,
+    /// The number of the batch whose turn it is, and its change.
+    playing: Mutex<u64>,
+    turn: Condvar,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -737,7 +742,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
-                playing: Mutex::new(()),
+                turns: AtomicU64::new(0),
+                playing: Mutex::new(0),
+                turn: Condvar::new(),
             })
         })
         .as_ref()?;
@@ -781,11 +788,17 @@ impl Scheduler {
         if due.is_empty() {
             return lanes;
         }
-        // Lock order: `lanes`, then `playing` (taken before `lanes` is let go, so the order of `take_due` holds).
-        let playing = self.playing.lock().unwrap_or_else(|e| e.into_inner());
+        // Numbered under `lanes`, so the numbers follow the order of `take_due`.
+        let mine = self.turns.fetch_add(1, Ordering::Relaxed);
         drop(lanes);
+        let mut playing = self.playing.lock().unwrap_or_else(|e| e.into_inner());
+        while *playing != mine {
+            playing = self.turn.wait(playing).unwrap_or_else(|e| e.into_inner());
+        }
         due.into_iter().for_each(Marker::play);
+        *playing += 1;
         drop(playing);
+        self.turn.notify_all();
         self.finished.notify_all();
         self.lock()
     }
