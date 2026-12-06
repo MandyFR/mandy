@@ -898,14 +898,58 @@ fn calls_line(calls: &[u64], frames: f64) -> String {
         .join(", ")
 }
 
-/// With the frame line: the announcements heard per frame.
+/// The fed bytes per event as "name MB (ranges)", per frame, the largest first.
+fn events_line(ranges: &[u64], bytes: &[u64], frames: f64) -> String {
+    let f = frames.max(1.0);
+    let mut by: Vec<(u64, u64, &str)> =
+        ranges.iter().zip(bytes).zip(EVENTS).filter(|((r, _), _)| **r != 0).map(|((r, b), name)| (*b, *r, name)).collect();
+    by.sort_by(|a, b| b.0.cmp(&a.0));
+    by.iter().map(|(b, r, name)| format!("{name} {:.2} MB ({:.0})", *b as f64 / 1e6 / f, *r as f64 / f)).collect::<Vec<_>>().join(", ")
+}
+
+/// With the frame line: the announcements heard per frame, and what the feed did with them.
 pub(crate) fn line(frames: f64) {
     let calls: Vec<u64> = CALLS.iter().map(|c| c.swap(0, Relaxed)).collect();
-    if calls.iter().all(|&n| n == 0) {
+    if calls.iter().any(|&n| n != 0) {
+        let all = if all_hooked() { "all hooks in" } else { "not all hooks in" };
+        tracing::info!("graphics heap announcements ({HEAP_FEED_ENV}, {all}), calls per frame: {}", calls_line(&calls, frames));
+    }
+    if !feeding() {
         return;
     }
-    let all = if all_hooked() { "all hooks in" } else { "not all hooks in" };
-    tracing::info!("graphics heap announcements ({HEAP_FEED_ENV}, {all}), calls per frame: {}", calls_line(&calls, frames));
+    let f = frames.max(1.0);
+    let ranges: Vec<u64> = FED_RANGES.iter().map(|c| c.swap(0, Relaxed)).collect();
+    let bytes: Vec<u64> = FED_BYTES.iter().map(|c| c.swap(0, Relaxed)).collect();
+    let st = STATS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / f);
+    let flips = FLIPS.swap(0, Relaxed);
+    #[allow(unused_mut)]
+    let mut check = String::new();
+    #[cfg(feature = "diagnostics")]
+    if check::asked() {
+        let c = check::CHECKED.each_ref().map(|c| c.swap(0, Relaxed));
+        check = format!(
+            "; check (LEONIDA_HEAP_FEED_CHECK): {} compares, {:.0} MB, {} bytes in {} pages of 4 KiB not announced (expected 0), {:.2} ms per frame",
+            c[0],
+            c[1] as f64 / 1e6,
+            c[2],
+            c[3],
+            c[4] as f64 / 1000.0 / f
+        );
+    }
+    tracing::info!(
+        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges, {:.2} MB fed [{}]; {:.1} ranges cut by the card's own ({:.3} MB left out),          {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.1} sends of {:.0} copies; {:.2} ms taking ranges          (title threads), {:.2} ms sending (submitting thread); {flips} flips{check}",
+        ranges.iter().sum::<u64>() as f64 / f,
+        bytes.iter().sum::<u64>() as f64 / 1e6 / f,
+        events_line(&ranges, &bytes, frames),
+        st[CARD_PIECES],
+        st[CARD_BYTES] / 1e6,
+        st[OUTSIDE],
+        st[OWN],
+        st[SENDS],
+        st[COPIES],
+        st[WRITTEN_US] / 1000.0,
+        st[SEND_US] / 1000.0,
+    );
 }
 
 #[cfg(test)]
@@ -970,6 +1014,15 @@ mod tests {
         written(0x34e1_0000, 0x100, 0);
         assert!(!feeding());
         assert!(place_for(0x34e1_0000, 0x100, false).is_none());
+    }
+
+    #[test]
+    fn the_events_are_said_the_largest_first() {
+        let mut ranges = [0u64; EVENTS.len()];
+        let mut bytes = [0u64; EVENTS.len()];
+        (ranges[0], bytes[0]) = (20, 2_000_000);
+        (ranges[5], bytes[5]) = (4, 8_000_000);
+        assert_eq!(events_line(&ranges, &bytes, 2.0), "materials 4.00 MB (2), write-backs 1.00 MB (10)");
     }
 
     #[test]
