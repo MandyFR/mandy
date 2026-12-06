@@ -111,7 +111,7 @@ const ITEMS: &[Item] = &[
     // The lowest scale of the title's own dynamic resolution (-Lowest; the loader's hooks.rs): it picks the scale
     // above it by itself. The render scale above wins over it when both are set.
     Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Lowest scale (dynamic res.)", help: "The game picks its scale above this one", values: &[("", "Game"), ("0.75", "0.75 (1080 of 1440)"), ("0.6667", "0.667"), ("0.5", "0.5")], live: false, page: Page::Picture, group: "Upscaling" },
-    Item { var: "LEONIDA_OWN_UPSCALER", label: "Own upscaler", help: "", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
+    Item { var: "LEONIDA_OWN_UPSCALER", label: "Built-in game upscaler", help: "The game built-in upscaler instead of FSR on Series S; DLSS is not used", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "The transformer model DLSS uses", values: &[("", "Default (K)"), ("K", "K transformer"), ("J", "J transformer"), ("M", "M transformer"), ("L", "L transformer")], live: false, page: Page::Picture, group: "DLSS" },
     Item { var: "LEONIDA_DLSS_SHARPNESS", label: "DLSS sharpness", help: "0 is DLSS's own look", values: &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], live: true, page: Page::Picture, group: "DLSS" },
     Item { var: CONSOLE, label: "Console", help: "The game sizes its picture and memory by it", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
@@ -146,14 +146,19 @@ const ITEMS: &[Item] = &[
     // switches while it runs either way.
     Item { var: "LEONIDA_FULLSCREEN", label: "Fullscreen (no border)", help: "Alt+Enter switches while the game runs", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
     // Leonida: HDR10 output (`super::hdr`), only on a display Windows shows in HDR; else SDR as before.
+    // Its help line says whether HDR is shown now, or why not (`hdr_help`).
     Item { var: "LEONIDA_HDR", label: "HDR10", help: "Needs Windows HDR on; applies at the next start", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
+    // Leonida: the scene's exposure and shadow lift (`crate::compose`'s `Look`), the interface left as it is; live.
+    // After TrustNo1/Darner's EXPOSURE and GRAY SHADOW LIFT rows (GPL-3.0-or-later).
+    Item { var: "LEONIDA_EXPOSURE", label: "Exposure (EV)", help: "Brighter or darker picture, in SDR and HDR; the interface stays as it is", values: &[("-1", "-1"), ("-0.5", "-0.5"), ("", "Off"), ("0.5", "+0.5"), ("1", "+1")], live: true, page: Page::Display, group: "Brightness" },
+    Item { var: "LEONIDA_SHADOW_LIFT", label: "Shadow lift", help: "Lifts dark areas, SDR only; highlights and the interface stay", values: &[("", "Off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3")], live: true, page: Page::Display, group: "Brightness" },
     // The title's own pace is 60 with the loader's frame-rate patch (`leonida-loader`'s `vipatch.rs`), which is always on.
     Item { var: "LEONIDA_FPS_CAP", label: "Frame rate cap", help: "The game's own pace is 60", values: &[("", "Game"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "None")], live: true, page: Page::Display, group: "Frame rate" },
     Item { var: "LEONIDA_FPS_LINE", label: "Fps at the top (F3 pill)", help: "A small frame-rate pill in the top left corner", values: &[("1", "On"), ("0", "Off")], live: true, page: Page::StatsPanel, group: "On screen" },
     Item { var: "LEONIDA_PANEL", label: "Stats panel (F3)", help: "Every number of the run, for screenshots and support", values: UNSET_ON, live: true, page: Page::StatsPanel, group: "On screen" },
     // `LEONIDA_PANEL_STYLE=classic`: the old dot letters for the panel, the frame-rate line and this menu (`super::hud`).
     Item { var: "LEONIDA_PANEL_STYLE", label: "Look", help: "Classic: the old dot letters, this menu too", values: &[("", "Launcher"), ("classic", "Classic")], live: false, page: Page::StatsPanel, group: "Look" },
-    Item { var: "LEONIDA_D3D12_DRED", label: "Crash breadcrumbs", help: "Says where the card stopped when it hangs", values: &[("light", "Light"), ("", "Off")], live: false, page: Page::Tools, group: "When it crashes" },
+    Item { var: "LEONIDA_D3D12_DRED", label: "Crash breadcrumbs", help: "Says where the card stopped when it hangs", values: &[("light", "On"), ("", "Off")], live: false, page: Page::Tools, group: "When it crashes" },
     Item { var: "LEONIDA_NAN_SCRUB", label: "NaN scrub (shaders rebuild)", help: "", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
     Item { var: "LEONIDA_FETCH_CHECK", label: "Fetch check", help: "", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
     Item { var: "LEONIDA_RELAY", label: "Relay (speed, triangles)", help: "", values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },
@@ -535,6 +540,10 @@ impl Menu {
     /// Whether line `row` is left out: a row of the console not picked ([`OUTPUT_ASPECT`] on Series S, as Darner's
     /// F1 hides its ASPECT RATIO there). The loader refuses that value on Series S anyway.
     fn hidden(&self, row: usize) -> bool {
+        // Leonida: the Brightness rows are shown unless `LEONIDA_MENU_BRIGHTNESS=0` ([`brightness_rows`]).
+        if !brightness_rows() && ITEMS.get(row).is_some_and(|i| BRIGHTNESS.contains(&i.var)) {
+            return true;
+        }
         let series_s = ITEMS.iter().position(|i| i.var == CONSOLE).is_some_and(|c| self.values[c] == "series-s");
         series_s && ITEMS.get(row).is_some_and(|i| i.var == OUTPUT_ASPECT)
     }
@@ -727,6 +736,12 @@ impl Menu {
         if var == "LEONIDA_PANEL" {
             super::hud::show_panel(!value.is_empty());
         }
+        if var == "LEONIDA_EXPOSURE" {
+            crate::compose::set_exposure(value);
+        }
+        if var == "LEONIDA_SHADOW_LIFT" {
+            crate::compose::set_shadow_lift(value);
+        }
     }
 
     /// Leonida: the settings that change while running are shown as they are
@@ -786,7 +801,9 @@ impl Menu {
         }
     }
 
-    /// Starts play.ps1 again in a new console, a few seconds on, and ends this run.
+    /// Starts play.ps1 again, a few seconds on, and ends this run: in a new console when this run
+    /// shows one (started from a terminal), else in a console without a window, as the launcher
+    /// started this one (a new console there opened a black window beside the game).
     fn restart(&mut self) {
         use std::os::windows::process::CommandExt;
         let Some(play) = std::env::var_os("LEONIDA_MENU_PLAY") else {
@@ -795,8 +812,10 @@ impl Menu {
         };
         let args = get("LEONIDA_MENU_ARGS");
         const CREATE_NEW_CONSOLE: u32 = 0x10;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let flags = if console_shown() { CREATE_NEW_CONSOLE } else { CREATE_NO_WINDOW };
         let mut restart = restart_process(&play, &args);
-        match restart.creation_flags(CREATE_NEW_CONSOLE).spawn() {
+        match restart.creation_flags(flags).spawn() {
             Ok(_) => {
                 tracing::info!(?restart, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, and with Streamline
@@ -915,6 +934,11 @@ impl Menu {
         if !open && line.is_none() {
             return;
         }
+        // (The classic box is copied in the buffer's own format: not onto our overlays' layer, `super::ui_layer`.)
+        // SAFETY: a live resource.
+        if unsafe { back.GetDesc() }.Format != format {
+            return;
+        }
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
@@ -984,7 +1008,11 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
     let chosen = index_of(item, value);
     Setting {
         label: if label_translated(item) { tr(item.label) } else { item.label }.to_owned(),
-        help: tr(item.help).to_owned(),
+        help: if item.var == "LEONIDA_HDR" && super::hdr::state_shown() {
+            hdr_help(super::hdr::status())
+        } else {
+            tr(item.help).to_owned()
+        },
         values: item.values.iter().map(|(_, name)| tr(name).to_owned()).collect(),
         chosen,
         shown: chosen.map_or_else(
@@ -993,6 +1021,48 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
         ),
         mark: if live(item) { Mark::Live } else { Mark::Restart },
         changed: value != started,
+    }
+}
+
+/// Leonida: the rows of the Brightness group (`crate::compose`'s exposure and shadow lift).
+const BRIGHTNESS: [&str; 2] = ["LEONIDA_EXPOSURE", "LEONIDA_SHADOW_LIFT"];
+
+/// Leonida: whether F1 shows the Brightness rows (`LEONIDA_MENU_BRIGHTNESS`, on unless `0`: on the beta a new feature
+/// is shown by default; their values start neutral, so the picture changes only when a player moves them). Hidden, the
+/// values from the switches or the settings file still apply. Read once.
+fn brightness_rows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| shown_unless_zero(std::env::var("LEONIDA_MENU_BRIGHTNESS").ok().as_deref()))
+}
+
+/// A switch that is on unless set to `0`.
+fn shown_unless_zero(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Leonida: the HDR10 row's help line: whether HDR is shown now, or why not (`super::hdr::status`), in this run's
+/// language. After TrustNo1/Darner's `about_hdr` (GPL-3.0-or-later).
+fn hdr_help(status: super::hdr::Status) -> String {
+    match super::hdr::status_line(status) {
+        (line, Some(n)) => trf(line, &[("n", &n.to_string())]),
+        (line, None) => tr(line).to_owned(),
+    }
+}
+
+/// Whether this process has a console window on screen (none under the launcher, which starts
+/// the play script with CREATE_NO_WINDOW; hidden when leonida.exe hid the one made for it).
+fn console_shown() -> bool {
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(window: isize) -> i32;
+    }
+    // SAFETY: plain queries; a null window is not asked about.
+    unsafe {
+        let window = GetConsoleWindow();
+        window != 0 && IsWindowVisible(window) != 0
     }
 }
 
@@ -1103,6 +1173,20 @@ mod tests {
         }
         texts.extend(BUTTONS.iter().map(|(t, _)| *t));
         texts.extend(["Keys and buttons", "Default", "1 change waiting", "{n} changes waiting"]);
+        // The HDR10 row's help line in each state (`hdr_help`).
+        use super::super::hdr::{Status, status_line};
+        for status in [
+            Status::SwitchOff,
+            Status::On(1000),
+            Status::Waiting(1000),
+            Status::Refused,
+            Status::OnSinceStart,
+            Status::WindowsOff,
+            Status::Unable,
+            Status::Unknown,
+        ] {
+            texts.push(status_line(status).0);
+        }
         texts.extend([
             "No settings file: start the game with play.ps1",
             "Saved. Applies at the next start",
@@ -1184,6 +1268,33 @@ mod tests {
         // Back on Series X, it is there again.
         menu.values[console] = "series-x".into();
         assert!(menu.page_items(Page::Picture).contains(&aspect));
+    }
+
+    /// Leonida: the exposure and the shadow lift change the picture at once, off (unset) is one of their values, and
+    /// the HDR10 row's help says the state in this run's language.
+    #[test]
+    fn exposure_and_shadow_lift_are_live_rows_of_the_display_page() {
+        for var in ["LEONIDA_EXPOSURE", "LEONIDA_SHADOW_LIFT"] {
+            let item = ITEMS.iter().find(|i| i.var == var).unwrap();
+            assert!(item.live, "{var}");
+            assert_eq!((item.page, item.group), (Page::Display, "Brightness"), "{var}");
+            assert_eq!(item.values[index_of(item, "").expect("off is a value")].1, "Off", "{var}");
+            let card = setting_card(item, "", "");
+            assert_eq!((card.mark, card.shown.as_str()), (Mark::Live, tr("Off")), "{var}");
+        }
+        use super::super::hdr::Status;
+        assert_eq!(hdr_help(Status::On(1000)), trf("HDR on: peak {n} nits", &[("n", "1000")]));
+        assert!(!hdr_help(Status::Waiting(600)).contains("{n}"));
+        assert_eq!(hdr_help(Status::WindowsOff), tr("Not active: Windows HDR is off for this display"));
+        // Shown by default (the beta's rule); `0` alone hides them.
+        for (value, shown) in [(None, true), (Some(""), true), (Some("1"), true), (Some(" 0 "), false), (Some("0"), false)] {
+            assert_eq!(shown_unless_zero(value), shown, "{value:?}");
+        }
+        if std::env::var_os("LEONIDA_MENU_BRIGHTNESS").is_none() {
+            let menu = Menu::with_values(ITEMS.iter().map(|_| String::new()).collect());
+            let shown = menu.page_items(Page::Display);
+            assert!(BRIGHTNESS.iter().all(|v| shown.iter().any(|&i| ITEMS[i].var == *v)), "shown by default");
+        }
     }
 
     #[test]

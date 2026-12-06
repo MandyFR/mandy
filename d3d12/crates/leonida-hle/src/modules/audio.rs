@@ -103,10 +103,12 @@ impl Heap {
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
-    let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    let apu = lock(&HEAP).take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    // Allocated and zeroed with the lock let go (the APU range is taken already): a load's blocks of 32 MB
+    // and more do not hold the decoder and the mixer, which look addresses up in the same heap.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let mut heap = lock(&HEAP);
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
@@ -384,6 +386,7 @@ impl Context {
         unsafe { self.0.add(word).read_volatile() }
     }
 
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
         // SAFETY: as above.
         unsafe { self.0.add(word).write_volatile(value) }
@@ -393,9 +396,15 @@ impl Context {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// Changes only the field's bits, by one atomic read-modify-write: the title writes the same words
+    /// (an input made valid, a buffer's size) without our lock, and a plain read then write could undo it.
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        let field = (value << shift) & mask;
+        // SAFETY: inside the context array, whose words are 4-byte aligned like the hardware's.
+        let at = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        let _ = at.fetch_update(SeqCst, SeqCst, |w| Some((w & !mask) | field));
     }
 
     fn channels(self) -> usize {
@@ -1304,6 +1313,18 @@ mod tests {
     /// A loop over the first two frames, which ends after the second
     /// frame's second subframe and starts two subframes into the first.
     /// Each end of the loop is cut in its own frame.
+    #[test]
+    fn a_field_set_leaves_the_other_bits_of_its_word() {
+        let mut words = [0u32; 2];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 1 << 21 | 0xFFF);
+        context.set_field(0, 27, 5, 9);
+        assert_eq!(context.get(0), 1 << 21 | 0xFFF | 9 << 27);
+        context.set_field(0, 27, 5, 0);
+        context.set_field(0, 0, 12, 0x1234);
+        assert_eq!(context.get(0), 1 << 21 | 0x234);
+    }
+
     #[test]
     fn a_loop_skips_subframes_of_its_first_frame() {
         let _serial = lock(&CONTEXT_TESTS);

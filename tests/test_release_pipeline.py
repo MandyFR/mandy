@@ -15,6 +15,7 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "release.yml")
 CHECKER = os.path.join(REPO, "packaging", "windows", "check_release_assets.py")
+VERSION_INFO = os.path.join(REPO, "packaging", "windows", "version_info.py")
 ASSETS = ("Mandy-Setup-${TAG}.exe",)   # the one asset: no runtime is released, the launcher builds it on the PC
 SDK_LIBRARIES = ("nvngx", "nvsdk_ngx", "sl.interposer", "amd_fidelityfx", "ffx_", "d3d12core")
 
@@ -97,6 +98,18 @@ class Workflow(unittest.TestCase):
             self.assertIn(f"--add-data \"{path};", self.text, path)
             self.assertTrue(os.path.exists(os.path.join(REPO, *path.split("/"))), path)
 
+    def test_the_bootloader_is_compiled_from_source(self):
+        # Not the wheel's prebuilt bootloader, the same bytes in every PyInstaller program (antivirus ML verdicts).
+        step = self.text[self.text.index("- name: Build tool"):self.text.index("- name: Icon")]
+        self.assertIn('PYINSTALLER_COMPILE_BOOTLOADER: "1"', step)
+        self.assertIn('pip install --no-binary pyinstaller "pyinstaller==${PYINSTALLER_VERSION}"', step)
+
+    def test_the_launcher_carries_a_version_resource(self):
+        freeze = self.text[self.text.index("- name: Freeze the launcher"):self.text.index("- name: Installer")]
+        self.assertIn('version_info.py "$TAG" Mandy.exe', freeze)
+        self.assertIn("--version-file build/mandy_version.txt", freeze)
+        self.assertTrue(os.path.isfile(VERSION_INFO))
+
     def test_actions_are_pinned_by_commit(self):
         for use in re.findall(r"uses:\s*(\S+)", self.text):
             self.assertRegex(use, r"@[0-9a-f]{40}$", use)
@@ -129,6 +142,65 @@ class Installer(unittest.TestCase):
     def test_no_inno_setup_any_more(self):
         self.assertFalse(os.path.exists(os.path.join(REPO, "packaging", "windows", "mandy.iss")))
         self.assertNotIn("iscc", self.text.lower())
+
+
+class VersionInfo(unittest.TestCase):
+    """packaging/windows/version_info.py: the text PyInstaller's --version-file reads, checked without PyInstaller."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("version_info", VERSION_INFO)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    @staticmethod
+    def strings(text):
+        """Evaluates the file with stand-ins for PyInstaller's classes; returns (filevers, prodvers, strings)."""
+        names = ("VSVersionInfo", "FixedFileInfo", "StringFileInfo", "StringTable", "StringStruct", "VarFileInfo",
+                 "VarStruct")
+        scope = {name: (lambda name: lambda *a, **k: (name, a, k))(name) for name in names}
+        name, _, info = eval(text, {"__builtins__": {}}, scope)
+        assert name == "VSVersionInfo", name
+        fixed = info["ffi"][2]
+        string_file_info = info["kids"][0]          # ("StringFileInfo", ([table],), {})
+        table = string_file_info[1][0][0]           # ("StringTable", ("040904B0", [structs]), {})
+        pairs = dict(struct[1] for struct in table[1][1])
+        return fixed["filevers"], fixed["prodvers"], pairs
+
+    def test_numbers_come_from_the_tag(self):
+        numbers = self.module.version_numbers
+        self.assertEqual(numbers("v1.0.2"), (1, 0, 2, 0))
+        self.assertEqual(numbers("v1.2.3.4-beta5"), (1, 2, 3, 4))
+        self.assertEqual(numbers("v2"), (2, 0, 0, 0))
+        self.assertEqual(numbers("v70000.1"), (65535, 1, 0, 0))
+        self.assertEqual(numbers("nightly"), (0, 0, 0, 0))
+
+    def test_the_file_names_mandy_its_version_and_the_file(self):
+        filevers, prodvers, s = self.strings(self.module.version_file("v1.0.2", "Mandy.exe", "Mandy, the launcher"))
+        self.assertEqual(filevers, (1, 0, 2, 0))
+        self.assertEqual(prodvers, (1, 0, 2, 0))
+        self.assertEqual(s["ProductName"], "Mandy")
+        self.assertEqual(s["ProductVersion"], "v1.0.2")
+        self.assertEqual(s["FileVersion"], "1.0.2.0")
+        self.assertEqual(s["OriginalFilename"], "Mandy.exe")
+        self.assertEqual(s["InternalName"], "Mandy")
+        self.assertEqual(s["FileDescription"], "Mandy, the launcher")
+        self.assertTrue(s["CompanyName"])
+        self.assertIn("GPL", s["LegalCopyright"])
+
+    def test_quotes_in_a_description_do_not_break_it(self):
+        description = "it's \"quoted\" \\ here"
+        self.assertEqual(self.strings(self.module.version_file("v1", "a.exe", description))[2]["FileDescription"],
+                         description)
+
+    def test_main_writes_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = os.path.join(folder, "v.txt")
+            self.assertEqual(self.module.main(["v1.0.2", "Mandy.exe", "Mandy, the launcher", out]), 0)
+            with open(out, "rb") as f:
+                data = f.read()
+        self.assertNotIn(b"\r\n", data)
+        self.assertEqual(self.strings(data.decode("utf-8"))[0], (1, 0, 2, 0))
+        self.assertEqual(self.module.main(["v1"]), 2)
 
 
 class AssetCheck(unittest.TestCase):

@@ -36,6 +36,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 
 use windows_sys::Win32::System::Memory::{
     MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc,
@@ -148,8 +149,15 @@ impl Range {
                 self.hold(up(got.saturating_add(size)).unwrap_or(usize::MAX), to);
                 return Ok(got);
             }
+            // The request's own error (`ERROR_COMMITMENT_LIMIT`, say), which the caller tells the
+            // title: the reservations made again below can fail too (another thread took part of
+            // the place meanwhile) and leave theirs in its stead.
+            // SAFETY: plain thread state.
+            let error = unsafe { GetLastError() };
             let free = free_at(start, stop);
             self.hold(from, to);
+            // SAFETY: plain thread state.
+            unsafe { SetLastError(error) };
             // A place still free refused the request itself; one taken by another thread is
             // looked for again.
             if free || matches!(at, Where::At(_)) {

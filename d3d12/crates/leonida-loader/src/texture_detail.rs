@@ -1,12 +1,10 @@
-//! Leonida: the texture detail, after CNF-Larp (`apps/larp/src/hooks.rs` `stream_band`,
-//! `crates/larp-game/src/settings.rs` `texture_detail`, `crates/larp-gpu/src/cardmem.rs` `texture_drop`; GPL-3.0-or-later,
-//! ported with Moon's leave).
+//! Leonida: the texture detail.
 //!
 //! The title asks for a streamed texture's mip levels by band, one level a band, 3 the finest, from the texture's
 //! distance against thresholds that lie a factor of four apart (two in distance). Taking `k` bands off the title's
 //! answer asks every streamed texture for `k` levels coarser at every distance; each level is about three quarters
 //! of the nearest textures' memory. The title drops the levels through its own jobs. The budget is not touched:
-//! CNF measured that lowering it made the title retry refused loads tens of thousands of times a frame.
+//! Another port measured that lowering it made the title retry refused loads tens of thousands of times a frame.
 //!
 //! Off by default: [`TEXTURE_DETAIL_ENV`] is `0` (or unset) and then nothing is placed. `1` or `2` replaces the title's
 //! `tex_stream_band_from_thresholds` (1.0.2.1 only, its first bytes checked before the write, the journal says

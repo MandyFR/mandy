@@ -60,17 +60,20 @@ fn book() -> Option<&'static Mutex<Book>> {
         std::fs::create_dir_all(&dir).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
+        // Where each file's last whole entry ends; `None` when the file could not be read (held by another
+        // program, a read error): it is then not cut, where an end of 0 cut the whole book away.
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| {
+            walk_shaders_read(&dir, |_, hash, _, _| {
                 let _ = shaders.insert(hash);
             }),
-            walk_pipelines(&dir, |_, bytes| {
+            walk_pipelines_read(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
+            if let Some(end) = end
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
                 && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
             {
                 let _ = f.set_len(end);
@@ -258,23 +261,35 @@ fn flush() {
 
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
-fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
-    let len = file.metadata().map_or(0, |m| m.len());
+fn walk_shaders(dir: &Path, f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
+    walk_shaders_read(dir, f).unwrap_or(0)
+}
+
+/// [`walk_shaders`]; `None` when the file could not be opened or read to its
+/// end (an error other than a cut last entry).
+fn walk_shaders_read(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> Option<u64> {
+    let file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+    let len = file.metadata().ok()?.len();
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
     let mut head = [0u8; 37];
-    while file.read_exact(&mut head).is_ok() {
+    loop {
+        match file.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => return None,
+        }
         let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]);
-        if at + 37 + u64::from(size) > len || file.seek_relative(i64::from(size)).is_err() {
+        if at + 37 + u64::from(size) > len {
             break;
         }
+        file.seek_relative(i64::from(size)).ok()?;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..33]);
         f(head[0], hash, at + 37, size);
         at += 37 + u64::from(size);
     }
-    at
+    Some(at)
 }
 
 /// The stage named by its number in the files.
@@ -309,8 +324,13 @@ pub(super) fn read_container(dir: &Path, place: u64, size: u32) -> Option<Vec<u8
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> u64 {
+    walk_pipelines_read(dir, f).unwrap_or(0)
+}
+
+/// [`walk_pipelines`]; `None` when the file could not be read.
+fn walk_pipelines_read(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> Option<u64> {
+    let bytes = std::fs::read(dir.join(PIPELINES)).ok()?;
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -318,7 +338,7 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
         f(n, entry);
         (at, n) = (at + 4 + size, n + 1);
     }
-    at as u64
+    Some(at as u64)
 }
 
 /// How many pipelines are known in `dir`.
@@ -817,6 +837,31 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The book is cut only at the end of what was read: a file that cannot
+    /// be read gives no end (it cut the whole book to 0), a cut last entry
+    /// gives the end of the last whole one.
+    #[test]
+    fn the_walks_tell_a_file_not_read_from_an_end() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(walk_shaders_read(dir.path(), |_, _, _, _| {}), None);
+        assert_eq!(walk_pipelines_read(dir.path(), |_, _| {}), None);
+        let mut shaders = vec![1u8];
+        shaders.extend([9u8; 32]);
+        shaders.extend(3u32.to_le_bytes());
+        shaders.extend([5u8; 3]);
+        shaders.extend([2u8; 20]);
+        std::fs::write(dir.path().join(SHADERS), &shaders).unwrap();
+        let mut pipelines = 2u32.to_le_bytes().to_vec();
+        pipelines.extend([7u8; 2]);
+        pipelines.extend(9u32.to_le_bytes());
+        std::fs::write(dir.path().join(PIPELINES), &pipelines).unwrap();
+        let mut seen = 0;
+        assert_eq!(walk_shaders_read(dir.path(), |_, _, _, _| seen += 1), Some(40));
+        assert_eq!(seen, 1);
+        assert_eq!(walk_pipelines_read(dir.path(), |_, _| {}), Some(6));
+        assert_eq!(walk_shaders(dir.path(), |_, _, _, _| {}), 40);
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

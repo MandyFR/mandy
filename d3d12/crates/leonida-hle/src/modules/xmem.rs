@@ -73,6 +73,14 @@ const GRAPHICS: u64 = 3;
 const GPU_ACCESS: u32 = 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
 const GPU_WRITES: u32 = 0x2000 | 0x1_0000;
 
+/// Tells `leonida-gpu` of title memory asked for with the GPU reading and writing it, not coherent
+/// with the CPU's cache (the memory class `noncoherent_rw`; `LEONIDA_NONCOHERENT_NO_BACK`).
+fn note_noncoherent(flags: u64, protect: u32, at: usize, size: usize) {
+    if super::memclass::classify(flags, protect) == super::memclass::Class::NonCoherentRw {
+        leonida_gpu::title_memory_noncoherent(at, size);
+    }
+}
+
 /// Whether the console's protection `protect` has the GPU reach the memory without writing it.
 fn gpu_read_only(protect: u32) -> bool {
     protect & GPU_ACCESS != 0 && protect & GPU_WRITES == 0
@@ -276,6 +284,7 @@ pub extern "system" fn XMemVirtualAlloc(
         if gpu_read_only(protect) {
             leonida_gpu::title_memory_gpu_read_only(base as usize, size);
         }
+        note_noncoherent(flags, protect, base as usize, size);
         return base;
     }
     let (lowest, highest) = address_range(flags);
@@ -314,12 +323,15 @@ pub extern "system" fn XMemVirtualAlloc(
             if !base.is_null() && gpu_read_only(asked) {
                 leonida_gpu::title_memory_gpu_read_only(base as usize, size);
             }
+            if !base.is_null() {
+                note_noncoherent(flags, asked, base as usize, size);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
-    // Leonida (`LEONIDA_WC_ON_DEMAND=1`, after CNF-Larp): the write-combined heap is only reserved here and
+    // Leonida (`LEONIDA_WC_ON_DEMAND=1`): the write-combined heap is only reserved here and
     // committed as the title allocates from it (`leonida_loader::wcdemand`, where its allocator's entries are hooked).
     let wc_on_demand = base.is_null() && leonida_loader::wcdemand::on_demand(asked_kind, flags, asked);
     if wc_on_demand {
@@ -414,6 +426,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // (`LEONIDA_GPU_READ_ONLY_NO_BACK`).
     if !at.is_null() && gpu_read_only(asked) {
         leonida_gpu::title_memory_gpu_read_only(at as usize, size);
+    }
+    // Leonida: memory the GPU reads and writes without coherence with the CPU's cache
+    // (`LEONIDA_NONCOHERENT_NO_BACK`).
+    if !at.is_null() {
+        note_noncoherent(flags, asked, at as usize, size);
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -1042,7 +1059,7 @@ impl Section {
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
         // The alias pool's pages are addresses and no memory until something touches them
-        // (`super::xmem_alias`, ported from CNF-Larp `xmem.rs:358-445`); the committed bits are left
+        // (`super::xmem_alias`); the committed bits are left
         // alone, so no later `window` trusts a page that is not committed.
         if self.pool {
             return true;
@@ -1335,7 +1352,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // at most), their pages committed when first mapped or written
     // (`commit`): the title asks for 6.1 GiB at once, which a busy host
     // often cannot commit (error 1450).
-    // Leonida (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the allocation of the alias pool's size, which the loader
+    // Leonida (`LEONIDA_ALIAS_POOL=1`): the allocation of the alias pool's size, which the loader
     // gave the title (`leonida_loader::alias_pool`), is the pool: its views are not committed at the mapping.
     // Under Wine a section is committed whole and free until touched, so nothing changes there.
     // One pool at a time (an explicit claim, [`PoolClaim`]): a second allocation of the same size while the first
@@ -3578,8 +3595,31 @@ fn register_commit_posts() {
     register("wc_on_demand", Class::Commit, leonida_loader::wcdemand::committed_bytes);
 }
 
+/// `LEONIDA_STREAMED_FINALS=1`: the title's pager events, which `leonida_loader::streamed` hears (its hooks of the
+/// pager's placement and releases, for the 1.0.2.1 executable), go to the runtime's registry of title memory the title
+/// will not write again (`leonida_gpu::streamed`). Nothing is set with the switch off.
+fn set_streamed_sink() {
+    use leonida_gpu::streamed::{Release, Windows, placed, released};
+    if !leonida_loader::streamed::asked() {
+        return;
+    }
+    fn windows([cpu, size, gpu]: [usize; 3]) -> Windows {
+        Windows { cpu, size, gpu }
+    }
+    leonida_loader::streamed::set_sink(leonida_loader::streamed::Sink {
+        placed: |w, chunks| placed(windows(w), chunks),
+        released: |w, address, size, in_map| {
+            released(windows(w), address, size, if in_map { Release::InMap } else { Release::Chunk });
+        },
+    });
+}
+
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
+    // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
+    #[cfg(windows)]
+    leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
+    set_streamed_sink();
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

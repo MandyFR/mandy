@@ -234,6 +234,20 @@ class JoinTest(unittest.TestCase):
         self.assertEqual(summary["streams"], 2)
         self.assertGreater(summary["readable_fraction"], 0.5)
 
+    def test_a_bink2_stream_is_not_joined_as_a_resource_continuation(self):
+        blob = large_blob()
+        bink = b"KB2n" + struct.pack("<II", 56, 1) + bytes(8) + struct.pack("<II", 64, 64) + bytes(36)
+        path = os.path.join(self.root, "bink-after-truncated.rpf")
+        header = bytearray(0x100)
+        header[:4] = b"9FPR"
+        struct.pack_into("<I", header, 4, len(header))
+        with open(path, "wb") as f:
+            f.write(header + zlib.compress(blob[:65536]) + bink + bytes(64))
+        rows, records, summary = rbf0_index.scan_rpf(path)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(records), 1)
+        self.assertEqual((records[0]["chunks"], records[0]["status"]), (1, "truncated"))
+
     def test_single_stream_directory(self):
         with open(os.path.join(self.root, "00000000.bin"), "wb") as f:
             f.write(wide_blob())
@@ -283,6 +297,13 @@ class ArgumentTest(unittest.TestCase):
             self.assertIn(message, p.stderr)
             self.assertNotIn("Traceback", p.stderr)
             self.assertFalse(os.path.exists(out))
+
+    def test_python_api_rejects_nonpositive_and_bool_limits(self):
+        # The CLI checks this, but callers of scan_rpf() get the same rules.
+        for bad in (0, -10, True, False, 1.5, "10"):
+            with self.subTest(limit=bad):
+                with self.assertRaisesRegex(ValueError, "limit must be at least 1"):
+                    rbf0_index.scan_rpf(self.rpf, limit=bad)
 
     def test_directory_rejects_archive_ranges(self):
         out = os.path.join(self.root, "index.json")
@@ -490,6 +511,19 @@ class ScanDirCollisionAndTrailingTest(unittest.TestCase):
         blob, chunks, parsed = rbf0_index.join_resource(rows, 0, lambda r: blobs[r["offset"]], check_gap=False)
         self.assertEqual(chunks, 2)
         self.assertEqual(len(blob), 131072)
+        self.assertEqual(parsed["status"], "trailing")
+
+    def test_join_resource_stops_when_the_first_chunk_is_already_trailing(self):
+        c1 = wide_blob().ljust(65536, b"\x00")
+        c2 = b"UNRELATED_NON_RBF0_CHUNK" + b"\x00" * 100
+        rows = [
+            {"offset": 0, "stored": len(c1), "size": len(c1), "head": c1[:8]},
+            {"offset": len(c1), "stored": len(c2), "size": len(c2), "head": c2[:8]},
+        ]
+        blobs = {0: c1, len(c1): c2}
+        blob, chunks, parsed = rbf0_index.join_resource(rows, 0, lambda r: blobs[r["offset"]], check_gap=False)
+        self.assertEqual(chunks, 1)
+        self.assertEqual(len(blob), 65536)
         self.assertEqual(parsed["status"], "trailing")
 
     def test_publish_cleans_up_staged_file_when_replace_fails_even_if_readonly(self):

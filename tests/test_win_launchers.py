@@ -148,7 +148,8 @@ exit $LASTEXITCODE
             ("fixed_and_dynamic", 1, "-Resolution holds one height"),
             ("dlss_and_no_dlss", 1, "-Dlss and -NoDlss: one or the other"),
             ("no_cargo", 1, "No build and no cargo"),
-            ("missing_runtime", 1, "Build it first"),
+            # No runtime and no cargo (PATH without it below): a start that cannot build says so and stops.
+            ("missing_runtime", 1, "No build and no cargo"),
             ("missing_agility", 1, "Windows 10 (build 19045)"),
             ("preview", 0, "LEONIDA_UPSCALE=stretch"),
         )
@@ -164,6 +165,10 @@ exit $LASTEXITCODE
             runtime.parent.mkdir(parents=True)
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
             env.update(TEST_LAUNCHER_SCRIPT=str(launcher), TEST_LAUNCHER_EXE=str(title))
+            # A start with no runtime builds it when cargo is there: this PC's cargo would start a real build.
+            env["PATH"] = os.pathsep.join(
+                d for d in env.get("PATH", "").split(os.pathsep) if d and not os.path.isfile(os.path.join(d, "cargo.exe"))
+            )
 
             for case, code, message in cases:
                 with self.subTest(case=case):
@@ -914,6 +919,73 @@ Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -
         self.assertEqual(skips[0], skips[1])
         self.assertEqual(skips[2], skips[3])
         self.assertNotEqual(skips[0], skips[2])
+
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_fsr_framegen_keeps_its_texture_room_with_the_line_rule_and_honors_override(self) -> None:
+        command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { [pscustomobject]@{ BuildNumber = '26100' } }
+    elseif ($ClassName -eq 'Win32_ComputerSystem') { [pscustomobject]@{ TotalPhysicalMemory = 64GB } }
+    else { throw "Unexpected CIM query: $ClassName" }
+}
+$options = @{
+    Exe = $env:TEST_NVIDIA_EXE
+    DryRun = $true
+    SeriesX = $true
+    Lowest = '1080'
+    NoDlss = $true
+    NoPrecompile = $true
+    FsrFrameGen = $true
+    FidelityFxDir = $env:TEST_FFX_DIR
+}
+'=== DEFAULT ==='
+& $env:TEST_NVIDIA_LAUNCHER @options
+'=== EXPLICIT ==='
+& $env:TEST_NVIDIA_LAUNCHER @options -More @{ LEONIDA_TEXTURE_ROOM_PERCENT = '75' }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            ffx = root / "ffx"
+            scripts.mkdir()
+            ffx.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            for dll in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
+                (ffx / dll).write_bytes(b"MZ")
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_FFX_DIR=str(ffx))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, default_part, explicit_part = result.stdout.split("=== ")
+        default_settings = dict(
+            line.split("=", 1)
+            for line in default_part.splitlines()
+            if line.startswith("LEONIDA_") and "=" in line
+        )
+        explicit_settings = dict(
+            line.split("=", 1)
+            for line in explicit_part.splitlines()
+            if line.startswith("LEONIDA_") and "=" in line
+        )
+        # The frame generation room block: a fifth of the budget left to its buffers (the runtime's
+        # LEONIDA_ROOM_LINE_FG, on by default, lets idle textures go under that line instead of from 88 % only).
+        self.assertEqual(default_settings.get("LEONIDA_FSR_FRAMEGEN"), "1")
+        self.assertEqual(default_settings.get("LEONIDA_TEXTURE_ROOM_PERCENT"), "80")
+        # A share set by hand stays.
+        self.assertEqual(explicit_settings.get("LEONIDA_FSR_FRAMEGEN"), "1")
+        self.assertEqual(explicit_settings.get("LEONIDA_TEXTURE_ROOM_PERCENT"), "75")
 
 
 @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")

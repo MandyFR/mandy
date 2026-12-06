@@ -97,6 +97,8 @@ pub(crate) mod stat {
     pub(crate) const REST: usize = 12;
     /// Counts: pieces merged, those with a new byte, their 4 KiB pages,
     /// those with a new byte, blocks of 32 bytes with a new byte, dwords put.
+    /// With `LEONIDA_FETCH_PARTS` a fetched sub-range is one "piece" here;
+    /// the card line's fetched/merged bytes are that experiment's source.
     pub(crate) const PIECES: usize = 13;
     pub(crate) const NEW_PIECES: usize = 14;
     pub(crate) const PAGES: usize = 15;

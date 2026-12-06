@@ -1,10 +1,8 @@
 //! The title's alias pool made larger than the console's (`LEONIDA_ALIAS_POOL=1`, off by default).
 //!
-//! Ported from CNF-Larp `apps/larp/src/hooks.rs` (`capacities`, `ALIAS_PAGES`) and
-//! `crates/larp-game/src/hooks.rs` (the build's table; GPL-3.0-or-later, ported with Moon's leave).
-//!
 //! The title's render targets and pass buffers share one reservation, the alias pool, sized for the console it
-//! sees. At the render sizes a PC is given they do not fit (CNF measured 811 and 1293 MiB wanted of 710) and the
+//! sees. At the render sizes a PC is given they do not fit (another port measured 811 and 1293 MiB wanted of
+//! 710) and the
 //! title stops at a break. Here the page count its page allocation asks for is raised to [`POOL_PAGES`] and the
 //! table of page numbers, which has room for 0x4000 pages in the image, is moved to memory of ours near it (the
 //! four instructions that address it are aimed there). The build's hash and every byte replaced are compared
@@ -23,12 +21,12 @@ pub const ALIAS_POOL_ENV: &str = "LEONIDA_ALIAS_POOL";
 
 /// The pool's pages of 64 KiB given to the title in place of the console's (2 GiB of addresses): the title
 /// turns the count into bytes in 32 bits (`shl 16`). 0x8000 << 16 is 0x8000_0000: it fits 32 bits unsigned and
-/// not signed. Not verified here (no disassembly is read): CNF-Larp runs the title with this very count
+/// not signed. Not verified here (no disassembly is read): another port runs the title with this very count
 /// (`ALIAS_PAGES = 0x8000`), so the title does not take it as a signed value on the paths it measured; a
 /// tester who sees the pool refused or a break in the placer starts here.
 pub const POOL_PAGES: u32 = 0x8000;
 
-/// The build's places (1.0.2.1), from CNF-Larp's table for the same executable: RVAs and a few bytes.
+/// The build's places (1.0.2.1), from another port's table for the same executable: RVAs and a few bytes.
 /// The instructions that load the page count (`mov eax, imm32` and `mov esi, imm32`): rva, opcode, the
 /// console's count (Series S then Series X).
 const COUNTS: [(usize, u8, u32); 2] = [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)];

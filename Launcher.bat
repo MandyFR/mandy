@@ -41,12 +41,30 @@ if not defined PY_EXE (
   if not defined LEONIDA_NO_PAUSE pause
   exit /b 1
 )
+rem Once Python is found, the window runs on its windowed twin (pythonw.exe beside it, pyw for the py launcher) and
+rem this console closes. With arguments (--update ...), LEONIDA_LAUNCHER_CONSOLE=1 or no pythonw, the console stays
+rem for the launcher's lifetime, as below (its output and exit code). One line too: start, then exit.
+set "PYW_EXE="
+if "%~1"=="" call :find_pythonw
+if defined PYW_EXE (start "" "%PYW_EXE%" %PY_ARG% -I "%~dp0tools\leonida_launcher.py" && exit /b 0)
 rem One line, read whole before the launcher runs: an update that replaces this file cannot change what follows,
 rem the error path included (its code, git's or the build's with --update, goes back to the caller).
 "%PY_EXE%" %PY_ARG% -I "%~dp0tools\leonida_launcher.py" %* && exit /b 0 || (call set "RC=%%errorlevel%%" & setlocal EnableDelayedExpansion & echo. & echo The launcher stopped with code !RC!. Read the message above. & (if not defined LEONIDA_NO_PAUSE pause) & exit /b !RC!)
 
 rem ---- Helpers (only reached by "call"; the script exits above) ----
 
+
+rem The windowed Python of the one found: pyw for the py launcher (same -X.Y), else pythonw.exe in python.exe's
+rem folder (PATH's for "python"). Left unset with LEONIDA_LAUNCHER_CONSOLE (anything but 0) or when there is none.
+:find_pythonw
+if defined LEONIDA_LAUNCHER_CONSOLE if not "%LEONIDA_LAUNCHER_CONSOLE%"=="0" exit /b 0
+if /i not "%PY_EXE%"=="py" goto :pythonw_beside
+where pyw >nul 2>nul && set "PYW_EXE=pyw"
+exit /b 0
+:pythonw_beside
+if /i "%PY_EXE%"=="python" (for %%P in (python.exe) do set "PYW_EXE=%%~dp$PATH:Ppythonw.exe") else (for %%P in ("%PY_EXE%") do set "PYW_EXE=%%~dpPpythonw.exe")
+if not exist "%PYW_EXE%" set "PYW_EXE="
+exit /b 0
 
 rem The py launcher's versions, newest first, then python on PATH: the first that is 3.12 or newer and has Tk.
 :find_python

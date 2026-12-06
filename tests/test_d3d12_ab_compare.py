@@ -122,6 +122,13 @@ class Runs(unittest.TestCase):
         d = self.summary_run("ok", settings={"LEONIDA_X": "1", "LEONIDA_P": "<hidden, 9 chars>"})
         self.assertEqual(ab.check_run(d, exe="1" * 16, more="LEONIDA_X=1;LEONIDA_P=F:\\x"), (None, "1" * 16))
 
+    def test_check_rejects_a_hidden_value_for_a_plain_setting(self):
+        # The runtime only hides a value that cannot be shown as itself. A
+        # plain "1" must be in the settings line as "1", never as hidden.
+        d = self.summary_run("hidden-plain", settings={"LEONIDA_X": "<hidden, 9 chars>"})
+        self.assertEqual(ab.check_run(d, more="LEONIDA_X=1"),
+                         ("LEONIDA_X shows another value", "1" * 16))
+
     def test_check_leaves_out_what_does_not_measure_the_arm(self):
         why = {
             "gate FAIL": ab.check_run(self.summary_run("fail", result="FAIL")),
@@ -251,6 +258,17 @@ class Phases(unittest.TestCase):
         self.assertAlmostEqual(s["effects"]["median"]["effect"], -0.99, places=2)
         self.assertAlmostEqual(s["effects"]["protect_ms"]["effect"], -6.0, places=6)
         self.assertEqual(s["verdict"], "B faster")
+
+    def test_a_pair_with_no_counter_does_not_dilute_its_effect(self):
+        phases = {0: {"bits": 0, "median": 30.0, "draws": 4000.0, "counters": {"protect_ms": 8.0}},
+                  1: {"bits": 1, "median": 29.0, "draws": 4000.0, "counters": {"protect_ms": 2.0}},
+                  2: {"bits": 0, "median": 30.0, "draws": 4000.0, "counters": {"protect_ms": 8.0}},
+                  3: {"bits": 1, "median": 29.0, "draws": 4000.0, "counters": {"protect_ms": 2.0}},
+                  4: {"bits": 0, "median": 30.0, "draws": 4000.0, "counters": {}},
+                  5: {"bits": 1, "median": 29.0, "draws": 4000.0, "counters": {}}}
+        e = ab.phase_effects(phases)["switches"][0]["effects"]["protect_ms"]
+        self.assertEqual(e["k"], 2)
+        self.assertAlmostEqual(e["effect"], -6.0, places=6)
 
     def test_a_scene_change_between_blocks_is_left_out(self):
         phases = {0: {"bits": 0, "median": 30.0, "draws": 4000.0, "counters": {}},

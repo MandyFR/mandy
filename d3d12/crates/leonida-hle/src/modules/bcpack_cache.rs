@@ -1,9 +1,8 @@
 //! A cache on disk of what DirectStorage's BCPack requests decoded to, so that the same request on the
 //! next run is a file read and a copy: no zlib inflate and no BCPack decode.
 //!
-//! Ported from CNF-Larp `crates/larp-hle/src/modules/dstorage/store.rs` (GPL-3.0-or-later; the idea of
-//! a persisted decoded-result store, its key made of what decides the bytes, its identity tied to the
-//! decoder, a bounded queue of decoded bytes and one writer thread). The layout is ours: one file per
+//! A persisted decoded-result store, its key made of what decides the bytes, its identity tied to the
+//! decoder, a bounded queue of decoded bytes and one writer thread. The layout: one file per
 //! entry, written to a temporary name and renamed, so a run killed while writing leaves nothing half
 //! served; the oldest entries go first when the folder is over its size.
 //!
@@ -474,7 +473,8 @@ impl Cache {
                 }
                 let touches = std::mem::take(&mut queue.touches);
                 let item = queue.items.pop_front();
-                queue.busy = item.is_some();
+                // The dates are written after the lock is let go: settle() must wait for them too.
+                queue.busy = item.is_some() || !touches.is_empty();
                 (item, touches)
             };
             for key in &touches {

@@ -17,12 +17,19 @@
 //!   `amd_fidelityfx_framegeneration_dx12.dll` (the FidelityFX SDK's `bin`; default: a `fidelityfx` folder beside
 //!   our exe). Their signatures are checked before they are loaded.
 //! - `LEONIDA_FSR_FRAMEGEN_DEBUG=1`: FidelityFX draws its tear and pacing lines.
+//! - Our overlays (F3, F1, the trainer menu, the mods' drawings) are drawn onto a layer of their own while this swap
+//!   chain has the presents, which is registered with it as the interface it lays over every frame it shows after
+//!   generation, so that they are not made into frames with the scene (`crate::host`'s `ui_layer`,
+//!   `LEONIDA_HUD_AFTER_FG`, on; `0`: drawn into the picture as before).
 //!
 //! Anything missing (the folder, a signature, the swap chain, the context) leaves the plain present as it was, with
 //! a warning in the log. The title gives no camera: as for DLSS Frame Generation, a 60 degree field of view, the
 //! upscale's near and far and its render size. On Series S the base plane is the colour without the interface (the
 //! interface is the overlay plane composed over it), which FidelityFX uses to keep the interface from moving with
-//! the scene; elsewhere no such colour is handed over.
+//! the scene. On Series X (one plane, the interface drawn into it) the copy DLSS Frame Generation takes in front of
+//! the title's interface composite ([`crate::fg::hudless_for_fsr`]) is taken while FidelityFX generates and given
+//! as the colour without the interface (`LEONIDA_FSR_FRAMEGEN_HUDLESS`, on; `0` off; not with bars around the
+//! picture, where the copy is not the back buffer's size). As Darner (trustno1-coder, GPL-3.0-or-later) does in its `streamline/fsr.rs` `before_present`.
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
@@ -49,6 +56,9 @@ const DISPATCH_PREPARE_V2: u64 = 0x0002_000c;
 const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000e;
 const CREATE_SWAPCHAIN_FOR_HWND_DX12: u64 = 0x0003_0006;
 const DISPATCH_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`: the interface the swap chain lays over each
+/// frame it shows.
+const CONFIGURE_SWAPCHAIN_REGISTER_UI_DX12: u64 = 0x0003_0002;
 const CREATE_SWAPCHAIN_VERSION_DX12: u64 = 0x0003_000b;
 /// The versions our structures are those of.
 const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
@@ -63,12 +73,22 @@ const GET_PROVIDER_VERSION: u64 = 6;
 const FSR4_GENERATOR: &str = "4.0.2";
 const FSR4_SWAP_CHAIN: &str = "4.0.0";
 
-// Context creation flags.
+// Context creation flags (`FfxApiCreateContextFramegenerationFlags`).
+const FG_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+const FG_MV_JITTER_CANCELLATION: u32 = 1 << 2;
 const FG_DEPTH_INVERTED: u32 = 1 << 3;
+const FG_DEPTH_INFINITE: u32 = 1 << 4;
 const FG_HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+// The title's upscale context flags (`FfxApiCreateContextUpscaleFlags`, `crate::list::upscale_create_flags`).
+const UPSCALE_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+const UPSCALE_DEPTH_INFINITE: u32 = 1 << 4;
 // Dispatch flags (`LEONIDA_FSR_FRAMEGEN_DEBUG=1`).
 const FG_DRAW_DEBUG_TEAR_LINES: u32 = 1 << 0;
 const FG_DRAW_DEBUG_PACING_LINES: u32 = 1 << 4;
+// Interface composition flags (`FfxApiUiCompositionFlags`): its colour premultiplied by its alpha, and copied by the
+// swap chain at the present (the texture may be drawn again after it).
+const UI_PREMUL_ALPHA: u32 = 1 << 0;
+const UI_DOUBLE_BUFFERING: u32 = 1 << 1;
 
 // Resource states, types and usages as FidelityFX names them.
 const STATE_COMMON: u32 = 1 << 0;
@@ -161,24 +181,48 @@ impl Resource {
     pub(crate) fn texture(texture: &ID3D12Resource, state: u32) -> Resource {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let depth = match desc.Format {
-            DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => USAGE_DEPTHTARGET,
-            DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => USAGE_DEPTHTARGET | USAGE_STENCILTARGET,
-            _ => 0,
+        let is_depth = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            || matches!(
+                desc.Format,
+                DXGI_FORMAT_D16_UNORM
+                    | DXGI_FORMAT_D32_FLOAT
+                    | DXGI_FORMAT_D24_UNORM_S8_UINT
+                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            );
+        let has_stencil = is_depth
+            && matches!(
+                desc.Format,
+                DXGI_FORMAT_D24_UNORM_S8_UINT
+                    | DXGI_FORMAT_R24G8_TYPELESS
+                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                    | DXGI_FORMAT_R32G8X24_TYPELESS
+            );
+        let depth = if has_stencil {
+            USAGE_DEPTHTARGET | USAGE_STENCILTARGET
+        } else if is_depth {
+            USAGE_DEPTHTARGET
+        } else {
+            0
         };
-        let uav = if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) { USAGE_UAV } else { 0 };
+        let usage = depth | if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) { USAGE_UAV } else { 0 };
+        let format = match desc.Format {
+            DXGI_FORMAT_R32_TYPELESS if is_depth => surface_format(DXGI_FORMAT_D32_FLOAT),
+            DXGI_FORMAT_R16_TYPELESS if is_depth => surface_format(DXGI_FORMAT_D16_UNORM),
+            other => surface_format(other),
+        };
+        let description = ResourceDescription {
+            kind: TYPE_TEXTURE2D,
+            format,
+            width: desc.Width as u32,
+            height: desc.Height,
+            depth: u32::from(desc.DepthOrArraySize),
+            mip_count: u32::from(desc.MipLevels),
+            flags: 0,
+            usage,
+        };
         Resource {
             resource: texture.as_raw(),
-            description: ResourceDescription {
-                kind: TYPE_TEXTURE2D,
-                format: surface_format(desc.Format),
-                width: desc.Width as u32,
-                height: desc.Height,
-                depth: u32::from(desc.DepthOrArraySize),
-                mip_count: u32::from(desc.MipLevels),
-                flags: 0,
-                usage: depth | uav,
-            },
+            description,
             state: ffx_state(state),
         }
     }
@@ -262,6 +306,14 @@ struct ConfigureFrameGeneration {
     only_present_generated: bool,
     generation_rect: Rect,
     frame_id: u64,
+}
+
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
+#[repr(C)]
+struct RegisterUi {
+    header: Header,
+    ui: Resource,
+    flags: u32,
 }
 
 #[repr(C)]
@@ -358,6 +410,8 @@ struct Live {
     last_fresh: Option<Instant>,
     /// The FSR 4 providers the swap chain was made with (`None`: AMD's default ones, FSR 3).
     fsr4: Option<Fsr4Providers>,
+    /// Our overlays' layer is registered with the swap chain as its interface ([`register_ui`]).
+    ui_registered: bool,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -409,6 +463,11 @@ fn asked() -> bool {
     *ASKED.get_or_init(|| kind_of(std::env::var("LEONIDA_FSR_FRAMEGEN").ok().as_deref(), || false) != Kind::Off)
 }
 
+/// [`asked`], for the presenter (its back buffers, `crate::host`).
+pub(crate) fn asked_at_start() -> bool {
+    asked()
+}
+
 /// Whether generation is wanted now: the F1 menu unsets `LEONIDA_FSR_FRAMEGEN` to turn it off while running. Read
 /// at the first present and every eighth after it. (The kind is the start's: the swap chain was made for it.)
 fn wanted_now() -> bool {
@@ -418,6 +477,27 @@ fn wanted_now() -> bool {
         WANTED.store(on, Relaxed);
     }
     WANTED.load(Relaxed)
+}
+
+/// `LEONIDA_FSR_FRAMEGEN_HUDLESS` (on; `0` off): on Series X, the copy of the one presented plane taken in front of
+/// the title's interface composite (`crate::fg`, as for DLSS Frame Generation) is FidelityFX's colour without the
+/// interface, so that the interface is not moved with the scene in the generated frames (#3338).
+fn series_x_hudless_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| series_x_hudless_on(std::env::var("LEONIDA_FSR_FRAMEGEN_HUDLESS").ok().as_deref()))
+}
+
+/// [`series_x_hudless_switch`] from its value: on unless it says `0`.
+fn series_x_hudless_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether the draws are armed for Series X's copy at this present: the switch, generation wanted and on at the
+/// last present (nothing is copied while it does not generate), and one plane presented whole (`one_plane`: not
+/// two planes, where the base plane is the colour without the interface, and no bars, where the copy is not the
+/// back buffer's size and FidelityFX compares the two pixel by pixel).
+fn arms_series_x_hudless(switch: bool, wanted: bool, generated: bool, one_plane: bool) -> bool {
+    switch && wanted && generated && one_plane
 }
 
 /// The providers FSR 4 frame generation is made with: their ids, as `ffxQuery` gave them.
@@ -730,6 +810,7 @@ pub(crate) fn swap_chain(
         refused: None,
         last_fresh: None,
         fsr4,
+        ui_registered: false,
     });
     SWAP_CHAIN.store(true, Release);
     tracing::info!(
@@ -798,7 +879,13 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// Into `list` (the presenter's last list before `Present`, on the swap chain's queue): with a fresh upscale, the
 /// frame's prepare dispatch from its depth and motion vectors, then the frame's configuration (generation on or
 /// off) for the back buffer of `size` and `format`. `hudless` is the colour without the interface and its state
-/// (Series S's base plane), if there is one. `keep` holds a texture until `list` has run.
+/// (Series S's base plane), if there is one; `one_plane` the plane presented when it is the only one and fills the
+/// back buffer (Series X without bars), whose copy without the interface stands for it with
+/// `LEONIDA_FSR_FRAMEGEN_HUDLESS` (on; `0` off). `ui` is the layer of our overlays and its state at the present
+/// (`crate::host`'s `ui_layer`, the back buffer's size, premultiplied), if they were drawn onto one: while frames are
+/// generated it is registered with the swap chain, which lays it over every frame it shows, made and rendered;
+/// whether it was (else the caller lays it over the back buffer itself). `keep` holds a texture until `list` has run.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
@@ -806,13 +893,25 @@ pub(crate) fn before_present(
     size: [u32; 2],
     format: DXGI_FORMAT,
     hudless: Option<(&ID3D12Resource, u32)>,
+    one_plane: Option<&ID3D12Resource>,
+    ui: Option<(&ID3D12Resource, u32)>,
     keep: &dyn Fn(&ID3D12Resource),
-) {
+) -> bool {
     if !SWAP_CHAIN.load(Acquire) {
-        return;
+        return false;
     }
-    let Some(ffx) = FFX.get() else { return };
+    let Some(ffx) = FFX.get() else { return false };
     let wanted = wanted_now();
+    // Series X: the copy taken in front of the title's interface composite since this plane's last present, always
+    // a copy's destination. Taken at every present (with the draws disarmed, none is and older ones go).
+    let switch = series_x_hudless_switch();
+    let armed = arms_series_x_hudless(switch, wanted, ON.load(Relaxed), one_plane.is_some());
+    if armed {
+        once!(info, "FSR 3 frame generation: the colour without the interface is copied in front of the title's interface composite (LEONIDA_FSR_FRAMEGEN_HUDLESS=0: not)");
+    }
+    let copied = if switch { crate::fg::hudless_for_fsr(armed, one_plane) } else { None };
+    const COPY_DEST: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+    let hudless = hudless.or(copied.as_ref().map(|(t, _)| (t, COPY_DEST)));
     // Of the back buffer's size only (FidelityFX compares the two pixel by pixel).
     let hudless = hudless.filter(|(t, _)| {
         // SAFETY: a live texture.
@@ -831,14 +930,16 @@ pub(crate) fn before_present(
     // again would generate from old inputs.
     let fresh = crate::fg::inputs_for_present().filter(|i| i.fresh && wanted);
     let mut guard = live();
-    let Some(live) = guard.as_mut() else { return };
+    let Some(live) = guard.as_mut() else { return false };
     if let Some(inputs) = &fresh {
         let render = inputs.render;
-        let flags = create_flags(inputs.near > inputs.far, format);
+        let title = (title_flags_on() && inputs.from_upscale)
+            .then(|| (crate::list::upscale_create_flags().unwrap_or(0), inputs.mv_jittered));
+        let flags = create_flags(inputs.near > inputs.far, format, title);
         // A context made for other sizes or formats goes first (a frame without its colour without the
         // interface keeps the context as it is).
         let stale = live.framegen.as_ref().is_some_and(|(_, (s, r, f, fl, h))| {
-            *s != size || r[0] < render[0] || r[1] < render[1] || *f != format || *fl != flags || (hudless_format != DXGI_FORMAT_UNKNOWN && *h != hudless_format)
+            *s != size || r[0] < render[0] || r[1] < render[1] || *f != format || *fl != flags || other_hudless_format(*f, *h, hudless_format)
         });
         if stale {
             // Everything sent so far is waited for: what was recorded with the old context has run.
@@ -855,6 +956,7 @@ pub(crate) fn before_present(
                         format = format.0,
                         hudless_format = hudless_format.0,
                         flags = format_args!("{flags:#x}"),
+                        title_upscale_flags = ?crate::list::upscale_create_flags(),
                         "FSR 3 frame generation: its context was made"
                     );
                     live.framegen = Some((context, (size, render, format, flags, hudless_format)));
@@ -866,7 +968,8 @@ pub(crate) fn before_present(
     }
     let Some((context, _)) = live.framegen.as_mut() else {
         PRESENTS_OFF.fetch_add(1, Relaxed);
-        return;
+        register_ui(ffx, live, None, keep);
+        return false;
     };
     live.frame_id += 1;
     let frame_id = live.frame_id;
@@ -900,8 +1003,37 @@ pub(crate) fn before_present(
             camera_right: [1.0, 0.0, 0.0],
             camera_forward: [0.0, 0.0, 1.0],
         };
-        // SAFETY: our context and a filled description of live textures in the states they are in when `list` runs.
-        let code = unsafe { (ffx.dispatch)(&mut **context, (&raw mut prepare).cast()) };
+        const COMPUTE_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let depth_before = D3D12_RESOURCE_STATES(inputs.depth.1 as i32);
+        let motion_before = D3D12_RESOURCE_STATES(inputs.motion.1 as i32);
+        let same_input = inputs.motion.0.as_raw() == inputs.depth.0.as_raw();
+        let mut pre = Vec::with_capacity(2);
+        if depth_before != COMPUTE_READ {
+            pre.push(crate::host::transition(&inputs.depth.0, depth_before, COMPUTE_READ));
+        }
+        if !same_input && motion_before != COMPUTE_READ {
+            pre.push(crate::host::transition(&inputs.motion.0, motion_before, COMPUTE_READ));
+        }
+        if !pre.is_empty() {
+            // SAFETY: an open list and live textures in their `*_before` states when `list` runs.
+            unsafe { list.ResourceBarrier(&pre) };
+        }
+        prepare.depth.state = STATE_COMPUTE_READ;
+        prepare.motion_vectors.state = STATE_COMPUTE_READ;
+        let dispatch = ffx.dispatch;
+        // SAFETY: our context and a filled description of live textures in `COMPUTE_READ` when `list` runs.
+        let code = unsafe { dispatch(&mut **context, (&raw mut prepare).cast()) };
+        if !pre.is_empty() {
+            let mut post = Vec::with_capacity(2);
+            if depth_before != COMPUTE_READ {
+                post.push(crate::host::transition(&inputs.depth.0, COMPUTE_READ, depth_before));
+            }
+            if !same_input && motion_before != COMPUTE_READ {
+                post.push(crate::host::transition(&inputs.motion.0, COMPUTE_READ, motion_before));
+            }
+            // SAFETY: an open list; restores the states `pre` left, whether or not the dispatch succeeded.
+            unsafe { list.ResourceBarrier(&post) };
+        }
         if code == OK {
             prepared = true;
             once!(
@@ -953,6 +1085,9 @@ pub(crate) fn before_present(
     if ON.swap(on, Relaxed) != on {
         tracing::info!(on, frame_id, "FSR 3 frame generation switched");
     }
+    // Our overlays laid over each frame shown while generating; without generation the caller lays them over the
+    // back buffer and the swap chain is told there is none.
+    let ui_taken = register_ui(ffx, live, ui.filter(|_| on), keep);
     if on {
         PRESENTS_ON.fetch_add(1, Relaxed);
         if hudless.is_some() {
@@ -973,6 +1108,42 @@ pub(crate) fn before_present(
             "FSR 3 frame generation: presents with it on and off, failed prepares and presents given the colour without the interface, since the last line"
         );
     }
+    ui_taken
+}
+
+/// Registers `ui` (a texture and its state at the present) with the swap chain as the interface it lays over each
+/// frame it shows (premultiplied, copied at the present), or with `None` takes one registered before away. Whether
+/// `ui` was registered.
+fn register_ui(ffx: &Ffx, live: &mut Live, ui: Option<(&ID3D12Resource, u32)>, keep: &dyn Fn(&ID3D12Resource)) -> bool {
+    if ui.is_none() && !live.ui_registered {
+        return false;
+    }
+    let mut register = RegisterUi {
+        header: Header::new(CONFIGURE_SWAPCHAIN_REGISTER_UI_DX12),
+        ui: ui.map_or(Resource::NONE, |(texture, state)| Resource::texture(texture, state)),
+        flags: if ui.is_some() { UI_PREMUL_ALPHA | UI_DOUBLE_BUFFERING } else { 0 },
+    };
+    // SAFETY: the swap chain's context and a filled description of a live texture (or none).
+    let code = unsafe { (ffx.configure)(&mut *live.swap_chain_context, (&raw mut register).cast()) };
+    let taken = ui.is_some() && code == OK;
+    if let Some((texture, _)) = ui.filter(|_| taken) {
+        keep(texture);
+        once!(info, "FSR 3 frame generation: our overlays are laid over each frame shown by the swap chain (LEONIDA_HUD_AFTER_FG=0: drawn into the picture)");
+    } else if ui.is_some() {
+        once!(warn, code, "FSR 3 frame generation: the swap chain did not take our overlays' layer; they are laid over the picture before generation");
+    }
+    // Refused, the last one may still be registered: told again at the next present.
+    live.ui_registered = taken || (ui.is_none() && code != OK);
+    taken
+}
+
+/// Whether a colour without the interface of format `now` (unknown: none this frame) needs another context than
+/// one made for back buffer format `back` and colour format `made` (unknown: none named, so the back buffer's is
+/// assumed, [`create_context`]): Series X's copy arrives a few frames after the context was made, in the back
+/// buffer's format, and needs none.
+fn other_hudless_format(back: DXGI_FORMAT, made: DXGI_FORMAT, now: DXGI_FORMAT) -> bool {
+    let made = if made == DXGI_FORMAT_UNKNOWN { back } else { made };
+    now != DXGI_FORMAT_UNKNOWN && now != made
 }
 
 fn create_context(
@@ -1028,8 +1199,12 @@ fn create_context(
 }
 
 /// The context's flags: inverted depth (the upscale's near beyond its far, as [`crate::fg`] reads it), and high
-/// dynamic range for a float back buffer only (what is presented is after the title's tone mapping).
-fn create_flags(depth_inverted: bool, format: DXGI_FORMAT) -> u32 {
+/// dynamic range for a float back buffer only (what is presented is after the title's tone mapping). With
+/// [`title_flags_on`] and inputs from the title's upscale, `title` holds the flags it made its upscale context with
+/// and whether its motion vectors hold the jitter (`crate::list::Upscale::mv_jittered`, what DLSS-G is told); the
+/// context then also takes what they say of the inputs: motion vectors at the display's size, jitter in them, and
+/// infinite depth (the same meanings, `FfxApiCreateContextUpscaleFlags` bits 1 and 4).
+fn create_flags(depth_inverted: bool, format: DXGI_FORMAT, title: Option<(u32, bool)>) -> u32 {
     let mut flags = 0;
     if depth_inverted {
         flags |= FG_DEPTH_INVERTED;
@@ -1037,7 +1212,31 @@ fn create_flags(depth_inverted: bool, format: DXGI_FORMAT) -> u32 {
     if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
         flags |= FG_HIGH_DYNAMIC_RANGE;
     }
+    if let Some((upscale, mv_jittered)) = title {
+        if upscale & UPSCALE_DISPLAY_RESOLUTION_MV != 0 {
+            flags |= FG_DISPLAY_RESOLUTION_MV;
+        }
+        if mv_jittered {
+            flags |= FG_MV_JITTER_CANCELLATION;
+        }
+        if upscale & UPSCALE_DEPTH_INFINITE != 0 {
+            flags |= FG_DEPTH_INFINITE;
+        }
+    }
     flags
+}
+
+/// `LEONIDA_FSR_FRAMEGEN_TITLE_FLAGS` (on by default in the beta, `0` turns it off): FSR frame generation's
+/// context is made with what the title's upscale says of its inputs ([`create_flags`]: motion vectors at the display's size, jitter in them, infinite depth), as DLSS
+/// and DLSS-G already take the jitter; `0`: inverted depth and high dynamic range only, as before. The
+/// G-buffer pass's inputs (Series X without `LEONIDA_FSR_UPSCALER`) are never told these. On by default in the beta,
+/// where players try it: the Series X probe (`docs/findings.md`, runs d155 to d194) saw the title's upscale flags 0x0, where it
+/// changes nothing; on Series S they are not yet written down (the context's line in the log names them,
+/// `title_upscale_flags`). From TrustNo1/Darner 75441c1 (trustno1-coder, `streamline/fsr.rs` `create_flags`),
+/// GPL-3.0-or-later.
+fn title_flags_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_FSR_FRAMEGEN_TITLE_FLAGS").is_none_or(|v| v.to_str().is_none_or(|s| s.trim() != "0")))
 }
 
 /// `LEONIDA_FSR_FRAMEGEN_DEBUG=1`: tear and pacing lines drawn.
@@ -1058,17 +1257,19 @@ fn ffx_state(state: u32) -> u32 {
     if s == D3D12_RESOURCE_STATE_COMMON {
         return STATE_COMMON;
     }
-    let pairs = [
+    if s == D3D12_RESOURCE_STATE_DEPTH_WRITE {
+        return STATE_DEPTH_ATTACHMENT;
+    }
+    let read_or_write = [
         (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, STATE_UNORDERED_ACCESS),
         (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, STATE_COMPUTE_READ),
         (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, STATE_PIXEL_READ),
         (D3D12_RESOURCE_STATE_COPY_SOURCE, STATE_COPY_SRC),
         (D3D12_RESOURCE_STATE_COPY_DEST, STATE_COPY_DEST),
         (D3D12_RESOURCE_STATE_RENDER_TARGET, STATE_RENDER_TARGET),
-        (D3D12_RESOURCE_STATE_DEPTH_WRITE, STATE_DEPTH_ATTACHMENT),
-        (D3D12_RESOURCE_STATE_DEPTH_READ, STATE_DEPTH_ATTACHMENT),
+        (D3D12_RESOURCE_STATE_DEPTH_READ, STATE_COMPUTE_READ | STATE_PIXEL_READ),
     ];
-    let out = pairs.iter().filter(|(d3d, _)| s.contains(*d3d)).fold(0, |out, (_, ffx)| out | ffx);
+    let out = read_or_write.iter().filter(|(d3d, _)| s.contains(*d3d)).fold(0, |out, (_, ffx)| out | ffx);
     if out == 0 { STATE_COMMON } else { out }
 }
 
@@ -1137,6 +1338,44 @@ mod tests {
         assert_eq!(kind_of(Some("AUTO"), || false), Kind::Fsr3);
     }
 
+    /// `LEONIDA_FSR_FRAMEGEN_HUDLESS` is on unless it says `0`.
+    #[test]
+    fn series_x_hudless_is_on_unless_zero() {
+        for on in [None, Some(""), Some("1"), Some(" 1 ")] {
+            assert!(series_x_hudless_on(on), "{on:?}");
+        }
+        assert!(!series_x_hudless_on(Some("0")));
+        assert!(!series_x_hudless_on(Some(" 0 ")));
+    }
+
+    /// Series X's copy without the interface is armed only with the switch, generation wanted and on, and one
+    /// plane filling the back buffer (two planes have their base plane; bars a copy of another size).
+    #[test]
+    fn series_x_hudless_is_armed_only_while_generating_one_whole_plane() {
+        assert!(arms_series_x_hudless(true, true, true, true));
+        for (switch, wanted, generated, one_plane) in [
+            (false, true, true, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, false),
+        ] {
+            assert!(!arms_series_x_hudless(switch, wanted, generated, one_plane), "{switch} {wanted} {generated} {one_plane}");
+        }
+    }
+
+    /// A context made without a colour format named takes the back buffer's: a copy in that format later keeps
+    /// it; another format, or another one than named, makes it again; a frame without one keeps it.
+    #[test]
+    fn a_hudless_copy_in_the_back_buffer_format_keeps_the_context() {
+        let (back, other) = (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM);
+        assert!(!other_hudless_format(back, DXGI_FORMAT_UNKNOWN, back));
+        assert!(!other_hudless_format(back, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN));
+        assert!(!other_hudless_format(back, other, other));
+        assert!(!other_hudless_format(back, other, DXGI_FORMAT_UNKNOWN));
+        assert!(other_hudless_format(back, DXGI_FORMAT_UNKNOWN, other));
+        assert!(other_hudless_format(back, other, back));
+    }
+
     fn offer(list: &[(u64, &str)]) -> Vec<(u64, String)> {
         list.iter().map(|(id, name)| (*id, (*name).to_owned())).collect()
     }
@@ -1191,6 +1430,10 @@ mod tests {
         assert_eq!(size_of::<CreateFrameGeneration>(), 40);
         assert_eq!(size_of::<CreateSwapChainForHwnd>(), 64);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, hudless_color), 64);
+        // ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12: header, FfxApiResource, flags.
+        assert_eq!(std::mem::offset_of!(RegisterUi, ui), 16);
+        assert_eq!(std::mem::offset_of!(RegisterUi, flags), 64);
+        assert_eq!(size_of::<RegisterUi>(), 72);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, generation_rect), 120);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, frame_id), 136);
         assert_eq!(size_of::<ConfigureFrameGeneration>(), 144);
@@ -1207,8 +1450,13 @@ mod tests {
         assert_eq!(ffx_state(0), STATE_COMMON);
         assert_eq!(ffx_state(0x8), STATE_UNORDERED_ACCESS);
         assert_eq!(ffx_state(0xC0), STATE_COMPUTE_READ | STATE_PIXEL_READ);
-        assert_eq!(ffx_state(0x20), STATE_DEPTH_ATTACHMENT);
         assert_eq!(ffx_state(0x10), STATE_DEPTH_ATTACHMENT);
+        // `DEPTH_READ` (alone or combined with shader-resource bits, e.g. `0xE0`) is a read state, never
+        // `STATE_DEPTH_ATTACHMENT` (which FidelityFX maps back to exclusive `D3D12_RESOURCE_STATE_DEPTH_WRITE`).
+        assert_eq!(ffx_state(0x20), STATE_COMPUTE_READ | STATE_PIXEL_READ);
+        assert_eq!(ffx_state(0xE0), STATE_COMPUTE_READ | STATE_PIXEL_READ);
+        assert_eq!(ffx_state(0x20) & STATE_DEPTH_ATTACHMENT, 0);
+        assert_eq!(ffx_state(0xE0) & STATE_DEPTH_ATTACHMENT, 0);
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), 10);
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), 17);
         assert_eq!(surface_format(DXGI_FORMAT_R32_TYPELESS), 37);
@@ -1216,8 +1464,543 @@ mod tests {
 
     #[test]
     fn flags_from_depth_and_back_buffer() {
-        assert_eq!(create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
-        assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM), FG_DEPTH_INVERTED);
-        assert_eq!(create_flags(true, DXGI_FORMAT_R16G16B16A16_FLOAT), FG_DEPTH_INVERTED | FG_HIGH_DYNAMIC_RANGE);
+        assert_eq!(create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM, None), 0);
+        assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM, None), FG_DEPTH_INVERTED);
+        assert_eq!(create_flags(true, DXGI_FORMAT_R16G16B16A16_FLOAT, None), FG_DEPTH_INVERTED | FG_HIGH_DYNAMIC_RANGE);
+    }
+
+    #[test]
+    fn flags_from_the_titles_upscale() {
+        // Without the switch (`None`): the title's flags change nothing.
+        assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM, None), FG_DEPTH_INVERTED);
+        // Its flags 0x0 and unjittered motion vectors (Series X's probe): nothing more.
+        assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM, Some((0, false))), FG_DEPTH_INVERTED);
+        // Display-size motion vectors, jitter in them, infinite depth; its other bits (high dynamic range, inverted
+        // depth, automatic exposure, dynamic resolution) are not taken: those stay ours.
+        assert_eq!(
+            create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM, Some((0x7f, true))),
+            FG_DISPLAY_RESOLUTION_MV | FG_MV_JITTER_CANCELLATION | FG_DEPTH_INFINITE
+        );
+        // The jitter follows `mv_jittered`, not the title's bit 2.
+        assert_eq!(create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM, Some((1 << 2, false))), 0);
+    }
+
+    fn test_device() -> Option<(ID3D12Device, ID3D12CommandQueue)> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        if let Some(host) = crate::host::host() {
+            let q_desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            };
+            // SAFETY: plain queue creation on the live host device.
+            let queue: ID3D12CommandQueue = unsafe { host.device.CreateCommandQueue(&q_desc).ok()? };
+            return Some((host.device.clone(), queue));
+        }
+        // SAFETY: hardware or WARP adapter fallback when no global host exists.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            }
+            let device = device?;
+            let q_desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            };
+            let queue = device.CreateCommandQueue(&q_desc).ok()?;
+            Some((device, queue))
+        }
+    }
+
+    /// FidelityFX's DX12 backend SRV format rule (`ffxGetDX12ViewFormat` in `ffx_dx12.cpp`): without
+    /// `USAGE_DEPTHTARGET` / `USAGE_STENCILTARGET` and a typed `surface_format`, typeless depth textures
+    /// produce invalid `CreateShaderResourceView` formats (`R32_FLOAT` on `R32G8X24_TYPELESS`, or raw typeless).
+    fn ffx_srv_dxgi_format(desc: &ResourceDescription) -> DXGI_FORMAT {
+        let depth = desc.usage & USAGE_DEPTHTARGET != 0;
+        let stencil = desc.usage & USAGE_STENCILTARGET != 0;
+        match desc.format {
+            28 if depth && stencil => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            28 => DXGI_FORMAT_R32_FLOAT,
+            8 if depth && stencil => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            8 => DXGI_FORMAT_R32_UINT,
+            23 => DXGI_FORMAT_R16_UNORM,
+            34 => DXGI_FORMAT_R16_TYPELESS,
+            37 => DXGI_FORMAT_R32_TYPELESS,
+            _ => DXGI_FORMAT_UNKNOWN,
+        }
+    }
+
+    #[test]
+    fn typeless_depth_resources_carry_depth_stencil_usage_and_valid_srv_formats() {
+        let Some((device, _)) = test_device() else {
+            return;
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let srv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 8,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain CPU descriptor heap creation.
+        let srv_heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&srv_heap_desc).unwrap() };
+        // SAFETY: valid heap start handle and descriptor increment.
+        let base_handle = unsafe { srv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+
+        // Every shader-readable depth format `resource.rs` creates (`DEPTH_FORMATS`).
+        let cases = [
+            (DXGI_FORMAT_R32G8X24_TYPELESS, USAGE_DEPTHTARGET | USAGE_STENCILTARGET, 28u32, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+            (DXGI_FORMAT_R32_TYPELESS, USAGE_DEPTHTARGET, 28u32, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_R24G8_TYPELESS, USAGE_DEPTHTARGET | USAGE_STENCILTARGET, 8u32, DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+            (DXGI_FORMAT_R16_TYPELESS, USAGE_DEPTHTARGET, 23u32, DXGI_FORMAT_R16_UNORM),
+        ];
+        for (i, (dxgi, want_usage, want_ffx_fmt, want_srv_fmt)) in cases.into_iter().enumerate() {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 16,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: dxgi,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: valid committed depth texture description.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        None,
+                        &mut tex,
+                    )
+                    .unwrap();
+            }
+            let tex = tex.unwrap();
+            let res = Resource::texture(&tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32);
+            assert_eq!(res.description.usage, want_usage, "depth usage mismatch for {:?}", dxgi);
+            assert_eq!(res.description.format, want_ffx_fmt, "surface_format mismatch for {:?}", dxgi);
+            let srv_fmt = ffx_srv_dxgi_format(&res.description);
+            assert_eq!(srv_fmt, want_srv_fmt, "SRV format mismatch for {:?}", dxgi);
+
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: srv_fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_handle.ptr + i * step };
+            // SAFETY: valid texture, typed plane-0 SRV format, and CPU descriptor handle.
+            unsafe { device.CreateShaderResourceView(&tex, Some(&srv_desc), handle) };
+        }
+
+        // Non-depth `R32_TYPELESS` UAV textures keep `surface_format == 37` and `USAGE_UAV` without `USAGE_DEPTHTARGET`.
+        let uav_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut uav_tex: Option<ID3D12Resource> = None;
+        // SAFETY: valid committed UAV texture description.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &uav_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut uav_tex)
+                .unwrap();
+        }
+        let uav_res = Resource::texture(&uav_tex.unwrap(), 0);
+        assert_eq!(uav_res.description.usage, USAGE_UAV);
+        assert_eq!(uav_res.description.format, 37);
+    }
+
+    #[test]
+    fn before_present_transitions_depth_and_motion_for_prepare_and_restores_states() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct RecordedBarrier {
+            phase: usize,
+            resource: usize,
+            subresource: u32,
+            before: i32,
+            after: i32,
+        }
+        #[derive(Default)]
+        struct SeenPrepare {
+            calls: usize,
+            depth_usage: u32,
+            depth_format: u32,
+            depth_state: u32,
+            motion_state: u32,
+            fail_next: bool,
+            barriers: Vec<RecordedBarrier>,
+        }
+        static SEEN: Mutex<SeenPrepare> = Mutex::new(SeenPrepare {
+            calls: 0,
+            depth_usage: 0,
+            depth_format: 0,
+            depth_state: 0,
+            motion_state: 0,
+            fail_next: false,
+            barriers: Vec::new(),
+        });
+
+        #[repr(C)]
+        struct SpyCommandList {
+            vtable: *const ID3D12GraphicsCommandList_Vtbl,
+            real: ID3D12GraphicsCommandList,
+            real_vtable: *const ID3D12GraphicsCommandList_Vtbl,
+        }
+
+        unsafe extern "system" fn spy_resource_barrier(
+            this: *mut c_void,
+            num: u32,
+            barriers: *const D3D12_RESOURCE_BARRIER,
+        ) {
+            // SAFETY: `this` points to a live `SpyCommandList`; `barriers` has `num` entries.
+            unsafe {
+                let spy = &*this.cast::<SpyCommandList>();
+                let slice = std::slice::from_raw_parts(barriers, num as usize);
+                {
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    let phase = seen.calls;
+                    for b in slice {
+                        if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                            let t = &*b.Anonymous.Transition;
+                            seen.barriers.push(RecordedBarrier {
+                                phase,
+                                resource: std::mem::transmute_copy::<_, usize>(&t.pResource),
+                                subresource: t.Subresource,
+                                before: t.StateBefore.0,
+                                after: t.StateAfter.0,
+                            });
+                        }
+                    }
+                }
+                ((*spy.real_vtable).ResourceBarrier)(spy.real.as_raw(), num, barriers);
+            }
+        }
+
+        unsafe extern "C" fn mock_create(ctx: *mut Context, _desc: *mut Header, _mem: *const c_void) -> u32 {
+            // SAFETY: test-owned context pointer.
+            unsafe { *ctx = std::ptr::without_provenance_mut(0x1) };
+            OK
+        }
+        unsafe extern "C" fn mock_destroy(_ctx: *mut Context, _mem: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn mock_configure(_ctx: *mut Context, _desc: *const Header) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn mock_dispatch(_ctx: *mut Context, desc: *const Header) -> u32 {
+            // SAFETY: `before_present` passes a valid `Header` (`PrepareV2` when `kind == DISPATCH_PREPARE_V2`).
+            unsafe {
+                if (*desc).kind != DISPATCH_PREPARE_V2 {
+                    return OK;
+                }
+                let p = &*desc.cast::<PrepareV2>();
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                seen.calls += 1;
+                seen.depth_usage = p.depth.description.usage;
+                seen.depth_format = p.depth.description.format;
+                seen.depth_state = p.depth.state;
+                seen.motion_state = p.motion_vectors.state;
+                let fail = std::mem::replace(&mut seen.fail_next, false);
+                drop(seen);
+
+                // Forward a real `NON_PIXEL_SHADER_RESOURCE -> COPY_SOURCE -> NON_PIXEL_SHADER_RESOURCE` round-trip
+                // onto the underlying D3D12 command list while `PrepareV2` has the inputs in `COMPUTE_READ`.
+                let spy = &*p.command_list.cast::<SpyCommandList>();
+                let depth_res = std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(p.depth.resource));
+                let motion_res = std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(p.motion_vectors.resource));
+                let compute_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                spy.real.ResourceBarrier(&[
+                    crate::host::transition(&depth_res, compute_read, copy_src),
+                    crate::host::transition(&motion_res, compute_read, copy_src),
+                ]);
+                spy.real.ResourceBarrier(&[
+                    crate::host::transition(&depth_res, copy_src, compute_read),
+                    crate::host::transition(&motion_res, copy_src, compute_read),
+                ]);
+                if fail { 1 } else { OK }
+            }
+        }
+
+        struct Cleanup {
+            depth: crate::object::This,
+            motion: crate::object::This,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                SWAP_CHAIN.store(false, Release);
+                ON.store(false, Relaxed);
+                *live() = None;
+                if !self.depth.is_null() {
+                    crate::object::release(self.depth);
+                }
+                if !self.motion.is_null() {
+                    crate::object::release(self.motion);
+                }
+            }
+        }
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        #[repr(C)]
+        struct RawHeapProps {
+            kind: u32,
+            cpu_pages: u32,
+            pool: u32,
+            creation_nodes: u32,
+            visible_nodes: u32,
+        }
+        #[repr(C)]
+        struct RawResourceDesc {
+            dimension: u32,
+            alignment: u64,
+            width: u64,
+            height: u32,
+            depth_or_array_size: u16,
+            mip_levels: u16,
+            format: u32,
+            sample_count: u32,
+            sample_quality: u32,
+            layout: u32,
+            flags: u32,
+        }
+        let heap = RawHeapProps { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        // Series X G-buffer depth (`D32_FLOAT_S8X24_UINT` = 20 -> host `R32G8X24_TYPELESS` = 19) in `0xE0`
+        // (`DEPTH_READ | NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`), and velocity (`R16G16_FLOAT` = 34)
+        // in `0x4` (`RENDER_TARGET`).
+        const DEPTH_STATE_E0: u32 = 0x20 | 0x40 | 0x80;
+        const MOTION_STATE_RT: u32 = 0x4;
+        let depth_desc = RawResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 20,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 2,
+        };
+        let motion_desc = RawResourceDesc {
+            format: 34,
+            flags: 1,
+            ..depth_desc
+        };
+        let mut depth_title: crate::object::This = std::ptr::null();
+        let mut motion_title: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::resource::create_committed(
+                std::ptr::null(),
+                (&raw const heap).cast(),
+                0,
+                (&raw const depth_desc).cast(),
+                DEPTH_STATE_E0,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut depth_title,
+            ),
+            0
+        );
+        assert_eq!(
+            crate::resource::create_committed(
+                std::ptr::null(),
+                (&raw const heap).cast(),
+                0,
+                (&raw const motion_desc).cast(),
+                MOTION_STATE_RT,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut motion_title,
+            ),
+            0
+        );
+        let _cleanup = Cleanup { depth: depth_title, motion: motion_title };
+        let depth_copy = crate::resource::host_copy(depth_title).expect("host depth copy");
+        let motion_copy = crate::resource::host_copy(motion_title).expect("host motion copy");
+        assert_eq!(depth_copy.state.load(Relaxed), DEPTH_STATE_E0);
+        assert_eq!(motion_copy.state.load(Relaxed), MOTION_STATE_RT);
+
+        let _ = FFX.get_or_init(|| Ffx {
+            _framegen: Library(std::ptr::null_mut()),
+            _loader: Library(std::ptr::null_mut()),
+            create: mock_create,
+            destroy: mock_destroy,
+            configure: mock_configure,
+            dispatch: mock_dispatch,
+            query: None,
+        });
+        *live() = Some(Live {
+            swap_chain_context: Box::new(std::ptr::without_provenance_mut(0x2)),
+            swap_chain: std::ptr::null_mut(),
+            framegen: None,
+            frame_id: 0,
+            refused: None,
+            last_fresh: None,
+            fsr4: None,
+            ui_registered: false,
+        });
+        SWAP_CHAIN.store(true, Release);
+
+        // `before_present` only forwards `swap_chain.as_raw()` into `ConfigureFrameGeneration.swap_chain`
+        // (making zero COM calls on it), so use a minimal COM-shaped stub rather than `CreateSwapChainForComposition`
+        // (`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` on headless Session-0 Windows runners with no desktop compositor).
+        unsafe extern "system" fn stub_swap_chain_fn() -> i32 {
+            -2147467263 // E_NOTIMPL
+        }
+        #[repr(C)]
+        struct StubSwapChainVtbl([unsafe extern "system" fn() -> i32; 64]);
+        #[repr(C)]
+        struct StubSwapChain {
+            vtable: *const StubSwapChainVtbl,
+        }
+        static STUB_SC_VTBL: StubSwapChainVtbl = StubSwapChainVtbl([stub_swap_chain_fn; 64]);
+        let mut stub_sc = StubSwapChain { vtable: &STUB_SC_VTBL };
+        // SAFETY: `stub_sc` is a valid COM-shaped object (`vtable` at offset 0 with non-null slots) that outlives
+        // `swap_chain`, and `ManuallyDrop` ensures `Release` is never called on it.
+        let (queue, swap_chain) = unsafe {
+            let q_desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            };
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&q_desc).unwrap();
+            let sc = std::mem::ManuallyDrop::new(IDXGISwapChain3::from_raw((&raw mut stub_sc).cast()));
+            (queue, sc)
+        };
+
+        // Run both a succeeding `PrepareV2` dispatch and a failing one (`code != OK`) and verify exact `pre` + `post`
+        // `ResourceBarrier` transitions AND clean GPU execution restoring `DEPTH_STATE_E0` and `MOTION_STATE_RT`.
+        for fail_dispatch in [false, true] {
+            {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                *seen = SeenPrepare { fail_next: fail_dispatch, ..Default::default() };
+            }
+            PRESENTS.store(1, Relaxed);
+            WANTED.store(true, Relaxed);
+            crate::fg::tag([64, 64], [0.0, 0.0], [1.0, 1.0], 10000.0, 0.15, false, false);
+            crate::fg::note_titles(depth_title as u64, motion_title as u64);
+
+            // SAFETY: fresh command allocator + list + spy vtable + fence on `host.device`.
+            unsafe {
+                let alloc: ID3D12CommandAllocator =
+                    host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let real_list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                let real_vtbl = windows::core::Interface::vtable(&real_list) as *const ID3D12GraphicsCommandList_Vtbl;
+                let mut vtbl = std::ptr::read(real_vtbl);
+                vtbl.ResourceBarrier = spy_resource_barrier;
+                let mut spy = SpyCommandList {
+                    vtable: &vtbl,
+                    real: real_list,
+                    real_vtable: real_vtbl,
+                };
+                let spy_list = std::mem::ManuallyDrop::new(ID3D12GraphicsCommandList::from_raw((&raw mut spy).cast()));
+
+                let kept = std::cell::RefCell::new(Vec::new());
+                before_present(
+                    &host.device,
+                    &swap_chain,
+                    &spy_list,
+                    [64, 64],
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    None,
+                    None,
+                    None,
+                    &|t| kept.borrow_mut().push(t.clone()),
+                );
+                assert_eq!(kept.borrow().len(), 2);
+
+                let d_state = D3D12_RESOURCE_STATES(DEPTH_STATE_E0 as i32);
+                let m_state = D3D12_RESOURCE_STATES(MOTION_STATE_RT as i32);
+                let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                spy.real.ResourceBarrier(&[
+                    crate::host::transition(&depth_copy.texture, d_state, copy_src),
+                    crate::host::transition(&motion_copy.texture, m_state, copy_src),
+                ]);
+                spy.real.ResourceBarrier(&[
+                    crate::host::transition(&depth_copy.texture, copy_src, d_state),
+                    crate::host::transition(&motion_copy.texture, copy_src, m_state),
+                ]);
+                spy.real.Close().unwrap();
+                let cmd: ID3D12CommandList = spy.real.cast().unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                queue.Signal(&fence, 1).unwrap();
+                while fence.GetCompletedValue() < 1 {
+                    std::hint::spin_loop();
+                }
+                assert_ne!(fence.GetCompletedValue(), u64::MAX, "device removed executing prepare barriers");
+            }
+
+            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(seen.calls, 1);
+            assert_eq!(seen.depth_usage, USAGE_DEPTHTARGET | USAGE_STENCILTARGET);
+            assert_eq!(seen.depth_format, 28);
+            assert_eq!(seen.depth_state, STATE_COMPUTE_READ);
+            assert_eq!(seen.motion_state, STATE_COMPUTE_READ);
+            let compute_i32 = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0;
+            let depth_ptr = depth_copy.texture.as_raw() as usize;
+            let motion_ptr = motion_copy.texture.as_raw() as usize;
+            assert_eq!(
+                seen.barriers,
+                vec![
+                    RecordedBarrier {
+                        phase: 0,
+                        resource: depth_ptr,
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: DEPTH_STATE_E0 as i32,
+                        after: compute_i32,
+                    },
+                    RecordedBarrier {
+                        phase: 0,
+                        resource: motion_ptr,
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: MOTION_STATE_RT as i32,
+                        after: compute_i32,
+                    },
+                    RecordedBarrier {
+                        phase: 1,
+                        resource: depth_ptr,
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: compute_i32,
+                        after: DEPTH_STATE_E0 as i32,
+                    },
+                    RecordedBarrier {
+                        phase: 1,
+                        resource: motion_ptr,
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: compute_i32,
+                        after: MOTION_STATE_RT as i32,
+                    },
+                ],
+                "prepare barriers mismatch (fail_dispatch={fail_dispatch})",
+            );
+        }
     }
 }

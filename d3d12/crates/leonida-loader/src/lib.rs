@@ -27,23 +27,37 @@ mod crash;
 // LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches.
 #[cfg(windows)]
 mod hooks;
-// Leonida: detours of the title's functions, after CNF-Larp (`replace`, `detour`, `call_site`, `patch`).
+// Leonida: detours of the title's functions (`replace`, `detour`, `call_site`, `patch`).
 #[cfg(windows)]
 pub mod detour;
-// Leonida: LEONIDA_TEXTURE_DETAIL, after CNF-Larp's texture detail (streamed textures 1 or 2 levels coarser).
+// Leonida: LEONIDA_TEXTURE_DETAIL, the texture detail (streamed textures 1 or 2 levels coarser).
 #[cfg(windows)]
 pub mod texture_detail;
 #[cfg(windows)]
 pub mod wcdemand;
-// Leonida: small hooks (an entry turned into a jump to a thunk of ours), from GIMZZY larp's `callhook.rs`.
+// Leonida: LEONIDA_STREAMED_FINALS, streamed chunks: the title's pager events (placements and releases
+// of streamed chunks) heard, for the runtime's registry of title memory the title will not write again.
+#[cfg(windows)]
+pub mod streamed;
+// Leonida: small hooks (an entry turned into a jump to a thunk of ours).
 #[cfg(windows)]
 pub mod callhook;
-// Leonida: LEONIDA_KEYBOARD, the mouse turning the camera 1:1 (GIMZZY larp's `mouselook.rs`).
+// Leonida: LEONIDA_KEYBOARD, the mouse turning the camera 1:1.
 #[cfg(windows)]
 pub mod keyboard_look;
-// Leonida: LEONIDA_ALIAS_POOL, after CNF-Larp's alias pool (the pool's size, uncommitted pages, shared host copies).
+// Leonida: LEONIDA_ALIAS_POOL, the alias pool (the pool's size, uncommitted pages, shared host copies).
 #[cfg(windows)]
 pub mod alias_pool;
+// Leonida: LEONIDA_VIEW_SLOT_RETURN, a `view_pool_free` detour (a freed view slot told to the GPU layer).
+#[cfg(windows)]
+pub mod view_slot_return;
+// Leonida: two faults of the title fixed in its code: the audio mix's lock without an output (`LEONIDA_AUDIO_MIX_UNLOCK`,
+// on unless 0) and the rain height range read with its view (`LEONIDA_RAIN_RANGE=1`).
+#[cfg(windows)]
+pub mod title_fixes;
+// Leonida: LEONIDA_VIEW_FINISH_GUARD, the view finish job spared objects the frame's instance map lacks.
+#[cfg(windows)]
+pub mod view_finish_guard;
 // Leonida: the game patches after VI-Patch (60 fps always, the others by `LEONIDA_VIPATCH_*`); docs/vi_patch.md.
 mod vipatch;
 // Leonida: where the title's own cheat system is, and the once-a-frame hook the trainer menu's game actions

@@ -171,8 +171,6 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
 }
 
 /// `len` writable, zeroed bytes within `rel32` reach of `[base, base + size)`, leaked like [`near`]'s page.
-///
-/// Ported from CNF-Larp `crates/larp-loader/src/tls.rs` `near_block` (GPL-3.0-or-later, with Moon's leave).
 pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     if size >= 1 << 30 {

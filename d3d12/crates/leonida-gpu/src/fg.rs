@@ -453,14 +453,19 @@ struct State {
     had_inputs: bool,
     /// Whether DLSS-G was asked for an amount at least once, taken or not.
     asked: bool,
-    /// Requests DLSS-G refused in a row (`dlssg_set_options` not `eOk`).
+    /// Requests DLSS-G refused in a row (`dlssg_set_options` neither `eOk` nor `eWarnOutOfVRAM`, [`options_taken`]).
     refused: u32,
+    /// Generation was switched off by us ([`resizing`], [`watch_stuck`]): the options are looked at again at the next
+    /// present, not only at the next 8th.
+    ask_now: bool,
+    /// The watch on DLSS-G showing one frame a present while it generates ([`rearm_after`], [`stuck_step`]).
+    stuck: Stuck,
 }
 
 impl State {
     /// Whether DLSS-G's options are looked at on this present ([`should_poll_options`]).
     fn polls(&self, count: u32, has_inputs: bool) -> bool {
-        should_poll_options(self.asked, count, has_inputs, self.had_inputs)
+        self.ask_now || should_poll_options(self.asked, count, has_inputs, self.had_inputs)
     }
 
     /// DLSS-G's answer to a request for `want`: the amount is kept only when it took it, so a
@@ -1358,12 +1363,31 @@ fn effective_frames(asked: u32, most: u32, has_inputs: bool, mapped: bool, curre
     if has_inputs { asked.min(most) } else { 0 }
 }
 
+/// Whether DLSS-G took the options `slDLSSGSetOptions` answered `r` to: `eOk`, or 39 `eWarnOutOfVRAM`, a warning
+/// with the options set all the same (the card's memory past its budget). Taking 39 for a refusal asked again
+/// every 8th present, and every request restarts Streamline's count of presented frames: almost no frame was
+/// generated on a full card. After Darner (`streamline.rs`, its "DLSS Frame Generation switched": 39 taken as
+/// set, 1,828 requests and no generated frame in one run on a full 12 GB card before). Only for this call:
+/// [`sl::SlResult::is_ok`] stays `eOk` alone for every other one.
+fn options_taken(r: sl::SlResult) -> bool {
+    r.is_ok() || r == sl::SlResult::eWarnOutOfVRAM
+}
+
+/// `eWarnOutOfVRAM` was said once ([`options_taken`]).
+static OUT_OF_VRAM_TOLD: AtomicBool = AtomicBool::new(false);
+
 /// Right before the proxy's `Present` of the title's present number `frame`: generation on
 /// (once), and for a frame the upscale ran in, its constants and its depth and motion vectors
 /// (valid until this present: the next frame's lists come after it on the queue), with the copy
 /// of the picture without the interface ([`before_target_draw`]) of `presented`, the host texture
 /// presented when it is one plane (`None`: two planes composed).
-pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
+///
+/// `ui` is the layer of our overlays (`crate::host`'s `ui_layer`: the back buffer's size, premultiplied, in the
+/// pixel-shader-resource state, already laid over the back buffer), drawn there while DLSS-G generates: tagged as the
+/// interface's colour and alpha (`kBufferTypeUIColorAndAlpha`) on a present with no picture without the interface,
+/// so that generated frames keep our overlays where they are. With that picture tagged they are part of the
+/// interface DLSS-G keeps apart already (in the back buffer, not in the copy taken in front of the title's interface).
+pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource>) {
     let Some(fg) = state() else { return alone::present_start() };
     // The G-buffer pass of the frame this present shows (submitted before it).
     gbuffer_at_present();
@@ -1406,6 +1430,8 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     // and whenever the menu changed it (looked at twice a second or so): no restart, the proxy
     // swap chain stays.
     if s.polls(count, has_inputs) {
+        // An unmapped present keeps generation as it is: the switch back on waits for a mapped one.
+        s.ask_now &= !mapped;
         s.had_inputs |= has_inputs;
         let asked = wanted_now();
         // No more than the card and driver generate (DLSS 4.5 gives up to 5 here: 6x).
@@ -1425,10 +1451,20 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 mode: if want == 0 { sl::DLSSGMode::eOff } else { sl::DLSSGMode::eOn },
                 numFramesToGenerate: want.max(1),
                 flags: sl::DLSSGFlags::eRetainResourcesWhenOff,
+                // The swap chain's back buffers with `LEONIDA_FG_BACK_BUFFERS` (`crate::host`); 0, unset, without it.
+                numBackBuffers: crate::host::fg_back_buffers(),
                 ..Default::default()
             };
             let r = fg.sl.dlssg_set_options(&VIEWPORT, &options);
-            let taken = r.is_ok();
+            let taken = options_taken(r);
+            let over_budget = taken && r == sl::SlResult::eWarnOutOfVRAM && want > 0;
+            if over_budget && !OUT_OF_VRAM_TOLD.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    result = %r,
+                    frames = want + 1,
+                    "frame generation: DLSS-G took the amount with the card's memory past its budget (eWarnOutOfVRAM): kept as set, not asked again; generated frames may come unevenly"
+                );
+            }
             if s.answered(want, taken) {
                 tracing::warn!(result = %r, frames = want + 1, "frame generation: DLSS-G refused the amount; asked again at the next poll");
             }
@@ -1569,6 +1605,21 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                     tags.push(sl::ResourceTag::null(sl::kBufferTypeHUDLessColor));
                 }
             }
+            // Our overlays' layer, where no picture without the interface stands for them (see above).
+            const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+            let ui = ui.filter(|_| hudless.is_none());
+            let mut ui_res = ui.map(|t| sl::Resource::d3d12_tex2d(t.as_raw(), PIXEL_SHADER_RESOURCE));
+            if let (Some(res), Some(t)) = (ui_res.as_mut(), ui) {
+                // SAFETY: a live texture.
+                let desc = unsafe { t.GetDesc() };
+                let whole = Some(sl::Extent { top: 0, left: 0, width: desc.Width as u32, height: desc.Height });
+                tags.push(sl::ResourceTag::new(res, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eValidUntilPresent, whole));
+                if !UI_EVER_TAGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(index, "frame generation: our overlays' layer is tagged as the interface (kBufferTypeUIColorAndAlpha; first present; LEONIDA_HUD_AFTER_FG=0: not)");
+                }
+            } else if UI_EVER_TAGGED.load(Ordering::Relaxed) {
+                tags.push(sl::ResourceTag::null(sl::kBufferTypeUIColorAndAlpha));
+            }
             // SAFETY: live resources (their host copies are held through the call; our copy of the
             // picture without the interface by `hudless`), in the states they will be in at the
             // present; no list needed for eValidUntilPresent.
@@ -1585,6 +1636,8 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
 
 /// The present now ending had constants and tags.
 static PRESENT_TAGGED: AtomicBool = AtomicBool::new(false);
+/// Our overlays' layer was tagged once ([`present_start`]): presents without it untag it.
+static UI_EVER_TAGGED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the last present had a fresh G-buffer pass or upscale ([`present_start`]'s resets).
 static LAST_FRESH: AtomicBool = AtomicBool::new(true);
@@ -1606,7 +1659,7 @@ fn reset_stale_on() -> bool {
 pub(crate) fn present_end(frame: u64) {
     let Some(fg) = state() else { return alone::present_end() };
     // (Only the presenter takes it: held as before, the sleep without the switch included.)
-    let _state = fg.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = fg.state.lock().unwrap_or_else(|e| e.into_inner());
     let index = FRAME.load(Ordering::Relaxed);
     let marking = markers_on();
     if marking {
@@ -1633,6 +1686,13 @@ pub(crate) fn present_end(frame: u64) {
             Ok(st) => {
                 let per = if st.status.0 == 0 { st.numFramesActuallyPresented.clamp(1, 6) } else { 1 };
                 SHOWN.store(per, Ordering::Relaxed);
+                if per > 1 && !GENERATED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        index,
+                        per,
+                        "frame generation: first frames generated (its memory is now in the card's use)"
+                    );
+                }
                 if index.is_multiple_of(600) || (index / POLL).is_power_of_two() {
                     tracing::info!(
                         index,
@@ -1644,6 +1704,7 @@ pub(crate) fn present_end(frame: u64) {
                         "frame generation: state (status 0 = working; 2 Reflex, 8 constants)"
                     );
                 }
+                watch_stuck(fg, &mut s, index, st.status.0 == 0, st.numFramesActuallyPresented, POLL);
             }
             Err(e) => {
                 SHOWN.store(1, Ordering::Relaxed);
@@ -1666,6 +1727,133 @@ pub(crate) fn present_end(frame: u64) {
 /// Frames shown per frame rendered (1 without generation working), as Streamline last said.
 static SHOWN: AtomicU32 = AtomicU32::new(1);
 
+// ---- Switched off and on ------------------------------------------------------------------------
+//
+// Two times DLSS-G is switched off by us and asked on again at the next present ([`State::ask_now`]),
+// with the options the F1 menu's off uses (its resources kept). After Darner (`streamline.rs`:
+// `resizing`, and `stuck_step` / `rearm_after` / `REARM_TRIES` after its `slDLSSGGetState`).
+
+/// Turns DLSS-G off (it is asked on again at the next present) and says what Streamline answered.
+fn switch_off(fg: &Fg, s: &mut State) -> sl::SlResult {
+    let off = sl::DLSSGOptions {
+        mode: sl::DLSSGMode::eOff,
+        flags: sl::DLSSGFlags::eRetainResourcesWhenOff,
+        ..Default::default()
+    };
+    let r = fg.sl.dlssg_set_options(&VIEWPORT, &off);
+    s.set = Some(0);
+    s.ask_now = true;
+    SHOWN.store(1, Ordering::Relaxed);
+    r
+}
+
+/// `LEONIDA_FG_RESIZE_OFF`: DLSS-G is switched off right before the swap chain's buffers are made again
+/// ([`resizing`]) and asked on again at the next present (Streamline's guide asks it, Darner does it); `0`: not,
+/// as before. On by default in the beta, where players try it.
+fn resize_off_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_RESIZE_OFF").as_deref()))
+}
+
+/// From `crate::host` right before the swap chain's `ResizeBuffers` (on the presenting thread, every present
+/// sent has run): with `LEONIDA_FG_RESIZE_OFF=1` DLSS-G, if it generates, is switched off first (the guide:
+/// off before a resize, as `Present` runs on its own thread then), and on again at the next present.
+pub(crate) fn resizing() {
+    if !resize_off_on() {
+        return;
+    }
+    let Some(fg) = state() else { return };
+    let mut s = fg.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.set.is_some_and(|want| want > 0) {
+        return;
+    }
+    let r = switch_off(fg, &mut s);
+    tracing::info!(result = %r, "frame generation: DLSS-G off for the swap chain's resize, on again at the next present (LEONIDA_FG_RESIZE_OFF)");
+}
+
+/// The watch on DLSS-G showing one frame a present while it generates: presents in a row so far, and
+/// switches in a row that did not bring the generated frames back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Stuck {
+    presents: u32,
+    tries: u32,
+}
+
+/// Switches in a row that do not bring the generated frames back before DLSS-G is left as it is: with the
+/// title's window not in front it shows one frame a present until it is again, and a switch does not change
+/// that (Darner: 45 switches in one run, all without focus).
+const REARM_TRIES: u32 = 3;
+/// `LEONIDA_FG_REARM=1`'s presents.
+const REARM_PRESENTS: u32 = 90;
+
+/// `LEONIDA_FG_REARM`: presents in a row with one frame shown (status 0, frames asked) after which DLSS-G is
+/// switched off and on again ([`watch_stuck`]); unset or `1`: 90 (about five seconds at the rates it is used at,
+/// Darner's; on by default in the beta); `0`: never, as before; a larger number: that many. Read once.
+fn rearm_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    *AFTER.get_or_init(|| rearm_after_for(std::env::var("LEONIDA_FG_REARM").ok().as_deref()))
+}
+
+fn rearm_after_for(value: Option<&str>) -> u32 {
+    match value.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
+        Some(0) => 0,
+        None | Some(1) => REARM_PRESENTS,
+        Some(n) => n,
+    }
+}
+
+/// One look at DLSS-G's state for the watch: what it was, the frames it generates per rendered one as last
+/// taken (0 off), whether its status is 0, the frames it showed on the last present, the presents since the
+/// last look and the limit ([`rearm_after`]); what it is now, and whether to switch off and on. A present with
+/// more than one frame shown starts both counts again; after [`REARM_TRIES`] switches in a row that did not, it
+/// waits for one. Seen by Darner on an RTX 4070: after Streamline's "Couldn't lock the mutex on sync present -
+/// will skip the present" DLSS-G stayed on with status 0 and showed one frame a present for minutes.
+fn stuck_step(was: Stuck, generating: u32, working: bool, shown: u32, seen: u32, limit: u32) -> (Stuck, bool) {
+    if shown >= 2 {
+        return (Stuck::default(), false);
+    }
+    if limit == 0 || generating == 0 || !working || was.tries >= REARM_TRIES {
+        return (Stuck { presents: 0, ..was }, false);
+    }
+    let presents = was.presents.saturating_add(seen);
+    if presents >= limit {
+        (Stuck { presents: 0, tries: was.tries + 1 }, true)
+    } else {
+        (Stuck { presents, ..was }, false)
+    }
+}
+
+/// Times DLSS-G was switched off and on again because it showed one frame a present.
+static REARMS: AtomicU32 = AtomicU32::new(0);
+
+/// [`stuck_step`] at `present_end`'s look at DLSS-G's state (every `seen` presents), and the switch.
+fn watch_stuck(fg: &Fg, s: &mut State, index: u32, working: bool, shown: u32, seen: u32) {
+    let limit = rearm_after();
+    if limit == 0 {
+        return;
+    }
+    let before = s.stuck;
+    let (after, rearm) = stuck_step(before, s.set.unwrap_or(0), working, shown, seen, limit);
+    s.stuck = after;
+    if after.tries == REARM_TRIES && before.tries < REARM_TRIES {
+        tracing::warn!(
+            tries = REARM_TRIES,
+            "frame generation: DLSS-G still shows one frame a present after being switched off and on that many times in a row (the window without focus does so too): left as it is until it shows more again (LEONIDA_FG_REARM)"
+        );
+    }
+    if rearm {
+        let r = switch_off(fg, s);
+        let rearms = REARMS.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(
+            index,
+            presents = limit,
+            rearms,
+            result = %r,
+            "frame generation: DLSS-G showed one frame a present that long with frames asked (status 0): switched off, on again at the next present (LEONIDA_FG_REARM)"
+        );
+    }
+}
+
 /// For the frame-rate texts: frames shown per frame rendered; 1 when generation is off or failing.
 pub(crate) fn shown_per_frame() -> u32 {
     if let Some(per) = crate::fsr::shown_per_frame() {
@@ -1677,6 +1865,18 @@ pub(crate) fn shown_per_frame() -> u32 {
 /// Whether Streamline is presenting (the presenter's swap chain is its proxy).
 pub(crate) fn active() -> bool {
     state().is_some()
+}
+
+/// Streamline has said at least once that it generates frames ([`SHOWN`] above 1). Kept once set: what
+/// DLSS frame generation makes on the card stays there while the window is not focused or the F1 menu turns
+/// it off (nothing frees it), so it stays in the card's use.
+static GENERATED: AtomicBool = AtomicBool::new(false);
+
+/// Whether frame generation runs, so that its memory is in the card's use (`crate::resource::room_line`):
+/// FidelityFX's swap chain generating now (turned off, its context is destroyed and its memory freed), or
+/// Streamline presenting and having generated frames this run (see [`GENERATED`]).
+pub(crate) fn generating() -> bool {
+    crate::fsr::shown_per_frame().is_some() || active() && GENERATED.load(Ordering::Relaxed)
 }
 
 // ---- The picture without the interface ----------------------------------------------------------
@@ -1700,11 +1900,26 @@ pub(crate) fn active() -> bool {
 // from trustno1-coder/VIctory-NVIDIA (GPL-3.0-or-later): its `streamline.rs` `INTERFACE_COMPOSITE`,
 // `before_target_draw`, `hudless_texture`, `hudless_submitted`, `hudless_for` and the bookkeeping
 // `HUD_PENDING` / `HUD_SUBMITTED`; its `draw.rs` `before_shown_target`.
+//
+// On Series S the title presents two planes, the scene and the interface over it, which `crate::host` composes
+// into the back buffer, and there is no interface composite to copy in front of: with
+// `LEONIDA_FG_HUDLESS_PLANES=1` ([`hudless_planes_wanted`], off by default) the composer draws the scene alone
+// into a texture of ours of the back buffer's size and format (`crate::compose::Composer::record_scene_only`),
+// handed over with [`planes_hudless`] and tagged at [`present_start`] as the picture without the interface.
+// Ported from Darner (TrustNo1/Darner, GPL-3.0-or-later) `streamline.rs` `present_begins` (two planes: the scene
+// tagged as `BUFFER_HUDLESS_COLOR`).
 
 /// `LEONIDA_FG_HUDLESS` (on; `0` off): the picture without the interface is copied and tagged.
 fn hudless_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_HUDLESS").as_deref()))
+}
+
+/// `LEONIDA_FG_HUDLESS_PLANES` (on by default in the beta, `0` turns it off): on Series S, where two planes are composed, the scene alone
+/// is drawn and tagged as the picture without the interface ([`hudless_planes_wanted`]).
+fn hudless_planes_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_HUDLESS_PLANES").as_deref()))
 }
 
 /// A switch that is on unless it says `0`.
@@ -1720,6 +1935,35 @@ static HUDLESS_ON: AtomicBool = AtomicBool::new(false);
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
     HUDLESS_ON.load(Ordering::Relaxed)
+}
+
+/// Whether the composer draws the scene alone for this present (`crate::host`, two planes composed): frames are
+/// generated, [`hudless_switch`] is on (as last present said, [`hudless_wanted`]) and `LEONIDA_FG_HUDLESS_PLANES=1`.
+#[inline]
+pub(crate) fn hudless_planes_wanted() -> bool {
+    hudless_wanted() && hudless_planes_switch()
+}
+
+/// The scene alone drawn for the present about to be made ([`planes_hudless`]), taken by it ([`hudless_at_present`]).
+static PLANES_HUDLESS: Mutex<Option<Held>> = Mutex::new(None);
+
+/// From `crate::host` before each [`present_start`]: the texture the scene alone was drawn into for this present
+/// and its size (the back buffer's), or `None` (one plane, bars, the switch off). Set at every present, so none is
+/// left standing for a later one.
+pub(crate) fn planes_hudless(drawn: Option<(ID3D12Resource, [u32; 2])>) {
+    if let Some((texture, size)) = &drawn {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            // SAFETY: a live texture.
+            let format = unsafe { texture.GetDesc() }.Format.0;
+            tracing::info!(
+                ?size,
+                format,
+                "frame generation: two planes, the scene alone is drawn for the picture without the interface (LEONIDA_FG_HUDLESS_PLANES=1; first time)"
+            );
+        }
+    }
+    *lock(&PLANES_HUDLESS) = drawn.map(|(texture, size)| Held { texture, size });
 }
 
 /// The title's interface composite where the interface is no plane of the present (Series X): one
@@ -2048,11 +2292,12 @@ pub(crate) fn hudless_submitted(id: u64) {
 
 /// At each present, from [`present_start`] with `generating` (frames are generated now): whether draws
 /// are looked at from now on, the texture presented noted (`presented`: the one plane, `None` when two
-/// are composed), and the copy that belongs to this present, if any.
+/// are composed), and the copy that belongs to this present, if any: with two planes, the scene alone drawn for it
+/// ([`planes_hudless`]).
 fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> Option<Held> {
+    let planes = lock(&PLANES_HUDLESS).take();
     let on = generating && hudless_switch();
-    let was = HUDLESS_ON.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if on && !HUDLESS_ON.load(Ordering::Relaxed) {
         static TOLD: AtomicBool = AtomicBool::new(false);
         if !TOLD.swap(true, Ordering::Relaxed) {
             tracing::info!(
@@ -2060,6 +2305,22 @@ fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> O
             );
         }
     }
+    let held = hudless_copy_at_present(on, presented);
+    // Two planes (no one plane presented): the scene alone drawn for this present stands for the copy.
+    if on && presented.is_none() { planes } else { held }
+}
+
+/// Leonida: the same copy for FSR 3 frame generation (`crate::fsr`, whose presents have no Streamline state and so
+/// never reach [`present_start`]'s share): `on` arms the draws (FidelityFX generates and
+/// `LEONIDA_FSR_FRAMEGEN_HUDLESS`, on unless `0`), and the copy of `presented` (Series X's one plane)
+/// that belongs to this present comes back with its size, always a copy's destination.
+pub(crate) fn hudless_for_fsr(on: bool, presented: Option<&ID3D12Resource>) -> Option<(ID3D12Resource, [u32; 2])> {
+    hudless_copy_at_present(on, presented).map(|held| (held.texture, held.size))
+}
+
+/// [`hudless_at_present`] once its switch is read: draws looked at from now on (`on`) or not, and the copy.
+fn hudless_copy_at_present(on: bool, presented: Option<&ID3D12Resource>) -> Option<Held> {
+    let was = HUDLESS_ON.swap(on, Ordering::Relaxed);
     if !on {
         if was {
             // Generation went off: nothing older stands for a frame when it comes on again. (The
@@ -2068,7 +2329,8 @@ fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> O
         }
         return None;
     }
-    let texture = presented?.as_raw() as usize;
+    let presented = presented?;
+    let texture = presented.as_raw() as usize;
     PRESENTED_TEXTURES.note(texture);
     match lock(&COPIES).presented(texture) {
         Taken::Copy(held) => Some(held),
@@ -2245,6 +2507,10 @@ pub(crate) struct Inputs {
     pub(crate) motion: (ID3D12Resource, u32),
     /// An upscale ran since the last present.
     pub(crate) fresh: bool,
+    /// The motion vectors still hold the camera's jitter (what DLSS-G is told, `motionVectorsJittered`).
+    pub(crate) mv_jittered: bool,
+    /// They are an upscale's (the title's FidelityFX dispatch), not the G-buffer pass's ([`gbuffer`]).
+    pub(crate) from_upscale: bool,
 }
 
 /// Leonida: at a present without Streamline ([`present_start`] takes them with it): [`Inputs`], if anything was
@@ -2278,7 +2544,92 @@ pub(crate) fn inputs_for_present() -> Option<Inputs> {
         depth: look(l.depth)?,
         motion: look(l.motion)?,
         fresh,
+        mv_jittered: l.mv_jittered,
+        from_upscale: UPSCALE_TAGS.load(Ordering::Relaxed),
     })
+}
+
+#[cfg(test)]
+mod switched_tests {
+    use super::{
+        REARM_PRESENTS, REARM_TRIES, State, Stuck, options_taken, rearm_after_for, should_poll_options, sl::SlResult,
+        stuck_step,
+    };
+
+    #[test]
+    fn out_of_vram_is_taken_and_other_answers_are_not() {
+        assert!(options_taken(SlResult::eOk));
+        assert!(options_taken(SlResult::eWarnOutOfVRAM));
+        assert!(options_taken(SlResult(39)));
+        for code in [1, 2, 3, 33, 38, 40, -1] {
+            assert!(!options_taken(SlResult(code)), "{code} is a refusal");
+        }
+        // Every other call still takes `eOk` alone.
+        assert!(!SlResult::eWarnOutOfVRAM.is_ok());
+    }
+
+    #[test]
+    fn an_out_of_vram_answer_is_kept_and_not_asked_again() {
+        let mut s = State { set: Some(0), asked: true, had_inputs: true, ..State::default() };
+        assert!(!s.answered(1, options_taken(SlResult::eWarnOutOfVRAM)), "not told as a refusal");
+        assert_eq!(s.set, Some(1));
+        assert_eq!(s.refused, 0);
+    }
+
+    #[test]
+    fn a_switch_off_asks_again_at_the_next_present() {
+        let mut s = State { set: Some(1), asked: true, had_inputs: true, ..State::default() };
+        assert!(!s.polls(3, true));
+        s.ask_now = true;
+        assert!(s.polls(3, true), "not only at the next 8th present");
+        assert!(should_poll_options(true, 8, true, true));
+    }
+
+    #[test]
+    fn the_rearm_switch_is_off_unless_set() {
+        assert_eq!(rearm_after_for(None), REARM_PRESENTS);
+        assert_eq!(rearm_after_for(Some("0")), 0);
+        assert_eq!(rearm_after_for(Some("on")), REARM_PRESENTS);
+        assert_eq!(rearm_after_for(Some("1")), REARM_PRESENTS);
+        assert_eq!(rearm_after_for(Some(" 240 ")), 240);
+    }
+
+    /// Looks every 10 presents, generating 1 frame, status 0, one frame shown: the looks that switch.
+    fn switches(limit: u32, looks: u32, shown_at: impl Fn(u32) -> u32) -> Vec<u32> {
+        let mut stuck = Stuck::default();
+        let mut at = Vec::new();
+        for look in 1..=looks {
+            let (next, rearm) = stuck_step(stuck, 1, true, shown_at(look), 10, limit);
+            stuck = next;
+            if rearm {
+                at.push(look);
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn one_frame_a_present_that_long_switches_at_most_three_times_in_a_row() {
+        // 90 presents = 9 looks; then three switches in a row and no more.
+        assert_eq!(switches(90, 60, |_| 1), vec![9, 18, 27]);
+        // Frames shown again after the second switch: both counts start again.
+        assert_eq!(switches(90, 60, |look| if look == 20 { 2 } else { 1 }), vec![9, 18, 29, 38, 47]);
+        // Generated frames shown all along: never.
+        assert!(switches(90, 60, |_| 2).is_empty());
+        // Switch off (limit 0): never.
+        assert!(switches(0, 60, |_| 1).is_empty());
+    }
+
+    #[test]
+    fn not_generating_or_a_failure_status_is_not_counted() {
+        let was = Stuck { presents: 80, tries: 1 };
+        assert_eq!(stuck_step(was, 0, true, 1, 10, 90), (Stuck { presents: 0, tries: 1 }, false), "off");
+        assert_eq!(stuck_step(was, 1, false, 1, 10, 90), (Stuck { presents: 0, tries: 1 }, false), "status not 0");
+        assert_eq!(stuck_step(was, 1, true, 1, 10, 90), (Stuck { presents: 0, tries: 2 }, true));
+        let spent = Stuck { presents: 0, tries: REARM_TRIES };
+        assert_eq!(stuck_step(spent, 1, true, 1, 10, 90), (spent, false));
+        assert_eq!(stuck_step(spent, 1, true, 3, 10, 90), (Stuck::default(), false));
+    }
 }
 
 #[cfg(test)]

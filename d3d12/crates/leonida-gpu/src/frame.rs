@@ -305,11 +305,17 @@ fn set_handles(handles: &[usize]) {
 
 /// Waits for one of `handles` (or all of them), up to `limit`; the index of
 /// the one that ended it. Without handles to wait on (not Windows) it only sleeps.
+/// Milliseconds of a wait, rounded up: 0.7 ms truncated to 0 made a wait
+/// with handles end at once, before the tick it waited for.
+fn millis_up(limit: Duration) -> u128 {
+    limit.as_nanos().div_ceil(1_000_000)
+}
+
 fn wait_handles(handles: &[usize], all: bool, limit: Duration) -> Option<usize> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
-        let ms = u32::try_from(limit.as_millis())
+        let ms = u32::try_from(millis_up(limit))
             .ok()
             .filter(|&m| m != INFINITE)
             .unwrap_or(INFINITE);
@@ -528,6 +534,15 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait shorter than a millisecond is not cut to none.
+    #[test]
+    fn wait_milliseconds_round_up() {
+        assert_eq!(millis_up(Duration::from_micros(700)), 1);
+        assert_eq!(millis_up(Duration::from_millis(16)), 16);
+        assert_eq!(millis_up(Duration::from_micros(16_001)), 17);
+        assert_eq!(millis_up(Duration::ZERO), 0);
+    }
 
     #[test]
     fn waits_end_on_ticks_and_count_frames() {

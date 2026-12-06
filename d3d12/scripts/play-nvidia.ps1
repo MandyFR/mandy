@@ -58,7 +58,9 @@
 #                  a frame (median, two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080.
 # -Adapter         on a PC with more than one card, the one to use: part of its name (-Adapter 5060) or its index
 #                  (-Adapter '#1'). Default: Windows' default card.
-# -Build           target\diag (the default, the build all measurements are of) or target\release
+# -Build           target\diag (the default, the build all measurements are of) or target\release (built without
+#                  the diagnostics feature: what the launcher's PLAY runs). Either is built here when it is missing,
+#                  and the release build takes the D3D12 folder of target\diag (get-d3d12.ps1's) beside it.
 # -DlssDir         the folder with nvngx_dlss.dll, if not nvidia-sdk\DLSS\lib\Windows_x86_64\rel
 # -StreamlineDir   the folder with sl.interposer.dll (frame generation), if not nvidia-sdk\Streamline\bin\x64
 # -NoPrecompile    skip shader translation and pipeline warming before starting
@@ -157,16 +159,32 @@ if ($wantDlss -and -not $DlssDir) {
     Write-Host "repository's folder) fetches them from NVIDIA once, about 70 MB, with frame generation's."
 }
 
-# The build: made here if there is none, and made again with DLSS once its SDK is there (the diag build only),
+# The build: made here if there is none, and made again with DLSS once its SDK is there (either build),
 # whatever this start's switches ask for: the F1 menu's saved settings are read further down, and a DLSS choice saved
 # there stands behind a replayed -Resolution too. Asked for only when the switches wanted DLSS, that build was never
 # made for such a start, which fell back from DLSS every time (D3D12-F1-DLSS-REBUILD). -NoDlss: not for this start.
+# A release start with crash breadcrumbs asked for (LEONIDA_D3D12_DRED 1 or light: the F1 menu's Crash breadcrumbs On,
+# saved for SAVE AND RESTART, or -More) runs the diag build: only it records them (the launcher's runtime_build does the
+# same, and the game shows its Diagnostic mode pill). faults stays on the release build. -More wins over the menu's file
+# as below, except in a start the menu's SAVE AND RESTART made, where the menu's value was chosen last.
+if ($Build -eq 'release') {
+    $menuDred = Get-Content (Join-Path $root 'leonida-settings.txt') -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match '^\s*LEONIDA_D3D12_DRED\s*=' } | Select-Object -Last 1
+    $menuDred = if ($menuDred) { ($menuDred -split '=', 2)[1].Trim() } else { $null }
+    $dredAsked = if ($More.ContainsKey('LEONIDA_D3D12_DRED') -and -not ($MenuRestart -and $null -ne $menuDred)) {
+        "$($More.LEONIDA_D3D12_DRED)"
+    } else { "$menuDred" }
+    if ($dredAsked -and $dredAsked -ne '0' -and $dredAsked -ne 'faults') {
+        Write-Host "Crash breadcrumbs are on (LEONIDA_D3D12_DRED=$dredAsked): this start runs the diag build, the one that records them."
+        $Build = 'diag'
+    }
+}
 $leonida = Join-Path $root "target\$Build\leonida.exe"
 $built = Join-Path $root "target\$Build\built-with.txt"
 $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
 $canDlss = -not $NoDlss -and (Test-Path $sdkDlssLib)
 # A build noted as made without DLSS, and the SDK here: it is made again.
-$stale = $Build -eq 'diag' -and $canDlss -and -not $hasDlss -and (Test-Path $built)
+$stale = $canDlss -and -not $hasDlss -and (Test-Path $built)
 $noCargo = -not (Get-Command cargo -ErrorAction SilentlyContinue)
 if ($stale -and $noCargo -and (Test-Path $leonida)) {
     # The build that is here still runs: only DLSS waits for cargo.
@@ -175,13 +193,31 @@ if ($stale -and $noCargo -and (Test-Path $leonida)) {
     # Nothing is built in a dry run: it says what a start does first, and prints the settings of the start after it.
     Write-Host "NVIDIA's SDK is here: a start builds the layer again with DLSS first."
     $hasDlss = $true
-} elseif (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
+} elseif (-not $DryRun -and (-not (Test-Path $leonida) -or $stale)) {
     if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; exit 1 }
-    Write-Host 'Building the layer (a few minutes the first time) ...'
-    & (Join-Path $PSScriptRoot 'build-nvidia.ps1')
+    Write-Host "Building the layer, $Build build (a few minutes the first time) ..."
+    & (Join-Path $PSScriptRoot 'build-nvidia.ps1') -Build $Build
     $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
 }
-if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1)."; exit 1 }
+if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1 -Build $Build)."; exit 1 }
+# The copy's D3D12 folder is target\diag\D3D12 (get-d3d12.ps1 and the launcher's Direct3D 12 menu put the Agility SDK
+# there): another build gets the same runtime beside its exe, copied when it differs. Nothing is removed here: the
+# launcher's "Windows (built in)" removes the folder of every build.
+if ($Build -ne 'diag' -and -not $DryRun) {
+    $sharedD3d12 = Join-Path $root 'target\diag\D3D12'
+    $ownD3d12 = Join-Path (Split-Path $leonida) 'D3D12'
+    $sharedCore = Join-Path $sharedD3d12 'D3D12Core.dll'
+    $ownCore = Join-Path $ownD3d12 'D3D12Core.dll'
+    if ((Test-Path -LiteralPath $sharedCore -PathType Leaf) -and (-not (Test-Path -LiteralPath $ownCore -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $sharedCore).Hash -ne (Get-FileHash -LiteralPath $ownCore).Hash)) {
+        try {
+            New-Item -ItemType Directory -Force -Path $ownD3d12 -ErrorAction Stop | Out-Null
+            Get-ChildItem -LiteralPath $sharedD3d12 -File -ErrorAction Stop |
+                Copy-Item -Destination $ownD3d12 -Force -ErrorAction Stop
+            Write-Host "The D3D12 runtime of target\diag\D3D12 copied beside the $Build build."
+        } catch { Write-Host "The D3D12 runtime of target\diag\D3D12 could not be copied to ${ownD3d12}: $($_.Exception.Message)" }
+    }
+}
 # Windows 10's own Direct3D 12 stops at shader model 6.5 and refuses every translated pipeline (6.6): there the
 # exe needs Microsoft's newer runtime beside it, which it asks Windows for (apps\leonida\src\agility.rs).
 # Nothing is downloaded here: Get-D3D12.cmd fetches it once.
@@ -868,7 +904,7 @@ if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
     # Said, not done in silence: the F1 menu's choice looked lost ("it reverts") with nothing on screen to say why.
     $why = if ($NoDlss) { '-NoDlss was given, or the launcher found a card that is not NVIDIA' }
         elseif (-not $DlssDir) { "NVIDIA's DLSS files are not here (Get-NVIDIA-DLSS.cmd in the repository's folder fetches them)" }
-        else { 'the layer was built without DLSS (target\diag\built-with.txt): scripts\build-nvidia.ps1 builds it again with DLSS' }
+        else { "the layer was built without DLSS (target\$Build\built-with.txt): scripts\build-nvidia.ps1 -Build $Build builds it again with DLSS" }
     $instead = if ($console -eq 'series-x') { "the title's own upscaler" } else { 'the stretch to the screen' }
     Write-Host "DLSS is chosen but cannot run on this start: $why. This start uses $instead."
     if ($console -eq 'series-x') { $settings.Remove('LEONIDA_UPSCALE') } else { $settings.LEONIDA_UPSCALE = 'stretch' }
@@ -954,11 +990,24 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') {
             Write-Host 'FSR 3 frame generation asked for: DLSS frame generation is left off (one or the other).'
             $settings.Remove('LEONIDA_FRAME_GEN')
         }
-        # Generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures: they
-        # are left a fifth of its budget (VIctory-NVIDIA's play.rs does the same for it), unless a share is set.
-        if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
     }
 }
+# Begin of the frame generation room block.
+# Leonida: frame generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures.
+# With frame generation on from the start (DLSS's, LEONIDA_FRAME_GEN 2 to 6, or FSR 3's) they are left a fifth of the
+# budget (LEONIDA_TEXTURE_ROOM_PERCENT=80, as Darner's play.rs), unless a share is set. The runtime's
+# LEONIDA_ROOM_LINE_FG (on unless 0) goes with it: idle textures are let go from 2 % under that line instead of from
+# 88 %, so that new ones are not refused between 80 and 88 % with their slots null (black surfaces, plants gone: #3206
+# took the 80 % off FSR 3's for that), and on cards with a budget of 13 GB or more the line goes up once frames are
+# generated, since the generation's memory is then in the use the line is weighed against
+# (crates/leonida-gpu/src/resource.rs, room_line_for). -More @{LEONIDA_ROOM_LINE_FG='0'} keeps the 80 % with the
+# rules from before, for an A/B.
+$fgAtStart = ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -notin '0', '1') -or
+    $settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto'
+if ($fgAtStart -and -not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) {
+    $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80'
+}
+# End of the frame generation room block.
 # Leonida: AMD's FSR 4 upscaler (-More @{LEONIDA_UPSCALE='fsr4'}), after Darner's: its DLL is looked for where FSR 3's
 # are. The layer checks its signature and that the card is AMD's; without either it stretches, as said here.
 if ($settings.LEONIDA_UPSCALE -eq 'fsr4') {
@@ -1297,8 +1346,17 @@ if (-not $NoPrecompile) {
                 ForEach-Object { $noted[$_.Name] = $_.Length }
             if ($noted.Count) { $noted.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)".TrimEnd() } | Set-Content -Path $dxNoted -Encoding ascii }
         }
+        # Leonida: 4 GB is full only under the driver's default Shader Cache Size. Set to Unlimited, a file grows past
+        # it and keeps what is compiled: an RTX 3090 on Unlimited was told "full" at 4 GB and its next start would
+        # have emptied this game's cache and made all 83,554 pipelines again (2026-12-06). The driver is asked first
+        # (`leonida nv-profile --cache`, 0: Unlimited); without an answer the size alone tells, as before.
+        $nvUnlimited = $false
+        if ($env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
+            & $leonida nv-profile --cache 2>$null | Out-Null
+            $nvUnlimited = $LASTEXITCODE -eq 0
+        }
         $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
-                $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
+                -not $nvUnlimited -and $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
         if ($dxFull.Count) {
             Write-Warning ("NVIDIA's shader cache for this game is full ($($dxFull[0].FullName), 4 GB): what was compiled just now " +
                 "is not kept, and the game will compile it again while it runs. Set 'Shader Cache Size' to Unlimited in the " +

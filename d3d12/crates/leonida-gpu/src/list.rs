@@ -918,6 +918,15 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
+    // The last reference: a wait recorded and never submitted goes with the
+    // list, before its address can be a new list's (one made open, with no
+    // Reset to take the wait off, would be held by it).
+    if !this.is_null() && object::refs(this) == 1 {
+        VALUE_WAITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(list, _)| list != this as usize);
+    }
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
@@ -1003,7 +1012,11 @@ pub(crate) struct Barrier {
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    alias: &mut Vec<crate::host::AliasWork<windows::Win32::Graphics::Direct3D12::ID3D12Resource>>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
@@ -1016,7 +1029,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            let (texture, before) = list.transition_queued(b.first, wanted, Some(alias))?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
@@ -1056,29 +1069,6 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         }),
         _ => None,
     }
-}
-
-/// The aliasing barrier that goes before the title's transition of a texture whose host copy is placed in a heap
-/// the alias pool's copies share (`crate::poolshare`, `LEONIDA_ALIAS_SHARE=1`): the title changes the state of a
-/// resource it takes into use, and whatever shares its memory is done with by then.
-///
-/// What Mandy sees of the title's barriers: the legacy ones ([`barrier`]), translated here, and not the enhanced
-/// ones, where a title names the undefined layout it puts a resource back to ([`barrier_groups`] only waits for
-/// shader writes). So the point where the title ends one resource and begins the next that shares its pages is
-/// not seen, and no discard is recorded (it would wipe a target the title reads again later in the frame): the
-/// transition is the only place to put the barrier, and sharing stays experimental.
-#[cfg(windows)]
-fn shared_copy_aliasing(b: &Barrier) -> Option<Barrier> {
-    // (`share`, not `enabled`: with the pool alone no copy is shared and no transition pays for the look.)
-    if b.kind != 0 || b.first.is_null() || !crate::poolshare::share() {
-        return None;
-    }
-    let texture = crate::resource::host_resource(b.first)?;
-    if !crate::poolshare::is_shared(texture) {
-        return None;
-    }
-    use windows::core::Interface;
-    Some(Barrier { kind: 1, flags: 0, first: std::ptr::null(), second: texture.as_raw() as u64, last: 0 })
 }
 
 /// Leonida: with the title's unordered access barrier on a depth texture that has a stencil plane, the same
@@ -1188,14 +1178,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
             // SAFETY: the title passes `count` barriers.
             let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            // (The aliasing work of a shared copy's first use in the list is not in the batch: it is recorded
+            // after it, below, so that a title copy the batch changes the state of (a render target made a
+            // texture, whose decompression writes memory) is done before the copy that takes its memory
+            // starts; and before any use of that copy, which has no transition of its own at its first use.
+            // Nor before the copy's transition, which made undefined a target the title had just drawn.
+            // `crate::poolshare::take_into_use` decides, in the prelude.)
+            let mut alias = Vec::new();
             let mut host: Vec<Barrier> = barriers
                 .iter()
-                .flat_map(|b| {
-                    shared_copy_aliasing(b)
-                        .into_iter()
-                        .chain(host_barrier(list, b))
-                        .chain(plane_twin_barrier(b))
-                })
+                .flat_map(|b| host_barrier(list, b, &mut alias).into_iter().chain(plane_twin_barrier(b)))
                 .collect();
             // Buffers have host copies, not resources the barrier can name:
             // a barrier on one waits for every shader write before it (unless
@@ -1221,6 +1213,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 };
                 // SAFETY: an open list and live resources.
                 unsafe { list.list.ResourceBarrier(host) };
+            }
+            if !alias.is_empty() {
+                list.record_alias(&mut alias);
             }
         });
     }
@@ -1438,7 +1433,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 frame_ms: up.frame_ms,
                 mv_jittered: up.mv_jittered,
             };
-            done = crate::dlss::record(&host.device, &list.list, &inputs);
+            done = crate::dlss::record(&host.device, &list.list, &inputs, &|held| list.hold(held));
             by_dlss = done;
             if done {
                 // LOCAL (11/26): frame generation's depth and motion vectors (crate::fg).
@@ -4021,6 +4016,18 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// A wait recorded by a list released without a Reset or a submission
+    /// goes with the list: a new list at the same address does not inherit it.
+    #[test]
+    fn a_released_list_takes_its_waits_along() {
+        let list: This = Box::into_raw(boxed(0, std::ptr::null(), false)).cast_const().cast();
+        object::add_ref(list);
+        let wait = ValueWait::new(0x1000, 3, 1, false, u32::MAX, 0);
+        VALUE_WAITS.lock().unwrap().push((list as usize, wait));
+        assert_eq!(list_release(list), 0);
+        assert!(!VALUE_WAITS.lock().unwrap().iter().any(|&(l, _)| l == list as usize));
     }
 
     /// What a list's wait keeps of the call's own arguments, through the two
