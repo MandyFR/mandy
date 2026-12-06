@@ -7330,6 +7330,8 @@ fn late_line(frames: f64) {
     crate::draw::batch_why_line(frames);
     crate::indirect::amplify::line(frames);
     crate::watch::port_guard_line(frames);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::tableslots::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::watch::fault_asks_line(frames);
     #[cfg(feature = "diagnostics")]

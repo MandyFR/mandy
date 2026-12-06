@@ -81,6 +81,12 @@ pub struct HeapEvents {
     /// handle with the frame counter, bound or not; a handle not stamped
     /// since it was written is bound for the first time. Once per draw.
     pub material_bind: Function,
+    /// the ray-tracing hit records' builder `(geometry, record, ..)` (six arguments): writes one 116-byte hit record at
+    /// `record`; `*geometry` is the material, and the record's dword at `hit_table_at` is not 0 when it names the
+    /// material's texture-index table (H[n], which it stamps). Detoured in diagnostics builds only
+    /// (`leonida_gpu` `tableslots`).
+    pub hit_record: Function,
+    pub hit_table_at: usize,
     /// the record pool's rebuild: writes one 48-byte record
     /// of the record pool (R3) when the set's word at `rebuild_at` is
     /// negative at entry; returns the record's index in its low bits.
@@ -275,6 +281,8 @@ pub struct MaterialInstances {
     /// In P: t, the texture-index table's slots (a byte; 4 bytes each).
     pub table_slots_at: usize,
     pub table_slot: usize,
+    /// The title's global that holds the record of view slot 0, from which a table's slot numbers count in records.
+    pub view_index_base: usize,
     /// In the bind descriptor (bytes): the table's root constant
     /// (`no_root_constant`: none) and its view flag (non-zero: bound as a
     /// view); either names the table. Then the count c of texture indices,
@@ -331,6 +339,9 @@ pub(crate) const HEAP_EVENTS: HeapEvents = HeapEvents {
         material_rebuild_textures: Function { rva: 0x249_A790, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
         // push r15, r14, r13.
         material_bind: Function { rva: 0x4DA_8BD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // push r15, r14, r13.
+        hit_record: Function { rva: 0x4EE_0570, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        hit_table_at: 64,
         // push r14, rsi, rdi, rbx.
         record_rebuild: Function { rva: 0x4F3_F640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         // push r15, r14, r13.
@@ -412,6 +423,7 @@ pub(crate) const HEAP_EVENTS: HeapEvents = HeapEvents {
             param_constant: 3,
             table_slots_at: 3325,
             table_slot: 4,
+            view_index_base: 0xA94_3AA8,
             bind_root_at: 0,
             bind_view_at: 1,
             bind_textures_at: 2,

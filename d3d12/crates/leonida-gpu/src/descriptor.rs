@@ -1151,7 +1151,7 @@ impl View {
     /// of resources or of memory) or memory the title placed a texture in:
     /// such views get host slots only for draws.
     #[cfg(windows)]
-    fn is_buffer(&self) -> bool {
+    pub(crate) fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
@@ -2311,6 +2311,45 @@ fn view_of_words([tag, i, generation]: [u32; 3]) -> Option<View> {
         return None;
     }
     view_at(i, generation)
+}
+
+/// Diagnostics: what the record at a handle names ([`named`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) enum Named {
+    /// The handle is no slot of a shader-visible view heap.
+    Outside,
+    /// No record of ours: the record's first word (0 from the title's free of the slot until its pool has it back,
+    /// `crate::view_slot_return`).
+    None(u32),
+    /// A record of a view that has ended (its resource was released).
+    Ended,
+    View(View),
+}
+
+/// Diagnostics: what the record at `handle` names, for a reader of slot numbers the title wrote into data
+/// (`crate::tableslots`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn named(handle: u64) -> Named {
+    // (The record is read under the heap list's lock, which keeps the heap.)
+    let record = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)).and_then(|&(_, _, at)| {
+            // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the `SHADER_HEAPS` lock we hold here.
+            let heap = unsafe { &*(at as *const Heap) };
+            if heap.samplers() || heap.index(handle).is_none() {
+                return None;
+            }
+            // SAFETY: the handle is a descriptor slot of a live heap, at least 12 bytes.
+            Some(unsafe { (handle as *const [u32; 3]).read_unaligned() })
+        })
+    };
+    let Some([tag, i, generation]) = record else {
+        return Named::Outside;
+    };
+    if tag != VIEW_TAG {
+        return Named::None(tag);
+    }
+    view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

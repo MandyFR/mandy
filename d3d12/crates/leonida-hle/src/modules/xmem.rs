@@ -3727,6 +3727,8 @@ fn set_heap_sink() {
         },
         transient_pool: feed::transient_pool,
         flipped: feed::flipped,
+        #[cfg(feature = "diagnostics")]
+        table: leonida_gpu::tableslots::table,
     });
 }
 
