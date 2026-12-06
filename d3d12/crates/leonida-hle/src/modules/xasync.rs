@@ -28,6 +28,8 @@ pub const PROVIDER: Guid = Guid {
 
 pub const E_PENDING: HRESULT = 0x8000_000A_u32 as i32;
 pub const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
+pub const E_UNEXPECTED: HRESULT = 0x8000_FFFF_u32 as i32;
+pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
@@ -153,29 +155,59 @@ impl Port {
 /// new one starts whenever more tasks wait than workers idle, so a callback
 /// that blocks on another never starves it. Workers stay for reuse.
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<Task>, usize)>,
+    /// Queued tasks, the number of idle workers and the number of workers.
+    state: Mutex<(VecDeque<Task>, usize, usize)>,
     ready: Condvar,
 }
 
-static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
-    ready: Condvar::new(),
-};
+static POOL: Pool = Pool::new();
+
+/// Starts a pool worker running the given loop, or says why it could not.
+type Spawn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(work).map(drop)
+}
 
 impl Pool {
+    const fn new() -> Pool {
+        Pool {
+            state: Mutex::new((VecDeque::new(), 0, 0)),
+            ready: Condvar::new(),
+        }
+    }
+
     fn submit(&'static self, task: Task) {
+        self.submit_with(task, spawn_thread);
+    }
+
+    fn submit_with(&'static self, task: Task, spawn: Spawn) {
         let mut state = lock(&self.state);
         state.0.push_back(task);
-        if state.0.len() > state.1 {
-            // A refused thread (out of resources) leaves the task queued for a
-            // worker that frees up; a panic here would abort the process.
-            if let Err(e) = std::thread::Builder::new().spawn(move || self.work()) {
+        if state.0.len() <= state.1 {
+            self.ready.notify_one();
+            return;
+        }
+        // Counted before it starts, so a worker never sees itself missing.
+        state.2 += 1;
+        if let Err(e) = spawn(Box::new(move || self.work())) {
+            state.2 -= 1;
+            if state.2 > 0 {
+                // A refused thread (out of resources) leaves the task queued
+                // for a worker that frees up; a panic here would abort the
+                // process.
                 tracing::error!("xasync: no thread for a pool worker ({e}); the task waits for a busy one");
                 self.ready.notify_one();
+                return;
             }
-        } else {
-            self.ready.notify_one();
+            // No worker at all would ever take it: run it here instead. Only
+            // this task can be queued, as every earlier one ran the same way.
+            tracing::error!("xasync: no thread for the first pool worker ({e}); the task runs on the caller's thread");
+            let task = state.0.pop_back();
+            drop(state);
+            if let Some(task) = task {
+                task.run(false);
+            }
         }
     }
 
@@ -904,10 +936,15 @@ pub fn pending_with(
                 // The call this thread belongs to, not the block's address: the
                 // title may begin another call on the block once this one is over.
                 let Some(call) = call(data.block) else {
-                    return S_OK;
+                    // Begin files the call before this runs; failing the
+                    // begin completes the block rather than leaving it pending.
+                    return E_UNEXPECTED;
                 };
                 let block = data.block as usize;
-                std::thread::spawn(move || {
+                // A refused thread fails the begin, which completes the call
+                // with the error; a panic here would abort the process (this
+                // is an `extern "system"` function).
+                let spawned = std::thread::Builder::new().spawn(move || {
                     let result = work.map_or(Err(E_ABORT), |work| work());
                     let (hr, len) = match &result {
                         Ok(bytes) => (S_OK, bytes.len()),
@@ -919,6 +956,10 @@ pub fn pending_with(
                     // A call already canceled is left alone (`done`), before the block is read.
                     complete_call(&call, block as *mut AsyncBlock, hr, len);
                 });
+                if let Err(e) = spawned {
+                    tracing::error!("xasync: no thread for a pending call ({e}); the call fails");
+                    return E_OUTOFMEMORY;
+                }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
@@ -1169,6 +1210,27 @@ mod tests {
             if canceled { 100 } else { context as u32 },
             Ordering::SeqCst,
         );
+    }
+
+    #[test]
+    fn a_pool_with_no_thread_runs_the_task_on_the_caller() {
+        static INLINE: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn mark(context: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            INLINE.fetch_add(context as u32, Ordering::SeqCst);
+        }
+        fn refuse(_: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+        }
+        // A pool of its own, so the shared one keeps its workers.
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        pool.submit_with(Task::new(3 as *mut c_void, mark), refuse);
+        assert_eq!(INLINE.load(Ordering::SeqCst), 3, "ran before submit returned");
+        pool.submit_with(Task::new(4 as *mut c_void, mark), refuse);
+        assert_eq!(INLINE.load(Ordering::SeqCst), 7);
+        let state = lock(&pool.state);
+        assert!(state.0.is_empty(), "nothing left waiting for a worker");
+        assert_eq!(state.2, 0, "no worker counted");
     }
 
     #[test]
