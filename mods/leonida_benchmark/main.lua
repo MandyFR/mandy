@@ -34,13 +34,14 @@ local function read_route()
     local w = {}
     for word in line:gmatch("%S+") do w[#w + 1] = word end
     if w[1] == "time" then
-      clock = { tonumber(w[2]) or 12, tonumber(w[3]) or 0 }
+      local h, m = math.tointeger(tonumber(w[2])), math.tointeger(tonumber(w[3]) or 0)
+      if h and m and h >= 0 and h < 24 and m >= 0 and m < 60 then clock = { h, m } else say("time ignored:", line) end
     elseif w[1] == "shot" and #w >= 15 then
       local n = {}
       for i = 3, #w do n[i] = tonumber(w[i]) end
       local ok = true
       for i = 3, 15 do ok = ok and n[i] ~= nil end
-      if ok and n[4] >= 0.02 and n[4] <= 600 then
+      if ok and n[4] >= 0.02 and n[4] <= 600 and n[3] >= 0 and n[3] <= 600 then
         shots[#shots + 1] = {
           name = w[2], group = group(w[2]), settle = n[3], fly = n[4],
           from = { n[6], n[7], n[8], n[9], n[10] }, to = { n[11], n[12], n[13], n[14], n[15] },
@@ -68,7 +69,7 @@ end
 -- next. Which way each axis turns the view is learnt from what the view does.
 local aim = { sign = { -1, 1 }, wrong = { 0, 0 }, stick = { 0, 0 }, off = 0, count = 0 }
 local REACH = { 50, 35 }
-local function steer(now, want)
+local function steer(now, want, counted)
   if aim.last then
     for a = 1, 2 do
       local pushed = aim.pushed[a]
@@ -82,7 +83,8 @@ local function steer(now, want)
     end
   end
   local off = { short(want[1] - now[1]), want[2] - now[2] }
-  aim.off, aim.count = aim.off + math.abs(off[1]), aim.count + 1
+  -- Counted while flying only: the settle before is the view catching up.
+  if counted then aim.off, aim.count = aim.off + math.abs(off[1]), aim.count + 1 end
   for a = 1, 2 do
     local far = math.abs(off[a])
     local near = math.max(0, math.min(1, (far - 0.5) / 5.5))
@@ -129,12 +131,12 @@ local function report(why)
   return text
 end
 
--- The natives asked for are done on the title's next update: what each batch was for, in the order asked.
+-- The natives asked for are done on the title's next update: what each batch was for, by its ticket.
 local asked = {}
 local function natives(what, list)
-  local ok, why = leonida.natives(list)
-  if ok then asked[#asked + 1] = what else say("natives not asked", why) end
-  return ok
+  local ticket, why = leonida.natives(list)
+  if ticket then asked[ticket] = what else say("natives not asked", why) end
+  return ticket
 end
 
 local state = "menu"
@@ -189,7 +191,7 @@ local function fly(now)
     { GET_GAMEPLAY_CAM_ROT, 2 },
   })
   if view and LOOK > 0 then
-    local x, y = steer(view, { place[5], place[4] })
+    local x, y = steer(view, { place[5], place[4] }, flying)
     leonida.look(x * LOOK, y * LOOK)
   end
   if not flying and since >= shot.settle then
@@ -223,7 +225,8 @@ end
 -- What the title answered, oldest first.
 local function answers()
   for _, batch in ipairs(leonida.native_results()) do
-    local what = table.remove(asked, 1)
+    local what = asked[batch.id]
+    asked[batch.id] = nil
     if what == "me" then
       local r = batch[1]
       if r and r[1] ~= 0 then
@@ -285,7 +288,10 @@ leonida.on("frame", function()
           leonida.game(string.format("time %d %d", clock[1], clock[2]))
           leonida.game("pause 1")
         end
-        natives("me", { { PLAYER_PED_ID } })
+        if not natives("me", { { PLAYER_PED_ID } }) then
+          say("the player's reference cannot be asked for (LEONIDA_GAME_ACTIONS=1?): the benchmark cannot run")
+          state = "done"
+        end
       end
     end
   elseif state == "start" then

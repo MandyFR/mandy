@@ -482,18 +482,29 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
             }
         })?,
     )?;
-    // natives({ {hash, slot, ...}, ... }) -> true, or nil and why: the title's natives, called in this order on
-    // its next update. Slots are integers (a float is its bits: f32_bits; a vector two slots: vector_slots).
+    // natives({ {hash, slot, ...}, ... }) -> the batch's ticket (an integer), or nil and why: the title's
+    // natives, called in this order on its next update. Slots are integers (a float is its bits: f32_bits; a
+    // vector two slots: vector_slots). This mod's batches are its own: no other mod takes their results.
+    let owner = leonida_menu::knobs::script_owner();
     t.set(
         "natives",
         lua.create_function(move |lua, list: Table| {
+            use leonida_menu::knobs::{MAX_NATIVE_SLOTS, MAX_NATIVES};
             let Some(hook) = leonida_menu::knobs::script() else {
                 return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
             };
+            let too_many = || format!("natives: at most {MAX_NATIVES} a batch, of {MAX_NATIVE_SLOTS} argument slots each");
             let mut calls = Vec::new();
             for call in list.sequence_values::<Table>() {
+                if calls.len() == MAX_NATIVES {
+                    return refused(lua, Value::Nil, too_many());
+                }
                 let mut slots = Vec::new();
                 for slot in call?.sequence_values::<i64>() {
+                    // The hash and its arguments.
+                    if slots.len() == MAX_NATIVE_SLOTS + 1 {
+                        return refused(lua, Value::Nil, too_many());
+                    }
                     slots.push(slot? as u64);
                 }
                 if slots.is_empty() {
@@ -502,21 +513,22 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
                 let hash = slots.remove(0);
                 calls.push((hash, slots));
             }
-            match (hook.natives)(calls) {
-                Ok(()) => one(lua, true),
+            match (hook.natives)(owner, calls) {
+                Ok(ticket) => one(lua, ticket as i64),
                 Err(why) => refused(lua, Value::Nil, why),
             }
         })?,
     )?;
-    // native_results() -> the batches done since the last call, oldest first: for each native its first four
-    // result slots as integers, or false when the title does not have it.
+    // native_results() -> this mod's batches done since its last call, oldest first: for each native its first
+    // four result slots as integers, or false when the title does not have it; `id` is the batch's ticket.
     t.set(
         "native_results",
         lua.create_function(move |lua, ()| {
             let batches = lua.create_table()?;
             let Some(hook) = leonida_menu::knobs::script() else { return Ok(batches) };
-            for batch in (hook.results)() {
+            for (ticket, batch) in (hook.results)(owner) {
                 let out = lua.create_table()?;
+                out.set("id", ticket as i64)?;
                 for result in batch {
                     match result {
                         Some(slots) => out.push(lua.create_sequence_from(slots.map(|s| s as i64))?)?,
@@ -546,13 +558,18 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
         })?,
     )?;
     // look(x, y): the right stick pushed this far (-1..1 each) until told otherwise; look(0, 0) lets it go.
+    // It is let go too when the mod stops (an error, disabled, the mods reloaded).
+    let s = shared.clone();
     t.set(
         "look",
         lua.create_function(move |lua, (x, y): (f64, f64)| {
             let Some(hook) = leonida_menu::knobs::script() else {
                 return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
             };
-            (hook.look)(x as f32, y as f32);
+            let axis = |v: f64| if v.is_finite() { v.clamp(-1.0, 1.0) as f32 } else { 0.0 };
+            let (x, y) = (axis(x), axis(y));
+            (hook.look)(x, y);
+            s.borrow_mut().looking = (x != 0.0 || y != 0.0).then_some(idx);
             one(lua, true)
         })?,
     )?;
@@ -563,7 +580,8 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
             let Some(hook) = leonida_menu::knobs::script() else {
                 return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
             };
-            (hook.exit)(seconds.unwrap_or(2.0) as f32);
+            let seconds = seconds.unwrap_or(2.0);
+            (hook.exit)(if seconds.is_finite() { seconds.clamp(0.0, 60.0) as f32 } else { 2.0 });
             one(lua, true)
         })?,
     )?;
