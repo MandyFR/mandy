@@ -3618,7 +3618,7 @@ fn register_commit_posts() {
 /// pager's placement and releases, for the 1.0.2.1 executable), go to the runtime's registry of title memory the title
 /// will not write again (`leonida_gpu::streamed`). Nothing is set with the switch off.
 fn set_streamed_sink() {
-    use leonida_gpu::streamed::{Release, Windows, placed, released};
+    use leonida_gpu::streamed::{Release, Windows, filled, placed, released};
     if !leonida_loader::streamed::asked() {
         return;
     }
@@ -3630,6 +3630,7 @@ fn set_streamed_sink() {
         released: |w, address, size, in_map| {
             released(windows(w), address, size, if in_map { Release::InMap } else { Release::Chunk });
         },
+        filled: |w, memory, len| filled(windows(w), memory, len),
     });
 }
 
@@ -3756,7 +3757,10 @@ fn set_buffer_object_sink() {
         locked: |l| gpu::locked(lock(l)),
         unlocking: |l| gpu::unlocking(lock(l)),
         released: gpu::released,
-        buffer_releasing: |r| gpu::buffer_releasing(resource(r)),
+        buffer_releasing: |buffer, r| {
+            leonida_gpu::pieces::ended(buffer, r.memory);
+            gpu::buffer_releasing(resource(r));
+        },
         ring_filling: gpu::ring_filling,
         object_rings_making: gpu::object_rings_making,
         taken_rings_making: gpu::taken_rings_making,

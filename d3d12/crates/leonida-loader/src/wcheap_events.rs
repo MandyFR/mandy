@@ -45,7 +45,8 @@ pub struct Sink {
     pub locked: fn(Lock),
     pub unlocking: fn(Lock),
     pub released: fn(memory: usize, cpu_kind: u8),
-    pub buffer_releasing: fn(Resource),
+    /// The buffer object at that address is released, with its resource as it is then.
+    pub buffer_releasing: fn(usize, Resource),
     pub ring_filling: fn(bool),
     pub object_rings_making: fn(bool),
     pub taken_rings_making: fn(bool),
@@ -195,12 +196,14 @@ extern "system" fn release_parts(parts: *const u8) -> u64 {
 }
 
 /// In place of the title's buffer release `(buffer)`: a buffer on borrowed memory is told released (one that owns
-/// its memory is told by the release of the parts, which this calls); then the function runs.
+/// its memory is told by the release of the parts, which this calls) and a buffer over streamed memory ended, its
+/// piece with it (`leonida_gpu::pieces`: this is where the title ends a buffer object's resource, from every class's
+/// destructor and for an object it makes again); then the function runs.
 extern "system" fn buffer_release(buffer: *const u8) -> u64 {
     if let Some(s) = sink() {
         let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
         // SAFETY: the buffer the title passed, alive for this call.
-        (s.buffer_releasing)(unsafe { resource_at(buffer) });
+        (s.buffer_releasing)(buffer as usize, unsafe { resource_at(buffer) });
     }
     let f: extern "system" fn(*const u8) -> u64 = original(BUFFER_RELEASE);
     f(buffer)

@@ -55,6 +55,16 @@ const RELEASE_MAP: Function = Function {
     entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53],
     rip_relative: &[],
 };
+/// The three functions that write the vertices of a vertex-buffer editor copy, each `fn(owner, ...)` of at most four
+/// integer arguments: `gbuf_vertex_copy_fill_q`, `gbuf_vertex_copy_fill_from_editor_q`, `gbuf_vertex_copy_fill_b_q`.
+/// The copy's memory is an allocation in the pager's windows that its vertex buffer uses in place (made before any
+/// vertex is written); the bytes are final when the function returns, with the copy at owner +32 and its vertex
+/// buffer object at copy +32. Each begins with four pushes (r15, r14, r13, r12).
+const VERTEX_COPY_FILLS: [Function; 3] = [
+    Function { rva: 0x9B_1CC0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+    Function { rva: 0xF8_33E0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+    Function { rva: 0x336_1680, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+];
 /// The title's globals of the pager: window A's base (the CPU's), the windows' size, window B's base (the GPU's).
 const WINDOW_GLOBALS_RVA: [usize; 3] = [0x9E1_DAC0, 0x9E1_DAC8, 0x9E1_DAD0];
 
@@ -72,6 +82,9 @@ pub struct Sink {
     /// The physical chunk at that address of window A, that many bytes, goes back; `true` for one a map's release
     /// frees other than through `xmem_stream_free_single_chunk_q`.
     pub released: fn(Windows, usize, usize, bool),
+    /// The title finished writing a vertex copy whose vertex buffer is that many bytes at that address (0 if the
+    /// owner has no copy).
+    pub filled: fn(Windows, usize, usize),
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
@@ -80,6 +93,7 @@ static PLACE_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_MAP_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static VERTEX_FILLS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 /// Whether the switch asks for the pager to be heard.
 pub fn asked() -> bool {
@@ -190,6 +204,47 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     original(manager, map)
 }
 
+extern "system" fn vertex_copy_filled_0(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    vertex_copy_filled::<0>(owner, b, c, d)
+}
+
+extern "system" fn vertex_copy_filled_1(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    vertex_copy_filled::<1>(owner, b, c, d)
+}
+
+extern "system" fn vertex_copy_filled_2(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    vertex_copy_filled::<2>(owner, b, c, d)
+}
+
+/// In place of one of the three functions that write the vertices of a vertex-buffer editor copy (`fn(owner, ...)`):
+/// the function itself, then the bytes of the vertex buffer of the copy the owner now shows are final
+/// (`leonida_gpu::streamed::filled`). The buffer has no resource of the API (bind 9: `gbuf_wants_d3d_resource` is
+/// false), so its range is read from the title's buffer object.
+fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was; it takes at most four integer arguments and its `rax` is passed back as it
+    // comes.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(VERTEX_FILLS[N].load(Relaxed)) };
+    let result = original(owner, b, c, d);
+    // SAFETY: the owner the title passed, alive for this call: its current copy at +32 (null if none was made), the
+    // copy's vertex buffer object at +32 (null if its creation failed), which the copy keeps alive.
+    let (memory, len) = unsafe {
+        let copy = (owner as *const u8).add(32).cast::<usize>().read_unaligned();
+        let buffer = if copy == 0 { 0 } else { (copy as *const u8).add(32).cast::<usize>().read_unaligned() };
+        if buffer == 0 {
+            (0, 0)
+        } else {
+            let buffer = crate::wcheap_events::resource_at(buffer as *const u8);
+            (buffer.memory, buffer.len)
+        }
+    };
+    if let (Some(sink), Some(windows)) = (SINK.get(), windows()) {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
+        (sink.filled)(windows, memory, len);
+    }
+    result
+}
+
 /// Of a map's physical chunks, those that go back through the map's release and not through the pager's function:
 /// all if the map has a page count at +2, else those under [`TINY`] bytes.
 fn leaving_in_map(map: &[u8]) -> Vec<(usize, usize)> {
@@ -229,6 +284,25 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     }
     for (slot, rva) in WINDOW_GLOBALS.iter().zip(WINDOW_GLOBALS_RVA) {
         slot.store(base + rva, Relaxed);
+    }
+    // The vertex copies' fills: without them a vertex copy's piece keeps the bytes it had when it was made
+    // (`leonida_gpu::pieces::filled`).
+    let fills = [
+        ("gbuf_vertex_copy_fill_q", vertex_copy_filled_0 as *const () as usize),
+        ("gbuf_vertex_copy_fill_from_editor_q", vertex_copy_filled_1 as *const () as usize),
+        ("gbuf_vertex_copy_fill_b_q", vertex_copy_filled_2 as *const () as usize),
+    ];
+    for (((what, hook), f), as_was) in fills.into_iter().zip(&VERTEX_COPY_FILLS).zip(&VERTEX_FILLS) {
+        // SAFETY: the table is for this image (its hash), mapped at `base`; the entry's bytes are compared by
+        // `detour` before it writes; no title code runs yet.
+        match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, as_was) } {
+            Ok(()) => tracing::debug!(what, rva = format_args!("{:#x}", f.rva), "{STREAMED_FINALS_ENV}: hooked"),
+            Err(e) => tracing::warn!(
+                what,
+                rva = format_args!("{:#x}", f.rva),
+                "{STREAMED_FINALS_ENV}: hook not placed: {e}; vertex copies it fills keep the bytes they were made with"
+            ),
+        }
     }
     // The releases first: a placement hooked without them would leave ranges final after their release.
     let hooks = [
@@ -377,6 +451,7 @@ mod tests {
         set_sink(Sink {
             placed: heard_placed,
             released: heard_released,
+            filled: |_, _, _| {},
         });
         PLACE_AS_WAS.store(original_place as *const () as usize, Relaxed);
         RELEASE_AS_WAS.store(original_release as *const () as usize, Relaxed);
