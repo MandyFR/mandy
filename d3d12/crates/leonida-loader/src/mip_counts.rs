@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 5b171e5, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 //! The title's own word on its streamed textures, counted (`LEONIDA_TEX_EVENTS=check`, off by default): phase 0 of
 //! texture events. Two functions of the title's mip streaming are wrapped, nothing else changes: the one that adds a
 //! texture's level change (a load or a drop) to a streaming job, and the one that gives a stream handle back. Each

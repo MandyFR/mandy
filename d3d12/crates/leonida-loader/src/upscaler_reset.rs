@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 5b171e5, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 //! The upscaler changed while the title runs (`LEONIDA_LIVE_UPSCALER=1`, off by default).
 //!
 //! The title makes its render-size targets and its FidelityFX upscaler's context again at its frame reset, which

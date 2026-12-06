@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 9150c78, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 //! IR to DXIL, one machine instruction at a time (decision 0003).
 //!
 //! Every register dword is an `i32` (SCC an `i1`); float operations bitcast

@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 
 // Leonida: the lowering
 // does not drop the counter of a counted loop; it raises its limit to the passes (`lower::loop_cap_for`).

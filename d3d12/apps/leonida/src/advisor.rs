@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 5b171e5, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 //! Advice at the start, read-only: two settings of the PC that are known to hurt the game, said in the log.
 //!
 //! 1. An NVIDIA driver that leaves the game's exe at its default shader heap (512 MiB): the device losses of
