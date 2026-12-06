@@ -583,6 +583,23 @@ mod tests {
     }
 
     #[test]
+    fn a_readback_object_is_taken_as_such_and_given_back_at_its_release() {
+        use crate::shadow::Registered;
+        let heap = 0x7480_0000_0000usize;
+        crate::regions::test_wc_heap(heap, 0x100_0000);
+        // The readback mark and a GPU-write bind, in the write-combined heap: taken, as a readback object.
+        creation(0x80, 4 | (2 << 3), false, false, false);
+        assert!(matches!(take_rule(heap, 0x1000), Registered::Taken(true)));
+        create_ended(true);
+        assert!(crate::regions::in_taken(heap, 0x1000));
+        assert!(crate::copyback::readbacks::at(heap).is_some());
+        // Its release gives the object and the take back (`released` itself acts only with the switch on).
+        assert!(crate::copyback::readbacks::released(heap));
+        assert!(crate::regions::untake(heap));
+        assert!(crate::copyback::readbacks::at(heap).is_none());
+    }
+
+    #[test]
     fn what_the_take_rule_leaves_out_stays_mirrored() {
         use crate::shadow::Registered;
         let heap = 0x7500_0000_0000usize;
@@ -595,8 +612,8 @@ mod tests {
         creation(0x80, 4, true, false, false);
         assert!(matches!(take_rule(heap + 0x1000, 0x1000), Registered::Mirrored));
         create_ended(true);
-        // A readback ring (bit 2 of the GPU's kind).
-        creation(0x80, 4 | (2 << 3), false, false, false);
+        // A readback ring (bit 2 of the GPU's kind) that is not a readback object (no GPU-write bind): mirrored.
+        creation(0x8, 4 | (2 << 3), false, false, false);
         assert!(matches!(take_rule(heap + 0x2000, 0x1000), Registered::Mirrored));
         create_ended(true);
         // A texture's format bits.
