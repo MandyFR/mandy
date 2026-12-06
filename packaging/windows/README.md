@@ -71,6 +71,14 @@ is ticked. The game's folder is never touched. Git, Rust and the Build Tools sta
 **More info**, then **Run anyway**. Take the installer only from this repository's releases page, and compare its
 SHA-256 with the one GitHub shows for the asset.
 
+Microsoft Defender's machine-learning verdicts (a name ending in `!ml`, such as `Trojan:Win32/Bearfoos.A!ml`) have
+quarantined the launcher, `Mandy.exe`: an unsigned PyInstaller program with no version resource. The workflow
+therefore compiles PyInstaller's bootloader from source rather than using the wheel's prebuilt one, which malware
+shares, and gives `Mandy.exe` a version resource (`version_info.py`: product, publisher, version from the tag);
+the Setup gets its own at the release that reworks it.
+A verdict that still comes is sent to Microsoft as a false positive, as the software's developer, with the
+release's files; only code signing removes the SmartScreen prompt and most of these verdicts for good.
+
 ### Trying the window
 
 `python -I tools/mandy_setup.py --preview` opens the window and plays a pretend install that changes nothing;
