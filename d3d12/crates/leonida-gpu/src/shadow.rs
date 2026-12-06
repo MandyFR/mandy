@@ -6562,14 +6562,47 @@ impl Shadow {
                 at = next;
             }
         }
+        // Not `wide_each`: its waiting thread runs whatever work is queued, a
+        // refresh of this very copy among it (a submission's refreshes are
+        // jobs of `wide` too), and that takes `copied`, held here by this
+        // thread (std's lock is not reentrant: the thread waits on itself).
+        // This thread runs its own parts and waits only for the ones the
+        // helpers have begun, which take no lock of the copy's page state.
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
-            // SAFETY: `wide_each` returns when every part is done, before
-            // the borrow of `self` ends. The parts lie apart.
-            let this = unsafe { &*(this as *const Shadow) };
-            let (from, to, known) = parts[i];
-            this.take(from, to, known);
-        });
+        let parts = Arc::new(parts);
+        let state = Arc::new((std::sync::atomic::AtomicUsize::new(0), Mutex::new(0usize), std::sync::Condvar::new()));
+        let run = {
+            let (parts, state) = (parts.clone(), state.clone());
+            move || {
+                loop {
+                    let i = state.0.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(from, to, known)) = parts.get(i) else { break };
+                    // SAFETY: a part is only claimed (`i` under the count)
+                    // before every part is done, and `take_all` returns after
+                    // that, before the borrow of `self` ends. The parts lie
+                    // apart.
+                    let this = unsafe { &*(this as *const Shadow) };
+                    this.take(from, to, known);
+                    let mut done = state.1.lock().unwrap_or_else(|e| e.into_inner());
+                    *done += 1;
+                    if *done == parts.len() {
+                        state.2.notify_all();
+                    }
+                }
+            }
+        };
+        let helpers = (wide_threads()).min(parts.len() - 1);
+        if helpers > 0 {
+            let jobs = (0..helpers).map(|_| Box::new(run.clone()) as Job).collect();
+            // (What is left of them, ours to ignore: a helper that comes
+            // late finds no part and ends.)
+            let _ = wide_queue(workers(), jobs, helpers);
+        }
+        run();
+        let mut done = state.1.lock().unwrap_or_else(|e| e.into_inner());
+        while *done < parts.len() {
+            done = state.2.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
         bytes
     }
 
