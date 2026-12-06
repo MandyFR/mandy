@@ -2878,20 +2878,28 @@ mod state {
         );
     }
     /// Root constant buffer, shader resource and unordered access views.
+    /// The engine's size for the view is taken here, on the title's thread (`crate::rootsize::bound`).
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        compute_view_sized(this, slot, address, crate::rootsize::bound(true, address));
+    }
+    pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        graphics_view_sized(this, slot, address, crate::rootsize::bound(false, address));
+    }
+    /// A root view with the engine's `size` for it, taken on the title's thread (0: none).
+    pub(super) fn compute_view_sized(this: This, slot: u32, address: u64, size: u64) {
         with_state!(
             this,
             "a long list call: SetComputeRootView",
             [self::compute_view as *const () as usize, 0],
-            |_, s| s.set_view(true, slot, address)
+            |_, s| s.set_view(true, slot, address, size)
         );
     }
-    pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+    pub(super) fn graphics_view_sized(this: This, slot: u32, address: u64, size: u64) {
         with_state!(
             this,
             "a long list call: SetGraphicsRootView",
             [self::graphics_view as *const () as usize, 0],
-            |_, s| s.set_view(false, slot, address)
+            |_, s| s.set_view(false, slot, address, size)
         );
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {

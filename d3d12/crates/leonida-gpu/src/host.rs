@@ -15250,6 +15250,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::tablewrites::stale_line(frames);
         crate::tablewrites::line(frames);
+        crate::rootsize::line(frames);
+        crate::bufobj::line(frames);
+        crate::heapevents::line(frames);
         crate::descriptor::sync_line(frames);
         crate::port_descriptors::line(frames);
         late_line(frames);

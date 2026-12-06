@@ -137,6 +137,24 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() && unsafe { crate::streamed::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("streamed chunks heard as final ranges ({})", crate::streamed::STREAMED_FINALS_ENV);
     }
+    // Leonida: the engine's root shader resource view setters heard (`LEONIDA_ROOT_SIZES=1`): two detours that run the
+    // title's functions as they were, placed only for the 1.0.2.1 hash and both entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::rootsize::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("root view sizes heard from the engine's setters ({})", crate::rootsize::ROOT_SIZES_ENV);
+    }
+    // Leonida: the title's buffer object events heard (`LEONIDA_BUFOBJ_FINALS=1`): four detours that run the title's
+    // functions as they were, placed only for the 1.0.2.1 hash and all four entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::bufobj::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("buffer object locks heard: final between unlocks ({})", crate::bufobj::BUFOBJ_FINALS_ENV);
+    }
+    // Leonida: the graphics heap's write-back announcements heard and counted (`LEONIDA_HEAP_EVENTS=1`): a detour of
+    // `xmem_cache_writeback_range` that runs it as it was, placed only for the 1.0.2.1 hash and the entry's bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::heapevents::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("heap write-backs heard, counted only ({})", crate::heapevents::HEAP_EVENTS_ENV);
+    }
     // Leonida: the alias pool enlarged (`LEONIDA_ALIAS_POOL=1`): the page count of its allocation and
     // its table of page numbers, placed only for the 1.0.2.1 hash and the bytes they replace.
     // SAFETY: just mapped, and no title code has run.
