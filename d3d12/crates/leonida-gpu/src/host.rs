@@ -15278,6 +15278,9 @@ impl Meter {
                 );
             }
         }
+        if let Some(line) = crate::shadow::noncoherent::line(frames) {
+            tracing::info!("{line}");
+        }
         {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
