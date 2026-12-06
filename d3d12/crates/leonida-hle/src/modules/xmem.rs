@@ -3776,6 +3776,45 @@ fn set_root_size_sink() {
     });
 }
 
+/// `LEONIDA_EVENT_MEMORY`: the entries the loader's replacements of the title's CPU views of the textures the card
+/// writes call (`leonida_loader::event_copyback`): the textures' readback buffers and the items' blocks
+/// (`leonida_gpu::copyback::buffers`), and in diagnostics builds the check of their reads (`leonida_gpu::copyback::check`).
+#[cfg(windows)]
+fn set_copyback_sink() {
+    use leonida_gpu::copyback::buffers::{self, Case};
+    use leonida_loader::event_copyback as front;
+    if !leonida_loader::heap_events::asked() {
+        return;
+    }
+    front::set_sink(front::Sink {
+        texture_buffer: |resource, case| {
+            let case = match case {
+                front::Case::RegionMap => Case::RegionMap,
+                front::Case::QueryTarget => Case::QueryTarget,
+                front::Case::WaterTarget => Case::WaterTarget,
+            };
+            buffers::texture_buffer(resource, case)
+        },
+        card_written: buffers::card_written,
+        item_block: buffers::item_block,
+        item_copy: buffers::item_copy,
+        item_free: buffers::item_free,
+        #[cfg(feature = "diagnostics")]
+        read_buffer: leonida_gpu::copyback::check::read_buffer,
+        #[cfg(feature = "diagnostics")]
+        read_views: leonida_gpu::copyback::check::read_views,
+        #[cfg(feature = "diagnostics")]
+        read_water: |set, cpus, written| {
+            use leonida_gpu::copyback::check::{WaterSet, read_water};
+            let set = match set {
+                front::WaterSet::A => WaterSet::A,
+                front::WaterSet::B => WaterSet::B,
+            };
+            read_water(set, cpus, written);
+        },
+    });
+}
+
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
     #[cfg(windows)]
@@ -3783,7 +3822,8 @@ pub(crate) fn module() -> HleModule {
         set_heap_sink();
         set_buffer_object_sink();
         set_root_size_sink();
-        // The three groups of hooks were placed when the image was loaded and the three sinks are given now: say once
+        set_copyback_sink();
+        // The four groups of hooks were placed when the image was loaded and the four sinks are given now: say once
         // what is in and whether the heap is taken over (`LEONIDA_EVENT_MEMORY`).
         let why = if leonida_gpu::event_memory::twin_keeps_heap() {
             "LEONIDA_HEAP_TWIN keeps it, the two exclude each other"

@@ -230,6 +230,13 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() && unsafe { crate::rootsize_events::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("root view size events ({})", crate::heap_events::EVENT_MEMORY_ENV);
     }
+    // Leonida: the title's CPU views of the textures the card writes read through the GPU layer's readback buffers
+    // (`LEONIDA_EVENT_MEMORY`): seven functions replaced and one call retargeted, all or none, only for the 1.0.2.1 hash
+    // and every entry's bytes; none placed, `LEONIDA_TEXTURE_BACK` serves those textures as before.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::event_copyback::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("copies back's replacements ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
     // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`): a
     // detour of `desc_view_pool_free`, placed only for the 1.0.2.1 hash and the function's first bytes.
     // SAFETY: just mapped, and no title code has run.
