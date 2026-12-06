@@ -15351,6 +15351,17 @@ impl Meter {
                 );
             }
         }
+        {
+            let [binds, bound, stood, nanos] =
+                [0, 1, 2, 3].map(|i| crate::draw::BIND_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if binds > 0.0 {
+                tracing::info!(
+                    "binds per frame (LEONIDA_FAST_BIND is {}): {binds:.0}, root views bound {bound:.0}, left as the bind                      before left them {stood:.0}; {:.2} ms in bind, all threads",
+                    if crate::draw::fast_bind() { "on" } else { "off" },
+                    nanos / 1e6
+                );
+            }
+        }
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
