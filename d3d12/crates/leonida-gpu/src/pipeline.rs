@@ -74,6 +74,10 @@ pub(crate) struct Shader {
     /// This shader's masked twins, one for each form asked for.
     #[cfg(windows)]
     masked_twins: Mutex<Vec<Arc<Shader>>>,
+    /// Whether it is a stage of the structure builder ([`of_builder`]),
+    /// found once: the container is not parsed again at each pipeline.
+    #[cfg(windows)]
+    of_builder: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -178,6 +182,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 mask: None,
                 #[cfg(windows)]
                 masked_twins: Mutex::new(Vec::new()),
+                #[cfg(windows)]
+                of_builder: OnceLock::new(),
             })
         })
         .clone();
@@ -248,6 +254,7 @@ impl Shader {
             translated: OnceLock::new(),
             mask: None,
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         let ps_dxil = ps.and_then(Shader::translated).map(|t| t.host.dxil.as_slice());
         let dxil = match leonida_shader::emit::mesh_vs(&layout, ps_dxil) {
@@ -292,6 +299,7 @@ impl Shader {
             })),
             mask: None,
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         Some((cs, vs, layout))
     }
@@ -372,6 +380,7 @@ impl Shader {
             translated: OnceLock::new(),
             mask: Some(mask),
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         twins.push(twin.clone());
         twin
@@ -492,12 +501,14 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| leonida_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(leonida_shader::spill::is_spilled))
+    *shader.of_builder.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| leonida_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(leonida_shader::spill::is_spilled))
+    })
 }
 
 /// `LEONIDA_BVH_QUARANTINE=1`: what the structure builder's stages store
