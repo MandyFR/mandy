@@ -1381,7 +1381,13 @@ static OUT_OF_VRAM_TOLD: AtomicBool = AtomicBool::new(false);
 /// (valid until this present: the next frame's lists come after it on the queue), with the copy
 /// of the picture without the interface ([`before_target_draw`]) of `presented`, the host texture
 /// presented when it is one plane (`None`: two planes composed).
-pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
+///
+/// `ui` is the layer of our overlays (`crate::host`'s `ui_layer`: the back buffer's size, premultiplied, in the
+/// pixel-shader-resource state, already laid over the back buffer), drawn there while DLSS-G generates: tagged as the
+/// interface's colour and alpha (`kBufferTypeUIColorAndAlpha`) on a present with no picture without the interface,
+/// so that generated frames keep our overlays where they are. With that picture tagged they are part of the
+/// interface DLSS-G keeps apart already (in the back buffer, not in the copy taken in front of the title's interface).
+pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource>) {
     let Some(fg) = state() else { return alone::present_start() };
     // The G-buffer pass of the frame this present shows (submitted before it).
     gbuffer_at_present();
@@ -1599,6 +1605,21 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                     tags.push(sl::ResourceTag::null(sl::kBufferTypeHUDLessColor));
                 }
             }
+            // Our overlays' layer, where no picture without the interface stands for them (see above).
+            const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+            let ui = ui.filter(|_| hudless.is_none());
+            let mut ui_res = ui.map(|t| sl::Resource::d3d12_tex2d(t.as_raw(), PIXEL_SHADER_RESOURCE));
+            if let (Some(res), Some(t)) = (ui_res.as_mut(), ui) {
+                // SAFETY: a live texture.
+                let desc = unsafe { t.GetDesc() };
+                let whole = Some(sl::Extent { top: 0, left: 0, width: desc.Width as u32, height: desc.Height });
+                tags.push(sl::ResourceTag::new(res, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eValidUntilPresent, whole));
+                if !UI_EVER_TAGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(index, "frame generation: our overlays' layer is tagged as the interface (kBufferTypeUIColorAndAlpha; first present; LEONIDA_HUD_AFTER_FG=0: not)");
+                }
+            } else if UI_EVER_TAGGED.load(Ordering::Relaxed) {
+                tags.push(sl::ResourceTag::null(sl::kBufferTypeUIColorAndAlpha));
+            }
             // SAFETY: live resources (their host copies are held through the call; our copy of the
             // picture without the interface by `hudless`), in the states they will be in at the
             // present; no list needed for eValidUntilPresent.
@@ -1615,6 +1636,8 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
 
 /// The present now ending had constants and tags.
 static PRESENT_TAGGED: AtomicBool = AtomicBool::new(false);
+/// Our overlays' layer was tagged once ([`present_start`]): presents without it untag it.
+static UI_EVER_TAGGED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the last present had a fresh G-buffer pass or upscale ([`present_start`]'s resets).
 static LAST_FRESH: AtomicBool = AtomicBool::new(true);

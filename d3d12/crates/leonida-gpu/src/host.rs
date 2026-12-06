@@ -6945,6 +6945,8 @@ pub(crate) mod facts;
 mod hud;
 // Leonida: the trainer menu laid over the picture (`leonida-menu`, F4).
 mod trainer;
+// Leonida: our overlays on a layer of their own under frame generation (`LEONIDA_HUD_AFTER_FG`).
+mod ui_layer;
 mod place;
 mod send;
 mod preludes;
@@ -15062,6 +15064,8 @@ struct Presenter {
     trainer: trainer::Overlay,
     /// What the Lua mods draw (`leonida-lua`): the same overlay, with a place of its own.
     lua: trainer::Overlay,
+    /// Leonida: the layer our overlays are drawn onto under frame generation (`ui_layer`).
+    ui_layer: ui_layer::Layer,
     /// The swap chain was made to show a frame as soon as it is presented ([`tearing`]): its
     /// flags, kept for `ResizeBuffers`, which may not change them.
     tearing: bool,
@@ -16026,16 +16030,33 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            p.panel.draw(self, copy, &back, shown, format);
-            p.hud.draw(self, copy, &back, shown, format);
-            p.menu.draw(self, copy, &back, shown, format);
+            // Leonida: under frame generation our overlays go onto a layer of their own, laid over every frame
+            // shown after generation instead of being made into frames with the scene (`ui_layer`,
+            // `LEONIDA_HUD_AFTER_FG`, on; `0`: into the buffer as before).
+            let ui_path = ui_layer::path(
+                ui_layer::switch(),
+                hud::classic(),
+                crate::fsr::live_swap_chain(),
+                crate::fg::active() && crate::fg::generating(),
+            );
+            let layer = match ui_path {
+                ui_layer::Path::Buffer => None,
+                _ => p.ui_layer.begin(self, copy, shown, format),
+            };
+            let target = layer.as_ref().unwrap_or(&back);
+            p.panel.draw(self, copy, target, shown, format);
+            p.hud.draw(self, copy, target, shown, format);
+            p.menu.draw(self, copy, target, shown, format);
             // Leonida: what the Lua mods draw, then the trainer menu, where the
             // panel and the F1 menu are put (so frame generation sees all alike).
             if trainer_work & leonida_menu::LUA_DRAW != 0 {
-                p.lua.draw_lua(self, copy, &back, shown, format);
+                p.lua.draw_lua(self, copy, target, shown, format);
             }
             if trainer_work & leonida_menu::DRAW != 0 {
-                p.trainer.draw(self, copy, &back, shown, format);
+                p.trainer.draw(self, copy, target, shown, format);
+            }
+            if let Some(layer) = &layer {
+                p.ui_layer.end(copy, layer);
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -16062,7 +16083,9 @@ impl Host {
             // X's one plane, without bars, has its copy taken in front of the interface composite (crate::fg).
             let hudless = (composed && whole).then_some((texture, state_u32));
             let one_plane = (!composed && whole).then_some(texture);
-            crate::fsr::before_present(
+            // Our overlays' layer is FidelityFX's to lay over each frame it shows when it generates this present.
+            let fsr_ui = layer.as_ref().filter(|_| ui_path == ui_layer::Path::Fsr).map(|l| (l, ui_layer::READ.0 as u32));
+            let ui_taken = crate::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
                 list,
@@ -16070,8 +16093,13 @@ impl Host {
                 format,
                 hudless,
                 one_plane,
+                fsr_ui,
                 &|t: &ID3D12Resource| copy.keep(t),
             );
+            // Else laid over the buffer here (DLSS-G's proxy shows the buffer as it is; FidelityFX not generating).
+            if let Some(l) = layer.as_ref().filter(|_| !ui_taken) {
+                p.ui_layer.lay_over(self, copy, l, &back, shown, format, D3D12_RESOURCE_STATE_PRESENT);
+            }
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -16112,7 +16140,11 @@ impl Host {
             crate::fg::picture_box((!whole).then_some([placed.left, placed.top, width, height]));
             // (With one plane, the texture whose copy without the interface is tagged; with two, the scene alone.)
             crate::fg::planes_hudless(scene_alone.map(|t| (t, [width, height])));
-            crate::fg::present_start(frame, (!composed).then_some(texture));
+            crate::fg::present_start(
+                frame,
+                (!composed).then_some(texture),
+                layer.as_ref().filter(|_| ui_path == ui_layer::Path::Dlss),
+            );
             if p.presents_tearing {
                 // ([`tearing`]: shown at once; a refused one ends that for the run.)
                 let shown = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
@@ -16230,6 +16262,7 @@ impl Host {
                 hud: hud::Hud::new(),
                 trainer: trainer::Overlay::new(height),
                 lua: trainer::Overlay::idle(),
+                ui_layer: ui_layer::Layer::new(),
                 tearing,
                 presents_tearing: tearing,
                 buffers,

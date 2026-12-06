@@ -930,6 +930,11 @@ impl Menu {
         if !open && line.is_none() {
             return;
         }
+        // (The classic box is copied in the buffer's own format: not onto our overlays' layer, `super::ui_layer`.)
+        // SAFETY: a live resource.
+        if unsafe { back.GetDesc() }.Format != format {
+            return;
+        }
         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();

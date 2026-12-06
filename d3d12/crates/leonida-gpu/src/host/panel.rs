@@ -638,6 +638,11 @@ impl Panel {
                 return;
             }
         }
+        // (The classic box is copied in the buffer's own format: not onto our overlays' layer, `super::ui_layer`.)
+        // SAFETY: a live resource.
+        if unsafe { back.GetDesc() }.Format != format {
+            return;
+        }
         let began = Instant::now();
         // Not the title's: the frame recorder (diagnostics builds) leaves it out.
         #[cfg(feature = "diagnostics")]
