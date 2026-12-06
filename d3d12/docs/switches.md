@@ -806,6 +806,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
+| `LEONIDA_AUDIO_MIX_UNLOCK` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | Two faults of the title's own code, fixed in the 1.0.2.1 image before it runs. **The audio mix's lock** (`LEONIDA_AUDIO_MIX_UNLOCK`, on unless `0`). |
 | `LEONIDA_CLZERO_ASK` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_CLZERO_ASK=1` asks every time, as before. |
 | `LEONIDA_FSR_MAX_SCALED` | see the code |  |  |  | `leonida-loader/hooks.rs` | Environment variable that also points the FidelityFX upscaler's maximum-size vtable slot at its scaled-size function (`LEONIDA_FSR_MAX_SCALED=1`; off by default). |
 | `LEONIDA_MOUSE_SENS` | see the code |  |  |  | `leonida-loader/keyboard_look.rs` | `LEONIDA_MOUSE_SENS` (radians a count of the mouse turns the camera; 0.0015, 0.00005..0.05) and `LEONIDA_MOUSE_INVERT_Y=1`. |
@@ -815,9 +816,11 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PATCH_CLZERO` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_CLZERO=0` emulates each time, as before. |
 | `LEONIDA_PATCH_WAITS` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_WAITS=0` emulates each time, as before. |
 | `LEONIDA_PROFILE_ONLY` | see the code |  |  | yes | `leonida-loader/profile.rs` | `LEONIDA_PROFILE_ONLY=&lt;name&gt;[,&lt;name&gt;..]` samples only the threads whose name or start (`module+rva`) holds one of them, which makes the rounds short. |
+| `LEONIDA_RAIN_RANGE` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | The path is never taken while the title has an output, so normal runs are unchanged. **The rain height range** (`LEONIDA_RAIN_RANGE=1`, off by default). |
 | `LEONIDA_SIM_MAX_STEP_MS` | see the code |  |  |  | `leonida-loader/hooks.rs` +1 | The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them. |
 | `LEONIDA_STACKS` | see the code |  |  |  | `leonida-loader/profile.rs` +1 | `LEONIDA_STACKS=&lt;seconds&gt;[,&lt;seconds&gt;...]` prints each thread's unwound stack as `module+rva` that many seconds after [`dump_stacks_on_schedule`], to find what a title waits on. |
 | `LEONIDA_TEXTURE_DETAIL` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | Environment variable `LEONIDA_TEXTURE_DETAIL`: 0 (default, the title's own choice), 1 or 2 levels below it. |
+| `LEONIDA_VIEW_FINISH_GUARD` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | The title's view finish job kept from turning for ever (`LEONIDA_VIEW_FINISH_GUARD=1`, off by default). |
 
 ## leonida-lua
 
@@ -935,12 +938,9 @@ Read by test code alone, or made up by it, one per line:
 
 Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 
-- `LEONIDA_AUDIO_MIX_UNLOCK`
 - `LEONIDA_BVH_SIZE_ANSWER`
 - `LEONIDA_PLAYER_PROBE_MAX`
-- `LEONIDA_RAIN_RANGE`
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`
 - `LEONIDA_SOFT_VIEWS`
 - `LEONIDA_UPCHECK`
-- `LEONIDA_VIEW_FINISH_GUARD`
