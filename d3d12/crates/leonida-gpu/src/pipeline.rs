@@ -1479,6 +1479,10 @@ pub(crate) extern "system" fn deserialize_graphics(
 }
 mod graphics_registers;
 #[cfg(windows)]
+mod blobs;
+#[cfg(windows)]
+pub(crate) use blobs::BlobScope;
+#[cfg(windows)]
 mod guard;
 #[cfg(windows)]
 pub(crate) mod host;

@@ -48,6 +48,11 @@
 //! with a 64 MB file written past the system's cache, mapped and replaced:
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `LEONIDA_LIBRARY_HANDLE=0`: closed, as before.
+//!
+//! With `LEONIDA_PIPELINE_BLOBS` on (the default) none of the above is used:
+//! the named host pipelines are kept one blob each ([`super::blobs`]), under
+//! the same names, and the library is neither loaded nor saved. [`pipeline`]
+//! and [`kept`] choose; the counters, the early list and [`save`] serve both.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -134,9 +139,35 @@ pub(crate) fn name_only(f: impl FnOnce()) -> Option<String> {
     named.iter().find(|(of, _)| *of == me).map(|(_, name)| name.clone())
 }
 
-/// Leonida: whether this thread is inside [`name_only`] (a pipeline refused there is not reported).
+/// Leonida: whether this thread is inside [`name_only`], or [`pipeline`] passed over a pipeline whose blob is
+/// kept ([`unless_kept`]): no pipeline is made, and one refused there is not reported.
 pub(crate) fn naming() -> bool {
-    NAMING.with(std::cell::Cell::get)
+    NAMING.with(std::cell::Cell::get) || PASSING.with(std::cell::Cell::get).1
+}
+
+std::thread_local! {
+    /// Leonida: whether [`pipeline`] passes over a pipeline whose blob is kept on this thread ([`unless_kept`]),
+    /// and whether it did. Plain data, no destructor.
+    static PASSING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// Leonida: runs `f` with [`pipeline`] making no pipeline whose blob is kept ([`super::blobs::Store::has`]: a
+/// cheap look, the file is not read): it fails at once, quietly ([`naming`]), and the rest of `f` makes nothing
+/// either. Gives what `f` gave and whether a pipeline was passed over. For `leonida warm`
+/// ([`super::known::store`]) with the blobs on; with the library it changes nothing.
+pub(crate) fn unless_kept<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    PASSING.with(|p| p.set((true, false)));
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PASSING.with(|p| p.set((false, false)));
+        }
+    }
+    let back = Back;
+    let made = f();
+    let passed = PASSING.with(std::cell::Cell::get).1;
+    drop(back);
+    (made, passed)
 }
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
@@ -393,6 +424,10 @@ pub(crate) fn removal_note() -> String {
             );
         }
     }
+    if super::blobs::on() {
+        text.push_str("; the library is not used: pipelines are kept as blobs (LEONIDA_PIPELINE_BLOBS)");
+        return text;
+    }
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
     if at == 0 {
         text.push_str("; its file is not mapped");
@@ -526,10 +561,61 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
-/// The host's library, for what is kept in it beside title pipelines
-/// ([`super::places`]).
-pub(super) fn host_library() -> Option<&'static Library> {
-    library()
+/// Where this run keeps named host pipelines: the library, or the blobs.
+#[derive(Clone, Copy)]
+pub(super) enum Kept {
+    Library(&'static Library),
+    Blobs(&'static super::blobs::Store),
+}
+
+/// Where named host pipelines are kept, for what is kept beside title
+/// pipelines ([`super::places`]).
+pub(super) fn kept() -> Option<Kept> {
+    if super::blobs::on() {
+        super::blobs::store().map(Kept::Blobs)
+    } else {
+        library().map(Kept::Library)
+    }
+}
+
+impl Kept {
+    /// The pipeline kept as `name`: loaded from the library by `load`, or
+    /// made from its blob by `create`; `None` if it is not there (or the
+    /// driver refused it).
+    pub(super) fn load(
+        self,
+        name: &str,
+        load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+        create: impl FnOnce(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+    ) -> Option<ID3D12PipelineState> {
+        match self {
+            Kept::Library(library) => library.load(name, load),
+            Kept::Blobs(store) => match store.read(name) {
+                super::blobs::Found::Blob(blob) => {
+                    let _call = call("make from its blob", name);
+                    create(Some(&blob)).ok()
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Keeps `pso` as `name`: stored in the library (with the next save),
+    /// or its blob handed to the writer, over a file there.
+    pub(super) fn store(self, name: &str, pso: &ID3D12PipelineState) {
+        match self {
+            Kept::Library(library) => {
+                library.store(name, pso);
+            }
+            Kept::Blobs(store) => {
+                if let Ok(blob) = super::blobs::blob_of(pso).map(Vec::into_boxed_slice)
+                    && !blob.is_empty()
+                {
+                    store.keep(name, std::sync::Arc::from(blob), true);
+                }
+            }
+        }
+    }
 }
 
 impl Library {
@@ -570,6 +656,10 @@ impl Library {
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+    // With the blobs on, the library's file is neither read nor written.
+    if super::blobs::on() {
+        return None;
+    }
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
@@ -636,7 +726,7 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(part);
     }
     let name = h.finalize().to_hex()[..32].to_owned();
-    if naming() {
+    if NAMING.with(std::cell::Cell::get) {
         let me = std::thread::current().id();
         let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
         if !named.iter().any(|(of, _)| *of == me) {
@@ -646,22 +736,61 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     name
 }
 
-/// The pipeline named `name`: loaded from the library by `load` if it is
-/// there with the same description, else made by `create` and stored. With
-/// no name it is made by `create` alone, outside the library.
+/// `blob` as a description's `CachedPSO`: none for `None`.
+pub(crate) fn cached(blob: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
+    blob.map_or_else(D3D12_CACHED_PIPELINE_STATE::default, |blob| D3D12_CACHED_PIPELINE_STATE {
+        pCachedBlob: blob.as_ptr().cast(),
+        CachedBlobSizeInBytes: blob.len(),
+    })
+}
+
+/// `desc` with `blob` as its `CachedPSO`. A copy of its bits: the root
+/// signature in it is a borrowed pointer (`ManuallyDrop`), released by
+/// neither.
+pub(crate) fn graphics_with(
+    desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    blob: Option<&[u8]>,
+) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+    // SAFETY: see above; nothing in the description is dropped by the copy.
+    let mut copy = unsafe { std::ptr::read(desc) };
+    copy.CachedPSO = cached(blob);
+    copy
+}
+
+/// As [`graphics_with`], for a compute description.
+pub(crate) fn compute_with(
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    blob: Option<&[u8]>,
+) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
+    // SAFETY: as in `graphics_with`.
+    let mut copy = unsafe { std::ptr::read(desc) };
+    copy.CachedPSO = cached(blob);
+    copy
+}
+
+/// The pipeline named `name`: with the blobs on ([`super::blobs`]), made by
+/// `create` from its blob if one is kept, else by `create(None)` and its blob
+/// kept; with the library, loaded from it by `load` if it is there with the
+/// same description, else made by `create(None)` and stored. With no name it
+/// is made by `create(None)` alone, kept nowhere.
 pub(crate) fn pipeline(
     name: Option<&str>,
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if naming() {
-        // Named only ([`name_only`]): nothing is asked of the driver.
+        // Named only ([`name_only`]), or passed over ([`unless_kept`]): nothing is asked of the driver.
         return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
+    if let Some(name) = name
+        && let Some(Kept::Blobs(store)) = kept()
+    {
+        return from_blobs(store, name, create);
     }
     let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         let began = std::time::Instant::now();
-        let made = create();
+        let made = create(None);
         note_made(began);
         return made;
     };
@@ -692,7 +821,7 @@ pub(crate) fn pipeline(
     let pso = {
         let _call = call("make", name);
         let compiling = std::time::Instant::now();
-        let made = create();
+        let made = create(None);
         note_made(compiling);
         made?
     };
@@ -712,6 +841,49 @@ pub(crate) fn pipeline(
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
         LAST_KEPT.with(|kept| kept.set(true));
+    }
+    Ok(pso)
+}
+
+/// [`pipeline`] with the blobs on, in `store`: counted as the library's
+/// pipelines are ([`MADE`], [`LOADED`], [`COMPILED`], [`take_last_kept`]).
+fn from_blobs(
+    store: &super::blobs::Store,
+    name: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if PASSING.with(std::cell::Cell::get).0 && store.has(name) {
+        PASSING.with(|p| p.set((true, true)));
+        LAST_KEPT.with(|kept| kept.set(true));
+        super::blobs::STATS.passed_over.fetch_add(1, Ordering::Relaxed);
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
+    let began = std::time::Instant::now();
+    let made = {
+        let _call = call("make, from its blob if kept", name);
+        super::blobs::make(store, name, &create, super::blobs::blob_of)
+    };
+    let (pso, came) = made?;
+    match came {
+        super::blobs::Came::FromBlob => {
+            LOADED.fetch_add(1, Ordering::Relaxed);
+            LAST_KEPT.with(|kept| kept.set(true));
+            crate::host::trail(|| {
+                let label = label_text();
+                format!("pipeline blobs: made {label} from its blob in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+            });
+        }
+        super::blobs::Came::Made { why, kept } => {
+            MADE.fetch_add(1, Ordering::Relaxed);
+            note_made(began);
+            if kept {
+                LAST_KEPT.with(|k| k.set(true));
+            }
+            crate::host::trail(|| {
+                let label = label_text();
+                format!("pipeline blobs: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
+            });
+        }
     }
     Ok(pso)
 }
@@ -758,7 +930,13 @@ pub(crate) fn save_now() {
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let Some(dir) = DIR.get() else { return };
+    // With the blobs on there is no library: the writer writes them, a save waits for it and writes the lists.
+    let blobs = super::blobs::on();
+    let library = library();
+    if library.is_none() && !blobs {
+        return;
+    }
     // One save at a time, from the serialisation to the rename: two share the staging file, and a second one
     // truncated it while the first renamed it over the library (a save cut off by its time bound at the menu,
     // then the end of the run's). A save that is not asked for `now` (a worker's, after a pipeline) does not wait
@@ -797,7 +975,34 @@ pub(crate) fn save(now: bool) {
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    let bytes = {
+    let bytes = if blobs {
+        if now {
+            // At the end of a run, a while; while the book is made at the menu, or by `leonida warm`, as long as
+            // the writer takes within a minute.
+            let most = std::time::Duration::from_secs(if super::make::precompiling() { 60 } else { 2 });
+            if !super::blobs::flush(most) {
+                tracing::warn!(waited_s = most.as_secs(), "pipeline blobs: the writer has not written all it was given (what it has not written is made again by the next run)");
+            }
+        }
+        static LAST_WRITTEN: AtomicU64 = AtomicU64::new(0);
+        let written = super::blobs::written_bytes();
+        let since = written.saturating_sub(LAST_WRITTEN.swap(written, Ordering::Relaxed));
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && since == 0 {
+            if now {
+                // Nothing to write (a run whose pipelines were all kept): the summary all the same.
+                tracing::info!(
+                    made = MADE.load(Ordering::Relaxed),
+                    loaded = LOADED.load(Ordering::Relaxed),
+                    "pipeline blobs: nothing new to write: {}",
+                    super::blobs::summary()
+                );
+            }
+            return;
+        }
+        SAVED.store(since, Ordering::Relaxed);
+        since as usize
+    } else {
+        let Some(library) = library else { return };
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -849,11 +1054,11 @@ pub(crate) fn save(now: bool) {
     // Through `used`: a process that asked for none yet (`leonida shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    let library_written = if bytes > 0 && !blobs { replace_library(dir, &tmp) } else { Ok(()) };
     if library_written.is_err() && super::make::precompiling() {
         HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
     }
-    if bytes > 0 && library_written.is_ok() {
+    if bytes > 0 && !blobs && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -873,6 +1078,15 @@ pub(crate) fn save(now: bool) {
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     SAVE_OUTCOME.store(if written.is_err() { 2 } else { u8::from(bytes > 0) }, Ordering::Relaxed);
     match written {
+        Ok(()) if blobs => tracing::info!(
+            written_bytes = bytes,
+            early = used.len(),
+            made = MADE.load(Ordering::Relaxed),
+            loaded = LOADED.load(Ordering::Relaxed),
+            started_early = EARLY.load(Ordering::Relaxed),
+            "pipeline blobs saved: {}",
+            super::blobs::summary()
+        ),
         Ok(()) => tracing::info!(
             bytes,
             early = used.len(),
@@ -1074,7 +1288,8 @@ mod tests {
         let result = pipeline(
             None,
             |_, _| panic!("loaded a pipeline without a library name"),
-            || {
+            |blob| {
+                assert!(blob.is_none(), "a blob for a pipeline without a name");
                 created.set(true);
                 Err(windows::core::Error::empty())
             },
@@ -1093,6 +1308,57 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// On the card: a compute pipeline made once is made from its blob the
+    /// next time (in a store opened anew on the same folder, as the next run
+    /// opens it), counted as loaded; the first making wrote its file.
+    #[test]
+    fn a_pipeline_is_made_from_its_blob_the_next_time() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU here; skipped");
+            return;
+        };
+        eprintln!("blob test on {:?}, driver {:#x}", host.adapter_name().map(|a| a.0), host.driver());
+        const SOURCE: &str = "RWByteAddressBuffer o : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 i : SV_DispatchThreadID) { o.Store(4 * i.x, 7 * i.x + 3); }
+";
+        let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("compiled");
+        let params = [D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        }];
+        let (root, root_blob) = super::super::host::root_signature(&host.device, &params, &[], true).expect("a root signature");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        // A name no earlier run of the test used.
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = name("blob test", &root_blob, &[&code], &stamp.to_string());
+        let with_blob = std::cell::Cell::new(0);
+        // SAFETY: the description points at live data, the blob lives through the call.
+        let create = |blob: Option<&[u8]>| unsafe {
+            with_blob.set(with_blob.get() + u32::from(blob.is_some()));
+            host.device.CreateComputePipelineState(&compute_with(&desc, blob))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::blobs::Store::new(Some(dir.path().to_owned()));
+        from_blobs(&store, &name, create).expect("made");
+        assert_eq!(with_blob.get(), 0, "a blob was there before the first making");
+        assert!(super::super::blobs::flush(std::time::Duration::from_secs(10)), "the writer did not write the blob");
+        let fan = dir.path().join(&name[..2]).join(format!("{name}.pso"));
+        assert!(fan.is_file(), "no blob file at {}", fan.display());
+        let next = super::super::blobs::Store::new(Some(dir.path().to_owned()));
+        let loaded = LOADED.load(Ordering::Relaxed);
+        from_blobs(&next, &name, create).expect("made again");
+        assert_eq!(with_blob.get(), 1, "the second making was not handed the blob");
+        assert!(LOADED.load(Ordering::Relaxed) > loaded, "the driver refused its own blob: made again instead");
+        eprintln!("blob test: {}", super::super::blobs::summary());
     }
 
     #[test]

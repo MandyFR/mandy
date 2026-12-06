@@ -483,9 +483,18 @@ pub fn use_library(dir: PathBuf) {
     super::library::use_pipeline_cache(dir);
 }
 
-/// Leonida: writes the pipeline library if anything was stored in it ([`store`]).
+/// Leonida: writes the pipeline library if anything was stored in it ([`store`]). With the pipeline blobs on
+/// ([`super::blobs`]) the writer has written every blob first (ten minutes at most): the process ends next.
 pub fn save_library() {
+    if super::blobs::on() && !super::blobs::flush(std::time::Duration::from_secs(600)) {
+        tracing::warn!("pipeline blobs: the writer has not written all it was given in ten minutes");
+    }
     super::library::save(true);
+}
+
+/// Leonida: whether host pipelines are kept as blobs, not in the library (`LEONIDA_PIPELINE_BLOBS`).
+pub fn blobs_on() -> bool {
+    super::blobs::on()
 }
 
 /// What [`save_library_report`] found.
@@ -553,10 +562,13 @@ pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize
                     tell(n, None);
                     let began = std::time::Instant::now();
                     let _ = super::library::take_last_kept();
-                    let made = parse(entry, &mut read)
-                        .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-                        .is_some();
-                    let kept = made && super::library::take_last_kept();
+                    // With the blobs on, a pipeline whose blob is kept is passed over: not made again.
+                    let (made, passed) = super::library::unless_kept(|| {
+                        parse(entry, &mut read)
+                            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                            .is_some()
+                    });
+                    let kept = (made || passed) && super::library::take_last_kept();
                     tell(n, Some((began.elapsed().as_secs_f64() * 1e3, kept)));
                 }
             });

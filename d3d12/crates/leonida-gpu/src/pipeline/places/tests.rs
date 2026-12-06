@@ -323,7 +323,7 @@ fn pipeline(
                 library::pipeline(
                     name,
                     |library, name| library.LoadGraphicsPipeline(name, &desc),
-                    || device.CreateGraphicsPipelineState(&desc),
+                    |blob| device.CreateGraphicsPipelineState(&library::graphics_with(&desc, blob)),
                 )
             }
             "s" => {
@@ -350,7 +350,7 @@ fn pipeline(
                 library::pipeline(
                     name,
                     |library, name| library.LoadComputePipeline(name, &desc),
-                    || device.CreateComputePipelineState(&desc),
+                    |blob| device.CreateComputePipelineState(&library::compute_with(&desc, blob)),
                 )
             }
         }

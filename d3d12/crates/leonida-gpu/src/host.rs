@@ -16404,6 +16404,28 @@ impl Host {
         unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.VendorId)
     }
 
+    /// Leonida: the card and driver the pipeline blobs are filed under (`pipeline::blobs`): the adapter's
+    /// description and its vendor, device, subsystem and revision ids, and the driver's version as the system
+    /// counts it ([`Host::driver`]). Not the LUID: it changes at every boot. `None` when the adapter or the
+    /// driver's version is not known.
+    pub(crate) fn pipeline_identity(&self) -> Option<crate::pipeline::BlobScope> {
+        // SAFETY: a plain query on the adapter kept with this device.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let driver = self.driver();
+        if driver == 0 {
+            return None;
+        }
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(crate::pipeline::BlobScope {
+            description: String::from_utf16_lossy(&desc.Description[..len]),
+            vendor: desc.VendorId,
+            device: desc.DeviceId,
+            subsystem: desc.SubSysId,
+            revision: desc.Revision,
+            driver: driver as u64,
+        })
+    }
+
     /// Leonida: the name and dedicated memory (bytes) of the card running the host device, for the F3 panel.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn adapter_name(&self) -> Option<(String, u64)> {

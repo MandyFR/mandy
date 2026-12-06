@@ -584,9 +584,12 @@ fn without_twins(
 }
 
 /// Leonida: the keys `library-done.txt` notes in the pipeline library for this translation; none
-/// where the library's file is gone (one begun anew holds none of them).
+/// where the library's file is gone (one begun anew holds none of them). None either with the pipeline
+/// blobs on (`LEONIDA_PIPELINE_BLOBS`): their folder is the card's and the driver's, so a note says
+/// nothing of the blobs this one has; the store step passes over each pipeline whose blob is there
+/// (a look at its file), and makes the others.
 fn library_done(dir: &Path, fingerprint: &str) -> HashSet<String> {
-    if !dir.join("host-pipelines.bin").exists() {
+    if known::blobs_on() || !dir.join("host-pipelines.bin").exists() {
         return HashSet::new();
     }
     std::fs::read_to_string(dir.join("library-done.txt"))
