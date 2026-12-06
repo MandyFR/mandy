@@ -1,3 +1,5 @@
+// Portions adapted from a GPL-3.0-or-later port, commit 1250552d, modified 2026-12-06.
+
 //! The console's audio decoder (`xapu.dll`): Opus packets in, float PCM out.
 //!
 //! A title connects once for one kind of processing, gets a block of memory
@@ -595,6 +597,16 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 const MIN_PITCH: f32 = 0.125;
 const MAX_PITCH: f32 = 8.0;
 
+/// The most converted frames a stream keeps (a third of a second at
+/// 48 kHz, 16 chunks of 1024): at a low pitch each input frame makes up to
+/// 8 output frames and a command gives out one chunk, so a title feeding a
+/// packet per command would grow the queue without end. Past it, conversion
+/// waits and the input is kept instead.
+const OUTPUT_CAP: usize = 16 * 1024;
+/// The most input frames a stream keeps unconverted; past it the oldest are
+/// dropped, which a title draining its output never meets.
+const INPUT_CAP: usize = 4 * MAX_FRAMES;
+
 /// A stream's rate converter. Each output frame is read at a fractional
 /// position in the input, between its two neighbouring frames, and the
 /// position moves on by the pitch, which itself moves toward a command's
@@ -646,7 +658,7 @@ impl Converter {
             self.pitch
         };
         let ramp = if ramp.is_finite() { ramp.abs() } else { 0.0 };
-        while (self.position as usize) + 1 < frames {
+        while (self.position as usize) + 1 < frames && self.output.len() < OUTPUT_CAP * channels {
             let at = self.position as usize;
             let t = (self.position - at as f64) as f32;
             for c in 0..channels {
@@ -667,6 +679,18 @@ impl Converter {
         let used = (self.position as usize).min(frames);
         self.input.drain(..used * channels);
         self.position -= used as f64;
+        let over = (self.input.len() / channels).saturating_sub(INPUT_CAP);
+        if over > 0 {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    over,
+                    "audio converter: output not taken, oldest input dropped"
+                );
+            });
+            self.input.drain(..over * channels);
+            self.position = 0.0;
+        }
         used
     }
 }
@@ -1161,6 +1185,25 @@ mod tests {
         c.reset();
         assert_eq!((c.pitch, c.input.len(), c.output.len()), (1.0, 0, 0));
         assert_eq!(Converter::new(1, f32::NAN).pitch, 1.0);
+    }
+
+    /// At the lowest pitch with nothing taken, the converted frames stop at
+    /// their cap and the input kept stops at its own.
+    #[test]
+    fn the_converter_queues_are_capped() {
+        let mut c = Converter::new(2, MIN_PITCH);
+        for _ in 0..16 {
+            c.input.extend(std::iter::repeat_n(0.25, MAX_FRAMES * 2));
+            c.run(MIN_PITCH, 0.0);
+            assert!(c.output.len() <= OUTPUT_CAP * 2);
+            assert!(c.input.len() <= INPUT_CAP * 2);
+        }
+        assert_eq!(c.output.len(), OUTPUT_CAP * 2);
+        assert_eq!(c.input.len(), INPUT_CAP * 2);
+        // Taking output lets conversion go on.
+        c.output.drain(..1024 * 2);
+        c.run(MIN_PITCH, 0.0);
+        assert_eq!(c.output.len(), OUTPUT_CAP * 2);
     }
 
     fn connect(
