@@ -2888,7 +2888,7 @@ mod state {
             this,
             "a long list call: SetComputeRootView",
             [self::compute_view as *const () as usize, 0],
-            |_, s| s.set_view(true, slot, address)
+            |_, s| s.set_view(true, slot, address, 0)
         );
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
@@ -2896,7 +2896,27 @@ mod state {
             this,
             "a long list call: SetGraphicsRootView",
             [self::graphics_view as *const () as usize, 0],
-            |_, s| s.set_view(false, slot, address)
+            |_, s| s.set_view(false, slot, address, 0)
+        );
+    }
+    /// A root shader resource view: bound as the views above, with the size the engine's setter stored for it
+    /// (`crate::rootsize`; 0: none, and always 0 without `LEONIDA_EVENT_MEMORY`).
+    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        let size = crate::rootsize::bound(true, false, address).unwrap_or(0);
+        with_state!(
+            this,
+            "a long list call: SetComputeRootView",
+            [self::compute_srv as *const () as usize, 0],
+            |_, s| s.set_view(true, slot, address, size)
+        );
+    }
+    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        let size = crate::rootsize::bound(false, false, address).unwrap_or(0);
+        with_state!(
+            this,
+            "a long list call: SetGraphicsRootView",
+            [self::graphics_srv as *const () as usize, 0],
+            |_, s| s.set_view(false, slot, address, size)
         );
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
@@ -3045,6 +3065,8 @@ mod state {
     pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
     pub(super) use super::ignored_state as graphics_view;
+    pub(super) use super::ignored_state as compute_srv;
+    pub(super) use super::ignored_state as graphics_srv;
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
@@ -3590,8 +3612,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (40, state::graphics_constants as *const ()), // 0x140
     (41, state::compute_view as *const ()),       // 0x148 CBV
     (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
+    (43, state::compute_srv as *const ()),        // 0x158 SRV
+    (44, state::graphics_srv as *const ()),       // 0x160 SRV
     (45, state::compute_view as *const ()),       // 0x168 UAV
     (46, state::graphics_view as *const ()),      // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178

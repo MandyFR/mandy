@@ -101,6 +101,7 @@ pub mod event_memory;
 pub(crate) mod regions;
 pub(crate) mod event_bufobj;
 pub mod wcheap;
+pub mod rootsize;
 #[cfg(windows)]
 mod objfeed;
 #[cfg(windows)]
