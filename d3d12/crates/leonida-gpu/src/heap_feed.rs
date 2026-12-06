@@ -434,6 +434,12 @@ pub fn flipped(pool: u64, pool_end: u64) {
     TRANSIENT[0].store(pool, Relaxed);
     TRANSIENT[1].store(pool_end, Relaxed);
     FLIPS.fetch_add(1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if let Some(f) = FEED.get()
+        && FILLED.load(Relaxed)
+    {
+        check::at_flip(f.start, f.end, (pool, pool_end));
+    }
 }
 
 /// The transient pool's `[start, end)`, and the flips since the last line.
@@ -457,6 +463,8 @@ fn fill(f: &Feed) -> windows::core::Result<()> {
     for &(a, b) in &runs {
         // SAFETY: committed, readable title memory (just asked); the upload buffer holds `total` bytes.
         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, (data as *mut u8).add(offset), b - a) };
+        #[cfg(feature = "diagnostics")]
+        check::model_wrote(f.start, f.end, a as u64, (b - a) as u64);
         fill.push(Queued { source: Source::Own(upload.clone(), offset as u64), at: a as u64 - f.start, len: (b - a) as u64 });
         offset += b - a;
     }
@@ -611,6 +619,8 @@ fn queue_copy(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
         // SAFETY: committed title memory the title just announced; the ring's bytes `[offset, offset + len)`,
         // which no copy in flight reads.
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, (f.mapped as *mut u8).add(offset as usize), len as usize) };
+        #[cfg(feature = "diagnostics")]
+        check::model_wrote(f.start, f.end, at, len);
         if let Some(Queued { source: Source::Ring(last), at: last_to, len: last_len }) = inner.queued.last_mut()
             && *last + *last_len == offset
             && *last_to + *last_len == to
@@ -635,6 +645,8 @@ fn queue_copy(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
     });
     match own {
         Ok(own) => {
+            #[cfg(feature = "diagnostics")]
+            check::model_wrote(f.start, f.end, at, len);
             inner.queued.push(Queued { source: Source::Own(own, 0), at: to, len });
         }
         Err(e) => {
@@ -732,6 +744,144 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("{HEAP_FEED_ENV}: a buffer not placed in the fed heap ({e}): copied as before (said once)"));
             None
+        }
+    }
+}
+
+/// Diagnostics, `LEONIDA_HEAP_FEED_CHECK=1`: a model in the PC's memory of every byte fed (the first fill's
+/// included), compared with title memory at each flip over the fed part but the card's own ranges and the transient
+/// pool (whose pages of contexts still recording differ rightly). A difference is a CPU write no announcement
+/// carried: the card holds older bytes there. Each is counted once (the model takes the title's bytes after the
+/// count), and the first ones are said with their place. Expected: 0. (The compare reads title memory while other
+/// threads of the title may write it: a count that does not repeat at the same place may be such a race.)
+#[cfg(feature = "diagnostics")]
+mod check {
+    use super::*;
+
+    /// `LEONIDA_HEAP_FEED_CHECK=1`, read once.
+    pub(super) fn asked() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LEONIDA_HEAP_FEED_CHECK").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// The model of the fed part, made at the first byte fed.
+    static MODEL: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    /// Since the last line: compares, MB compared, differing bytes, differing 4 KiB pages, microseconds.
+    pub(super) static CHECKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    /// Differences said so far (the first ones, then at powers of two).
+    static SAID: AtomicU64 = AtomicU64::new(0);
+
+    /// Title memory `[at, at + len)` was just fed: the model takes it.
+    pub(super) fn model_wrote(start: u64, end: u64, at: u64, len: u64) {
+        if !asked() {
+            return;
+        }
+        let mut model = MODEL.lock().unwrap_or_else(PoisonError::into_inner);
+        if model.is_empty() {
+            model.resize((end - start) as usize, 0);
+        }
+        let from = (at - start) as usize;
+        // SAFETY: title memory the caller just read.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+        model[from..from + len as usize].copy_from_slice(bytes);
+    }
+
+    /// The differing runs of `title` against `model`, joined across gaps shorter than 16 bytes: `(offset, bytes
+    /// differing, end)`.
+    pub(super) fn differing(title: &[u8], model: &[u8]) -> Vec<(usize, usize, usize)> {
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        // By 64 bytes first: most of it is equal.
+        for (c, (t, m)) in title.chunks(64).zip(model.chunks(64)).enumerate() {
+            if t == m {
+                continue;
+            }
+            for (i, (a, b)) in t.iter().zip(m).enumerate() {
+                if a == b {
+                    continue;
+                }
+                let at = c * 64 + i;
+                match runs.last_mut() {
+                    Some((_, n, end)) if at < *end + 16 => {
+                        *n += 1;
+                        *end = at + 1;
+                    }
+                    _ => runs.push((at, 1, at + 1)),
+                }
+            }
+        }
+        runs
+    }
+
+    /// At a flip: the fed part compared with the model (see the module).
+    pub(super) fn at_flip(start: u64, end: u64, transient: (u64, u64)) {
+        if !asked() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut holes = CARDS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if transient.1 > transient.0 {
+            holes.push(transient);
+        }
+        let holes = sorted_joined(holes);
+        let mut model = MODEL.lock().unwrap_or_else(PoisonError::into_inner);
+        if model.is_empty() {
+            return;
+        }
+        let (mut compared, mut bytes, mut pages) = (0u64, 0u64, 0u64);
+        for (a, b) in committed_runs(start as usize, end as usize) {
+            for (from, to) in less(a as u64, b as u64, &holes) {
+                let (from, to) = (from as usize, to as usize);
+                // SAFETY: committed, readable title memory (just asked).
+                let title = unsafe { std::slice::from_raw_parts(from as *const u8, to - from) };
+                let at = from - start as usize;
+                let runs = differing(title, &model[at..at + (to - from)]);
+                compared += (to - from) as u64;
+                let mut last_page = usize::MAX;
+                for &(offset, n, run_end) in &runs {
+                    bytes += n as u64;
+                    for page in (from + offset) / 4096..=(from + run_end - 1) / 4096 {
+                        if page != last_page {
+                            pages += 1;
+                            last_page = page;
+                        }
+                    }
+                    let said = SAID.fetch_add(1, Relaxed) + 1;
+                    if said <= 16 || said.is_power_of_two() {
+                        tracing::warn!(
+                            address = format_args!("{:#x}", from + offset),
+                            offset = format_args!("{:#x}", at + offset),
+                            bytes = n,
+                            span = run_end - offset,
+                            "{HEAP_FEED_ENV}_CHECK: title bytes of the fed heap no announcement carried, found at a flip (difference {said})"
+                        );
+                    }
+                }
+                model[at..at + (to - from)].copy_from_slice(title);
+            }
+        }
+        CHECKED[0].fetch_add(1, Relaxed);
+        CHECKED[1].fetch_add(compared, Relaxed);
+        CHECKED[2].fetch_add(bytes, Relaxed);
+        CHECKED[3].fetch_add(pages, Relaxed);
+        CHECKED[4].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn differing_runs_join_close_bytes() {
+            let model = vec![0u8; 256];
+            let mut title = model.clone();
+            title[3] = 1;
+            title[10] = 1;
+            title[100] = 1;
+            title[200] = 1;
+            title[201] = 1;
+            assert_eq!(differing(&title, &model), [(3, 2, 11), (100, 1, 101), (200, 2, 202)]);
+            assert!(differing(&model, &model).is_empty());
         }
     }
 }
