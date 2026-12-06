@@ -27,6 +27,7 @@ mod family;
 mod hid;
 mod kbm;
 mod tape;
+mod taps;
 
 pub use family::Family;
 pub use kbm::{PlayerContext, driving_controls, player_context, player_context_wanted, set_player_context};
@@ -587,6 +588,8 @@ struct State {
     kbm: kbm::Kbm,
     /// Leonida: the pads taped to a file or played back from one (`tape`).
     tape: Option<tape::Tape>,
+    /// Leonida: the stand-in pad's key and mouse presses the title has not read yet (`taps`).
+    taps: taps::Taps,
     /// When the last poll ran (its readings' timestamp).
     polled: u64,
 }
@@ -644,6 +647,7 @@ impl Hub {
                 running: Vec::new(),
                 kbm: kbm::Kbm::new(keys),
                 tape: None,
+                taps: taps::Taps::default(),
                 polled: 0,
             }),
             returned: Condvar::new(),
@@ -819,7 +823,8 @@ impl State {
         let now = now();
         // Leonida: while the book of pipelines is made at the menu the title gets pads at rest and no keys, and
         // the mouse does not turn the camera.
-        let (pads, keys, look, mouse) = held_at_menu(leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed), pads, keys, look, mouse);
+        let held = leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed);
+        let (pads, keys, look, mouse) = held_at_menu(held, pads, keys, look, mouse);
         // Leonida: mouse look turns the camera through the right stick of the pad the title plays with.
         let look = PadState { right_x: look.0, right_y: look.1, ..Default::default() };
         let mut pads = pads;
@@ -832,13 +837,17 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // Leonida: the keys and mouse buttons as a pad, by the table of what the player is in (`kbm`).
-        let stand_in = merged(self.kbm.pad(&pad_keys, kbm::measured(now), now), look);
+        let any_pad = pads.iter().any(Option::is_some);
+        // A tap shorter than the time between two of the title's frames stays pressed until it is read (`taps`),
+        // while the title is handed the stand-in.
+        let typed = self.kbm.pad(&pad_keys, kbm::measured(now), now);
+        let typed = self.taps.poll(typed, !held && (one_pad || !any_pad), now);
+        let stand_in = merged(typed, look);
         // The pads the title is handed: slots 0-3, then the stand-in (`FALLBACK`).
         let mut seen: tape::Pads = [None; PADS + 1];
         if one_pad {
             seen[FALLBACK] = Some(pads.into_iter().flatten().fold(stand_in, merged));
         } else {
-            let any_pad = pads.iter().any(Option::is_some);
             if let Some(first) = pads.iter_mut().flatten().next() {
                 *first = merged(*first, look);
             }
@@ -1000,7 +1009,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1025,7 +1034,18 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    // Leonida: the stand-in pad's presses in this reading are read (`taps`).
+    let stand_in = found.and_then(|r| match r.value {
+        Value::Pad(p) if std::ptr::eq(r.device, &hub.devices[FALLBACK]) => Some(p),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK
+        && let Some(pad) = stand_in
+    {
+        state.taps.read(&pad);
+    }
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -2579,6 +2599,35 @@ mod tests {
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(r), PadState { buttons: LEFT_SHOULDER, ..Default::default() });
+        release(r);
+    }
+
+    #[test]
+    fn a_tap_between_two_reads_reaches_the_title_once() {
+        // Space pressed and let go between two polls the title reads nothing between: its current reading still
+        // has A, once.
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(0x20)];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).buttons, A);
+        release(r);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState::default());
+        release(r);
+        // With a host pad in the title's hands the stand-in is gone, and so is an unread tap.
+        host.lock().unwrap().keys = vec![key(0x20)];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState::default());
         release(r);
     }
 
