@@ -313,10 +313,12 @@ fn paired_override(container: &[u8], mut shader: HostShader) -> HostShader {
 }
 
 /// The cache entry's converter: the container in (the key also has the build),
-/// the encoded translation out. `ran` tells a miss from a hit.
+/// the encoded translation out. `ran` tells a miss from a hit, `refused` a
+/// translation that failed from a cache that could not be written.
 struct Translate<F> {
     translate: F,
     ran: AtomicBool,
+    refused: AtomicBool,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -329,7 +331,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input)
+            .inspect_err(|_| self.refused.store(true, Ordering::Relaxed))
+            .map_err(anyhow::Error::msg)?;
         Ok(encode(&shader))
     }
 }
@@ -346,11 +350,22 @@ fn cached(
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
+        refused: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert_parts(&converter, &[&build[..], container], container)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert_parts(&converter, &[&build[..], container], container) {
+            Ok(path) => path,
+            Err(e) if converter.refused.load(Ordering::Relaxed) => return Err(format!("{e:#}")),
+            // The cache, not the translator: a full disk, a file another program holds. The shader is
+            // translated without it rather than lost to the title.
+            Err(e) => {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
+                    tracing::warn!(error = format!("{e:#}"), "shader cache not usable; translating without it");
+                }
+                break;
+            }
+        };
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
@@ -761,7 +776,7 @@ mod tests {
         let translate = |_: &[u8]| -> Result<HostShader, String> {
             panic!("an existing entry should not be translated");
         };
-        let converter = Translate { translate, ran: AtomicBool::new(false) };
+        let converter = Translate { translate, ran: AtomicBool::new(false), refused: AtomicBool::new(false) };
         let joined = [&build[..], &container[..]].concat();
         let path = cache.path_for(&leonida_pipeline::CacheKey::new(&converter, &joined));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -802,6 +817,23 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
+    }
+
+    /// A cache that cannot be written (its folder gone, a full disk) does not
+    /// cost the title the shader: it is translated without the cache. A
+    /// translation that fails is still an error.
+    #[test]
+    fn a_cache_that_cannot_be_written_still_gives_the_shader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"a file where the cache's folder was").unwrap();
+        let build = [7u8; 32];
+        let container = b"a console container".as_slice();
+        assert_eq!(cached(&cache, &build, container, |_: &[u8]| Ok(shader())), Ok(shader()));
+        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
+        assert!(cached(&cache, &build, container, fail).is_err());
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
