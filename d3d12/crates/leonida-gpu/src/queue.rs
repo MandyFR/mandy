@@ -475,6 +475,10 @@ fn pass_held(all: bool) {
                     }
                     Held::Run(lists, order) => {
                         #[cfg(feature = "diagnostics")]
+                        let _released = crate::heapfeed::Released::part();
+                        #[cfg(feature = "diagnostics")]
+                        let _submitting = crate::heapfeed::Submitting::to(q);
+                        #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
                                 "RUN held submission of {} lists (forced {all})",
@@ -1029,6 +1033,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if !this.is_null() && queue(this).kind == DIRECT {
         crate::fg::title_submits();
     }
+    // With `LEONIDA_EVENT_MEMORY=check`: the title queue this submission is made to, for the reads' report.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _submitting = crate::heapfeed::Submitting::to(this as usize);
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

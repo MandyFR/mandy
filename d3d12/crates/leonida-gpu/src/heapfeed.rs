@@ -728,6 +728,121 @@ fn check() {
 #[cfg(feature = "diagnostics")]
 static FLIPS: AtomicU64 = AtomicU64::new(0);
 
+/// A program whose bind asked for a range: its stage and the first 8 bytes
+/// of its hash, as other lines print programs.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Program {
+    stage: &'static str,
+    hash: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+fn program_words(program: Option<Program>) -> String {
+    match program {
+        Some(p) => format!("{} {:016x}", p.stage, p.hash),
+        None => "no program (a bind outside a stage's roots and tables)".to_owned(),
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// With the check: the program whose stage this thread binds
+    /// ([`Binding`]).
+    static PROGRAM: std::cell::Cell<Option<Program>> = const { std::cell::Cell::new(None) };
+    /// With the check: the submission this thread prepares: its host
+    /// queue ([`Submitting`], `usize::MAX` none), and whether its lists are
+    /// a part a queue held behind a wait and released ([`Released`]).
+    static SUBMITTING: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((usize::MAX, false)) };
+}
+
+/// With the check, while a stage of a draw or dispatch is bound
+/// (`crate::draw`, `State::bind`): the asks of the fed heap this thread
+/// makes meanwhile are that stage's program's. Nothing without the check.
+#[cfg(feature = "diagnostics")]
+#[must_use]
+pub(crate) struct Binding(Option<Option<Program>>);
+
+#[cfg(feature = "diagnostics")]
+impl Binding {
+    /// The stage `stage` of the program whose hash is `hash` (as logged).
+    pub(crate) fn stage(stage: &'static str, hash: &str) -> Binding {
+        if !check_on() {
+            return Binding(None);
+        }
+        let hash = hash.get(..16).and_then(|h| u64::from_str_radix(h, 16).ok()).unwrap_or(0);
+        Binding(Some(PROGRAM.replace(Some(Program { stage, hash }))))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Binding {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            PROGRAM.set(before);
+        }
+    }
+}
+
+/// With the check, while `Host::submit` prepares a submission on this
+/// thread: the host queue its lists go to (`crate::queues`).
+#[cfg(feature = "diagnostics")]
+#[must_use]
+pub(crate) struct Submitting(Option<usize>);
+
+#[cfg(feature = "diagnostics")]
+impl Submitting {
+    pub(crate) fn to(queue: usize) -> Submitting {
+        if !check_on() {
+            return Submitting(None);
+        }
+        let (before, held) = SUBMITTING.get();
+        SUBMITTING.set((queue, held));
+        Submitting(Some(before))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Submitting {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            SUBMITTING.set((before, SUBMITTING.get().1));
+        }
+    }
+}
+
+/// With the check, while a part a queue held behind a wait is submitted
+/// (`crate::queue::release_held`): its lists are such a part.
+#[cfg(feature = "diagnostics")]
+#[must_use]
+pub(crate) struct Released(Option<bool>);
+
+#[cfg(feature = "diagnostics")]
+impl Released {
+    pub(crate) fn part() -> Released {
+        if !check_on() {
+            return Released(None);
+        }
+        let (queue, before) = SUBMITTING.get();
+        SUBMITTING.set((queue, true));
+        Released(Some(before))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Released {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            SUBMITTING.set((SUBMITTING.get().0, before));
+        }
+    }
+}
+
+/// Who asked for a range: the bind's kind (`crate::askwhy`), and the
+/// program whose bind it was.
+#[cfg(feature = "diagnostics")]
+type Asker = (&'static str, Option<Program>);
+
 /// With the check: the ranges of the fed heap a list's binds read (each
 /// ask of a host copy for a range, `HostList::defer_refresh`), each once,
 /// compared with the model at the list's submission ([`Reads::check`]).
@@ -738,8 +853,8 @@ static FLIPS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 #[derive(Default)]
 pub(crate) struct Reads {
-    /// The first address and the bytes.
-    ranges: Vec<(u64, u64)>,
+    /// The first address, the bytes, and who asked.
+    ranges: Vec<(u64, u64, Asker)>,
     seen: std::collections::HashSet<(u64, u64)>,
     /// [`FLIPS`] when the first range was noted: the frame the list's
     /// binds were recorded in.
@@ -777,6 +892,10 @@ mod reads {
 struct Sent {
     number: u64,
     recorded: u64,
+    /// The title queue the submission is made to (`usize::MAX`: not known), and whether it is a part a queue held and
+    /// released.
+    queue: usize,
+    held: bool,
 }
 
 /// Where a range lies: the heap's part, and whether the list was submitted
@@ -787,6 +906,16 @@ type ReaderKey = (&'static str, bool);
 /// The ranges lists read and what they found since the last report, by
 /// [`ReaderKey`]: ranges compared and their bytes, ranges that differed
 /// and their differing bytes.
+/// A reader of a range: who asked (the bind's kind and the program), the heap's part, the title queue, whether the list
+/// was a released part, and whether it was submitted after a flip that followed the recording of its binds.
+#[cfg(feature = "diagnostics")]
+type ReaderKey2 = (Asker, &'static str, usize, bool, bool);
+
+/// The ranges lists read and what they found since the last report, by reader: ranges compared and their bytes, ranges
+/// that differed and their differing bytes.
+#[cfg(feature = "diagnostics")]
+static READERS: Mutex<Vec<(ReaderKey2, [u64; 4])>> = Mutex::new(Vec::new());
+
 #[cfg(feature = "diagnostics")]
 static READS_BY: Mutex<Vec<(ReaderKey, [u64; 4])>> = Mutex::new(Vec::new());
 
@@ -814,7 +943,7 @@ fn merge(v: &mut Vec<(usize, usize)>) {
 impl Reads {
     /// A bind asks for `len` bytes at title address `address` (cut to the
     /// fed heap's range: what lies outside it is not noted).
-    pub(crate) fn note(&mut self, address: u64, len: u64) {
+    pub(crate) fn note(&mut self, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let (start, end) = (RANGE[0].load(Ordering::Acquire), RANGE[1].load(Ordering::Acquire));
         let stop = address.saturating_add(len);
         if end == 0 || address >= end || stop <= start {
@@ -830,7 +959,7 @@ impl Reads {
             if self.ranges.is_empty() {
                 self.recorded = FLIPS.load(Ordering::Relaxed);
             }
-            self.ranges.push((address, len));
+            self.ranges.push((address, len, (ask.who_words(), PROGRAM.get())));
         }
     }
 
@@ -839,7 +968,8 @@ impl Reads {
     pub(crate) fn check(&mut self, number: u64) {
         if !self.ranges.is_empty() {
             READS[reads::LISTS].fetch_add(1, Ordering::Relaxed);
-            compare(&self.ranges, Sent { number, recorded: self.recorded });
+            let (queue, held) = SUBMITTING.get();
+            compare(&self.ranges, Sent { number, recorded: self.recorded, queue, held });
         }
         self.ranges.clear();
         self.seen.clear();
@@ -1069,7 +1199,7 @@ impl Follow {
 /// counted by its part ([`READS_BY`]) and remembered for the next flip's
 /// differences ([`CROSS`]); one that differs is followed ([`Follow`]).
 #[cfg(feature = "diagnostics")]
-fn compare(ranges: &[(u64, u64)], sent: Sent) {
+fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
     let add = |at: usize, n: u64| {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
@@ -1080,7 +1210,8 @@ fn compare(ranges: &[(u64, u64)], sent: Sent) {
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded) > 0;
     let mut now: Vec<u8> = Vec::new();
     let mut tally: Vec<(ReaderKey, [u64; 4])> = Vec::new();
-    for &(address, len) in ranges {
+    let mut readers: Vec<(ReaderKey2, [u64; 4])> = Vec::new();
+    for &(address, len, asker) in ranges {
         let (from, to) = ((address as usize).max(heap.start), (address.saturating_add(len) as usize).min(heap.end));
         if from >= to {
             continue;
@@ -1114,6 +1245,11 @@ fn compare(ranges: &[(u64, u64)], sent: Sent) {
                 Some((_, n)) => n.iter_mut().zip(counts).for_each(|(n, c)| *n += c),
                 None => tally.push(((part, late), counts)),
             }
+            let reader: ReaderKey2 = (asker, part, sent.queue, sent.held, late);
+            match readers.iter_mut().find(|(k, _)| *k == reader) {
+                Some((_, n)) => n.iter_mut().zip(counts).for_each(|(n, c)| *n += c),
+                None => readers.push((reader, counts)),
+            }
             if differing == 0 {
                 continue;
             }
@@ -1126,6 +1262,13 @@ fn compare(ranges: &[(u64, u64)], sent: Sent) {
     drop(feed);
     let mut by = READS_BY.lock().unwrap_or_else(|e| e.into_inner());
     for (key, counts) in tally {
+        match by.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => n.iter_mut().zip(counts).for_each(|(n, c)| *n += c),
+            None => by.push((key, counts)),
+        }
+    }
+    let mut by = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, counts) in readers {
         match by.iter_mut().find(|(k, _)| *k == key) {
             Some((_, n)) => n.iter_mut().zip(counts).for_each(|(n, c)| *n += c),
             None => by.push((key, counts)),
@@ -1203,6 +1346,28 @@ pub(crate) fn report(frames: f64) {
         reads::WIDEST,
         r[reads::OWN],
         r[reads::UNREAD],
+    );
+    let readers = std::mem::take(&mut *READERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let readers = said(
+        readers,
+        3,
+        |&((kind, program), part, queue, held, late), n| {
+            format!(
+                "{kind}, {}, {part}, {}{}{}: {} ranges ({:.2} MB) compared, {} differing ({} bytes)",
+                program_words(program),
+                if queue == usize::MAX { "queue not known".to_owned() } else { format!("title queue {queue:#x}") },
+                if held { ", a part a queue held and released" } else { "" },
+                if late { ", submitted after a flip since the recording" } else { "" },
+                n[0],
+                n[1] as f64 / 1e6,
+                n[2],
+                n[3]
+            )
+        },
+        |count, n| format!("{count} other readers: {} ranges ({:.2} MB) compared, {} differing ({} bytes)", n[0], n[1] as f64 / 1e6, n[2], n[3]),
+    );
+    check_line!(
+        "the fed graphics heap's reads at lists' submissions since the last line (ranges, not per frame), by reader: [{readers}]"
     );
     let crossed = std::mem::take(&mut *CROSS.lock().unwrap_or_else(|e| e.into_inner()));
     let crossed = said(
@@ -1653,7 +1818,7 @@ mod tests {
         let start = 1000;
         let mut follow = Follow::new();
         // A submission that no test of the host finishes: the flight has not landed.
-        let sent = Sent { number: u64::MAX, recorded: 0 };
+        let sent = Sent { number: u64::MAX, recorded: 0, queue: usize::MAX, held: false };
         let now = [1u8; 64];
         assert!(follow.add(start + 10, &now, "a test part", sent, &[(0, 4), (40, 41)]));
         // An announcement that covers the first run's first byte only: stated with bytes other than the list's.
@@ -1670,5 +1835,28 @@ mod tests {
         let (_, n) = settled.iter().find(|(k, _)| *k == ("a test part", false)).unwrap();
         // Its first run was stated, the flight had not landed: before it landed, other bytes.
         assert_eq!(*n, [0, 1, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_range_asked_for_is_the_first_askers_and_names_the_program_whose_stage_binds() {
+        RANGE[0].store(0x1000, Ordering::Release);
+        RANGE[1].store(0x9000, Ordering::Release);
+        let mut reads = Reads::default();
+        let ask = |who| crate::askwhy::Ask::sized(who, 64);
+        {
+            let _binding = Binding::stage("compute", "00112233445566778899");
+            // (Binding only takes hold with the check on; the program is told only then.)
+            reads.note(0x2000, 64, ask(crate::askwhy::Who::RootCbv));
+            reads.note(0x2000, 64, ask(crate::askwhy::Who::Vertex));
+        }
+        reads.note(0x3000, 64, ask(crate::askwhy::Who::Index));
+        // Outside the heap: not noted.
+        reads.note(0x20000, 64, ask(crate::askwhy::Who::Index));
+        assert_eq!(reads.ranges.len(), 2);
+        assert_eq!(reads.ranges[0].2.0, "root CBV");
+        assert_eq!(reads.ranges[1].2.0, "index buffer");
+        assert!(reads.ranges[1].2.1.is_none());
+        RANGE[0].store(0, Ordering::Release);
+        RANGE[1].store(0, Ordering::Release);
     }
 }

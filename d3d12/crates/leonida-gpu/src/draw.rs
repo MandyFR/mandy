@@ -929,7 +929,7 @@ pub(crate) fn record_passes_ahead_part(list: &HostList, part: AheadPart) -> bool
     let mut stage = crate::timeline::span("ahead of a frame: the heap's buffer views");
     if do_buffers {
         for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-            shadow.refresh(list, from, to - from);
+            shadow.refresh(list, from, to - from, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, to - from));
         }
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
     }
@@ -2925,7 +2925,7 @@ fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64>
     let len = if size == 0 { len } else { crate::rootsize::refresh_len(size, len) };
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
-        shadow.refresh(list, address, len);
+        shadow.refresh(list, address, len, crate::askwhy::Ask::new(if !srv { crate::askwhy::Who::RootCbv } else if size == 0 { crate::askwhy::Who::RootSrv } else { crate::askwhy::Who::RootSrvSized }, (size != 0).then_some(size)));
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
@@ -3733,7 +3733,7 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            shadow.refresh(list, v.address, u64::from(v.size), crate::askwhy::Ask::sized(crate::askwhy::Who::Vertex, u64::from(v.size)));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -3755,7 +3755,7 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            shadow.refresh(list, v.address, u64::from(v.size), crate::askwhy::Ask::sized(crate::askwhy::Who::Index, u64::from(v.size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -3977,6 +3977,8 @@ impl State {
         let mut keep_dirty: u64 = 0;
         let _written_cast_sources = self.begin_written_cast_sources(p, compute);
         for stage in &p.stages {
+            #[cfg(feature = "diagnostics")]
+            let _binding = crate::heapfeed::Binding::stage(if compute { "compute" } else { "graphics stage" }, &stage.shader.hash);
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
@@ -4326,7 +4328,7 @@ impl State {
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| -> u64 {
             let len = s.left(a).min(limit);
-            s.refresh(list, a, len);
+            s.refresh(list, a, len, crate::askwhy::Ask::sizeless(crate::askwhy::Who::RootUav));
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
@@ -4470,7 +4472,7 @@ impl State {
         if let Some((a, s)) = &shadow {
             let left = s.left(*a);
             let len = if size == 0 { left } else { crate::rootsize::refresh_len(size, left) };
-            s.refresh(list, *a, len);
+            s.refresh(list, *a, len, crate::askwhy::Ask::new(if size == 0 { crate::askwhy::Who::RootSrv } else { crate::askwhy::Who::RootSrvSized }, (size != 0).then_some(size)));
         }
         let handle = host.gpu_handle(index);
         // An open list; the slot is in the bound view heap.
@@ -4567,7 +4569,7 @@ impl State {
             });
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+                shadow.refresh(list, from, to - from, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, to - from));
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -8018,7 +8020,7 @@ impl State {
         {
             let at = args.offset(arguments);
             if at % 4 == 0 {
-                args.refresh(list, arguments, len);
+                args.refresh(list, arguments, len, crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, len));
                 return self.amplified_mesh(list, p, (&args.buffer, at), *root_at, (arguments, len), mode);
             }
         }
@@ -8026,7 +8028,7 @@ impl State {
         // keeps why, for the census.
         let mut refused = None;
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
-            args.refresh(list, arguments, len);
+            args.refresh(list, arguments, len, crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, len));
             match self.batched(list, &args, arguments, kind, pack_k, len) {
                 Ok(hit) => Some(hit),
                 Err(why) => {
@@ -8088,9 +8090,9 @@ impl State {
                     }
                     _ => (stride, max),
                 };
-                args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                { let asked = len.max(u64::from(step) * u64::from(records)); args.refresh(list, arguments, asked, crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, asked)); }
                 if let Some((s, at)) = &counter {
-                    s.refresh(list, *at, 4);
+                    s.refresh(list, *at, 4, crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, 4));
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
@@ -9198,7 +9200,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
-        shadow.refresh(list, address, len);
+        shadow.refresh(list, address, len, crate::askwhy::Ask::sizeless(match kind { ResourceType::Srv => crate::askwhy::Who::TableSrv, ResourceType::Uav => crate::askwhy::Who::TableUav, ResourceType::Cbv => crate::askwhy::Who::TableCbv, _ => crate::askwhy::Who::TableOther }));
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.

@@ -1551,7 +1551,7 @@ impl Host {
             }
         }
         for (_, (shadow, from, to)) in scratch.spans.drain() {
-            shadow.refresh(&own.list, from as u64, (to - from) as u64);
+            shadow.refresh(&own.list, from as u64, (to - from) as u64, crate::askwhy::Ask::sizeless(crate::askwhy::Who::Fill));
         }
         let mut copied = Vec::new();
         let mut levels = 0u32;
@@ -2224,7 +2224,7 @@ mod tests {
                 unsafe { data.add(i).write(0x80 | (round * 31 + i) as u8) };
             }
             let a = host.new_list().unwrap();
-            first.refresh(&a, start as u64, HALF as u64);
+            first.refresh(&a, start as u64, HALF as u64, crate::askwhy::Ask::test());
             first.gpu_writes(&a, start as u64, HALF as u64);
             // SAFETY: an open list; live buffers.
             unsafe {
@@ -2548,7 +2548,7 @@ mod tests {
         let s1 = crate::shadow::find(0x4000_0000, 64).unwrap();
         // `l1` refreshes a copied range then fills; `l2` copies; `l3` has `Step::Run`.
         let l1 = host.new_list().unwrap();
-        l1.defer_refresh(&s1, 0x4000_1000, 64);
+        l1.defer_refresh(&s1, 0x4000_1000, 64, crate::askwhy::Ask::test());
         let (up, data) = l1.upload(host, 256).unwrap();
         l1.defer_fill_buffer(&up, data, 0x4000_2000 as *const u8, 64);
         l1.close();

@@ -53,12 +53,15 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   translator's lowering of table reads (`lower.rs`, `shader.rs`, `opt.rs`), the model's `descriptor/stage.rs` (107 KB,
   no counterpart here), the table fill in `descriptor/host.rs` and the binds of `draw.rs`. Its change of the translator
   invalidates the shader cache, which is accepted.
-- Not ported: `fed_read` and the asker of each range in `check` (`Ask`, `askwhy`, 39 KB): `Shadow::refresh` and
-  `HostList::defer_refresh` take no asker here, so every caller (twelve in `draw.rs`, three in `host/place.rs`, two in
-  `host/card_steps.rs`, some twenty in the tests) would change; and `Binding`, `Submitting`, `Released` (the program
-  whose stage binds, the host queue, a part a queue held), which need the same threading through `draw.rs`'s bind,
-  `host::submit` and `queue::release_held`. Diagnostics only: what they would tell is who reads the ranges that no
-  announcement covered.
+- The asker of each range in `check` is ported: `Shadow::refresh` and `HostList::defer_refresh` take an `Ask` (`askwhy`: the
+  asker's kind and the bytes the title's call declares; zero-sized outside diagnostics builds) from every caller (`draw`,
+  `host/place`, `host/card_steps`, `hwrt`, `memory`), and `heapfeed` has `Binding` (the program whose stage binds), `Submitting`
+  (the title queue of the submission) and `Released` (a part a queue held), with a line by reader. Differences: the model's
+  `fed_read` is `HostList::defer_refresh` noting the range itself here; the model's report on top of `Ask` (the units of a
+  batch with their reservations, creations and bytes said written, 39 KB) is not ported; stages are named "compute" and
+  "graphics stage" (ours has no stage kind at the bind), and `Submitting` is set at the title queue's `ExecuteCommandLists`
+  and at a held part's release, so a submission posted to another thread (`queue::behind`) has no queue known; `refresh_exact`
+  (the model's by-size step) does not exist here.
 - Not ported: `titleviews::shown` as a condition of feeding (the runtime's views must show all the heap's memory) and
   `safecopy::copy_known` for the feed's takes (ours reads through `host::read_into`, which is `safecopy::copy` with the
   kernel's read as the fall back: the same effect where the runtime's views are as expected, no check that they are).

@@ -12142,8 +12142,11 @@ impl HostList {
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
+        ask: crate::askwhy::Ask,
     ) {
         let mut deferred = self.deferred();
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = ask;
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
@@ -12151,7 +12154,7 @@ impl HostList {
                 .push(Step::Refresh(shadow.clone(), address, len));
             #[cfg(feature = "diagnostics")]
             if crate::heapfeed::check_on() {
-                deferred.reads.note(address as u64, len as u64);
+                deferred.reads.note(address as u64, len as u64, ask);
             }
         }
     }
