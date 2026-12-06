@@ -319,14 +319,31 @@ static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// serialise), the pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
 
+/// The longest [`label`] kept, in bytes (cut at a character).
+const LABEL_MOST: usize = 240;
+
 thread_local! {
-    /// The pipeline this thread is making (its shaders), for [`CALLS`].
-    static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The pipeline this thread is making (its shaders), for [`CALLS`]: its bytes and their length. Plain
+    /// data, no destructor (a `thread_local` with one breaks the title's own thread-exit callback, and the
+    /// title's threads make pipelines too); a `String` here had one.
+    static LABEL: std::cell::Cell<([u8; LABEL_MOST], usize)> = const { std::cell::Cell::new(([0; LABEL_MOST], 0)) };
 }
 
 /// Names the pipeline this thread makes next.
 pub(crate) fn label(text: String) {
-    LABEL.with(|l| *l.borrow_mut() = text);
+    let mut end = text.len().min(LABEL_MOST);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bytes = [0; LABEL_MOST];
+    bytes[..end].copy_from_slice(&text.as_bytes()[..end]);
+    LABEL.with(|l| l.set((bytes, end)));
+}
+
+/// What [`label`] last named on this thread.
+fn label_text() -> String {
+    let (bytes, len) = LABEL.with(std::cell::Cell::get);
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
 /// A library call of this thread, listed in [`CALLS`] until dropped.
@@ -334,7 +351,7 @@ struct Call(u32, u64);
 
 fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
-    let label = LABEL.with(|l| l.borrow().clone());
+    let label = label_text();
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -664,7 +681,7 @@ pub(crate) fn pipeline(
             LOADED.fetch_add(1, Ordering::Relaxed);
             LAST_KEPT.with(|kept| kept.set(true));
             crate::host::trail(|| {
-                let label = LABEL.with(|l| l.borrow().clone());
+                let label = label_text();
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
             return Ok(pso);
@@ -681,7 +698,7 @@ pub(crate) fn pipeline(
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
+        let label = label_text();
         format!(
             "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
             began.elapsed().as_secs_f64() * 1e3
@@ -1022,6 +1039,20 @@ pub(crate) fn early_keys() -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The label lives in a `thread_local` with no destructor, and is cut at
+    /// a character past `LABEL_MOST` bytes.
+    #[test]
+    fn the_label_has_no_destructor_and_is_cut_at_a_character() {
+        assert!(!std::mem::needs_drop::<([u8; LABEL_MOST], usize)>());
+        label("[vertex 0123abcd, pixel 4567ef01]".to_owned());
+        assert_eq!(label_text(), "[vertex 0123abcd, pixel 4567ef01]");
+        let long = format!("{}é", "x".repeat(LABEL_MOST - 1));
+        label(long);
+        assert_eq!(label_text(), "x".repeat(LABEL_MOST - 1));
+        label(String::new());
+        assert_eq!(label_text(), "");
+    }
 
     #[test]
     fn bypassing_the_library_calls_pipeline_creation() {
