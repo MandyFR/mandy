@@ -10489,9 +10489,7 @@ impl Host {
         crate::sparse::send(self);
         // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
         // `LEONIDA_EVENT_MEMORY`; nothing without).
-        let mut fed_listed = false;
         if let Some(fed) = crate::heapfeed::send(&self.device, this_submission) {
-            fed_listed = crate::copy_queue::is_after_list(&fed);
             lists.insert(0, Some(fed));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
@@ -10499,11 +10497,7 @@ impl Host {
         // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
         let copies = crate::copy_queue::signal();
         // And the buffer objects' copies (`crate::objfeed`), ahead of everything.
-        // (Both feeds on the copy queue take the same aliasing barrier list: one is enough.)
         for sent in crate::objfeed::send(&self.device, this_submission).into_iter().rev() {
-            if fed_listed && crate::copy_queue::is_after_list(&sent) {
-                continue;
-            }
             lists.insert(0, Some(sent));
             firsts.iter_mut().for_each(|first| *first += 1);
         }

@@ -11,21 +11,25 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 - The shadow copy of the heap that port keeps (the heap's one copy in its `shadow`, found by title address for every
   title buffer in the heap) is replaced by our own default-heap card buffer, made at the first placement from the
   reservation `event_heap_reserved` notes: by `Host::uav_buffer_in_heap` in the account's `FedHeap` pool, as the
-  model makes its copy's buffer, and each title buffer or window in the heap is a buffer placed in that heap by
-  `Host::uav_buffer_from` (the in-place form of `inplace`, `heapfeed::place_for`). Not ported, and not imposed by our
-  runtime: the heap's copy as a `Shadow` (`fed`, the lookup answering with it, `fed_for`, `holding`, `copy_holding`),
-  which would make every bind of a buffer in the heap resolve to the one copy at its place instead of a placed
-  buffer of its own. Ours was made first; the change is `shadow` (9,495 lines here against 226 KB there,
-  a different lookup) and every caller of `Shadow::refresh`, which has no asker parameter here.
+  model makes its copy's buffer. Every title buffer or window in the heap is that one buffer (`heapfeed::place_for`,
+  as the buffer objects' are, `objfeed::place_for`): a `Placed` over it at the buffer's offset, so all binds of the
+  heap's buffers resolve to the same resource, as in the model, and no buffer is placed over the same memory (before,
+  `Host::uav_buffer_from` made one per title buffer, which needed an aliasing barrier of the lists' queue after every
+  copy: that list, the model's none, is gone). Still not ported: the copy as the model's one `Shadow` (`fed`, the
+  lookup answering with it, `fed_for`, `holding`, `copy_holding`, the `Kept` answers a thread keeps): ours stays one
+  `Shadow` per table entry over the shared buffer, found by the entry (`shadow::lookup`, whose structure is not the
+  model's: the model's `Plan`, `holding_span` and `Kept` do not exist here). The change is `shadow` (9,749 lines here
+  against 226 KB there) and every caller of `Shadow::refresh`, which has no asker parameter here. No typed-view grid
+  (`on_element`, `Lines`) is made, on the reading (not measured in game) that the descriptors here read a typed view off its element through the raw view
+  (`byteviews`, `listed_raw`). The buffer objects' copy queue sends and the `LEONIDA_EVENT_COPY_QUEUE=0` list lost
+  their aliasing barrier for the same reason (each object's card side is one buffer in a heap of its own).
 - The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
   the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
   wait at a value already signalled, put once before the lists of the submission that follows the copies
   (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
   it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
   their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
-  (a barrier between runs in one list). The buffer objects' copies (`objfeed`) go there too. Where ours differs: the aliasing barrier the lists' queue took
-  after the copies (the title's buffers placed over the heap are used where the copies went in through the heap's
-  one buffer) is one list made once, sent first among a submission's lists when copies went; our runs take a quick
+  (a barrier between runs in one list). The buffer objects' copies (`objfeed`) go there too. Where ours differs: our runs take a quick
   path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
   is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
   for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
@@ -172,6 +176,14 @@ close compares title memory with what the layer left and sends a CPU write up wh
 objects are taken as the GPU's (`wcheap::registering`, in either heap) instead of staying mirrored with page
 watching. Where ours differs:
 
+- **Where a readback object's CPU write goes (checked against the model, step 0).** The model sends it as a list of
+  its own on the graphics queue, ahead of everything else of the submission (`Host::small_send`: a UAV barrier, the
+  copy regions, `ExecuteCommandLists` before the lists, after `graphics_send` has waited for the compute flights that
+  may still write it). Ours is the same path: `objfeed::send` records those in a list on the host's queue, first among
+  the submission's lists (one queue here, so no wait for compute flights). Identical to the model: kept. It is only
+  made when a lock's close found a CPU write (the vfx triangle collection's seed), not every submission. The list
+  that did cost frames was the aliasing barrier list at the head of every submission with copies, which is gone (see
+  the graphics heap above).
 - The list behind a submission (`copyback::behind`, `HostList::record_behind`) is recorded in a list of the host
   list's own (`HostList::behind`, an allocator and a closed list as the prelude's, made by `Host::make_prelude`) and
   pushed after the last list of the runs in `Host::submit_for`; the model's `open_side` lease and `layouts_submitted`

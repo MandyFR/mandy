@@ -343,7 +343,7 @@ static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
 
 /// Ahead of host submission `number`'s lists: every copy queued so far, in the order queued, recorded in one list
 /// that goes first among the submission's lists (the staging pieces taken by `number`), or sent on the copy queue
-/// (`crate::copy_queue`) and the list that makes the lists' queue wait for it returned. A readback object's bytes
+/// (`crate::copy_queue`; the lists' queue waits for it by the fence, with no list of its own). A readback object's bytes
 /// (`crate::copyback`) are always in the first kind: a CPU write into one is ordered on the host's queue behind the
 /// work that may still be writing it, which no rule of the title's orders against the layer's copies back. Nothing
 /// when nothing is queued (always, with the switch off); the lists in the order they go in.
@@ -372,11 +372,7 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Vec<ID3D12CommandList>
                 .iter()
                 .map(|q| crate::copy_queue::Copy { to: &q.dst, from: &q.buffer, offset: q.offset, at: 0, len: q.len })
                 .collect();
-            if crate::copy_queue::send(device, number, &copies)
-                && let Some(after) = crate::copy_queue::after_list(device)
-            {
-                out.push(after);
-            }
+            crate::copy_queue::send(device, number, &copies);
         } else {
             match record(device, &rest, number) {
                 Ok(list) => out.push(list),
@@ -435,18 +431,8 @@ fn record(device: &ID3D12Device, queued: &[&Queued], number: u64) -> windows::co
             targets.push(q.dst.clone());
         }
     }
-    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+    let barriers: Vec<D3D12_RESOURCE_BARRIER> =
         targets.iter().map(|t| crate::host::transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)).collect();
-    barriers.push(D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                pResourceBefore: std::mem::ManuallyDrop::new(None),
-                pResourceAfter: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    });
     // SAFETY: the barriers borrow the card sides, which outlive the call (`targets`).
     unsafe {
         list.ResourceBarrier(&barriers);
