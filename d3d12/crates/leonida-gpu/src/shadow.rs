@@ -403,6 +403,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// What the copy holds of the title's final ranges (`crate::finals`, `LEONIDA_STREAMED_FINALS`): the parts it
+    /// took at their range's generation, which a refresh then passes over. Empty with the switch off.
+    finals_held: crate::finals::Held,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -5216,7 +5219,6 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -5225,16 +5227,23 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
+        // With `LEONIDA_STREAMED_FINALS`: a window all of whose asked bytes lie in final ranges is made again by
+        // one copy of bytes that cannot have changed, so it goes after a shorter idle ([`FINAL_IDLE_DIV`]).
+        let finals = crate::finals::asked();
+        let idle: Vec<((u64, u64), bool)> = map
             .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+            .filter(|(_, s)| Arc::strong_count(s) == 1)
+            .filter_map(|(key, s)| {
+                let early = let_go_due(s, idle_ms, finals, |s| crate::host::references(&s.buffer) == 1)?;
+                Some((*key, early))
             })
-            .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        idle.into_iter().filter_map(|(key, early)| map.remove(&key).map(|s| (s, early))).map(|(s, early)| {
+            if early {
+                crate::finals::let_go(s.len);
+            }
+            s
+        }).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5250,6 +5259,26 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(shadow);
     }
 }
+
+/// Whether the idle window `s` is to go now: `Some(early)` (`early`: only because it lies in final ranges), `None`
+/// if not. The cheap questions come first: `alone` (a COM call) is asked of the windows that are due only, as with
+/// the switch off, where it was asked after the idle time too.
+fn let_go_due(s: &Shadow, idle_ms: u64, finals: bool, alone: impl Fn(&Shadow) -> bool) -> Option<bool> {
+    const IDLE_FRAMES: u64 = 4;
+    let used = s.used.load(Ordering::Relaxed);
+    let early = if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+        false
+    } else if finals && crate::host::long_ago(used, idle_ms / FINAL_IDLE_DIV, IDLE_FRAMES) && s.asked_in_finals() {
+        true
+    } else {
+        return None;
+    };
+    alone(s).then_some(early)
+}
+
+/// How much shorter a window in final ranges is idle before it goes (a hypothesis to measure: the memory it
+/// gives back against the copy of it that a return costs).
+const FINAL_IDLE_DIV: u64 = 4;
 
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
@@ -5306,6 +5335,14 @@ impl Shadow {
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
         (self.start + self.len).saturating_sub(address)
+    }
+
+    /// Whether the bytes of the copy asked for so far (from the lowest address to the highest) all lie in final
+    /// ranges (`crate::finals`), and no shader ever wrote the copy: what a new copy would take is what this one
+    /// holds, and nothing says it changes.
+    fn asked_in_finals(&self) -> bool {
+        let (low, high) = (self.asked[0].load(Ordering::Relaxed), self.asked[1].load(Ordering::Relaxed));
+        low < high && !self.written.load(Ordering::Relaxed) && crate::finals::covers(low as usize, high as usize)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -5404,6 +5441,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            finals_held: Default::default(),
         }
     }
 
@@ -5424,6 +5462,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
+        crate::finals::written(address as usize, len as usize);
         // (For indirect batches that end by what was written, `LEONIDA_INDIRECT_BATCH=3` and `4`:
         // the list keeps every range its shaders may write, whatever is done about copying it back.)
         if crate::draw::batch_spans() {
@@ -6224,6 +6264,33 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        if let Some(plan) = self.finals_plan(from, to) {
+            let mut bytes = 0;
+            for (a, b, range) in &plan.take {
+                bytes += self.update_range(*a, *b);
+                // After the bytes are in: the copy holds them at the range's generation.
+                self.finals_held.mark(range, *a, *b);
+            }
+            for &(a, b) in &plan.plain {
+                bytes += self.update_range(a, b);
+            }
+            return bytes;
+        }
+        self.update_range(from, to)
+    }
+
+    /// With `LEONIDA_STREAMED_FINALS`: how a refresh of `[from, to)` is split between final ranges (taken once per
+    /// generation and passed over after) and the rest. `None` where none meets it, or where the copy is one that
+    /// shaders write or may be writing in the range: then nothing is assumed of it.
+    fn finals_plan(&self, from: usize, to: usize) -> Option<crate::finals::Plan> {
+        if !crate::finals::touches(from, to) || self.written.load(Ordering::Relaxed) || self.writes_pending_in(from, to) {
+            return None;
+        }
+        crate::finals::plan(&self.finals_held, from, to)
+    }
+
+    /// [`Shadow::update`] of `[from, to)` (inside the buffer), as it is for what no final range holds.
+    fn update_range(&self, from: usize, to: usize) -> usize {
         if self.may_pend() {
             let mut busy: Vec<(usize, usize)> = self
                 .pending
@@ -6264,6 +6331,14 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
+            return true;
+        }
+        // Held at the generation of the final ranges that cover it: nothing to ask of the write watch.
+        if crate::finals::touches(from, to)
+            && !self.written.load(Ordering::Relaxed)
+            && !self.writes_pending_in(from, to)
+            && crate::finals::all_held(&self.finals_held, from, to)
+        {
             return true;
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
@@ -9053,5 +9128,158 @@ mod window_memory_tests {
         // (Whatever else holds a copy keeps it; the two ways still agree on what is left.)
         let new: Vec<usize> = copies_holding(&map, 0x10_0000, 0x10_0000).0.iter().map(|s| Arc::as_ptr(s) as usize).collect();
         assert_eq!(new, old(0x10_0000, 0x10_0000));
+    }
+}
+
+#[cfg(test)]
+mod finals_tests {
+    use super::{PAGE, Shadow};
+    use windows_sys::Win32::System::Memory as mem;
+
+    fn memory(len: usize) -> usize {
+        // SAFETY: a plain allocation of our own.
+        unsafe { mem::VirtualAlloc(std::ptr::null(), len, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize }
+    }
+
+    fn fill(at: usize, len: usize, byte: u8) {
+        // SAFETY: committed memory of our own, `len` bytes.
+        unsafe { std::ptr::write_bytes(at as *mut u8, byte, len) };
+    }
+
+    fn first(at: usize) -> u8 {
+        // SAFETY: committed memory of our own.
+        unsafe { (at as *const u8).read() }
+    }
+
+    /// The registry is a process-wide table: the tests that make ranges take turns.
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::finals::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::finals::clear_for_tests();
+        guard
+    }
+
+    #[test]
+    fn a_copy_takes_a_final_range_once_and_passes_over_it_after() {
+        let _turn = turn();
+        let len = 4 * PAGE;
+        let (title, data) = (memory(len), memory(len));
+        fill(title, len, 1);
+        let copy = Shadow::unbacked(title as u64, data as *mut u8, len as u64, false);
+        crate::finals::make(title, title + len, title);
+
+        assert!(copy.update(title, len) > 0, "the first refresh takes the bytes");
+        assert_eq!(first(data), 1);
+        assert!(copy.nothing_new(title, len), "held at the range's generation: nothing to ask");
+        // The title said it would not write them: a change here (which only a broken statement makes) is not
+        // looked for, which is what the switch is for.
+        fill(title, len, 2);
+        assert_eq!(copy.update(title, len), 0);
+        assert_eq!(first(data), 1);
+        // A write of ours into the range ends it, and the refresh is what it was.
+        crate::watch::writing(title + 16, 16);
+        assert!(copy.update(title, len) > 0);
+        assert_eq!(first(data), 2, "the bytes are taken again");
+    }
+
+    #[test]
+    fn a_range_the_title_releases_is_taken_again_when_placed_again() {
+        let _turn = turn();
+        let len = 2 * PAGE;
+        let (title, data) = (memory(len), memory(len));
+        fill(title, len, 3);
+        let copy = Shadow::unbacked(title as u64, data as *mut u8, len as u64, false);
+        crate::finals::make(title, title + len, title);
+        assert!(copy.update(title, len) > 0);
+        assert!(copy.nothing_new(title, len));
+        crate::finals::end(title, title + len, crate::finals::Ended::Released);
+        assert!(!copy.nothing_new(title, len) || first(data) == 3);
+        // The range is handed out and placed again, with other bytes: a new generation, a copy that takes them.
+        fill(title, len, 4);
+        crate::finals::make(title, title + len, title);
+        assert!(!copy.nothing_new(title, len), "the copy holds the generation before this one");
+        assert!(copy.update(title, len) > 0);
+        assert_eq!(first(data), 4);
+    }
+
+    #[test]
+    fn a_copy_that_shaders_write_is_never_passed_over() {
+        let _turn = turn();
+        let len = 2 * PAGE;
+        let (title, data) = (memory(len), memory(len));
+        fill(title, len, 5);
+        let copy = Shadow::unbacked(title as u64, data as *mut u8, len as u64, false);
+        copy.written.store(true, std::sync::atomic::Ordering::Relaxed);
+        // (Copies of these tests are leaked, as `unbacked` makes them: what others hold stays counted.)
+        let held = crate::finals::stats().held;
+        crate::finals::make(title, title + len, title);
+        assert!(copy.update(title, len) > 0);
+        assert!(!copy.nothing_new(title, len) || first(data) == 5);
+        assert_eq!(crate::finals::stats().held, held, "nothing is held by it");
+    }
+
+    /// Held, then ended by `end`: the copy is not passed over any more.
+    fn held_range(len: usize) -> (usize, std::sync::Arc<Shadow>) {
+        let (title, data) = (memory(len), memory(len));
+        fill(title, len, 1);
+        let copy = Shadow::unbacked(title as u64, data as *mut u8, len as u64, false);
+        crate::finals::make(title, title + len, title);
+        assert!(copy.update(title, len) > 0);
+        assert!(copy.nothing_new(title, len));
+        (title, copy)
+    }
+
+    #[test]
+    fn a_remap_a_free_and_a_write_of_the_title_runtime_end_a_held_range() {
+        let _turn = turn();
+        let len = 2 * PAGE;
+        for which in 0..3 {
+            let (title, copy) = held_range(len);
+            match which {
+                0 => crate::watch::title_memory_remapped(title, len),
+                1 => crate::watch::title_memory_freed(title, len),
+                _ => crate::watch::title_memory_written(title + 8, 8, false),
+            }
+            assert!(!crate::finals::covers(title, title + len), "path {which} left the range final");
+            assert!(!copy.nothing_new(title, len) || first(title) == 1, "path {which}");
+        }
+    }
+
+    #[test]
+    fn a_release_of_a_whole_allocation_with_no_length_ends_a_held_range() {
+        let _turn = turn();
+        let len = 2 * PAGE;
+        let (title, copy) = held_range(len);
+        crate::watch::title_memory_freed(title, 0);
+        assert!(!crate::finals::covers(title, title + len));
+        assert!(!copy.nothing_new(title, len) || first(title) == 1);
+    }
+
+    #[test]
+    fn a_window_not_idle_is_not_asked_whether_it_is_alone() {
+        let len = PAGE;
+        let (title, data) = (memory(len), memory(len));
+        let copy = Shadow::unbacked(title as u64, data as *mut u8, len as u64, false);
+        // Just used: neither idle time is over, so the COM question must not be asked, with the switch on or off.
+        for finals in [false, true] {
+            let due = super::let_go_due(&copy, u64::MAX / 2, finals, |_| panic!("asked of a window in use"));
+            assert_eq!(due, None);
+        }
+    }
+
+    #[test]
+    fn off_nothing_is_final_and_a_refresh_is_what_it_was() {
+        let _turn = turn();
+        let len = 2 * PAGE;
+        let (title, data) = (memory(len), memory(len));
+        fill(title, len, 6);
+        let copy = Shadow::unbacked(title as u64, data as *mut u8, len as u64, false);
+        let (held, skipped) = (crate::finals::stats().held, crate::finals::stats().skipped);
+        assert!(copy.finals_plan(title, title + len).is_none());
+        assert!(copy.update(title, len) > 0);
+        fill(title, len, 7);
+        assert!(copy.update(title, len) > 0, "taken again as ever: the watch or the whole copy");
+        assert_eq!(first(data), 7);
+        assert_eq!(crate::finals::stats().held, held);
+        assert_eq!(crate::finals::stats().skipped, skipped);
     }
 }

@@ -359,6 +359,22 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     Some(to.min(end))
 }
 
+/// Whether `code` (the bytes at the faulting address) is one of the replacements this file
+/// writes: a wait's no-op or `pause`, a `clwb`'s short jump, a `clzero` loop's `jmp` to its stub.
+/// None of them can raise an illegal instruction. (The `jmp` only where it goes into the stubs.)
+fn replaced(rip: usize, code: &[u8]) -> bool {
+    match code {
+        [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, 0x90, ..] => true,
+        [0xeb, skip, ..] => (1..=13).contains(skip),
+        &[0xe9, a, b, c, d, ..] => {
+            let to = (rip as i64 + 5).wrapping_add(i64::from(i32::from_le_bytes([a, b, c, d]))) as usize;
+            let stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+            stubs.is_some_and(|(place, _)| (place..place + STUBS_LEN).contains(&to))
+        }
+        _ => false,
+    }
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -387,7 +403,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Another thread may have replaced the instruction between this thread's fault and now
+        // (a rare race on the first faults of a site): the new code runs, it cannot fault.
+        return if replaced(rip, code) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -404,16 +424,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // nothing to write back on the PC: patched to NOPs, no exception next time
-            use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            let mut old = 0u32;
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
-            unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
-                }
+            // nothing to write back on the PC: the first two bytes become a short jump over the
+            // rest, in one store (NOPs written byte by byte could be run half done: `90 0F AE /6`
+            // is a nop and an `xsaveopt`, which writes memory). Where the two bytes cross 16
+            // aligned bytes, this one is only stepped over.
+            if (3..=15).contains(&len) {
+                // SAFETY: the title's code, where the instruction just faulted; a jump over a
+                // `clwb`'s own bytes does for it what it does on this CPU (nothing).
+                unsafe { patch(rip, [code[0], code[1]], [0xeb, (len - 2) as u8]) };
             }
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
@@ -597,6 +615,44 @@ mod tests {
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// A thread that faulted on an instruction another thread has replaced since goes on; a
+    /// `clwb` is replaced by one short jump and never by a half-written run of NOPs.
+    #[test]
+    fn a_replaced_instruction_is_not_a_crash_and_clwb_becomes_a_short_jump() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+        assert!(replaced(0x1000, &[0x0f, 0x1f, 0x00]));
+        assert!(replaced(0x1000, &[0xf3, 0x90, 0x90]));
+        assert!(replaced(0x1000, &[0xeb, 0x03, 0x00]));
+        assert!(!replaced(0x1000, &[0xeb, 0x40]));
+        assert!(!replaced(0x1000, &[0x0f, 0x0b]));
+        assert!(!replaced(0x1000, &[0xe9, 0, 0, 0, 0]), "a jump that goes nowhere near the stubs");
+        // SAFETY: memory of our own, read and written within its page.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            // `clwb [rax]` (66 0f ae 30), then `ret`; and the same on the last byte of its sixteen.
+            let clwb = [0x66, 0x0f, 0xae, 0x30, 0xc3];
+            std::ptr::copy_nonoverlapping(clwb.as_ptr(), page.add(4), clwb.len());
+            std::ptr::copy_nonoverlapping(clwb.as_ptr(), page.add(31), clwb.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            let at = page as usize;
+            let mut context: CONTEXT = std::mem::zeroed();
+            for rip in [at + 4, at + 31] {
+                context.Rip = rip as u64;
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                assert_eq!(context.Rip, rip as u64 + 4);
+            }
+            assert_eq!(std::slice::from_raw_parts(page.add(4), 5), [0xeb, 0x02, 0xae, 0x30, 0xc3]);
+            assert_eq!(std::slice::from_raw_parts(page.add(31), 5), clwb, "over its sixteen bytes: stepped over only");
+            // The thread that faulted just before the replacement now meets the jump.
+            context.Rip = (at + 4) as u64;
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+            assert_eq!(context.Rip, (at + 4) as u64, "unchanged: it runs the new code");
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }

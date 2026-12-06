@@ -2034,7 +2034,7 @@ card every run before (RX 6700 XT, RX 6800, RX 7900 GRE). Stage 0 cost about hal
 
 Taken here in the runtime (`relay_wanted` in `crates/leonida-gpu/src/shadow.rs`, unit tests
 `relay_default_tests`): with `LEONIDA_RELAY` unset and the host's card an AMD one (`VendorId` 0x1002, the card
-`LEONIDA_ADAPTER` names or DXGI's first, `host::host_card_vendor`), the relay is off as with `LEONIDA_RELAY=0`, and
+`LEONIDA_ADAPTER` names, else the high-performance card, else the default card if it refuses, `host::host_card_vendor`), the relay is off as with `LEONIDA_RELAY=0`, and
 the log says so once. A value set always decides, on any card. The launcher's scripts (`play.ps1`, `play-nvidia.ps1`,
 `scripts/play-linux.sh`) set `LEONIDA_RELAY=2` for every card, so this default only reaches AMD players once the
 launcher leaves the variable unset there. Still to measure: an A/B of 30 minutes on an AMD card, relay 0 against 2,

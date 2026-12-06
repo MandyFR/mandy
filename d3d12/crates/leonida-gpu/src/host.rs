@@ -1759,11 +1759,13 @@ fn create() -> windows::core::Result<Host> {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
-        } else if let Some(adapter) = chosen_adapter() {
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            crate::tdr::log();
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            // The card chosen (named, or the high-performance one) may not take a
+            // 12_0 device while Windows' default card does: that one is then used.
+            with_default_card_after_refusal(chosen_adapter(), |adapter| {
+                let unknown = adapter.and_then(|a| a.cast::<windows::core::IUnknown>().ok());
+                D3D12CreateDevice(unknown.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)
+            })?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1787,6 +1789,9 @@ fn create() -> windows::core::Result<Host> {
         // First seen as a frame-time experiment: while those threads ran, the same shot took 1,000-1,200 ms a
         // frame, and 830-950 ms from the moment they stopped (run 54, 08:32:01 to 08:32:06).
         let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|desc| desc.VendorId);
+        // What [`host_card_vendor`] answers from now on: the card the device is really on, which is not the
+        // chosen one when that refused the device and Windows' default card took it.
+        let _ = DEVICE_VENDOR.set(vendor);
         let work = background_work(std::env::var_os("LEONIDA_D3D12_BACKGROUND").as_deref(), vendor, developer_mode);
         apply_background_processing(work, || {
             device.cast::<ID3D12Device6>()?.SetBackgroundProcessingMode(
@@ -1889,37 +1894,111 @@ impl Host {
 /// Reject it before creating a device in diagnostics' software-only mode.
 /// LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one.
 /// The value is part of the card's name, any case (`5060`, `RTX 5070`), or
-/// its index in DXGI's order (`#1`). Unset: Windows' default card. A value
-/// that matches no hardware card is logged with the list and ignored.
+/// its index in DXGI's order (`#1`). Unset: the high-performance card. A value
+/// that matches no hardware card is logged with the list, and the high-performance card is used.
 fn chosen_adapter() -> Option<IDXGIAdapter1> {
     chosen_adapter_logged(true)
 }
 
 /// The vendor (`VendorId`) of the card the host device is made on, as
 /// `Host::new` chooses it (the software adapter when diagnostics ask for it,
-/// the card `LEONIDA_ADAPTER` names, else DXGI's first),
-/// asked before any device is made and without a log line. `None`: not known.
+/// the card `LEONIDA_ADAPTER` names, else the high-performance card),
+/// and, once the device is made, the card it is really on. Without a log line. `None`: not known.
 pub(crate) fn host_card_vendor() -> Option<u32> {
     if cfg!(feature = "diagnostics") && crate::switch::on("LEONIDA_D3D12_WARP") {
         return None;
     }
-    if let Some(adapter) = chosen_adapter_logged(false) {
-        // SAFETY: a plain query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| d.VendorId);
+    vendor_in_effect(DEVICE_VENDOR.get().copied(), predicted_card_vendor)
+}
+
+/// The vendor of the card the host device was made on, once it is made.
+static DEVICE_VENDOR: OnceLock<Option<u32>> = OnceLock::new();
+
+/// The vendor of the card the device is on if it is made, else the one it will be asked of.
+fn vendor_in_effect(made: Option<Option<u32>>, predicted: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    made.unwrap_or_else(predicted)
+}
+
+/// The vendor of the card the device will be on, before it is made: the chosen card's, unless that
+/// refuses a 12_0 device (asked with no device made: a null result pointer only checks support),
+/// then the default card's, as `Host::new` falls back to it. No device is made here, so this can
+/// be asked from anywhere without a re-entry into `host()`.
+fn predicted_card_vendor() -> Option<u32> {
+    let chosen = chosen_adapter_logged(false).and_then(|adapter| {
+        // SAFETY: plain queries; no result pointer, so no device is made.
+        unsafe {
+            let vendor = adapter.GetDesc1().ok()?.VendorId;
+            let accepts = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>())
+                .is_ok();
+            Some((vendor, accepts))
+        }
+    });
+    vendor_after_refusal(chosen, || {
+        // SAFETY: plain DXGI adapter queries.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()).ok().map(|d| d.VendorId)
+        }
+    })
+}
+
+/// The vendor of the chosen card (`(vendor, takes the device)`) if it takes the device, else that of
+/// the default card.
+fn vendor_after_refusal(chosen: Option<(u32, bool)>, default: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    match chosen {
+        Some((vendor, true)) => Some(vendor),
+        _ => default(),
     }
+}
+
+/// Makes with the chosen card; if it refuses (a card that does not take the
+/// feature level while Windows' default card does), says so and makes with
+/// `None`, the default card, as before the choice was made here.
+fn with_default_card_after_refusal<A, T>(
+    chosen: Option<A>,
+    mut make: impl FnMut(Option<&A>) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    match chosen {
+        Some(adapter) => make(Some(&adapter)).or_else(|e| {
+            tracing::warn!(error = %e, "the chosen card refused the host device; Windows' default card is used");
+            make(None)
+        }),
+        None => make(None),
+    }
+}
+
+/// With no `LEONIDA_ADAPTER`: the card Windows ranks as high performance
+/// (the discrete card of a hybrid laptop, not the small integrated one that
+/// is adapter 0), as long as it is a hardware card. `None` (Windows' default
+/// card) when DXGI cannot rank, as under some Wine builds (#3034).
+fn high_performance_adapter(log: bool) -> Option<IDXGIAdapter1> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()).ok().map(|d| d.VendorId)
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return None;
+        }
+        if log {
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            tracing::info!(
+                adapter = %String::from_utf16_lossy(&desc.Description[..len]),
+                memory_mb = desc.DedicatedVideoMemory / (1024 * 1024),
+                "host device on the high-performance card"
+            );
+        }
+        Some(adapter)
     }
 }
 
 /// [`chosen_adapter`], which says what it found only with `log`.
 fn chosen_adapter_logged(log: bool) -> Option<IDXGIAdapter1> {
-    let want = std::env::var("LEONIDA_ADAPTER").ok()?;
+    let want = std::env::var("LEONIDA_ADAPTER").unwrap_or_default();
     let want = want.trim();
     if want.is_empty() {
-        return None;
+        return high_performance_adapter(log);
     }
     // SAFETY: plain DXGI adapter queries.
     unsafe {
@@ -1951,14 +2030,14 @@ fn chosen_adapter_logged(log: bool) -> Option<IDXGIAdapter1> {
             seen.push(format!("#{i} {name}"));
         }
         if !log {
-            return None;
+            return high_performance_adapter(false);
         }
         tracing::warn!(
             want,
             cards = %seen.join(", "),
-            "LEONIDA_ADAPTER names no hardware card; Windows' default card is used"
+            "LEONIDA_ADAPTER names no hardware card; the high-performance card is used"
         );
-        None
+        high_performance_adapter(log)
     }
 }
 
@@ -2295,6 +2374,9 @@ struct PreludePlan {
     /// The copies (depth texture, twin, whether into the twin).
     syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    /// Shared copies to discard after their aliasing barrier: (the copy, the state it is in, the state a discard
+    /// of it is recorded in).
+    discards: Vec<(ID3D12Resource, u32, u32)>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
     uploads: Vec<crate::texture::Upload>,
@@ -2304,6 +2386,7 @@ struct PreludePlan {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum PreludeStep {
     Aliasing,
+    Discard,
     ToCopy,
     Twin(usize),
     Upload(usize),
@@ -2314,10 +2397,13 @@ enum PreludeStep {
 /// textures cut from a block and those of the alias pool's shared host copies: an aliasing barrier makes what
 /// the resource holds undefined, so none may come after a copy into it), then the copies' state changes, the
 /// twins' copies, the uploads, and last the states the list starts with.
-fn prelude_steps(aliasing: bool, to_copy: bool, syncs: usize, uploads: usize, barriers: bool) -> Vec<PreludeStep> {
+fn prelude_steps(aliasing: bool, discard: bool, to_copy: bool, syncs: usize, uploads: usize, barriers: bool) -> Vec<PreludeStep> {
     let mut steps = Vec::new();
     if aliasing {
         steps.push(PreludeStep::Aliasing);
+    }
+    if discard {
+        steps.push(PreludeStep::Discard);
     }
     if to_copy {
         steps.push(PreludeStep::ToCopy);
@@ -2336,22 +2422,24 @@ mod prelude_order_tests {
 
     #[test]
     fn aliasing_barriers_come_before_every_copy_and_the_list_s_states_last() {
-        let steps = prelude_steps(true, true, 2, 3, true);
+        let steps = prelude_steps(true, true, true, 2, 3, true);
         assert_eq!(steps.first(), Some(&PreludeStep::Aliasing));
         assert_eq!(steps.last(), Some(&PreludeStep::Barriers));
         let alias = steps.iter().position(|s| *s == PreludeStep::Aliasing).unwrap();
         for (at, step) in steps.iter().enumerate() {
-            if matches!(step, PreludeStep::Twin(_) | PreludeStep::Upload(_) | PreludeStep::ToCopy) {
+            if matches!(step, PreludeStep::Twin(_) | PreludeStep::Upload(_) | PreludeStep::ToCopy | PreludeStep::Discard) {
                 assert!(alias < at, "{step:?} recorded before the aliasing barriers");
             }
         }
-        assert_eq!(steps.len(), 1 + 1 + 2 + 3 + 1);
+        assert_eq!(steps.len(), 1 + 1 + 1 + 2 + 3 + 1);
+        let discard = steps.iter().position(|s| *s == PreludeStep::Discard).unwrap();
+        assert_eq!(discard, alias + 1, "the discard follows the aliasing barrier at once, before any use");
     }
 
     #[test]
     fn nothing_is_recorded_that_there_is_not() {
-        assert!(prelude_steps(false, false, 0, 0, false).is_empty());
-        assert_eq!(prelude_steps(false, false, 0, 1, false), vec![PreludeStep::Upload(0)]);
+        assert!(prelude_steps(false, false, false, 0, 0, false).is_empty());
+        assert_eq!(prelude_steps(false, false, false, 0, 1, false), vec![PreludeStep::Upload(0)]);
     }
 }
 
@@ -4962,6 +5050,58 @@ mod relay_tests {
         assert_eq!(super::planes_format(false, true, false), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(super::planes_format(true, false, false), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(super::planes_format(true, true, true), DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    /// The vendor asked after the device is made is that of the card it is on,
+    /// even when the card chosen first (another vendor) refused it.
+    #[test]
+    fn the_vendor_is_that_of_the_card_the_device_is_on() {
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        // Before the device: the prediction (the chosen card).
+        assert_eq!(super::vendor_in_effect(None, || Some(NVIDIA)), Some(NVIDIA));
+        // After a fallback to the default card: the card really used, and no prediction asked.
+        assert_eq!(super::vendor_in_effect(Some(Some(AMD)), || panic!("not asked")), Some(AMD));
+        // A device whose card is not known stays unknown.
+        assert_eq!(super::vendor_in_effect(Some(None), || Some(NVIDIA)), None);
+    }
+
+    /// The vendor predicted before the device is made follows the same fallback as the device.
+    #[test]
+    fn the_predicted_vendor_follows_the_fallback() {
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        assert_eq!(super::vendor_after_refusal(Some((NVIDIA, true)), || panic!("not asked")), Some(NVIDIA));
+        assert_eq!(super::vendor_after_refusal(Some((NVIDIA, false)), || Some(AMD)), Some(AMD));
+        assert_eq!(super::vendor_after_refusal(None, || Some(AMD)), Some(AMD));
+    }
+
+    /// A card that refuses the device is replaced by the default card; one that
+    /// works, or no choice, is not.
+    #[test]
+    fn a_refusing_chosen_card_gives_way_to_the_default_card() {
+        use windows::Win32::Foundation::E_FAIL;
+        let mut asked = Vec::new();
+        let made = super::with_default_card_after_refusal(Some(7), |a| {
+            asked.push(a.copied());
+            if a.is_some() { Err(E_FAIL.into()) } else { Ok("default") }
+        });
+        assert_eq!(made.unwrap(), "default");
+        assert_eq!(asked, [Some(7), None]);
+        asked.clear();
+        let made = super::with_default_card_after_refusal(Some(7), |a| {
+            asked.push(a.copied());
+            Ok("chosen")
+        });
+        assert_eq!(made.unwrap(), "chosen");
+        assert_eq!(asked, [Some(7)]);
+        asked.clear();
+        let made: windows::core::Result<()> = super::with_default_card_after_refusal(None::<u8>, |a| {
+            asked.push(a.copied().map(i32::from));
+            Err(E_FAIL.into())
+        });
+        assert!(made.is_err());
+        assert_eq!(asked, [None]);
     }
 
     /// A removed device's fence value is not a value reached.
@@ -10304,6 +10444,21 @@ impl Host {
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        // A view of a mip or slice the host texture does not have draws outside it (a page
+        // fault or a lost device): a typed null view stands in, which draws nowhere.
+        let mut fixed = None;
+        if let (Some(r), Some(d)) = (resource, desc) {
+            // SAFETY: a live resource.
+            let tex = unsafe { r.GetDesc() };
+            if !rtv_in_texture(&tex, d) {
+                let mut null = *d;
+                if null.Format == DXGI_FORMAT_UNKNOWN {
+                    null.Format = tex.Format;
+                }
+                fixed = Some(null);
+            }
+        }
+        let (resource, desc) = if fixed.is_some() { (None, fixed.as_ref()) } else { (resource, desc) };
         // SAFETY: a slot of our heap and a live resource, or none with a
         // description (a typed null view).
         unsafe {
@@ -11026,8 +11181,25 @@ impl HostList {
         // after whatever shares its memory is done with: the barrier is first in the prelude ([`prelude_steps`]).
         // (With the aliasing barriers of the uploads' first copies: recorded before every copy of the prelude, so
         // that what a copy puts in a texture is not made undefined by a barrier recorded after it.)
+        // Only a copy over memory another copy used since its own last use gets one, and with it a discard if it is
+        // a render target or a depth texture: what it held, and its compression metadata, are undefined until then.
+        let mut discards = Vec::new();
         if crate::poolshare::enabled() {
-            aliasing.extend(states.values().filter(|(_, _, copy)| copy.shared).map(|(_, _, copy)| crate::poolshare::aliasing_barrier(&copy.texture)));
+            let shared: Vec<_> = states.values().filter(|(_, _, copy)| copy.shared).map(|(_, _, copy)| copy).collect();
+            let textures: Vec<&ID3D12Resource> = shared.iter().map(|copy| &copy.texture).collect();
+            for (copy, needs) in shared.iter().zip(crate::poolshare::take_into_use(&textures)) {
+                if !needs {
+                    continue;
+                }
+                aliasing.push(crate::poolshare::aliasing_barrier(&copy.texture));
+                // SAFETY: a plain query on a live resource.
+                let flags = unsafe { copy.texture.GetDesc() }.Flags;
+                if let Some(state) = crate::poolshare::discard_state(flags) {
+                    // From the state it is in now, which is where the list's own transitions start from.
+                    let real = copy.state.load(Ordering::Relaxed);
+                    discards.push((copy.texture.clone(), real, state));
+                }
+            }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
@@ -11035,15 +11207,15 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && aliasing.is_empty() && discards.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        Some(PreludePlan { syncs, aliasing, to_copy, barriers, uploads })
+        Some(PreludePlan { syncs, aliasing, discards, to_copy, barriers, uploads })
     }
 
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.
     fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
-        let PreludePlan { syncs, aliasing, to_copy, barriers, uploads } = plan;
+        let PreludePlan { syncs, aliasing, discards, to_copy, barriers, uploads } = plan;
         // (Made, if it is the list's first, and recorded: `SPLIT`.)
         #[cfg(feature = "diagnostics")]
         let preluding = std::time::Instant::now();
@@ -11065,9 +11237,23 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
-                for step in prelude_steps(!aliasing.is_empty(), !to_copy.is_empty(), syncs.len(), uploads.len(), !barriers.is_empty()) {
+                for step in prelude_steps(!aliasing.is_empty(), !discards.is_empty(), !to_copy.is_empty(), syncs.len(), uploads.len(), !barriers.is_empty()) {
                     match step {
                         PreludeStep::Aliasing => list.ResourceBarrier(aliasing),
+                        PreludeStep::Discard => {
+                            // Into a state a discard is allowed in, discarded, and back where the list's own
+                            // transitions expect it.
+                            let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
+                            for (texture, real, wanted) in discards {
+                                if real != wanted {
+                                    list.ResourceBarrier(&[transition(texture, state(*real), state(*wanted))]);
+                                }
+                                list.DiscardResource(texture, None);
+                                if real != wanted {
+                                    list.ResourceBarrier(&[transition(texture, state(*wanted), state(*real))]);
+                                }
+                            }
+                        }
                         PreludeStep::ToCopy => list.ResourceBarrier(to_copy),
                         PreludeStep::Twin(n) => {
                             let (depth, twin, colour) = &syncs[n];
@@ -14174,7 +14360,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
     let mut offset = 0;
     while offset < len {
@@ -14190,7 +14376,9 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, remaining);
             break;
         }
-        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+        // A guard page (the foot of a thread's stack) is a hole too: reading it takes the guard
+        // away, and the thread then overflows its stack later, with no useful trace.
+        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS || info.Protect & PAGE_GUARD != 0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
@@ -14200,6 +14388,97 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, n);
         }
         offset += n;
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// A view of a mip or slice the texture lacks is out; the others are in.
+    #[test]
+    fn a_target_view_outside_the_texture_is_found() {
+        let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, MipLevels: 3, DepthOrArraySize: 4, ..Default::default() };
+        let mut d = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+        d.Anonymous.Texture2D.MipSlice = 2;
+        assert!(super::rtv_in_texture(&tex, &d));
+        d.Anonymous.Texture2D.MipSlice = 3;
+        assert!(!super::rtv_in_texture(&tex, &d));
+        let mut a = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY, ..Default::default() };
+        a.Anonymous.Texture2DArray.FirstArraySlice = 2;
+        a.Anonymous.Texture2DArray.ArraySize = 2;
+        assert!(super::rtv_in_texture(&tex, &a));
+        a.Anonymous.Texture2DArray.ArraySize = 3;
+        assert!(!super::rtv_in_texture(&tex, &a));
+        a.Anonymous.Texture2DArray.ArraySize = u32::MAX;
+        assert!(super::rtv_in_texture(&tex, &a));
+        // A volume of depth 4 with 7 mips: at mip 3 its depth is 1, not 0.
+        let vol = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, MipLevels: 7, DepthOrArraySize: 4, ..Default::default() };
+        let mut v = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D, ..Default::default() };
+        v.Anonymous.Texture3D.MipSlice = 3;
+        for w in [1, u32::MAX] {
+            v.Anonymous.Texture3D.WSize = w;
+            assert!(super::rtv_in_texture(&vol, &v), "WSize {w}");
+        }
+    }
+
+    /// The sparse read leaves a guard page unread (zeros) and guarded, and reads the pages around it.
+    #[test]
+    fn a_sparse_read_does_not_touch_a_guard_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect, VirtualQuery,
+        };
+        // SAFETY: memory of our own, three pages, the middle one guarded.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 3 << 12, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!p.is_null());
+            std::slice::from_raw_parts_mut(p, 3 << 12).fill(7);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p.add(4096).cast(), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            let mut out = vec![1u8; 3 << 12];
+            super::read_sparse(p, out.as_mut_ptr(), 3 << 12);
+            assert!(out[..4096].iter().all(|&b| b == 7));
+            assert!(out[4096..8192].iter().all(|&b| b == 0), "the guard page is a hole");
+            assert!(out[8192..].iter().all(|&b| b == 7));
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(p.add(4096).cast(), &mut m, size_of_val(&m));
+            assert!(m.Protect & PAGE_GUARD != 0, "the guard is still there");
+            VirtualFree(p.cast(), 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// Whether the mip and slices a render target view names exist in a texture of description `tex`.
+fn rtv_in_texture(tex: &D3D12_RESOURCE_DESC, d: &D3D12_RENDER_TARGET_VIEW_DESC) -> bool {
+    let mips = u32::from(tex.MipLevels.max(1));
+    let depth = if tex.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { u32::from(tex.DepthOrArraySize) } else { 1 };
+    let slices = if tex.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(tex.DepthOrArraySize.max(1)) };
+    // A range from `first` of `count` (all the rest for -1) within `total`.
+    let range = |first: u32, count: u32, total: u32| first < total && (count == u32::MAX || count <= total - first);
+    // SAFETY: the union member read is the one the dimension names.
+    unsafe {
+        match d.ViewDimension {
+            D3D12_RTV_DIMENSION_TEXTURE1D => d.Anonymous.Texture1D.MipSlice < mips,
+            D3D12_RTV_DIMENSION_TEXTURE1DARRAY => {
+                let v = d.Anonymous.Texture1DArray;
+                v.MipSlice < mips && range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.MipSlice < mips,
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+                let v = d.Anonymous.Texture2DArray;
+                v.MipSlice < mips && range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => {
+                let v = d.Anonymous.Texture2DMSArray;
+                range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE3D => {
+                let v = d.Anonymous.Texture3D;
+                v.MipSlice < mips && range(v.FirstWSlice, v.WSize, (depth >> v.MipSlice.min(31)).max(1))
+            }
+            _ => true,
+        }
     }
 }
 
