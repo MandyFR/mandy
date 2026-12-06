@@ -298,6 +298,13 @@ class ArgumentTest(unittest.TestCase):
             self.assertNotIn("Traceback", p.stderr)
             self.assertFalse(os.path.exists(out))
 
+    def test_python_api_rejects_nonpositive_and_bool_limits(self):
+        # The CLI checks this, but callers of scan_rpf() get the same rules.
+        for bad in (0, -10, True, False, 1.5, "10"):
+            with self.subTest(limit=bad):
+                with self.assertRaisesRegex(ValueError, "limit must be at least 1"):
+                    rbf0_index.scan_rpf(self.rpf, limit=bad)
+
     def test_directory_rejects_archive_ranges(self):
         out = os.path.join(self.root, "index.json")
         for flag in ("--start", "--limit"):

@@ -364,6 +364,11 @@ def summarise(rows, records, span, zero, unread, mode):
 
 def scan_rpf(path, start=None, limit=None, progress=None, string_limit=16):
     """Walk an RPF9 data area and return (rows, records, summary). No table of contents is read or decrypted."""
+    # The same rule the CLI's --limit has (byte_count): at least 1, a whole
+    # number, not a bool. 0 used to mean no limit and a negative value
+    # silently scanned less.
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        raise ValueError("limit must be at least 1")
     rows = []
     if os.path.getsize(path) == 0:
         raise ValueError("empty file")
@@ -373,7 +378,7 @@ def scan_rpf(path, start=None, limit=None, progress=None, string_limit=16):
         pos = start if start is not None else first
         if not 0 <= pos <= size:
             raise ValueError("start offset is outside the archive")
-        end = min(size, pos + limit) if limit else size
+        end = min(size, pos + limit) if limit is not None else size
         span_start = pos
         last, zero, unread = pos, 0, 0
         while pos < end:
