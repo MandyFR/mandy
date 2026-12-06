@@ -8,10 +8,15 @@
 //! The fed part of the heap (the same part as `crate::heap_twin`'s: the 174 MB buffer after its first bytes, where
 //! the title's ring of constants lies) gets one buffer in the card's own memory ([`Feed`]), made once and filled
 //! whole once through the copy queue. From then on:
-//! - each announced range is taken from title memory at once, on the announcing thread, into upload memory (a ring,
-//!   or memory of its own when the ring is full), and a copy of it into the card buffer is queued;
-//! - before each host submission ([`send`], on the submitting thread) the copies queued so far go to the copy queue,
-//!   and the submission's queue waits for them on the card;
+//! - each announced range is only noted on the announcing thread ([`written`]): its start and length go into a
+//!   bounded ring ([`notes::Notes`]), without a lock or an allocation;
+//! - a thread of ours ([`drainer`], every millisecond) and the submitting thread before each host submission take
+//!   the notes ([`drain`]), join the ranges that touch, take their bytes from title memory into upload memory (a
+//!   ring, or memory of its own when the ring is full) and queue their copies into the card buffer;
+//! - before each host submission ([`send`], on the submitting thread) the notes left are taken, the copies queued so
+//!   far go to the copy queue, and the submission's queue waits for them on the card;
+//! - a note the full ring refuses is not lost: the next [`drain`] takes the whole fed part instead (counted and
+//!   said);
 //! - the ranges only the card writes (frame heap 4's buffers, [`cards_own`]) are never a copy's destination;
 //! - nothing is read back and nothing is compared: what shaders write lives in the card buffer alone.
 //!
@@ -22,6 +27,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock, PoisonError};
+
+mod notes;
+use notes::{Notes, for_each_left, join_in_place};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -113,10 +121,7 @@ pub fn title_heap_reserved(kind: u32, at: usize, size: usize) {
     let (start, end) = (at + crate::heap_twin::PREFIX, at + size);
     PART[0].store(start as u64, SeqCst);
     PART[1].store(end as u64, SeqCst);
-    tracing::info!(
-        part = format_args!("{start:#x}..{end:#x}"),
-        "{HEAP_FEED_ENV}: the title's graphics heap is reserved; its part to feed is known"
-    );
+    tracing::info!(mb = (end - start) >> 20, "{HEAP_FEED_ENV}: the title's graphics heap is reserved; its part to feed is known");
 }
 
 /// Whether `[at, at + len)` lies in `[start, end)` (an end of 0: nothing does).
@@ -133,43 +138,28 @@ fn clip(start: u64, end: u64, at: u64, len: u64) -> Option<(u64, u64)> {
 }
 
 /// `[from, to)` less the sorted, disjoint ranges `holes`, as the pieces left.
+#[cfg(feature = "diagnostics")]
 fn less(from: u64, to: u64, holes: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut pieces = Vec::new();
-    let mut at = from;
-    for &(a, b) in holes {
-        if b <= at {
-            continue;
-        }
-        if a >= to {
-            break;
-        }
-        if a > at {
-            pieces.push((at, a));
-        }
-        at = at.max(b);
-        if at >= to {
-            break;
-        }
-    }
-    if at < to {
-        pieces.push((at, to));
-    }
+    for_each_left(from, to, holes, |a, b| pieces.push((a, b)));
     pieces
 }
 
-/// The ranges `[start, end)` only the card writes, sorted and joined.
+/// The ranges `[start, end)` sorted and joined.
 fn sorted_joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    ranges.retain(|&(a, b)| b > a);
-    ranges.sort_unstable();
-    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match joined.last_mut() {
-            Some((_, e)) if a <= *e => *e = (*e).max(b),
-            _ => joined.push((a, b)),
-        }
-    }
-    joined
+    join_in_place(&mut ranges);
+    ranges
 }
+
+/// The notes the ring holds before a thread of ours takes them: some 7,900 a frame were measured (a 4070), so
+/// this is a few frames' worth.
+const NOTES: usize = 1 << 16;
+
+/// The ring of notes, made with the card buffer (before [`FED`] says the heap is fed).
+static NOTED: OnceLock<Notes> = OnceLock::new();
+
+/// A note the ring refused: the next [`drain`] takes the whole fed part.
+static REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// Upload memory the copies are taken into: a ring of [`RING`] bytes the CPU maps, reused once the copy queue is
 /// past the copies that read it.
@@ -205,6 +195,11 @@ struct Inner {
     list: Option<ID3D12GraphicsCommandList>,
     /// The copy fence's last value signalled.
     value: u64,
+    /// Bytes queued since the last submit to the copy queue.
+    queued_bytes: u64,
+    /// [`drain`]'s scratch: the ranges taken, and the card's own ranges (kept for their memory).
+    ranges: Vec<(u64, u64)>,
+    cards: Vec<(u64, u64)>,
 }
 
 /// The card buffer and what feeds it.
@@ -233,20 +228,29 @@ static FEED: OnceLock<Feed> = OnceLock::new();
 /// The fed part's `[start, end)` once the card buffer is made, for the quick look on hot paths (end 0: none).
 static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Since the last line, per event: ranges and bytes fed; then ranges or bytes not fed for lying in the card's own
-/// ranges (pieces cut away, bytes), outside the fed part (ranges), and copies into memory of their own (the ring
-/// was full); sends, copies sent, microseconds in [`written`] and in [`send`].
+/// Since the last line, per event: ranges and bytes noted; then ranges or bytes not fed for lying in the card's own
+/// ranges (joined ranges cut, bytes), outside the fed part (ranges), and copies into memory of their own (the ring
+/// was full); sends, copies sent; nanoseconds in [`written`] (the title's threads: the hooks' cost), microseconds
+/// in [`send`] and in [`drain`]; drains, notes taken, joined ranges queued, bytes queued, whole syncs for a note
+/// refused, notes refused.
 static FED_RANGES: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
 static FED_BYTES: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const CARD_PIECES: usize = 0;
 const CARD_BYTES: usize = 1;
 const OUTSIDE: usize = 2;
 const OWN: usize = 3;
 const SENDS: usize = 4;
 const COPIES: usize = 5;
-const WRITTEN_US: usize = 6;
+const HOOK_NS: usize = 6;
 const SEND_US: usize = 7;
+const DRAIN_US: usize = 8;
+const DRAINS: usize = 9;
+const TAKEN: usize = 10;
+const JOINED: usize = 11;
+const QUEUED_BYTES: usize = 12;
+const WHOLE: usize = 13;
+const NOT_NOTED: usize = 14;
 
 /// Whether the card buffer is made: the heap is fed.
 #[inline]
@@ -391,8 +395,14 @@ fn make(device: &ID3D12Device, start: u64, end: u64) -> Result<(), String> {
             allocators: Vec::new(),
             list: None,
             value: 0,
+            queued_bytes: 0,
+            ranges: Vec::with_capacity(NOTES),
+            cards: Vec::new(),
         }),
     };
+    if NOTED.set(Notes::new(NOTES)).is_err() {
+        return Err("the notes made already".into());
+    }
     if FEED.set(feed).is_err() {
         return Err("made already".into());
     }
@@ -408,8 +418,10 @@ fn make(device: &ID3D12Device, start: u64, end: u64) -> Result<(), String> {
         return Err(why);
     }
     FILLED.store(true, SeqCst);
+    if let Err(e) = std::thread::Builder::new().name("leonida heap feed".into()).spawn(drainer) {
+        tracing::warn!("{HEAP_FEED_ENV}: no thread to take the notes ({e}); the submitting thread takes them all");
+    }
     tracing::info!(
-        start = format_args!("{start:#x}"),
         mb = len >> 20,
         ms = started.elapsed().as_millis() as u64,
         "{HEAP_FEED_ENV}: the title's graphics heap is one buffer in the card's memory, filled whole; fed from now on from the title's announcements"
@@ -438,9 +450,12 @@ pub fn flipped(pool: u64, pool_end: u64) {
     TRANSIENT[1].store(pool_end, Relaxed);
     FLIPS.fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
-    if let Some(f) = FEED.get()
+    if check::asked()
+        && let Some(f) = FEED.get()
         && FILLED.load(Relaxed)
     {
+        // The notes so far first: the model holds what was fed up to now (diagnostics: on the flipping thread).
+        drain(f, &mut f.inner.lock().unwrap_or_else(PoisonError::into_inner));
         check::at_flip(f.start, f.end, (pool, pool_end));
     }
 }
@@ -475,8 +490,10 @@ fn fill(f: &Feed) -> windows::core::Result<()> {
     unsafe { upload.Unmap(0, None) };
     let mut inner = f.inner.lock().unwrap_or_else(PoisonError::into_inner);
     let announced = std::mem::replace(&mut inner.queued, fill);
+    let announced_bytes = std::mem::take(&mut inner.queued_bytes);
     let value = submit(f, &mut inner);
     inner.queued = announced;
+    inner.queued_bytes = announced_bytes;
     drop(inner);
     wait(f, value?)
 }
@@ -565,6 +582,7 @@ fn submit(f: &Feed, inner: &mut Inner) -> windows::core::Result<u64> {
         f.queue.Signal(&f.fence, value)?;
     }
     inner.value = value;
+    inner.queued_bytes = 0;
     let head = inner.head;
     inner.sent.push_back((value, head));
     inner.allocators.push((value, allocator));
@@ -575,33 +593,106 @@ fn submit(f: &Feed, inner: &mut Inner) -> windows::core::Result<u64> {
 }
 
 /// Title memory `[address, address + len)` of the graphics heap is final, for the reason `event` (the loader's
-/// [`EVENTS`] number): taken now into upload memory, its copy queued (but the card's own ranges). Title threads.
+/// [`EVENTS`] number): noted only, its part in the fed heap ([`NOTED`]); a thread of ours takes it ([`drain`]).
+/// Title threads: atomics only, no lock, no allocation. A note the ring refuses makes the next drain take the whole
+/// fed part.
 pub fn written(address: u64, len: u64, event: usize) {
     let (start, end) = (FED[0].load(Relaxed), FED[1].load(Relaxed));
     if end == 0 || len == 0 {
         return;
     }
+    let started = std::time::Instant::now();
     let Some((from, to)) = clip(start, end, address, len) else {
         STATS[OUTSIDE].fetch_add(1, Relaxed);
         return;
     };
-    let Some(f) = FEED.get() else { return };
+    let Some(notes) = NOTED.get() else { return };
+    let event = event.min(EVENTS.len() - 1) as u8;
+    if !notes.push(from, to - from, event) {
+        REFUSED.store(true, SeqCst);
+        STATS[NOT_NOTED].fetch_add(1, Relaxed);
+    }
+    STATS[HOOK_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// The notes taken (the lock held): each range's bytes from title memory into upload memory and its copy queued,
+/// the ranges that touch joined first and the card's own cut away. After a note the ring refused, the whole fed
+/// part instead (its committed runs).
+fn drain(f: &Feed, inner: &mut Inner) {
+    let Some(notes) = NOTED.get() else { return };
     let started = std::time::Instant::now();
-    let pieces = less(from, to, &CARDS.lock().unwrap_or_else(PoisonError::into_inner));
-    let fed: u64 = pieces.iter().map(|(a, b)| b - a).sum();
-    if fed < to - from {
-        STATS[CARD_PIECES].fetch_add(1, Relaxed);
-        STATS[CARD_BYTES].fetch_add(to - from - fed, Relaxed);
+    // Before the notes are taken: a note refused after this is seen by the next drain.
+    let whole = REFUSED.swap(false, SeqCst);
+    let mut ranges = std::mem::take(&mut inner.ranges);
+    ranges.clear();
+    let taken = notes.drain(|n| {
+        FED_RANGES[n.event as usize].fetch_add(1, Relaxed);
+        FED_BYTES[n.event as usize].fetch_add(n.len, Relaxed);
+        ranges.push((n.at, n.at + n.len));
+    });
+    if whole {
+        ranges.clear();
+        ranges.extend(committed_runs(f.start as usize, f.end as usize).into_iter().map(|(a, b)| (a as u64, b as u64)));
+        let n = STATS[WHOLE].fetch_add(1, Relaxed) + 1;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let said = SAID.fetch_add(1, Relaxed) + 1;
+        if said <= 4 || said.is_power_of_two() {
+            tracing::warn!(
+                capacity = notes.capacity(),
+                "{HEAP_FEED_ENV}: the ring of notes was full, a range was not noted: the whole fed part is taken instead ({n} since the last line, {said} in all)"
+            );
+        }
     }
-    let mut inner = f.inner.lock().unwrap_or_else(PoisonError::into_inner);
-    for (a, b) in pieces {
-        queue_copy(f, &mut inner, a, b - a);
+    if taken == 0 && !whole {
+        inner.ranges = ranges;
+        return;
     }
-    drop(inner);
-    let event = event.min(EVENTS.len() - 1);
-    FED_RANGES[event].fetch_add(1, Relaxed);
-    FED_BYTES[event].fetch_add(fed, Relaxed);
-    STATS[WRITTEN_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    join_in_place(&mut ranges);
+    let mut cards = std::mem::take(&mut inner.cards);
+    cards.clone_from(&CARDS.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut pieces = 0u64;
+    for &(from, to) in &ranges {
+        let mut fed = 0;
+        for_each_left(from, to, &cards, |a, b| {
+            queue_copy(f, inner, a, b - a);
+            fed += b - a;
+            pieces += 1;
+        });
+        if fed < to - from {
+            STATS[CARD_PIECES].fetch_add(1, Relaxed);
+            STATS[CARD_BYTES].fetch_add(to - from - fed, Relaxed);
+        }
+    }
+    inner.ranges = ranges;
+    inner.cards = cards;
+    STATS[DRAINS].fetch_add(1, Relaxed);
+    STATS[TAKEN].fetch_add(taken as u64, Relaxed);
+    STATS[JOINED].fetch_add(pieces, Relaxed);
+    STATS[DRAIN_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// The thread that takes the notes while the title runs, so that the submitting thread finds few left: every
+/// millisecond (or the timer's step), and the copies go to the copy queue once a quarter of the upload ring waits
+/// (its bytes come back only once the copy queue is past them).
+fn drainer() {
+    let Some(f) = FEED.get() else { return };
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let Some(notes) = NOTED.get() else { return };
+        if notes.waiting() == 0 && !REFUSED.load(Relaxed) {
+            continue;
+        }
+        let mut inner = f.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        drain(f, &mut inner);
+        if inner.queued_bytes >= RING / 4
+            && let Err(e) = submit(f, &mut inner)
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::error!("{HEAP_FEED_ENV}: the copies could not be sent ({e}); the card misses those bytes (said once)"));
+            inner.queued.clear();
+            inner.queued_bytes = 0;
+        }
+    }
 }
 
 /// A write of the layer's own into title memory `[at, at + len)` (a copy it made for the title): fed as the
@@ -629,6 +720,8 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// held): joined to the copy queued last when both its bytes and its destination follow that one's.
 fn queue_copy(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
     let to = at - f.start;
+    inner.queued_bytes += len;
+    STATS[QUEUED_BYTES].fetch_add(len, Relaxed);
     reclaim(f, inner);
     let tail = inner.tail;
     if let Some(offset) = ring_take(&mut inner.head, tail, len) {
@@ -681,12 +774,14 @@ pub(crate) fn send(queue: &ID3D12CommandQueue) {
     let Some(f) = FEED.get() else { return };
     let started = std::time::Instant::now();
     let mut inner = f.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    drain(f, &mut inner);
     if !inner.queued.is_empty()
         && let Err(e) = submit(f, &mut inner)
     {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::error!("{HEAP_FEED_ENV}: the copies could not be sent ({e}); the card misses those bytes (said once)"));
         inner.queued.clear();
+        inner.queued_bytes = 0;
     }
     let value = inner.value;
     drop(inner);
@@ -953,17 +1048,24 @@ pub(crate) fn line(frames: f64) {
         );
     }
     tracing::info!(
-        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges, {:.2} MB fed [{}]; {:.1} ranges cut by the card's own ({:.3} MB left out),          {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.1} sends of {:.0} copies; {:.2} ms taking ranges          (title threads), {:.2} ms sending (submitting thread); {flips} flips{check}",
+        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.1} sends of {:.0} copies, {:.2} ms sending (submitting thread, its drain included);          {flips} flips{check}",
         ranges.iter().sum::<u64>() as f64 / f,
         bytes.iter().sum::<u64>() as f64 / 1e6 / f,
         events_line(&ranges, &bytes, frames),
+        st[HOOK_NS] / 1e6,
+        st[DRAINS],
+        st[TAKEN],
+        st[JOINED],
+        st[QUEUED_BYTES] / 1e6,
+        st[DRAIN_US] / 1000.0,
         st[CARD_PIECES],
         st[CARD_BYTES] / 1e6,
         st[OUTSIDE],
         st[OWN],
+        st[NOT_NOTED],
+        st[WHOLE],
         st[SENDS],
         st[COPIES],
-        st[WRITTEN_US] / 1000.0,
         st[SEND_US] / 1000.0,
     );
 }
@@ -982,14 +1084,9 @@ mod tests {
     }
 
     #[test]
-    fn the_cards_own_ranges_are_cut_away() {
+    fn the_cards_own_ranges_are_sorted_and_joined() {
         let holes = sorted_joined(vec![(0x300, 0x400), (0x100, 0x180), (0x170, 0x200), (0x900, 0x900)]);
         assert_eq!(holes, [(0x100, 0x200), (0x300, 0x400)]);
-        assert_eq!(less(0, 0x500, &holes), [(0, 0x100), (0x200, 0x300), (0x400, 0x500)]);
-        assert_eq!(less(0x120, 0x180, &holes), []);
-        assert_eq!(less(0x180, 0x320, &holes), [(0x200, 0x300)]);
-        assert_eq!(less(0x400, 0x410, &holes), [(0x400, 0x410)]);
-        assert_eq!(less(0, 0x10, &[]), [(0, 0x10)]);
     }
 
     #[test]
