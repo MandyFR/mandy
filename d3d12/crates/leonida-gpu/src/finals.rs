@@ -39,8 +39,9 @@ pub(crate) struct Final {
     pub(crate) end: usize,
     /// No other range has had it.
     pub(crate) generation: u64,
-    /// Where the title's calls name it: a chunk's address in the pager's window A.
-    pub(crate) origin: usize,
+    /// The chunk the title placed, before it was cut to whole pages ([`crate::streamed::placed`]): its bytes and
+    /// the offset of its first byte in its page (`crate::watch::PAGE`). Said by the check, without an address.
+    chunk: (usize, usize),
     check: Check,
 }
 
@@ -73,7 +74,7 @@ fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Fina
 /// release; ranges final now and their bytes; bytes of refresh asks passed over (a sum over refreshes: the same held
 /// bytes count again at each refresh that passes them, work saved and not memory); bytes a copy took once; bytes of
 /// host copies let go early because they lay in final ranges; ranges whose bytes changed (the check).
-static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const MADE: usize = 0;
 const ENDED_BY_US: usize = 1;
 const ENDED_BY_TITLE: usize = 2;
@@ -85,6 +86,18 @@ const LET_GO_BYTES: usize = 7;
 const CHANGED: usize = 8;
 /// Refreshes passed over without asking the write watch (one per refresh, whatever its bytes).
 const ASKS_AVOIDED: usize = 9;
+/// Placed chunks with no whole page in them, left to the write watch and the guards as before (sub-page).
+const SUBPAGE_CHUNKS: usize = 10;
+/// Bytes of placed chunks left to the guards: those chunks whole, and the edges of the others.
+const SUBPAGE_BYTES: usize = 11;
+
+/// A placed chunk's bytes outside the whole pages made final (`whole`: the chunk had none) are left to the guards.
+pub(crate) fn left_to_guards(bytes: usize, whole: bool) {
+    if whole {
+        COUNTS[SUBPAGE_CHUNKS].fetch_add(1, Relaxed);
+    }
+    COUNTS[SUBPAGE_BYTES].fetch_add(bytes as u64, Relaxed);
+}
 /// Per frame: the frame the count below is for, its count so far, the count of the frame before, and the frame
 /// of the first avoided ask (plus one; 0 none yet). Racy by a few asks at a frame's edge, which is fine for a count.
 static FRAME_ASKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -166,9 +179,16 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     end_in(&mut finals_mut(), from, to, Some(why));
 }
 
-/// `[start, end)` is final from now on, with a new generation, in place of any final range it overlaps. `origin`
-/// is the address the title's calls name the range by. Returns the generation.
-pub(crate) fn make(start: usize, end: usize, origin: usize) -> u64 {
+/// `[start, end)` is final from now on, with a new generation, in place of any final range it overlaps. `_origin`
+/// is the address the title's calls name the range by (not kept: the check says no address). Returns the generation.
+#[cfg(test)]
+pub(crate) fn make(start: usize, end: usize, _origin: usize) -> u64 {
+    make_chunk(start, end, (end - start, start % crate::watch::PAGE))
+}
+
+/// `make` of the whole pages of a placed chunk: `chunk` is the chunk's bytes and its first byte's offset in its
+/// page, for the check to say.
+pub(crate) fn make_chunk(start: usize, end: usize, chunk: (usize, usize)) -> u64 {
     let generation = GENERATION.fetch_add(1, Relaxed);
     let mut map = finals_mut();
     // A placement over a final range replaces it (the tiny slab handing a range to another resource).
@@ -179,7 +199,7 @@ pub(crate) fn make(start: usize, end: usize, origin: usize) -> u64 {
             start,
             end,
             generation,
-            origin,
+            chunk,
             check: Check::default(),
         }),
     );
@@ -193,6 +213,15 @@ pub(crate) fn make(start: usize, end: usize, origin: usize) -> u64 {
         tracing::info!("{line}");
     }
     generation
+}
+
+/// A placement over `[from, to)`: the final ranges sharing a byte with it end, counted as neither a release nor a
+/// write of ours (as [`make_chunk`] does for the range it makes); the write lock only if there are any.
+pub(crate) fn replaced(from: usize, to: usize) {
+    if !touches(from, to) || overlapping(&finals(), from, to).is_empty() {
+        return;
+    }
+    end_in(&mut finals_mut(), from, to, None);
 }
 
 /// A write of ours into title memory `[at, at + len)` is about to be made (`crate::watch::writing` and
@@ -489,12 +518,18 @@ pub(crate) fn line() -> Option<String> {
     const MB: f64 = 1_048_576.0;
     Some(format!(
         "streamed final ranges: {} now ({:.1} MB), {} made, {} ended by the title's releases, {} by writes of ours; \
-         copies took {:.1} MB once, {:.1} MB held now, {:.1} MB of host copies let go early;          refreshes passed over {:.1} GB of held bytes in all ({:.1} MB a frame on average; the same bytes count at each          refresh); {} write-watch asks avoided since the start, {} in the last whole frame and {:.0} a frame on average;          {} ranges whose bytes changed while final (the check, expected 0)",
+         {} chunks and {:.1} MB left to the guards (sub-page); \
+         copies took {:.1} MB once, {:.1} MB held now, {:.1} MB of host copies let go early; \
+         refreshes passed over {:.1} GB of held bytes in all ({:.1} MB a frame on average; the same bytes count at each \
+         refresh); {} write-watch asks avoided since the start, {} in the last whole frame and {:.0} a frame on average; \
+         {} ranges whose bytes changed while final (the check, expected 0)",
         s.ranges,
         s.range_bytes as f64 / MB,
         COUNTS[MADE].load(Relaxed),
         COUNTS[ENDED_BY_TITLE].load(Relaxed),
         COUNTS[ENDED_BY_US].load(Relaxed),
+        COUNTS[SUBPAGE_CHUNKS].load(Relaxed),
+        COUNTS[SUBPAGE_BYTES].load(Relaxed) as f64 / MB,
         s.taken as f64 / MB,
         s.held as f64 / MB,
         s.let_go as f64 / MB,
@@ -582,15 +617,23 @@ fn check_passed(f: &Arc<Final>) {
     }
     if again != first && !f.check.said.swap(true, Relaxed) {
         let n = COUNTS[CHANGED].fetch_add(1, Relaxed) + 1;
+        let (chunk, offset) = f.chunk;
         tracing::warn!(
-            address = format_args!("{:#x}", f.start),
-            title_address = format_args!("{:#x}", f.origin),
-            size = f.end - f.start,
+            class = if chunk < crate::streamed::TINY { "tiny slab" } else { "pager" },
+            chunk_bytes = chunk,
+            final_bytes = f.end - f.start,
+            page_offset = offset,
+            alignment = alignment(offset),
             generation = f.generation,
             ranges_so_far = n,
             "streamed chunks: a final range's title bytes changed after its placement ({CHECK_ENV}; said once per range)"
         );
     }
+}
+
+/// The alignment of a chunk whose first byte is `offset` bytes into its page (a whole page when 0).
+fn alignment(offset: usize) -> usize {
+    if offset == 0 { crate::watch::PAGE } else { 1 << offset.trailing_zeros() }
 }
 
 #[cfg(test)]
