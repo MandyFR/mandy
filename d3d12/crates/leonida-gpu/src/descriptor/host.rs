@@ -2410,8 +2410,9 @@ fn keep_by_list() -> bool {
 thread_local! {
     /// The list that binds on this thread now ([`keeping`]); null: none.
     static KEEPER: std::cell::Cell<*const crate::host::HostList> = const { std::cell::Cell::new(std::ptr::null()) };
-    /// The resources this thread had a list keep: (the list, its resets), their addresses.
-    static KEPT_SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+    /// The resources this thread had a list keep: (the list's serial, its resets), their addresses. (Not the list's
+    /// address: a list made where a freed one was, with the same resets, skipped what the freed one had kept.)
+    static KEPT_SEEN: std::cell::RefCell<((u64, u64), std::collections::HashSet<usize>)> =
         std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
     static KEEP_BY_LIST_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -4378,7 +4379,7 @@ impl HostHeap {
             let list = unsafe { &*list };
             // What this thread had the list keep since its last reset, asked in this thread's memory: what a list
             // keeps it keeps until its next reset.
-            let key = (std::ptr::from_ref(list) as usize, list.resets());
+            let key = (list.serial(), list.resets());
             let raw = windows::core::Interface::as_raw(resource) as usize;
             let fresh = KEPT_SEEN.with_borrow_mut(|seen| {
                 if seen.0 != key {
