@@ -93,6 +93,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SHOW_CONSOLE` | see the code |  |  |  | `leonida/main.rs` | `LEONIDA_SHOW_CONSOLE=1` keeps the console window shown. |
 | `LEONIDA_SKIP_BINK` | see the code |  |  |  | `leonida/run.rs` +1 | Skipping the title's Bink movies on request (`LEONIDA_SKIP_BINK`). - unset, empty or `0`: nothing changes, and no import is bound anew; - `1`: the movies that play once (logos, the intro) are skipped; - `all`: the loopin... |
 | `LEONIDA_SKIP_CPU_CHECK` | see the code |  |  |  | `leonida/run.rs` |  |
+| `LEONIDA_SUBRENDER_WORKERS` | see the code |  |  |  | `leonida/run.rs` +2 | More recording threads than the title's build has: six to eight, as `LEONIDA_SUBRENDER_WORKERS` asks (5, the default, leaves the title as it is). |
 | `LEONIDA_TELEPORT` | see the code |  |  |  | `leonida/player.rs` +1 | Nothing leaves the machine; nothing of the title is stored here. - `LEONIDA_TELEPORT=&lt;delay s&gt;,&lt;x&gt;,&lt;y&gt;,&lt;z&gt;[,&lt;hold ms&gt;]` teleports once, that many seconds after start (the menu's Teleport page and `leonida.teleport` do th... |
 | `LEONIDA_TELEPORT_LIFT` | see the code |  |  |  | `leonida/player.rs` | ...port page and `leonida.teleport` do the same on demand). - `LEONIDA_TELEPORT_LIFT=&lt;metres&gt;` is added to the target's z (a few metres above the ground, so a position slightly under it does not trap the player). - `LEONIDA... |
 | `LEONIDA_TITLE_RANGE` | see the code |  |  |  | `leonida/main.rs` +2 | The addresses translated shaders reach, held for the title (`LEONIDA_TITLE_RANGE`). |
@@ -950,5 +951,4 @@ Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`
 - `LEONIDA_SOFT_VIEWS`
-- `LEONIDA_SUBRENDER_WORKERS`
 - `LEONIDA_UPCHECK`
