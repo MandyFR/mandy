@@ -357,7 +357,84 @@ pub(crate) fn release_held(all: bool) {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+    let one = lock(&RELEASING);
+    passes_held(all, one);
+}
+
+/// A look at what waiting queues hold from a thread that only checks
+/// whether something moved (the helper of flights in the air): with
+/// `LEONIDA_RELEASE_ASIDE=1` ([`release_aside`]) it does not wait while
+/// another thread looks, but leaves it a note ([`RECHECK`]) to look again
+/// once it is done. As [`release_held`]`(false)` otherwise.
+#[cfg(windows)]
+pub(crate) fn release_held_aside() {
+    if behind::on() || !release_aside() {
+        release_held(false);
+        return;
+    }
+    if lock(&WAITING).is_empty() {
+        return;
+    }
+    let _looking = crate::timeline::span("looking at what queues hold");
+    // (Before the try: a thread that holds the lock now and is past its
+    // last look sees the note in the loop of `passes_held`.)
+    RECHECK.store(true, Ordering::SeqCst);
+    let one = match RELEASING.try_lock() {
+        Ok(one) => one,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            RELEASES_ASIDE.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    passes_held(false, one);
+}
+
+/// Whether the helper of flights in the air goes on when another thread is
+/// looking at what queues hold, instead of waiting for it to finish
+/// (`LEONIDA_RELEASE_ASIDE=1`; off by default): the one looking looks again
+/// before it lets go. Fence signals, submissions, presents and a queue's last
+/// release still wait their turn. After the non-blocking speculative pass of
+/// another port of this build (measured there at 4-14 ms a frame of its
+/// submitting thread waiting for the same lock); not measured on this tree.
+/// Nothing changes with `LEONIDA_ASYNC_SUBMIT=1`, whose thread looks at
+/// what queues hold itself.
+#[cfg(windows)]
+fn release_aside() -> bool {
+    crate::asked!("LEONIDA_RELEASE_ASIDE")
+}
+
+/// A look [`release_held_aside`] left to the thread that held the lock.
+#[cfg(windows)]
+static RECHECK: AtomicBool = AtomicBool::new(false);
+
+/// Since the start: looks [`release_held_aside`] left to another thread.
+#[cfg(windows)]
+pub(crate) static RELEASES_ASIDE: AtomicU64 = AtomicU64::new(0);
+
+/// [`release_held`]'s passes, under `one` ([`RELEASING`]); again while
+/// [`release_held_aside`] left a note meanwhile and the lock is free.
+#[cfg(windows)]
+fn passes_held(all: bool, mut one: std::sync::MutexGuard<'static, ()>) {
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        pass_held(all);
+        drop(one);
+        if !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        one = match RELEASING.try_lock() {
+            Ok(one) => one,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            // (The thread that has it looks after its pass.)
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        };
+    }
+}
+
+/// [`release_held`]'s passes over the queues, with [`RELEASING`] held.
+#[cfg(windows)]
+fn pass_held(all: bool) {
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -921,11 +998,17 @@ extern "system" fn release(this: This) -> u32 {
     // of waiting queues with this one in it, so the queue is freed and taken
     // off the list between passes, never during one.
     #[cfg(windows)]
-    let _between = (!this.is_null() && object::refs(this) == 1).then(|| lock(&RELEASING));
+    let between = (!this.is_null() && object::refs(this) == 1).then(|| lock(&RELEASING));
     let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
     if left == 0 {
         lock(&WAITING).retain(|&q| q != this as usize);
+    }
+    // A look [`release_held_aside`] left while the lock was held here.
+    #[cfg(windows)]
+    if between.is_some() && RECHECK.load(Ordering::SeqCst) {
+        drop(between);
+        release_held(false);
     }
     left
 }
