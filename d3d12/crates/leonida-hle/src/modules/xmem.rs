@@ -35,6 +35,7 @@ use windows_sys::core::BOOL;
 use leonida_gpu::title_range;
 
 use crate::{HleModule, hle_export};
+use super::dstorage::destination_in_flight;
 
 const MIB: usize = 1 << 20;
 
@@ -3632,6 +3633,48 @@ fn set_streamed_sink() {
     });
 }
 
+/// `LEONIDA_EVENT_MEMORY`: the entries the loader's replacement of the title's streaming pager (`leonida_loader::event_pager`)
+/// calls: the arena, and the allocator that serves the pager's hand-outs (`leonida_gpu::pager`).
+fn set_pager_sink() {
+    use leonida_loader::event_pager as title;
+    if !title::asked() {
+        return;
+    }
+    title::set_sink(title::Sink {
+        reserve: |size| {
+            const MEM_RESERVE: u32 = 0x2000;
+            const PAGE_READWRITE: u32 = 4;
+            // The title's window range (4 GiB to 2^40), as its own reservation of the windows asks.
+            XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE) as usize
+        },
+        open: leonida_gpu::pager::open,
+        not_reserved: leonida_gpu::pager::not_reserved,
+        alloc_map: leonida_gpu::pager::alloc_map,
+        free_map: leonida_gpu::pager::free_map,
+        install: |l| {
+            let budget = std::env::var("LEONIDA_EVENT_STREAM_BUDGET_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb << 20);
+            leonida_gpu::pager::install(
+                leonida_gpu::pager::Title {
+                    lock: l.lock,
+                    lock_fn: l.lock_fn,
+                    unlock_fn: l.unlock_fn,
+                    used: l.used,
+                    budget: l.budget,
+                    starved: l.starved,
+                    peak: l.peak,
+                    categories: l.categories,
+                },
+                destination_in_flight,
+                budget,
+            );
+        },
+    });
+}
+
 /// `LEONIDA_BUFOBJ_FINALS=1`: the loader's buffer object events (`leonida_loader::bufobj`) go to the GPU layer's
 /// class of buffer objects final between unlocks (`leonida_gpu::bufobj`).
 #[cfg(windows)]
@@ -3747,6 +3790,7 @@ pub(crate) fn module() -> HleModule {
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]
     leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
+    set_pager_sink();
     set_streamed_sink();
     // The loader's detours of the engine's root view setters tell the GPU layer the views' sizes
     // (`LEONIDA_ROOT_SIZES=1`).

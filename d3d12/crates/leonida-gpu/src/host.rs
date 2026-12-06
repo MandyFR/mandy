@@ -7331,6 +7331,8 @@ fn late_line(frames: f64) {
     crate::event_bufobj::line(frames);
     if crate::event_memory::on() {
         crate::hostmem::second();
+        crate::pager::line(frames);
+        crate::event_bilan::line();
         crate::made::log(frames);
     }
     #[cfg(feature = "diagnostics")]

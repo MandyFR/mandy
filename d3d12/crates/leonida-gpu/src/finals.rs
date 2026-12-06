@@ -31,7 +31,7 @@ pub const CHECK_ENV: &str = "LEONIDA_STREAMED_FINALS_CHECK";
 /// Whether the switch is on (read once).
 pub(crate) fn asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on(STREAMED_FINALS_ENV))
+    *ON.get_or_init(|| crate::switch::on(STREAMED_FINALS_ENV) || crate::event_memory::on())
 }
 
 /// A final range: title addresses `[start, end)` (for a streamed chunk, the address the GPU is given).

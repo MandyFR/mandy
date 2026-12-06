@@ -83,7 +83,7 @@ static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 /// Whether the switch asks for the pager to be heard.
 pub fn asked() -> bool {
-    std::env::var_os(STREAMED_FINALS_ENV).is_some_and(|v| v != "0")
+    crate::heap_events::asked() || std::env::var_os(STREAMED_FINALS_ENV).is_some_and(|v| v != "0")
 }
 
 /// Sets what the runtime does with the events (once; later calls are ignored). Events before it are not heard: a

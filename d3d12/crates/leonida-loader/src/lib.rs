@@ -39,6 +39,7 @@ pub mod wcdemand;
 // of streamed chunks) heard, for the runtime's registry of title memory the title will not write again.
 #[cfg(windows)]
 pub mod streamed;
+pub mod event_pager;
 // Leonida: the engine's root view setters heard (`LEONIDA_ROOT_SIZES=1`): the sizes of root shader resource views.
 #[cfg(windows)]
 pub mod rootsize;

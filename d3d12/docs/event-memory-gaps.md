@@ -164,3 +164,45 @@ So the pager, the handles and the pieces move together: the pager alone leaves t
 GPU address, the handles alone leave the pages shared, and the discard without the handles reads zeros at the first
 draw of every texture the title loaded. About 17,000 lines of the model remain, with edits in `descriptor`,
 `resource`, `list`, `shadow` and `host`. They are not started.
+
+## The streaming pager replaced by an arena (`leonida-gpu` `pager`, `event_bilan`; `leonida-loader` `event_pager`; `leonida-hle` `dstorage`, `xmem`)
+
+Second step of the block, behind `LEONIDA_EVENT_MEMORY=1`. With the switch on, five entries of the title's streaming
+pager are replaced whole (init, the two resource map entries, the span encoding and the read-back destination):
+the windows A and B become one arena of private memory, committed where the title's pager mapped pool pages and
+decommitted where it unmapped them, which is what lets later steps give pages back to the system (a discard of a view
+of a section frees nothing). The allocator, its buddy blocks, small pages, budget counters and checks are the model's.
+Where ours differs:
+
+- **Placement.** The model's front end replaces the entries from its own hook module with its allocator in the same
+  process; ours cannot (`leonida-loader` does not depend on `leonida-gpu`), so the loader holds the table and the
+  replacements and reaches the arena and the allocator through a sink `leonida-hle` sets (`xmem::set_pager_sink`),
+  the form of the other event hooks here. The sink is set after the image is loaded, so the replacements take it at
+  their first call (the pager's init is first). The five entries are compared before the first is written; a mismatch
+  leaves the title's pager and says so, a failure after the first write panics, as the model's.
+- **The arena** is reserved by `XMemVirtualAlloc` with the title's own flags for its window range (from 4 GiB to
+  2^40), so our regions and write watching see it as a plain reservation.
+- **Storage reads in flight.** The model's storage queue keeps an index of the addresses its pending reads write;
+  ours had none. `dstorage::destinations` is the model's index, added at the enqueue of a read that names an
+  address, removed when the read finishes or its queue closes, and `dstorage::destination_in_flight` answers the
+  allocator's question. Reads with a page list (the title's span encoding answers 0 now, so none comes) are not
+  indexed.
+- **The read-back destination** is the model's with its branch for textures the card writes left out (that branch
+  reads the layer's read-back block, which this layer has no module for): a texture the card writes reads the
+  arena or the copy the title asks for, as before.
+- **`LEONIDA_EVENT_STREAM_BUDGET_MB`** is the model's launch option that lowers the title's pool budget (and its ten
+  category budgets in the same ratio), under our name; unset: the title's.
+- **Not done at the releases yet**, and to come with the steps that need them: the release of the pieces of buffers
+  that lie in a freed block or slot run, the end of ray-tracing structures named in it, and the texture events that
+  hear a GPU block unmapped. The calls are not made, so a buffer or texture over a freed range is as it was without
+  the arena.
+- **Final ranges.** The streamed placements and releases (`LEONIDA_STREAMED_FINALS`) are heard whenever the switch
+  is on, as the model does (the arena's chunks are the ranges it keeps final).
+- **The bilan line** (`event_bilan`): at most once a second, info level, with what is given back (nothing yet: no
+  page is given up before the textures are on the card), the pages abandoned, the textures sent at the place (none
+  yet) and the arena's committed bytes. The pager's own frame line is at debug level.
+- **What to look at, for the tester**: the process's private memory against a run with `LEONIDA_EVENT_MEMORY=0`
+  (the arena commits what is handed out, so memory should stay close; a gap would be the model's reads of
+  decommitted pages failing, or the title's counters moving apart: the pager's line shows the title's pool count
+  and the allocator's own); captures and the title's loading screens, where a block handed out wrongly would
+  show first; and the log for "broken invariants", which says an allocator check refused something.

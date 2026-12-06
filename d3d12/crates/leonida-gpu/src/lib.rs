@@ -118,6 +118,12 @@ mod heaps;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod sparse;
+#[cfg(windows)]
+#[allow(dead_code)] // the model's calls not made here yet (pieces, ray tracing)
+pub mod pager;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod event_bilan;
 pub(crate) mod regions;
 pub(crate) mod event_bufobj;
 pub mod wcheap;

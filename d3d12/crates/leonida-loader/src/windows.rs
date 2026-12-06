@@ -136,6 +136,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if unsafe { crate::wcdemand::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("write-combined heap on demand ({})", crate::wcdemand::WC_ON_DEMAND_ENV);
     }
+    // Leonida: the title's streaming pager replaced by the layer's allocator (`LEONIDA_EVENT_MEMORY`): five entries, placed
+    // before the pager is heard, only for the 1.0.2.1 hash and all five entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::event_pager::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("streaming pager replaced ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
     // Leonida: the title's streaming pager heard (`LEONIDA_STREAMED_FINALS=1`): three detours that run
     // the title's functions as they were, placed only for the 1.0.2.1 hash and the functions' first bytes.
     // SAFETY: just mapped, and no title code has run.
