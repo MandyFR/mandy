@@ -219,7 +219,12 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         for &(a, b) in &parts {
             for i in a..b {
                 if now[i] != base[i] {
-                    expect[i] = now[i];
+                    // The reference takes the card's byte. Title memory
+                    // keeps the title's where the title wrote too: the
+                    // card's was computed from the copy's older data.
+                    if there[i] == base[i] {
+                        expect[i] = now[i];
+                    }
                     expect_held[i] = now[i];
                 }
             }

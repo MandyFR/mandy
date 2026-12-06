@@ -83,10 +83,15 @@ std::arch::global_asm!(
     // looked at, r9 blocks of 32 bytes, fifth where the two counts go. Where
     // a byte of the second differs from the third, it goes into title memory
     // (as whole dwords, and only dwords that then differ from what is there)
-    // and into the third; each block of title memory is read just before it
-    // is written. rax: the blocks left when a page of title memory could not
-    // be read or written (0: all done). The counts: blocks in which the
-    // second and third differed, dwords stored in title memory.
+    // and into the third, unless the title wrote that byte too (it differs
+    // from the third): the title's stays, as on the waited copy-back path,
+    // because the card computed its byte from the copy's older data. The
+    // third still takes the card's byte so the write watch sends the title's
+    // byte up to the card. Each block of title memory is read just before
+    // what changes of it is written. rax: the blocks left when a page of
+    // title memory could not be read or written (0: all done). The counts:
+    // blocks in which the second and third differed, dwords stored in title
+    // memory.
     "leonida_safe_merge:",
     "xor r10d, r10d",
     "xor r11d, r11d",
@@ -101,6 +106,12 @@ std::arch::global_asm!(
     "je 5f",
     "leonida_safe_merge_at:",
     "vmovdqu ymm2, ymmword ptr [rcx]",
+    // Keep the title's byte where the card did not change it (ymm1) or
+    // the title wrote it (ymm3). ymm3 is volatile and dead until the
+    // blend; ymm5 is all ones. ymm6-ymm15 are non-volatile on Windows x64.
+    "vpcmpeqb ymm3, ymm2, ymmword ptr [r8]",
+    "vpxor ymm3, ymm3, ymm5",
+    "vpor ymm1, ymm1, ymm3",
     "vpblendvb ymm3, ymm0, ymm2, ymm1",
     "vpcmpeqd ymm4, ymm3, ymm2",
     "vmovmskps eax, ymm4",
@@ -189,12 +200,18 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             // SAFETY: inside the stretch.
             unsafe {
                 let byte = now.add(at).read_volatile();
+                let was = held.add(at).read();
                 let mut there = 0u8;
-                if byte != held.add(at).read() {
+                if byte != was {
                     out.new += 1;
                     let mut ok = copy(&mut there, title.add(at), 1);
-                    if ok && there != byte {
-                        ok = copy(title.add(at), &byte, 1);
+                    // The title wrote it while the card ran: keep the
+                    // title's byte, the card's was computed from older
+                    // data. The reference still takes the card's byte.
+                    let keep_title = ok && there != was;
+                    let merged = if keep_title { there } else { byte };
+                    if ok && merged != there {
+                        ok = copy(title.add(at), &merged, 1);
                         out.dwords += u64::from(ok);
                     }
                     out.there &= ok;
@@ -508,7 +525,9 @@ mod tests {
             let there = unsafe { std::slice::from_raw_parts(pages.0, 512) };
             for i in 0..512 {
                 let wrote = (from..to).contains(&i) && now[i - from] != was[i - from];
-                let expect = if wrote { now[i - from] } else { title[i] };
+                // A byte both the card and the title wrote keeps the
+                // title's; the card's byte was computed from older data.
+                let expect = if wrote && title[i] == was[i - from] { now[i - from] } else { title[i] };
                 assert_eq!(there[i], expect, "round {round} byte {i} of {from}..{to}");
             }
             assert_eq!(held, now, "round {round}");
@@ -517,6 +536,32 @@ mod tests {
             // SAFETY: as above.
             let again = unsafe { merge(pages.0.add(from), now.as_ptr(), held.as_mut_ptr(), n, false) };
             assert_eq!(again, Merged { new: 0, dwords: 0, there: true });
+        }
+    }
+
+    /// When the title and the card both wrote a byte while the card ran,
+    /// the title's byte stays in title memory: the card's was computed
+    /// from the copy's older data. The reference still takes the card's
+    /// byte, so the write watch sends the title's byte up next time.
+    #[test]
+    fn a_merge_keeps_the_title_byte_when_both_wrote_it() {
+        assert!(on());
+        let pages = Pages::new(1 << 12);
+        // 1 and 3 take the byte path, 32 and up the AVX2 blocks.
+        for len in [1usize, 3, 32, 64, 96] {
+            let mut held = vec![0x11u8; len];
+            let now = vec![0x22u8; len];
+            let title = vec![0x33u8; len];
+            // SAFETY: inside the allocation and the vectors.
+            unsafe {
+                std::ptr::copy_nonoverlapping(title.as_ptr(), pages.0, len);
+                let done = merge(pages.0, now.as_ptr(), held.as_mut_ptr(), len, false);
+                assert!(done.there, "len {len}");
+            }
+            // SAFETY: inside the allocation.
+            let there = unsafe { std::slice::from_raw_parts(pages.0, len) };
+            assert_eq!(there, title.as_slice(), "the title's byte stays at len {len}");
+            assert_eq!(held, now, "the reference takes the card's byte at len {len}");
         }
     }
 
@@ -536,6 +581,10 @@ mod tests {
                 let mut held = was.clone();
                 // SAFETY: our allocation.
                 let done = unsafe {
+                    // Title memory that the title did not write: the card's
+                    // changed byte is the one that has to be stored into it.
+                    // SAFETY: inside the allocation and the vector.
+                    std::ptr::copy_nonoverlapping(was.as_ptr(), pages.0.add(at), len);
                     if missing {
                         VirtualFree(pages.0.cast(), 4096, MEM_DECOMMIT);
                     } else {
@@ -546,7 +595,7 @@ mod tests {
                     VirtualProtect(pages.0.cast(), 4096, PAGE_READWRITE, &mut old);
                     done
                 };
-                assert!(!done.there);
+                assert!(!done.there, "{missing} {take} {at} {len}");
                 assert_eq!(held, if take { now.clone() } else { was.clone() }, "{missing} {take} {at} {len}");
                 // Nothing to put: nothing fails.
                 let mut held = now.clone();
