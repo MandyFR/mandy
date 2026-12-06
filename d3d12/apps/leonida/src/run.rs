@@ -145,6 +145,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Leonida: the start's advice in the log (NVIDIA shader heap, memory below its rating); read-only,
+        // `LEONIDA_NO_ADVISOR=1` skips it.
+        crate::advisor::check();
     }
     // A title that relaunched itself: the old process must be gone first.
     leonida_hle::modules::lifecycle::wait_for_previous();
@@ -166,6 +169,10 @@ pub fn run(
     // display mode follows it once the loader has written it, and so does the interface's place in the picture.
     output_aspect(console);
     let image = leonida_loader::load(&prepared, &images)?;
+    // Leonida: texture events, phase 0 (`LEONIDA_TEX_EVENTS=check`): the title's counts beside the layer's reads.
+    if leonida_loader::mip_counts::on() {
+        leonida_gpu::texcheck::set_title_counts(leonida_loader::mip_counts::counts);
+    }
     output_aspect_display_mode();
     output_aspect_size();
     // The program is mapped from the copy `load` wrote: the file's bytes
