@@ -42,6 +42,9 @@ mimalloc = ["leonida-hle/mimalloc"]
 # names for `tracy-profiler` or `tracy-capture` to read. Off by default; a
 # build without it has no profiler code at all.
 tracy = ["leonida-tracy/tracy"]
+# NVIDIA Aftermath crash dumps and PIX's capture libraries (`leonida-gpu`'s
+# `aftermath`; LEONIDA_AFTERMATH=<folder>, LEONIDA_PIX=1).
+aftermath = ["leonida-gpu/aftermath"]
 
 [lints]
 workspace = true

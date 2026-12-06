@@ -38,6 +38,10 @@ diagnostics = []
 dlss = []
 # mimalloc as the process allocator (off by default: the system allocator).
 mimalloc = ["dep:mimalloc"]
+# NVIDIA Aftermath crash dumps (`LEONIDA_AFTERMATH=<folder>`) and PIX's
+# capture libraries (`LEONIDA_PIX=1`). The user supplies NVIDIA's
+# `GFSDK_Aftermath_Lib.x64.dll` (never in this repository). Off by default.
+aftermath = []
 
 [lints]
 workspace = true

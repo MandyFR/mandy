@@ -22,6 +22,10 @@
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod commit_breakdown;
+#[cfg(all(windows, feature = "aftermath"))]
+mod aftermath;
+#[cfg(all(windows, feature = "aftermath"))]
+mod pix;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]

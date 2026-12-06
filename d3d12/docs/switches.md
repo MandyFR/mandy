@@ -130,6 +130,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 |---|---|---|---|---|---|---|
 | `LEONIDA_ACTIVATE_RAYS` | see the code |  | yes |  | `leonida-gpu/pipeline/make.rs` +1 |  |
 | `LEONIDA_ADAPTER` | see the code |  | yes | yes | `leonida-gpu/dlss.rs` +4 | LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one. |
+| `LEONIDA_AFTERMATH` | see the code |  |  |  | `leonida-gpu/aftermath.rs` +1 | GPU crash dumps from NVIDIA's driver (`aftermath` feature, `LEONIDA_AFTERMATH=&lt;folder&gt;`; off by default). |
+| `LEONIDA_AFTERMATH_PATH` | see the code |  |  |  | `leonida-gpu/aftermath.rs` | That needs NVIDIA's Aftermath library, `GFSDK_Aftermath_Lib.x64.dll` from the Aftermath SDK, which the user puts beside the program or names the folder of in `LEONIDA_AFTERMATH_PATH`: it is never part of this repository. |
 | `LEONIDA_AHEAD_INDEX` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether the page ranges asked ahead ([`Journal::ahead`]) are kept in order, so that the one that holds a range is found in a few steps (`LEONIDA_AHEAD_INDEX=0`: a list looked through from its start, as before). |
 | `LEONIDA_AHEAD_KEPT_THREAD` | on, `0` turns it off | yes |  |  | `leonida-gpu/queue.rs` | `LEONIDA_AHEAD_KEPT_THREAD` (on; `0`: off, `LEONIDA_AB` can switch it): the textures' half of a split list ahead ([`crate::draw::ahead_split`]) is recorded by one thread kept for the run ([`AHEAD_BESIDE`]), instead of by... |
 | `LEONIDA_AHEAD_SPLIT` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 | `LEONIDA_AHEAD_SPLIT=1`: the list ahead of a frame is recorded as two lists by two threads at once, the buffer views' pass and the textures' pass (sent in that order), instead of one after the other into one list. |
@@ -501,6 +503,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PIPELINE_WAIT_ONCE` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_ONCE=0` waits as before. |
 | `LEONIDA_PIPELINE_WAIT_SHARED` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_SHARED=0` counts the frame's budget as before (a pipeline's own budget is counted in real time in every mode, [`wait_once`]). |
 | `LEONIDA_PIPELINE_WORKERS` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `asked` (`LEONIDA_PIPELINE_WORKERS`, 1 to 64), else two thirds of the logical processors, 2 to 16. |
+| `LEONIDA_PIX` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | Microsoft PIX attaching to a running Leonida (`aftermath` feature, `LEONIDA_PIX=1`; off by default). |
 | `LEONIDA_PLACED_FILLER` | see the code |  |  |  | `leonida-gpu/resource.rs` | `LEONIDA_PLACED_FILLER=1`: kept in the key, as before. |
 | `LEONIDA_PLACED_LEFT_READERS` | see the code | yes |  |  | `leonida-gpu/host/card_steps.rs` | ...ne of its lists waits for them and the CPU still needs it (`LEONIDA_PLACED_LEFT_READERS=1`; off by default; `LEONIDA_AB` can name it). [`Host::card_steps`] is asked when something keeps a submission from being prepared.... |
 | `LEONIDA_PLACED_NORMAL` | see the code |  |  |  | `leonida-gpu/descriptor.rs` | `LEONIDA_PLACED_NORMAL=0` keeps them as the title gave them, as before. |

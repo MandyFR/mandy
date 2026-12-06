@@ -1699,6 +1699,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
+            // The driver's dump is written before the run ends.
+            #[cfg(feature = "aftermath")]
+            crate::aftermath::wait_dump();
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1848,6 +1851,13 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("GPU-based validation on");
             }
         }
+        // NVIDIA Aftermath and PIX's capture libraries (`aftermath` feature,
+        // `LEONIDA_AFTERMATH`, `LEONIDA_PIX`): loaded before the device is made.
+        #[cfg(feature = "aftermath")]
+        {
+            crate::pix::load();
+            crate::aftermath::enable();
+        }
         // Diagnostics: device-removed data (the command that faulted, the
         // faulting address), read when the device is removed.
         if dred_any() {
@@ -1887,6 +1897,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // The driver's resource tracking, before anything is made with it.
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::initialize(&device);
         // Before anything is made with it (`LEONIDA_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
