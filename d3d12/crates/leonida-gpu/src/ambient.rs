@@ -382,6 +382,14 @@ RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
+// Negative or non-finite colour is no light in that channel.
+float clean_channel(float value) {
+    return asuint(value) < 0x7f800000u ? value : 0.0;
+}
+float3 clean_light(float3 value) {
+    return float3(clean_channel(value.r), clean_channel(value.g), clean_channel(value.b));
+}
+
 #ifdef RESOLVE_DEPTH
 Texture2D<float> depth : register(t0);
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -593,7 +601,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    found = clean_light(found);
     // At least the floor (`LEONIDA_AMBIENT_FLOOR`), shaded in creases as the rest.
     found = max(found, float3(1.0, 0.98, 0.94) * lowest * open);
     float3 was = unpack(light[p]);
@@ -900,3 +908,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ambient/raise_readback.rs"]
+mod raise_readback;
