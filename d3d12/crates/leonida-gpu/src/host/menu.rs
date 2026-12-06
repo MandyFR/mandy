@@ -142,7 +142,6 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_VIPATCH_NO_VIGNETTE", label: "Remove dark corners", help: "Removes the darkening at the edges of the picture.", values: UNSET_ON, live: false, page: Page::Picture, group: "Look" },
     // Frame generation runs with it when asked for (play-nvidia.ps1, `settings_rules`), not on Series X under 20 GB.
     Item { var: "LEONIDA_HW_RT", label: "Ray tracing", help: "The game's rays on the card's ray-tracing cores. The one to use.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Lighting, group: "Ray tracing" },
-    Item { var: "LEONIDA_BVH_BUILDER", label: "Ray tracing (software, old)", help: "The older path, without RT cores: slower and worse. Use Ray tracing above.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Lighting, group: "Ray tracing" },
     // A trial, off by default (`crate::hwrt`): the rays on the card's ray tracing cores, in place of the line above.
     Item { var: "LEONIDA_AMBIENT", label: "Fill light (no RT)", help: "Lights dark interiors when ray tracing is off.", values: OFF_ON, live: false, page: Page::Lighting, group: "Fill light" },
     Item { var: "LEONIDA_AMBIENT_AIR", label: "Fill light haze limit", help: "How hazy the fill light may make the air.", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "None")], live: false, page: Page::Lighting, group: "Fill light" },
