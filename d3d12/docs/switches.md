@@ -24,6 +24,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 |---|---|---|---|---|---|---|
 | `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +48 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
+| `LEONIDA_CALL_TRACE` | see the code |  |  |  | `leonida/run.rs` +3 | The import call trace (`LEONIDA_CALL_TRACE=&lt;path&gt;`): a file of every call the title makes through its import address tables, in the format both runtimes write so their traces can be compared (`tools/call_trace_diff.py`). |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +5 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
 | `LEONIDA_CRASH_SAVE` | see the code |  |  |  | `leonida/run.rs` | `LEONIDA_CRASH_SAVE=&lt;rva&gt;:&lt;len&gt;,...` (hex) writes those title ranges to `crash-&lt;rva&gt;.bin` in the cache dir on a crash. |
@@ -816,6 +817,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
 | `LEONIDA_AUDIO_MIX_UNLOCK` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | Two faults of the title's own code, fixed in the 1.0.2.1 image before it runs. **The audio mix's lock** (`LEONIDA_AUDIO_MIX_UNLOCK`, on unless `0`). |
+| `LEONIDA_CALL_TRACE_MAX_MB` | see the code |  |  |  | `leonida-loader/call_trace.rs` | `LEONIDA_CALL_TRACE_MAX_MB` sets the size cap (default 4096). |
 | `LEONIDA_CLZERO_ASK` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_CLZERO_ASK=1` asks every time, as before. |
 | `LEONIDA_FSR_MAX_SCALED` | see the code |  |  |  | `leonida-loader/hooks.rs` | Environment variable that also points the FidelityFX upscaler's maximum-size vtable slot at its scaled-size function (`LEONIDA_FSR_MAX_SCALED=1`; off by default). |
 | `LEONIDA_MOUSE_SENS` | see the code |  |  |  | `leonida-loader/keyboard_look.rs` | `LEONIDA_MOUSE_SENS` (radians a count of the mouse turns the camera; 0.0015, 0.00005..0.05) and `LEONIDA_MOUSE_INVERT_Y=1`. |
@@ -914,6 +916,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_BENCH_WARP`
 - `LEONIDA_BLOCK_WAY`
 - `LEONIDA_CONSOLE_DXC`
+- `LEONIDA_CT_CHILD`
 - `LEONIDA_DIFF_ONLY`
 - `LEONIDA_EXIT_CHILD`
 - `LEONIDA_HOST_LOCK_CHILD`
