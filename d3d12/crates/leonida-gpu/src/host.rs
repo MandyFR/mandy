@@ -2335,6 +2335,8 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// How often the list was reset: what it keeps ([`HostList::keep_once`]) is kept until the next.
     resets: std::sync::atomic::AtomicU64,
+    /// A number no other list has had, whatever its address (a list made where another was is another).
+    serial: u64,
     /// Leonida: the number of the copy of the picture without the interface the list recorded
     /// (`crate::fg::before_target_draw`), 0: none; taken when the list is submitted.
     hudless: std::sync::atomic::AtomicU64,
@@ -7434,6 +7436,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 resets: std::sync::atomic::AtomicU64::new(0),
+                serial: next_list_serial(),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 gbuffer: Mutex::new(None),
                 gate: std::sync::atomic::AtomicU64::new(0),
@@ -11916,6 +11919,11 @@ impl HostList {
         self.resets.load(Ordering::Relaxed)
     }
 
+    /// [`HostList::serial`]'s number.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
     pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {
         let mut deferred = self.deferred();
         if !deferred.kept_once.insert(resource.as_raw() as usize) {
@@ -12257,6 +12265,12 @@ impl HostList {
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// The numbers of [`HostList::serial`].
+fn next_list_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The numbers of [`HostList::epoch`].

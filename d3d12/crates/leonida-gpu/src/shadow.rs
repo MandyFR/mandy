@@ -440,6 +440,8 @@ struct Card {
     has_sent: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Bytes [`by_address`] counted in its card total for this copy (0: none).
+    on_card: u64,
 }
 
 impl Card {
@@ -3143,7 +3145,7 @@ mod wide_tests {
 /// whose bytes are the GPU's and differ from the title's as read: only
 /// those are to be written, so a title write that lands between the read
 /// and the write elsewhere in the stretch stays (upstream VIctory #2009).
-/// `mask` is scratch.
+/// `was` takes the stretch as `read` gave it, before the merge.
 /// Appends contiguous differing byte runs encoded by bitmask `diff` starting
 /// at `base`, coalescing with an immediately preceding run in `runs`.
 #[inline]
@@ -3227,7 +3229,7 @@ fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
-    _mask: &mut Vec<u8>,
+    was: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
 ) -> Option<(usize, usize)> {
@@ -3244,6 +3246,12 @@ fn back_piece(
     if !read(first, title) {
         return None;
     }
+    // Title memory as read, before the merge below puts the card's bytes in:
+    // what the caller's write is compared with (`put_changed`). It was left
+    // empty, and the caller's `&was[..n]` panicked on the submitting thread
+    // for any copy in the PC's memory that a shader had written (no relay).
+    was.clear();
+    was.extend_from_slice(title);
     // Where the shader and the title both changed a byte while the GPU ran,
     // the title's stays: the shader computed its byte from the copy's older
     // data (one cleared a bit of a record the title had already replaced,
@@ -4227,6 +4235,8 @@ mod merge_tests {
             true
         };
         assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((5, 5)));
+        // The bytes the title held, for the put: not left empty.
+        assert_eq!(mask, title_memory[5..10]);
         assert_eq!(asked, Some((5, 5)));
         let mut wanted = title_memory[5..10].to_vec();
         wanted[0] = gpu[5];
@@ -4609,6 +4619,9 @@ impl Drop for Shadow {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
+            if card.on_card != 0 {
+                BY_ADDRESS_CARD.fetch_sub(card.on_card, Ordering::Relaxed);
+            }
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -5742,9 +5755,8 @@ impl Shadow {
                 };
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
                 if !runs.is_empty() {
-                    written += put_changed(start + at + first, &was[..n], &title[..n]);
+                    written += put_changed(start + at + first, &mask[..n], &title[..n]);
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
@@ -6555,14 +6567,47 @@ impl Shadow {
                 at = next;
             }
         }
+        // Not `wide_each`: its waiting thread runs whatever work is queued, a
+        // refresh of this very copy among it (a submission's refreshes are
+        // jobs of `wide` too), and that takes `copied`, held here by this
+        // thread (std's lock is not reentrant: the thread waits on itself).
+        // This thread runs its own parts and waits only for the ones the
+        // helpers have begun, which take no lock of the copy's page state.
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
-            // SAFETY: `wide_each` returns when every part is done, before
-            // the borrow of `self` ends. The parts lie apart.
-            let this = unsafe { &*(this as *const Shadow) };
-            let (from, to, known) = parts[i];
-            this.take(from, to, known);
-        });
+        let parts = Arc::new(parts);
+        let state = Arc::new((std::sync::atomic::AtomicUsize::new(0), Mutex::new(0usize), std::sync::Condvar::new()));
+        let run = {
+            let (parts, state) = (parts.clone(), state.clone());
+            move || {
+                loop {
+                    let i = state.0.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(from, to, known)) = parts.get(i) else { break };
+                    // SAFETY: a part is only claimed (`i` under the count)
+                    // before every part is done, and `take_all` returns after
+                    // that, before the borrow of `self` ends. The parts lie
+                    // apart.
+                    let this = unsafe { &*(this as *const Shadow) };
+                    this.take(from, to, known);
+                    let mut done = state.1.lock().unwrap_or_else(|e| e.into_inner());
+                    *done += 1;
+                    if *done == parts.len() {
+                        state.2.notify_all();
+                    }
+                }
+            }
+        };
+        let helpers = (wide_threads()).min(parts.len() - 1);
+        if helpers > 0 {
+            let jobs = (0..helpers).map(|_| Box::new(run.clone()) as Job).collect();
+            // (What is left of them, ours to ignore: a helper that comes
+            // late finds no part and ends.)
+            let _ = wide_queue(workers(), jobs, helpers);
+        }
+        run();
+        let mut done = state.1.lock().unwrap_or_else(|e| e.into_inner());
+        while *done < parts.len() {
+            done = state.2.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
         bytes
     }
 
@@ -7117,6 +7162,7 @@ impl Shadow {
                 has_dirty: Default::default(),
                 has_sent: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                on_card: 0,
             });
         }
         let shadow = Arc::new(shadow);
@@ -7288,6 +7334,7 @@ mod land_tests {
                 has_dirty: Default::default(),
                 has_sent: Default::default(),
             size: len as u64,
+            on_card: 0,
         });
         Some(shadow)
     }
@@ -7822,6 +7869,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 has_dirty: Default::default(),
                 has_sent: Default::default(),
                     size,
+                    on_card: 0,
                 };
                 (on_card, Some(card))
             }
@@ -8024,18 +8072,26 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `LEONIDA_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("LEONIDA_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    // (Counted only while the copy is on the card, and counted down when it goes.)
+    let on_card = if room && BY_ADDRESS_CARD.fetch_add(len, Ordering::Relaxed) + len <= most {
+        let buffer = host.uav_buffer(len);
+        if buffer.is_none() {
+            BY_ADDRESS_CARD.fetch_sub(len, Ordering::Relaxed);
+        }
+        buffer
     } else {
+        if room {
+            BY_ADDRESS_CARD.fetch_sub(len, Ordering::Relaxed);
+        }
         None
     };
+    let counted = if on_card.is_some() { len } else { 0 };
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
@@ -8058,12 +8114,16 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         has_dirty: Default::default(),
         has_sent: Default::default(),
         size: len,
+        on_card: counted,
     });
     let shadow = Arc::new(shadow);
     note_carded(&shadow);
     elide::made(&shadow);
     Some(shadow)
 }
+
+/// Bytes of [`by_address`] copies on the card's own memory now.
+static BY_ADDRESS_CARD: AtomicU64 = AtomicU64::new(0);
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
@@ -8159,6 +8219,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 has_dirty: Default::default(),
                 has_sent: Default::default(),
                 size: len,
+                on_card: 0,
             };
             // (Counted where it was made: `window_card_for`.)
             (on_card, Some(card))
@@ -8266,8 +8327,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let width = len.next_multiple_of(256);
     let spare = {
         let mut spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept: u64 = spare.iter().map(|(w, ..)| *w).sum();
         for shadow in gone.drain(..) {
-            if spare.len() < SPARE_MOST && shadow.place.is_none() {
+            // Bound in bytes too: views of hundreds of widths, up to 64 MiB
+            // each, were kept mapped for the whole session.
+            if spare.len() < SPARE_MOST && shadow.place.is_none() && kept + shadow.width() <= SPARE_BYTES {
+                kept += shadow.width();
                 spare.push((shadow.width(), shadow.buffer.clone(), shadow.data as usize));
             }
         }
@@ -8300,6 +8365,8 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 static EXACT_SPARE: Mutex<Vec<(u64, ID3D12Resource, usize)>> = Mutex::new(Vec::new());
 /// At most so many are kept (what comes after goes, as before).
 const SPARE_MOST: usize = 1024;
+/// And at most so many bytes of them (the rest are let go with their copy).
+const SPARE_BYTES: u64 = 256 << 20;
 
 /// Copies of single views' bytes made since the start.
 pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
