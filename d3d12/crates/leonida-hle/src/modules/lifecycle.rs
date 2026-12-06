@@ -887,7 +887,8 @@ mod tests {
         let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
         // Said, not silent: where the session shows no window at all, the two "stays shown" checks
         // would read 0 for a window that our code did leave shown, and the style check below still
-        // says what Alt+Enter did.
+        // says what Alt+Enter did. libtest only shows this line with `-- --nocapture`, or when the
+        // test fails; the checks it explains are the only thing it changes.
         let shows = session_shows_windows();
         if !shows {
             eprintln!("this session shows no window (a service window station): only the style is checked");
