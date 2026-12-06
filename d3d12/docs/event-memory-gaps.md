@@ -13,8 +13,15 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 - The copy queue that port drains on its own queue is replaced by a copy list put at the head of our submission
   (`heapfeed::send`, called from `Host` before the other lists), so copies are ordered before the draws that read
   them without a second queue.
-- `check` mode does not track the title's reads of the heap, and the views the source keeps on the heap's buffer
-  are not made.
+- `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
+  the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
+  the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
+  them (`Follow`, settled counts) and the bytes that differ at a flip crossed with the ranges lists read since the flip
+  before. The lines are at info, one a second at most, counters and names of parts only. Left out against the model
+  followed: the asker's kind and program of each range (our binds do not tell them), the host queue and released parts,
+  and the lines that said a differing range in full with its addresses; asks of more than 1 MiB are counted, not
+  compared, and unordered views and copy destinations are not told apart from reads (both ask for a refresh). The views
+  the source keeps on the heap's buffer are not made.
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not
@@ -40,8 +47,15 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 - The copy queue that port drains on its own queue is replaced by a copy list put at the head of our submission
   (`heapfeed::send`, called from `Host` before the other lists), so copies are ordered before the draws that read
   them without a second queue.
-- `check` mode does not track the title's reads of the heap, and the views the source keeps on the heap's buffer
-  are not made.
+- `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
+  the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
+  the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
+  them (`Follow`, settled counts) and the bytes that differ at a flip crossed with the ranges lists read since the flip
+  before. The lines are at info, one a second at most, counters and names of parts only. Left out against the model
+  followed: the asker's kind and program of each range (our binds do not tell them), the host queue and released parts,
+  and the lines that said a differing range in full with its addresses; asks of more than 1 MiB are counted, not
+  compared, and unordered views and copy destinations are not told apart from reads (both ask for a refresh). The views
+  the source keeps on the heap's buffer are not made.
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not

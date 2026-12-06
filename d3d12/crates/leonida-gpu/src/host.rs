@@ -4974,6 +4974,10 @@ struct Deferred {
     /// the bytes they copied, compared with the source at the submission.
     close_fills: Vec<(usize, usize, usize)>,
     close_bytes: Vec<u8>,
+    /// `LEONIDA_EVENT_MEMORY=check`: the ranges of the fed graphics heap the list's binds read, compared with what went up
+    /// at the list's submission (`crate::heapfeed::Reads`).
+    #[cfg(feature = "diagnostics")]
+    reads: crate::heapfeed::Reads,
 }
 
 impl Deferred {
@@ -10417,6 +10421,14 @@ impl Host {
             }
             preludes::note(overlapped_count, joined.recorded, joined.waited);
         }
+        // With the check: what the lists' binds read of the fed graphics heap against what went up, before the copies
+        // queued so far are sent (`crate::heapfeed::Reads`).
+        #[cfg(feature = "diagnostics")]
+        if crate::heapfeed::check_on() {
+            for run in runs {
+                run.heap_reads_check(this_submission);
+            }
+        }
         // A title list can leave a buffer promoted to COPY_DEST. Buffers
         // decay to COMMON between ExecuteCommandLists calls, so submit
         // the compare separately before signalling this submission's fence.
@@ -12097,7 +12109,18 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+            #[cfg(feature = "diagnostics")]
+            if crate::heapfeed::check_on() {
+                deferred.reads.note(address as u64, len as u64);
+            }
         }
+    }
+
+    /// With `LEONIDA_EVENT_MEMORY=check`, at the list's submission number `number`, before the fed graphics heap's copies
+    /// are sent: the ranges of the heap its binds read are compared with what went up (`crate::heapfeed::Reads`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn heap_reads_check(&self, number: u64) {
+        self.deferred().reads.check(number);
     }
 
     /// Shaders recorded in this list may write `[address, address + len)` of title memory

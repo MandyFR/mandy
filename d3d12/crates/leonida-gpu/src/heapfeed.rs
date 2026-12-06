@@ -41,15 +41,18 @@
 //! cannot tell apart: bytes the title wrote for the list's frame and
 //! announced only after the submission (the card is stale for the list);
 //! bytes inside a wide view that no shader of the list reads; bytes the
-//! title already wrote for a later frame, or a list submitted late (a part
-//! a queue held behind a wait). So each differing range is said with the
-//! list's host queue, whether it is a released part, how many frame-heap
-//! flips lie between the recording of its binds and its submission, the
-//! program whose bind asked and the runs of differing bytes in it (where in
-//! a view they lie); and it is followed ([`Follow`]) to the announcements
-//! that cover its runs afterwards: which announcement, before the list's
-//! flight landed or by which flip, and whether it carried the bytes the
-//! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
+//! title already wrote for a later frame. So each differing range is
+//! counted by the heap's part it lies in and by how many frame-heap flips
+//! lie between the recording of the list's binds and its submission
+//! ([`READS_BY`]); it is followed ([`Follow`]) to the announcements that
+//! cover the runs of its differing bytes afterwards (before the list's
+//! flight landed or by which flip, and whether the announcement carried the
+//! bytes the list was sent beside, or none within [`FOLLOW_FLIPS`] flips),
+//! and the outcomes are counted when it is settled ([`SETTLED`]). The bytes
+//! that differ at a flip are crossed with the ranges lists read since the
+//! flip before: a difference at a flip that a list read is the one that
+//! matters ([`CROSS`]). The lines carry counters and names of the heap's
+//! parts only, no address of the title's memory.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -203,6 +206,13 @@ struct Feed {
     /// them, from the heap's start.
     #[cfg(feature = "diagnostics")]
     model: Option<Vec<u8>>,
+    /// With the check: the differing ranges of lists' reads being followed to the announcements that cover them.
+    #[cfg(feature = "diagnostics")]
+    follow: Follow,
+    /// With the check: the ranges (title addresses, `[from, to)`) lists' binds read since the last flip, for the
+    /// bytes that differ at it ([`CROSS`]); merged when they grow.
+    #[cfg(feature = "diagnostics")]
+    read_since: Vec<(usize, usize)>,
 }
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
@@ -214,6 +224,10 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
     model: None,
+    #[cfg(feature = "diagnostics")]
+    follow: Follow::new(),
+    #[cfg(feature = "diagnostics")]
+    read_since: Vec::new(),
 });
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
@@ -491,6 +505,11 @@ pub fn written(address: usize, len: usize, event: Event) {
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
+                        // With the check: the differing runs this covers are stated.
+                        #[cfg(feature = "diagnostics")]
+                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                            follow.stated(a, b, model, start);
+                        }
                     }
                     Err(want) => {
                         wanted = Some((want, a));
@@ -570,20 +589,23 @@ pub fn regions(named: &[Region]) {
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
 /// calls): with the check, title memory is compared with what went up, the
-/// flip is counted, and the differing ranges of lists' reads
+/// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
     #[cfg(feature = "diagnostics")]
     if check_on() && on() {
         check();
+        let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
+        feed().follow.flipped(flips);
     }
 }
 
 /// The check's counts since the last report: flips checked, bytes that
 /// differed, the 4 KiB pages they lay in, and of the bytes those in the
-/// card's own ranges.
+/// card's own ranges and those in ranges a list's binds read since the
+/// flip before ([`CROSS`]).
 #[cfg(feature = "diagnostics")]
-static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static CHECKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// At a flip, with the check: title memory over the heap's range but the
 /// transient pool against the model, under the feed's lock (no announcement
@@ -593,7 +615,11 @@ static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[cfg(feature = "diagnostics")]
 fn check() {
     const CHUNK: usize = 1 << 20;
-    let feed = feed();
+    let mut guard = feed();
+    // The ranges lists read since the flip before: this flip's differences are crossed with them, and they start anew.
+    let mut reads = std::mem::take(&mut guard.read_since);
+    merge(&mut reads);
+    let feed = &*guard;
     let (Some(heap), Some(model)) = (&feed.heap, &feed.model) else { return };
     let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
     // Not before the transient pool is known: its pages would be compared.
@@ -604,12 +630,18 @@ fn check() {
     // The bytes that differ, by named part; the last count is of those in
     // none.
     let mut by_part = vec![0u64; feed.regions.len() + 1];
+    // Of them, the bytes in ranges lists read.
+    let mut by_part_read = vec![0u64; feed.regions.len() + 1];
+    let read = |at: usize| {
+        let i = reads.partition_point(|&(_, b)| b <= at);
+        reads.get(i).is_some_and(|&(a, _)| a <= at)
+    };
     let own = |at: usize| {
         let i = feed.cards_own.partition_point(|&(_, b)| b <= at);
         feed.cards_own.get(i).is_some_and(|&(a, _)| a <= at)
     };
     let mut now = vec![0u8; CHUNK];
-    let (mut bytes, mut pages, mut in_own, mut unread) = (0u64, 0u64, 0u64, 0u64);
+    let (mut bytes, mut pages, mut in_own, mut in_read, mut unread) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut last_page = usize::MAX;
     // The first differing bytes: the address, what went up, what title
     // memory holds.
@@ -636,6 +668,10 @@ fn check() {
                     in_own += u64::from(own(address));
                     let part = feed.regions.iter().position(|r| (r.from..r.to).contains(&address));
                     by_part[part.unwrap_or(feed.regions.len())] += 1;
+                    if read(address) {
+                        in_read += 1;
+                        by_part_read[part.unwrap_or(feed.regions.len())] += 1;
+                    }
                     if first.len() < 16 {
                         first.push((address, went, is));
                     }
@@ -650,9 +686,26 @@ fn check() {
         .filter(|(_, n)| **n > 0)
         .map(|(i, n)| format!("{} {n}", feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name)))
         .collect();
-    drop(feed);
-    for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
+    // By part, the bytes that differ and of them those a list read.
+    let crossed: Vec<(&'static str, u64, u64)> = by_part
+        .iter()
+        .zip(&by_part_read)
+        .enumerate()
+        .filter(|(_, (n, _))| **n > 0)
+        .map(|(i, (n, r))| (feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name), *n, *r))
+        .collect();
+    drop(guard);
+    for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own, in_read]) {
         c.fetch_add(v, Ordering::Relaxed);
+    }
+    {
+        let mut cross = CROSS.lock().unwrap_or_else(|e| e.into_inner());
+        for (part, differing, read) in crossed {
+            match cross.iter_mut().find(|(p, _)| *p == part) {
+                Some((_, n)) => (n[0], n[1]) = (n[0] + differing, n[1] + read),
+                None => cross.push((part, [differing, read])),
+            }
+        }
     }
     static FLIP_LINE: AtomicU64 = AtomicU64::new(0);
     if (bytes > 0 || unread > 0) && check_line_due(&FLIP_LINE) {
@@ -667,21 +720,525 @@ fn check() {
     }
 }
 
+/// The frame heaps' flips since the check began ([`flipped`]): the clock
+/// the check measures lists and announcements by. The title records the
+/// lists of frame k between the flip that begins k and the next one, and
+/// states frame k's frame-heap bytes final at its write-back job (after
+/// the first flip) and at the next flip's ranges.
+#[cfg(feature = "diagnostics")]
+static FLIPS: AtomicU64 = AtomicU64::new(0);
+
+/// With the check: the ranges of the fed heap a list's binds read (each
+/// ask of a host copy for a range, `HostList::defer_refresh`), each once,
+/// compared with the model at the list's submission ([`Reads::check`]).
+/// Cut to the heap's range. Asks of more than [`reads::WIDEST`] bytes (a
+/// view of a pool, a frame heap or the heap itself that its stage reads a
+/// part of by an index: most of it is other lists' memory, some still
+/// being written) are left out, counted.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+pub(crate) struct Reads {
+    /// The first address and the bytes.
+    ranges: Vec<(u64, u64)>,
+    seen: std::collections::HashSet<(u64, u64)>,
+    /// [`FLIPS`] when the first range was noted: the frame the list's
+    /// binds were recorded in.
+    recorded: u64,
+}
+
+/// The reads' counts since the last report: lists whose reads were
+/// compared; ranges compared and their bytes; ranges that differed, their
+/// differing bytes, and of the ranges those in the transient pool; ranges
+/// cut for the card's own memory; ranges that could not be read; asks left
+/// out for their width.
+#[cfg(feature = "diagnostics")]
+static READS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+#[cfg(feature = "diagnostics")]
+mod reads {
+    pub(super) const LISTS: usize = 0;
+    pub(super) const RANGES: usize = 1;
+    pub(super) const BYTES: usize = 2;
+    pub(super) const DIFFER: usize = 3;
+    pub(super) const DIFFER_BYTES: usize = 4;
+    pub(super) const DIFFER_TRANSIENT: usize = 5;
+    pub(super) const OWN: usize = 6;
+    pub(super) const UNREAD: usize = 7;
+    pub(super) const WIDE: usize = 8;
+    /// The bytes of the widest ask compared.
+    pub(super) const WIDEST: u64 = 1 << 20;
+    /// The parts the reports name, the most differing bytes first.
+    pub(super) const PARTS_SAID: usize = 16;
+}
+
+/// The list being submitted, for the check ([`Reads::check`]): its
+/// submission's number, and [`FLIPS`] when its binds were recorded.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+struct Sent {
+    number: u64,
+    recorded: u64,
+}
+
+/// Where a range lies: the heap's part, and whether the list was submitted
+/// after a flip that followed the recording of its binds.
+#[cfg(feature = "diagnostics")]
+type ReaderKey = (&'static str, bool);
+
+/// The ranges lists read and what they found since the last report, by
+/// [`ReaderKey`]: ranges compared and their bytes, ranges that differed
+/// and their differing bytes.
+#[cfg(feature = "diagnostics")]
+static READS_BY: Mutex<Vec<(ReaderKey, [u64; 4])>> = Mutex::new(Vec::new());
+
+/// The bytes that differed at flips since the last report, by the heap's
+/// part: all of them, and those inside ranges lists' binds read since the
+/// flip before.
+#[cfg(feature = "diagnostics")]
+static CROSS: Mutex<Vec<(&'static str, [u64; 2])>> = Mutex::new(Vec::new());
+
+/// The ranges `v`, sorted and joined where they touch or overlap.
+#[cfg(feature = "diagnostics")]
+fn merge(v: &mut Vec<(usize, usize)>) {
+    v.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(v.len());
+    for &(a, b) in v.iter() {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    *v = joined;
+}
+
+#[cfg(feature = "diagnostics")]
+impl Reads {
+    /// A bind asks for `len` bytes at title address `address` (cut to the
+    /// fed heap's range: what lies outside it is not noted).
+    pub(crate) fn note(&mut self, address: u64, len: u64) {
+        let (start, end) = (RANGE[0].load(Ordering::Acquire), RANGE[1].load(Ordering::Acquire));
+        let stop = address.saturating_add(len);
+        if end == 0 || address >= end || stop <= start {
+            return;
+        }
+        let (address, stop) = (address.max(start), stop.min(end));
+        let len = stop - address;
+        if len > reads::WIDEST {
+            READS[reads::WIDE].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.seen.insert((address, len)) {
+            if self.ranges.is_empty() {
+                self.recorded = FLIPS.load(Ordering::Relaxed);
+            }
+            self.ranges.push((address, len));
+        }
+    }
+
+    /// At the list's submission number `number`, before the copies queued
+    /// are sent: each range's bytes in title memory against the model.
+    pub(crate) fn check(&mut self, number: u64) {
+        if !self.ranges.is_empty() {
+            READS[reads::LISTS].fetch_add(1, Ordering::Relaxed);
+            compare(&self.ranges, Sent { number, recorded: self.recorded });
+        }
+        self.ranges.clear();
+        self.seen.clear();
+    }
+}
+
+/// Differing bytes less than this far apart are one run.
+#[cfg(feature = "diagnostics")]
+const RUN_GAP: usize = 16;
+/// The runs of a differing range followed, at most: its first.
+#[cfg(feature = "diagnostics")]
+const RUNS: usize = 8;
+/// The bytes of title memory kept from a run's start at the submission,
+/// against which an announcement's are held ([`Stated::same`]).
+#[cfg(feature = "diagnostics")]
+const SAMPLE: usize = 16;
+/// The flips after a submission over which its differing ranges are
+/// followed: as many as a frame heap has buffers at most, so a range of a
+/// frame heap is not followed into its buffer's next frame.
+#[cfg(feature = "diagnostics")]
+const FOLLOW_FLIPS: u64 = 3;
+/// The differing ranges followed at once, at most; more are counted.
+#[cfg(feature = "diagnostics")]
+const FOLLOW_MOST: usize = 4096;
+
+/// The differing bytes of `now` against `went` (equal lengths): their
+/// count, and their first [`RUNS`] runs as offsets `[from, to)` (bytes
+/// under [`RUN_GAP`] apart are one run).
+#[cfg(feature = "diagnostics")]
+fn runs_of(now: &[u8], went: &[u8]) -> (u64, Vec<(usize, usize)>) {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let (mut differing, mut end, mut kept) = (0u64, None::<usize>, false);
+    for i in (0..now.len().min(went.len())).filter(|&i| now[i] != went[i]) {
+        differing += 1;
+        if end.is_some_and(|e| i < e + RUN_GAP) {
+            if let Some(run) = runs.last_mut().filter(|_| kept) {
+                run.1 = i + 1;
+            }
+        } else {
+            kept = runs.len() < RUNS;
+            if kept {
+                runs.push((i, i + 1));
+            }
+        }
+        end = Some(i + 1);
+    }
+    (differing, runs)
+}
+
+/// An announcement ([`written`]) that covered the first byte of a run of
+/// differing bytes after the list's submission.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+struct Stated {
+    /// Whether the list's flight had landed (`crate::host::finished_submission`).
+    landed: bool,
+    /// Flips between the submission and the announcement.
+    flips: u64,
+    /// Whether the announcement carried, from the run's start, the bytes
+    /// title memory held at the submission: the bytes the list was sent
+    /// beside are the ones the title stated final then.
+    same: bool,
+}
+
+/// A run of differing bytes of a followed range: its first byte in title
+/// memory, the first [`SAMPLE`] bytes from there at the submission (`n` of
+/// them), and the first announcement that covered it.
+#[cfg(feature = "diagnostics")]
+struct Run {
+    from: usize,
+    now: [u8; SAMPLE],
+    n: u8,
+    stated: Option<Stated>,
+}
+
+/// A differing range of a list's reads, followed from the list's
+/// submission until each of its runs is stated or [`FOLLOW_FLIPS`] flips
+/// have passed.
+#[cfg(feature = "diagnostics")]
+struct Followed {
+    /// The heap's part it lies in.
+    part: &'static str,
+    sent: Sent,
+    /// [`FLIPS`] at the submission.
+    flip: u64,
+    runs: Vec<Run>,
+}
+
+/// The outcome of a settled range, by its first run: stated before the
+/// list's flight landed (the same bytes, other bytes), after it landed and
+/// before the next flip (same, other), by flip [`FOLLOW_FLIPS`] (same,
+/// other), or not by then.
+#[cfg(feature = "diagnostics")]
+const OUTCOMES: usize = 7;
+
+#[cfg(feature = "diagnostics")]
+fn outcome(stated: Option<Stated>) -> usize {
+    match stated {
+        Some(s) if !s.landed => usize::from(!s.same),
+        Some(s) if s.flips == 0 => 2 + usize::from(!s.same),
+        Some(s) => 4 + usize::from(!s.same),
+        None => 6,
+    }
+}
+
+/// The ranges settled since the last report, by the heap's part and
+/// whether the list was submitted after a flip that followed its recording
+/// ([`outcome`]); and the differing ranges not followed ([`FOLLOW_MOST`]).
+#[cfg(feature = "diagnostics")]
+static SETTLED: Mutex<Vec<(ReaderKey, [u64; OUTCOMES])>> = Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+static UNFOLLOWED: AtomicU64 = AtomicU64::new(0);
+
+/// The differing ranges being followed, under the feed's lock: a range is
+/// added at its list's submission ([`compare`]), every announcement queued
+/// marks the runs whose first byte it covers ([`Follow::stated`]), and at
+/// each flip the ranges whose runs are all stated, or whose
+/// [`FOLLOW_FLIPS`] flips have passed, are settled ([`Follow::flipped`]).
+#[cfg(feature = "diagnostics")]
+struct Follow {
+    ranges: Vec<Followed>,
+    /// Each followed run's first byte, its range's place in `ranges` and
+    /// its place in that range's runs; sorted by the first byte when
+    /// `sorted`.
+    index: Vec<(usize, u32, u8)>,
+    sorted: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Follow {
+    const fn new() -> Follow {
+        Follow { ranges: Vec::new(), index: Vec::new(), sorted: true }
+    }
+
+    /// A differing range `[at, at + now.len())` of a list's reads at its
+    /// submission: `runs` its first runs of differing bytes (offsets from
+    /// `at`), `now` title memory over it. False, counted, if [`FOLLOW_MOST`]
+    /// are followed already.
+    fn add(&mut self, at: usize, now: &[u8], part: &'static str, sent: Sent, runs: &[(usize, usize)]) -> bool {
+        if self.ranges.len() >= FOLLOW_MOST {
+            UNFOLLOWED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let place = self.ranges.len() as u32;
+        let index = &mut self.index;
+        let runs = runs
+            .iter()
+            .enumerate()
+            .map(|(k, &(from, _))| {
+                let n = SAMPLE.min(now.len() - from);
+                let mut sample = [0; SAMPLE];
+                sample[..n].copy_from_slice(&now[from..from + n]);
+                index.push((at + from, place, k as u8));
+                Run { from: at + from, now: sample, n: n as u8, stated: None }
+            })
+            .collect();
+        self.sorted = false;
+        self.ranges.push(Followed { part, sent, flip: FLIPS.load(Ordering::Relaxed), runs });
+        true
+    }
+
+    /// An announcement of `[from, to)` was queued, its bytes now in `model`
+    /// (the heap's from `start`): each followed run whose first byte it
+    /// covers and that nothing stated yet is stated by it.
+    fn stated(&mut self, from: usize, to: usize, model: &[u8], start: usize) {
+        if self.index.is_empty() {
+            return;
+        }
+        if !self.sorted {
+            self.index.sort_unstable_by_key(|r| r.0);
+            self.sorted = true;
+        }
+        let Follow { ranges, index, .. } = self;
+        let (flips, finished) = (FLIPS.load(Ordering::Relaxed), crate::host::finished_submission());
+        let first = index.partition_point(|r| r.0 < from);
+        for &(at, place, k) in index[first..].iter().take_while(|r| r.0 < to) {
+            let range = &mut ranges[place as usize];
+            let run = &mut range.runs[usize::from(k)];
+            if run.stated.is_some() {
+                continue;
+            }
+            let n = usize::from(run.n).min(to - at);
+            run.stated = Some(Stated {
+                landed: finished >= range.sent.number,
+                flips: flips.saturating_sub(range.flip),
+                same: model[at - start..at - start + n] == run.now[..n],
+            });
+        }
+    }
+
+    /// Flip `now` ([`FLIPS`]): the ranges whose runs are all stated, or
+    /// whose [`FOLLOW_FLIPS`] flips have passed, are settled and counted.
+    fn flipped(&mut self, now: u64) {
+        let before = self.ranges.len();
+        let mut settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+        self.ranges.retain(|r| {
+            if now < r.flip + FOLLOW_FLIPS && r.runs.iter().any(|run| run.stated.is_none()) {
+                return true;
+            }
+            let key = (r.part, r.flip > r.sent.recorded);
+            let at = match settled.iter().position(|(k, _)| *k == key) {
+                Some(at) => at,
+                None => {
+                    settled.push((key, [0; OUTCOMES]));
+                    settled.len() - 1
+                }
+            };
+            settled[at].1[outcome(r.runs.first().and_then(|run| run.stated))] += 1;
+            false
+        });
+        if self.ranges.len() != before {
+            self.index.clear();
+            for (place, r) in self.ranges.iter().enumerate() {
+                for (k, run) in r.runs.iter().enumerate() {
+                    self.index.push((run.from, place as u32, k as u8));
+                }
+            }
+            self.sorted = false;
+        }
+    }
+}
+
+/// The ranges a list being submitted reads in the fed heap (the first
+/// address and the bytes), outside the card's own: title memory now
+/// against the model, under the feed's lock (every announcement so far is
+/// in the model, and its copy goes ahead of the submission). Each range is
+/// counted by its part ([`READS_BY`]) and remembered for the next flip's
+/// differences ([`CROSS`]); one that differs is followed ([`Follow`]).
+#[cfg(feature = "diagnostics")]
+fn compare(ranges: &[(u64, u64)], sent: Sent) {
+    let add = |at: usize, n: u64| {
+        READS[at].fetch_add(n, Ordering::Relaxed);
+    };
+    let mut feed = feed();
+    let Feed { heap, model, follow, cards_own, regions, read_since, .. } = &mut *feed;
+    let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
+    let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
+    let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded) > 0;
+    let mut now: Vec<u8> = Vec::new();
+    let mut tally: Vec<(ReaderKey, [u64; 4])> = Vec::new();
+    for &(address, len) in ranges {
+        let (from, to) = ((address as usize).max(heap.start), (address.saturating_add(len) as usize).min(heap.end));
+        if from >= to {
+            continue;
+        }
+        let pieces = outside(from, to, cards_own.as_slice());
+        if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
+            add(reads::OWN, 1);
+        }
+        for (a, b) in pieces {
+            now.resize(b - a, 0);
+            if !crate::host::read_into(a as *const u8, &mut now) {
+                add(reads::UNREAD, 1);
+                continue;
+            }
+            add(reads::RANGES, 1);
+            add(reads::BYTES, (b - a) as u64);
+            read_since.push((a, b));
+            if read_since.len() > 4096 && read_since.len().is_power_of_two() {
+                merge(read_since);
+            }
+            let in_transient = (transient.0..transient.1).contains(&a);
+            let part = if in_transient {
+                "the transient pool"
+            } else {
+                regions.iter().find(|r| (r.from..r.to).contains(&a)).map_or("elsewhere in the heap", |r| r.name)
+            };
+            let went = &model[a - heap.start..b - heap.start];
+            let (differing, runs) = if now.as_slice() == went { (0, Vec::new()) } else { runs_of(&now, went) };
+            let counts = [1, (b - a) as u64, u64::from(differing > 0), differing];
+            match tally.iter_mut().find(|(k, _)| *k == (part, late)) {
+                Some((_, n)) => n.iter_mut().zip(counts).for_each(|(n, c)| *n += c),
+                None => tally.push(((part, late), counts)),
+            }
+            if differing == 0 {
+                continue;
+            }
+            add(reads::DIFFER, 1);
+            add(reads::DIFFER_BYTES, differing);
+            add(reads::DIFFER_TRANSIENT, u64::from(in_transient));
+            follow.add(a, &now, part, sent, &runs);
+        }
+    }
+    drop(feed);
+    let mut by = READS_BY.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, counts) in tally {
+        match by.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => n.iter_mut().zip(counts).for_each(|(n, c)| *n += c),
+            None => by.push((key, counts)),
+        }
+    }
+}
+
+/// The parts of a tally in words, the most differing bytes first, the
+/// parts beyond [`reads::PARTS_SAID`] added up: `word` says what one is,
+/// `others` what the rest of them are (their number and their sums).
+#[cfg(feature = "diagnostics")]
+fn said<K, const N: usize>(
+    mut tally: Vec<(K, [u64; N])>,
+    by: usize,
+    word: impl Fn(&K, &[u64; N]) -> String,
+    others: impl Fn(usize, &[u64; N]) -> String,
+) -> String {
+    tally.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(n[by]));
+    let (named, rest) = tally.split_at(tally.len().min(reads::PARTS_SAID));
+    let mut said: Vec<String> = named.iter().map(|(k, n)| word(k, n)).collect();
+    if !rest.is_empty() {
+        let mut sums = [0u64; N];
+        for (_, n) in rest {
+            sums.iter_mut().zip(n).for_each(|(s, n)| *s += n);
+        }
+        said.push(others(rest.len(), &sums));
+    }
+    said.join(", ")
+}
+
 /// The diagnostics report's lines of the check ([`CHECKED`], [`READS`],
-/// [`SETTLED`]), per frame.
+/// [`CROSS`], [`SETTLED`]), per frame; counters and names of the heap's
+/// parts, no address.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
     if !check_on() {
         return;
     }
-    let [flips, bytes, pages, own] = CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let [flips, bytes, pages, own, read] = CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     static REPORT_LINE: AtomicU64 = AtomicU64::new(0);
     if !check_line_due(&REPORT_LINE) {
         return;
     }
     check_line!(
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
-         from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
+         from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges, {read:.0} of \
+         them in ranges a list's binds read since the flip before"
+    );
+    let by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
+    let parts = said(by, 3, |&(part, late), n| {
+        format!(
+            "{part}{}: {} ranges ({:.2} MB) compared, {} differing ({} bytes)",
+            if late { ", lists submitted after a flip since their recording" } else { "" },
+            n[0],
+            n[1] as f64 / 1e6,
+            n[2],
+            n[3]
+        )
+    },
+        |count, n| format!("{count} other parts: {} ranges ({:.2} MB) compared, {} differing ({} bytes)", n[0], n[1] as f64 / 1e6, n[2], n[3]),
+    );
+    check_line!(
+        "the fed graphics heap's reads at lists' submissions per frame: {:.1} lists with binds in the heap, {:.1} ranges \
+         ({:.2} MB) compared with what went up, {:.2} differing ({:.1} bytes), {:.2} of them in the transient pool; not \
+         compared: {:.1} asks wider than {} bytes, {:.2} ranges cut for the card's own memory, {:.2} not readable; since \
+         the last line, by part (ranges, not per frame): [{parts}]",
+        r[reads::LISTS],
+        r[reads::RANGES],
+        r[reads::BYTES] / 1e6,
+        r[reads::DIFFER],
+        r[reads::DIFFER_BYTES],
+        r[reads::DIFFER_TRANSIENT],
+        r[reads::WIDE],
+        reads::WIDEST,
+        r[reads::OWN],
+        r[reads::UNREAD],
+    );
+    let crossed = std::mem::take(&mut *CROSS.lock().unwrap_or_else(|e| e.into_inner()));
+    let crossed = said(
+        crossed,
+        1,
+        |part, n| format!("{part}: {} differing, {} of them read by a list since the flip before", n[0], n[1]),
+        |count, n| format!("{count} other parts: {} differing, {} of them read by a list since the flip before", n[0], n[1]),
+    );
+    check_line!(
+        "the fed graphics heap's bytes differing at flips and read by a list since the flip before, since the last line \
+         (not per frame), by part: [{crossed}]"
+    );
+    let settled = std::mem::take(&mut *SETTLED.lock().unwrap_or_else(|e| e.into_inner()));
+    let settled: Vec<String> = settled
+        .iter()
+        .map(|&((part, late), n)| {
+            format!(
+                "{part}, lists submitted {}: before their flights landed {}/{}, after and before the next flip {}/{}, by \
+                 flip {FOLLOW_FLIPS} {}/{}, not stated {}",
+                if late { "after a flip since their recording" } else { "in the frame they were recorded in" },
+                n[0],
+                n[1],
+                n[2],
+                n[3],
+                n[4],
+                n[5],
+                n[6],
+            )
+        })
+        .collect();
+    check_line!(
+        "the fed graphics heap's differing ranges settled since the last line (ranges, not per frame), by the first \
+         announcement after the submission that covered the first byte of their first run of differing bytes, the \
+         same/other bytes as title memory held there at the submission: [{}]; {} differing ranges not followed",
+        settled.join("; "),
+        UNFOLLOWED.swap(0, Ordering::Relaxed),
     );
 }
 
@@ -1056,4 +1613,76 @@ fn record(device: &ID3D12Device, card: &ID3D12Resource, queued: &[Queued], numbe
     }
     recorders[at].sent_in = number;
     list.cast()
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_join_bytes_less_than_a_gap_apart_and_keep_the_first_ones() {
+        let went = vec![0u8; 400];
+        let mut now = went.clone();
+        for i in [3, 5, 100, 101 + RUN_GAP, 300] {
+            now[i] = 1;
+        }
+        let (differing, runs) = runs_of(&now, &went);
+        assert_eq!(differing, 5);
+        // 3 and 5 are one run; 100 and 101 + RUN_GAP have RUN_GAP bytes between them, which is not under the gap; 300 is alone.
+        assert_eq!(runs, vec![(3, 6), (100, 101), (101 + RUN_GAP, 102 + RUN_GAP), (300, 301)]);
+        // More runs than are kept: the first ones are, the differing bytes are all counted.
+        let went = vec![0u8; 1024];
+        let mut many = went.clone();
+        for run in 0..RUNS + 3 {
+            many[run * 3 * RUN_GAP] = 1;
+        }
+        let (differing, runs) = runs_of(&many, &went);
+        assert_eq!(differing, (RUNS + 3) as u64);
+        assert_eq!(runs.len(), RUNS);
+        assert_eq!(runs[0], (0, 1));
+        assert_eq!(runs_of(&went, &went), (0, Vec::new()));
+    }
+
+    #[test]
+    fn ranges_read_are_merged_where_they_touch() {
+        let mut v = vec![(40, 50), (0, 10), (10, 20), (45, 60), (70, 80)];
+        merge(&mut v);
+        assert_eq!(v, vec![(0, 20), (40, 60), (70, 80)]);
+    }
+
+    #[test]
+    fn outcomes_are_told_by_when_and_with_what_bytes_the_first_run_was_stated() {
+        let stated = |landed, flips, same| Some(Stated { landed, flips, same });
+        assert_eq!(outcome(stated(false, 0, true)), 0);
+        assert_eq!(outcome(stated(false, 0, false)), 1);
+        assert_eq!(outcome(stated(true, 0, true)), 2);
+        assert_eq!(outcome(stated(true, 0, false)), 3);
+        assert_eq!(outcome(stated(true, 2, true)), 4);
+        assert_eq!(outcome(stated(true, 2, false)), 5);
+        assert_eq!(outcome(None), 6);
+    }
+
+    #[test]
+    fn a_differing_range_is_followed_to_the_announcement_that_covers_its_run_and_settled() {
+        let start = 1000;
+        let mut follow = Follow::new();
+        // A submission that no test of the host finishes: the flight has not landed.
+        let sent = Sent { number: u64::MAX, recorded: 0 };
+        let now = [1u8; 64];
+        assert!(follow.add(start + 10, &now, "a test part", sent, &[(0, 4), (40, 41)]));
+        // An announcement that covers the first run's first byte only: stated with bytes other than the list's.
+        let model = [2u8; 128];
+        follow.stated(start + 8, start + 20, &model, start);
+        assert!(follow.ranges[0].runs[0].stated.is_some_and(|s| !s.same && s.flips == 0));
+        assert!(follow.ranges[0].runs[1].stated.is_none());
+        // The second run is not stated: the range is followed on until the flips are over.
+        follow.flipped(1);
+        assert_eq!(follow.ranges.len(), 1);
+        follow.flipped(FOLLOW_FLIPS);
+        assert!(follow.ranges.is_empty());
+        let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, n) = settled.iter().find(|(k, _)| *k == ("a test part", false)).unwrap();
+        // Its first run was stated, the flight had not landed: before it landed, other bytes.
+        assert_eq!(*n, [0, 1, 0, 0, 0, 0, 0]);
+    }
 }
