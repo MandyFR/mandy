@@ -10,8 +10,9 @@
 //!
 //! **Which faults are the handler's.** Only a page that is (1) inside a view of a pool section, by a lock-free
 //! registry of 64 KiB granules ([`Views`], filled by `xmem`'s `show`, emptied after its unmapping), and (2) in the
-//! state `MEM_RESERVE` of a mapped view (`VirtualQuery`). Everything else passes on: another fault, a committed page
-//! whatever protection a guard of the layer gave it (`watch.rs`'s page guards and `LEONIDA_PAGE_ASK`'s look, the
+//! state `MEM_RESERVE` of a mapped view (`VirtualQuery`), or already committed by another thread's touch of the same
+//! page and open to the access (replayed, not counted). Everything else passes on: another fault, a committed page
+//! a guard of the layer closed (`watch.rs`'s page guards and `LEONIDA_PAGE_ASK`'s look, the
 //! watchdog's deliberate fault, `wcdemand`'s heap), a read of a page of a view that is not the pool's. The handler
 //! takes no lock (the table of mappings is held across a change of mapping, and a fault passed on during it is
 //! one nothing serves), writes nothing to the journal (the journal line is said from the mapping, [`said`]),
@@ -144,8 +145,16 @@ pub(crate) fn serve(views: &Views, what: usize, at: usize) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: queries the process's own address space into `info`.
     let known = unsafe { VirtualQuery(page as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
-    // A committed page (guarded by the layer, or protected) is not this handler's: only a reserved page of a view.
-    if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
+    if !known || info.Type != MEM_MAPPED {
+        return false;
+    }
+    // Committed already: another thread's touch of the same page won the race between the fault and this query.
+    // The access is replayed only when the page's protection allows it now; a page a guard of the layer protected
+    // (no access, a guard page, read-only against a write) is not this handler's and passes on.
+    if info.State == MEM_COMMIT {
+        return allows(info.Protect, what);
+    }
+    if info.State != MEM_RESERVE {
         return false;
     }
     // The protection the view was mapped with (the section's: read-write), not one assumed.
@@ -156,6 +165,21 @@ pub(crate) fn serve(views: &Views, what: usize, at: usize) -> bool {
     }
     TOUCHED.fetch_add(1, Relaxed);
     true
+}
+
+/// Whether a committed page of protection `protect` allows an access of kind `what` (0 read, 1 write).
+fn allows(protect: u32, what: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    if protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return false;
+    }
+    let base = protect & 0xFF;
+    let write = matches!(base, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+    let read = write || matches!(base, PAGE_READONLY | PAGE_EXECUTE_READ);
+    if what == 1 { write } else { read }
 }
 
 /// Registers the handler, first in line, once ([module comment](self), order).
@@ -204,7 +228,8 @@ mod tests {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE, SEC_RESERVE,
-        UnmapViewOfFile, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+        UnmapViewOfFile, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_NOACCESS,
+        PAGE_READONLY,
     };
 
     #[test]
@@ -248,8 +273,15 @@ mod tests {
             assert!(serve(&v, 1, base + 0x1234));
             assert!(committed(base + 0x1000) && !committed(base) && !committed(base + 0x2000));
             assert_eq!(touched(), before + 1);
-            // Committed already (a guard, a protection of the layer's): not served again.
-            assert!(!serve(&v, 0, base + 0x1234));
+            // Committed already by another thread's touch: replayed, not counted again.
+            assert!(serve(&v, 0, base + 0x1234) && serve(&v, 1, base + 0x1234));
+            assert_eq!(touched(), before + 1);
+            // Committed and protected by a guard of the layer: not this handler's.
+            let mut old = 0;
+            assert!(VirtualProtect((base + 0x1000) as *const _, 0x1000, PAGE_READONLY, &mut old) != 0);
+            assert!(serve(&v, 0, base + 0x1234) && !serve(&v, 1, base + 0x1234));
+            assert!(VirtualProtect((base + 0x1000) as *const _, 0x1000, PAGE_NOACCESS, &mut old) != 0);
+            assert!(!serve(&v, 0, base + 0x1234) && !serve(&v, 1, base + 0x1234));
             // Outside the registered range: passed.
             assert!(!serve(&v, 1, base + size + GRANULE));
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ });
