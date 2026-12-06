@@ -6143,6 +6143,7 @@ impl State {
                 }
                 Err(_) => false,
             };
+        crate::query::on_host::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drops::count_noted(Kind::Draw, Why::Other);
@@ -7059,6 +7060,7 @@ impl State {
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::query::on_host::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drops::count_noted(Kind::Draw, Why::Other);
@@ -7197,6 +7199,7 @@ impl State {
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::query::on_host::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drops::count_noted(Kind::Draw, Why::Other);

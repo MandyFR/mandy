@@ -2408,6 +2408,9 @@ pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Host occlusion segments for the title's queries
+    /// (`crate::query::on_host`, `LEONIDA_OCCLUSION=1`).
+    queries: crate::query::on_host::Segments,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7586,6 +7589,7 @@ impl Host {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
                 deferred: Mutex::default(),
+                queries: Default::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -10822,6 +10826,8 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        // The occlusion segments end and are resolved (`crate::query`).
+        crate::query::on_host::close(self);
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10969,6 +10975,7 @@ impl HostList {
         self.gate.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        crate::query::on_host::reset(self);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11681,6 +11688,11 @@ impl HostList {
             deferred.kept.push(root.clone().into());
         }
         self.used_pipeline(name);
+    }
+
+    /// Its occlusion segments (`crate::query::on_host`).
+    pub(crate) fn queries(&self) -> &crate::query::on_host::Segments {
+        &self.queries
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
