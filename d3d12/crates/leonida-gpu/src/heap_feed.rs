@@ -285,8 +285,8 @@ const JOINED: usize = 11;
 const QUEUED_BYTES: usize = 12;
 const WHOLE: usize = 13;
 const NOT_NOTED: usize = 14;
-/// Ranges left out for a page not readable when they were taken (unmapped since the note), and waits for the copy
-/// queue to free the upload ring.
+/// 4 KiB pages left out for not being readable when they were taken (unmapped since the note; their readable
+/// neighbours go), and waits for the copy queue to free the upload ring.
 const UNREADABLE: usize = 15;
 const RING_WAITS: usize = 16;
 
@@ -522,8 +522,9 @@ fn fill(f: &Feed) -> windows::core::Result<()> {
         // SAFETY: the upload buffer holds `total` bytes, mapped for the CPU.
         let bytes = unsafe { std::slice::from_raw_parts_mut((data as *mut u8).add(offset), b - a) };
         // Read so that a page unmapped since it was asked fails the read (it then reads as zeros, as any copy's).
-        if !take_title(bytes, a as u64) {
-            STATS[UNREADABLE].fetch_add(1, Relaxed);
+        let skipped = take_readable(bytes, a as u64, |_, _| {});
+        if skipped != 0 {
+            STATS[UNREADABLE].fetch_add(skipped, Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         check::model_wrote(f.start, f.end, a as u64, bytes);
@@ -821,6 +822,54 @@ fn take_title(dst: &mut [u8], at: u64) -> bool {
     crate::host::read_into(at as *const u8, dst)
 }
 
+/// Title memory `[at, at + dst.len())` into `dst`, but the pages that cannot be read: the readable runs, as
+/// offsets `[from, to)` in `dst`, to `each`; returns the 4 KiB pages left out. Whole first; when that fails (a page
+/// unmapped since the note), by the committed runs, and a run that still fails page by page: one missing page does
+/// not leave its readable neighbours stale on the card.
+fn take_readable(dst: &mut [u8], at: u64, mut each: impl FnMut(u64, u64)) -> u64 {
+    let len = dst.len() as u64;
+    if len == 0 {
+        return 0;
+    }
+    if take_title(dst, at) {
+        each(0, len);
+        return 0;
+    }
+    let pages = |from: u64, to: u64| (to.div_ceil(4096) - from / 4096).max(1);
+    let all = pages(at, at + len);
+    let mut read = 0u64;
+    let mut run: Option<(u64, u64)> = None;
+    let done = |run: &mut Option<(u64, u64)>, each: &mut dyn FnMut(u64, u64)| {
+        if let Some((a, b)) = run.take() {
+            each(a, b);
+        }
+    };
+    for (a, b) in committed_runs(at as usize, (at + len) as usize) {
+        let (a, b) = (a as u64, b as u64);
+        // Page by page (a run checked only now may change meanwhile): each piece that reads is kept.
+        let mut p = a;
+        while p < b {
+            let q = ((p / 4096 + 1) * 4096).min(b);
+            let (from, to) = (p - at, q - at);
+            if take_title(&mut dst[from as usize..to as usize], p) {
+                read += 1;
+                match &mut run {
+                    Some((_, e)) if *e == from => *e = to,
+                    _ => {
+                        done(&mut run, &mut each);
+                        run = Some((from, to));
+                    }
+                }
+            } else {
+                done(&mut run, &mut each);
+            }
+            p = q;
+        }
+        done(&mut run, &mut each);
+    }
+    all.saturating_sub(read)
+}
+
 /// [`queue_copy`] of at most [`CHUNK`] bytes.
 fn queue_chunk(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
     let to = at - f.start;
@@ -846,50 +895,56 @@ fn queue_chunk(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
     if let Some(offset) = offset {
         // SAFETY: the ring's bytes `[offset, offset + len)`, mapped for the CPU, which no copy in flight reads.
         let ring = unsafe { std::slice::from_raw_parts_mut((f.mapped as *mut u8).add(offset as usize), len as usize) };
-        if !take_title(ring, at) {
-            STATS[UNREADABLE].fetch_add(1, Relaxed);
-            return;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let skipped = take_readable(ring, at, |a, b| runs.push((a, b)));
+        if skipped != 0 {
+            STATS[UNREADABLE].fetch_add(skipped, Relaxed);
         }
-        #[cfg(feature = "diagnostics")]
-        check::model_wrote(f.start, f.end, at, ring);
-        inner.queued_bytes += len;
-        STATS[QUEUED_BYTES].fetch_add(len, Relaxed);
-        if let Some(Queued { source: Source::Ring(last), at: last_to, len: last_len }) = inner.queued.last_mut()
-            && *last + *last_len == offset
-            && *last_to + *last_len == to
-        {
-            *last_len += len;
-            return;
+        for (a, b) in runs {
+            #[cfg(feature = "diagnostics")]
+            check::model_wrote(f.start, f.end, at + a, &ring[a as usize..b as usize]);
+            let (offset, to, len) = (offset + a, to + a, b - a);
+            inner.queued_bytes += len;
+            STATS[QUEUED_BYTES].fetch_add(len, Relaxed);
+            if let Some(Queued { source: Source::Ring(last), at: last_to, len: last_len }) = inner.queued.last_mut()
+                && *last + *last_len == offset
+                && *last_to + *last_len == to
+            {
+                *last_len += len;
+                continue;
+            }
+            inner.queued.push(Queued { source: Source::Ring(offset), at: to, len });
         }
-        inner.queued.push(Queued { source: Source::Ring(offset), at: to, len });
         return;
     }
     // The ring could not be freed (the fence could not be waited for): upload memory of its own.
     STATS[OWN].fetch_add(1, Relaxed);
     let own = committed(&f.device, D3D12_HEAP_TYPE_UPLOAD, len, D3D12_RESOURCE_STATE_GENERIC_READ).and_then(|own| {
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: a live upload buffer of `len` bytes, read into whole then unmapped.
-        let read = unsafe {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        // SAFETY: a live upload buffer of `len` bytes, read into then unmapped.
+        unsafe {
             own.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data))?;
             let bytes = std::slice::from_raw_parts_mut(data as *mut u8, len as usize);
-            let read = take_title(bytes, at);
+            let skipped = take_readable(bytes, at, |a, b| runs.push((a, b)));
+            if skipped != 0 {
+                STATS[UNREADABLE].fetch_add(skipped, Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
-            if read {
-                check::model_wrote(f.start, f.end, at, bytes);
+            for &(a, b) in &runs {
+                check::model_wrote(f.start, f.end, at + a, &bytes[a as usize..b as usize]);
             }
             own.Unmap(0, None);
-            read
-        };
-        Ok(read.then_some(own))
+        }
+        Ok((own, runs))
     });
     match own {
-        Ok(Some(own)) => {
-            inner.queued_bytes += len;
-            STATS[QUEUED_BYTES].fetch_add(len, Relaxed);
-            inner.queued.push(Queued { source: Source::Own(own, 0), at: to, len });
-        }
-        Ok(None) => {
-            STATS[UNREADABLE].fetch_add(1, Relaxed);
+        Ok((own, runs)) => {
+            for (a, b) in runs {
+                inner.queued_bytes += b - a;
+                STATS[QUEUED_BYTES].fetch_add(b - a, Relaxed);
+                inner.queued.push(Queued { source: Source::Own(own.clone(), a), at: to + a, len: b - a });
+            }
         }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -1268,7 +1323,7 @@ pub(crate) fn line(frames: f64) {
         );
     }
     tracing::info!(
-        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.2} ranges left out unreadable (unmapped since noted), {:.2} waits for the upload \
+        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.2} pages left out unreadable (unmapped since noted), {:.2} waits for the upload \
          ring; {:.1} sends of {:.0} copies, {:.2} ms sending (submitting thread, its drain included);          {:.1} steps of ours writing where nothing says (not fed); {flips} flips{check}",
         ranges.iter().sum::<u64>() as f64 / f,
         bytes.iter().sum::<u64>() as f64 / 1e6 / f,
@@ -1380,6 +1435,36 @@ mod tests {
         assert!(!take_title(&mut out, base as u64 + 0x1_0000));
         // Across the end of the committed page.
         assert!(!take_title(&mut out, base as u64 + 0x1000 - 0x80));
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A piece with a page unmapped in its middle: both neighbours are taken, only that page is left out.
+    #[test]
+    fn a_missing_page_leaves_its_neighbours_taken() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: a reservation of our own, three pages committed, the middle one decommitted; released at the end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x1_0000, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: as above.
+        unsafe {
+            assert!(!VirtualAlloc(base as *const _, 0x3000, MEM_COMMIT, PAGE_READWRITE).is_null());
+            std::ptr::write_bytes(base as *mut u8, 0x11, 0x1000);
+            std::ptr::write_bytes((base + 0x2000) as *mut u8, 0x33, 0x1000);
+            assert_ne!(VirtualFree((base + 0x1000) as *mut _, 0x1000, MEM_DECOMMIT), 0);
+        }
+        // From the middle of the first page to the middle of the third.
+        let mut out = vec![0u8; 0x2000];
+        let mut runs = Vec::new();
+        let skipped = take_readable(&mut out, base as u64 + 0x800, |a, b| runs.push((a, b)));
+        assert_eq!(skipped, 1);
+        assert_eq!(runs, [(0, 0x800), (0x1800, 0x2000)]);
+        assert!(out[..0x800].iter().all(|&b| b == 0x11));
+        assert!(out[0x1800..].iter().all(|&b| b == 0x33));
+        // Whole, all of it in one run.
+        let mut runs = Vec::new();
+        assert_eq!(take_readable(&mut out[..0x400], base as u64, |a, b| runs.push((a, b))), 0);
+        assert_eq!(runs, [(0, 0x400)]);
         // SAFETY: our reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
