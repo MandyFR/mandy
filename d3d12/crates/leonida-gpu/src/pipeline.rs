@@ -1221,8 +1221,10 @@ fn hand_out(
     make::early(&host);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
+    // Kept only where the builder can run: with it off nothing reads the
+    // list, and each entry held its host pipeline past the title's release.
     #[cfg(windows)]
-    if builder {
+    if builder && builder_allowed() {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
