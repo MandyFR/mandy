@@ -1555,6 +1555,8 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    // A buffer object of the class as the destination leaves it before the copy is recorded (`crate::bufobj`).
+    crate::bufobj::destination(to as usize, len);
     if list.place_copy(to as usize, from as usize, len) {
         with_state_untimed(this, |_, state| state.copied());
     } else {

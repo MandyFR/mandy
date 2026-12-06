@@ -20,3 +20,33 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not
   called).
 - The diagnostics hook on the ray-tracing hit record is not ported.
+
+## Buffer objects (`leonida-gpu` `regions`, `bufobj`, `wcheap`, `objfeed`)
+
+Buffers of the write-combined and coherent heaps that the CPU writes and the GPU only reads are objects of a class
+kept from the title's creations, locks and releases. The entries `wcheap::{creating, created, create_ended,
+created_borrowed, locked, unlocking, released, buffer_releasing, ring_filling, object_rings_making,
+borrowed_releases_seen}` are the ones the loader's detours of those functions call (not placed yet: until they are,
+the class stays empty with the switch on and nothing changes). Where ours differs from the model followed:
+
+- The model's copy for an object is a host copy made inside its `shadow`, whose upload memory and per-object lookup
+  go through that module. Ours is `objfeed`: a card buffer of the object's own over a default heap, made at the
+  first placement (`port::place_for`), whole bytes queued at the first use and at each close of a write lock, and
+  recorded in one list that goes first among a submission's lists, ahead of the fed heap's list. `shadow` got three
+  small calls only: `meets_registered`, the class's leave at `gpu_writes`, and the copies' destination in
+  `list::buffer_copy`.
+- The object is made at the return of the title's creation only. The model also registers it inside the creation
+  when the API makes a resource for it; ours does not, so an object is not known to the layer before the creation
+  returns (a buffer used inside its own creation is not placed).
+- No note of lists that use an object while a write lock on it is open, and no upload of its bytes at that list's
+  submission. A list recorded inside an open lock reads the bytes of the last close.
+- Buffers the GPU owns (a GPU-write bind), the readback objects, the final ranges of the heap (`finals` class), the
+  alias pool's ownership and the committed-heap table are not ported: such buffers stay mirrored as before and keep
+  their page watching. `regions` keeps only the two classes the objects lie in.
+- No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame line (`bufobj::line`)
+  counts creations, uploads and leaves.
+- The per-thread state is plain `Cell`s (no destructor), which is why the creation's object is not kept in a
+  `RefCell<Option<Arc>>`; it is not needed without the registration inside the creation.
+- A class leave lets the copies placed over the object go (`shadow::in_place_let_go`); what shaders of a list that
+  declared writes then write stays in the card side that list holds, and does not come back (the class's rule says
+  none does).

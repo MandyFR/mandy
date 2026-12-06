@@ -83,24 +83,6 @@ pub enum Event {
     Layer,
 }
 
-#[cfg(feature = "diagnostics")]
-impl Event {
-    /// The announcement in words, for the check's lines.
-    fn words(self) -> &'static str {
-        match self {
-            Event::WriteBack => "a cache write-back",
-            Event::Flip => "the frame heaps' flip",
-            Event::TransientRelease => "a transient release",
-            Event::TransientKick => "a transient kick",
-            Event::TransientRetired => "a retired transient page at an enqueue",
-            Event::Material => "the material constants",
-            Event::RecordPool => "the record pool",
-            Event::InstanceLists => "a view's instance lists",
-            Event::Layer => "a write of ours",
-        }
-    }
-}
-
 /// How many [`Event`]s there are.
 const EVENTS: usize = 9;
 
@@ -555,7 +537,7 @@ pub fn regions(named: &[Region]) {
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
 /// calls): with the check, title memory is compared with what went up, the
-/// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
+/// flip is counted, and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
     #[cfg(feature = "diagnostics")]
@@ -650,14 +632,6 @@ fn check() {
         );
     }
 }
-
-/// The frame heaps' flips since the check began ([`flipped`]): the clock
-/// the check measures lists and announcements by. The title records the
-/// lists of frame k between the flip that begins k and the next one, and
-/// states frame k's frame-heap bytes final at its write-back job (after
-/// the first flip) and at the next flip's ranges.
-#[cfg(feature = "diagnostics")]
-static FLIPS: AtomicU64 = AtomicU64::new(0);
 
 /// The diagnostics report's lines of the check ([`CHECKED`], [`READS`],
 /// [`SETTLED`]), per frame.

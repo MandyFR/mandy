@@ -444,6 +444,8 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // The write-combined heap and the GPU coherent reservations, for the buffer objects (`LEONIDA_EVENT_MEMORY`).
+    leonida_gpu::title_memory_reserved(at as usize, size, kind, flags, protect);
     if at.is_null() && fallback_error_on() {
         // The host's error, kept (the logging above asked the host for more and can change it),
         // and for a refused commit of 2 MiB pages the one that makes the title retry.
