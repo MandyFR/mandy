@@ -82,6 +82,7 @@ fn main() {
                     Line::Bar(0.85, colour::WARN),
                     row("Game RAM", "21.4 GB", colour::TEXT),
                     row("Free RAM", "4.3 / 31 GB", colour::TEXT),
+                    row("RAM + page file left", "16.2 GB", colour::TEXT),
                 ],
             },
             Section {

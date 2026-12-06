@@ -365,10 +365,8 @@ fn styled(
     memory.push(row("Game RAM", format!("{:.1} GB", gb(working)), t));
     if let Some([total, free, commit]) = facts::memory() {
         memory.push(row("Free RAM", format!("{:.1} / {:.0} GB", gb(free), gb(total)), t));
-        // Only when it matters: under 2 GB of RAM and page file left, the game may be closed by Windows.
-        if gb(commit) < 2.0 {
-            memory.push(row("Memory almost full", trf("{n} GB left", &[("n", &format!("{:.1}", gb(commit)))]), colour::WARN));
-        }
+        // Last line: what Windows can still promise (RAM and page file); under 2 GB the game may be closed by it.
+        memory.push(row("RAM + page file left", format!("{:.1} GB", gb(commit)), if gb(commit) < 2.0 { colour::WARN } else { t }));
     }
 
     // CPU and shaders.
