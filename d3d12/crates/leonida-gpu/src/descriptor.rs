@@ -2230,7 +2230,6 @@ fn record(handle: u64, view: View) {
 /// does it, as `crate::slotfree` gives a freed slot back to the title's pool. Ours has one way of making a slot
 /// ([`mirror`]); the model's "by a drain" differs only in what it counts.
 #[cfg(windows)]
-#[allow(dead_code)] // the texture block's, not wired yet
 pub(crate) fn mirror_now(handle: u64) {
     mirror(handle);
 }
@@ -2260,19 +2259,48 @@ pub(crate) fn view_slot_returning(handle: u64) {
 }
 
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at the title slot `handle`, as a texture
-/// event's: the host slot is made at the next drain after the texture's copies (`mirror_now`), not here. (The
-/// model also notes the record as the slot's own for its judgement of copied records, `crate::texevents`
-/// `slot_writing`; ours judges by the record alone.)
-#[allow(dead_code)] // the texture block's, not wired yet
+/// event's ([`event_record`]).
 pub(crate) fn write_mip_view(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    event_record(handle, view);
+}
+
+/// The record of a texture event's `view` (a placed texture of `crate::texevents`, [`create_placed_srv`], or a view of a
+/// mip handle, [`write_mip_view`]) written at the title slot `handle`, its slot made at the next drain after the texture's
+/// copies (`mirror_now`).
+///
+/// The record is the slot's own (`crate::texevents::slot_writing`): a making judges a record of the registry by whether it
+/// is the slot's own or copied into it (`crate::texevents::hold`), so the record it reads and the slot's own record it
+/// compares with must be of one time. Every making holds the slot's lock from its read of the record to the end of its
+/// judgement ([`host::HostHeap::mirror`]); the record and its note are written under that lock
+/// ([`apart_from_makings`]).
+///
+/// Differs from the model: its record kind for a mip handle's view is a table entry here (`words_for`: the handle's
+/// address does not fit a placed view's record).
+fn event_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    apart_from_makings(handle, || {
+        crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        #[cfg(windows)]
+        crate::tablewrites::written(handle, 12);
+    });
+    crate::texevents::slot_written(handle);
+}
+
+/// Runs `f`, a write at `handle`, while no making of the slot's host slot runs: under its host heap's lock over the slot
+/// ([`host::HostHeap::apart`]), or at once where there is no host heap yet. `f` may take the texture registry's lock
+/// (after the slot's, as every making does).
+fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
+    let mut f = Some(f);
     #[cfg(windows)]
-    crate::tablewrites::written(handle, 12);
+    if let Some(r) = with_view_slot(handle, |host, index| host.apart(index, f.take().expect("once"))) {
+        return r;
+    }
+    (f.take().expect("not run yet"))()
 }
 
 /// The layer is about to write the record at `handle`: told to the table writes when the guard goes.
@@ -2504,6 +2532,26 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = if placed_normal() { normal_placed(false, resource, desc) } else { (resource, desc) };
+        if crate::event_memory::on() {
+            // A mip handle where the address was: the view of the handle's texture (`crate::mips`).
+            if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+                crate::mips::view_of(&resource, &desc, handle, true);
+                return;
+            }
+            let view = View::Placed(false, resource, desc);
+            // A texture of `crate::texevents`: its levels go up now, and the slot is made after their copy, at the next
+            // submission.
+            if crate::texevents::takes(&view) {
+                crate::texevents::placed(&view);
+                if handle != 0 {
+                    event_record(handle, view);
+                }
+                return;
+            }
+            crate::texevents::left(&view);
+            record(handle, view);
+            return;
+        }
         record(handle, View::Placed(false, resource, desc));
     }
 }

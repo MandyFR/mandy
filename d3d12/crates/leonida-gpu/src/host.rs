@@ -12168,6 +12168,12 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        // A piece's address is not memory: its system copy is read (`crate::pieces`, `LEONIDA_EVENT_MEMORY`).
+        let src = if crate::event_memory::on() {
+            crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8
+        } else {
+            src
+        };
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, None));
@@ -15100,6 +15106,20 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    // A title copy to or from a piece's address (`crate::pieces`) is made on the card; here it is refused
+    // (`LEONIDA_EVENT_MEMORY`).
+    if title_dst
+        && crate::event_memory::on()
+        && (crate::pieces::holds(dst as u64, len as u64) || crate::pieces::holds(src as u64, len as u64))
+    {
+        crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
+        return;
+    }
+    // Into a live piece's system copy: the piece does not see it (counted).
+    #[cfg(feature = "diagnostics")]
+    if title_dst && crate::event_memory::on() {
+        crate::pieces::ours(dst as usize, len, crate::pieces::Ours::TitleCopy);
+    }
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {

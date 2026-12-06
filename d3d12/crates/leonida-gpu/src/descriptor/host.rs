@@ -506,6 +506,11 @@ pub(crate) fn show_new_later() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_SHOW_NEW_LATER").is_none_or(|v| v != "0"))
 }
 
+/// What `made` keeps for a slot that shows a view made from its record although that record names another texture now
+/// (kept on it by a hold, `crate::texevents::hold`): any making of the record makes the slot, and a record of no view
+/// makes it null. Never the key of a record (a generation is below 2^30).
+const REMADE_AWAY: u64 = u64::MAX;
+
 /// Slots [`show_new_later`] holds back now: heap, slot, record.
 static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
     std::sync::LazyLock::new(Default::default);
@@ -3843,6 +3848,12 @@ impl HostHeap {
         }
     }
 
+    /// Runs `f`, a write of the record of slot `index`, while no making of the slot runs (the slot's lock).
+    pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
+        let _held = self.made.lock(index);
+        f()
+    }
+
     /// Makes the host slot behind `handle` null if it shows `texture`, a texture whose memory the title released, at the
     /// end of its linger, and the linger is still over (`crate::texevents::linger_over`). True if it did.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
@@ -3863,7 +3874,9 @@ impl HostHeap {
         {
             let _held = self.made.lock(index);
             self.quick_is(index, 0);
-            self.made.set(index, 0);
+            // (A slot that shows something is made from its record whatever it names now.)
+            let shown = self.made.get(index).unwrap_or(0);
+            self.made.set(index, if crate::event_memory::on() && shown != 0 { REMADE_AWAY } else { 0 });
         }
         let _ = self.mirror(index, handle, false);
     }
@@ -5004,6 +5017,14 @@ impl HostHeap {
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let event = crate::event_memory::on();
+        // A slot the title freed while it showed a texture of `crate::texevents`' registry keeps showing it until the
+        // title's pool has it back, for the lists that may pick it by an index from before the free
+        // (`crate::texevents::freed_held`; made null then by `crate::slotfree`). Asked only of a making that would
+        // change the slot.
+        if event && shown != if view.is_some() { key } else { 0 } && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+            return view;
+        }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -5013,13 +5034,52 @@ impl HostHeap {
                 self.make_null(index);
                 self.note_tlas_slot(index, None);
                 let _ = self.note_buffer(index, None, false);
+                if event {
+                    crate::texevents::not_shown(handle);
+                }
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);
+            } else if event {
+                // (A slot made null meanwhile whose record names no view now: a hold of it is over; the title's write
+                // ends it, not a bind.)
+                crate::texevents::not_held(handle);
             }
             return None;
         };
+        if event && !for_draw && shown == key {
+            // The title wrote back the view the slot shows: a hold of the slot for another record is over.
+            crate::texevents::record_as_made(handle);
+        }
         if shown != key {
+            // A record of `crate::texevents` whose texture's copy may not have run before a list that reads this slot:
+            // the slot keeps showing the same texture at its old levels until it has (`crate::texevents::hold`; made
+            // then by the drain). `judged`: what the registry had for the record when that was decided; the slot is
+            // made of it, under which `hold` noted the slot in the same step.
+            let mut making = None;
+            let mut judged = None;
+            if event {
+                if crate::texevents::takes(&view) {
+                    match crate::texevents::hold(handle, key, &view, for_draw) {
+                        crate::texevents::Hold::Keep => {
+                            // Kept: the slot shows what it was made of from this record, which names another texture
+                            // now; the making that ends the hold makes it.
+                            if shown == REMADE_AWAY || (shown != 0 && shown == key) {
+                                self.made.set(index, REMADE_AWAY);
+                            }
+                            return Some(view);
+                        }
+                        crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
+                    }
+                } else if view.is_buffer() && shown == 0 {
+                    // A record that is not the registry's (a buffer view, a structure view, another texture's): the slot
+                    // shows no texture of the registry from here on, and a hold of it is over. (A buffer view in a slot
+                    // made from nothing showed no texture: the registry is not asked.)
+                    crate::texevents::not_held(handle);
+                } else {
+                    crate::texevents::not_shown(handle);
+                }
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -5043,6 +5103,7 @@ impl HostHeap {
             // time it got sharper.
             if later
                 && keep_views()
+                && shown != REMADE_AWAY
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
             {
                 let kin = kin(&old, &view);
@@ -5083,7 +5144,7 @@ impl HostHeap {
                     self.unmake_stale(index, stale);
                     return Some(view);
                 }
-                let old = view_at(shown as u32, (shown >> 32) as u32);
+                let old = (shown != REMADE_AWAY).then(|| view_at(shown as u32, (shown >> 32) as u32)).flatten();
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
                     kin => kin.kept(keep_shown()),
@@ -5114,6 +5175,23 @@ impl HostHeap {
             self.made.set(index, if later { 0 } else { key });
             let (kept, cast_serial) = if later {
                 (None, None)
+            } else if let Some(found) = judged {
+                // A placed texture of the registry (every such record was judged above): the texture
+                // `crate::texevents::hold` found for it, under which it noted the slot in the same step, so a mip
+                // handle's exchange or a release after the judgement finds the slot and acts on it once this making
+                // lets the lock go.
+                let made = make_event_found(self.at(index), found.take());
+                match (&made, making) {
+                    // No entry for it yet: the slot reads null and is not counted made, so the record's event, which
+                    // writes the same words, makes it. (Or the texture could not be shown.)
+                    (None, _) => {
+                        self.made.set(index, 0);
+                        crate::texevents::unshown(handle);
+                    }
+                    (Some(_), Some(m)) => crate::texevents::slot_made(m),
+                    (Some(_), None) => {}
+                }
+                (made.map(|(kept, _)| kept), None)
             } else {
                 make_twinned_info(&view, self.at(index), self.twin(index))
             };
@@ -6771,6 +6849,10 @@ fn make_twinned_info(
             (Some(None), None)
         }
         View::Placed(unordered, resource, desc) => {
+            // A texture of `crate::texevents` (`LEONIDA_EVENT_MEMORY`): its entry's host texture.
+            if crate::event_memory::on() && crate::texevents::takes(view) {
+                return (make_event(view, at).map(|(kept, _)| kept), None);
+            }
             if let Some(view) = placed_texture(view) {
                 return make_twinned_info(&view, at, twin);
             }
@@ -6817,6 +6899,33 @@ fn make_twinned_info(
             (made, None)
         }
     }
+}
+
+/// The host view of a placed texture of `crate::texevents`: of its entry's texture, with the view's levels moved to those
+/// it holds; with the entry's texture. `None` (a null view): no entry of the view's description at its address, or a view
+/// the host refuses.
+fn make_event(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
+    make_event_found(at, crate::texevents::lookup(view))
+}
+
+/// [`make_event`] of what the registry had for the view when it was read (`crate::texevents` `lookup`; a title slot's
+/// making: what `crate::texevents::hold` judged).
+fn make_event_found(
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
+    let host = host()?;
+    let (hosted, words) = found.ok()?;
+    // (Made here if neither the texture thread nor a drain needed it yet; none: the host had no memory for it.)
+    let texture = hosted.texture(crate::texevents::Maker::Slot)?;
+    let mut desc = srv_desc(&words);
+    if !fits(texture, false, Some(&mut desc.Format), false) || !in_texture(texture, &mut desc, 4, false) {
+        return None;
+    }
+    // SAFETY: a live texture and a slot of our heap.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
+    Some((Some(texture.clone()), hosted))
 }
 
 /// Names, once each, the shader views the title makes of volumes (3D
@@ -7344,7 +7453,9 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let View::Placed(false, resource, desc) = view else {
         return None;
     };
-    if resource[0] == BUFFER {
+    // The registry's views lie where no texture the host writes does (`crate::texevents::takes`): none of them is
+    // a view of a texture made for placed memory (`LEONIDA_EVENT_MEMORY`).
+    if resource[0] == BUFFER || (crate::event_memory::on() && crate::texevents::takes(view)) {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;

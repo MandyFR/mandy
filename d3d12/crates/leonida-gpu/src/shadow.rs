@@ -5496,6 +5496,12 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        // A buffer of pieces (`crate::pieces`): the layer's own card buffer, with nothing of title memory to bring up
+        // to date; only held.
+        if self.pieces {
+            list.keep_once(&self.buffer);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
@@ -5562,12 +5568,6 @@ impl Shadow {
         shadow
     }
 
-    /// Whether this is a buffer of pieces (`crate::pieces`).
-    #[allow(dead_code)] // read by the compare and the landing when the pieces are made (`LEONIDA_EVENT_MEMORY`)
-    pub(crate) fn pieces_buffer(&self) -> bool {
-        self.pieces
-    }
-
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
     fn inside(&self, address: usize, len: usize) -> (usize, usize) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -5587,6 +5587,13 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // Shaders writing a buffer object of the class is a fault of the class's rule: it leaves (`crate::event_bufobj`).
         crate::event_bufobj::shader_writes(address as usize, len as usize);
+        // Shaders write a buffer of pieces (`crate::pieces`): what they write stays in the card's buffer, which the
+        // list holds; nothing goes back (the system copy is the title's, not the card's).
+        if self.pieces {
+            crate::pieces::gpu_written(address, len);
+            list.keep_once(&self.buffer);
+            return;
+        }
         // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
         crate::finals::written(address as usize, len as usize);
         // `LEONIDA_NONCOHERENT_NO_BACK` just turned off (`LEONIDA_AB`): the copies that left bytes on the card
@@ -7959,6 +7966,18 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    if crate::event_memory::on() {
+        // A piece's address (`crate::pieces`): its buffer's host copy object.
+        if crate::pieces::holds(address, len) {
+            return crate::pieces::answer(address);
+        }
+        // An address of the streaming allocator's arena reaching the card with no piece: answered as any title memory,
+        // and counted with its asker.
+        #[cfg(feature = "diagnostics")]
+        if crate::pager::in_arena(address as usize, 1) {
+            crate::pieces::arena_asked(address, std::panic::Location::caller());
+        }
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);

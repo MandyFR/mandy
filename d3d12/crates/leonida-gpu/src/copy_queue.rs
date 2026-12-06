@@ -544,7 +544,6 @@ pub(crate) fn tiles_sent(device: &ID3D12Device, host_queue: &ID3D12CommandQueue)
 /// The copy queue runs nothing sent to it from here on before the host's queue has mapped every chunk of the pieces'
 /// buffers whose mapping was sent so far: a wait on the copy queue for the mappings' fence, unless it waits for that
 /// much already or the fence has reached it. Under the submission lock, as the sends are.
-#[allow(dead_code)] // called by the pieces' copies, a later step
 pub(crate) fn behind_tiles(device: &ID3D12Device) {
     let (Some(t), Some(Some(q))) = (tiles(device), QUEUE.get()) else { return };
     let value = t.sent.load(Ordering::Relaxed);
@@ -560,6 +559,7 @@ pub(crate) fn behind_tiles(device: &ID3D12Device) {
     if let Err(e) = unsafe { q.queue.Wait(&t.fence, value) } {
         crate::host::fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
     }
+    crate::pieces::copies_waited();
 }
 
 
