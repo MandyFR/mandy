@@ -81,11 +81,11 @@ impl Copied {
 }
 
 /// The start-up warning when renderer port 5 is on (`port_on`) but the host view heaps have no raw twins
-/// (`twins`): every table's constant buffer is then copied as before, and `LEONIDA_TABLES_IN_PLACE` does
+/// (`twins`): every table's constant buffer is then copied as before, and [`tables_in_place`] does
 /// nothing. `None` otherwise.
 pub(crate) fn twinless_warning(port_on: bool, twins: bool) -> Option<&'static str> {
     (port_on && !twins).then_some(
-        "renderer port 5 (LEONIDA_PORT_CBV=1) without raw twins: the host takes no view heap of 2^22 views, so no          constant buffer is read in place and LEONIDA_TABLES_IN_PLACE leaves every table fresh",
+        "renderer port 5 (LEONIDA_PORT_CBV=1) without raw twins: the host takes no view heap of 2^22 views, so no          constant buffer is read in place and tables in place (E1) leave every table fresh",
     )
 }
 
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn port_five_without_raw_twins_says_so_at_start() {
         // The RTX 3090 case: port 5 on, no heap of 2^22 views, so no raw twins.
-        assert!(twinless_warning(true, false).is_some_and(|w| w.contains("LEONIDA_TABLES_IN_PLACE")));
+        assert!(twinless_warning(true, false).is_some_and(|w| w.contains("tables in place")));
         assert_eq!(twinless_warning(true, true), None);
         assert_eq!(twinless_warning(false, false), None);
     }
