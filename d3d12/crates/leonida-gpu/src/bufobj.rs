@@ -223,7 +223,7 @@ fn apply(what: Do) {
             ALIASED.fetch_add(1, Relaxed);
         }
         Do::Make(a, b) => {
-            crate::finals::make(a, b, a);
+            crate::finals::make_chunk(a, b, (b - a, a % crate::watch::PAGE));
             MADE[0].fetch_add(1, Relaxed);
             MADE[1].fetch_add((b - a) as u64, Relaxed);
         }
