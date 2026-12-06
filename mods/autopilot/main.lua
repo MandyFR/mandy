@@ -16,6 +16,7 @@
 -- spawned there with the player at its wheel, and the autopilot drives laps of the circuit, the same run every
 -- time; the frame rate of each lap goes to benchmark-report.txt.
 
+-- Natives by their hashes: modpapi/scripthook-vi NativeDB (CC BY 4.0), build 1.0.2.1.
 local PLAYER_PED_ID                    = 0x6471F11FF69D8A77
 local GET_VEHICLE_PED_IS_USING         = 0xE5D157829F6B52FE  -- ped (2 slots), flag -> vehicle (2 slots)
 local IS_WAYPOINT_ACTIVE               = 0x3954A11BDFD4E440
@@ -124,9 +125,9 @@ local circuit = { points = {} }
 for _, line in ipairs(lines_of("circuit.txt")) do
   local what, x, y, z, heading = line:match("^%s*(%a+)%s+(-?[%d.]+)%s+(-?[%d.]+)%s+(-?[%d.]+)%s*(-?[%d.]*)")
   x, y, z = tonumber(x), tonumber(y), tonumber(z)
-  if what == "start" and x then
+  if what == "start" and x and y and z then
     circuit.start = { x, y, z, tonumber(heading), clear = 15 }
-  elseif what == "point" and x then
+  elseif what == "point" and x and y and z then
     circuit.points[#circuit.points + 1] = { x, y, z }
   end
 end
@@ -135,7 +136,7 @@ end
 -- in place of the circuit's own.
 do
   local x, y, z, heading = (leonida.read_file("start.txt") or ""):match("(-?[%d.]+)%s+(-?[%d.]+)%s+(-?[%d.]+)%s+(-?[%d.]+)")
-  if tonumber(x) and tonumber(heading) then
+  if tonumber(x) and tonumber(y) and tonumber(z) and tonumber(heading) then
     circuit.start = { tonumber(x), tonumber(y), tonumber(z), tonumber(heading), clear = 15 }
   end
 end
@@ -161,14 +162,15 @@ local function tell(text, seconds)
   say(text)
 end
 
+-- What each batch asked for was for, by its ticket.
 local function natives(what, list)
-  local ok, why = leonida.natives(list)
-  if ok then
-    asked[#asked + 1] = what
+  local ticket, why = leonida.natives(list)
+  if ticket then
+    asked[ticket] = what
   elseif not note then
     tell("Not available: " .. tostring(why), 8)
   end
-  return ok
+  return ticket
 end
 
 local function f(x) return leonida.f32_bits(x) end
@@ -315,7 +317,9 @@ local function road_found(batch)
       end
     end
   end
-  if road then
+  if road and not me then
+    tell("No player reference yet: spawning where you stand", 6)
+  elseif road then
     spawn.road = road
     local v0, v1 = leonida.vector_slots(road[1], road[2], road[3] + 1)
     natives("move", { { SET_ENTITY_COORDS_NO_OFFSET, me[1], me[2], v0, v1, 0, 0, 0, 0 } })
@@ -503,7 +507,8 @@ end
 -- What the title answered to the looks, oldest first.
 local function answers()
   for _, batch in ipairs(leonida.native_results()) do
-    local what = table.remove(asked, 1)
+    local what = asked[batch.id]
+    asked[batch.id] = nil
     if what == "look" then
       local ped, active, place, using = batch[1], batch[2], batch[3], batch[4]
       me = ped and ped[1] ~= 0 and { ped[1], ped[2] } or nil

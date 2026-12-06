@@ -82,9 +82,18 @@ pub struct Shared {
     /// The keys each mod holds for the title.
     pub held: Vec<Vec<u8>>,
     pub held_dirty: bool,
+    /// The mod that pushes the right stick (`leonida.look`), while it does.
+    pub looking: Option<usize>,
     pub frame: u64,
     pub started: Instant,
     pub guard: Guard,
+}
+
+/// Lets go of the right stick a script pushed.
+fn let_go_of_the_view() {
+    if let Some(hook) = leonida_menu::knobs::script() {
+        (hook.look)(0.0, 0.0);
+    }
 }
 
 impl Shared {
@@ -115,6 +124,10 @@ impl Shared {
         {
             held.clear();
             self.held_dirty = true;
+        }
+        if self.looking == Some(idx) {
+            self.looking = None;
+            let_go_of_the_view();
         }
     }
 
@@ -165,6 +178,7 @@ impl Runtime {
             next_page: 1,
             pages_dirty: false,
             held: Vec::new(),
+            looking: None,
             held_dirty: false,
             frame: 0,
             started: Instant::now(),
@@ -386,7 +400,11 @@ impl Runtime {
             match (&mut item.kind, value) {
                 (ModKind::Toggle(on), MenuValue::Bool(v)) => *on = v,
                 (ModKind::Number { value, .. }, MenuValue::Number(v)) => *value = v,
-                (ModKind::Choice { options, index }, MenuValue::Index(v)) if v < options.len() => {
+                (ModKind::Choice { options, index }, MenuValue::Index(v)) => {
+                    // A name the choice does not have: no callback with it either.
+                    if v >= options.len() {
+                        return;
+                    }
                     *index = v
                 }
                 _ => {}
@@ -466,6 +484,9 @@ impl Runtime {
             s.pages_dirty = true;
             s.held.iter_mut().for_each(Vec::clear);
             s.held_dirty = true;
+            if s.looking.take().is_some() {
+                let_go_of_the_view();
+            }
         }
         self.drew = true;
         self.after_pass(true);

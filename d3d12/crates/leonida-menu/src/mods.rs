@@ -136,7 +136,8 @@ pub fn set_pages(mut pages: Vec<ModPage>) {
 }
 
 /// The most names a mod's choice keeps.
-const MAX_OPTIONS: usize = 64;
+/// The most names a choice may have.
+pub const MAX_OPTIONS: usize = 64;
 
 fn cut(text: &str) -> String {
     text.chars()

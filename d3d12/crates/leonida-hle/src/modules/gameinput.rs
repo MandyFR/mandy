@@ -802,21 +802,25 @@ fn held_at_menu(
     }
 }
 
-/// Leonida: the right stick a script pushes (`leonida.look` of the Lua mods), as two `f32` bit patterns.
-static SCRIPTED_LOOK: [std::sync::atomic::AtomicU32; 2] =
-    [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+/// Leonida: the right stick a script pushes (`leonida.look` of the Lua mods): the two axes' `f32` bit patterns in
+/// one word, so that both are read as set together.
+static SCRIPTED_LOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Leonida: pushes the right stick from a script, each axis -1..1 (0, 0 lets it go). Unlike a key, it can be
-/// pushed part of the way, so the view turns slowly and without steps.
+/// Leonida: pushes the right stick from a script, each axis -1..1 (0, 0 lets it go; what is not a number is 0).
+/// Unlike a key, it can be pushed part of the way, so the view turns slowly and without steps.
 pub fn set_scripted_look(x: f32, y: f32) {
-    use std::sync::atomic::Ordering::Relaxed;
-    SCRIPTED_LOOK[0].store(x.to_bits(), Relaxed);
-    SCRIPTED_LOOK[1].store(y.to_bits(), Relaxed);
+    let axis = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+    let bits = u64::from(axis(x).to_bits()) | u64::from(axis(y).to_bits()) << 32;
+    SCRIPTED_LOOK.store(bits, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn scripted_look() -> (f32, f32) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (f32::from_bits(SCRIPTED_LOOK[0].load(Relaxed)), f32::from_bits(SCRIPTED_LOOK[1].load(Relaxed)))
+/// The script's push, none while the title's input is held at the menu (`held_at_menu`).
+fn scripted_look(held: bool) -> (f32, f32) {
+    if held {
+        return (0.0, 0.0);
+    }
+    let bits = SCRIPTED_LOOK.load(std::sync::atomic::Ordering::Relaxed);
+    (f32::from_bits(bits as u32), f32::from_bits((bits >> 32) as u32))
 }
 
 impl State {
@@ -833,10 +837,11 @@ impl State {
         // Leonida: while the book of pipelines is made at the menu the title gets pads at rest and no keys, and
         // the mouse does not turn the camera. Ported from CNF-Larp crates/larp-hle/src/modules/gameinput.rs:325
         // (`held_at_menu`), GPL-3.0-or-later.
-        let (pads, keys, look, mouse) = held_at_menu(leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed), pads, keys, look, mouse);
+        let held = leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed);
+        let (pads, keys, look, mouse) = held_at_menu(held, pads, keys, look, mouse);
         // Leonida: mouse look turns the camera through the right stick of the pad the title plays with.
         // Leonida: a script's own push on the right stick (`set_scripted_look`) goes the same way, added to it.
-        let scripted = scripted_look();
+        let scripted = scripted_look(held);
         let look = PadState {
             right_x: (look.0 + scripted.0).clamp(-1.0, 1.0),
             right_y: (look.1 + scripted.1).clamp(-1.0, 1.0),

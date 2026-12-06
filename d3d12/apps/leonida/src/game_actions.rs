@@ -84,7 +84,7 @@ pub enum Request {
     /// arguments are the caller's to get right).
     Native { hash: u64, args: Vec<u64> },
     /// Natives a mod's script asks for (`leonida.natives`): each with its argument slots, their results kept for it.
-    Natives(Vec<(u64, Vec<u64>)>),
+    Natives { owner: u64, ticket: u64, calls: Vec<(u64, Vec<u64>)> },
     /// What the runtime sees of the title, into the log.
     Info,
 }
@@ -794,7 +794,7 @@ impl Game {
                 // SAFETY: as above.
                 unsafe { self.perform(&Request::Teleport { to: [x, y, z + by] }, frame) }
             }
-            Request::Natives(_) => Err("a script's natives are done by the update itself".into()),
+            Request::Natives { .. } => Err("a script's natives are done by the update itself".into()),
             Request::Native { hash, ref args } => {
                 // SAFETY: forwarded from this function's contract; the arguments are the asker's.
                 let out = unsafe { self.native(hash, args) }?;
@@ -1016,7 +1016,7 @@ impl Game {
         let asked: Vec<Request> = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
         for request in asked {
             // A script's natives: done here, with no line a batch in the log (a script asks every update).
-            if let Request::Natives(calls) = &request {
+            if let Request::Natives { owner, ticket, calls } = &request {
                 // SAFETY: forwarded from this function's contract; the arguments are the script's.
                 // The scratch is this batch's: zeroed before it, copied out after it (only this thread writes it).
                 let scratch = script_scratch();
@@ -1026,13 +1026,7 @@ impl Game {
                 let out: Vec<Option<[u64; 4]>> = calls.iter().map(|(hash, args)| unsafe { self.native(*hash, args) }.ok()).collect();
                 // SAFETY: as above.
                 let left = unsafe { std::slice::from_raw_parts(scratch, SCRATCH_SLOTS) }.to_vec();
-                let out = (out, left);
-                let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
-                // A script that never reads them does not fill the memory: the oldest go.
-                if kept.len() >= 64 {
-                    kept.pop_front();
-                }
-                kept.push_back(out);
+                keep_result(*owner, *ticket, out, left);
                 continue;
             }
             // SAFETY: forwarded from this function's contract.
@@ -1166,21 +1160,54 @@ unsafe extern "win64" fn copy_ticket(to: *mut u32, from: *const u32) {
 
 unsafe extern "win64" fn drop_ticket(_ticket: *mut u32) {}
 
-/// What the natives a script asked for gave, a list a batch, until the script takes them.
-static SCRIPT_RESULTS: Mutex<VecDeque<(Vec<Option<[u64; 4]>>, Vec<u64>)>> = Mutex::new(VecDeque::new());
+/// What the natives a script asked for gave, a list a batch with its owner, its ticket and what it left in the
+/// scratch, until that owner takes them.
+type ScriptResult = (u64, u64, Vec<Option<[u64; 4]>>, Vec<u64>);
+static SCRIPT_RESULTS: Mutex<VecDeque<ScriptResult>> = Mutex::new(VecDeque::new());
+/// The most results kept for all scripts: one that never reads its own, or a mod reloaded with batches still
+/// to come, does not fill the memory (the oldest go).
+const RESULTS_KEPT: usize = 64;
+/// The most requests of scripts waiting for the title's thread (while it loads or stands still).
+const QUEUE_MAX: usize = 256;
+static TICKETS: AtomicU64 = AtomicU64::new(1);
+static EXITING: AtomicBool = AtomicBool::new(false);
 
 /// How many 8-byte slots the scratch of a script's natives has.
 const SCRATCH_SLOTS: usize = 32;
 
 /// The scratch: memory of ours the natives of a batch may write through the pointers a script gives them
-/// (`leonida.native_scratch`), made once and kept for the run.
+/// (`leonida.native_scratch`), made once and kept for the run; on 16 bytes, as the natives' own slots
+/// ([`Slots`]), for the handlers that store a vector there whole.
 fn script_scratch() -> *mut u64 {
+    #[repr(C, align(16))]
+    struct Scratch([u64; SCRATCH_SLOTS]);
     static AT: OnceLock<usize> = OnceLock::new();
-    *AT.get_or_init(|| Box::leak(Box::new([0u64; SCRATCH_SLOTS])).as_mut_ptr() as usize) as *mut u64
+    *AT.get_or_init(|| Box::leak(Box::new(Scratch([0; SCRATCH_SLOTS]))).0.as_mut_ptr() as usize) as *mut u64
 }
 
 fn script_scratch_address() -> Option<u64> {
     Some(script_scratch() as u64)
+}
+
+fn keep_result(owner: u64, ticket: u64, out: Vec<Option<[u64; 4]>>, scratch: Vec<u64>) {
+    let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    while kept.len() >= RESULTS_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back((owner, ticket, out, scratch));
+}
+
+/// A script's request, queued unless the work in the title failed or too many wait already.
+fn ask_for_script(request: Request) -> Result<(), String> {
+    if BROKEN.load(Ordering::Relaxed) {
+        return Err("the runtime's work in the title failed earlier: nothing more is done there".into());
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= QUEUE_MAX {
+        return Err(format!("{QUEUE_MAX} requests wait for the title already: asked again later"));
+    }
+    queue.push_back(request);
+    Ok(())
 }
 
 /// `leonida.game(text)`: one of the commands of `LEONIDA_GAME_ACTIONS_RUN`, queued.
@@ -1192,30 +1219,39 @@ fn script_command(text: &str) -> Result<(), String> {
             Request::Weather(found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32)
         }
     };
+    ask_for_script(request.clone())?;
     log(&format!("a script asks {request:?}"));
     if matches!(request, Request::Spawn(_)) {
         // From now the vehicle before is not the script's answer: the title's thread gives the new one.
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         (spawned.hold, spawned.reference) = (true, None);
     }
-    ask(request);
     Ok(())
 }
 
 /// `leonida.natives(list)`: at most 64 natives of 32 slots each a batch.
-fn script_natives(calls: Vec<(u64, Vec<u64>)>) -> Result<(), String> {
-    if BROKEN.load(Ordering::Relaxed) {
-        return Err("the runtime's work in the title failed earlier: nothing more is done there".into());
+fn script_natives(owner: u64, calls: Vec<(u64, Vec<u64>)>) -> Result<u64, String> {
+    use leonida_menu::knobs::{MAX_NATIVE_SLOTS, MAX_NATIVES};
+    if calls.len() > MAX_NATIVES || calls.iter().any(|(_, args)| args.len() > MAX_NATIVE_SLOTS) {
+        return Err(format!("at most {MAX_NATIVES} natives a batch, of {MAX_NATIVE_SLOTS} argument slots each"));
     }
-    if calls.len() > 64 || calls.iter().any(|(_, args)| args.len() > 32) {
-        return Err("at most 64 natives a batch, of 32 argument slots each".into());
-    }
-    ask(Request::Natives(calls));
-    Ok(())
+    let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
+    ask_for_script(Request::Natives { owner, ticket, calls })?;
+    Ok(ticket)
 }
 
-fn script_results() -> Vec<(Vec<Option<[u64; 4]>>, Vec<u64>)> {
-    SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+/// `owner`'s results, oldest first; the other scripts' stay.
+fn script_results(owner: u64) -> Vec<(u64, Vec<Option<[u64; 4]>>, Vec<u64>)> {
+    let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mine = Vec::new();
+    kept.retain_mut(|(of, ticket, out, scratch)| {
+        if *of != owner {
+            return true;
+        }
+        mine.push((*ticket, std::mem::take(out), std::mem::take(scratch)));
+        false
+    });
+    mine
 }
 
 /// `leonida.spawned_vehicle()`: what the title's thread last read ([`Game::keep_spawned`]); the first call asks
@@ -1233,8 +1269,13 @@ fn script_look(x: f32, y: f32) {
 
 /// `leonida.exit(seconds)`: from a thread of ours, so that what the script wrote is on disk by then.
 fn script_exit(seconds: f32) {
+    let seconds = if seconds.is_finite() { seconds.clamp(0.0, 60.0) } else { 2.0 };
+    // Once: the run ends at the first time asked; a script that asks again starts nothing more.
+    if EXITING.swap(true, Ordering::Relaxed) {
+        return;
+    }
     log(&format!("a script ends the run in {seconds} s"));
-    let wait = Duration::from_secs_f32(if seconds.is_finite() { seconds.clamp(0.0, 60.0) } else { 2.0 });
+    let wait = Duration::from_secs_f32(seconds);
     let _ = std::thread::Builder::new().name("leonida-script-exit".into()).spawn(move || {
         std::thread::sleep(wait);
         std::process::exit(0);
@@ -1607,6 +1648,27 @@ mod spawn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scripts_results_go_to_it_alone_and_the_oldest_go_past_the_cap() {
+        // Owners of this test only (the counter of the knobs never gives these).
+        let (a, b) = (u64::MAX - 1, u64::MAX - 2);
+        keep_result(a, 1, vec![Some([1, 0, 0, 0])], Vec::new());
+        keep_result(b, 2, vec![None], vec![7]);
+        keep_result(a, 3, vec![Some([3, 0, 0, 0])], Vec::new());
+        assert_eq!(
+            script_results(a),
+            vec![(1, vec![Some([1, 0, 0, 0])], vec![]), (3, vec![Some([3, 0, 0, 0])], vec![])]
+        );
+        assert_eq!(script_results(a), vec![]);
+        for ticket in 10..10 + RESULTS_KEPT as u64 {
+            keep_result(a, ticket, Vec::new(), Vec::new());
+        }
+        // b's went with the oldest; a keeps the newest RESULTS_KEPT at most.
+        assert_eq!(script_results(b), vec![]);
+        let mine = script_results(a);
+        assert!(mine.len() <= RESULTS_KEPT && mine.last().map(|m| m.0) == Some(9 + RESULTS_KEPT as u64));
+    }
 
     #[test]
     fn names_hash_as_the_title_hashes_them() {
