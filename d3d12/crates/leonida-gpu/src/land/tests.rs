@@ -2,6 +2,29 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
 
+/// Several pieces can land in the same block far apart in a job. Only one
+/// non-null owner across *all* its pieces can be credited. Build the index
+/// in the job's existing storage, including for already ordered jobs.
+#[test]
+fn landed_owners_are_unique_per_block_and_keep_conflicts() {
+    let a = std::ptr::without_provenance::<crate::shadow::Shadow>(16);
+    let b = std::ptr::without_provenance::<crate::shadow::Shadow>(32);
+    let none = std::ptr::null();
+    let pieces = [(7, a), (2, b), (9, none), (4, b), (5, none), (4, a), (2, b),
+                  (7, none), (4, b), (9, a), (11, a)];
+    let expected = [(2, b), (4, none), (5, none), (7, none), (9, none), (11, a)];
+    for reversed in [false, true] {
+        let mut job = pieces.to_vec();
+        if reversed {
+            job.reverse();
+        }
+        index_landed(&mut job);
+        assert_eq!(job, expected);
+        index_landed(&mut job);
+        assert_eq!(job, expected);
+    }
+}
+
 struct Random(u64);
 
 impl Random {
@@ -168,6 +191,9 @@ fn only_what_a_fetch_behind_the_flight_brought_is_left_out() {
 /// out, wherever it begins and ends.
 #[test]
 fn a_piece_lands_what_the_card_wrote_in_its_parts() {
+    if !crate::safecopy::has_avx2() {
+        return;
+    }
     assert!(crate::safecopy::on());
     let title = Title::new(2 * BLOCK);
     let mut random = Random(5);
@@ -219,7 +245,12 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         for &(a, b) in &parts {
             for i in a..b {
                 if now[i] != base[i] {
-                    expect[i] = now[i];
+                    // The reference takes the card's byte. Title memory
+                    // keeps the title's where the title wrote too: the
+                    // card's was computed from the copy's older data.
+                    if there[i] == base[i] {
+                        expect[i] = now[i];
+                    }
                     expect_held[i] = now[i];
                 }
             }
@@ -239,6 +270,9 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
 #[test]
 fn a_piece_waits_for_a_change_of_mapping() {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    if !crate::safecopy::has_avx2() {
+        return;
+    }
     assert!(crate::safecopy::on());
     // SAFETY: a reservation of ours, nothing of it committed.
     let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE, PAGE_NOACCESS) } as usize;
@@ -277,6 +311,9 @@ fn a_piece_waits_for_a_change_of_mapping() {
 /// last of it (no note is lost).
 #[test]
 fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
+    if !crate::safecopy::has_avx2() {
+        return;
+    }
     assert!(crate::safecopy::on());
     const BLOCKS: usize = 24;
     const LEN: usize = BLOCKS * BLOCK;
@@ -381,6 +418,9 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
 #[test]
 #[ignore]
 fn what_landing_costs() {
+    if !crate::safecopy::has_avx2() {
+        return;
+    }
     assert!(crate::safecopy::on());
     const HEAP: usize = 2784 * BLOCK;
     const COUNT: usize = 1536;

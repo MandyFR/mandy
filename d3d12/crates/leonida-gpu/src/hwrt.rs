@@ -5211,6 +5211,9 @@ mod tests {
     /// lengths `VirtualQuery` gives, and leaves a guard page a guard page.
     #[test]
     fn probing_the_pages_gives_the_lengths_virtual_query_gives() {
+        if !crate::safecopy::has_avx2() {
+            return;
+        }
         assert!(crate::safecopy::on());
         let m = Layout::new();
         for (at, max, want) in readable_cases(&m) {

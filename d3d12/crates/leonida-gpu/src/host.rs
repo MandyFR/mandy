@@ -752,6 +752,9 @@ fn sweep() {
         trim_spare_chunks();
         trim_spare_backs();
     }
+    if crate::residency::pressured() || crate::residency::critical_commit() {
+        send::trim();
+    }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -4568,6 +4571,123 @@ impl CardPlan {
     }
 }
 
+/// Whether per-shadow card-hash buffers (`Host::card_before`) are sub-allocated from
+/// shared 4 MiB default-heap UAV slabs instead of calling `CreateCommittedResource` per
+/// shadow (`LEONIDA_CARD_HASH_POOL`, on by default; `=0` allocates a committed UAV buffer
+/// per shadow; A/B-able in one run with `LEONIDA_AB=<s>,LEONIDA_CARD_HASH_POOL`).
+///
+/// Each shadow's hash buffer is `(size / 64 KiB + 2) * 16` bytes (48 bytes for a 64 KiB
+/// buffer, 1 KiB for a 4 MiB buffer) and is only bound as a root UAV address
+/// (`SetComputeRootUnorderedAccessView`). Sub-allocating 256-byte-aligned slices from
+/// shared 4 MiB UAV slabs avoids kernel `CreateCommittedResource` stalls on `leonida-submit`
+/// and avoids rounding every small hash buffer up to a 64 KiB committed allocation.
+fn card_hash_pool() -> bool {
+    crate::toggled!("LEONIDA_CARD_HASH_POOL")
+}
+
+/// 4 MiB default-heap UAV slab for sub-allocated card hash ranges.
+const CARD_HASH_SLAB_BYTES: u64 = 4 << 20;
+/// Size classes: 256 B, 512 B, 1 KiB, ..., 64 KiB (9 classes).
+const CARD_HASH_CLASSES: usize = 9;
+const CARD_HASH_MIN_ALIGN: u64 = 256;
+const CARD_HASH_MAX_POOLED: u64 = CARD_HASH_MIN_ALIGN << (CARD_HASH_CLASSES - 1);
+
+/// Maps a requested byte length to `(size_class, slot_bytes)` if poolable.
+fn card_hash_class(bytes: u64) -> Option<(usize, u64)> {
+    if bytes > CARD_HASH_MAX_POOLED {
+        return None;
+    }
+    let slot = bytes.max(CARD_HASH_MIN_ALIGN).next_power_of_two();
+    let class = (slot.trailing_zeros() - CARD_HASH_MIN_ALIGN.trailing_zeros()) as usize;
+    Some((class, slot))
+}
+
+struct CardHashSlab {
+    _buffer: ID3D12Resource,
+}
+
+// SAFETY: ID3D12Resource is free-threaded.
+unsafe impl Send for CardHashSlab {}
+unsafe impl Sync for CardHashSlab {}
+
+/// Pure slab/free-list allocator state (generic over slab handle so unit tests
+/// can exercise every allocation, reuse, alignment, and slab-rollover path without D3D12).
+struct HashSlabAllocator<S> {
+    slabs: Vec<(S, u64)>,
+    used: u64,
+    free: [Vec<(usize, u64)>; CARD_HASH_CLASSES],
+}
+
+impl<S: Clone> HashSlabAllocator<S> {
+    const fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            used: CARD_HASH_SLAB_BYTES,
+            free: [const { Vec::new() }; CARD_HASH_CLASSES],
+        }
+    }
+
+    fn alloc(&mut self, class: usize, slot_bytes: u64, make_slab: impl FnOnce(u64) -> Option<(S, u64)>) -> Option<(S, usize, u64, u64)> {
+        if let Some((slab_id, offset)) = self.free[class].pop() {
+            let (slab, base_va) = &self.slabs[slab_id];
+            return Some((slab.clone(), slab_id, offset, base_va + offset));
+        }
+        let next = self.used.next_multiple_of(CARD_HASH_MIN_ALIGN);
+        if next + slot_bytes <= CARD_HASH_SLAB_BYTES && !self.slabs.is_empty() {
+            let slab_id = self.slabs.len() - 1;
+            self.used = next + slot_bytes;
+            let (slab, base_va) = &self.slabs[slab_id];
+            return Some((slab.clone(), slab_id, next, base_va + next));
+        }
+        let (slab, base_va) = make_slab(CARD_HASH_SLAB_BYTES)?;
+        let slab_id = self.slabs.len();
+        self.slabs.push((slab.clone(), base_va));
+        self.used = slot_bytes;
+        Some((slab, slab_id, 0, base_va))
+    }
+
+    fn free(&mut self, class: usize, slab_id: usize, offset: u64) {
+        self.free[class].push((slab_id, offset));
+    }
+}
+
+static CARD_HASH_POOL: Mutex<HashSlabAllocator<std::sync::Arc<CardHashSlab>>> = Mutex::new(HashSlabAllocator::new());
+
+enum CardHashBacking {
+    Standalone { _buffer: ID3D12Resource },
+    Pooled {
+        _slab: std::sync::Arc<CardHashSlab>,
+        slab_id: usize,
+        offset: u64,
+        class: usize,
+    },
+}
+
+// SAFETY: ID3D12Resource is free-threaded; pool free-list access is mutex-guarded.
+unsafe impl Send for CardHashBacking {}
+unsafe impl Sync for CardHashBacking {}
+
+impl Drop for CardHashBacking {
+    fn drop(&mut self) {
+        if let CardHashBacking::Pooled { slab_id, offset, class, .. } = *self {
+            CARD_HASH_POOL.lock().unwrap_or_else(|e| e.into_inner()).free(class, slab_id, offset);
+        }
+    }
+}
+
+/// GPU memory holding the 128-bit piece hashes of one card-side [`crate::shadow::Shadow`].
+#[derive(Clone)]
+pub(crate) struct CardHash {
+    va: u64,
+    _backing: std::sync::Arc<CardHashBacking>,
+}
+
+impl CardHash {
+    pub(crate) fn gpu_va(&self) -> u64 {
+        self.va
+    }
+}
+
 /// Whether the compare of a submission sent ahead is recorded by the sender thread
 /// (`LEONIDA_COMPARE_ON_SENDER=1`, off by default; only where submissions are sent ahead by the sender
 /// thread, [`Host::send_late`], which sends the compare anyway; A/B-able in one run with
@@ -5333,6 +5453,56 @@ mod relay_tests {
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
     }
+
+    #[test]
+    fn card_hash_slab_allocator_aligns_reuses_and_rolls_over() {
+        use super::{CARD_HASH_MIN_ALIGN, CARD_HASH_SLAB_BYTES, HashSlabAllocator, card_hash_class};
+        assert_eq!(card_hash_class(0), Some((0, 256)));
+        assert_eq!(card_hash_class(48), Some((0, 256)));
+        assert_eq!(card_hash_class(256), Some((0, 256)));
+        assert_eq!(card_hash_class(257), Some((1, 512)));
+        assert_eq!(card_hash_class(1056), Some((3, 2048)));
+        assert_eq!(card_hash_class(65536), Some((8, 65536)));
+        assert_eq!(card_hash_class(65537), None);
+
+        let mut pool: HashSlabAllocator<u32> = HashSlabAllocator::new();
+        let next_slab = std::cell::Cell::new(0u32);
+        let make = |size: u64| {
+            assert_eq!(size, CARD_HASH_SLAB_BYTES);
+            let id = next_slab.get();
+            next_slab.set(id + 1);
+            Some((id, 0x1000_0000 + u64::from(id) * CARD_HASH_SLAB_BYTES))
+        };
+        let (c0, s0) = card_hash_class(48).unwrap();
+        let (slab_a, id_a, off_a, va_a) = pool.alloc(c0, s0, make).unwrap();
+        let (slab_b, id_b, off_b, va_b) = pool.alloc(c0, s0, make).unwrap();
+        assert_eq!((slab_a, id_a, off_a), (0, 0, 0));
+        assert_eq!((slab_b, id_b, off_b), (0, 0, 256));
+        assert_eq!(va_b - va_a, 256);
+        assert_eq!(va_a % CARD_HASH_MIN_ALIGN, 0);
+        assert_eq!(va_b % CARD_HASH_MIN_ALIGN, 0);
+        assert_eq!(next_slab.get(), 1);
+
+        // Free and reallocate: must reuse the exact freed slot without creating a new slab.
+        pool.free(c0, id_a, off_a);
+        let (_, id_c, off_c, va_c) = pool.alloc(c0, s0, make).unwrap();
+        assert_eq!((id_c, off_c, va_c), (id_a, off_a, va_a));
+        assert_eq!(next_slab.get(), 1);
+
+        // Fill the rest of slab 0 with 64 KiB slots to force a rollover to slab 1.
+        let (c8, s8) = card_hash_class(65536).unwrap();
+        let mut rolled = false;
+        for _ in 0..70 {
+            let (_, sid, off, va) = pool.alloc(c8, s8, make).unwrap();
+            assert_eq!(va % CARD_HASH_MIN_ALIGN, 0);
+            if sid == 1 {
+                assert_eq!(off, 0);
+                rolled = true;
+                break;
+            }
+        }
+        assert!(rolled && next_slab.get() == 2);
+    }
 }
 
 /// The most host lists in the air before the flights are settled
@@ -5652,17 +5822,23 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
-fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+pub(super) fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    if ranges.len() <= 1 {
+        return;
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut n = 0usize;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if n > 0 && from <= ranges[n - 1].1 {
+            ranges[n - 1].1 = ranges[n - 1].1.max(to);
+        } else {
+            ranges[n] = (from, to);
+            n += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(n);
 }
 
 /// Whether anything is in the air.
@@ -5688,7 +5864,9 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.written.clone(), card_steps::copies(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    let mut placed = Vec::new();
+    let (blocked, copied) = blocked_by_into(&written, &copies, runs, true, false, true, &mut placed);
+    blocked.or(copied.then_some(WHY_READ))
 }
 
 /// Whether a shader's write went into `[at, at + len)` lately: into a 4 KiB page of them in the last 600
@@ -5927,17 +6105,68 @@ fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) 
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
 fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
-    if written.is_empty() {
-        return None;
+    let mut placed = Vec::new();
+    blocked_by_into(written, &[], runs, count, false, false, &mut placed).0
+}
+
+/// Single-pass check of `runs` against flights' declared shader writes
+/// (`written`) and card-step copy destinations (`copies`), reusing `placed`.
+///
+/// When `need_copied_if_blocked` is `false`, returns early once blocked, or once
+/// `copied` is found unless `count` / diagnostics `blame_copied` still needs to
+/// confirm no shader-write blocker takes precedence. When `true`, still reports
+/// whether `copies` was read even if a `written`-blocked step was also found.
+fn blocked_by_into(
+    written: &[(usize, usize)],
+    copies: &[card_steps::Writer],
+    runs: &[&HostList],
+    count: bool,
+    need_copied_if_blocked: bool,
+    blame_copied: bool,
+    placed: &mut Vec<(usize, usize, usize)>,
+) -> (Option<usize>, bool) {
+    placed.clear();
+    if written.is_empty() && copies.is_empty() {
+        return (None, false);
     }
+    let check_written = !written.is_empty();
+    let check_copied = !copies.is_empty();
+    let record_copied_blame = cfg!(feature = "diagnostics") && blame_copied;
     // Copies at their place that wait if a step reads their destination: each by its address in its list's
     // steps, and that destination.
-    let mut placed: Vec<(usize, usize, usize)> = Vec::new();
     // Diagnostics: and why each was not taken for the title's own.
     #[cfg(feature = "diagnostics")]
     let mut placed_why: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut blocked: Option<usize> = None;
+    let mut copied_hit: Option<(&'static str, usize, usize, usize, usize)> = None;
+    let mut copied = false;
+    let emit_copied_blame = |hit: Option<(&'static str, usize, usize, usize, usize)>| {
+        if let Some((_kind, _w_from, _w_to, _at, _len)) = hit {
+            #[cfg(feature = "diagnostics")]
+            blame(_kind, &[(_w_from, _w_to)], _at.max(_w_from), _len);
+            let _ = (_kind, _w_from, _w_to, _at, _len);
+        }
+    };
     for list in runs {
         for step in &list.deferred().copies {
+            if check_copied && !copied && let Some(hit) = card_steps::copied_step_hit(copies, step) {
+                copied = true;
+                if record_copied_blame {
+                    copied_hit = Some(hit);
+                }
+                if blocked.is_some() || !check_written {
+                    if blocked.is_none() {
+                        emit_copied_blame(copied_hit);
+                    }
+                    return (blocked, true);
+                }
+                if !need_copied_if_blocked && !count && !record_copied_blame {
+                    return (None, true);
+                }
+            }
+            if !check_written || blocked.is_some() {
+                continue;
+            }
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -5950,7 +6179,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                                 blame("a buffer copy's destination", written, dst, len);
                             }
                         }
-                        return Some(WHY_READ);
+                        blocked = Some(WHY_READ);
                     }
                 }
                 &Step::Fill(_, src, len, _) => {
@@ -5960,7 +6189,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             #[cfg(feature = "diagnostics")]
                             blame("a fill of upload memory", written, src, len);
                         }
-                        return Some(WHY_READ);
+                        blocked = Some(WHY_READ);
                     }
                 }
                 Step::Texture(staging) => {
@@ -5971,7 +6200,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             #[cfg(feature = "diagnostics")]
                             blame("a texture", written, at, len);
                         }
-                        return Some(WHY_READ);
+                        blocked = Some(WHY_READ);
                     }
                 }
                 &Step::Plane((at, len), _) => {
@@ -5981,10 +6210,10 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             #[cfg(feature = "diagnostics")]
                             blame("a movie plane", written, at, len);
                         }
-                        return Some(WHY_READ);
+                        blocked = Some(WHY_READ);
                     }
                 }
-                Step::Run(_) => return Some(WHY_RUN),
+                Step::Run(_) => blocked = Some(WHY_RUN),
                 Step::Placed(p) => match p.waits(written) {
                     place::Waits::No => {}
                     place::Waits::ForReaders => {
@@ -5998,34 +6227,41 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             #[cfg(feature = "diagnostics")]
                             blame("a buffer copy at its place", written, p.src, p.len);
                         }
-                        return Some(WHY_READ);
+                        blocked = Some(WHY_READ);
                     }
                 },
                 Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
             }
+            if blocked.is_some() && (!check_copied || copied || !need_copied_if_blocked) {
+                return (blocked, copied);
+            }
         }
     }
-    if placed.is_empty() {
-        return None;
-    }
-    // Only by a step behind the copy (`place::readers_in_order`): one ahead of it wants the bytes from before.
-    let in_order = place::readers_in_order();
-    let found = place::reader(runs, &placed, in_order, |_, _| false);
-    #[cfg(feature = "diagnostics")]
-    if count && in_order && found.is_none() && place::reader(runs, &placed, false, |_, _| false).is_some() {
-        place::AHEAD.fetch_add(1, Ordering::Relaxed);
-    }
-    let (_kind, _at, _len) = found?;
-    // Named for the frame line (it was the one wait there with no name: 20-37 ms once a frame at the dock,
-    // 2026-11-27).
-    #[cfg(feature = "diagnostics")]
-    if count {
-        if let Some(&(.., why)) = placed_why.iter().find(|w| w.0 < _at + _len && _at < w.1) {
-            refused(why);
+    if blocked.is_none() && !placed.is_empty() {
+        // Only by a step behind the copy (`place::readers_in_order`): one ahead of it wants the bytes from before.
+        let in_order = place::readers_in_order();
+        let found = place::reader(runs, placed, in_order, |_, _| false);
+        #[cfg(feature = "diagnostics")]
+        if count && in_order && found.is_none() && place::reader(runs, placed, false, |_, _| false).is_some() {
+            place::AHEAD.fetch_add(1, Ordering::Relaxed);
         }
-        blame(_kind, written, _at, _len);
+        if let Some((_kind, _at, _len)) = found {
+            // Named for the frame line (it was the one wait there with no name: 20-37 ms once a frame at the dock,
+            // 2026-11-27).
+            #[cfg(feature = "diagnostics")]
+            if count {
+                if let Some(&(.., why)) = placed_why.iter().find(|w| w.0 < _at + _len && _at < w.1) {
+                    refused(why);
+                }
+                blame(_kind, written, _at, _len);
+            }
+            blocked = Some(WHY_READ);
+        }
     }
-    Some(WHY_READ)
+    if blocked.is_none() {
+        emit_copied_blame(copied_hit);
+    }
+    (blocked, copied)
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -6647,7 +6883,7 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+fn relay_wait(why: usize, mut done: impl FnMut(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -7892,11 +8128,7 @@ impl Host {
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
-            if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
-                Some(before)
-            }) {
+            if shadow.card_make_before(|size| self.card_hash_buffer(crate::shadow::card_hash_bytes(size))) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
@@ -7988,7 +8220,7 @@ impl Host {
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.gpu_va());
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -8213,7 +8445,7 @@ impl Host {
                             return None;
                         };
                         // SAFETY: plain queries of live buffers.
-                        let (buffer, hashes) = unsafe { (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress()) };
+                        let (buffer, hashes) = (unsafe { r.shadow.buffer.GetGPUVirtualAddress() }, before.gpu_va());
                         Some(ComparePass {
                             buffer,
                             hashes,
@@ -8257,7 +8489,7 @@ impl Host {
                         };
                         Some(ComparePass {
                             buffer: r.shadow.buffer.GetGPUVirtualAddress(),
-                            hashes: before.GetGPUVirtualAddress(),
+                            hashes: before.gpu_va(),
                             size: size as u32,
                             span: r.span,
                             at: r.at,
@@ -9860,8 +10092,13 @@ impl Host {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
+                let mut placed = Vec::new();
+                let mut copies = Vec::new();
                 relay_wait(why, |line| {
-                    blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    copies.clear();
+                    card_steps::copies_into(line, &mut copies);
+                    let (blocked, copied) = blocked_by_into(&line.written, &copies, runs, false, false, true, &mut placed);
+                    blocked.is_none() && !copied
                 });
             } else {
                 self.settle(&mut submitted, why);
@@ -17124,6 +17361,36 @@ impl Host {
         }
     }
 
+    /// Allocates GPU memory for a card-side shadow's 128-bit piece hashes:
+    /// sub-allocated from a shared 4 MiB UAV slab when [`card_hash_pool`] is on
+    /// and `bytes <= 64 KiB`, or a standalone committed UAV buffer otherwise.
+    fn card_hash_buffer(&self, bytes: u64) -> Option<CardHash> {
+        if card_hash_pool()
+            && let Some((class, slot_bytes)) = card_hash_class(bytes)
+        {
+            let mut pool = CARD_HASH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let made = pool.alloc(class, slot_bytes, |slab_bytes| {
+                let buffer = self.uav_buffer(slab_bytes)?;
+                name(&buffer, || "title buffers on the card, slab of piece hashes".into());
+                // SAFETY: plain query of a live default-heap buffer.
+                let base_va = unsafe { buffer.GetGPUVirtualAddress() };
+                Some((std::sync::Arc::new(CardHashSlab { _buffer: buffer }), base_va))
+            });
+            drop(pool);
+            if let Some((slab, slab_id, offset, va)) = made {
+                return Some(CardHash {
+                    va,
+                    _backing: std::sync::Arc::new(CardHashBacking::Pooled { _slab: slab, slab_id, offset, class }),
+                });
+            }
+        }
+        let before = self.uav_buffer(bytes)?;
+        name(&before, || "title buffer on the card, hashes of its pieces".into());
+        // SAFETY: plain query of a live buffer.
+        let va = unsafe { before.GetGPUVirtualAddress() };
+        Some(CardHash { va, _backing: std::sync::Arc::new(CardHashBacking::Standalone { _buffer: before }) })
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     #[cfg_attr(feature = "diagnostics", track_caller)]
@@ -17827,6 +18094,9 @@ mod refresh_tests {
     #[test]
     fn landings_title_writes_and_light_refreshes_at_once() {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        if !crate::safecopy::has_avx2() {
+            return;
+        }
         assert!(crate::safecopy::on());
         const LEN: usize = 24 * PAGE;
         let rounds: usize = std::env::var("LEONIDA_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
