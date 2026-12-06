@@ -55,11 +55,12 @@ pub(crate) struct Heap {
     memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
-    /// 3); slots written before wait in `pending`.
+    /// 3); slots written before wait in `pending`, one bit a slot ([`pending_mark`]): a slot
+    /// written again each frame of a heap no draw binds yet is noted once, not once a write.
     #[cfg(windows)]
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     #[cfg(windows)]
-    pending: std::sync::Mutex<Vec<u32>>,
+    pending: std::sync::Mutex<Vec<u64>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
@@ -92,15 +93,22 @@ impl Heap {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
+        let made = self
+            .host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
+                for i in pending_taken(&mut pending) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
-            })
+            });
+        // No host heap was made: what waited is never replayed, and nothing waits from now on
+        // (`mirror` sees the heap's answer).
+        if made.is_none() {
+            *pending = Vec::new();
+        }
+        made
             .as_ref()
     }
 
@@ -132,6 +140,33 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Notes slot `index` of a heap of `count` slots as written before its host heap was made:
+/// one bit a slot, the set made at the first slot noted. Written again, a slot is noted once.
+#[cfg(windows)]
+fn pending_mark(bits: &mut Vec<u64>, index: u32, count: u32) {
+    if bits.is_empty() {
+        bits.resize((count as usize).div_ceil(64).max(1), 0);
+    }
+    if let Some(word) = bits.get_mut(index as usize / 64) {
+        *word |= 1 << (index % 64);
+    }
+}
+
+/// The slots noted by [`pending_mark`], lowest first; the set is emptied and let go.
+#[cfg(windows)]
+fn pending_taken(bits: &mut Vec<u64>) -> Vec<u32> {
+    let mut slots = Vec::new();
+    for (n, &word) in bits.iter().enumerate() {
+        let mut left = word;
+        while left != 0 {
+            slots.push(n as u32 * 64 + left.trailing_zeros());
+            left &= left - 1;
+        }
+    }
+    *bits = Vec::new();
+    slots
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -154,7 +189,7 @@ fn mirror(handle: u64) {
     crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending_mark(&mut pending, index, heap.desc.count),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -2636,6 +2671,25 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// A slot written many times before its heap's host heap is made is replayed once, and the
+    /// set of waiting slots is let go once taken.
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_written_again_waits_once() {
+        let mut bits = Vec::new();
+        for _ in 0..1000 {
+            pending_mark(&mut bits, 70, 100);
+            pending_mark(&mut bits, 3, 100);
+        }
+        pending_mark(&mut bits, 99, 100);
+        // Past the heap: not noted.
+        pending_mark(&mut bits, 4096, 100);
+        assert_eq!(bits.len(), 2, "one bit a slot");
+        assert_eq!(pending_taken(&mut bits), [3, 70, 99]);
+        assert_eq!(bits.capacity(), 0, "the set was kept");
+        assert!(pending_taken(&mut bits).is_empty());
+    }
 
     /// `make_waiting` reads a waiting slot's record through a copy: a record that is there gives its
     /// words, one whose page is gone (reserved, not committed) gives nothing instead of a fault.
