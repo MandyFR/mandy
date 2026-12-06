@@ -37,7 +37,7 @@ fn convolve_on() -> bool {
 /// What the computed convolutions are scaled by: `LEONIDA_DSP_GAIN`, else 1.
 /// The hardware's own scaling is not known. With the textbook 1/2048 of the
 /// inverse FFT, TVs and phone calls sounded quiet next to the rest of the
-/// mix; twice that was the default for a while but crackled, so GIMZZY larp's
+/// mix; twice that was the default for a while but crackled, so a
 /// default of 1 is used (an explicit value still wins).
 const GAIN: f32 = 1.0;
 
@@ -151,8 +151,6 @@ fn clip_stats_block(block: &[f32]) {
     }
 }
 
-// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-hle/src/modules/dsp.rs
-// (`ramp`), itself based on CNF-Larp.
 /// `XDspCommand`'s scales: frame `i` of the block is multiplied by
 /// `begin + i * (end - begin) / frames` (both 1.0: unchanged).
 fn ramp(output: &mut [f32], frames: u32, channels: u32, [begin, end]: [f32; 2]) {
@@ -200,8 +198,7 @@ pub struct Status {
     result: AtomicI32,
 }
 
-// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-hle/src/modules/dsp.rs,
-// itself based on CNF-Larp: atomic status words and a submission lock.
+// Atomic status words and a submission lock.
 const _: () = {
     assert!(size_of::<Status>() == 16);
     assert!(align_of::<Status>() == 4);

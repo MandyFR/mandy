@@ -17,6 +17,10 @@ game assets in the repository. It is not an official product.
   `%LOCALAPPDATA%\Programs\Python`. Without one it asks, then installs Python 3.12 for your user account only (no
   admin): winget if present, else the python.org installer pinned and checked against its SHA-256, the same one
   `Build.bat` uses, with Tcl/Tk. `LEONIDA_PY_INSTALL_DRYRUN=1` prints those commands and runs nothing.
+  Once Python is found, the window runs on its windowed twin (`pythonw.exe` beside it, `pyw` for the `py`
+  launcher) and the console closes; an error before the window is up is shown in a message box and saved as
+  `%LOCALAPPDATA%\Leonida\logs\launcher-error-<date>-<time>.log`. The console stays for the launcher's whole run
+  with arguments (`Launcher.bat --update ...`), without `pythonw`, or with `LEONIDA_LAUNCHER_CONSOLE=1` (to debug).
 - Linux: `python3 tools/leonida_launcher.py` (needs Tkinter: the `python3-tk` package).
 
 Standard library only (`tools/leonida_launcher.py`). The window tells Windows it draws at the screen's own scale, so
@@ -51,6 +55,19 @@ and the C++ Build Tools. It installs no repository and no runtime:
 
   **Tools > Install build tools** runs the same install at any time. After **Update Mandy** changed `d3d12/`, the
   runtime is rebuilt when cargo is there; without it, the next PLAY offers the tools.
+- **Two builds of the runtime.** PLAY runs the **release** build (`d3d12\target\release\leonida.exe`, built without
+  the `diagnostics` feature); **Diagnostic mode** runs the **diag** build (`d3d12\target\diag\leonida.exe`, with it),
+  `runtime_build`. **Update Mandy** and **Tools > Rebuild the runtime** build the release one only
+  (`build-nvidia.ps1 -Build release`): one build per update instead of two, and the diag one is used only for a
+  report. The diag build is made at its first start, and made again at a later one when it is older than the release
+  build (`scripts\play-d3d12.ps1 -Build diag`: an update since; cargo builds only what changed). A start whose build
+  is missing builds it first; a release build that cannot be made (no cargo, a failed build) falls back to a diag
+  build already here, and the output says so; a diag build that cannot be made again runs as it is, said too. The
+  precompile (`leonida shaders` and `leonida warm`) runs with the exe of the start it precedes, and
+  `leonida nv-profile` with whichever build is here. The D3D12 folder (Agility SDK) stays `target\diag\D3D12`:
+  play-nvidia.ps1 copies it beside the release build when it differs, and *Windows (built in)* removes both.
+  The shader cache keys on the build (`translation_fingerprint` holds the `diagnostics` feature): the first start of
+  the other build translates its shaders again, and both builds' translations stay in the cache.
 - **Python for the repository's tools.** The installed app carries a Python: `Mandy.exe --run-python [-I] <script.py>
   [args...]` runs a tool with it (`runpy`, as `__main__`, with its `sys.argv`). The mod manager uses it, so no
   Python is needed on the PC (a winget install is offered only if even that is missing). The start scripts get it
@@ -107,7 +124,8 @@ proxy may be blocking Git.
 
 **The desktop shortcut** (from the repository only; Mandy Setup makes the installed app's). Once, when the desktop
 has no `Mandy.lnk`, the launcher asks **Add a Mandy shortcut to your desktop?** (Add, or No thanks: kept as
-`shortcut_offered`). The shortcut starts `Launcher.bat` in the repository, its console minimized, with Mandy's icon
+`shortcut_offered`). The shortcut starts `Launcher.bat` in the repository, its console minimized and closed once
+the window is up (`LEONIDA_LAUNCHER_CONSOLE=1` keeps it, see above), with Mandy's icon
 (`assets/mandy.ico`, else one made once from `assets/mandy.png` in the settings folder) and the AppUserModelID
 `ProjectLeonida.Mandy`, so it groups with the launcher's window. **Tools > Create desktop shortcut** makes it later.
 An existing `Mandy.lnk` is never changed.
@@ -345,7 +363,8 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   - *Game folders* (not in the mockup, under its cards): the game folder (a picker, and a check that
     `game_scarlett_master.exe` is in it), the data folder (empty = the script's default) and the mods folder.
 
-  `-Capture` is in the diagnostics card.
+  `-Capture` is in the diagnostics card. F9 captures exist in the diag build only, so with Capture on PLAY runs the
+  diag build and Diagnostic mode is shown (below).
   A control another choice makes pointless is greyed (its value is kept, and comes back when that choice is undone):
   frame generation's mode, multiplier and limit with hardware ray tracing on the Series X profile under 20 GB of
   video memory unless `LEONIDA_FG_WITH_RT=1`, and with `LEONIDA_FG_WITH_RT=0` (see *Frame generation* above; a note
@@ -368,8 +387,30 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   window a muted line "F1 menu: <value>" says that the F1 menu's file still holds another value for the same setting
   (one the sync below could not take over or write); "F1 menu file not read: ..." when the file is there but cannot
   be read.
-- **Run in diagnostic mode** (Play, Settings and Tools): PLAY with `-Log` and `LEONIDA_D3D12_DRED=1`; when the game
-  ends the logs folder opens, for the newest file to go with a report.
+- **Run in diagnostic mode** (Play, Settings and Tools): PLAY on the diag build with `-Log` and
+  `LEONIDA_D3D12_DRED=1`; when the game ends the logs folder opens, for the newest file to go with a report.
+- **Diagnostic mode** (Settings, one switch): every PLAY on the diag build with `-Log` and `LEONIDA_D3D12_DRED=1`.
+  While it is on, or while a start of the diag build runs, or while the next PLAY would run the diag build for
+  another reason (crash tracing beyond `faults`: `1` or `light` from the advanced options or the F1 menu's Crash
+  breadcrumbs, the order play-nvidia.ps1 applies them in, `dred_next_play`; or Capture), a thin red frame runs round
+  the whole window, the side bar shows a **Diagnostic mode** pill with **Turn off** under it, and Play has a compact
+  note with a red bar: "Diagnostic mode on", a grey line for each thing that turned it on, and Turn off. Turn off
+  clears them all (Capture too), so the next PLAY runs the release build. In the game, `1` or `light` puts a slim
+  red "Diagnostic mode: the game runs slower" pill at the top centre of the picture, whatever F3 shows
+  (`leonida-gpu` host/hud.rs `diag_mode`). A normal start shows none of it.
+- **What the release build leaves out** (the runtime reads it with the `diagnostics` feature only), and how the
+  player sees it:
+  - crash tracing beyond the script's cheap `faults` (`LEONIDA_D3D12_DRED=1` or `light`: the breadcrumbs): its
+    settings run the diag build (above). `faults` itself is kept by the release build, so a device lost still leaves
+    its fault address in the log; a release start that stops with an error says "The normal build does not trace crashes: to report it, Run in
+    diagnostic mode and send the newest log.";
+  - F9 captures (`-Capture`): Capture runs the diag build (above);
+  - debug-level log lines: `-Log` still writes the log on the release build, INFO lines only (the tip of *Log to a
+    file* says so);
+  - the F1 menu's saved *Stats panel (F3)* at start (`LEONIDA_PANEL=1`, host/hud.rs `PANEL_AVAILABLE`): the panel is
+    in every build, but on the release build only F1's *Stats panel (F3)* turns it on (F3 in the default look
+    goes from off to the fps pill and back). *Saved in the F1 menu* says so beside its value;
+  - F4's Screenshot, Stats panel and Record items: the game itself answers that they are not in this build.
 - **Copy my info** (the same three places): puts on the clipboard what a report needs and shows it first: the
   Leonida commit and its date, each graphics card with its driver (NVIDIA's own number, 621.47, from the Windows one,
   32.0.16.2147), Python, Tk and Windows versions, the RAM and Windows' commit limit, the switches and variables PLAY

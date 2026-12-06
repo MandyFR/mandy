@@ -60,7 +60,6 @@ mod host;
 
 /// Leonida: the pipelines of the book are being made at the title's menu (the precompilation switch): the title is
 /// handed pads at rest and no keys until they are made (leonida-hle `gameinput`). Off unless that switch is on.
-/// Ported from CNF-Larp crates/larp-hle/src/modules/gameinput.rs:325 (`held_at_menu`), GPL-3.0-or-later.
 pub static PIPELINES_HOLD_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LOCAL (11/26): the F1 settings menu is shown (host/menu.rs): the title gets no keyboard.
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -97,6 +96,8 @@ mod port;
 #[cfg(windows)]
 mod heap_twin;
 mod fresh_stats;
+#[cfg(windows)]
+pub mod view_slot_return;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
@@ -143,7 +144,14 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod byteviews;
+#[cfg(windows)]
 mod shadow;
+// Leonida: title memory the title's own pager says it will not write again (`LEONIDA_STREAMED_FINALS`).
+#[cfg(windows)]
+mod finals;
+#[cfg(windows)]
+pub mod streamed;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
@@ -159,6 +167,7 @@ pub mod timeline;
 #[cfg(windows)]
 pub mod title_range;
 mod tablewrites;
+mod tables_unchanged;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
@@ -209,7 +218,7 @@ pub use inplace::{title_memory_aliases, title_memory_freeing, title_memory_secti
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_read_only, title_memory_is_gpu_read_only, title_memory_is_write_combined,
-    title_memory_write_combined,
+    title_memory_noncoherent, title_memory_write_combined,
 };
 /// With `LEONIDA_HEAP_TWIN=1`: whether the reservation of `size` bytes with allocation type `kind` is the
 /// title's graphics heap of the known build, which `xmem` then makes private memory (`heap_twin`; after

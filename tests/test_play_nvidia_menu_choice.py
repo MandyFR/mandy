@@ -269,8 +269,8 @@ class MenuRestartArgsTests(unittest.TestCase):
                 (with_dlss, here, "-Resolution 720 -MenuRestart", False, "dlss", None),
                 (without, here - {"sdk"}, "-Resolution 720 -MenuRestart", False, "stretch", "1"),
                 (without, here, "-Resolution 720 -NoDlss -MenuRestart", False, "stretch", "1"),
-                # Only the diag build is made here.
-                (without, here, "-Resolution 720 -MenuRestart -Build release", False, "stretch", "1"),
+                # The release build (the launcher's PLAY) is made again with DLSS too.
+                (without, here, "-Resolution 720 -MenuRestart -Build release", True, "dlss", None),
                 # The build alone is not DLSS: without NVIDIA's own file the start still falls back.
                 (without, here - {"dll"}, "-Resolution 720 -MenuRestart", True, "stretch", "1"),
                 # Without cargo nothing can be built: the launcher says so and the build that is here runs.

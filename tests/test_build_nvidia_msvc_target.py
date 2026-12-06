@@ -36,7 +36,7 @@ TODAY = ["build", "--locked", "--profile", "diag", "-p", "leonida", "--features"
 # Each rustc call records its folder (rustc-vV-cwd.txt, rustc-sysroot-cwd.txt) and, with TEST_RUSTC_STDERR, first
 # writes a line to stderr as rustup does when it syncs a toolchain.
 # cargo: records its arguments, exits with TEST_CARGO_STATUS when it is set, and otherwise makes leonida.exe and
-# leonida.pdb (TEST_CARGO_MAKES) where cargo puts them, target/<triple>/diag with --target and target/diag without,
+# leonida.pdb (TEST_CARGO_MAKES) where cargo puts them, target/<triple>/<profile> with --target and target/<profile> without,
 # dated TEST_CARGO_MTIME (seconds) when set.
 STAND_IN = r'''
 import json
@@ -66,7 +66,8 @@ if tool == "rustc":
 if os.environ.get("TEST_CARGO_STATUS"):
     sys.exit(int(os.environ["TEST_CARGO_STATUS"]))
 target = args[args.index("--target") + 1] if "--target" in args else None
-out = Path("target", target, "diag") if target else Path("target", "diag")
+profile = args[args.index("--profile") + 1]
+out = Path("target", target, profile) if target else Path("target", profile)
 out.mkdir(parents=True, exist_ok=True)
 for kind in os.environ.get("TEST_CARGO_MAKES", "exe,pdb").split(","):
     if kind:
@@ -114,17 +115,17 @@ class MsvcTargetTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], TEST_RUST_LOG=str(self.log),
                         TEST_RUST_SYSROOT=str(self.sysroot))
 
-    def build(self, stop=False, **env):
+    def build(self, stop=False, more=(), **env):
         """Runs the script; returns its exit status, its output and the arguments cargo got (None if not run).
 
         stop: run it with $ErrorActionPreference "Stop", as scripts/play-d3d12.ps1 calls it, and its error stream merged
         into its output inside PowerShell (2>&1), where Windows PowerShell turns a program's stderr lines into errors."""
         (self.log / "cargo-args.json").unlink(missing_ok=True)
         if stop:
-            run = ["-Command", f"$ErrorActionPreference = 'Stop'; & '{self.script}' -NoDlss 2>&1 | "
+            run = ["-Command", f"$ErrorActionPreference = 'Stop'; & '{self.script}' -NoDlss {' '.join(more)} 2>&1 | "
                                "ForEach-Object { \"$_\" }; exit $LASTEXITCODE"]
         else:
-            run = ["-File", str(self.script), "-NoDlss"]
+            run = ["-File", str(self.script), "-NoDlss", *more]
         result = subprocess.run(
             [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *run],
             env=dict(self.env, **env), capture_output=True, encoding="utf-8", errors="replace", timeout=60,
@@ -166,6 +167,24 @@ class MsvcTargetTests(unittest.TestCase):
                 self.assertTrue(Path(folder).samefile(self.root), folder)
         self.assertIn(GNU, output)
         self.assertIn("Built:", output)
+
+    def test_the_release_build_goes_to_target_release_without_diagnostics(self):
+        """-Build release (the launcher's PLAY build): the release profile, no diagnostics feature, into
+        target/release, on a GNU host too; target/diag is left alone."""
+        release = self.root / "target" / "release"
+        for host in ("", GNU):
+            with self.subTest(host=host or "msvc"):
+                status, output, args = self.build(more=("-Build", "release"), TEST_RUST_HOST=host)
+                self.assertEqual(status, 0, output)
+                expected = ["build", "--locked", "--profile", "release", "-p", "leonida", "--features", "mimalloc"]
+                if host:
+                    self.assertEqual(args, expected + ["--target", MSVC], output)
+                    self.assertEqual((release / "leonida.exe").read_text(encoding="utf-8"), MSVC)
+                else:
+                    self.assertEqual(args, expected, output)
+                self.assertEqual((release / "built-with.txt").read_text(encoding="ascii").strip(), "mimalloc")
+                self.assertIn(str(Path("target", "release", "leonida.exe")), output)
+                self.assertFalse((self.diag / "leonida.exe").exists())
 
     def test_gnullvm_host_builds_the_msvc_target_too(self):
         # Any host that is not *-pc-windows-msvc counts, not only x86_64-pc-windows-gnu.

@@ -122,6 +122,8 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
                 && code[i + 3..i + 7] == [0x48, 0x83, 0xC0, 0x40]
                 && (code[i + 7] == 0x48 || code[i + 7] == 0x4C)
                 && code[i + 8] == 0x39
+                && code[i + 9] >> 6 == 3
+                && code[i + 9] & 7 == 0 // the compare is on RAX itself (`cmp rax, reg`), not `cmp rcx, rdx` or `cmp [rax], rdx`
                 && code[i + 10..i + 12] == [0x72, 0xF4]
             {
                 let rex_r = code[i + 7] == 0x4C;
@@ -192,6 +194,9 @@ mod tests {
             Some((ConsoleOnly::ClzeroLoop { end_reg: 2 }, 12))
         );
         // the same loop after an address-size prefix: that one CLZERO alone
+        // a compare that is not on RAX is not the loop: only the clzero is stepped
+        assert_eq!(decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD1, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 3)));
+        assert_eq!(decode(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0x10, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 3)));
         assert_eq!(decode(&[0x67, 0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4]), Some((ConsoleOnly::Clzero, 4)));
         assert_eq!(decode(&[0x0F, 0x01, 0xFD]), Some((ConsoleOnly::Rdpru, 3)));
         assert_eq!(decode(&[0x0F, 0x01, 0xFA]), Some((ConsoleOnly::Monitorx, 3)));

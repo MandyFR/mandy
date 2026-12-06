@@ -483,8 +483,12 @@ impl Overlay {
         let layers = &frame.layers;
         // (Leonida: in PQ while the swap chain shows HDR10, `crate::host::hdr`.)
         let pq = crate::compose::pq_for(format);
-        if self.pipeline.as_ref().is_none_or(|p| p.format != format || p.pq != pq) {
-            self.pipeline = Some(pipeline(device, format, pq)?);
+        // Leonida: drawn in the format of what it is drawn onto: the swap chain's buffer, or under frame generation
+        // the layer of our overlays (`super::ui_layer`), in the values the swap chain's buffer takes (`pq`).
+        // SAFETY: a live resource.
+        let target_format = unsafe { back.GetDesc() }.Format;
+        if self.pipeline.as_ref().is_none_or(|p| p.format != target_format || p.pq != pq) {
+            self.pipeline = Some(pipeline(device, target_format, pq)?);
         }
         let fits = |p: &Picture| p.width == layers.width && p.height == layers.height;
         if self.picture.as_ref().is_none_or(|p| !fits(p)) {
@@ -638,6 +642,66 @@ impl Overlay {
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
+        }
+        Ok(())
+    }
+}
+
+/// Leonida: lays the layer of our overlays (`super::ui_layer`, premultiplied, the size of the swap chain's buffer)
+/// over that buffer with the menu's pipeline: its one picture at the top left corner, no band.
+#[derive(Default)]
+pub(super) struct Blit {
+    pipeline: Option<Pipeline>,
+}
+
+// SAFETY: free-threaded D3D12 objects, used under the presenter's lock.
+unsafe impl Send for Blit {}
+
+impl Blit {
+    /// Records `layer` (in the pixel-shader-resource state, its view the one of `view`) blended over `back` through
+    /// its view `target`, `back` being in the render-target state; `keep` holds what the list uses until it has run.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        keep: &dyn Fn(&IUnknown),
+        (layer, view): (&ID3D12Resource, &ID3D12DescriptorHeap),
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<()> {
+        // The layer already holds what the buffer takes (PQ on HDR10): copied over as it is.
+        if self.pipeline.as_ref().is_none_or(|p| p.format != format || p.pq) {
+            self.pipeline = Some(pipeline(device, format, false)?);
+        }
+        let Some(pipeline) = self.pipeline.as_ref() else {
+            return Err(windows::core::Error::empty());
+        };
+        keep(&layer.cast()?);
+        keep(&view.cast()?);
+        keep(&pipeline.root.cast()?);
+        keep(&pipeline.pso.cast()?);
+        let constants: [f32; 8] = [width as f32, height as f32, 0.0, 0.0, width as f32, height as f32, -1.0, -1.0];
+        // SAFETY: an open list; live resources in the states said above.
+        unsafe {
+            list.SetGraphicsRootSignature(&pipeline.root);
+            list.SetPipelineState(&pipeline.pso);
+            list.SetDescriptorHeaps(&[Some(view.clone())]);
+            list.SetGraphicsRootDescriptorTable(1, view.GetGPUDescriptorHandleForHeapStart());
+            list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.DrawInstanced(4, 1, 0, 0);
         }
         Ok(())
     }

@@ -116,6 +116,9 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
             return;
         }
+        // Where our own instructions are: a fault there is never the compiler's. Known before the handler is
+        // in place, so that no fault of ours is taken for the compiler's in between.
+        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         // SAFETY: a handler that lives as long as the process.
         let registered = unsafe { AddVectoredExceptionHandler(1, Some(crashed)) };
         if registered.is_null() {
@@ -124,10 +127,23 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             );
             return;
         }
-        // Where our own instructions are: a fault there is never the compiler's.
-        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         tracing::info!("the driver's compiler crashing on a worker is caught (LEONIDA_COMPILER_GUARD=0: not)");
     });
+}
+
+/// The workers of a slot made only for the hold on the title (`LEONIDA_PRECOMPILE_ALL_CORES`).
+static EXTRA: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+
+/// Marks the worker at `slot` as an extra one or not; the worker that replaces a lost one is marked as it was.
+pub(super) fn set_extra(slot: usize, extra: bool) {
+    if slot < MAX_SLOTS {
+        EXTRA[slot].store(extra, Ordering::Relaxed);
+    }
+}
+
+/// Whether the worker at `slot` is an extra one.
+pub(super) fn is_extra(slot: usize) -> bool {
+    slot < MAX_SLOTS && EXTRA[slot].load(Ordering::Relaxed)
 }
 
 /// The next worker's slot, for [`attach`].

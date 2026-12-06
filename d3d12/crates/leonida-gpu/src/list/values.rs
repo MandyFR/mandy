@@ -244,6 +244,12 @@ fn book() -> &'static Mutex<Book> {
 
 /// A list method wrote `value` at `address`.
 pub(crate) fn wrote(who: Producer, address: u64, value: u64) {
+    // With `LEONIDA_VALUE_BOOK_LAZY=1` (off unless asked for) nothing is written down before a wait was first
+    // passed unmet: the book is only read then, and until then each write of every list took its one lock from all
+    // recording threads. The writes before that first passed wait are not known to it.
+    if crate::asked!("LEONIDA_VALUE_BOOK_LAZY") && !EVER_PASSED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     // The first two are written by every list, thousands of times a frame, from all recording threads: with the
     // switch off the book (one lock) leaves them out, and the ranks added later are what it is about.
     if address != 0 && (!who.modelled(false) || extended()) {
@@ -251,9 +257,13 @@ pub(crate) fn wrote(who: Producer, address: u64, value: u64) {
     }
 }
 
+/// Whether a wait was ever passed unmet ([`passed`]): what `LEONIDA_VALUE_BOOK_LAZY` waits for.
+static EVER_PASSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A queue passed `wait` at a present without its value being there.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn passed(wait: &ValueWait) {
+    EVER_PASSED.store(true, std::sync::atomic::Ordering::Release);
     let line = {
         let mut book = book().lock().unwrap_or_else(|e| e.into_inner());
         book.passed(wait, extended());

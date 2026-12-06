@@ -14,8 +14,9 @@
 //! - `LEONIDA_SLOT_CHECK=1`: a thread walks the view heap and says which
 //!   slots name memory that is gone, while nothing is lost yet ([`check`]).
 //!
-//! The book is kept with device-removed data on (`LEONIDA_D3D12_DRED`) or the
-//! check; `LEONIDA_BOOK=0` keeps none.
+//! The book is kept with device-removed data on (`LEONIDA_D3D12_DRED`, in a
+//! diagnostics build: only there is it read at a loss) or the check;
+//! `LEONIDA_BOOK=0` keeps none.
 //!
 //! What the descriptors' bits mean is AMD's (RDNA 2 and 3); on another card
 //! nothing is decoded as an address we know, and nothing is said.
@@ -76,7 +77,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("LEONIDA_BOOK").is_none_or(|v| v != "0")
             && !cfg!(test)
-            && (crate::host::dred_any() || checks())
+            && ((cfg!(feature = "diagnostics") && crate::host::dred_any()) || checks())
     })
 }
 

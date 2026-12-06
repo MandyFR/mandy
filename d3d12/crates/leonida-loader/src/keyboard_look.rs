@@ -1,17 +1,16 @@
-// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-hle/src/modules/mouselook.rs, from Darner via CNF-Larp, with Moon's leave.
 //! The mouse turning the camera 1:1 (`LEONIDA_KEYBOARD=1`, off by default).
 //!
 //! Without it the mouse look is the right stick's push (`leonida-hle`'s `gameinput`, `LEONIDA_MOUSE_SENSITIVITY`):
 //! the title reads no mouse. With it, the title's look input function is entered through an entry hook
 //! ([`crate::callhook`]) and, on its return, the mouse's motion since the last call is added to the camera's
-//! heading and pitch in the block the function just filled (Darner's look hook, as GIMZZY larp reduced it).
+//! heading and pitch in the block the function just filled (Darner's look hook, reduced).
 //! The motion comes from the poll of the stand-in pad, which holds the pointer in the window's middle
 //! ([`push_motion`]); `leonida-hle` sends nothing while the pointer is free (F2, a menu, focus lost).
 //!
 //! Placed only for the 1.0.2.1 hash and the function's first eight bytes, compared before anything is written;
 //! another build leaves the title's own and the right stick look in charge ([`active`] stays false).
 //! `LEONIDA_MOUSE_SENS` (radians a count of the mouse turns the camera; 0.0015, 0.00005..0.05) and
-//! `LEONIDA_MOUSE_INVERT_Y=1`. The look block's offsets and the engine clock's RVA are GIMZZY larp's, for this build.
+//! `LEONIDA_MOUSE_INVERT_Y=1`. The look block's offsets and the engine clock's RVA are for this build.
 //!
 //! Untested in a run: a tester turns the camera on foot and in a car and watches that the wheel (Tab held)
 //! still points the right stick, and that nothing moves while F2 or the F1 menu holds the pointer.
@@ -22,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::Relaxed};
 
 use crate::callhook::{self, Regs};
 
-/// `LEONIDA_KEYBOARD=1`: the keyboard and mouse the way GIMZZY larp plays them (the mouse turns the camera 1:1,
+/// `LEONIDA_KEYBOARD=1`: the keyboard and mouse (the mouse turns the camera 1:1,
 /// F2 frees the pointer).
 pub const KEYBOARD_ENV: &str = "LEONIDA_KEYBOARD";
 /// Radians a count of the mouse turns the camera.

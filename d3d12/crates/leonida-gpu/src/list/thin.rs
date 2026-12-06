@@ -83,6 +83,9 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        // Never handed over: the upload blocks and works of ours named in
+        // them are let go of here, or nobody would.
+        let_go_of_boxes(&self.words);
         self.words.clear();
     }
 
@@ -343,6 +346,11 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Streams not translated: what they name of ours is let go of (those
+        // translated, `kept`, gave it to the list or ran it).
+        for chunk in &inner.chunks {
+            let_go_of_boxes(chunk);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -351,6 +359,24 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             held(&BACKS).push(inner.back);
+        }
+    }
+}
+
+/// Drops the boxes a stream that will not be translated names (`UPLOAD`'s
+/// blocks, `EXTERNAL`'s works, unrun), as [`translate`] would have taken them.
+fn let_go_of_boxes(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let Some(w) = stream.get(i + 1..i + 1 + len) else { break };
+        i += 1 + len;
+        if op == UPLOAD {
+            // SAFETY: made by `allocate_upload`, named once, never translated.
+            drop(unsafe { Box::from_raw(w[0] as *mut Upload) });
+        } else if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once, never translated.
+            drop(unsafe { Box::from_raw(w[0] as *mut super::External) });
         }
     }
 }
@@ -1059,6 +1085,26 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Works of ours named in a stream that is never translated are let go
+    /// of, not leaked (a list released in the middle of its recording).
+    #[test]
+    fn a_stream_never_translated_lets_go_of_what_it_names() {
+        let seen = Arc::new(());
+        let kept = seen.clone();
+        let work: super::super::External = Box::new(move |_| {
+            let _ = &kept;
+            true
+        });
+        let mut front = Front::default();
+        front.recording = Some(Arc::new(Recording::new(0)));
+        front.put(VIEWPORTS, &[0]);
+        front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+        assert_eq!(Arc::strong_count(&seen), 2);
+        front.recording = None;
+        drop(front);
+        assert_eq!(Arc::strong_count(&seen), 1, "the work was dropped");
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.

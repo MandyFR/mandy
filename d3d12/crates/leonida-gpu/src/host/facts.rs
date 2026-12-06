@@ -73,10 +73,26 @@ pub(super) fn dlss_g() -> Tech {
     Tech { family: "DLSS", version: kept(&V, "nvngx_dlssg.dll") }
 }
 
-/// FSR frame generation as loaded (FidelityFX's frame generation provider).
+/// FSR frame generation as it runs: the version of the generator FidelityFX made ("3.1.5" on a card before
+/// RDNA 4, "4.0.2" on RDNA 4), else the DLL's. The DLL (4.0.2 in AMD's SDK 2.4) holds both generators, so its
+/// own version said FSR 4 on cards that run FSR 3.1.
 pub(super) fn fsr_fg() -> Tech {
     static V: OnceLock<[u16; 4]> = OnceLock::new();
-    Tech { family: "FSR", version: kept(&V, "amd_fidelityfx_framegeneration_dx12.dll") }
+    let made = crate::fsr::generator_version().and_then(|name| provider_version(&name));
+    Tech { family: "FSR", version: made.or_else(|| kept(&V, "amd_fidelityfx_framegeneration_dx12.dll")) }
+}
+
+/// "3.1.5" (a FidelityFX provider's version name) as `[3, 1, 5, 0]`; `None` for anything else.
+fn provider_version(name: &str) -> Option<[u16; 4]> {
+    let mut v = [0u16; 4];
+    let mut parts = name.trim().split('.');
+    for slot in v.iter_mut() {
+        match parts.next() {
+            Some(p) => *slot = p.parse().ok()?,
+            None => break,
+        }
+    }
+    (parts.next().is_none() && v[0] > 0).then_some(v)
 }
 
 /// The last upscale of ours (`crate::list::upscale`): 1 DLSS, 2 a stretch;
@@ -232,5 +248,19 @@ mod tests {
         let [total, free, _] = memory().unwrap();
         assert!(total > free && total > 1 << 30);
         assert!(processor().as_ref().is_some_and(|(n, t)| !n.is_empty() && *t > 0));
+    }
+}
+
+#[cfg(test)]
+mod fsr_version_tests {
+    use super::provider_version;
+
+    #[test]
+    fn provider_names_read_as_versions() {
+        assert_eq!(provider_version("3.1.5"), Some([3, 1, 5, 0]));
+        assert_eq!(provider_version("4.0.2"), Some([4, 0, 2, 0]));
+        assert_eq!(provider_version("?"), None);
+        assert_eq!(provider_version(""), None);
+        assert_eq!(provider_version("1.2.3.4.5"), None);
     }
 }

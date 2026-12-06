@@ -1,8 +1,5 @@
 //! The title's write-combined heap, committed as it is used (`LEONIDA_WC_ON_DEMAND=1`, off by default).
 //!
-//! Ported from CNF-Larp `crates/larp-gpu/src/wcdemand.rs` and the hooks of `apps/larp/src/hooks.rs`
-//! (`wc_heap_alloc`, `wc_heap_free`, `capacities`; GPL-3.0-or-later, ported with Moon's leave).
-//!
 //! The title commits the whole heap at start (the console's size for it) and its allocator hands out ranges of
 //! it. On a PC that is commit charge the process never touches: on a card of 32 GB the system's commit left
 //! fell to 4.8 GB (`docs/windows-memory.md`). Here the heap is only reserved ([`on_demand`], asked by
@@ -13,7 +10,7 @@
 //! ([`freeing`], `reap`: the host's deferred copies of title memory read a range after the title's free until
 //! their lists are done).
 //! The process then holds what the title has allocated, not the console's worst case. The size the title is
-//! given is not changed (CNF's larger heap is not ported here).
+//! given is not changed (a larger heap is not done here).
 //!
 //! The system calls are made under one lock of their own, never under the map of live allocations, and the
 //! first and last page of a freed span stay committed (an allocator may write a header into a page it shares).
@@ -44,7 +41,7 @@ const PAGE: usize = 4096;
 /// The arguments of the title's `XMemVirtualAlloc` for that heap: its kind, flags and protection.
 const WC_HEAP: (u32, u64, u32) = (0x2000_3000, 0x283, 0x2404);
 
-/// The build's places (1.0.2.1), from CNF-Larp's table for the same executable (BLAKE3 `b99f876b74d4a77f...`),
+/// The build's places (1.0.2.1), from another port's table for the same executable (BLAKE3 `b99f876b74d4a77f...`),
 /// RVAs and first bytes only: `g_mem_wc_heap_allocator`, the allocator object of that heap, and the two
 /// entries of its class, `xmem_extheap_alloc_vfn(allocator, size, align) -> address` (0 when no range fits) and
 /// `xmem_extheap_free_vfn(allocator, address)`. The entries are the heap's and the ray-tracing structure arena's

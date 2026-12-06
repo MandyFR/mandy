@@ -48,8 +48,13 @@
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
 # -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
 #                caps (docs/prompt_glyphs.md; both prompt movies are built before the start when missing)
+# -Build         diag (the default: d3d12\target\diag, built with the diagnostics feature: crash tracing, F9 captures,
+#                F4 screenshots, debug-level logs) or release (d3d12\target\release, without it: what the launcher's
+#                PLAY runs; its Diagnostic mode runs diag). A release build that cannot be made falls back to a diag
+#                build already here, and says so. A diag build older than the release one is made again first (an
+#                update of Mandy builds the release one only); if that fails, the older one runs, and that is said.
 #
-# Builds d3d12/ when it is missing (d3d12\scripts\build-nvidia.ps1: the diag profile, with DLSS when NVIDIA's files
+# Builds d3d12/ when it is missing (d3d12\scripts\build-nvidia.ps1 -Build <build>, with DLSS when NVIDIA's files
 # are there), keeps the caches and saves under -Data, and hands everything else to d3d12\scripts\play-nvidia.ps1:
 # -SeriesX, -Quality, -Adapter and -More pass through. Nothing goes online.
 param(
@@ -90,18 +95,36 @@ param(
     # comma-separated. play-nvidia.ps1 leaves the F1 menu's values for them out of this start only and keeps them in
     # its file, for a later start on an NVIDIA card.
     [string]$CardMask,
-    [switch]$PrecompileUsed
+    [switch]$PrecompileUsed,
+    [ValidateSet('diag', 'release')][string]$Build = 'diag'
 )
 
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $repo "d3d12"
-$exe = Join-Path $runtime "target\diag\leonida.exe"
+$exe = Join-Path $runtime "target\$Build\leonida.exe"
+$diagExe = Join-Path $runtime "target\diag\leonida.exe"
+$releaseExe = Join-Path $runtime "target\release\leonida.exe"
 $title = Join-Path $Game "game_scarlett_master.exe"
 if (-not (Test-Path $title)) { throw "missing: $title" }
-if (-not $DryRun -and ($Rebuild -or -not (Test-Path $exe))) {
-    & (Join-Path $runtime "scripts\build-nvidia.ps1")
-    if ($LASTEXITCODE -ne 0) { throw "building leonida.exe failed ($LASTEXITCODE): the lines above say why" }
+# A diag build older than the release one predates the last update of Mandy, which builds the release one only.
+$diagBehind = $Build -eq 'diag' -and (Test-Path $exe) -and (Test-Path $releaseExe) -and
+    (Get-Item $releaseExe).LastWriteTime -gt (Get-Item $exe).LastWriteTime
+if (-not $DryRun -and ($Rebuild -or -not (Test-Path $exe) -or $diagBehind)) {
+    if ($diagBehind -and -not $Rebuild) { Write-Host 'The diag build is older than the release one: building it again first ...' }
+    $global:LASTEXITCODE = 0
+    & (Join-Path $runtime "scripts\build-nvidia.ps1") -Build $Build
+    $failed = $LASTEXITCODE -ne 0
+    if ($failed -and $Build -eq 'release' -and (Test-Path $diagExe)) {
+        # Never stuck: the diag build that is here runs this start instead.
+        Write-Host "The release build could not be made ($LASTEXITCODE): this start runs the diag build already here (target\diag), with the diagnostics feature. Update Mandy or Tools > Rebuild the runtime builds the release one again."
+        $Build = 'diag'
+        $exe = $diagExe
+    } elseif ($failed -and $diagBehind -and -not $Rebuild) {
+        Write-Host "The diag build could not be made again ($LASTEXITCODE): this start runs the older one already here."
+    } elseif ($failed) {
+        throw "building leonida.exe failed ($LASTEXITCODE): the lines above say why"
+    }
 }
 # A shader cache of its own: one filled before the renderer changed (cache\) does not fit its pipelines.
 New-Item -ItemType Directory -Force (Join-Path $Data "cache-2"), (Join-Path $Data "data") | Out-Null
@@ -111,7 +134,7 @@ $env:LEONIDA_DATA_DIR = Join-Path $Data "data"
 
 # Leonida: Smooth Motion only with -SmoothMotion (it was the default for one start, which the title did not
 # survive; -NoSmoothMotion is kept and means the same as leaving -SmoothMotion out).
-$launch = @{ Exe = $title; Build = 'diag'; NoSmoothMotion = (-not $SmoothMotion); More = $More }
+$launch = @{ Exe = $title; Build = $Build; NoSmoothMotion = (-not $SmoothMotion); More = $More }
 # Leonida: the Series X profile is the default (the user's call: 1080p-1440p as on the bigger consoles).
 if (-not $SeriesS) {
     $launch.SeriesX = $true

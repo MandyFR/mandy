@@ -122,12 +122,34 @@ pub extern "system" fn add_ref(_: *const Object) -> u32 {
 pub extern "system" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
     // SAFETY: title code calls methods on objects we handed out.
     let area = unsafe { (*this).area };
-    tracing::warn!(
-        area,
-        slot = format_args!("{:#x}", SLOT * 8),
-        "runtime method not implemented"
-    );
+    let calls = missing_calls(area, SLOT);
+    // Said on the 1st, 2nd, 4th, 8th... call of each slot: a title that asks every frame does not write a line
+    // per call on its own thread.
+    if calls.is_power_of_two() {
+        tracing::warn!(
+            area,
+            slot = format_args!("{:#x}", SLOT * 8),
+            calls,
+            "runtime method not implemented"
+        );
+    }
     xasync::E_NOTIMPL
+}
+
+/// Counts a call of the missing `slot` of `area`; the count so far, this one included.
+fn missing_calls(area: &'static str, slot: usize) -> u64 {
+    static CALLS: std::sync::Mutex<Vec<(&'static str, usize, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    match calls.iter_mut().find(|c| c.0 == area && c.1 == slot) {
+        Some(c) => {
+            c.2 += 1;
+            c.2
+        }
+        None => {
+            calls.push((area, slot, 1));
+            1
+        }
+    }
 }
 
 /// Writes `value` through `out` if it is non-null.
@@ -294,6 +316,14 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use crate::modules::kernel::{FreeLibrary, GetProcAddress, LoadLibraryExA};
+
+    #[test]
+    fn missing_slots_are_counted_per_area_and_slot() {
+        let counts: Vec<u64> = (0..5).map(|_| missing_calls("test-area", 7)).collect();
+        assert_eq!(counts, [1, 2, 3, 4, 5]);
+        assert_eq!(missing_calls("test-area", 8), 1);
+        assert_eq!(missing_calls("other-test-area", 7), 1);
+    }
 
     #[test]
     fn title_stub_loads_the_runtime_dynamically() {

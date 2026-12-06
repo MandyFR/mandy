@@ -193,6 +193,10 @@ fn process_and_system() -> (u64, u64) {
     (0, 0)
 }
 
+/// The post of the view slots the host let go of: a count, so its name ends in `_count` (`format_line` does not
+/// divide such a post by a mebibyte).
+const VIEW_SLOTS_RETURNED: &str = "view_slots_returned_count";
+
 /// The owners in this crate, each from a counter it keeps.
 #[cfg(windows)]
 fn own_posts() -> Vec<Post> {
@@ -205,11 +209,18 @@ fn own_posts() -> Vec<Post> {
     let shared = crate::host::host()
         .and_then(|h| h.video_memory())
         .map_or(0, |m| m[3]);
-    vec![
+    let finals = crate::finals::stats();
+    let mut posts = vec![
         // The title's buffers as host copies (kept snapshots are part of them).
         post(
             "buffer_host_copies",
             crate::shadow::host_copy_bytes(),
+            Commit,
+        ),
+        // The slots and tickets of the fetch inside flights (`LEONIDA_CARD_FETCH=1`; 0 with it off).
+        post(
+            "card_fetch_slots",
+            crate::host::card_fetch_reserve(),
             Commit,
         ),
         // Upload blocks the texture staging pieces are cut from.
@@ -252,9 +263,29 @@ fn own_posts() -> Vec<Post> {
             Detail,
         ),
         post("lists_count", alive[0].load(Relaxed), Detail),
+        // View slots the title freed whose host slot let go of what it showed (`LEONIDA_VIEW_SLOT_RETURN`; a count).
+        post(VIEW_SLOTS_RETURNED, crate::view_slot_return::released(), Detail),
         // What the system gives the card from the PC's memory.
         post("pc_memory_shared_with_card", shared, Detail),
-    ]
+    ];
+    // `LEONIDA_STREAMED_FINALS` (`crate::finals`), only once a range was made: the memory the switch adds (its
+    // tables of ranges and of what each copy holds, an estimate) and what it gives back (host copies of windows
+    // let go early because they lay in final ranges, since the start), with the work it saves.
+    if finals.ranges != 0 || finals.taken != 0 || finals.let_go != 0 {
+        posts.extend([
+            post("streamed_final_tables", finals.own_bytes, Commit),
+            post("streamed_final_let_go_early", finals.let_go, Detail),
+            post("streamed_final_ranges", finals.range_bytes, Detail),
+            post("streamed_final_held_by_copies", finals.held, Detail),
+            post("streamed_final_taken_once", finals.taken, Detail),
+            // (Not the bytes of refresh asks passed over: a sum over every refresh, the same held bytes again at each,
+            // is work saved and not memory; posted here it read as millions of MB. `crate::finals::line` says it.)
+        ]);
+        if let Some(line) = crate::finals::line() {
+            tracing::info!("{line}");
+        }
+    }
+    posts
 }
 
 #[cfg(not(windows))]
@@ -330,6 +361,13 @@ mod tests {
         ] {
             assert!(line.contains(part), "{part} not in {line}");
         }
+    }
+
+    #[test]
+    fn the_count_of_returned_view_slots_is_not_divided_into_megabytes() {
+        let posts = [Post { name: VIEW_SLOTS_RETURNED, bytes: 1234, class: Class::Detail }];
+        let line = format_line(&posts, 10 * MB, MB);
+        assert!(line.contains("[view_slots_returned_count=1234]"), "{line}");
     }
 
     #[test]

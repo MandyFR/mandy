@@ -34,9 +34,20 @@
 //!    nothing: the title must not rely on two views of the same pages in it.
 //! 5. The driver offers GPU upload heaps. Without, the heap is still private memory, copied as any other.
 //! 6. The twin's bytes are not counted in the card's budget.
+//!
+//! `LEONIDA_HEAP_TWIN_SKIP=<list>` (read once, with the twin on) keeps parts of the twinned memory out of it:
+//! a title buffer or window that meets one is not placed in the twin and takes the path it took before. Items,
+//! separated by `,`, `+`, `;` or spaces: a range of title addresses `<from>-<to>` in hex (`[from, to)`), or one
+//! of the heap's five parts by the protection the title gives it ([`PARTS`]: `0x1004`, `0x1404`, `0x8404`,
+//! `0x2404`, `0x2004`). Only the last three lie in the twin. A list that does not parse places nothing in the
+//! twin (said once). Unset, nothing changes. For finding which part of the twin costs the card its time
+//! (`LEONIDA_HEAP_TWIN=1` lost 34.2 to 20.6 fps on an RTX 3090): the frame-rate line says, per frame and per
+//! part, what was placed and what the CPU copied up, how long the syncs asked the kernel, copied and waited for
+//! one another, and how much of the copying was done ahead of the submissions. What the card reads of the twin
+//! is not seen here: the line gives the bytes in use as its upper bound.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -72,6 +83,149 @@ fn twin_part(at: usize, len: usize) -> Option<(usize, usize)> {
     (len > PREFIX).then(|| (at + PREFIX, at + len))
 }
 
+/// Where the private heap starts (0: not known), for its [`PARTS`].
+static BASE: AtomicU64 = AtomicU64::new(0);
+
+/// The five parts the title makes of its heap, in the order of its `MEM_REPLACE_PLACEHOLDER` calls, as the
+/// console protection it gives each and its MiB (`d3d12/docs/findings.md`, "five parts the console treats
+/// apart": 10 MB 0x1004, 1 MB 0x1404, 27 MB 0x8404, 47 MB 0x2404, 100 MB 0x2004). That they lie in this order
+/// from the heap's start is a hypothesis: their sizes add up to [`TOTAL`] and the 174 MB buffer of
+/// `crate::port` begins where the third does ([`PREFIX`]); the skip list is said with its addresses once,
+/// to be held against the `XMemVirtualAlloc` lines of the same run.
+pub(crate) const PARTS: [(u32, usize); 5] = [(0x1004, 10), (0x1404, 1), (0x8404, 27), (0x2404, 47), (0x2004, 100)];
+/// The index of the counters for memory outside the heap's parts.
+const OUTSIDE: usize = PARTS.len();
+
+/// The heap part `[from, to)` of protection `protect`, for a heap at `base`.
+fn part_range(base: u64, protect: u32) -> Option<(u64, u64)> {
+    let mut at = base;
+    for &(p, mib) in &PARTS {
+        let end = at + ((mib as u64) << 20);
+        if p == protect {
+            return Some((at, end));
+        }
+        at = end;
+    }
+    None
+}
+
+/// Which of [`PARTS`] holds title address `at` of a heap at `base` ([`OUTSIDE`]: none, or no heap).
+fn part_of(base: u64, at: u64) -> usize {
+    if base == 0 || at < base {
+        return OUTSIDE;
+    }
+    let mut end = base;
+    for (i, &(_, mib)) in PARTS.iter().enumerate() {
+        end += (mib as u64) << 20;
+        if at < end {
+            return i;
+        }
+    }
+    OUTSIDE
+}
+
+/// `f(part, bytes)` for each piece of `[from, to)` cut where [`PARTS`] of a heap at `base` meet.
+fn by_part(base: u64, from: u64, to: u64, mut f: impl FnMut(usize, u64)) {
+    let mut at = from;
+    while at < to {
+        let part = part_of(base, at);
+        let end = if part == OUTSIDE {
+            // Up to the heap's start, if it lies ahead.
+            if base != 0 && at < base { base.min(to) } else { to }
+        } else {
+            part_range(base, PARTS[part].0).map_or(to, |(_, e)| e.min(to))
+        };
+        f(part, end - at);
+        at = end;
+    }
+}
+
+/// An item of `LEONIDA_HEAP_TWIN_SKIP`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Skip {
+    /// One of [`PARTS`], by its protection.
+    Part(u32),
+    /// Title addresses `[from, to)`.
+    Range(u64, u64),
+}
+
+fn hex(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if digits.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+/// The items of a skip list (empty: nothing skipped), or why it does not parse.
+fn parse_skip(list: &str) -> Result<Vec<Skip>, String> {
+    let mut items = Vec::new();
+    for item in list.split([',', '+', ';', ' ', '\t']).map(str::trim).filter(|i| !i.is_empty()) {
+        if let Some((from, to)) = item.split_once('-') {
+            let (Some(from), Some(to)) = (hex(from), hex(to)) else {
+                return Err(format!("{item:?}: a range is <from>-<to> in hex"));
+            };
+            if from >= to {
+                return Err(format!("{item:?}: the range is empty"));
+            }
+            items.push(Skip::Range(from, to));
+        } else {
+            match hex(item) {
+                Some(p) if PARTS.iter().any(|&(q, _)| u64::from(q) == p) => items.push(Skip::Part(p as u32)),
+                _ => return Err(format!("{item:?}: neither <from>-<to> nor one of the heap's parts (0x1004 0x1404 0x8404 0x2404 0x2004)")),
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// The title address ranges the items stand for, for a heap at `base` (parts need one: without, none).
+fn skip_ranges(items: &[Skip], base: u64) -> Vec<(u64, u64)> {
+    items
+        .iter()
+        .filter_map(|&item| match item {
+            Skip::Range(from, to) => Some((from, to)),
+            Skip::Part(p) if base != 0 => part_range(base, p),
+            Skip::Part(_) => None,
+        })
+        .collect()
+}
+
+/// Whether `[at, end)` meets one of `ranges`.
+fn meets(ranges: &[(u64, u64)], at: u64, end: u64) -> bool {
+    ranges.iter().any(|&(from, to)| at < to && from < end)
+}
+
+/// What the skip list keeps out of the twin, resolved once the heap is known: `None` when the list does
+/// not parse (nothing is placed in the twin then).
+fn skips() -> Option<&'static [(u64, u64)]> {
+    static SKIPS: OnceLock<Option<Vec<(u64, u64)>>> = OnceLock::new();
+    SKIPS
+        .get_or_init(|| {
+            let Ok(list) = std::env::var("LEONIDA_HEAP_TWIN_SKIP") else { return Some(Vec::new()) };
+            match parse_skip(&list) {
+                Ok(items) => {
+                    let ranges = skip_ranges(&items, BASE.load(SeqCst));
+                    let said: Vec<String> = ranges.iter().map(|(a, b)| format!("{a:#x}-{b:#x}")).collect();
+                    tracing::info!(list, ranges = said.join(" "), "kept out of the graphics heap's twin, placed as before (LEONIDA_HEAP_TWIN_SKIP)");
+                    Some(ranges)
+                }
+                Err(why) => {
+                    tracing::warn!(list, why, "LEONIDA_HEAP_TWIN_SKIP does not parse: nothing is placed in the graphics heap's twin");
+                    None
+                }
+            }
+        })
+        .as_deref()
+}
+
+/// Whether title memory `[at, end)` (whole 64 KiB pages) goes into the twin: it lies in the part to twin,
+/// `[start, stop)`, and meets nothing skipped (`None`: the skip list did not parse, nothing does).
+fn goes_in(start: u64, stop: u64, skipped: Option<&[(u64, u64)]>, at: u64, end: u64) -> bool {
+    inside(start, stop, at, end - at) && skipped.is_some_and(|s| !meets(s, at, end))
+}
+
 /// The title's heap is private memory at `[at, at + len)` (`xmem`): its twin is made when the first
 /// buffer in it is placed (the host device may not be there yet).
 pub(crate) fn heap_private(at: usize, len: usize) {
@@ -79,6 +233,7 @@ pub(crate) fn heap_private(at: usize, len: usize) {
         return;
     }
     let Some((start, end)) = twin_part(at, len) else { return };
+    BASE.store(at as u64, SeqCst);
     PENDING[0].store(start, SeqCst);
     PENDING[1].store(end, SeqCst);
     tracing::info!(
@@ -120,10 +275,63 @@ static TWIN: OnceLock<Twin> = OnceLock::new();
 /// The twin's `[start, end)` for the quick look on hot paths (end 0: none).
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Since the last line: syncs made, syncs left out (covered), 4 KiB parts copied, microseconds of the
-/// syncs, askings the kernel could not answer, syncs ahead, their microseconds, buffers placed, placements
-/// refused.
-static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Since the last line ([`STATS`]): syncs made at submissions, syncs left out (covered), 4 KiB parts copied
+/// (by both), microseconds of the submissions' syncs (their waits included), askings the kernel could not
+/// answer, syncs ahead, their microseconds, buffers placed, placements refused.
+const SYNCS: usize = 0;
+const LEFT_OUT: usize = 1;
+const PARTS_COPIED: usize = 2;
+const SYNC_US: usize = 3;
+const UNANSWERED: usize = 4;
+const AHEAD: usize = 5;
+const AHEAD_US: usize = 6;
+const PLACED: usize = 7;
+const REFUSED: usize = 8;
+/// Then: parts copied ahead (the rest at submissions); submissions' syncs that waited for the lock (the one
+/// ahead held it), and their microseconds waiting; syncs ahead that waited for a submission's, and theirs;
+/// microseconds asking the kernel and copying (both kinds of sync); the longest submission's sync
+/// (microseconds, not per frame); bytes placed; placements kept out (`LEONIDA_HEAP_TWIN_SKIP`), their bytes;
+/// bytes our steps wrote through ([`wrote_through`]); submissions' syncs that found nothing to copy.
+const PARTS_AHEAD: usize = 9;
+const WAITS: usize = 10;
+const WAIT_US: usize = 11;
+const AHEAD_WAITS: usize = 12;
+const AHEAD_WAIT_US: usize = 13;
+const ASK_US: usize = 14;
+const COPY_US: usize = 15;
+const SYNC_MAX_US: usize = 16;
+const PLACED_BYTES: usize = 17;
+const SKIPPED: usize = 18;
+const SKIPPED_BYTES: usize = 19;
+const THROUGH_BYTES: usize = 20;
+const EMPTY_SYNCS: usize = 21;
+static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+/// Per part ([`PARTS`], then [`OUTSIDE`]), since the last line: bytes the CPU put in the twin (syncs and
+/// writes through), bytes placed in it.
+static PART_WRITTEN: [AtomicU64; OUTSIDE + 1] = [const { AtomicU64::new(0) }; OUTSIDE + 1];
+static PART_PLACED: [AtomicU64; OUTSIDE + 1] = [const { AtomicU64::new(0) }; OUTSIDE + 1];
+
+/// `bytes` of title memory from `at` counted to its parts in `counters`.
+fn count_parts(counters: &[AtomicU64; OUTSIDE + 1], at: u64, bytes: u64) {
+    by_part(BASE.load(Relaxed), at, at.saturating_add(bytes), |p, n| {
+        counters[p].fetch_add(n, Relaxed);
+    });
+}
+
+/// [`SYNC_LOCK`], with the waits counted in `STATS[waits]` and microseconds in `STATS[wait_us]`.
+fn lock_counted(waits: usize, wait_us: usize) -> MutexGuard<'static, ()> {
+    match SYNC_LOCK.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let g = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            STATS[waits].fetch_add(1, Relaxed);
+            STATS[wait_us].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+            g
+        }
+    }
+}
 
 /// Whether the twin is made.
 #[inline]
@@ -165,20 +373,31 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     if !pending_holds(at, end - at) {
         return None;
     }
+    let skipped = skips();
+    if !goes_in(PENDING[0].load(Relaxed) as u64, PENDING[1].load(Relaxed) as u64, skipped, at, end) {
+        let n = STATS[SKIPPED].fetch_add(1, Relaxed) + 1;
+        STATS[SKIPPED_BYTES].fetch_add(len, Relaxed);
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(start = format_args!("{start:#x}"), len, window, "kept out of the graphics heap's twin, placed as before (LEONIDA_HEAP_TWIN_SKIP)");
+        }
+        return None;
+    }
     let host = crate::host::host()?;
     ensure(host);
     let placed = place(&host.device, at, end, start);
     match placed {
         Ok(placed) => {
             crate::inplace::counted(window, len);
-            let n = STATS[7].fetch_add(1, Relaxed) + 1;
+            STATS[PLACED_BYTES].fetch_add(len, Relaxed);
+            count_parts(&PART_PLACED, start, len);
+            let n = STATS[PLACED].fetch_add(1, Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
                 tracing::info!(start = format_args!("{start:#x}"), len, window, "title memory placed in the graphics heap's twin (LEONIDA_HEAP_TWIN)");
             }
             Some(placed)
         }
         Err(why) => {
-            let n = STATS[8].fetch_add(1, Relaxed) + 1;
+            let n = STATS[REFUSED].fetch_add(1, Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "not placed in the graphics heap's twin: a copy as before (LEONIDA_HEAP_TWIN)");
             }
@@ -346,34 +565,41 @@ pub(crate) fn sync() {
     }
     let ours = OURS.swap(false, SeqCst);
     if covered(ours, SEQ.load(SeqCst), SYNCED.load(SeqCst)) {
-        STATS[1].fetch_add(1, Relaxed);
+        STATS[LEFT_OUT].fetch_add(1, Relaxed);
         return;
     }
     let started = std::time::Instant::now();
     // The one ahead ([`ahead`]) may be covering it.
-    let _one = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = lock_counted(WAITS, WAIT_US);
     if covered(ours, SEQ.load(SeqCst), SYNCED.load(SeqCst)) {
-        STATS[1].fetch_add(1, Relaxed);
+        STATS[LEFT_OUT].fetch_add(1, Relaxed);
     } else {
         // (Not all answered: what is pending keeps the next sync from being left out.)
-        if !sync_all() {
+        let (all, copied) = sync_all();
+        if !all {
             OURS.store(true, SeqCst);
         }
-        STATS[0].fetch_add(1, Relaxed);
+        if copied == 0 {
+            STATS[EMPTY_SYNCS].fetch_add(1, Relaxed);
+        }
+        STATS[SYNCS].fetch_add(1, Relaxed);
     }
-    STATS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    let us = started.elapsed().as_micros() as u64;
+    STATS[SYNC_US].fetch_add(us, Relaxed);
+    STATS[SYNC_MAX_US].fetch_max(us, Relaxed);
 }
 
-/// The twin brought up to date (the lock held); false if the kernel could not answer for some of it.
-fn sync_all() -> bool {
+/// The twin brought up to date (the lock held): false if the kernel could not answer for some of it, and
+/// the 4 KiB parts copied.
+fn sync_all() -> (bool, u64) {
     // (Read before the kernel is asked: what the title wrote before this count is in its answer.)
     let seq = SEQ.load(SeqCst);
-    let Some(t) = TWIN.get() else { return true };
-    let all = sync_twin(t);
+    let Some(t) = TWIN.get() else { return (true, 0) };
+    let (all, copied) = sync_twin(t);
     if all {
         SYNCED.fetch_max(seq, SeqCst);
     }
-    all
+    (all, copied)
 }
 
 /// A thread of ours syncing the twin each time the title submits, ahead of our submissions.
@@ -389,12 +615,13 @@ fn ahead() {
                     }
                 }
                 let started = std::time::Instant::now();
-                let all = {
-                    let _one = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let (all, copied) = {
+                    let _one = lock_counted(AHEAD_WAITS, AHEAD_WAIT_US);
                     sync_all()
                 };
-                STATS[5].fetch_add(1, Relaxed);
-                STATS[6].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+                STATS[PARTS_AHEAD].fetch_add(copied, Relaxed);
+                STATS[AHEAD].fetch_add(1, Relaxed);
+                STATS[AHEAD_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
                 // (The kernel did not answer: not again at once, the submissions' own syncs ask meanwhile.)
                 if !all {
                     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -424,45 +651,60 @@ fn pieces(n: usize, used: impl Fn(usize) -> bool, epoch: impl Fn(usize) -> u64, 
     pieces
 }
 
-/// [`sync`] of the twin, piece by piece; false if the kernel could not answer for some of it.
-fn sync_twin(t: &Twin) -> bool {
+/// [`sync`] of the twin, piece by piece: false if the kernel could not answer for some of it, and the 4 KiB
+/// parts copied.
+fn sync_twin(t: &Twin) -> (bool, u64) {
     let mut after = t.after.lock().unwrap_or_else(|e| e.into_inner());
     let runs = pieces(t.used.len(), |c| t.used[c].load(SeqCst), |c| after[c], PIECE);
     let mut all = true;
+    let mut copied = 0;
     for (first, end) in runs {
         let since = after[first];
         let (from, to) = (t.start + first * CHUNK, (t.start + end * CHUNK).min(t.end));
         // SAFETY: `[from, to)` lies in the twin, which is mapped for as long as the process.
         match unsafe { sync_range(from, to, t.mapped + (from - t.start), since) } {
-            Some(now) => after[first..end].iter_mut().for_each(|a| *a = now),
+            Some((now, parts)) => {
+                after[first..end].iter_mut().for_each(|a| *a = now);
+                copied += parts;
+            }
             None => {
-                STATS[4].fetch_add(1, Relaxed);
+                STATS[UNANSWERED].fetch_add(1, Relaxed);
                 all = false;
             }
         }
     }
-    all
+    (all, copied)
 }
 
 /// Copies up what the CPU wrote in title memory `[from, to)` after the asking `since`, to `twin` (the
-/// twin's byte for `from`); the asking it stands under now (`None`: the kernel could not answer).
+/// twin's byte for `from`); the asking it stands under now and the 4 KiB parts copied (`None`: the kernel
+/// could not answer).
 ///
 /// # Safety
 /// `[from, to)` is committed memory the kernel watches, and `twin` has room for `to - from` bytes.
-unsafe fn sync_range(from: usize, to: usize, twin: usize, since: u64) -> Option<u64> {
-    let (now, pages) = crate::watch::writes(from, to, false)?;
+unsafe fn sync_range(from: usize, to: usize, twin: usize, since: u64) -> Option<(u64, u64)> {
+    let asked = std::time::Instant::now();
+    let answer = crate::watch::writes(from, to, false);
     // Only the pages found written after `since`, and of each the 4 KiB parts written since.
-    let pages: Vec<(usize, u64)> = pages.into_iter().filter(|&(_, asking)| asking > since).map(|(p, _)| (p, since)).collect();
-    let parts = crate::watch::parts_written(&pages);
+    let answer = answer.map(|(now, pages)| {
+        let pages: Vec<(usize, u64)> = pages.into_iter().filter(|&(_, asking)| asking > since).map(|(p, _)| (p, since)).collect();
+        let parts = crate::watch::parts_written(&pages);
+        (now, pages, parts)
+    });
+    STATS[ASK_US].fetch_add(asked.elapsed().as_micros() as u64, Relaxed);
+    let (now, pages, parts) = answer?;
     let pages: Vec<usize> = pages.iter().map(|&(p, _)| p).collect();
+    let copying = std::time::Instant::now();
     let mut copied = 0u64;
     for (a, b) in copy_runs(&pages, &parts, from, to) {
         // SAFETY: `[a, b)` lies in `[from, to)`; the caller's promise.
         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, (twin + (a - from)) as *mut u8, b - a) };
         copied += (b - a).div_ceil(4096) as u64;
+        count_parts(&PART_WRITTEN, a as u64, (b - a) as u64);
     }
-    STATS[2].fetch_add(copied, Relaxed);
-    Some(now)
+    STATS[COPY_US].fetch_add(copying.elapsed().as_micros() as u64, Relaxed);
+    STATS[PARTS_COPIED].fetch_add(copied, Relaxed);
+    Some((now, copied))
 }
 
 /// The byte ranges to copy for written `pages` (`crate::watch::PAGE` page numbers, each with its written
@@ -489,6 +731,8 @@ pub(crate) fn wrote_through(at: usize, len: usize) {
     let Some(t) = of(at as u64, len as u64) else { return };
     // SAFETY: the title's memory just written and the twin at the same offset, both inside the twin's range.
     unsafe { std::ptr::copy_nonoverlapping(at as *const u8, (t.mapped + (at - t.start)) as *mut u8, len) };
+    STATS[THROUGH_BYTES].fetch_add(len as u64, Relaxed);
+    count_parts(&PART_WRITTEN, at as u64, len as u64);
 }
 
 /// For the frame-rate line.
@@ -496,20 +740,54 @@ pub(crate) fn log(frames: f64) {
     if !active() {
         return;
     }
-    let s = STATS.each_ref().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9));
+    let frames = frames.max(1e-9);
+    let longest = STATS[SYNC_MAX_US].swap(0, Relaxed) as f64 / 1000.0;
+    let s = STATS.each_ref().map(|s| s.swap(0, Relaxed) as f64 / frames);
+    let mb = |bytes: f64| bytes / f64::from(1 << 20);
+    let per_part = |counters: &[AtomicU64; OUTSIDE + 1]| {
+        let taken = counters.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+        let mut said: Vec<String> = PARTS.iter().zip(&taken).filter(|(_, n)| **n > 0.0).map(|((p, _), n)| format!("{p:#x} {:.2}", mb(*n))).collect();
+        if taken[OUTSIDE] > 0.0 {
+            said.push(format!("outside {:.2}", mb(taken[OUTSIDE])));
+        }
+        if said.is_empty() { "none".to_string() } else { said.join(", ") }
+    };
+    let (written, placed) = (per_part(&PART_WRITTEN), per_part(&PART_PLACED));
+    let in_use = TWIN.get().map_or(0, |t| t.used.iter().filter(|u| u.load(Relaxed)).count() * CHUNK);
+    let ahead_share = if s[PARTS_COPIED] > 0.0 { 100.0 * s[PARTS_AHEAD] / s[PARTS_COPIED] } else { 0.0 };
     tracing::info!(
         "the twin of the title's graphics heap (LEONIDA_HEAP_TWIN=1), per frame: {:.1} syncs ({:.1} left out, covered), {:.0} parts of 4 KiB \
-         copied ({:.1} MB), {:.2} ms; {:.1} askings the kernel could not answer; ahead: {:.1} syncs, {:.2} ms; {:.1} buffers placed, {:.1} refused",
-        s[0],
-        s[1],
-        s[2],
-        s[2] * 4096.0 / f64::from(1 << 20),
-        s[3] / 1000.0,
-        s[4],
-        s[5],
-        s[6] / 1000.0,
-        s[7],
-        s[8],
+         copied ({:.1} MB), {:.2} ms; {:.1} askings the kernel could not answer; ahead: {:.1} syncs, {:.2} ms; {:.1} buffers placed, {:.1} refused; \
+         copied ahead {:.0} % ({:.1} MB ahead, {:.1} MB at submissions, {:.1} submission syncs found nothing); waits for the other sync: \
+         {:.1} at submissions ({:.2} ms), {:.1} ahead ({:.2} ms); kernel askings {:.2} ms, copies {:.2} ms (both kinds), longest submission sync \
+         {:.2} ms; CPU writes into the twin by part, MB: {written} (of them through our steps {:.2}); placed {:.2} MB by part, MB: {placed}; \
+         kept out (LEONIDA_HEAP_TWIN_SKIP): {:.1} placements, {:.2} MB; card reads of the twin are not counted here, at most the {:.0} MB in use",
+        s[SYNCS],
+        s[LEFT_OUT],
+        s[PARTS_COPIED],
+        mb(s[PARTS_COPIED] * 4096.0),
+        s[SYNC_US] / 1000.0,
+        s[UNANSWERED],
+        s[AHEAD],
+        s[AHEAD_US] / 1000.0,
+        s[PLACED],
+        s[REFUSED],
+        ahead_share,
+        mb(s[PARTS_AHEAD] * 4096.0),
+        mb((s[PARTS_COPIED] - s[PARTS_AHEAD]).max(0.0) * 4096.0),
+        s[EMPTY_SYNCS],
+        s[WAITS],
+        s[WAIT_US] / 1000.0,
+        s[AHEAD_WAITS],
+        s[AHEAD_WAIT_US] / 1000.0,
+        s[ASK_US] / 1000.0,
+        s[COPY_US] / 1000.0,
+        longest,
+        mb(s[THROUGH_BYTES]),
+        mb(s[PLACED_BYTES]),
+        s[SKIPPED],
+        mb(s[SKIPPED_BYTES]),
+        mb(in_use as f64),
     );
 }
 
@@ -545,6 +823,113 @@ mod tests {
         sync();
         assert_eq!(SEQ.load(SeqCst), 0);
         assert!(!OURS.load(SeqCst));
+    }
+
+    #[test]
+    fn the_heap_parts_add_up() {
+        let base = 0x3431_0000;
+        let mib: usize = PARTS.iter().map(|&(_, m)| m).sum();
+        assert_eq!(mib << 20, TOTAL);
+        // The twin begins where the third part does: the first two are not in it.
+        assert_eq!(part_range(base, 0x8404), Some((base + PREFIX as u64, base + PREFIX as u64 + (27 << 20))));
+        assert_eq!(part_range(base, 0x1404), Some((base + (10 << 20), base + (11 << 20))));
+        assert_eq!(part_range(base, 0x2004).map(|(_, e)| e), Some(base + TOTAL as u64));
+        assert_eq!(part_range(base, 0x4000), None);
+        assert_eq!(part_of(base, base), 0);
+        assert_eq!(part_of(base, base + PREFIX as u64), 2);
+        assert_eq!(part_of(base, base + TOTAL as u64 - 1), 4);
+        assert_eq!(part_of(base, base + TOTAL as u64), OUTSIDE);
+        assert_eq!(part_of(base, base - 1), OUTSIDE);
+        assert_eq!(part_of(0, base), OUTSIDE);
+    }
+
+    #[test]
+    fn bytes_are_cut_where_parts_meet() {
+        let base = 0x3431_0000u64;
+        let edge = base + PREFIX as u64 + (27 << 20);
+        let mut got = Vec::new();
+        by_part(base, edge - 0x1000, edge + 0x3000, |p, n| got.push((p, n)));
+        assert_eq!(got, vec![(2, 0x1000), (3, 0x3000)]);
+        got.clear();
+        by_part(base, base - 0x2000, base + 0x1000, |p, n| got.push((p, n)));
+        assert_eq!(got, vec![(OUTSIDE, 0x2000), (0, 0x1000)]);
+        got.clear();
+        by_part(0, 0x1000, 0x5000, |p, n| got.push((p, n)));
+        assert_eq!(got, vec![(OUTSIDE, 0x4000)]);
+        got.clear();
+        by_part(base, 0x1000, 0x1000, |p, n| got.push((p, n)));
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn skip_lists_parse() {
+        assert_eq!(parse_skip(""), Ok(vec![]));
+        assert_eq!(parse_skip("  "), Ok(vec![]));
+        assert_eq!(parse_skip("0x2404,0x2004"), Ok(vec![Skip::Part(0x2404), Skip::Part(0x2004)]));
+        assert_eq!(parse_skip("2404 + 0X2004"), Ok(vec![Skip::Part(0x2404), Skip::Part(0x2004)]));
+        assert_eq!(parse_skip("0x34e10000-0x36910000"), Ok(vec![Skip::Range(0x34e1_0000, 0x3691_0000)]));
+        assert_eq!(
+            parse_skip("34e10000-36910000; 0x2004"),
+            Ok(vec![Skip::Range(0x34e1_0000, 0x3691_0000), Skip::Part(0x2004)])
+        );
+        assert!(parse_skip("0x2405").is_err(), "not a part");
+        assert!(parse_skip("wc").is_err());
+        assert!(parse_skip("0x2000-0x1000").is_err(), "empty range");
+        assert!(parse_skip("0x1000-0x1000").is_err());
+        assert!(parse_skip("0x1000-").is_err());
+        assert!(parse_skip("-0x1000").is_err());
+        assert!(parse_skip("0x1000-0xzz").is_err());
+        assert!(parse_skip("0x2004,nonsense").is_err(), "one bad item spoils the list");
+    }
+
+    #[test]
+    fn skip_items_become_ranges() {
+        let base = 0x3431_0000u64;
+        let items = [Skip::Part(0x2404), Skip::Range(0x1000, 0x2000)];
+        let s = base + PREFIX as u64 + (27 << 20);
+        assert_eq!(skip_ranges(&items, base), vec![(s, s + (47 << 20)), (0x1000, 0x2000)]);
+        // No heap known: parts stand for nothing, ranges still do.
+        assert_eq!(skip_ranges(&items, 0), vec![(0x1000, 0x2000)]);
+        assert!(skip_ranges(&[], base).is_empty());
+    }
+
+    #[test]
+    fn what_goes_in_the_twin() {
+        let base = 0x3431_0000u64;
+        let (start, stop) = (base + PREFIX as u64, base + TOTAL as u64);
+        let k64 = 0x1_0000u64;
+        // No list: all of the part to twin, nothing outside it.
+        let none: &[(u64, u64)] = &[];
+        assert!(goes_in(start, stop, Some(none), start, start + k64));
+        assert!(goes_in(start, stop, Some(none), stop - k64, stop));
+        assert!(!goes_in(start, stop, Some(none), start - k64, start));
+        assert!(!goes_in(start, stop, Some(none), stop - k64, stop + k64));
+        assert!(!goes_in(0, 0, Some(none), start, start + k64), "no twin pending");
+        // The plan's R2: only (a) in the twin, 0x2404 and 0x2004 kept out.
+        let r2 = skip_ranges(&parse_skip("0x2404,0x2004").unwrap(), base);
+        let edge = start + (27 << 20);
+        assert!(goes_in(start, stop, Some(&r2), start, start + k64));
+        assert!(goes_in(start, stop, Some(&r2), edge - k64, edge));
+        assert!(!goes_in(start, stop, Some(&r2), edge, edge + k64));
+        assert!(!goes_in(start, stop, Some(&r2), stop - k64, stop));
+        // A buffer across the edge meets a kept-out part: out whole.
+        assert!(!goes_in(start, stop, Some(&r2), edge - k64, edge + k64));
+        // A range kept out by addresses.
+        let by_hand = [(start + k64, start + 2 * k64)];
+        assert!(goes_in(start, stop, Some(&by_hand), start, start + k64));
+        assert!(!goes_in(start, stop, Some(&by_hand), start, start + 2 * k64));
+        assert!(goes_in(start, stop, Some(&by_hand), start + 2 * k64, start + 3 * k64));
+        // A list that does not parse: nothing goes in.
+        assert!(!goes_in(start, stop, None, start, start + k64));
+    }
+
+    #[test]
+    fn ranges_meet() {
+        assert!(meets(&[(0x1000, 0x2000)], 0x1fff, 0x3000));
+        assert!(!meets(&[(0x1000, 0x2000)], 0x2000, 0x3000));
+        assert!(!meets(&[(0x1000, 0x2000)], 0x0, 0x1000));
+        assert!(meets(&[(0x5000, 0x6000), (0x1000, 0x2000)], 0x0, 0x1001));
+        assert!(!meets(&[], 0, u64::MAX));
     }
 
     #[test]
@@ -626,7 +1011,7 @@ mod tests {
         let mut twin = vec![0u8; len];
         let tw = twin.as_mut_ptr() as usize;
         // SAFETY: `[at, at + len)` is committed and watched; the twin has `len` bytes.
-        let first = unsafe { sync_range(at, at + len, tw, 0) }.expect("the kernel watches it");
+        let (first, _) = unsafe { sync_range(at, at + len, tw, 0) }.expect("the kernel watches it");
         // Two writes: one byte in page 1, part 3; a whole part in page 2, part 0.
         // SAFETY: inside the memory made above.
         unsafe {
@@ -634,7 +1019,8 @@ mod tests {
             std::ptr::write_bytes((at + 2 * page) as *mut u8, 0x3c, 4096);
         }
         // SAFETY: as above.
-        let second = unsafe { sync_range(at, at + len, tw, first) }.expect("answered");
+        let (second, copied) = unsafe { sync_range(at, at + len, tw, first) }.expect("answered");
+        assert_eq!(copied, 2, "one part of page 1, one of page 2");
         assert!(second > first);
         assert_eq!(twin[page + 3 * 4096 + 17], 0xa5);
         assert!(twin[2 * page..2 * page + 4096].iter().all(|&b| b == 0x3c));
@@ -642,7 +1028,8 @@ mod tests {
         // here behind the watch's back would be another story, so the twin is changed instead.
         twin[3 * page] = 0x77;
         // SAFETY: as above.
-        let third = unsafe { sync_range(at, at + len, tw, second) }.expect("answered");
+        let (third, copied) = unsafe { sync_range(at, at + len, tw, second) }.expect("answered");
+        assert_eq!(copied, 0);
         assert!(third >= second);
         assert_eq!(twin[3 * page], 0x77, "nothing written since: nothing copied");
         // SAFETY: the memory made above.

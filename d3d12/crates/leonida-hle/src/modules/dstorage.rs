@@ -47,6 +47,7 @@ const FACTORY: Guid = Guid::new(
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
@@ -557,6 +558,14 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Due markers are played by turns: a batch takes its number under `lanes` ([`Scheduler::play_due`])
+    /// and is played once every batch numbered before it has been, `lanes` let go meanwhile. Two threads
+    /// never play markers out of their queue order, so a fence set by the host never goes back to an older
+    /// value, and no worker waits on `lanes` for another thread's markers.
+    turns: AtomicU64,
+    /// The number of the batch whose turn it is, and its change.
+    playing: Mutex<u64>,
+    turn: Condvar,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -733,6 +742,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                turns: AtomicU64::new(0),
+                playing: Mutex::new(0),
+                turn: Condvar::new(),
             })
         })
         .as_ref()?;
@@ -768,6 +780,25 @@ impl Lanes {
     }
 }
 
+/// Runs `play` once every turn numbered before `mine` has ended, then ends `mine`, even if `play` panics (a
+/// fence set reaches `release_held`): the batches after it are not left waiting for ever.
+fn in_turn(playing: &Mutex<u64>, turn: &Condvar, mine: u64, play: impl FnOnce()) {
+    struct Ended<'a>(&'a Mutex<u64>, &'a Condvar, u64);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = self.2 + 1;
+            self.1.notify_all();
+        }
+    }
+    let mut now = playing.lock().unwrap_or_else(|e| e.into_inner());
+    while *now != mine {
+        now = turn.wait(now).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(now);
+    let _ended = Ended(playing, turn, mine);
+    play();
+}
+
 impl Scheduler {
     /// Plays the markers that are due, with the lock let go (a `SetEvent` or a fence set may wake a thread
     /// that wants it), and takes it again.
@@ -776,8 +807,10 @@ impl Scheduler {
         if due.is_empty() {
             return lanes;
         }
+        // Numbered under `lanes`, so the numbers follow the order of `take_due`.
+        let mine = self.turns.fetch_add(1, Ordering::Relaxed);
         drop(lanes);
-        due.into_iter().for_each(Marker::play);
+        in_turn(&self.playing, &self.turn, mine, || due.into_iter().for_each(Marker::play));
         self.finished.notify_all();
         self.lock()
     }
@@ -971,7 +1004,7 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = leonida_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = caught(|| execute(&job.request));
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1819,6 +1852,16 @@ extern "system" fn query_queue1(this: QueueRef, info: *mut u8) {
 /// The decoder's version, for the BCPack cache's keys.
 static BCPACK_VERSION: OnceLock<[u8; 16]> = OnceLock::new();
 
+/// A panic of a request's read (a slice of an unexpected size, a decoder's bug) fails that request instead of
+/// killing its worker, which would leave its request running forever: the queue's status never leaves pending
+/// and `close` waits without end.
+fn caught(run: impl FnOnce() -> Result<(), HRESULT>) -> Result<(), HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        tracing::error!("dstorage: a request's read panicked; the request fails");
+        Err(E_FAIL)
+    })
+}
+
 fn execute(request: &Request) -> Result<(), HRESULT> {
     execute_with(request, super::bcpack_cache::global())
 }
@@ -1873,7 +1916,7 @@ fn execute_with(request: &Request, cache: Option<&super::bcpack_cache::Cache>) -
         let _reading = leonida_gpu::timeline::span("streaming: reading the source");
         read_source(request).map_err(|hr| fail(hr, "reading the source"))?
     };
-    // Leonida (ported from CNF-Larp `larp-hle/src/modules/dstorage/store.rs`): with
+    // Leonida: with
     // `LEONIDA_BCPACK_CACHE=1`, what this request's compressed bytes decoded to on an earlier run.
     // The cache is read and written through a buffer of ours, never the destination: the title's
     // memory can be write-combined (slow to read back), and a bad entry must not land in it.
@@ -2371,6 +2414,30 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn a_panicking_marker_batch_still_ends_its_turn() {
+        let (playing, turn) = (Mutex::new(0u64), Condvar::new());
+        let played = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // Turn 1 waits for turn 0, which panics.
+            let next = s.spawn(|| in_turn(&playing, &turn, 1, || played.store(true, Ordering::SeqCst)));
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                in_turn(&playing, &turn, 0, || panic!("a fence set panicked"))
+            }));
+            assert!(failed.is_err());
+            next.join().unwrap();
+        });
+        assert!(played.load(Ordering::SeqCst));
+        assert_eq!(*playing.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_panicking_read_fails_its_request_and_spares_the_worker() {
+        assert_eq!(caught(|| Ok(())), Ok(()));
+        assert_eq!(caught(|| Err(INVALID_DATA)), Err(INVALID_DATA));
+        assert_eq!(caught(|| panic!("a decoder's bug")), Err(E_FAIL));
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
