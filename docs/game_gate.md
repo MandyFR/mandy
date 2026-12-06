@@ -157,6 +157,48 @@ one adds the guards, the long frames and a bootstrap per metric.
 - `--dry-run` prints the order and every gate command, and the guards' state, without starting anything;
   `--reread <session>` makes the table again from the runs already there. Tests: `python -I tests/test_bench_compare.py`.
 
+## Comparing two A/B capture archives
+
+Use the offline checker on two ZIPs from an A/B capture producer that supplies
+`mandy-ab-capture/1` receipts. The A/B producer uses `.mandy-checksums.tsv` to bind
+the receipt and its evidence to the ZIP. The [numeric gate export](#exporting-numeric-telemetry)
+uses `SHA256SUMS` for its CSV files and writes `summary.json` beside the ZIP.
+The repository test fixture shows a complete example archive writer and receipt in
+[test_ab_archive_compare.py](../tests/test_ab_archive_compare.py).
+Keep the original ZIP names so that the checker can tie each receipt to its run.
+
+| Root member | Required evidence |
+| --- | --- |
+| `comparison-evidence.json` | `Schema`, the `A` or `B` arm, the `Run` name matching the ZIP basename, the plan, runner, build and tape hashes, the base revision, input identities, and process and shutdown observations. |
+| `run.json` | The matching full `BaseRevision`, `BuildSHA256` and `ControllerTapeSHA256`, the `Mode`, and the recorded `Settings`. Set `LEONIDA_INPUT_REPLAY` to the archived tape name or that name under the same run's directory. |
+| `controller-input.tape` | The nonempty replay tape matched by both recorded hashes. |
+| `.mandy-checksums.tsv` | A tab-separated name, byte count and SHA-256 for each evidence member and each archived settings file. |
+
+~~~powershell
+python -I tools/ab_archive_compare.py capture-a.zip capture-b.zip --expect PreparedTtpf
+~~~
+
+Repeat `--expect` for every recorded input that should differ. With no
+declaration, all recorded inputs must match. The checker verifies the size and
+SHA-256 of the evidence members and captured setting files. It binds the receipt to the
+archived build, revision, tape, and arm. It compares plan and runner identity,
+checkpoint and settings, PSO and DXIL inputs, decoded and prepared caches
+separately, recorded runtime settings, and driver and cache evidence.
+The checker compares archived setting files by content and trace destinations
+by enablement. It also compares the start times and frame count of inline timed
+trace schedules. Unverified input files make the comparison incomplete. The
+launcher's default menu settings slot inside a fresh run is optional. When
+there is an archived menu file, the digest describes the captured contents.
+The output contains field names, status flags, and observed exit codes.
+
+| Result | Exit | Meaning |
+| --- | ---: | --- |
+| `Match` | 0 | Both arms reached the target window and shut down cleanly. The plan matches and the differences are exactly the declared ones. |
+| `Different` | 1 | Both arms are complete, with a plan mismatch, an undeclared difference, or a declared change that did not occur. |
+| `Incomplete` | 2 | Evidence for one or both arms is missing, invalid, or shows an early exit, forced stop, device loss, or unconfirmed shutdown. |
+
+The checker works on the recorded evidence. Use the resulting JSON for sharing.
+
 ## Not in this version
 
 - A fixed route from a saved place. The driver mod (`mods/gate_driver`, docs/lua-modding.md) gets through the menus
