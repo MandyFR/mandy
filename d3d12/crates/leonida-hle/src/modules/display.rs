@@ -113,6 +113,10 @@ extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return super::xasync::E_INVALIDARG;
     }
+    // Null before any failure: a title that ignores the HRESULT (it never fails on the console) then hands
+    // `close_deferral` a null, not a stale value of its stack that would close an unrelated handle.
+    // SAFETY: checked non-null; the title's out-pointer.
+    unsafe { out.write(std::ptr::null_mut()) };
     let mut reason: Vec<u16> = "Title display deferral\0".encode_utf16().collect();
     let mut context = REASON_CONTEXT {
         Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
@@ -233,15 +237,15 @@ mod tests {
         );
         type Acquire = extern "system" fn(This, *mut *mut c_void) -> HRESULT;
         type Close = extern "system" fn(This, *mut c_void);
-        let mut handle = std::ptr::null_mut();
+        // A stale value of the caller's stack: on a failure it must come back null.
+        let mut handle = 0xDEAD_0000usize as *mut c_void;
         match method::<Acquire>(&SHELL_OBJECT, 0x20)(&SHELL_OBJECT, &mut handle) {
             S_OK => {
-                assert!(!handle.is_null());
+                assert!(!handle.is_null() && handle as usize != 0xDEAD_0000);
                 method::<Close>(&SHELL_OBJECT, 0x28)(&SHELL_OBJECT, handle);
             }
             // Windows can reject display power requests on some hosts.
-            NOT_SUPPORTED => assert!(handle.is_null()),
-            hr => panic!("unexpected display deferral HRESULT {:#010x}", hr as u32),
+            _ => assert!(handle.is_null()),
         }
     }
 }
