@@ -1,0 +1,33 @@
+[package]
+name = "leonida-tracy"
+description = "Tracy profiler instrumentation: zones, frame marks, thread names; nothing without the `tracy` feature."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# tracy-client 0.19.0 (MIT OR Apache-2.0) with tracy-client-sys 0.30.1, which
+# builds the Tracy 0.14.1 client (BSD-3-Clause): read it with a 0.14.x
+# profiler. Exact versions, as each Tracy release changes the protocol.
+#
+# Features kept to what behaves alike on Windows and under Wine: zones,
+# frames and names only (no sampling, call stacks, context switches or
+# system tracing; no crash handler, the loader has its own). `ondemand`:
+# nothing is recorded before a profiler connects; `only-localhost`: the
+# client listens on 127.0.0.1 alone.
+tracy-client = { version = "=0.19.0", default-features = false, optional = true, features = [
+    "enable",
+    "ondemand",
+    "only-localhost",
+    "broadcast",
+] }
+tracy-client-sys = { version = "=0.30.1", default-features = false, optional = true }
+
+[features]
+# The process is a Tracy client (see `src/lib.rs`).
+tracy = ["dep:tracy-client", "dep:tracy-client-sys"]
+
+[lints]
+workspace = true

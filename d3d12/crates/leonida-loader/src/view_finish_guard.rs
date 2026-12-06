@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 
 //! The title's view finish job kept from turning for ever (`LEONIDA_VIEW_FINISH_GUARD=1`, off by default).
 //!
@@ -92,6 +91,11 @@ static AS_WAS: AtomicUsize = AtomicUsize::new(0);
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the switch asks for the guard.
+/// [`asked`] of the switch as the process environment holds it.
+pub(crate) fn asked_by_env() -> bool {
+    asked(std::env::var(VIEW_FINISH_GUARD_ENV).ok().as_deref())
+}
+
 pub fn asked(switch: Option<&str>) -> bool {
     switch.is_some_and(|value| !value.trim().is_empty() && value.trim() != "0")
 }
@@ -292,9 +296,16 @@ extern "system" fn view_finished(vis: usize) -> u64 {
 /// # Safety
 /// `base` is the mapped title executable whose original BLAKE3 is `hash`, and no title code runs yet.
 pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
-    if !asked(std::env::var(VIEW_FINISH_GUARD_ENV).ok().as_deref())
-        || !crate::hooks::is_build_1_0_2_1(hash)
-    {
+    if !asked_by_env() || !crate::hooks::is_build_1_0_2_1(hash) {
+        return false;
+    }
+    // The title's graphics heap fed by its own announcements (`LEONIDA_EVENT_MEMORY`) detours the same job: the
+    // two exclude each other, and the guard gives way.
+    if crate::heap_events::asked() {
+        tracing::warn!(
+            "{VIEW_FINISH_GUARD_ENV}: not placed, {} is on and detours the same job; the two exclude each other",
+            crate::heap_events::EVENT_MEMORY_ENV
+        );
         return false;
     }
     IMAGE.store(base, Ordering::Release);

@@ -79,12 +79,12 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
-        let min_lod = finite_lod(self.min_lod, 0.0);
-        // Without a mip filter the console clamps sampling to `min_lod`.
-        let max_lod = if self.mip == 0 {
-            min_lod
+        // With mip filtering off the console always samples the base level.
+        let (min_lod, max_lod) = if self.mip == 0 {
+            (0.0, 0.0)
         } else {
-            finite_lod(self.max_lod, min_lod).max(min_lod)
+            let min = finite_lod(self.min_lod, 0.0);
+            (min, finite_lod(self.max_lod, min).max(min))
         };
         let bias = if self.bias.is_nan() {
             0.0
@@ -94,14 +94,17 @@ impl Fields {
         };
         // clamp(x, a, b) + c = clamp(x + c, a + c, b + c): the bias added
         // after the clamp is the host's bias with both bounds moved by it.
-        let (min_lod, max_lod) = if words.follow && self.flags & BIAS_AFTER_CLAMP != 0 {
-            (
-                finite_lod(min_lod + bias, min_lod),
-                finite_lod(max_lod + bias, max_lod),
-            )
-        } else {
-            (min_lod, max_lod)
-        };
+        // Not without a mip filter: RDNA2 then ignores the S#'s LOD fields
+        // and reads the base level (docs/d3d12_vulkan.md, SHADER-539).
+        let (min_lod, max_lod) =
+            if words.follow && self.flags & BIAS_AFTER_CLAMP != 0 && self.mip != 0 {
+                (
+                    finite_lod(min_lod + bias, min_lod),
+                    finite_lod(max_lod + bias, max_lod),
+                )
+            } else {
+                (min_lod, max_lod)
+            };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0], words.follow),
@@ -323,13 +326,13 @@ mod tests {
     }
 
     #[test]
-    fn mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps() {
+    fn mip_none_ignores_lod_and_inverted_lod_range_clamps() {
         let mut w = [0u32; 27];
         w[3] = 0; // mip none
         w[9] = 3.0f32.to_bits();
         w[10] = 8.0f32.to_bits();
         let d = console(&w, true);
-        assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
+        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = 8.0f32.to_bits();
@@ -339,7 +342,7 @@ mod tests {
         w[9] = f32::INFINITY.to_bits();
         w[10] = 8.0f32.to_bits();
         let d = console(&w, true);
-        assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
+        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
 
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();
@@ -460,10 +463,10 @@ mod tests {
         // Off: the flag word is not read.
         let d = console_with(&w, true, Words::OFF);
         assert_eq!((d.MinLOD, d.MaxLOD), (1.0, 6.0));
-        // Without a mip filter the one LOD moves too.
+        // Without a mip filter the base level is read: the bounds stay at 0.
         w[3] = 0;
         let d = console_with(&w, true, ON);
-        assert_eq!((d.MinLOD, d.MaxLOD), (1.5, 1.5));
+        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
         // A negative bias moves them down.
         w[3] = 2;
         w[11] = (-2.0f32).to_bits();

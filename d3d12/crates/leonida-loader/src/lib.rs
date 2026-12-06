@@ -64,10 +64,24 @@ pub mod alias_pool;
 // Leonida: LEONIDA_VIEW_SLOT_RETURN, a `view_pool_free` detour (a freed view slot told to the GPU layer).
 #[cfg(windows)]
 pub mod view_slot_return;
+// Leonida: LEONIDA_EVENT_MEMORY, the title's announcements that its graphics heap is written told to the GPU layer's
+// fed heap.
+#[cfg(windows)]
+pub mod heap_events;
+#[cfg(windows)]
+mod heap_layout;
+#[cfg(windows)]
+pub mod heap_sink;
 // Leonida: two faults of the title fixed in its code: the audio mix's lock without an output (`LEONIDA_AUDIO_MIX_UNLOCK`,
 // on unless 0) and the rain height range read with its view (`LEONIDA_RAIN_RANGE=1`).
 #[cfg(windows)]
 pub mod title_fixes;
+// Leonida: LEONIDA_LIVE_UPSCALER=1, the menu's upscaler taken at the title's frame reset while it runs.
+#[cfg(windows)]
+pub mod upscaler_reset;
+// Leonida: LEONIDA_TEX_EVENTS=check, the title's texture streaming events counted (texture events, phase 0).
+#[cfg(windows)]
+pub mod mip_counts;
 // Leonida: LEONIDA_VIEW_FINISH_GUARD, the view finish job spared objects the frame's instance map lacks.
 #[cfg(windows)]
 pub mod view_finish_guard;
@@ -95,6 +109,15 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+// Leonida: LEONIDA_SUBRENDER_WORKERS, more recording threads than the title's build has: its per-thread
+// static arrays moved out of the image with room behind them (`relocate`), the setters that change every
+// thread's state run again for the added threads (`replay`), and work done right after a call (`after`).
+#[cfg(windows)]
+mod after;
+#[cfg(windows)]
+mod relocate;
+#[cfg(windows)]
+mod replay;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
@@ -119,8 +142,17 @@ pub use threads::disable_thread_calls;
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
+pub use after::call_after;
+#[cfg(windows)]
+pub use relocate::{MoveError, Moved, function_ends, move_data};
+#[cfg(windows)]
+pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
+#[cfg(windows)]
+pub use tls::title_tls_index;
+#[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, WithTitleDlls, before_hooks, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

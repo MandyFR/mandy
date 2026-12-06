@@ -22,6 +22,10 @@
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod commit_breakdown;
+#[cfg(all(windows, feature = "aftermath"))]
+mod aftermath;
+#[cfg(all(windows, feature = "aftermath"))]
+mod pix;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -54,6 +58,8 @@ mod drops;
 mod rootcache;
 pub mod dxgi;
 pub mod fence;
+#[cfg(windows)]
+pub mod fillclose;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
@@ -99,6 +105,11 @@ mod port_journal;
 mod port;
 #[cfg(windows)]
 mod heap_twin;
+pub mod event_memory;
+#[cfg(windows)]
+mod staging;
+#[cfg(windows)]
+mod heapfeed;
 mod fresh_stats;
 #[cfg(windows)]
 pub mod view_slot_return;
@@ -111,6 +122,8 @@ mod land;
 pub mod list;
 #[cfg(windows)]
 pub mod nvprofile;
+// Leonida: LEONIDA_TEX_EVENTS=check, texture memory read against the title's streaming events (phase 0).
+pub mod texcheck;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -242,6 +255,21 @@ pub fn heap_twin_wanted(kind: u32, size: usize) -> bool {
 #[cfg(windows)]
 pub fn title_heap_private(at: usize, len: usize) {
     heap_twin::heap_private(at, len);
+}
+
+/// The title reserved `size` bytes at `at` with allocation type `kind` in its 32-bit space (`xmem`): with
+/// `LEONIDA_EVENT_MEMORY`, the known graphics heap's part to be fed by the title's announcements is noted
+/// (`heapfeed`). Nothing without the switch.
+#[cfg(windows)]
+pub fn event_heap_reserved(kind: u32, at: usize, size: usize) {
+    heapfeed::reserved(kind, at, size);
+}
+
+/// What the loader's detours of the title's announcements that its graphics heap is written call
+/// (`LEONIDA_EVENT_MEMORY`, `leonida_loader::heap_events`; each returns at once without the switch).
+#[cfg(windows)]
+pub mod event_feed {
+    pub use crate::heapfeed::{Event, Region, cards_own, flipped, hooked, on, regions, transient_pool, written};
 }
 
 #[cfg(windows)]

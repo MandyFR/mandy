@@ -422,6 +422,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && base.is_null() {
         leonida_gpu::heap_feed::title_heap_reserved(asked_kind, at as usize, size);
     }
+    // The graphics heap's reservation, for the part its own announcements feed (`LEONIDA_EVENT_MEMORY`).
+    if !at.is_null() && !placeholder {
+        leonida_gpu::event_heap_reserved(kind, at as usize, size);
+    }
     // Write-combined (the console's 0x400): memory the title's CPU writes and
     // does not read (`LEONIDA_WC_NO_BACK`; trustno1-coder/VIctory-NVIDIA
     // 50c15a1, GPL-3.0).
@@ -3646,8 +3650,45 @@ fn set_bufobj_sink() {
     });
 }
 
+/// `LEONIDA_EVENT_MEMORY`: the title's announcements that its graphics heap is written, which
+/// `leonida_loader::heap_events` hears, go to the GPU layer's fed heap (`leonida_gpu::event_feed`).
+fn set_heap_sink() {
+    use leonida_gpu::event_feed as feed;
+    use leonida_loader::heap_sink::{Event as Told, Sink};
+    if !leonida_loader::heap_events::asked() {
+        return;
+    }
+    leonida_loader::heap_sink::set(Sink {
+        on: feed::on,
+        hooked: feed::hooked,
+        written: |address, len, event| {
+            let event = match event {
+                Told::WriteBack => feed::Event::WriteBack,
+                Told::Flip => feed::Event::Flip,
+                Told::TransientRelease => feed::Event::TransientRelease,
+                Told::TransientKick => feed::Event::TransientKick,
+                Told::TransientRetired => feed::Event::TransientRetired,
+                Told::Material => feed::Event::Material,
+                Told::RecordPool => feed::Event::RecordPool,
+                Told::InstanceLists => feed::Event::InstanceLists,
+            };
+            feed::written(address, len, event);
+        },
+        cards_own: feed::cards_own,
+        regions: |named| {
+            let named: Vec<feed::Region> =
+                named.iter().map(|r| feed::Region { name: r.name, from: r.from, to: r.to }).collect();
+            feed::regions(&named);
+        },
+        transient_pool: feed::transient_pool,
+        flipped: feed::flipped,
+    });
+}
+
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
+    #[cfg(windows)]
+    set_heap_sink();
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]
     leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);

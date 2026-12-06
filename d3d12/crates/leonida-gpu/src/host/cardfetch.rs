@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 
 //! The fetch inside a flight (`LEONIDA_CARD_FETCH=1`, off by default).
 //!

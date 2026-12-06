@@ -810,6 +810,27 @@ fn held_at_menu(
     }
 }
 
+/// Leonida: the right stick a script pushes (`leonida.look` of the Lua mods): the two axes' `f32` bit patterns in
+/// one word, so that both are read as set together.
+static SCRIPTED_LOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Leonida: pushes the right stick from a script, each axis -1..1 (0, 0 lets it go; what is not a number is 0).
+/// Unlike a key, it can be pushed part of the way, so the view turns slowly and without steps.
+pub fn set_scripted_look(x: f32, y: f32) {
+    let axis = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+    let bits = u64::from(axis(x).to_bits()) | u64::from(axis(y).to_bits()) << 32;
+    SCRIPTED_LOOK.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The script's push, none while the title's input is held at the menu (`held_at_menu`).
+fn scripted_look(held: bool) -> (f32, f32) {
+    if held {
+        return (0.0, 0.0);
+    }
+    let bits = SCRIPTED_LOOK.load(std::sync::atomic::Ordering::Relaxed);
+    (f32::from_bits(bits as u32), f32::from_bits((bits >> 32) as u32))
+}
+
 impl State {
     fn poll(
         &mut self,
@@ -826,7 +847,13 @@ impl State {
         let held = leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed);
         let (pads, keys, look, mouse) = held_at_menu(held, pads, keys, look, mouse);
         // Leonida: mouse look turns the camera through the right stick of the pad the title plays with.
-        let look = PadState { right_x: look.0, right_y: look.1, ..Default::default() };
+        // Leonida: a script's own push on the right stick (`set_scripted_look`) goes the same way, added to it.
+        let scripted = scripted_look(held);
+        let look = PadState {
+            right_x: (look.0 + scripted.0).clamp(-1.0, 1.0),
+            right_y: (look.1 + scripted.1).clamp(-1.0, 1.0),
+            ..Default::default()
+        };
         let mut pads = pads;
         let pad_keys = keys;
         let keys: Vec<KeyState> = pad_keys

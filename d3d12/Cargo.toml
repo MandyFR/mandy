@@ -24,10 +24,12 @@ leonida-pipeline = { path = "crates/leonida-pipeline" }
 leonida-game = { path = "crates/leonida-game" }
 leonida-menu = { path = "crates/leonida-menu" }
 leonida-lua = { path = "crates/leonida-lua" }
+leonida-tracy = { path = "crates/leonida-tracy" }
 
 # External crates
 anyhow = "1.0.104"
 thiserror = "2.0.21"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

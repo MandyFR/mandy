@@ -87,6 +87,12 @@ pub(crate) struct Pending {
     bulk: AtomicBool,
     /// Made on a thread that needs the host pipeline now ([`now`]): never let go.
     needed: AtomicBool,
+    /// A draw or dispatch with it was already dropped because it was not made in time: the
+    /// next ones wait for it within the frame's bound of [`compute_waits_most`] whatever their
+    /// kind or the ordinary budget ([`ready`]), so a draw made once (a lookup table, a bake)
+    /// is lost at most once, not for the whole scene. `LEONIDA_PIPELINE_DROPPED_ONCE_OFF=1`:
+    /// dropped as often as the budget runs out, as before.
+    dropped_once: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -257,6 +263,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             bulk: AtomicBool::new(false),
             needed: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -690,11 +697,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         let frame = crate::frame::current();
+        let again = dropped_once_on() && p.dropped_once.load(Ordering::Relaxed);
         // (The switch and the kind first: `compute_left` takes a global lock.)
-        if let Some(left) = (p.graphics.is_none() && compute_waits()).then(|| compute_left(frame)).flatten() {
+        if let Some(left) = (again || p.graphics.is_none() && compute_waits()).then(|| compute_left(frame)).flatten() {
             wait_for_compute(p, frame, left);
         } else {
             wait(p, frame);
+        }
+        if p.made.get().is_none() && dropped_once_on() {
+            p.dropped_once.store(true, Ordering::Relaxed);
         }
     }
     p.made.get()?.as_ref()
@@ -722,6 +733,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// meanwhile. The cap keeps a first start from waiting for dozens of them
 /// one after the other in a frame: the title's own watchdog ends the game
 /// when its frames stop for 30 s.
+/// Whether a pipeline that has lost a draw or dispatch once is waited for after that
+/// ([`Pending::dropped_once`]); on unless `LEONIDA_PIPELINE_DROPPED_ONCE_OFF=1`. The wait is
+/// [`wait_for_compute`]'s: never a build on the title's thread, and within what is left of
+/// the frame's [`compute_waits_most`] (3 s), so a cold start cannot stall on many of them.
+fn dropped_once_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_DROPPED_ONCE_OFF").is_none_or(|v| v != "1"))
+}
+
 fn compute_waits() -> bool {
     crate::asked!("LEONIDA_PIPELINE_COMPUTE_WAIT")
 }

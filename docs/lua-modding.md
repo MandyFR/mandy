@@ -108,6 +108,7 @@ Nothing else of the runtime is reachable.
 local page = leonida.menu.page("My mod")
 local on   = page:toggle("Enabled", true, function(value) end, "help text")
 local num  = page:number("Amount", 2.5, {min = 0, max = 10, step = 0.5, decimals = 1, suffix = "x"}, function(value) end)
+local pick = page:choice("Style", {"Cautious", "Normal", "Aggressive"}, 2, function(index) end, "help text")  -- a list to step through; the index starts at 1
 page:action("Do it", function() end, "help text")
 on:get(); on:set(false)          -- read or change what the menu shows
 ```
@@ -183,10 +184,13 @@ chunks only (a precompiled chunk can take the interpreter down), in the mod's en
 runtime offers none and the standard libraries that could reach one are not loaded.
 
 Limits: a call into a mod (loading it, a handler, a menu callback) may run for 200 ms (the load 2 s) of Lua; a loop
-that does not end stops with an error, also inside `pcall`, `xpcall` and `coroutine.resume`, which hand that error
-back instead of swallowing it. Each mod has a Lua state of its own and may use 128 MiB: a mod that holds memory leaves
-the others theirs (all the mods together may use 128 MiB times their number), and `collectgarbage("count")` counts
-its own. A coroutine can still yield through `pcall`.
+that does not end stops with an error, a loop of library calls such as `string.rep` too, also inside `pcall`, `xpcall`
+and `coroutine.resume`, which hand that error back instead of swallowing it. The time is looked at before every
+function call and every 4,000 instructions, so what runs in between ends first: one library call, or up to 4,000
+instructions without a call, which can take long on long strings (`s .. s` copies all of `s` in one instruction).
+Each mod has a Lua state of its own and may use 128 MiB: a mod that holds memory leaves the others theirs (all the
+mods together may use 128 MiB times their number), and `collectgarbage("count")` counts its own. A coroutine can still
+yield through `pcall`.
 
 An error anywhere (the script's own, a handler, a menu callback, a bad argument, an exceeded limit) is logged with
 the mod's name and **disables that mod only**: its handlers, its menu pages and the keys it holds go, the other mods
@@ -247,6 +251,27 @@ keep them on your machine.
 
 - `leonida.teleport(x, y, z [, hold_seconds])` (true line, or nil and why) and `leonida.player_position()` (x, y, z) move
   and read the player by memory, once the runtime knows where the player is (`docs/mod-menu.md`, "Teleport by memory").
+- With `LEONIDA_GAME_ACTIONS=1`, a mod can act in the title through the title's own code, on the title's own thread:
+  - `leonida.game(command)` queues one of the game actions' commands (`"time 12 0"`, `"pause 1"`, `"god 1"`,
+    `"weather RAIN"`): true, or nil and why.
+  - `leonida.natives({ {hash, slot, ...}, ... })` calls natives by their hashes, in this order, on the title's next
+    update (at most 64 a batch, of 32 argument slots each): the batch's ticket, or nil and why. Slots are integers:
+    `leonida.f32_bits(x)` for a float, `leonida.vector_slots(x, y, z)` (two slots) for a vector; an entity reference
+    takes two slots. The arguments are the mod's: a wrong one can end the title. `leonida.native_results()` gives
+    this mod's batches done since its last call, oldest first (no other mod takes them, and a reloaded mod does not
+    get those of the one before): for each native its first four result slots (`leonida.bits_f32(slot [, high])`
+    reads a float from one), or false, and `id`, the batch's ticket.
+    `leonida.native_scratch(i)` is the address of slot `i` (0 to 31, 8 bytes each) of a scratch zeroed before each
+    batch, for a native that writes what it finds through a pointer; what the batch left there is the batch's
+    `scratch` (32 integers).
+    `leonida.spawned_vehicle()` gives the two slots of the vehicle `leonida.game("spawn ...")` made last, as the
+    natives take a vehicle: nil until the title has made it, and from the moment the next spawn is asked.
+  - `leonida.look(x, y)` pushes the right stick that far (-1..1 each axis) until told otherwise: part of the way, so
+    the view turns slowly and with no steps, which held keys cannot do. It is let go when the mod stops.
+  - `leonida.exit([seconds])` ends the run (two seconds on by default, 60 at most); asked again, it changes nothing.
+  `mods\autopilot` (the title's own driving tasks drive the player's vehicle) and
+  `mods\leonida_benchmark` is made of these: the same flight for everyone along `route.txt`, the frame rate of each
+  flight in `report.txt` (it ships disabled; enable a copy and start the title with `LEONIDA_GAME_ACTIONS=1`).
 - God mode, wanted level, vehicles, weapons, weather, time of day: there is no `leonida.player` and no
   `leonida.world` yet. With `LEONIDA_GAME_ACTIONS=1` the F4 menu does wanted level, time of day, weather and the
   title's own cheats through the title's own code (`docs/mod-menu.md`, "Game actions"), and

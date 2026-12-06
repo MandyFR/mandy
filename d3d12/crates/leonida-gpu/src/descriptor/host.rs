@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 
 //! Host descriptor heaps behind the title's shader-visible heaps (decision
 //! 0007, step 3). Translated shaders index the heaps directly at the
@@ -1105,9 +1104,10 @@ pub(crate) struct Spans {
 pub(crate) enum Rule {
     /// When it starts where the older one starts: at the same address
     /// with another length, or within the older one's first [`HEAD`]
-    /// bytes (or the older within its own). No two textures share the
-    /// block of their smallest levels. A view that only reaches into the
-    /// address range of an older texture's larger levels says nothing.
+    /// bytes (or the older within its own), and their bytes overlap:
+    /// textures smaller than [`HEAD`] (linear ones) can share one 4 KiB
+    /// block side by side and stay apart. A view that only reaches into
+    /// the address range of an older texture's larger levels says nothing.
     #[default]
     Start,
     /// Whenever their spans at full size overlap (the rule until run
@@ -1123,7 +1123,8 @@ pub(crate) enum Rule {
 /// The first bytes of a placed texture that are its own under
 /// [`Rule::Start`]: the 4 KiB block its smallest levels share. (Of 129
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
-/// none starts closer than 0x2000 to the one before it.)
+/// none starts closer than 0x2000 to the one before it; textures smaller
+/// than this block can sit closer, side by side, without overlapping.)
 const HEAD: u64 = 4096;
 
 impl Spans {
@@ -1172,6 +1173,9 @@ impl Spans {
             Rule::Start => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                // Linear textures can occupy less than HEAD. Two nearby starts
+                // conflict only if the occupied allocation ranges also intersect.
+                .filter(|&(&at, &(old_end, _))| at < end && start < old_end)
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -1230,7 +1234,11 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+        let first = start.saturating_add(HEAD);
+        if first >= end {
+            return None;
+        }
+        self.by_start.range(first..end).next().map(|(at, _)| *at)
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -8867,6 +8875,25 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(spans.note(2, 0x2000, 0x4000, true).is_empty());
         assert!(spans.note(3, 0x1000, 0x2000, true).is_empty());
         assert_eq!(spans.slots_in(0, u64::MAX), [1]);
+    }
+
+    #[test]
+    fn compact_texture_spans_keep_disjoint_neighbours() {
+        for reverse in [false, true] {
+            let mut spans = Spans::default();
+            let mut textures = [(1, 0x1e00, 0x1f00), (2, 0x1f00, 0x2000), (3, 0x2000, 0x6000)];
+            if reverse { textures.reverse(); }
+            for (slot, start, end) in textures {
+                assert!(spans.note(slot, start, end, true).is_empty());
+            }
+            assert_eq!(spans.slots_holding(0x1e00, 0x1e34), [1]);
+            assert_eq!(spans.slots_holding(0x1f00, 0x1f34), [2]);
+            assert_eq!(spans.slots_holding(0x2000, 0x2040), [3]);
+            assert_eq!(spans.next_start(0x1e00, 0x1f00), None);
+            assert_eq!(spans.note(4, 0x1e80, 0x1f00, true), [1]);
+            assert_eq!(spans.note(5, 0x1f00, 0x1f80, true), [2]);
+            assert_eq!(spans.slots_at(0x2000), [3]);
+        }
     }
 
     /// The rule until run 188 (`LEONIDA_STALE_TEXTURES=overlap`): a view

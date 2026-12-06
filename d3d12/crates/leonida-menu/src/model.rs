@@ -306,8 +306,14 @@ impl Menu {
                         self.apply(&item, Value::Bool(!on), backend);
                     }
                     Kind::Action => self.apply(&item, Value::None, backend),
+                    // A choice is stepped with Left and Right; Enter confirms the one shown (it is set again,
+                    // so what follows the choice is done again).
+                    Kind::Choice(_) => {
+                        let shown = backend.value(item.id);
+                        self.apply(&item, shown, backend);
+                    }
                     // Moved with Left and Right; Enter says how.
-                    Kind::Number { .. } | Kind::Choice(_) => {
+                    Kind::Number { .. } => {
                         self.message = Some(("Use Left and Right to change it.".into(), false));
                     }
                 }
@@ -612,6 +618,17 @@ mod tests {
         m.handle(Input::Right, &mut b);
         m.handle(Input::Right, &mut b);
         assert_eq!(b.value("c"), Value::Index(1));
+    }
+
+    #[test]
+    fn enter_on_a_choice_sets_the_one_shown_again() {
+        let (mut m, mut b) = (menu(), Fake::default());
+        for _ in 0..3 {
+            m.handle(Input::Down, &mut b);
+        }
+        m.handle(Input::Right, &mut b);
+        m.handle(Input::Select, &mut b);
+        assert_eq!(b.done, [("c", Value::Index(1)), ("c", Value::Index(1))]);
     }
 
     #[test]

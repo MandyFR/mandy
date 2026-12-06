@@ -828,9 +828,20 @@ fn library() -> Option<&'static Library> {
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
+        use windows::core::Interface;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the bytes outlive the library (kept beside it); an empty
+        // blob is a null pointer ([`blob_pointer`]); `raw` is ours on success.
         unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
+            (Interface::vtable(device).CreatePipelineLibrary)(
+                Interface::as_raw(device),
+                blob_pointer(bytes),
+                bytes.len(),
+                &ID3D12PipelineLibrary::IID,
+                &mut raw,
+            )
+            .ok()?;
+            ID3D12PipelineLibrary::from_raw(raw).cast()
         }
     };
     if !blob.bytes().is_empty() {
@@ -859,13 +870,27 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    let library = make(&[]).ok()?;
+    let library = match make(&[]) {
+        Ok(library) => library,
+        Err(e) => {
+            tracing::warn!(error = %e, "the host refused an empty pipeline library");
+            return None;
+        }
+    };
     Some(Library {
         library,
         _blob: Blob::None,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
     })
+}
+
+/// The pointer `CreatePipelineLibrary` is given for `bytes`: null for an
+/// empty blob. An empty slice's own pointer is dangling, not null; the
+/// D3D12 runtime takes that with a length of 0, but VKD3D-Proton answers
+/// `E_INVALIDARG` (0x80070057) to it, and the run then kept no library.
+fn blob_pointer(bytes: &[u8]) -> *const core::ffi::c_void {
+    if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr().cast() }
 }
 
 /// A pipeline's name in the library: the hash of what its host
@@ -1490,6 +1515,15 @@ mod tests {
         assert_eq!(label_text(), "x".repeat(LABEL_MOST - 1));
         label(String::new());
         assert_eq!(label_text(), "");
+    }
+
+    #[test]
+    fn an_empty_blob_is_given_as_a_null_pointer() {
+        assert!(blob_pointer(&[]).is_null());
+        let empty: Vec<u8> = Vec::new();
+        assert!(blob_pointer(&empty).is_null());
+        let bytes = [1u8, 2, 3];
+        assert_eq!(blob_pointer(&bytes), bytes.as_ptr().cast());
     }
 
     #[test]

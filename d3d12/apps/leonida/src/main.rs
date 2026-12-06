@@ -3,6 +3,7 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod advisor;
 mod agility;
 mod census;
 mod inspect;
@@ -22,6 +23,8 @@ mod player_context;
 mod player_find;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -255,6 +258,9 @@ fn main() -> Result<()> {
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     let renamed = leonida::apply_settings_names();
     leonida_core::logging::init("info");
+    // With the `tracy` feature, the profiler client (nothing without it).
+    leonida_tracy::start();
+    leonida_tracy::thread_name("leonida: main");
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if leonida_hle::modules::audio::capture::child() {

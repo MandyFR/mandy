@@ -83,6 +83,23 @@ const UPLOADS: usize = 4;
 /// The gap between the panel and the menu below it, at a 1080-line picture.
 const UNDER_PANEL: f32 = 8.0;
 
+/// Where the menu's top left corner goes in a picture `width` wide: against the picture's right side (`LEFT`
+/// from it), at its own top, whether the numbers panel is shown or not, when the menu, `menu_width` wide, fits
+/// there clear of the panel (its right edge `panel.0`, (0, 0) while hidden); else below the panel (its bottom
+/// `panel.1`) on the left, or on the left at the top with the panel hidden.
+fn menu_place(scale: f32, panel: (u32, u32), menu_width: u32, width: u32) -> (f32, f32) {
+    let (left, top, gap) = ((LEFT * scale).round(), (TOP * scale).round(), (UNDER_PANEL * scale).round());
+    let (right, bottom) = (panel.0 as f32, panel.1 as f32);
+    let at_right = width as f32 - left - menu_width as f32;
+    if panel.1 == 0 {
+        (at_right.max(left), top)
+    } else if at_right >= right + gap {
+        (at_right, top)
+    } else {
+        (left, top.max(bottom + gap))
+    }
+}
+
 /// Not drawn for this long, the menu was closed in between: the highlight
 /// band starts where it is, without sliding there.
 const AWAY: f32 = 0.25;
@@ -446,8 +463,8 @@ impl Overlay {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        // Below the numbers panel while that is shown (the menu only).
-        let under = if is_menu { super::panel::lines_taken(height) } else { 0 };
+        // Beside the numbers panel while that is shown, or below it (the menu only).
+        let panel = if is_menu { super::panel::taken(height) } else { (0, 0) };
         let target = host.rtv(Some(back), None);
         let drawn = self.record(
             &host.device,
@@ -456,7 +473,7 @@ impl Overlay {
             (back, target),
             (width, height),
             format,
-            under,
+            panel,
             &frame,
         );
         if let Err(e) = drawn {
@@ -465,9 +482,9 @@ impl Overlay {
         }
     }
 
-    /// Records the menu onto `back` through its view `target`, the menu's
-    /// top no higher than `under` lines down; `keep` holds what the list
-    /// uses until it has run.
+    /// Records the menu onto `back` through its view `target`, clear of the
+    /// numbers panel whose right edge and bottom are `panel` ([`menu_place`]);
+    /// `keep` holds what the list uses until it has run.
     #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
@@ -477,7 +494,7 @@ impl Overlay {
         (back, target): (&ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE),
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
-        under: u32,
+        panel: (u32, u32),
         frame: &leonida_menu::Frame,
     ) -> windows::core::Result<()> {
         let layers = &frame.layers;
@@ -586,16 +603,10 @@ impl Overlay {
                 picture.writable = false;
             }
             list.ResourceBarrier(&before);
-            let top = (TOP * layers.scale).round();
-            let top = if under == 0 {
-                top
-            } else {
-                top.max(under as f32 + (UNDER_PANEL * layers.scale).round())
-            };
             let origin = match frame.origin {
                 // A drawing of the mods' stands where it says.
                 Some((x, y)) => (x as f32, y as f32),
-                None => ((LEFT * layers.scale).round(), top),
+                None => menu_place(layers.scale, panel, layers.width, width),
             };
             let band = if layers.rows == 0 {
                 (-1.0, -1.0)
@@ -946,6 +957,27 @@ pub(super) fn save_shot(
 }
 
 #[cfg(test)]
+mod place_tests {
+    use super::{LEFT, TOP, UNDER_PANEL, menu_place};
+
+    #[test]
+    fn the_menu_goes_to_the_right_side_and_below_the_numbers_panel_when_it_does_not_fit() {
+        // No panel: against the right side too.
+        assert_eq!(menu_place(1.0, (0, 0), 600, 1920), (1920.0 - LEFT - 600.0, TOP));
+        // A picture narrower than the menu: on the left.
+        assert_eq!(menu_place(1.0, (0, 0), 600, 500), (LEFT, TOP));
+        // A panel 500 wide and 700 high: against the right side, at the top.
+        assert_eq!(menu_place(1.0, (500, 700), 600, 1920), (1920.0 - LEFT - 600.0, TOP));
+        // Twice the scale: the margins twice as large.
+        assert_eq!(menu_place(2.0, (1000, 1400), 1200, 3840), (3840.0 - 2.0 * LEFT - 1200.0, 2.0 * TOP));
+        // Just room: the gap to the panel kept.
+        assert_eq!(menu_place(1.0, (1292 - 8, 700), 600, 1920), (1292.0, TOP));
+        // Not room beside: below it.
+        assert_eq!(menu_place(1.0, (1500, 700), 600, 1920), (LEFT, 700.0 + UNDER_PANEL));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use leonida_menu::model::Input;
@@ -1106,6 +1138,8 @@ mod tests {
             let mut overlay = Overlay::idle();
             let mut pictures = Vec::new();
             for under in [0, under] {
+                // A panel as wide as the picture: the menu goes below it.
+                let panel = if under == 0 { (0, 0) } else { (width, under) };
                 let mut target: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -1143,7 +1177,7 @@ mod tests {
                         (&target, view),
                         (width, height),
                         format,
-                        under,
+                        panel,
                         &frame,
                     )
                     .unwrap();
@@ -1171,7 +1205,7 @@ mod tests {
                 "the device survived"
             );
             let l = &frame.layers;
-            let (left, top) = (LEFT as u32, TOP as u32);
+            let top = TOP as u32;
             let mut first = Vec::new();
             for (i, (_, read)) in pictures.iter().enumerate() {
                 let mut data = std::ptr::null_mut();
@@ -1181,6 +1215,9 @@ mod tests {
                 read.Unmap(0, None);
                 let pixel = |x: u32, y: u32| &rows[(y * pitch + x * 4) as usize..][..4];
                 let behind = |x: u32, y: u32| &backdrop[((y * width + x) * 4) as usize..][..4];
+                // The first picture's menu stands against the right side, the
+                // second's (the panel as wide as the picture) on the left.
+                let left = if i == 0 { width - LEFT as u32 - l.width } else { LEFT as u32 };
                 // The second picture's menu starts below the panel's box
                 // and a gap; above it the backdrop is untouched.
                 let top = if i == 0 {
@@ -1199,7 +1236,9 @@ mod tests {
                 assert!(selected[0] > 200 && selected[2] > 200, "{i}: {selected:?}");
                 let other = pixel(left + 300, top + l.rows_top + 4);
                 assert!(other[0] < 80, "{i}: {other:?}");
-                assert_eq!(pixel(1500, 900), behind(1500, 900));
+                // Away from the menu, on the side it is not.
+                let away = if i == 0 { 100 } else { 1500 };
+                assert_eq!(pixel(away, 900), behind(away, 900));
                 if i == 0 {
                     first = rows;
                 }
