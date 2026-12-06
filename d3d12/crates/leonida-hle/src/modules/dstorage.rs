@@ -780,6 +780,25 @@ impl Lanes {
     }
 }
 
+/// Runs `play` once every turn numbered before `mine` has ended, then ends `mine`, even if `play` panics (a
+/// fence set reaches `release_held`): the batches after it are not left waiting for ever.
+fn in_turn(playing: &Mutex<u64>, turn: &Condvar, mine: u64, play: impl FnOnce()) {
+    struct Ended<'a>(&'a Mutex<u64>, &'a Condvar, u64);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = self.2 + 1;
+            self.1.notify_all();
+        }
+    }
+    let mut now = playing.lock().unwrap_or_else(|e| e.into_inner());
+    while *now != mine {
+        now = turn.wait(now).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(now);
+    let _ended = Ended(playing, turn, mine);
+    play();
+}
+
 impl Scheduler {
     /// Plays the markers that are due, with the lock let go (a `SetEvent` or a fence set may wake a thread
     /// that wants it), and takes it again.
@@ -791,14 +810,7 @@ impl Scheduler {
         // Numbered under `lanes`, so the numbers follow the order of `take_due`.
         let mine = self.turns.fetch_add(1, Ordering::Relaxed);
         drop(lanes);
-        let mut playing = self.playing.lock().unwrap_or_else(|e| e.into_inner());
-        while *playing != mine {
-            playing = self.turn.wait(playing).unwrap_or_else(|e| e.into_inner());
-        }
-        due.into_iter().for_each(Marker::play);
-        *playing += 1;
-        drop(playing);
-        self.turn.notify_all();
+        in_turn(&self.playing, &self.turn, mine, || due.into_iter().for_each(Marker::play));
         self.finished.notify_all();
         self.lock()
     }
@@ -2402,6 +2414,23 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn a_panicking_marker_batch_still_ends_its_turn() {
+        let (playing, turn) = (Mutex::new(0u64), Condvar::new());
+        let played = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // Turn 1 waits for turn 0, which panics.
+            let next = s.spawn(|| in_turn(&playing, &turn, 1, || played.store(true, Ordering::SeqCst)));
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                in_turn(&playing, &turn, 0, || panic!("a fence set panicked"))
+            }));
+            assert!(failed.is_err());
+            next.join().unwrap();
+        });
+        assert!(played.load(Ordering::SeqCst));
+        assert_eq!(*playing.lock().unwrap(), 2);
+    }
 
     #[test]
     fn a_panicking_read_fails_its_request_and_spares_the_worker() {
