@@ -20,9 +20,13 @@
 //!   in the maker's pool; the heaps themselves ([`heap_of_pieces`]) are
 //!   counted apart, and what pieces do not take of them is their free
 //!   space.
+//! - The textures the title places (`crate::texheap`): D3D12 Memory
+//!   Allocator's own counts of its heaps and of the pieces taken, read when
+//!   the account is read; the pieces are [`Pool::Streamed`], the rest of
+//!   those heaps is free space.
 //!
-//! Ours differs from the model followed: the textures the title places are not counted here (no heap of their own
-//! in this layer) and there is no card budget; the account is read by [`now`] and written by [`second`].
+//! What is done with the account, the card's budget and what each pool
+//! gives up for it, is `crate::cardmem`; its figures end the line.
 //!
 //! So the pools on the card and the free space of the layer's heaps there
 //! are the card's memory the layer took. The system's count of the card's
@@ -41,7 +45,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -53,8 +57,8 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum Pool {
     /// The textures the title places in its memory and streams: pieces of
-    /// The layer's host textures of the title's streamed textures (not counted here yet),
-    /// kept for the model's class list.
+    /// D3D12 Memory Allocator's heaps (`crate::texheap`), the kept mip
+    /// textures among them (`crate::mips`).
     Streamed = 0,
     /// The title's texture objects (its render targets and the other
     /// textures it makes as objects, `crate::resource` `host_texture`),
@@ -157,8 +161,8 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
 }
 
 /// Bytes alive by pool and place: committed resources, heaps used whole,
-/// pieces of `crate::heaps`' heaps
-/// (read at [`now`]).
+/// pieces of `crate::heaps`' heaps (not `crate::texheap`'s, read at
+/// [`now`]).
 static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
 /// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
 static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -301,8 +305,10 @@ impl Tag {
 pub(crate) struct Account {
     /// Bytes by pool and place.
     pub(crate) pools: [[u64; 2]; N],
-    /// The free space of the layer's heaps by place.
+    /// The free space of the layer's heaps by place, and of it what is in
+    /// the streamed textures' heaps (on the card).
     pub(crate) free: [u64; 2],
+    pub(crate) streamed_free: u64,
 }
 
 impl Account {
@@ -320,55 +326,139 @@ impl Account {
     }
 }
 
-/// Reads the account: atomics, no lock of the layer's.
+/// Reads the account: atomics, and D3D12 Memory Allocator's own counts
+/// (`crate::texheap::bytes`, under the allocator's budget lock, which it
+/// writes only when it asks the system for the budget; no lock of the
+/// layer's).
 pub(crate) fn now() -> Account {
     let mut pools = [[0u64; 2]; N];
     for (p, bytes) in pools.iter_mut().zip(&BYTES) {
         *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
     }
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
-    Account { pools, free: [free_of(0), free_of(1)] }
+    let mut free = [free_of(0), free_of(1)];
+    let [heaps, taken] = [0u64; 2];
+    let streamed_free = heaps.saturating_sub(taken);
+    pools[Pool::Streamed as usize][Place::Card as usize] += taken;
+    free[Place::Card as usize] += streamed_free;
+    Account { pools, free, streamed_free }
+}
+
+/// The title's write-combined heap's allocator object, 0 until named
+/// ([`title_wc_heap`]).
+static TITLE_WC_HEAP: AtomicU64 = AtomicU64::new(0);
+
+/// Names the title's write-combined heap's allocator (the object's address;
+/// `larp_game::hooks::Capacities::wc_heap_allocator`), for the line's
+/// reading of how full that heap is: the title stops at a break when an
+/// allocation finds no room in it.
+pub fn title_wc_heap(allocator: usize) {
+    TITLE_WC_HEAP.store(allocator as u64, Ordering::Relaxed);
+}
+
+/// The title's write-combined heap as its allocator counts it: bytes
+/// handed out, the heap's size, and the largest allocation made so far.
+/// Zeros before the title made the heap.
+fn title_wc_heap_use() -> Option<[u64; 3]> {
+    let allocator = TITLE_WC_HEAP.load(Ordering::Relaxed) as usize;
+    if allocator == 0 {
+        return None;
+    }
+    // SAFETY: a static object of the title's image, named by the build's
+    // table; three aligned u64 fields the title writes under its own lock,
+    // read here as figures for a log line.
+    Some([88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() }))
 }
 
 /// How often the line is written.
 const EVERY: Duration = Duration::from_secs(30);
 
-/// When the line was last written, in milliseconds from [`START`].
+/// When the line was last written, in milliseconds from [`START`]; whether
+/// the card's use was above its budget at the last look.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every [`EVERY`], when it has something to say.
+/// Once a second (the frame line's): writes the account's line every
+/// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) {
-        return;
-    }
+    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
-    let now_ms = start.elapsed().as_millis() as u64;
-    if now_ms < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    let now = start.elapsed().as_millis() as u64;
+    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    let was_over = OVER.swap(over, Ordering::Relaxed);
+    let passed = over && !was_over;
+    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }
-    WRITTEN.store(now_ms, Ordering::Relaxed);
-    let a = now();
-    if a.total(Place::Card) + a.total(Place::Pc) == 0 {
-        return;
-    }
+    WRITTEN.store(now, Ordering::Relaxed);
+    line(groups, passed);
+}
+
+/// The account's line. The kept mip textures' bytes in it are read under
+/// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
+/// the panel.
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let mb = |b: u64| b >> 20;
+    let a = now();
+    let kept = 0;
     let list = |place: Place| {
-        a.largest(place).iter().map(|&(p, b)| format!("{} {}", p.name(), mb(b))).collect::<Vec<_>>().join(", ")
+        a.largest(place)
+            .iter()
+            .map(|&(p, b)| {
+                if p == Pool::Streamed {
+                    format!("{} {} (kept mip textures {})", p.name(), mb(b), mb(kept))
+                } else {
+                    format!("{} {}", p.name(), mb(b))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     };
+    let card = a.total(Place::Card);
+    let system = groups.map_or_else(
+        || "the system reports no figures".to_owned(),
+        |[own, shared]| {
+            format!(
+                "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
+                 use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
+                 pipelines, descriptor heaps): {}",
+                mb(own[1]),
+                mb(own[0]),
+                mb(shared[1]),
+                mb(shared[0]),
+                (own[1] as i64 - card as i64) / (1 << 20)
+            )
+        },
+    );
     tracing::debug!(
-        "the layer's memory on the host device, MB: on the card {}: {}; free in the layer's heaps there {}; in the PC's \
-         memory {}: {}; free in the layer's heaps there {}{}",
-        mb(a.total(Place::Card)),
+        "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+        if passed { ", as the card's use passes its budget" } else { "" },
+        mb(card),
         list(Place::Card),
         mb(a.free[0]),
+        mb(a.streamed_free),
         mb(a.total(Place::Pc)),
         list(Place::Pc),
         mb(a.free[1]),
+        system,
+        match title_wc_heap_use() {
+            Some([used, size, largest]) if size > 0 => format!(
+                "; the title's write-combined heap: {} of {} handed out, its largest allocation {}{}",
+                mb(used),
+                mb(size),
+                mb(largest),
+                ", committed whole".to_owned()
+            ),
+            _ => String::new(),
+        },
         match UNTAGGED.load(Ordering::Relaxed) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
+        String::new()
     );
 }
 

@@ -221,7 +221,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     // drives at every chunk map/unmap. Whole buffers take no such path.
     let no_sparse = match std::env::var("LEONIDA_WINE_NO_SPARSE") {
         Ok(v) => v != "0",
-        Err(_) => crate::event_memory::on_wine(),
+        Err(_) => crate::host::on_wine(),
     };
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
@@ -271,9 +271,6 @@ impl Sparse {
     /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
-        if !crate::event_memory::on() {
-            return None;
-        }
         let host = crate::host::host()?;
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
@@ -460,6 +457,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
+    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
+    let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -472,6 +471,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
+            geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -517,10 +517,13 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
-        host.tiles_send(|queue| update(queue, &mut unmaps));
+        host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
-        host.tiles_send(|queue| update(queue, &mut maps));
+        host.tiles_send(false, |queue| update(queue, &mut maps));
+    }
+    if geometry {
+        host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
@@ -614,13 +617,5 @@ mod tests {
         // Only the pieces' buffers need the second tier: a read of a chunk with no memory may happen there.
         assert_eq!(Class::Positions.tier(), D3D12_TILED_RESOURCES_TIER_1.0);
         assert_eq!(Class::Geometry.tier(), D3D12_TILED_RESOURCES_TIER_2.0);
-    }
-
-    #[test]
-    fn nothing_is_reserved_with_the_switch_off() {
-        // The switch is read once at the start of the process, and these tests run with it unset.
-        if !crate::event_memory::on() {
-            assert!(Sparse::new(1 << 20, 4 << 20, D3D12_RESOURCE_STATE_COMMON, Class::Geometry).is_none());
-        }
     }
 }

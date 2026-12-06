@@ -1,52 +1,91 @@
-//! The layer's allocator of streamed memory, in place of the title's pager (`LEONIDA_EVENT_MEMORY=1`).
+//! The layer's allocator of streamed memory, in place of the title's pager.
 //!
-//! **What it replaces.** The title's pager hands streamed resources address ranges in two windows (A for the CPU,
-//! B for the GPU) and maps pool pages under them. Here the windows are one arena of ordinary private memory,
-//! write-watched like any plain reservation (`crate::watch`), and nothing is mapped or unmapped in it: the loader
-//! replaces the pager's entry points whole (`leonida-loader` `event_pager`) and they call this module. The
-//! pager's init publishes the arena as both windows, so every address the title derives from them (window B to A
-//! and back) is the arena address itself; the title's own windows stay reserved and idle.
+//! **What it replaces.** The title's pager hands streamed resources
+//! address ranges in two windows (A for the CPU, B for the GPU) and
+//! maps pool pages under them with page-mapping calls on its own copy
+//! queue. Here the windows are one
+//! arena of ordinary title memory, write-watched like any plain reservation
+//! (`crate::watch`), and nothing is mapped or unmapped in it: the
+//! front end replaces the pager's entry points whole (`leonida-loader`
+//! `event_pager`) and they call this module. The pager's init
+//! publishes the arena as both windows, so every address the title derives
+//! from them (window B to A and back) is the arena address itself; the
+//! title's own windows stay reserved and idle.
 //!
-//! **The arena.** A reservation of the window's size in the title's own window's address range, made by the
-//! runtime as the title's plain reservations are (`leonida-hle` `xmem` `XMemVirtualAlloc`, registered in
-//! `crate::regions`). Its pages are committed where the title's pager mapped pool pages and decommitted where it
-//! unmapped them: a block's first pages, as many as its chunk's size rounded to 64 KiB (the title maps no more of
-//! a block), and a small page, at the hand-out; all of them when the block or the emptied small page goes back to
-//! the free ones (one a storage read still writes: when it leaves its rest). So what the process has committed
-//! of the arena is what is handed out, and a title or layer access to memory given back faults as it would on the
-//! console once the unmap ran, where it read whatever the next owner wrote. The layer's own reads of title memory
-//! at an address it holds from before a release go through the kernel and fail there (`crate::safecopy`).
+//! **The arena.** A reservation of the window's size in the title's own
+//! window's address range, made by the runtime as the title's plain
+//! reservations are (`leonida-hle` xmem `XMemVirtualAlloc`, registered in
+//! `crate::regions`). Its pages are committed where the title's pager
+//! mapped pool pages and decommitted where it unmapped them: a block's
+//! first pages, as many as its chunk's size rounded to 64 KiB (the title
+//! maps no more of a block), and a small page, at the hand-out; all of them
+//! when the block or the emptied small page goes back to the free ones
+//! (one a storage read still writes: when it leaves its rest). So what the
+//! process has committed of the arena is what is handed out, and a title
+//! or layer access to memory given back faults as it would on the console
+//! once the unmap ran, where it read whatever the next owner wrote. The
+//! layer's own reads of title memory at an address it holds from before a
+//! release go through the kernel and fail there (`crate::safecopy`). Two
+//! of its accesses come after the recording. The rectangle expansion
+//! (`crate::draw`) reads its vertices at the submission: a streamed
+//! buffer's only where a pipeline got no rectangle stage and its vertex
+//! buffer is a piece (the pieces' line counts those reads). It reads a
+//! piece's system copy with a copy that fails instead of faulting
+//! (`crate::safecopy` `copy_known`): a page decommitted by then leaves the
+//! rectangles zeroed and not drawn (counted in the pieces' line), and one
+//! handed out again holds the next owner's bytes, as on the console. A
+//! read-back's rows (`crate::host` `read_backs`) are written to the
+//! address of the title's buffer object, which for a streamed buffer is
+//! its piece's and no memory at all (`crate::pieces`).
 //!
 //! **The shapes.** As the title's pager hands them out:
-//! - A chunk of over 61441 bytes gets a block of its own: 64 KiB pages, a power of two of them, aligned to the
-//!   block's size, from a buddy allocator over the arena's pages ([`Buddy`]); the lowest free address that fits is
-//!   taken.
-//! - A smaller chunk gets 4 KiB slots in a small page (one 64 KiB page of 16 slots); a chunk of the CPU (a
-//!   resource map's virtual chunk) and one of the GPU (a physical chunk) never share a page. The first run of
-//!   free slots that fits is taken, in the lowest page that has one.
-//! - A map with a page count (`small_pages`, the trim of its last virtual chunk) gives back all of that chunk but
-//!   its first slots: its page becomes a small page whose first `small_pages` slots stay handed out.
+//! - A chunk of over 61441 bytes gets a block of its own: 64 KiB pages, a
+//!   power of two of them, aligned to the block's size, from a buddy
+//!   allocator over the arena's pages ([`Buddy`]); the lowest free address
+//!   that fits is taken.
+//! - A smaller chunk gets 4 KiB slots in a small page (one 64 KiB page of 16
+//!   slots); a chunk of the CPU (a resource map's virtual chunk) and one of
+//!   the GPU (a physical chunk) never share a page. The first run of free
+//!   slots that fits is taken, in the lowest page that has one.
+//! - A map with a page count (`small_pages`, the trim of its last virtual
+//!   chunk) gives back all of that chunk but its first slots: its page
+//!   becomes a small page whose first `small_pages` slots stay handed out.
 //!
-//! **The budget.** The title's pool counters are kept as the title's pager keeps them, under the title's own lock
-//! (its pager lock, through the title's lock functions): a block adds its chunk's size rounded to 64 KiB at the
-//! map's success, a new small page adds 64 KiB, a small page emptied takes it back. A map whose estimate does not
-//! fit under the pool's budget is refused and sets the title's starved flag; a new small page is refused when the
-//! counter stands at the budget. The peak is kept. This module keeps its own count from what it holds, for the
-//! frame line beside the title's.
+//! **The budget.** The pool's used count is kept as
+//! the title's pager keeps it, under the title's own lock
+//! (the pager's lock, through the title's lock functions): a block adds
+//! its chunk's size rounded to 64 KiB at the map's success, a new small
+//! page adds 64 KiB, a small page emptied takes it back. A map whose
+//! estimate does not fit under the pool's budget is refused and
+//! sets the starved flag; a new small page is refused when the
+//! counter stands at the budget. The peak is kept. This module keeps its
+//! own count from what it holds, for the frame line beside the title's.
 //!
-//! **Reads in flight.** The title's pager counts a block's users: a storage read into a block holds it from its
-//! enqueue to its batch's poll, so a block released meanwhile is not handed out again until the read is done. Here
-//! a block or an emptied small page that a read the layer serves still writes ([`install`]'s question, answered by
-//! the storage queue) rests until it does not, and is looked at again before the next block is taken. The title's
-//! count leaves at the release, as the title's does.
+//! **The GPU side.** Nothing of the arena is on the card: a buffer whose
+//! memory lies in it has a piece of the layer's buffers (`crate::pieces`),
+//! made from its bytes there and released when the memory comes back here
+//! (a block, a small page's slots), and the ray-tracing structures named
+//! in that memory end with it (`crate::rt::released`). Mip levels hold no
+//! range of the arena: they are held under handles (`crate::mips`). A
+//! loaded texture's bytes come with its chunk and go to the card under a
+//! handle at the place; the pages that hold nothing else stay handed out
+//! and committed, their content given up (`crate::streamed::placed`). Where
+//! the title's pager would have unmapped pages of window B, the texture
+//! events hear it (`crate::texevents::unmapped`).
 //!
-//! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is taken from free space only, so two
-//! live ones cannot overlap; every release is checked against what is live there (a block of that shape, or slots
-//! all handed out), and one that does not match is refused and said loudly ([`breach`]).
+//! **Reads in flight.** The title's pager counts a block's users: a storage
+//! read into a block holds it from its enqueue to its batch's poll, so a
+//! block released meanwhile is not handed out again until the read is done.
+//! Here a block or an emptied small page that a read the layer serves still
+//! writes ([`install`]'s question, answered by the storage queue) rests
+//! until it does not, and is looked at again before the next block is taken.
+//! The title's count leaves at the release, as the title's does.
 //!
-//! What is not here yet, and is for the steps that follow (`docs/event-memory-gaps.md`): the pieces of the buffers
-//! whose memory lies in the arena and the ray-tracing structures named in it (told at each release, as the model
-//! does), and the texture events that hear a GPU block unmapped.
+//! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
+//! taken from free space only, so two live ones cannot overlap; every
+//! release is checked against what is live there (a block of that shape, or
+//! slots all handed out), and one that does not match is refused and said
+//! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -471,6 +510,7 @@ impl State {
     /// free ones (none of them committed); false if the host refused.
     fn commit(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let _zone = leonida_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
@@ -496,6 +536,7 @@ impl State {
     /// the count of committed bytes runs high by them from then on.
     fn decommit(&self, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        let _zone = leonida_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed

@@ -1,4 +1,4 @@
-//! The streaming allocator asks while holding its lock. Do not walk
+//! The streaming pager asks while holding its allocator lock. Do not walk
 //! thousands of queued reads under the storage scheduler's lock for each
 //! block it tries to reuse. Overlaps, duplicates and adjacent requests are
 //! distinct; a read remains indexed until its destination has actually landed.
@@ -77,4 +77,36 @@ mod tests {
         assert!(!idx.meets(0, 1));
     }
 
+    fn replay(count: usize, probes: usize, timing: bool) {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut rng = 0x1254_ed99u32;
+        let mut next = || { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; rng as usize };
+        let mut index = Destinations::default();
+        let live: Vec<_> = (0..count).map(|_| (next() % (192 << 20), 4096 << (next() % 7))).collect();
+        for &dest in &live { index.add(Some(dest)); }
+        let queries: Vec<_> = (0..probes).map(|_| ((next() % 8192) << 16, 65536 << (next() % 3))).collect();
+        let run = |indexed: bool| {
+            let start = Instant::now();
+            let results: Vec<_> = queries.iter().map(|&(a,n)| if indexed { black_box(&index).meets(a,n) }
+                else { scan(black_box(&live), a,n) }).collect();
+            (results, start.elapsed())
+        };
+        let (baseline, _) = run(false);
+        for indexed in if timing { &[false, true, true, false][..] } else { &[true][..] } {
+            let (result, elapsed) = run(*indexed);
+            assert_eq!(baseline, result);
+            if timing { println!("requests={count} probes={probes} indexed={indexed} intersect={} ms={:.3}",
+                result.iter().filter(|&&v| v).count(), elapsed.as_secs_f64() * 1000.0); }
+        }
+    }
+
+    #[test]
+    fn indexed_pager_queries_match_scanning_a_mixed_storage_batch() { replay(500, 2048, false); }
+
+    #[test]
+    #[ignore = "single-thread CPU timing, no title or GPU"]
+    fn compare_chase_sized_stream_batches() {
+        for count in [64, 1024, 4095] { replay(count, 8192, true); }
+    }
 }

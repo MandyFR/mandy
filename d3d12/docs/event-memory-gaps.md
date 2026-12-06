@@ -116,29 +116,25 @@ differs from the model followed:
 ## Streamed memory: reserved buffers and the host's heaps (`leonida-gpu` `made`, `hostmem`, `heaps`, `sparse`)
 
 First step of the textures-and-streamed-memory block, behind `LEONIDA_EVENT_MEMORY=1` (read once at the start; off
-by default). The code is the model's, with the changes below. Nothing in the layer takes a reserved buffer yet: the
-modules are in and compiled, `Sparse::new` answers `None` with the switch off, and with it on until a consumer
-(the pieces of streamed geometry) exists. What is still to come of the block, and what each part rests on, is at the
-end of this section.
+by default). The code is the model's, copied; `made` and `heaps` are byte for byte, `sparse` and `hostmem` differ only
+in the lines below, each with its reason. Nothing in the layer takes a reserved buffer yet (its taker, the pieces of
+streamed geometry, is a later step, and it is the pieces that test the switch before they ask for a reserved buffer,
+as nothing in `Sparse::new` does).
 
-- **`hostmem`** keeps the pools, the places (the card's memory, the PC's), `committed`/`heap`/`piece` and the private
-  data that ends a count when the host destroys an object. Not ported: the read of the streamed textures' heaps (we
-  have no allocator heaps of our own for them: `Pool::Streamed` stays at 0), the card's budget line and what each pool
-  gives up for it, the read of the title's write-combined heap and of the system's own figures, the pool names'
-  translation. The account's line (`hostmem::second`) is written at most every 30 s, at debug level.
-- **`heaps`** is the model's whole: heaps of 128 MiB per kind (card, upload, read-back, shared), pieces on 64 KiB, the
-  fullest heap first, one empty spare per kind. Only `sparse` takes pieces from it here; the other buffer makers of
-  the layer still make committed buffers (the model routes the host copies, ray tracing's buffers and the lists'
-  upload memory through it).
-- **`made`** is the model's; its line is written with `hostmem`'s, with the switch on.
-- **`sparse`** is the model's, with: the queue operations sent on our one host queue (`Host::tiles_send`, called by
-  `sparse::send` from `Host::submit` just before the fed heap's list is put first, so the mappings come before the
-  lists on the same queue); no copy queue, so the model's `geometry_tiles_sent` and `copies_behind_tiles` (the copy
-  queue's wait on the mappings) are not there, and the `Class::Geometry` writes that need them are not made here;
-  `LEONIDA_RT_WHOLE` and `LEONIDA_WINE_NO_SPARSE` are the names of the model's two switches under our prefix; the
-  Wine check is `event_memory::on_wine`.
-- The bilan line (megabytes given back, pages given up, textures sent at the place) is not here yet: it needs the
-  pager's and the textures' parts below.
+- `sparse`: the two switches `LARP_RT_WHOLE` and `LARP_WINE_NO_SPARSE` are `LEONIDA_RT_WHOLE` and
+  `LEONIDA_WINE_NO_SPARSE`. Reason: the other port's name may not appear.
+- `sparse`: `crate::host::on_wine` is added to `host.rs` as the model has it. No difference.
+- `host.rs`: `Host::tiles_send(unmaps, send)` and `Host::geometry_tiles_sent()` have the model's signatures. Their bodies
+  are not the model's: ours has one host queue (`send` is given it; the model's wait of its graphics queue for the
+  compute flights, its mark for the compute queues and its fence signalled for the copy queue are about queues ours
+  does not have). Reason: the model's queue set (graphics, compute, copy) is being ported by another change, which
+  gives these two their bodies; until then they are the one-queue forms.
+- `hostmem`: the model's, with: the pool names are the English fallbacks (our core has no translation table); the
+  streamed textures' allocator heaps are counted as 0 (`crate::texheap`, D3D12 Memory Allocator: not in our layer);
+  the kept mip textures' bytes are 0 until the mip handles are ported (the next step); the title's
+  write-combined heap line says "committed whole" (the model reads its on-demand commit figures from its
+  `wcdemand`, whose counters ours keeps in `leonida-loader`); the card budget's text that ends the line is empty
+  (`crate::cardmem`, the model's card budget, is not part of this block). The account's other parts are as the model's.
 
 ### What the rest of the block rests on (not ported)
 
@@ -206,3 +202,9 @@ Where ours differs:
   decommitted pages failing, or the title's counters moving apart: the pager's line shows the title's pool count
   and the allocator's own); captures and the title's loading screens, where a block handed out wrongly would
   show first; and the log for "broken invariants", which says an allocator check refused something.
+
+### Lint-only differences
+
+Our clippy runs with `-D warnings`: `hostmem::Pool` carries `#[allow(clippy::enum_variant_names)]` (the variant
+`AliasPool`), the pager's two remainders are `is_multiple_of`, `Destinations`' none, and `address_destination`
+uses `then_some`. Nothing else changes in the code for them.

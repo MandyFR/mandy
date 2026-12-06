@@ -2016,11 +2016,18 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
-    /// Runs `f` on the host queue: the reserved buffers' tile mappings (`crate::sparse`, `LEONIDA_EVENT_MEMORY`), which
-    /// the queue orders with the lists sent after them.
-    pub(crate) fn tiles_send(&self, f: impl FnOnce(&ID3D12CommandQueue)) {
-        f(&self.queue);
+    /// Tile mappings of reserved buffers (`crate::sparse`) go to the queue ahead of the submission's lists: `send` puts
+    /// them on the queue it is given. `unmaps` says mappings are taken out (the model's graphics queue goes behind
+    /// every compute flight in the air first; ours has one queue, whose order is that of the calls).
+    pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        let _ = unmaps;
+        send(&self.queue);
     }
+
+    /// A send mapped chunks of the pieces' buffers (`crate::sparse::send`, under the submission lock): the model signals a
+    /// fence of its own behind them for its copy queue. Ours has no copy queue yet (the copy queue is being ported
+    /// from the model by another change); this takes its body then.
+    pub(crate) fn geometry_tiles_sent(&self) {}
 
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
@@ -15351,6 +15358,19 @@ unsafe extern "system" {
 fn direct_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_DIRECT_WRITES").is_none_or(|v| v != "0"))
+}
+
+/// Whether we run under Wine (ntdll exports `wine_get_version`).
+pub(crate) fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
 }
 
 /// Copies host memory into title memory after a submission (what shaders
