@@ -81,7 +81,6 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
 }
 
 /// How many references an object has now.
-#[cfg(windows)]
 pub(crate) fn refs(this: This) -> u32 {
     // SAFETY: `this` is one of our objects, not freed yet.
     unsafe { &*this }.refs.load(Ordering::Acquire)
