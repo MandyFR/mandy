@@ -17,8 +17,9 @@
 //! any is written, and if one is missing or differs, none is placed: each refusal says `hook … not placed` and the
 //! layer keeps the heap as without the switch.
 //!
-//! No site is known yet: they are to be found in our own reading of the 1.0.2.1 executable. Until then [`HOOKS`]
-//! lists each event with no site, and the switch places nothing.
+//! The place of seven of the nine is known ([`Located`], in each hook's `known`): the others (the release of transient
+//! pages and the material writers) have no single function in the 1.0.2.1 image, and the table says so. A hook gets a
+//! [`Site`] only with its detour, which is not written yet, so [`HOOKS`] has no site and the switch places nothing.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -105,24 +106,35 @@ pub(crate) struct Site {
     pub(crate) as_was: &'static AtomicUsize,
 }
 
-/// A hook of the table: the event it tells, what the function does (in our words), and its site if known.
+/// Where a function is in the 1.0.2.1 image, before it has a detour: the same three facts as a [`Site`] has.
+// Read by the placement once a hook gets its detour; until then only the tests read the entry and displacements.
+#[allow(dead_code)]
+pub(crate) struct Located {
+    pub(crate) rva: usize,
+    pub(crate) entry: &'static [u8],
+    pub(crate) rip_relative: &'static [usize],
+}
+
+/// A hook of the table: the event it tells, what the function does (in our words), where the function is if known,
+/// and its site once it has a detour.
 pub(crate) struct Hook {
     pub(crate) event: Event,
     pub(crate) what: &'static str,
+    pub(crate) known: Option<Located>,
     pub(crate) site: Option<Site>,
 }
 
-/// The hooks the fed heap needs (see the module's comment). No site of the build is known yet.
+/// The hooks the fed heap needs (see the module's comment). No detour is written yet, so no site.
 pub(crate) static HOOKS: [Hook; 9] = [
-    Hook { event: Event::WriteBack, what: "the cache write-back of a range", site: None },
-    Hook { event: Event::Flip, what: "the frame heaps' flip", site: None },
-    Hook { event: Event::Transient, what: "the release of transient pages", site: None },
-    Hook { event: Event::Kick, what: "the kick of a command buffer", site: None },
-    Hook { event: Event::Enqueue, what: "the enqueue of a command buffer", site: None },
-    Hook { event: Event::Material, what: "the writers of material constants", site: None },
-    Hook { event: Event::RecordPool, what: "the record pool's writer", site: None },
-    Hook { event: Event::DrawRecord, what: "the draw record's writer", site: None },
-    Hook { event: Event::ViewInstances, what: "the view finish job's instance lists", site: None },
+    Hook { event: Event::WriteBack, what: "the cache write-back of a range", known: Some(Located { rva: 0x04E4_B670, entry: &[0x48, 0x8D, 0x44, 0x0A, 0xFF], rip_relative: &[] }), site: None },
+    Hook { event: Event::Flip, what: "the frame heaps' flip", known: Some(Located { rva: 0x0267_84B0, entry: &[0x0F, 0xB6, 0x05, 0x4D, 0x5E, 0x13, 0x05], rip_relative: &[3] }), site: None },
+    Hook { event: Event::Transient, what: "the release of transient pages", known: None, site: None },
+    Hook { event: Event::Kick, what: "the kick of a command buffer", known: Some(Located { rva: 0x0005_7300, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] }), site: None },
+    Hook { event: Event::Enqueue, what: "the enqueue of a command buffer", known: Some(Located { rva: 0x002A_42D0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] }), site: None },
+    Hook { event: Event::Material, what: "the writers of material constants", known: None, site: None },
+    Hook { event: Event::RecordPool, what: "the record pool's writer", known: Some(Located { rva: 0x04F3_F640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] }), site: None },
+    Hook { event: Event::DrawRecord, what: "the draw record's writer", known: Some(Located { rva: 0x035A_3B80, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] }), site: None },
+    Hook { event: Event::ViewInstances, what: "the view finish job's instance lists", known: Some(Located { rva: 0x0003_1890, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] }), site: None },
 ];
 
 /// Detours placed, and whether placement was tried (`usize::MAX`: not yet).
@@ -173,7 +185,8 @@ unsafe fn place_if(asked: bool, base: usize, hash: &blake3::Hash, hooks: &[Hook]
     for hook in hooks {
         match &hook.site {
             None => {
-                tracing::warn!("{EVENT_MEMORY_ENV}: hook {} ({:?}) not placed: no site of this build is known", hook.what, hook.event);
+                let place = hook.known.as_ref().map_or_else(|| "none known".to_string(), |k| format!("function at {:#x}, no detour yet", k.rva));
+                tracing::warn!("{EVENT_MEMORY_ENV}: hook {} ({:?}) not placed: no site of this build ({place})", hook.what, hook.event);
                 refused += 1;
             }
             // SAFETY: the site lies in the mapped image (as ours); only read.
@@ -242,6 +255,21 @@ mod tests {
     }
 
     #[test]
+    fn the_places_known_are_whole_prologues_and_distinct() {
+        let mut seen = Vec::new();
+        for hook in &HOOKS {
+            let Some(at) = &hook.known else { continue };
+            assert!((5..=15).contains(&at.entry.len()), "{}", hook.what);
+            assert!(at.rip_relative.iter().all(|&o| o + 4 <= at.entry.len()), "{}", hook.what);
+            assert!(!seen.contains(&at.rva), "{}: a place named twice", hook.what);
+            seen.push(at.rva);
+        }
+        // The release of transient pages and the material writers have no single function.
+        let missing: Vec<_> = HOOKS.iter().filter(|h| h.known.is_none()).map(|h| h.event).collect();
+        assert_eq!(missing, [Event::Transient, Event::Material]);
+    }
+
+    #[test]
     fn nothing_is_placed_while_off() {
         let image = [0u8; 64];
         // SAFETY: nothing is read or written: off returns first.
@@ -270,9 +298,10 @@ mod tests {
             Hook {
                 event: Event::WriteBack,
                 what: "a function of ours",
+                known: None,
                 site: Some(Site { rva: 0, entry: &[0x41, 0x57, 0x41, 0x56, 0x53], rip_relative: &[], detour: ours, as_was: &AS_WAS }),
             },
-            Hook { event: Event::Flip, what: "a function with no site", site: None },
+            Hook { event: Event::Flip, what: "a function with no site", known: None, site: None },
         ];
         // SAFETY: a buffer of ours; one hook has no site, so nothing is written.
         assert_eq!(unsafe { place_if(true, code.as_ptr() as usize, &build_hash(), &hooks) }, 0);
@@ -286,6 +315,7 @@ mod tests {
         let hooks = [Hook {
             event: Event::Kick,
             what: "a function of ours",
+            known: None,
             site: Some(Site { rva: 0, entry: &[0x41, 0x57, 0x41, 0x56, 0x53], rip_relative: &[], detour: ours, as_was: &AS_WAS }),
         }];
         // SAFETY: a buffer of ours; the bytes differ, so nothing is written.
