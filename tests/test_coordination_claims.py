@@ -128,6 +128,16 @@ class Closing(unittest.TestCase):
         self.assertEqual(state["AA-1"]["by"], "bob")
         self.assertEqual(state["AA-1"]["date"], datetime.date(2026, 11, 25))
 
+    def test_lines_in_one_comment_take_effect_in_their_order(self):
+        state = claims([
+            comment("ann", "11-20", "claiming: AA-1"),
+            comment("bob", "11-21", "released: AA-1\nclaiming: AA-1"),
+            comment("cy", "11-22", "claiming: BB-2\ndone: BB-2 -> #9"),
+        ])
+        self.assertEqual(sorted(state), ["AA-1"])
+        self.assertEqual(state["AA-1"]["by"], "bob")
+        self.assertEqual(state["AA-1"]["date"], datetime.date(2026, 11, 21))
+
     def test_a_close_before_the_claim_does_not_hide_it(self):
         state = claims([comment("ann", "11-20", "done: AA-1 -> #1"), comment("bob", "11-21", "claiming: AA-1")])
         self.assertEqual(sorted(state), ["AA-1"])
