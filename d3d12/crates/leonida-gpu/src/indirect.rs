@@ -1011,28 +1011,22 @@ void main() {
     }
 
     /// The class gate has to be in `on()`, not just `begin()`: `begin`'s
-    /// `None` also means "no WARP turn". With a strict switch asking for the
-    /// other class, `on` must return before opening a device, so this needs
-    /// no adapter to prove.
+    /// `None` also means "no WARP turn". With a strict class asking for the
+    /// other one, `on_with` must return before opening a device, so this
+    /// needs no adapter -- and touches no process state other tests read.
     #[test]
     fn a_strict_switch_never_opens_the_wrong_adapter() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for (switch, software) in [
-            ("hardware", true),
-            ("card", true),
-            ("warp", false),
-            ("software", false),
+        for (strict, software) in [
+            (Some(false), true), // hardware/card, from a WarpHarness::new
+            (Some(false), true), // card
+            (Some(true), false), // warp, from a hardware harness
+            (Some(true), false), // software
         ] {
-            // SAFETY: this test owns the variable for its duration, under LOCK.
-            unsafe { std::env::set_var("LEONIDA_TEST_ADAPTER", switch) };
             assert!(
-                WarpHarness::on(software).is_none(),
-                "switch={switch} software={software} opened the wrong adapter"
+                WarpHarness::on_with(software, strict).is_none(),
+                "strict={strict:?} software={software} opened the wrong adapter"
             );
         }
-        // SAFETY: the variable was set by this test, still under LOCK.
-        unsafe { std::env::remove_var("LEONIDA_TEST_ADAPTER") };
     }
 
     impl WarpHarness {
@@ -1042,8 +1036,8 @@ void main() {
 
         /// `warp_turn`, taken only when the software adapter is wanted, so a
         /// hardware harness runs beside others.
-        fn begin(software: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
-            match tests_adapter_class(software, strict_test_adapter())? {
+        fn begin(software: bool, strict: Option<bool>) -> Option<std::sync::MutexGuard<'static, ()>> {
+            match tests_adapter_class(software, strict)? {
                 true => Some(warp_turn()),
                 false => None,
             }
@@ -1051,12 +1045,19 @@ void main() {
 
         /// On the software adapter, or the first one (for measurements).
         fn on(software: bool) -> Option<Self> {
+            Self::on_with(software, strict_test_adapter())
+        }
+
+        /// The strict class passed in rather than read from the environment,
+        /// so a test can prove the gate without changing a process-wide
+        /// variable under other running tests.
+        fn on_with(software: bool, strict: Option<bool>) -> Option<Self> {
             // `begin`'s `None` also means "no WARP turn", so it cannot carry
             // the class gate: check here, before opening any device.
-            if tests_adapter_class(software, strict_test_adapter()).is_none() {
+            if tests_adapter_class(software, strict).is_none() {
                 return None;
             }
-            let turn = Self::begin(software);
+            let turn = Self::begin(software, strict);
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
                 let factory: IDXGIFactory4 =
