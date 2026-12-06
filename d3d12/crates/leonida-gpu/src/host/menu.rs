@@ -80,28 +80,20 @@ struct Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Picture,
-    Lighting,
-    Memory,
-    FrameGeneration,
     Display,
     StatsPanel,
     Controls,
-    Tools,
     Advanced,
 }
 
 // The pages, the settings' names, help lines and choices in players' words (leonida-notes PROPOSITION_LIBELLES, 06/12):
 // no internal name in a label (the variable is in the detail panel for support), one word per idea in F1 and the
 // launcher.
-const PAGES: [(Page, &str, &str); 9] = [
-    (Page::Picture, "Picture", "Resolution, upscaling, DLSS and console profile."),
-    (Page::Lighting, "Lighting", "Ray tracing, and the fill light used when it is off."),
-    (Page::Memory, "Memory", "Video memory and texture loading. Change only if asked."),
-    (Page::FrameGeneration, "Frame generation", "Frames made between the rendered ones."),
+const PAGES: [(Page, &str, &str); 5] = [
     (Page::Display, "Display", "Rows marked Live change the picture now. The others apply at the next start."),
+    (Page::Picture, "Graphics", "Upscaling, DLSS, frame generation, ray tracing and console profile."),
     (Page::StatsPanel, "Stats", "F3 cycles: nothing, fps counter, full panel."),
     (Page::Controls, "Controls", "The keys and buttons of the game's own windows."),
-    (Page::Tools, "Tools", "For finding out what went wrong."),
     (Page::Advanced, "Advanced", "Renderer internals, for testing. Leave them as they are unless asked."),
 ];
 
@@ -124,46 +116,32 @@ const ITEMS: &[Item] = &[
     // 1 is what -Resolution makes at the output's own height (1440 on Series X). On Series S it ended the title at
     // its own breakpoint on the loading screen (2026-12-01, RTX 3060), hence the note.
     Item { var: "LEONIDA_RENDER_SCALE", label: "Render resolution", help: "Share of the screen's lines the game draws; lower is faster.", values: &[("", "Game's choice"), ("0.6667", "Quality (67 %)"), ("0.6", "Balanced (60 %)"), ("0.5", "Performance (50 %)"), ("0.3333", "Ultra performance (33 %)"), ("0.75", "75 %"), ("1", "Native (100 %, Series X)")], live: false, page: Page::Picture, group: "Upscaling" },
-    // The lowest scale of the title's own dynamic resolution (-Lowest; the loader's hooks.rs): it picks the scale
-    // above it by itself. The render resolution above wins over it when both are set.
-    Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Dynamic resolution floor", help: "The game lowers its resolution down to this when frames run long.", values: &[("", "Game's choice"), ("0.75", "75 % (1080 of 1440)"), ("0.6667", "67 %"), ("0.5", "50 %")], live: false, page: Page::Picture, group: "Upscaling" },
-    Item { var: "LEONIDA_OWN_UPSCALER", label: "Game's upscaling (no DLSS)", help: "The game's own upscaling instead of FSR on Series S; DLSS is off.", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
     // The picture's sharpening (`crate::compose`, LEONIDA_SHARPEN): DLSS 2.5.1 and later ignore their own sharpness, so
     // this pass is what sharpens, for every upscaler. Read at the start (the pass is built with it), hence not live.
     Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Upscaling" },
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "Change only to compare looks; K is the default.", values: &[("", "Model K (default)"), ("K", "Model K"), ("J", "Model J"), ("M", "Model M"), ("L", "Model L")], live: false, page: Page::Picture, group: "DLSS" },
+    // On Series X the launcher turns DLSS on with it: the generator's depth and motion vectors come from that upscale.
+    // Live between 2x and 6x once it runs; turning it on needs a restart (`live`).
+    Item { var: "LEONIDA_FRAME_GEN", label: "DLSS frame generation", help: "3x and more: RTX 50. With ray tracing, only if asked for.", values: &[("", "Off"), ("2", "2x"), ("3", "3x"), ("4", "4x"), ("5", "5x"), ("6", "6x")], live: false, page: Page::Picture, group: "Frame generation" },
+    // Leonida: AMD's FSR 3 frame generation (crate::fsr), 2X, for cards without DLSS frame generation (RTX 20 and 30).
+    // Turned on, it applies at the next start (the swap chain is FidelityFX's); off and on again while it runs.
+    // `4`: FSR 4's generator where the card is offered it (RDNA 4), FSR 3.1's elsewhere; AUTO: FSR 4 on AMD cards.
+    Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR frame generation", help: "For cards without DLSS frame generation. FSR 4 not tested yet.", values: &[("", "Off"), ("1", "FSR 3"), ("4", "FSR 4 (AMD)"), ("auto", "Auto (FSR 4 on AMD)")], live: false, page: Page::Picture, group: "Frame generation" },
+    Item { var: "LEONIDA_MENU_SMOOTH_MOTION", label: "Smooth Motion (NVIDIA)", help: "NVIDIA's driver doubles the frames shown. RTX 40 and 50.", values: &[("1", "On"), ("0", "Off")], live: false, page: Page::Picture, group: "Frame generation" },
     Item { var: CONSOLE, label: "Console profile", help: "Series S: lighter, for 8 GB cards. Series X: sharper, more memory.", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
     // Series X only, hidden on Series S (`hidden`): the shape the title draws its output in at 1440 lines, read by
     // the loader (`leonida_loader::output_aspect`); unset, the game's own 16:9 output. After Darner (TrustNo1/Darner,
     // GPL-3.0-or-later) #143's ASPECT RATIO row.
     Item { var: OUTPUT_ASPECT, label: "Game picture shape", help: "Series X only: the game really draws wider. No bars, no stretch.", values: &[("", "16:9"), ("16:10", "16:10 (2304x1440)"), ("21:9", "21:9 (3440x1440)"), ("32:9", "32:9 (5120x1440)"), ("4:3", "4:3 (1920x1440)")], live: false, page: Page::Picture, group: "Console" },
-    Item { var: "LEONIDA_ADAPTER", label: "Graphics card", help: "For a PC with several cards. Default: Windows' choice.", values: &[("", "Windows default"), ("#0", "Card 0"), ("#1", "Card 1"), ("#2", "Card 2")], live: false, page: Page::Picture, group: "Console" },
-    // The game patches after VI-Patch that have a switch (docs/vi_patch.md); the loader reads them when it maps the title.
-    Item { var: "LEONIDA_VIPATCH_NO_VIGNETTE", label: "Remove dark corners", help: "Removes the darkening at the edges of the picture.", values: UNSET_ON, live: false, page: Page::Picture, group: "Look" },
     // Frame generation runs with it when asked for (play-nvidia.ps1, `settings_rules`), not on Series X under 20 GB.
-    Item { var: "LEONIDA_HW_RT", label: "Ray tracing", help: "The game's rays on the card's ray-tracing cores. The one to use.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Lighting, group: "Ray tracing" },
+    Item { var: "LEONIDA_HW_RT", label: "Ray tracing", help: "The game's rays on the card's ray-tracing cores. The one to use.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Picture, group: "Ray tracing" },
     // A trial, off by default (`crate::hwrt`): the rays on the card's ray tracing cores, in place of the line above.
-    Item { var: "LEONIDA_AMBIENT", label: "Fill light (no RT)", help: "Lights dark interiors when ray tracing is off.", values: OFF_ON, live: false, page: Page::Lighting, group: "Fill light" },
-    Item { var: "LEONIDA_AMBIENT_AIR", label: "Fill light haze limit", help: "How hazy the fill light may make the air.", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "None")], live: false, page: Page::Lighting, group: "Fill light" },
-    Item { var: "LEONIDA_NULL_SAMPLER_LINEAR", label: "Smooth fallback filter", help: "Smooth filter for textures the game gave none. For testing.", values: UNSET_ON, live: false, page: Page::Lighting, group: "Fill light" },
-    Item { var: "LEONIDA_CARD_BUFFERS_MB", label: "Video memory for game data", help: "Video memory kept for the game's data, in MB. 0 turns it off.", values: &[("1536", "1536"), ("1024", "1024"), ("2048", "2048"), ("512", "512"), ("0", "0 off")], live: false, page: Page::Memory, group: "Card" },
-    Item { var: "LEONIDA_DYNAMIC_SLOTS", label: "Resource slots", help: "Room for textures in view at once. Raise if textures go missing.", values: &[("524288", "524288"), ("262144", "262144"), ("1000000", "1000000")], live: false, page: Page::Memory, group: "Card" },
-    Item { var: "LEONIDA_TEXTURE_NO_WAIT", label: "Don't wait for textures", help: "Fewer hitches; a texture may show late.", values: OFF_ON, live: false, page: Page::Memory, group: "Textures" },
-    Item { var: "LEONIDA_HEAP_RECHECK_EVERY", label: "Texture recheck", help: "Looks again at loaded textures. Fixes some stale ones, costs time.", values: &[("", "Off"), ("60", "Every 60 frames"), ("15", "Every 15 frames")], live: false, page: Page::Memory, group: "Textures" },
-    // On Series X the launcher turns DLSS on with it: the generator's depth and motion vectors come from that upscale.
-    // Live between 2x and 6x once it runs; turning it on needs a restart (`live`).
-    Item { var: "LEONIDA_FRAME_GEN", label: "DLSS frame generation", help: "3x and more: RTX 50. With ray tracing, only if asked for.", values: &[("", "Off"), ("2", "2x"), ("3", "3x"), ("4", "4x"), ("5", "5x"), ("6", "6x")], live: false, page: Page::FrameGeneration, group: "DLSS frame generation" },
-    // Leonida: AMD's FSR 3 frame generation (crate::fsr), 2X, for cards without DLSS frame generation (RTX 20 and 30).
-    // Turned on, it applies at the next start (the swap chain is FidelityFX's); off and on again while it runs.
-    // `4`: FSR 4's generator where the card is offered it (RDNA 4), FSR 3.1's elsewhere; AUTO: FSR 4 on AMD cards.
-    Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR frame generation", help: "For cards without DLSS frame generation. FSR 4 not tested yet.", values: &[("", "Off"), ("1", "FSR 3"), ("4", "FSR 4 (AMD)"), ("auto", "Auto (FSR 4 on AMD)")], live: false, page: Page::FrameGeneration, group: "FSR frame generation" },
-    Item { var: "LEONIDA_MENU_SMOOTH_MOTION", label: "Smooth Motion (NVIDIA)", help: "NVIDIA's driver doubles the frames shown. RTX 40 and 50.", values: &[("1", "On"), ("0", "Off")], live: false, page: Page::FrameGeneration, group: "Driver" },
-    // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
-    Item { var: "LEONIDA_ASPECT", label: "Window shape", help: "Wider windows get bars or stretch, unless the game picture is wide.", values: &[("", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "Your screen's")], live: false, page: Page::Display, group: "Window" },
-    Item { var: "LEONIDA_PRESENT_SCALE", label: "Fill the window", help: "How a 16:9 picture fills a wider window.", values: &[("", "Auto"), ("fit", "Black bars"), ("stretch", "Stretch to fill")], live: true, page: Page::Display, group: "Window" },
+    Item { var: "LEONIDA_AMBIENT", label: "Fill light (no RT)", help: "Lights dark interiors when ray tracing is off.", values: OFF_ON, live: false, page: Page::Picture, group: "Fill light" },
     // Leonida: the title's window borderless over its monitor from the start (leonida-hle's lifecycle.rs); Alt+Enter
     // switches while it runs either way.
     Item { var: "LEONIDA_FULLSCREEN", label: "Fullscreen (no border)", help: "Alt+Enter switches while the game runs", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
+    // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
+    Item { var: "LEONIDA_ASPECT", label: "Window shape", help: "Wider windows get bars or stretch, unless the game picture is wide.", values: &[("", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "Your screen's")], live: false, page: Page::Display, group: "Window" },
     // Leonida: HDR10 output (`super::hdr`), only on a display Windows shows in HDR; else SDR as before.
     // Its help line says whether HDR is shown now, or why not (`hdr_help`).
     Item { var: "LEONIDA_HDR", label: "HDR10", help: "Needs Windows HDR on; applies at the next start", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
@@ -171,15 +149,29 @@ const ITEMS: &[Item] = &[
     // After TrustNo1/Darner's EXPOSURE and GRAY SHADOW LIFT rows (GPL-3.0-or-later).
     Item { var: "LEONIDA_EXPOSURE", label: "Brightness", help: "Brighter or darker picture, SDR and HDR. Menus stay the same.", values: &[("-1", "-1"), ("-0.5", "-0.5"), ("", "0 (normal)"), ("0.5", "+0.5"), ("1", "+1")], live: true, page: Page::Display, group: "Brightness" },
     Item { var: "LEONIDA_SHADOW_LIFT", label: "Brighter shadows", help: "Lifts dark areas, SDR only. Highlights and menus stay.", values: &[("", "Off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3")], live: true, page: Page::Display, group: "Brightness" },
+    // The game patches after VI-Patch that have a switch (docs/vi_patch.md); the loader reads them when it maps the title.
+    Item { var: "LEONIDA_VIPATCH_NO_VIGNETTE", label: "Remove dark corners", help: "Removes the darkening at the edges of the picture.", values: UNSET_ON, live: false, page: Page::Display, group: "Look" },
     // The title's own pace is 60 with the loader's frame-rate patch (`leonida-loader`'s `vipatch.rs`), which is always on.
     Item { var: "LEONIDA_FPS_CAP", label: "Game fps limit", help: "Frames the game draws per second. Frame generation multiplies them.", values: &[("", "60 (game)"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "None")], live: true, page: Page::Display, group: "Frame rate" },
     Item { var: "LEONIDA_FPS_LINE", label: "Fps counter", help: "A small fps counter, top left. F3 shows or hides it.", values: &[("1", "On"), ("0", "Off")], live: true, page: Page::StatsPanel, group: "On screen" },
     Item { var: "LEONIDA_PANEL", label: "Full stats panel", help: "Every measure of this session, for screenshots and support.", values: UNSET_ON, live: true, page: Page::StatsPanel, group: "On screen" },
     // `LEONIDA_PANEL_STYLE=classic`: the old dot letters for the panel, the frame-rate line and this menu (`super::hud`).
     Item { var: "LEONIDA_PANEL_STYLE", label: "Panel style", help: "Classic: the old dot letters, this menu too.", values: &[("", "Modern"), ("classic", "Classic (dots)")], live: false, page: Page::StatsPanel, group: "Look" },
-    Item { var: "LEONIDA_D3D12_DRED", label: "Diagnostic mode", help: "For crash reports: logs what the card did. Much slower.", values: &[("light", "On"), ("", "Off")], live: false, page: Page::Tools, group: "When it crashes" },
-    Item { var: "LEONIDA_NAN_SCRUB", label: "Fix black blotches", help: "Removes black blotches on faces and sky. Shaders rebuild (slow).", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
-    Item { var: "LEONIDA_FETCH_CHECK", label: "Copy-back check", help: "Developer check of data read back from the card.", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
+    // The lowest scale of the title's own dynamic resolution (-Lowest; the loader's hooks.rs): it picks the scale
+    // above it by itself. The render resolution above wins over it when both are set.
+    Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Dynamic resolution floor", help: "The game lowers its resolution down to this when frames run long.", values: &[("", "Game's choice"), ("0.75", "75 % (1080 of 1440)"), ("0.6667", "67 %"), ("0.5", "50 %")], live: false, page: Page::Advanced, group: "Upscaling" },
+    Item { var: "LEONIDA_OWN_UPSCALER", label: "Game's upscaling (no DLSS)", help: "The game's own upscaling instead of FSR on Series S; DLSS is off.", values: UNSET_ON, live: false, page: Page::Advanced, group: "Upscaling" },
+    Item { var: "LEONIDA_ADAPTER", label: "Graphics card", help: "For a PC with several cards. Default: Windows' choice.", values: &[("", "Windows default"), ("#0", "Card 0"), ("#1", "Card 1"), ("#2", "Card 2")], live: false, page: Page::Advanced, group: "Console" },
+    Item { var: "LEONIDA_PRESENT_SCALE", label: "Fill the window", help: "How a 16:9 picture fills a wider window.", values: &[("", "Auto"), ("fit", "Black bars"), ("stretch", "Stretch to fill")], live: true, page: Page::Advanced, group: "Window" },
+    Item { var: "LEONIDA_AMBIENT_AIR", label: "Fill light haze limit", help: "How hazy the fill light may make the air.", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "None")], live: false, page: Page::Advanced, group: "Fill light" },
+    Item { var: "LEONIDA_NULL_SAMPLER_LINEAR", label: "Smooth fallback filter", help: "Smooth filter for textures the game gave none. For testing.", values: UNSET_ON, live: false, page: Page::Advanced, group: "Fill light" },
+    Item { var: "LEONIDA_CARD_BUFFERS_MB", label: "Video memory for game data", help: "Video memory kept for the game's data, in MB. 0 turns it off.", values: &[("1536", "1536"), ("1024", "1024"), ("2048", "2048"), ("512", "512"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Card" },
+    Item { var: "LEONIDA_DYNAMIC_SLOTS", label: "Resource slots", help: "Room for textures in view at once. Raise if textures go missing.", values: &[("524288", "524288"), ("262144", "262144"), ("1000000", "1000000")], live: false, page: Page::Advanced, group: "Card" },
+    Item { var: "LEONIDA_TEXTURE_NO_WAIT", label: "Don't wait for textures", help: "Fewer hitches; a texture may show late.", values: OFF_ON, live: false, page: Page::Advanced, group: "Textures" },
+    Item { var: "LEONIDA_HEAP_RECHECK_EVERY", label: "Texture recheck", help: "Looks again at loaded textures. Fixes some stale ones, costs time.", values: &[("", "Off"), ("60", "Every 60 frames"), ("15", "Every 15 frames")], live: false, page: Page::Advanced, group: "Textures" },
+    Item { var: "LEONIDA_D3D12_DRED", label: "Diagnostic mode", help: "For crash reports: logs what the card did. Much slower.", values: &[("light", "On"), ("", "Off")], live: false, page: Page::Advanced, group: "When it crashes" },
+    Item { var: "LEONIDA_NAN_SCRUB", label: "Fix black blotches", help: "Removes black blotches on faces and sky. Shaders rebuild (slow).", values: OFF_ON, live: false, page: Page::Advanced, group: "Checks" },
+    Item { var: "LEONIDA_FETCH_CHECK", label: "Copy-back check", help: "Developer check of data read back from the card.", values: OFF_ON, live: false, page: Page::Advanced, group: "Checks" },
     Item { var: "LEONIDA_RELAY", label: "Send mode", help: "1 is the launcher's steady mode: fewer glitches, slower.", values: &[("2", "2 fast"), ("1", "1 steady"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },
     Item { var: "LEONIDA_RELAY_COPY", label: "Read back on copy queue", help: "Reads card data on the copy queue, not the drawing one.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
     Item { var: "LEONIDA_WIDE_BACK", label: "Parallel compare", help: "Compares what shaders wrote on several threads.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
@@ -1553,7 +1545,7 @@ mod tests {
         // In the view: the picked setting's panel.
         let menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
         let detail = menu.view().detail.expect("a setting is picked");
-        assert_eq!(detail.title, tr(ITEMS[menu.page_items(Page::Picture)[0]].label));
+        assert_eq!(detail.title, tr(ITEMS[menu.page_items(PAGES[0].0)[0]].label));
         assert_eq!(detail.chosen, Some(0));
     }
 
@@ -1562,7 +1554,7 @@ mod tests {
         use leonida_menu::style::Rect;
         let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
         // A layout as the painter would leave it: two tabs, the first setting's card with two choices, one button.
-        let first = menu.page_items(Page::Picture)[0];
+        let first = menu.page_items(PAGES[0].0)[0];
         let layout = Layout {
             size: (100, 100),
             tabs: vec![Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(10.0, 0.0, 10.0, 10.0)],
@@ -1639,7 +1631,8 @@ mod tests {
     #[test]
     fn the_aspect_ratio_is_a_series_x_choice() {
         let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
-        let (console, aspect, card) = (row(CONSOLE), row(OUTPUT_ASPECT), row("LEONIDA_ADAPTER"));
+        // (On the Graphics page the row after the console's, the aspect left out, is ray tracing.)
+        let (console, aspect, card) = (row(CONSOLE), row(OUTPUT_ASPECT), row("LEONIDA_HW_RT"));
         // The values the loader takes (`leonida_loader::output_aspect::for_aspect`); unset: the game's own output.
         let values: Vec<&str> = ITEMS[aspect].values.iter().map(|(v, _)| *v).collect();
         assert_eq!(values, ["", "16:10", "21:9", "32:9", "4:3"]);
