@@ -182,6 +182,14 @@ macro_rules! once {
     }};
 }
 
+/// The provider version picked when AMD's DLL was loaded (`4.1.2`, `3.1.6`), for the F3 overlay.
+static PICKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The FSR provider AMD's upscaler runs (`4.1.2`; a 3.1.x where the DLL offers no FSR 4), once loaded.
+pub(crate) fn picked() -> Option<&'static str> {
+    PICKED.get().map(String::as_str)
+}
+
 /// Whether the PC upscaler may be loaded for an adapter of vendor `vendor`: AMD's only. Unknown is no.
 pub(crate) fn vendor_allowed(vendor: Option<u32>) -> bool {
     vendor == Some(AMD)
@@ -386,6 +394,9 @@ fn init_amd(device: &ID3D12Device) -> Option<Fsr4> {
         return None;
     }
     let provider = pick_provider(&offered).map(|(id, name)| (id, name.to_owned()));
+    if let Some((_, name)) = &provider {
+        let _ = PICKED.set(name.clone());
+    }
     let card = adapter_name(device);
     tracing::info!(
         card = %card,

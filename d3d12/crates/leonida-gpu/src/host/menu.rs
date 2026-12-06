@@ -113,16 +113,19 @@ const INDIRECT: &str = "How indirect draws are clamped. For testing.";
 const ITEMS: &[Item] = &[
     // Series S: the game's own is FSR, slow here. Series X: its own temporal upscaler; with DLSS (or the stretch) the
     // launcher makes the title upscale through FidelityFX there (LEONIDA_FSR_UPSCALER), where DLSS takes over.
-    Item { var: "LEONIDA_UPSCALE", label: "Upscaling method", help: "DLSS needs an RTX card. Simple resize is the fastest.", values: &[("dlss", "DLSS"), ("stretch", "Simple resize"), ("", "Game's own (slow on Series S)")], live: false, page: Page::Picture, group: "Upscaling" },
+    // `fsr4`: AMD's PC FSR 4 (`crate::fsr4`) on AMD RX 6000 and newer; unset: the title's own FidelityFX FSR 3.1.
+    // What this card cannot run is greyed (`upscale_avail`).
+    Item { var: "LEONIDA_UPSCALE", label: "Upscaling", help: "Who enlarges the picture. Greyed choices do not run on this card. FSR 3.1 is slow on Series S.", values: &[("dlss", "DLSS"), ("fsr4", "FSR 4 (AMD)"), ("", "FSR 3.1 (game's own)"), ("stretch", "Simple resize")], live: false, page: Page::Picture, group: "Image" },
     // DLSS's mode is its render height: of the output's lines 2/3 (quality), 0.6 (balanced), 1/2 (performance), 1/3
     // (ultra performance). Unset: Series S renders its own 2/3; the launcher gives Series X 2/3 with DLSS.
     // 1 is what -Resolution makes at the output's own height (1440 on Series X). On Series S it ended the title at
     // its own breakpoint on the loading screen (2026-12-01, RTX 3060), hence the note.
-    Item { var: "LEONIDA_RENDER_SCALE", label: "Render resolution", help: "Share of the screen's lines the game draws; lower is faster.", values: &[("", "Game's choice"), ("0.6667", "Quality (67 %)"), ("0.6", "Balanced (60 %)"), ("0.5", "Performance (50 %)"), ("0.3333", "Ultra performance (33 %)"), ("0.75", "75 %"), ("1", "DLAA, native (100 %, Series X)")], live: false, page: Page::Picture, group: "Upscaling" },
+    Item { var: "LEONIDA_RENDER_SCALE", label: "Render resolution", help: "Share of the screen's lines the game draws; lower is faster.", values: &[("", "Game's choice"), ("0.6667", "Quality (67 %)"), ("0.6", "Balanced (60 %)"), ("0.5", "Performance (50 %)"), ("0.3333", "Ultra performance (33 %)"), ("0.75", "75 %"), ("1", "DLAA, native (100 %, Series X)")], live: false, page: Page::Picture, group: "Image" },
     // The picture's sharpening (`crate::compose`, LEONIDA_SHARPEN): DLSS 2.5.1 and later ignore their own sharpness, so
     // this pass is what sharpens, for every upscaler. Read at the start (the pass is built with it), hence not live.
-    Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Upscaling" },
-    Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "Change only to compare looks; K is the default.", values: &[("", "Model K (default)"), ("K", "Model K"), ("J", "Model J"), ("M", "Model M"), ("L", "Model L")], live: false, page: Page::Picture, group: "DLSS" },
+    Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Image" },
+    // DLSS's model by its version: K is DLSS 4.0, M and L DLSS 4.5. Greyed unless the upscale is DLSS (`Avail::Needs`).
+    Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS version", help: "Which DLSS model draws the picture. 4.5 is sharper and costs a little more.", values: &[("", "4.0 (K, default)"), ("K", "4.0 (K)"), ("M", "4.5 (M)"), ("L", "4.5 (L)"), ("J", "J (older)")], live: false, page: Page::Picture, group: "DLSS" },
     // Frame generation, one at a time: DLSS's (2x to 6x; on Series X the launcher turns DLSS on with it), AMD's FSR
     // (`4`: FSR 4 where the card is offered it, RDNA 4; auto: FSR 4 on AMD cards) or NVIDIA's driver Smooth Motion.
     // Grouped by maker (NVIDIA's, then AMD's); what this card cannot run is greyed (`framegen_avail`).
@@ -141,6 +144,7 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_FULLSCREEN", label: "Fullscreen (no border)", help: "Alt+Enter switches while the game runs", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
     // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
     Item { var: "LEONIDA_ASPECT", label: "Window shape", help: "Wider windows get bars or stretch, unless the game picture is wide.", values: &[("", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "Your screen's")], live: false, page: Page::Display, group: "Window" },
+    Item { var: "LEONIDA_PRESENT_SCALE", label: "Fill the window", help: "How a 16:9 picture fills a wider window.", values: &[("", "Auto"), ("fit", "Black bars"), ("stretch", "Stretch to fill")], live: true, page: Page::Display, group: "Window" },
     // Leonida: HDR10 output (`super::hdr`), only on a display Windows shows in HDR; else SDR as before.
     // Its help line says whether HDR is shown now, or why not (`hdr_help`).
     Item { var: "LEONIDA_HDR", label: "HDR10", help: "Needs Windows HDR on; applies at the next start", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
@@ -161,7 +165,6 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Dynamic resolution floor", help: "The game lowers its resolution down to this when frames run long.", values: &[("", "Game's choice"), ("0.75", "75 % (1080 of 1440)"), ("0.6667", "67 %"), ("0.5", "50 %")], live: false, page: Page::Advanced, group: "Upscaling" },
     Item { var: "LEONIDA_OWN_UPSCALER", label: "Game's upscaling (no DLSS)", help: "The game's own upscaling instead of FSR on Series S; DLSS is off.", values: UNSET_ON, live: false, page: Page::Advanced, group: "Upscaling" },
     Item { var: "LEONIDA_ADAPTER", label: "Graphics card", help: "For a PC with several cards. Default: Windows' choice.", values: &[("", "Windows default"), ("#0", "Card 0"), ("#1", "Card 1"), ("#2", "Card 2")], live: false, page: Page::Advanced, group: "Console" },
-    Item { var: "LEONIDA_PRESENT_SCALE", label: "Fill the window", help: "How a 16:9 picture fills a wider window.", values: &[("", "Auto"), ("fit", "Black bars"), ("stretch", "Stretch to fill")], live: true, page: Page::Advanced, group: "Window" },
     Item { var: "LEONIDA_AMBIENT_AIR", label: "Fill light haze limit", help: "How hazy the fill light may make the air.", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "None")], live: false, page: Page::Advanced, group: "Fill light" },
     Item { var: "LEONIDA_NULL_SAMPLER_LINEAR", label: "Smooth fallback filter", help: "Smooth filter for textures the game gave none. For testing.", values: UNSET_ON, live: false, page: Page::Advanced, group: "Fill light" },
     Item { var: "LEONIDA_CARD_BUFFERS_MB", label: "Video memory for game data", help: "Video memory kept for the game's data, in MB. 0 turns it off.", values: &[("1536", "1536"), ("1024", "1024"), ("2048", "2048"), ("512", "512"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Card" },
@@ -346,6 +349,14 @@ enum Avail {
     Yes,
     /// Greyed: why (English: `tr` it).
     No(&'static str),
+    /// Greyed by another setting, not by the card: why (English: `tr` it).
+    Needs(&'static str),
+}
+
+impl Avail {
+    fn greyed(self) -> bool {
+        !matches!(self, Avail::Yes)
+    }
 }
 
 const WHY_RTX40: &str = "DLSS 2x and Smooth Motion: RTX 40 and 50 cards";
@@ -353,6 +364,10 @@ const WHY_RTX50: &str = "DLSS 3x-6x: RTX 50 cards only";
 const WHY_RDNA4: &str = "FSR 4: AMD RX 9000 cards; elsewhere FSR 3.1 runs";
 const WHY_MASK_DLSS: &str = "DLSS frame generation: turned off by the launcher for this card";
 const WHY_MASK_SMOOTH: &str = "Smooth Motion: turned off by the launcher for this card";
+const WHY_DLSS: &str = "DLSS: NVIDIA RTX cards";
+const WHY_MASK_UPSCALE: &str = "DLSS: turned off by the launcher for this card";
+const WHY_FSR4_UPSCALE: &str = "FSR 4: AMD RX 6000 and newer";
+const WHY_ONLY_DLSS: &str = "Only with DLSS";
 
 /// The names `-CardMask` gives in the play script's arguments `args` (`LEONIDA_MENU_ARGS`): what the launcher found
 /// this card cannot run (`NoDlss`, `NoFrameGen`, `SmoothMotion`), written `-CardMask 'NoDlss','NoFrameGen'`.
@@ -428,6 +443,29 @@ fn framegen_avail(choice: &str, card: Option<&str>, mask: &[String]) -> Avail {
     }
 }
 
+/// Whether an adapter `name` is an NVIDIA RTX card ("NVIDIA GeForce RTX 3080", "NVIDIA RTX A4000"): DLSS's cards.
+fn rtx(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.eq_ignore_ascii_case("RTX"))
+}
+
+/// Whether upscale `choice` (`LEONIDA_UPSCALE`) runs on the card named `card` (`None`: not known) with the
+/// launcher's `-CardMask` names `mask`. DLSS: an NVIDIA RTX, not masked `NoDlss`; FSR 4: AMD RX 6000 and newer
+/// (`crate::fsr4::fsr4_card`); the title's own and the stretch: every card. A card not known greys nothing by its name.
+fn upscale_avail(choice: &str, card: Option<&str>, mask: &[String]) -> Avail {
+    match choice {
+        "dlss" => match card {
+            Some(name) if !rtx(name) => Avail::No(WHY_DLSS),
+            _ if mask.iter().any(|m| m.eq_ignore_ascii_case("NoDlss")) => Avail::No(WHY_MASK_UPSCALE),
+            _ => Avail::Yes,
+        },
+        "fsr4" => match card {
+            Some(name) if !crate::fsr4::fsr4_card(name) => Avail::No(WHY_FSR4_UPSCALE),
+            _ => Avail::Yes,
+        },
+        _ => Avail::Yes,
+    }
+}
+
 /// The detail panel's lines on what this card can run of a row whose choices are `avail`, `chosen` the one made:
 /// the chosen one greyed (Warn), then why each greyed group is greyed (Info), each once. The reasons
 /// show whenever the row is picked, since the arrows step over the greyed choices.
@@ -439,7 +477,7 @@ fn avail_lines(avail: &[Avail], chosen: Option<usize>) -> Vec<(String, Tone)> {
         told.push(why);
     }
     for a in avail {
-        if let Avail::No(why) = a
+        if let Avail::No(why) | Avail::Needs(why) = a
             && !told.contains(why)
         {
             told.push(why);
@@ -816,17 +854,24 @@ impl Menu {
     /// What this card can run of item `i`'s choices (empty: a row that greys nothing).
     fn avail(&self, i: usize) -> Vec<Avail> {
         let item = &ITEMS[i];
-        if item.var != FRAMEGEN {
-            return Vec::new();
+        if item.var == "LEONIDA_DLSS_PRESET" {
+            // DLSS's model counts only with the DLSS upscale: greyed whole otherwise.
+            let dlss = ITEMS.iter().position(|it| it.var == "LEONIDA_UPSCALE").is_some_and(|u| self.values[u] == "dlss");
+            return if dlss { Vec::new() } else { vec![Avail::Needs(WHY_ONLY_DLSS); item.values.len()] };
         }
+        let pick: fn(&str, Option<&str>, &[String]) -> Avail = match item.var {
+            FRAMEGEN => framegen_avail,
+            "LEONIDA_UPSCALE" => upscale_avail,
+            _ => return Vec::new(),
+        };
         let (name, args) = self.card();
         let mask = card_mask(&args);
-        item.values.iter().map(|(v, _)| framegen_avail(v, name.as_deref(), &mask)).collect()
+        item.values.iter().map(|(v, _)| pick(v, name.as_deref(), &mask)).collect()
     }
 
     /// Which of item `i`'s choices are greyed (empty: none).
     fn disabled(&self, i: usize) -> Vec<bool> {
-        self.avail(i).iter().map(|a| matches!(a, Avail::No(_))).collect()
+        self.avail(i).iter().map(|a| a.greyed()).collect()
     }
 
     /// Whether the launcher's look is drawn (not asked off, and it can be).
@@ -962,7 +1007,7 @@ impl Menu {
         let avail = self.avail(i);
         let mut lines = avail_lines(&avail, card.chosen);
         lines.extend(status_lines(item, &self.values[i], &self.started[i], &shown_now, &self.card().1, live(item)));
-        let disabled = avail.iter().map(|a| matches!(a, Avail::No(_))).collect();
+        let disabled = avail.iter().map(|a| a.greyed()).collect();
         Detail { title: card.label, text: card.help, choices: card.values, chosen: card.chosen, disabled, status: lines }
     }
     /// A key of the launcher's look while the menu is open.
@@ -1621,7 +1666,8 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
+        // A card not known: nothing greyed (this PC's own card would grey some upscalers).
+        let mut menu = menu_on(None, "");
         let n = ITEMS[0].values.len();
         for _ in 0..n {
             menu.change(0, 1);
@@ -1743,6 +1789,10 @@ mod tests {
             WHY_RDNA4,
             WHY_MASK_DLSS,
             WHY_MASK_SMOOTH,
+            WHY_DLSS,
+            WHY_MASK_UPSCALE,
+            WHY_FSR4_UPSCALE,
+            WHY_ONLY_DLSS,
         ]);
         // The HDR10 row's help line in each state (`hdr_help`).
         use super::super::hdr::{Status, status_line};
@@ -2032,6 +2082,90 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         ITEMS[row].values.iter().zip(menu.disabled(row)).filter(|(_, off)| *off).map(|((v, _), _)| *v).collect()
     }
 
+    fn upscale_row() -> usize {
+        ITEMS.iter().position(|i| i.var == "LEONIDA_UPSCALE").unwrap()
+    }
+
+    fn dlss_row() -> usize {
+        ITEMS.iter().position(|i| i.var == "LEONIDA_DLSS_PRESET").unwrap()
+    }
+
+    /// The upscale choices greyed on the card `name` with the play script's arguments `args`.
+    fn upscale_greyed(name: Option<&str>, args: &str) -> Vec<&'static str> {
+        let menu = menu_on(name, args);
+        let row = upscale_row();
+        ITEMS[row].values.iter().zip(menu.disabled(row)).filter(|(_, off)| *off).map(|((v, _), _)| *v).collect()
+    }
+
+    #[test]
+    fn the_upscale_row_names_each_upscaler_with_the_stored_values_kept() {
+        let row = &ITEMS[upscale_row()];
+        assert_eq!((row.label, row.group), ("Upscaling", "Image"));
+        assert_eq!(row.values, [("dlss", "DLSS"), ("fsr4", "FSR 4 (AMD)"), ("", "FSR 3.1 (game's own)"), ("stretch", "Simple resize")]);
+        let dlss = &ITEMS[dlss_row()];
+        assert_eq!(dlss.label, "DLSS version");
+        let values: Vec<&str> = dlss.values.iter().map(|(v, _)| *v).collect();
+        assert_eq!(values, ["", "K", "M", "L", "J"]);
+        // Fill the window: on the Display page, right after the window's shape.
+        let shape = ITEMS.iter().position(|i| i.var == "LEONIDA_ASPECT").unwrap();
+        assert_eq!((ITEMS[shape + 1].var, ITEMS[shape + 1].page, ITEMS[shape + 1].group), ("LEONIDA_PRESENT_SCALE", Page::Display, "Window"));
+    }
+
+    #[test]
+    fn what_each_card_can_run_of_the_upscalers() {
+        // NVIDIA RTX: DLSS, not FSR 4.
+        assert_eq!(upscale_greyed(Some("NVIDIA GeForce RTX 4070"), ""), ["fsr4"]);
+        assert_eq!(upscale_greyed(Some("NVIDIA GeForce RTX 3080"), ""), ["fsr4"]);
+        // GTX: neither.
+        assert_eq!(upscale_greyed(Some("NVIDIA GeForce GTX 1660 SUPER"), ""), ["dlss", "fsr4"]);
+        // AMD RX 6000 and newer: FSR 4, not DLSS.
+        assert_eq!(upscale_greyed(Some("AMD Radeon RX 6750 XT"), ""), ["dlss"]);
+        assert_eq!(upscale_greyed(Some("AMD Radeon RX 9070 XT"), ""), ["dlss"]);
+        assert_eq!(upscale_greyed(Some("AMD Radeon RX 5700 XT"), ""), ["dlss", "fsr4"]);
+        // Intel Arc: neither.
+        assert_eq!(upscale_greyed(Some("Intel(R) Arc(TM) A770 Graphics"), ""), ["dlss", "fsr4"]);
+        // Not known: nothing; the launcher's NoDlss greys DLSS, even on an RTX.
+        assert!(upscale_greyed(None, "").is_empty());
+        assert_eq!(upscale_greyed(None, "-CardMask 'NoDlss'"), ["dlss"]);
+        assert_eq!(upscale_greyed(Some("NVIDIA GeForce RTX 4070"), "-CardMask 'NoDlss'"), ["dlss", "fsr4"]);
+        assert!(rtx("NVIDIA RTX A4000") && rtx("Quadro RTX 5000") && !rtx("NVIDIA GeForce GTX 1080") && !rtx("RTXish"));
+        // The reasons, each once.
+        let gtx = menu_on(Some("NVIDIA GeForce GTX 1660"), "");
+        let info = |t: &str| (tr(t).to_owned(), Tone::Info);
+        assert_eq!(avail_lines(&gtx.avail(upscale_row()), Some(2)), [info(WHY_DLSS), info(WHY_FSR4_UPSCALE)]);
+        // The arrows step over the greyed ones: on an RX 6750 XT from FSR 4 back to Simple resize, past DLSS.
+        let mut amd = menu_on(Some("AMD Radeon RX 6750 XT"), "");
+        let row = upscale_row();
+        amd.values[row] = "fsr4".into();
+        amd.change(row, -1);
+        assert_eq!(amd.values[row], "stretch");
+        amd.choose(row, 0);
+        assert_eq!(amd.values[row], "stretch", "DLSS not taken");
+    }
+
+    #[test]
+    fn the_dlss_version_is_greyed_unless_the_upscale_is_dlss() {
+        let (up, dlss) = (upscale_row(), dlss_row());
+        let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070"), "");
+        assert_eq!(menu.values[up], "dlss");
+        assert!(menu.disabled(dlss).is_empty());
+        menu.change(dlss, 1);
+        assert_eq!(menu.values[dlss], "K");
+        for other in ["", "stretch", "fsr4"] {
+            menu.values[up] = other.into();
+            assert_eq!(menu.disabled(dlss), vec![true; ITEMS[dlss].values.len()], "{other:?}");
+        }
+        // Greyed whole: the arrows change nothing, a click takes nothing; the kept value stays.
+        menu.change(dlss, 1);
+        menu.choose(dlss, 2);
+        assert_eq!(menu.values[dlss], "K");
+        // The reason once, as Info (not "not on this card"), the chosen one too.
+        assert_eq!(avail_lines(&menu.avail(dlss), Some(1)), [(tr(WHY_ONLY_DLSS).to_owned(), Tone::Info)]);
+        // A DLSS frame generation choice still turns the DLSS upscale on where DLSS can run.
+        assert_eq!(upscale_for("dlss2", true), Some("dlss"));
+        assert_eq!(upscale_for("fsr4", true), None);
+    }
+
     #[test]
     fn frame_generation_is_grouped_by_maker_with_the_stored_values_kept() {
         let row = &ITEMS[framegen_row()];
@@ -2072,8 +2206,9 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         assert_eq!(rtx_series("NVIDIA RTX PRO 6000 Blackwell"), Some(50));
         assert_eq!(rtx_series("NVIDIA GeForce GTX 1660"), None);
         assert!(rdna4("AMD Radeon RX 9060 XT") && !rdna4("AMD Radeon RX 7900 XTX") && !rdna4("AMD Radeon 890M"));
-        // Only the frame generation row greys anything.
-        assert!(menu_on(Some("NVIDIA GeForce GTX 1660"), "").disabled(0).is_empty());
+        // The rows that grey nothing.
+        let sharpen = ITEMS.iter().position(|i| i.var == "LEONIDA_SHARPEN").unwrap();
+        assert!(menu_on(Some("NVIDIA GeForce GTX 1660"), "").disabled(sharpen).is_empty());
     }
 
     #[test]

@@ -52,7 +52,7 @@ fn main() {
     let pill = PillData { fps: 32.0, per: 2, badges: vec![("DLSS 4 \u{b7} FG 2x".into(), Chip::Fg)], shaders_left: 0, lang };
     let p = hud::paint_pill(&pill, height, &mut fonts);
     lay(&mut rgb, width, &p, hud::pill_origin(height));
-    let warn = PillData { fps: 28.0, per: 1, badges: vec![("DLSS 4".into(), Chip::Plain), ("FG off: RT".into(), Chip::Warn)], shaders_left: 120, lang };
+    let warn = PillData { fps: 28.0, per: 1, badges: vec![("FSR 4".into(), Chip::Plain), ("FSR FG 4".into(), Chip::Fg)], shaders_left: 120, lang };
     let p = hud::paint_pill(&warn, height, &mut fonts);
     lay(&mut rgb, width, &p, (hud::pill_origin(height).0, hud::pill_origin(height).1 + p.h + 10));
     let row = |l: &str, v: &str, c| Line::Row(t(l), vec![(t(v), c)]);
@@ -143,7 +143,7 @@ fn main() {
             card("Fullscreen (no border)", "Alt+Enter switches while the game runs", &["Off", "On"], 0, Mark::Restart),
             Entry::Group(t("Frame rate")),
             card("Frame rate cap", "The game's own pace is 60", &["Game", "30", "60", "120", "None"], 0, Mark::Live),
-            card("DLSS model", "The transformer model DLSS uses", &["Default (K)", "K transformer", "J transformer", "M transformer", "L transformer"], 0, Mark::Restart),
+            card("DLSS version", "Which DLSS model draws the picture. 4.5 is sharper and costs a little more.", &["4.0 (K, default)", "4.0 (K)", "4.5 (M)", "4.5 (L)", "J (older)"], 0, Mark::Restart),
         ],
         selected: Some(2),
         buttons: vec![

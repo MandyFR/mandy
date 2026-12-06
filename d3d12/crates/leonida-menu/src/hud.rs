@@ -118,6 +118,43 @@ impl Tech {
     }
 }
 
+/// An FSR version as AMD names it: `3.1` for 3.1.x, `4` for 4.x.
+pub fn fsr_number(v: [u16; 4]) -> String {
+    if v[0] <= 3 { format!("{}.{}", v[0], v[1]) } else { v[0].to_string() }
+}
+
+/// The upscaler that made the last picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Up {
+    /// DLSS super resolution; `true`: one of its 4.5 models (M, L).
+    Dlss(Tech, bool),
+    /// AMD's PC upscaler (FSR 4): the version of the provider it runs (`4.1.2`; none: not read).
+    Fsr(Option<[u16; 4]>),
+    /// The title's own FidelityFX upscaler, FSR 3.1.
+    GameFsr,
+    /// The title's own upscaler, not FidelityFX's (Series X without it).
+    Own,
+    /// A plain stretch of the picture.
+    Simple,
+}
+
+impl Up {
+    /// `DLSS 4`, `DLSS 4.5`, `FSR 4`, `FSR 3.1 (game's own)`, `Simple resize` (`short`: `FSR 3.1`, `Simple`).
+    pub fn name(&self, short: bool, lang: Lang) -> String {
+        match self {
+            Up::Dlss(tech, newer) => {
+                let four = tech.version.is_none_or(|v| generation(tech.family, v) == Some(4));
+                if *newer && four { "DLSS 4.5".to_owned() } else { tech.badge() }
+            }
+            Up::Fsr(v) => format!("FSR {}", v.map_or_else(|| "4".to_owned(), fsr_number)),
+            Up::GameFsr if short => "FSR 3.1".to_owned(),
+            Up::GameFsr => tr_in(lang, "FSR 3.1 (game's own)").to_owned(),
+            Up::Own => tr_in(lang, "Game's own").to_owned(),
+            Up::Simple => tr_in(lang, if short { "Simple" } else { "Simple resize" }).to_owned(),
+        }
+    }
+}
+
 /// Frame generation as it runs now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FgRun {
@@ -126,6 +163,23 @@ pub enum FgRun {
     Dlss(u32, Tech),
     /// FSR frame generation (two frames shown per frame rendered).
     Fsr(Tech),
+    /// NVIDIA's driver Smooth Motion (its frames are the driver's, not counted here).
+    Smooth,
+}
+
+impl FgRun {
+    /// `DLSS FG 2x`, `FSR FG 3.1`, `FSR FG 4`, `Smooth Motion`; none when off.
+    pub fn name(&self) -> Option<String> {
+        match self {
+            FgRun::Off => None,
+            FgRun::Dlss(per, _) => Some(format!("DLSS FG {per}x")),
+            FgRun::Fsr(tech) => Some(match tech.version {
+                Some(v) => format!("FSR FG {}", fsr_number(v)),
+                None => "FSR FG".to_owned(),
+            }),
+            FgRun::Smooth => Some("Smooth Motion".to_owned()),
+        }
+    }
 }
 
 /// Frame generation: what runs, and why not when it was asked for.
@@ -147,24 +201,22 @@ pub enum Chip {
     Warn,
 }
 
-/// The badges after the frame rate: the upscaler (`DLSS 4`), frame
-/// generation with its family's version (`DLSS 4 · FG 2x`, `FSR 3 · FG`; one
-/// badge when the upscaler is of the same family), or why it is off.
-/// The words in `lang` ("FG off", the reason); the technical ones as they are.
-pub fn badges(upscaler: Option<&Tech>, fg: &Fg, lang: Lang) -> Vec<(String, Chip)> {
+/// The badges after the frame rate: the upscaler (`DLSS 4`, `FSR 4`, `Simple`; none for the title's own), then frame generation
+/// (`FSR FG 4`, `DLSS FG 2x`, `Smooth Motion`; DLSS's with the DLSS upscaler in one badge: `DLSS 4 · FG 2x`), or
+/// why it is off. The words in `lang` ("FG off", the reason, "Simple"); the technical ones as they are.
+pub fn badges(upscaler: Option<&Up>, fg: &Fg, lang: Lang) -> Vec<(String, Chip)> {
     let mut out = Vec::new();
-    let generator = match &fg.running {
-        FgRun::Off => None,
-        FgRun::Dlss(per, tech) => Some((tech, format!("{} \u{b7} FG {per}x", tech.badge()))),
-        FgRun::Fsr(tech) => Some((tech, format!("{} \u{b7} FG", tech.badge()))),
-    };
-    if let Some(up) = upscaler
-        && generator.as_ref().is_none_or(|(tech, _)| tech.family != up.family)
-    {
-        out.push((up.badge(), Chip::Plain));
+    let up = upscaler.map(|u| u.name(true, lang));
+    if let (FgRun::Dlss(per, _), Some(Up::Dlss(..)), Some(up)) = (&fg.running, upscaler, &up) {
+        out.push((format!("{up} \u{b7} FG {per}x"), Chip::Fg));
+        return out;
     }
-    if let Some((_, text)) = generator {
-        out.push((text, Chip::Fg));
+    // The title's own upscale has no badge: the pill names only what we put in its place.
+    if let Some(up) = up.filter(|_| !matches!(upscaler, Some(Up::GameFsr | Up::Own))) {
+        out.push((up, Chip::Plain));
+    }
+    if let Some(name) = fg.running.name() {
+        out.push((name, Chip::Fg));
     } else if let Some(reason) = &fg.off_reason {
         out.push((tr_in(lang, "FG off: {reason}").replace("{reason}", tr_in(lang, reason)), Chip::Warn));
     }
@@ -651,26 +703,55 @@ mod tests {
 
     #[test]
     fn the_badges_say_what_runs() {
-        let up = dlss([310, 9, 16, 0]);
+        let up = Up::Dlss(dlss([310, 9, 16, 0]), false);
         let off = Fg { running: FgRun::Off, off_reason: None };
+        let text = |u: Option<&Up>, fg: &Fg| badges(u, fg, Lang::En).into_iter().map(|(t, _)| t).collect::<Vec<_>>().join(" | ");
         assert_eq!(badges(Some(&up), &off, Lang::En), [("DLSS 4".to_owned(), Chip::Plain)]);
         assert!(badges(None, &off, Lang::En).is_empty());
-        // DLSS frame generation with the DLSS upscaler: one badge.
+        // DLSS frame generation with the DLSS upscaler: one badge; a 4.5 model says so.
         let two = Fg { running: FgRun::Dlss(2, dlss([310, 9, 16, 0])), off_reason: None };
         assert_eq!(badges(Some(&up), &two, Lang::En), [("DLSS 4 \u{b7} FG 2x".to_owned(), Chip::Fg)]);
-        // FSR frame generation beside DLSS: both.
-        let f = Fg { running: FgRun::Fsr(fsr([3, 1, 5, 0])), off_reason: None };
-        assert_eq!(
-            badges(Some(&up), &f, Lang::En),
-            [("DLSS 4".to_owned(), Chip::Plain), ("FSR 3 \u{b7} FG".to_owned(), Chip::Fg)]
-        );
-        assert_eq!(badges(None, &f, Lang::En), [("FSR 3 \u{b7} FG".to_owned(), Chip::Fg)]);
+        let m = Up::Dlss(dlss([310, 5, 0, 0]), true);
+        let three = Fg { running: FgRun::Dlss(3, dlss([310, 5, 0, 0])), off_reason: None };
+        assert_eq!(text(Some(&m), &three), "DLSS 4.5 \u{b7} FG 3x");
+        assert_eq!(text(Some(&m), &off), "DLSS 4.5");
+        // An unknown DLSS version stays itself, model or not.
+        assert_eq!(text(Some(&Up::Dlss(dlss([320, 1, 0, 0]), true)), &off), "DLSS 320.1");
+        // DLSS frame generation over another upscaler: both, named apart.
+        assert_eq!(text(Some(&Up::Simple), &two), "Simple | DLSS FG 2x");
+        // FSR frame generation by the generator's version.
+        let f3 = Fg { running: FgRun::Fsr(fsr([3, 1, 5, 0])), off_reason: None };
+        let f4 = Fg { running: FgRun::Fsr(fsr([4, 0, 2, 0])), off_reason: None };
+        assert_eq!(badges(Some(&up), &f3, Lang::En), [("DLSS 4".to_owned(), Chip::Plain), ("FSR FG 3.1".to_owned(), Chip::Fg)]);
+        assert_eq!(text(None, &f3), "FSR FG 3.1");
+        assert_eq!(text(Some(&Up::Fsr(Some([4, 1, 2, 0]))), &f4), "FSR 4 | FSR FG 4");
+        assert_eq!(text(Some(&Up::Fsr(None)), &off), "FSR 4");
+        // AMD's DLL fell back to an FSR 3.1 provider: what ran.
+        assert_eq!(text(Some(&Up::Fsr(Some([3, 1, 6, 0]))), &off), "FSR 3.1");
+        // The title's own upscale: no upscaler badge, only frame generation's.
+        assert_eq!(text(Some(&Up::GameFsr), &f3), "FSR FG 3.1");
+        assert!(badges(Some(&Up::GameFsr), &off, Lang::En).is_empty());
+        assert!(badges(Some(&Up::Own), &off, Lang::En).is_empty());
+        assert_eq!(text(Some(&Up::GameFsr), &two), "DLSS FG 2x");
+        assert_eq!(text(Some(&Up::Simple), &off), "Simple");
+        assert_eq!(badges(Some(&Up::Simple), &off, Lang::Fr)[0].0, tr_in(Lang::Fr, "Simple"));
+        assert_eq!(text(Some(&Up::Simple), &Fg { running: FgRun::Fsr(Tech { family: "FSR", version: None }), off_reason: None }), "Simple | FSR FG");
+        // Smooth Motion, the driver's.
+        let smooth = Fg { running: FgRun::Smooth, off_reason: None };
+        assert_eq!(badges(Some(&up), &smooth, Lang::En), [("DLSS 4".to_owned(), Chip::Plain), ("Smooth Motion".to_owned(), Chip::Fg)]);
+        // The panel's long names.
+        assert_eq!(Up::Simple.name(false, Lang::En), "Simple resize");
+        assert_eq!(Up::GameFsr.name(false, Lang::En), "FSR 3.1 (game's own)");
+        assert_eq!(Up::Own.name(false, Lang::En), "Game's own");
         // Asked for and not running.
         let rt = Fg { running: FgRun::Off, off_reason: Some("RT".into()) };
         assert_eq!(
             badges(Some(&up), &rt, Lang::En),
             [("DLSS 4".to_owned(), Chip::Plain), ("FG off: RT".to_owned(), Chip::Warn)]
         );
+        for t in ["Simple", "Simple resize", "Game's own", "FSR 3.1 (game's own)"] {
+            assert!(crate::i18n::known(t), "{t}");
+        }
     }
 
     #[test]

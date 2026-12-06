@@ -1371,6 +1371,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
     let mut done = false;
     #[cfg_attr(not(feature = "dlss"), allow(unused_mut))]
     let mut by_dlss = false;
+    let mut by_fsr4 = false;
     with_state!(
         this,
         "a long list call: upscale",
@@ -1409,6 +1410,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 fov: up.fov,
             };
             done = crate::fsr4::record(host.adapter_vendor_id(), &host.device, &list.list, &inputs);
+            by_fsr4 = done;
             // Frame generation's inputs, as for a stretched upscale: the title's depth, motion vectors and jitter.
             if done && crate::fg::collecting() {
                 // SAFETY: a live resource.
@@ -1465,7 +1467,12 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                     if up.render[0] == 0 { scene.Width as u32 } else { up.render[0] },
                     if up.render[1] == 0 { scene.Height } else { up.render[1] },
                 ];
-                crate::host::facts::note_upscale(by_dlss, scene, [out.Width as u32, out.Height]);
+                let by = match (by_dlss, by_fsr4) {
+                    (true, _) => crate::host::facts::Ran::Dlss,
+                    (_, true) => crate::host::facts::Ran::Fsr4,
+                    _ => crate::host::facts::Ran::Stretch,
+                };
+                crate::host::facts::note_upscale(by, scene, [out.Width as u32, out.Height]);
             }
         }
         // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory

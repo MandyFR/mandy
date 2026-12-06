@@ -314,28 +314,29 @@ fn styled(
         None => row("Output", format!("{}{hdr}", size([output.0, output.1])), t),
     });
     let fg = hud::frame_generation();
-    let badges = look::badges(hud::upscaler().as_ref(), &fg, leonida_menu::i18n::current());
-    let upscaler = match upscale {
-        Some((true, scene, out)) => {
+    // What made the picture (`hud::upscaler`): the upscaler's name, then DLSS's mode and model, or the FSR provider.
+    let lang = leonida_menu::i18n::current();
+    let up = hud::upscaler();
+    let badges = look::badges(up.as_ref(), &fg, lang);
+    let name = up.as_ref().map_or_else(|| tr("the game's own").to_owned(), |u| u.name(false, lang));
+    let upscaler = match (&up, upscale) {
+        (Some(look::Up::Dlss(..)), Some((_, scene, out))) => {
             let preset = std::env::var("LEONIDA_DLSS_PRESET").ok().filter(|p| !p.trim().is_empty());
             let preset = preset.map_or_else(|| tr("default model").to_owned(), |p| trf("preset {p}", &[("p", p.trim())]));
-            row(
-                "Upscaler",
-                format!("{} \u{b7} {} \u{b7} {preset}", facts::dlss().badge(), dlss_mode_name(scene[1], out[1])),
-                colour::PINK,
-            )
+            row("Upscaler", format!("{name} \u{b7} {} \u{b7} {preset}", dlss_mode_name(scene[1], out[1])), colour::PINK)
         }
-        Some((false, ..)) => row("Upscaler", tr("stretch").into(), t),
-        None => row("Upscaler", tr("the game's own").into(), m),
+        (Some(look::Up::Fsr(v)), _) => {
+            let provider = v.map(|v| format!(" \u{b7} {}.{}.{}", v[0], v[1], v[2])).unwrap_or_default();
+            row("Upscaler", format!("{name}{provider}"), colour::PINK)
+        }
+        (Some(look::Up::Simple), _) => row("Upscaler", name, t),
+        _ => row("Upscaler", name, m),
     };
     picture.push(upscaler);
-    let fg_text = match &fg.running {
-        look::FgRun::Dlss(per, tech) => (format!("{} {per}x", tech.badge()), colour::TEXT),
-        look::FgRun::Fsr(tech) => (format!("{} 2x", tech.badge()), colour::TEXT),
-        look::FgRun::Off => match &fg.off_reason {
-            Some(r) => (trf("off: {reason}", &[("reason", tr(r))]), colour::WARN),
-            None => (tr("off").to_owned(), colour::TEXT),
-        },
+    let fg_text = match (fg.running.name(), &fg.off_reason) {
+        (Some(name), _) => (name, colour::TEXT),
+        (None, Some(r)) => (trf("off: {reason}", &[("reason", tr(r))]), colour::WARN),
+        (None, None) => (tr("off").to_owned(), colour::TEXT),
     };
     let on = |var: &str| std::env::var_os(var).is_some_and(|v| v == "1");
     let rt = if on("LEONIDA_HW_RT") {
