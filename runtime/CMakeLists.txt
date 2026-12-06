@@ -974,10 +974,10 @@ if(BUILD_TESTING)
       target_compile_options(title_window_test PRIVATE /W4 /permissive- /utf-8)
     endif()
     target_link_libraries(title_window_test PRIVATE user32)
-add_test(NAME title_window COMMAND title_window_test)
-     # A session whose window station has no display never shows the windows this looks for: the test says so and
-     # answers 77. Its neighbour present_window already skips the same way.
-     set_tests_properties(title_window PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME title_window COMMAND title_window_test)
+    # A session whose window station has no display never shows the windows this looks for: the test says so and
+    # answers 77. Its neighbour present_window already skips the same way.
+    set_tests_properties(title_window PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(d3d12_xs_placed_depth_test test/d3d12_xs_placed_depth_test.cpp)
     target_include_directories(d3d12_xs_placed_depth_test PRIVATE shims)
