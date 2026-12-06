@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::{AcqRel, Acq
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// The texture events' and the pieces' word to the descriptor layer, and the per-list maps' hasher.
+#[cfg(windows)]
+#[allow(dead_code)] // used by the texture block, not wired yet
+pub(crate) mod stage;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -2206,6 +2210,59 @@ fn record(handle: u64, view: View) {
     crate::tablewrites::written(handle, 12);
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// Makes the host slot for the record at `handle` now, inside a submission's drain (`crate::texevents`: after the
+/// copy of what it shows is submitted, or once a slot held on what it showed may show it), or, on the thread that
+/// does it, as `crate::slotfree` gives a freed slot back to the title's pool. Ours has one way of making a slot
+/// ([`mirror`]); the model's "by a drain" differs only in what it counts.
+#[cfg(windows)]
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn mirror_now(handle: u64) {
+    mirror(handle);
+}
+
+/// `crate::slotfree` is about to give the view slot at `handle` back to the title's pool: a host slot that still
+/// holds a host resource is made from its record, which names no view (null), and lets the resource go
+/// ([`view_slot_return`] does it; its answer is not needed here).
+#[cfg(windows)]
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn view_slot_returning(handle: u64) {
+    let _ = view_slot_return(handle);
+}
+
+/// The record of `view`, a view of a mip handle (`crate::mips`), written at the title slot `handle`, as a texture
+/// event's: the host slot is made at the next drain after the texture's copies (`mirror_now`), not here. (The
+/// model also notes the record as the slot's own for its judgement of copied records, `crate::texevents`
+/// `slot_writing`; ours judges by the record alone.)
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn write_mip_view(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
+    let [i, generation] = words_for(view);
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    #[cfg(windows)]
+    crate::tablewrites::written(handle, 12);
+}
+
+/// The layer is about to write the record at `handle`: told to the table writes when the guard goes.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) struct Writing(u64);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        crate::tablewrites::written(self.0, 4);
+    }
+}
+
+/// The layer writes the first word of the record at `handle` (`crate::slotfree`: the slot is freed, its record
+/// names no view). Holds no lock.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn writing(handle: u64) -> Writing {
+    Writing(handle)
 }
 
 /// The title released `resource`: the views naming it go stale.

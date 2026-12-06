@@ -273,3 +273,36 @@ Where ours differs:
 Our clippy runs with `-D warnings`: `hostmem::Pool` carries `#[allow(clippy::enum_variant_names)]` (the variant
 `AliasPool`), the pager's two remainders are `is_multiple_of`, `Destinations`' none, and `address_destination`
 uses `then_some`. Nothing else changes in the code for them.
+
+## Texture block, step 1: the leaf items the block's files call (`leonida-gpu` `host`, `descriptor`, `descriptor::stage`)
+
+Additive, unused until the block is copied and wired; nothing changes with `LEONIDA_EVENT_MEMORY` unset, and no
+existing fix (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard, `LEONIDA_SCREEN_EARLY`,
+`LEONIDA_COPY_RANGE_SEARCH`) is touched. Nothing here turns one off.
+
+- `host`: `started`, `finished`, `frame_thread` with `on_frame_thread`, `CopyClass` (`Heap`, `Object`, `Pieces`; the
+  model's `Taken` is not ported), `CopyUp`, `FastMap`/`FastSet`, `note_buffer` (the log line only; the model also notes
+  the object's end for fault reports, which ours has none of). **`reap_now` drops at once**: the model hands a settled
+  object to a reaper thread within a byte budget, ours has no such path for single objects.
+- `descriptor::stage`: only `KeyHasher` (as the model's), `changed` and `left`. The model keeps a table of staged
+  views by address; ours keeps none (a placed view's record names its shape and address by words), so both tell the
+  next texture pass of the slots about a single address (`host::levels_changed`) and ignore longer ranges, which
+  only the pieces of buffers name (host copies are looked up by address at every draw).
+- `descriptor`: `mirror_now` is `mirror` (one way of making a slot); `view_slot_returning` is `view_slot_return`;
+  `write_mip_view` writes the record and tells the table writes, without making the slot (the next drain does,
+  `mirror_now`) and without the model's note of "the slot's own record"; `writing` tells the table writes on drop.
+- `LEONIDA_EVENT_STREAM_BUDGET_MB` (the model's stream budget, `pager::lower_budget`) was already ported, identical;
+  suggested values are in `switches.md`.
+
+### Not done, with what the first analysis missed
+
+The block's own files were copied (kept out of the build, not committed) and 103 name errors counted; the 17-module
+analysis listed only calls from the block into other modules. It missed calls the block needs that are not in the list
+(`host::{started, finished, frame_thread, note_buffer}`, `Host::{read_now, format_casting}`, the pool-taking buffer
+makers `upload_buffer`/`read_back_buffer`/`uav_buffer(pool, size)` which ours does not have, `descriptor::{stage,
+writing}`, `resource::{evented, creation, addressed, shape, textures_at, lock_excluded, object_at}`, `queue::presented`
+(diagnostics-only in ours), `wcheap::states`, `bufobj::{holding, rings, seen}`, `leonida_core::i18n`), and calls the
+other way, from the title's creation and release paths in `resource` into the block (`object_created`, `object_made`,
+`object_released`, `object_mapped`/`unmapped`, `mips::{is_handle, object_asked, arena_texture, object_gone}`,
+`Backing::Handle`), which are the real integration. `writers` keeps only the call-chain helpers (its fault tables need
+`bufobj::seen` and the rings' watch: "no writers diagnostics" above).

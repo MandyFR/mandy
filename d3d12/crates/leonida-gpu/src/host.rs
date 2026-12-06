@@ -255,6 +255,98 @@ fn retire_waits_line(frames: f64) {
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[allow(dead_code)] // the texture block's, not wired yet
+/// The number of the last submission finished (waited for, or landed).
+pub(crate) fn finished() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
+/// The number of the last submission started.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn started() -> u64 {
+    STARTED.load(Ordering::Acquire)
+}
+
+/// What runs first on each of the layer's frame threads ([`frame_thread`]), set once by whoever hosts the layer.
+#[allow(dead_code)] // the texture block's, not wired yet
+static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what [`frame_thread`] runs.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub fn on_frame_thread(start: fn()) {
+    let _ = ON_FRAME_THREAD.set(start);
+}
+
+/// Called first by each of the layer's frame threads: the texture thread among them. The layer's other threads
+/// (pipeline compiles, writers, watchers, the window) do not call it.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn frame_thread() {
+    if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// What a copy on the copy queue carries (for the counts only).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) enum CopyClass {
+    /// The fed graphics heap (`crate::heapfeed`).
+    Heap = 0,
+    /// A buffer object's bytes (`crate::event_bufobj`).
+    Object = 1,
+    /// Pieces' bytes (`crate::pieces`).
+    Pieces = 2,
+}
+
+/// A copy the copy queue makes: `len` bytes from `offset` of upload buffer `from` to offset `at` of buffer `to` in
+/// the card's memory.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) struct CopyUp {
+    pub(crate) class: CopyClass,
+    pub(crate) to: ID3D12Resource,
+    pub(crate) from: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+/// The per-list maps' and sets' hasher: their keys are pointers, addresses and small numbers the layer makes, each
+/// mixed once (`crate::descriptor::stage::KeyHasher`) in place of SipHash.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>;
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+
+/// Lets go of an object whose release has settled: here, at once. (The model hands it to a reaper thread within a
+/// byte budget; ours has none for single objects, `docs/event-memory-gaps.md`.) `bytes` is what it holds.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn reap_now<T: Send + 'static>(_bytes: usize, object: T) {
+    drop(object);
+}
+
+/// `LEONIDA_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are logged as they are made.
+#[allow(dead_code)] // the texture block's, not wired yet
+fn notes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// `LEONIDA_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or more as it is made (what it is for, its
+/// size, its address on the card). (The model also notes the object's end, to name what a fault report's address
+/// lay in; ours has no such report.)
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64) {
+    if size < (1 << 20) || !notes_on() {
+        return;
+    }
+    // SAFETY: a plain query of a buffer.
+    let at = unsafe { buffer.GetGPUVirtualAddress() };
+    tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
 enum Retired {

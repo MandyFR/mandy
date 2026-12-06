@@ -1,0 +1,68 @@
+//! What the title's texture events (`crate::texevents`) and the pieces of streamed buffers (`crate::pieces`) tell the
+//! descriptor layer about title memory whose answer changed, and the hasher of the layer's per-list maps.
+//!
+//! The model keeps a table of staged views by address here and drops the entries a change or a departure meets. Ours
+//! keeps no such table: a placed view's record names its shape and address by words and is made again by the next
+//! texture pass of its slots ([`super::host::levels_changed`]). So [`changed`] and [`left`] tell that pass about a
+//! single address (what the texture events say: the start of an object) and leave a longer range, which only buffer
+//! views of pieces name, to the host copies' own lookup, which asks by address at every draw
+//! (`docs/event-memory-gaps.md`).
+
+use std::hash::Hasher;
+
+/// The host copy that answers for addresses in `[start, end)` may be another from now on, or the texture object
+/// there is another: the slots that show a placed texture at `start` are made again at the next texture pass.
+pub(crate) fn changed(start: u64, end: u64) {
+    if end == start.wrapping_add(1) {
+        super::host::levels_changed(start);
+    }
+}
+
+/// What lay in `[start, end)` lies there no more (a registry's entries removed, a mip handle released, a piece
+/// released): as [`changed`], the slots that show a placed texture at `start` are made again.
+pub(crate) fn left(start: u64, end: u64) {
+    changed(start, end.min(start.saturating_add(1)));
+}
+
+/// Hashes a record's two words; and the keys of the per-list maps (`crate::host::FastMap`): pointers, addresses and
+/// small numbers, each word mixed once (no SipHash).
+#[derive(Default)]
+pub(crate) struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        let h = (self.0 ^ x ^ (x >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 29);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(u64::from(x));
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.write_u64(u64::from(x));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{BuildHasher, BuildHasherDefault};
+
+    #[test]
+    fn keys_a_few_bytes_apart_hash_apart_and_the_same_key_the_same() {
+        let h = |k: u64| BuildHasherDefault::<KeyHasher>::default().hash_one(k);
+        assert_eq!(h(0x1000), h(0x1000));
+        let all: std::collections::BTreeSet<u64> = (0..4096u64).map(|i| h(0x7ff0_0000_0000 + i * 16)).collect();
+        assert_eq!(all.len(), 4096);
+    }
+}
