@@ -1627,9 +1627,10 @@ impl Flights {
 /// stretch (its snapshot, or the CPU's side of a copy in the card's
 /// memory): what the card's memory held when it was last looked at;
 /// `title` is title memory as just read. Every byte the card changed
-/// (`now` differs from `held`) goes into `title` and into `held`; every
-/// other byte of both stays as it is, so a byte the title wrote and the
-/// card did not keeps the title's value. Whether `title` changed.
+/// (`now` differs from `held`) goes into `held`; it goes into `title` too
+/// unless the title wrote that byte meanwhile (`title` differs from
+/// `held`), in which case the title's value stays. Every other byte of
+/// both stays as it is. Whether `title` changed.
 ///
 /// Nothing is stored into `now`'s source: the card may be writing it for a
 /// later flight at this moment, and a store there, even of the value just
@@ -1649,8 +1650,13 @@ fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = false;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         if *n != *h {
+            // The title wrote this byte while the card ran: the card's
+            // byte was computed from the copy's older data, so the title's
+            // stays. The reference still takes the card's byte, so the
+            // write watch sends the title's byte up to the card next time.
+            let keep_title = *t != *h;
             *h = *n;
-            if *t != *n {
+            if !keep_title && *t != *n {
                 *t = *n;
                 differs = true;
             }
@@ -1682,7 +1688,12 @@ unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8], len: u
             if _mm256_movemask_epi8(eq) != -1i32 {
                 _mm256_storeu_si256(hp.add(i).cast(), vn);
                 let vt = _mm256_loadu_si256(tp.add(i).cast());
-                let merged = _mm256_blendv_epi8(vn, vt, eq);
+                // Keep the title's byte where the card did not change it
+                // (`eq`) or the title wrote it (`vt != vh`). `vh` is the
+                // held value from before the store above.
+                let title_eq = _mm256_cmpeq_epi8(vt, vh);
+                let keep_title = _mm256_or_si256(eq, _mm256_andnot_si256(title_eq, _mm256_set1_epi8(-1)));
+                let merged = _mm256_blendv_epi8(vn, vt, keep_title);
                 let xor = _mm256_xor_si256(merged, vt);
                 if _mm256_testz_si256(xor, xor) == 0 {
                     _mm256_storeu_si256(tp.add(i).cast(), merged);
@@ -1768,7 +1779,11 @@ mod relay_tests {
         assert!(merge_piece(&now, &mut held, &mut title));
         for at in 0..200 {
             if now[at] != held0[at] {
-                assert_eq!((title[at], held[at]), (now[at], now[at]), "the card's byte at {at}");
+                // The card wrote it. The title's byte wins where the title
+                // wrote too (5); the reference takes the card's byte in
+                // both cases so the write watch sends the title's byte up.
+                let expected = if title0[at] != held0[at] { title0[at] } else { now[at] };
+                assert_eq!((title[at], held[at]), (expected, now[at]), "the card's byte at {at}");
             } else {
                 assert_eq!((title[at], held[at]), (title0[at], held0[at]), "untouched at {at}");
             }
@@ -1777,6 +1792,31 @@ mod relay_tests {
         let (title1, held1) = (title.clone(), held.clone());
         assert!(!merge_piece(&now, &mut held, &mut title));
         assert_eq!((title, held), (title1, held1));
+    }
+
+    /// Where the title and the card both wrote a byte while the card ran,
+    /// the title's byte stays: the card computed its byte from the copy's
+    /// older data, and copying it back breaks the title's object (the
+    /// `0xffffffff00000000` access violation `back_piece` stops on the
+    /// waited path). The reference still takes the card's byte, so the
+    /// write watch sends the title's byte up to the card next time.
+    #[test]
+    fn a_title_write_wins_over_a_card_write_of_the_same_byte() {
+        let base: Vec<u8> = (0..96u32).map(|i| (i * 7 + 3) as u8).collect();
+        // 96 bytes takes the AVX2 blocks; 1 and 5 take the scalar tail.
+        for len in [1usize, 5, 32, 96] {
+            let mut now = base[..len].to_vec();
+            let mut title = base[..len].to_vec();
+            let mut held = base[..len].to_vec();
+            for at in 0..len {
+                now[at] ^= 0x5a;
+                title[at] = 0xee;
+            }
+            let title_was = title.clone();
+            assert!(!merge_piece(&now, &mut held, &mut title), "title memory is unchanged at len {len}");
+            assert_eq!(title, title_was, "the title's byte stays at len {len}");
+            assert_eq!(held, now, "the reference takes the card's byte at len {len}");
+        }
     }
 
     #[test]
@@ -6490,13 +6530,14 @@ impl Shadow {
         if crate::host::read_into((start + at) as *const u8, title) {
             // The stretch as read: what the card did not change is the
             // title's, and may have been written again since.
-            // As in `copy_back`: the card's byte where it is not what it
-            // was before the submission, else the title's.
+            // As in `copy_back`: the card's byte where it changed and the
+            // title did not, else the title's. Where both wrote, the card
+            // computed its byte from the copy's older data, so the title's
+            // stays and the reference takes it for the next write watch.
             let mut differs = 0u8;
             let was = title.clone();
             for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
-                let wrote = if *g != *o { 0xffu8 } else { 0 };
-                let merged = (*t & !wrote) | (*g & wrote);
+                let merged = if *g != *o && *t == *o { *g } else { *t };
                 differs |= merged ^ *t;
                 *t = merged;
                 *o = merged;
