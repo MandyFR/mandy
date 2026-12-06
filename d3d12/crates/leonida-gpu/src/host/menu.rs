@@ -111,7 +111,7 @@ const ITEMS: &[Item] = &[
     // The lowest scale of the title's own dynamic resolution (-Lowest; the loader's hooks.rs): it picks the scale
     // above it by itself. The render scale above wins over it when both are set.
     Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Lowest scale (dynamic res.)", help: "The game picks its scale above this one", values: &[("", "Game"), ("0.75", "0.75 (1080 of 1440)"), ("0.6667", "0.667"), ("0.5", "0.5")], live: false, page: Page::Picture, group: "Upscaling" },
-    Item { var: "LEONIDA_OWN_UPSCALER", label: "Own upscaler", help: "", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
+    Item { var: "LEONIDA_OWN_UPSCALER", label: "Built-in game upscaler", help: "The game built-in upscaler instead of FSR on Series S; DLSS is not used", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "The transformer model DLSS uses", values: &[("", "Default (K)"), ("K", "K transformer"), ("J", "J transformer"), ("M", "M transformer"), ("L", "L transformer")], live: false, page: Page::Picture, group: "DLSS" },
     Item { var: "LEONIDA_DLSS_SHARPNESS", label: "DLSS sharpness", help: "0 is DLSS's own look", values: &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], live: true, page: Page::Picture, group: "DLSS" },
     Item { var: CONSOLE, label: "Console", help: "The game sizes its picture and memory by it", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
