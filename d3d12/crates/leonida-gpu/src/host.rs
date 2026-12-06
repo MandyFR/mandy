@@ -4232,6 +4232,26 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
     }
 }
 
+/// A step of making stored hashes invalid after a copy's pieces were hashed again (mode 3 of
+/// [`CARD_COMPARE`], `LEONIDA_NONCOHERENT_NO_BACK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashStep {
+    /// A barrier on the copy's hashes: the passes that just stored them come first, or a stored hash
+    /// could land over the invalid one.
+    Barrier,
+    /// The pass that stores invalid hashes for these pieces.
+    Invalid(crate::shadow::CardSpan),
+}
+
+/// The steps for `stale` (from `noncoherent::stale_pieces`): none if it is empty, else a barrier
+/// then a pass per span.
+fn invalidation_steps(stale: Vec<crate::shadow::CardSpan>) -> Vec<HashStep> {
+    if stale.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(HashStep::Barrier).chain(stale.into_iter().map(HashStep::Invalid)).collect()
+}
+
 /// Whether the compares of ranges of one copy in the card's memory whose
 /// pieces and result places follow each other go in one pass
 /// (`LEONIDA_CARD_COMPARE_JOIN=0`: a pass each, as before).
@@ -4285,11 +4305,23 @@ fn joined_compares(passes: impl Iterator<Item = ComparePass>, join: bool) -> Vec
 
 #[cfg(test)]
 mod compare_join_tests {
-    use super::{ComparePass, joined_compares};
+    use super::{ComparePass, HashStep, invalidation_steps, joined_compares};
     use crate::shadow::CardSpan;
 
     /// Joined, the passes hash the same pieces into the same places, in the
     /// same order; only what goes on at both is joined.
+    /// Invalid hashes come after a barrier on the hashes the re-hash just stored, and only when there
+    /// are any to make.
+    #[test]
+    fn invalid_hashes_wait_for_the_rehash() {
+        let span = |first| CardSpan { from: 0, to: 1 << 16, first, pieces: 1, skew: 0 };
+        assert_eq!(invalidation_steps(Vec::new()), vec![]);
+        assert_eq!(
+            invalidation_steps(vec![span(2), span(5)]),
+            vec![HashStep::Barrier, HashStep::Invalid(span(2)), HashStep::Invalid(span(5))]
+        );
+    }
+
     #[test]
     fn joined_compares_hash_the_same_pieces_into_the_same_places() {
         const PIECE: u32 = 64 << 10;
@@ -7835,8 +7867,21 @@ impl Host {
                         // Non-coherent pieces a copy left on the card: their hashes, just taken over
                         // what shaders wrote and title memory does not hold, are made invalid
                         // (`LEONIDA_NONCOHERENT_NO_BACK`; empty unless it ever left bytes there).
-                        for run in stale {
-                            card_pass(list, &run, size as u32, 0, 3);
+                        for step in invalidation_steps(stale) {
+                            match step {
+                                // The mode 0 passes above write the same hashes: theirs first.
+                                HashStep::Barrier => list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            // SAFETY: a borrowed pointer the barrier never releases.
+                                            pResource: std::mem::transmute_copy(&before),
+                                        }),
+                                    },
+                                }]),
+                                HashStep::Invalid(run) => card_pass(list, &run, size as u32, 0, 3),
+                            }
                         }
                     }
                     // The bytes the list sends are all there before it can
