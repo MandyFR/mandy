@@ -127,10 +127,10 @@ mod event_bilan;
 // Leonida: the texture block of the title's own announcements (`LEONIDA_EVENT_MEMORY`).
 #[cfg(windows)]
 #[allow(dead_code)]
-mod mips;
+pub mod mips;
 #[cfg(windows)]
 #[allow(dead_code)]
-mod texevents;
+pub mod texevents;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod cardmem;
@@ -139,7 +139,7 @@ mod cardmem;
 mod texheap;
 #[cfg(windows)]
 #[allow(dead_code)]
-mod pieces;
+pub mod pieces;
 #[cfg(windows)]
 #[allow(dead_code)]
 pub mod slotfree;

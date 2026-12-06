@@ -3649,6 +3649,8 @@ fn set_pager_sink() {
         },
         open: leonida_gpu::pager::open,
         not_reserved: leonida_gpu::pager::not_reserved,
+        open_pieces: leonida_gpu::pieces::open,
+        pieces_not_reserved: leonida_gpu::pieces::not_reserved,
         alloc_map: leonida_gpu::pager::alloc_map,
         free_map: leonida_gpu::pager::free_map,
         install: |l| {

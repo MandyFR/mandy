@@ -14,6 +14,12 @@ mod native_scan;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 #[cfg(windows)]
+mod event_mips;
+#[cfg(windows)]
+mod event_pieces;
+#[cfg(windows)]
+mod event_tables;
+#[cfg(windows)]
 mod game_actions;
 #[cfg(windows)]
 mod player;

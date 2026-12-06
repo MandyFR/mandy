@@ -87,7 +87,7 @@ where
 ///
 /// # Safety
 /// `resource` is a buffer object the title passed to one of its functions, alive for the call.
-unsafe fn resource_at(resource: *const u8) -> Resource {
+pub unsafe fn resource_at(resource: *const u8) -> Resource {
     // SAFETY: by the contract, the object's header.
     unsafe {
         let count = resource.add(8).cast::<u32>().read_unaligned() as usize;
@@ -106,7 +106,7 @@ unsafe fn resource_at(resource: *const u8) -> Resource {
 /// # Safety
 /// `lock` is a lock the title passed to one of its functions, alive for the call; its resource, if not null, is
 /// alive too.
-unsafe fn lock_at(lock: *const u8) -> Lock {
+pub unsafe fn lock_at(lock: *const u8) -> Lock {
     // SAFETY: by the contract, the lock's 64 bytes and its resource.
     unsafe {
         let resource = lock.add(0x30).cast::<u64>().read_unaligned() as *const u8;
@@ -282,6 +282,13 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     let mut placed = 0;
     let mut missing: Vec<&'static str> = Vec::new();
     for (i, ((name, f, row), hook)) in TABLE.iter().zip(hooks).enumerate() {
+        // The creation and the lock are replaced whole by the pieces' front end, which tells these events itself
+        // ([`told_creating`] and the others below): no detour of the same entries.
+        if matches!(*row, LOCK | CREATE) && crate::event_textures::placed() {
+            tracing::debug!("hook: {name} is the pieces' replacement, which tells its events (buffer objects)");
+            placed += 1;
+            continue;
+        }
         // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
         match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[*row]) } {
             Ok(()) => {
@@ -310,6 +317,40 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     // The sink is given when the runtime's modules are made, after the image is loaded: told then if not yet.
     told_borrowed();
     true
+}
+
+/// What the pieces' replacement of the buffer's creation tells (it is not detoured with the texture block placed): the
+/// entry of the creation, before the function's own lines.
+pub fn told_creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) {
+    if let Some(s) = sink() {
+        (s.creating)(bind, mem_flags, allocates, initial_data);
+    }
+}
+
+/// What the replacement tells at the end of a creation that succeeded: the buffer made over memory of its own
+/// (`own_memory`, with `initial_data`) or over memory it was given.
+pub fn told_created(resource: Resource, own_memory: bool, initial_data: bool) {
+    if let Some(s) = sink() {
+        if own_memory {
+            (s.created)(resource, initial_data);
+        } else {
+            (s.created_borrowed)(resource);
+        }
+    }
+}
+
+/// What the replacement tells at the end of every creation, whether it succeeded or not.
+pub fn told_create_ended(ok: bool) {
+    if let Some(s) = sink() {
+        (s.create_ended)(ok);
+    }
+}
+
+/// What the replacement of the lock tells when the lock succeeded.
+pub fn told_locked(lock: Lock) {
+    if let Some(s) = sink() {
+        (s.locked)(lock);
+    }
 }
 
 /// Whether the release of a buffer on borrowed memory was detoured.

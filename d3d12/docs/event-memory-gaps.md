@@ -365,7 +365,7 @@ Where the files differ from the model, because our runtime is shaped otherwise:
 - Four lints of our configuration were met in the copied code and fixed as the lint asks (`contains_key` then
   `insert`, a collapsible `if`, `is_multiple_of`, `sort_by_key`): same behaviour.
 
-Until pieces and mips (the textures block) are ported, the pager is not placed (`LEONIDA_EVENT_PAGER=1` is off by default); afterwards they are placed together, in the order pieces -> pager -> mips. The pager alone crashes the title at start (a read at address 0).
+The pager is placed with the pieces' and the mips' front ends (the next section): `LEONIDA_EVENT_PAGER=0` places none of the three.
 
 ## Texture block, step 3 (first part): creation and release calls, the sends, the freed view slots (`leonida-gpu` `resource`, `host/texsend`, `view_slot_return`, `descriptor`; `leonida-loader` `view_slot_return`)
 
@@ -457,3 +457,35 @@ so the texture the title placed in memory is never also made as a host texture o
   only as `shows::wrote` for the slots the registry makes; the other `shows::wrote` sites and the `nullviews` notes are not.
 - `host/texsend.rs` sends on the model's path (above). The copies of a piece wait behind the tile mappings
   (`copy_queue::behind_tiles`, now counted by `pieces::copies_waited`).
+
+## Texture block, step 2: the three replacements in the loader and the application (`leonida-loader` `event_textures`, `event_pager`, `wcheap_events`, `rootsize_events`; `apps/leonida` `event_pieces`, `event_mips`, `event_tables`; `leonida-hle` `xmem`)
+
+With `LEONIDA_EVENT_MEMORY=1` the title's pieces functions, streaming pager and mip functions are replaced together or not
+at all, in the model's order (pieces, pager, mips; the streamed final ranges' detours after). `LEONIDA_EVENT_PAGER=0`
+places none of the three and the pager is no longer off by default; `LEONIDA_EVENT_MEMORY` unset places nothing.
+
+- Where the code lives. The two front ends call the layer, which the loader does not know, so they are in the application
+  (`event_pieces`: six functions and thirteen loads; `event_mips`: fifteen functions, eight CPU sampler view fills and two
+  call sites) with the build's tables (`event_tables`, 1.0.2.1 only: ours has no `hooks` table crate, the loader's own
+  tables are inline). The loader's `event_textures` takes them with `set_front` before the image is loaded, compares every
+  entry of the two and of the pager (`Front::check`, `event_pager::postable`) and writes nothing unless all match; a front
+  end that is missing, a build that is not 1.0.2.1 or an entry that differs leaves all three to the title and says so in a line at
+  the info level. The model checks the pieces' and the mips' tables at their own install and the pager's at its own; here one
+  decision covers the three, since the pager's own placement is at the image's load, before the application's hooks.
+- Replaced whole, as the model's: the title's creation of a buffer and its lock (the pieces), the two root view setters
+  (the pieces). Ours also detours those four entries for the buffer objects (`wcheap_events`) and the root sizes
+  (`rootsize_events`); with the three placed those four detours are not placed and the replacements tell the same
+  events themselves (`wcheap_events::told_*`, `event_rootsize::learned` and `hooked`). The model's front end keeps flags
+  for whether its heap events are hooked; here the events go through the buffer objects' sink, which tells nothing until
+  every other detour is in.
+- The pager's init reserves a second range of the same size for the pieces' addresses (model: same call), through two
+  entries added to `event_pager::Sink` (`open_pieces`, `pieces_not_reserved`), given by `leonida-hle`.
+- The model's `rootsize::hooked`/`learned` is `event_rootsize` here (the fed heap's root sizes).
+- Names: every function or global of the title that the model's comments named is named by its role; the commented
+  addresses and the disassembly labels are left out; the function names of its log lines are roles. The model's front end for
+  the pieces reads a buffer's memory field at +0x18 and writes the GPU address at +0x38, as it does (offsets of the title's
+  own objects, not names).
+- Four lints of our configuration were met in the copied code and fixed as the lint asks (collapsible `if` twice, a
+  checked division, `std::ptr::eq`): same behaviour.
+- Not copied: the model's `crate::hooks::{resource_at, lock_at}` are the buffer objects' own (`wcheap_events`, now `pub`);
+  the model's title TLS block reader is `title_tls_block` in `event_mips`, from `leonida_loader::title_tls_index`.
