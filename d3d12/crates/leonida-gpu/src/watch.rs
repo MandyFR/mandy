@@ -2581,6 +2581,13 @@ fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
     waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Runs `f` with the guards held alone: for a change of protection of title memory made beside the
+/// write watch's (`shadow::noncoherent`), which must not meet one of its own.
+pub(crate) fn with_guards_held<R>(f: impl FnOnce() -> R) -> R {
+    let _held = guards();
+    f()
+}
+
 /// The guards, shared (renderer port #6): what changes a block's state holds
 /// its claim ([`Claims`]).
 fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {

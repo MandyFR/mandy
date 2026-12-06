@@ -3469,9 +3469,10 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
     noncoherent::freed(at as usize, len);
 }
 
-/// Whether any write-combined or GPU read-only regions are currently registered.
+/// Whether any write-combined, GPU read-only or non-coherent regions are currently registered (a
+/// release of length 0 then has its extent looked up, so that what lies past its start is forgotten too).
 pub(crate) fn has_memory_classes() -> bool {
-    ANY_WRITE_COMBINED.load(Ordering::Relaxed) || ANY_GPU_READ_ONLY.load(Ordering::Relaxed)
+    ANY_WRITE_COMBINED.load(Ordering::Relaxed) || ANY_GPU_READ_ONLY.load(Ordering::Relaxed) || noncoherent::any()
 }
 
 // Leonida: title memory the console has the GPU read only.
@@ -3809,7 +3810,14 @@ fn for_each_gpu_write_range(
     if policy.has_card && policy.nc != noncoherent::Mode::Off && !segments.is_empty() && noncoherent::any() {
         let mut after_nc = SmallRanges::new();
         for &(seg_start, seg_end) in segments.as_slice() {
-            let nc = noncoherent::parts(seg_start, seg_end);
+            let mut nc = noncoherent::parts(seg_start, seg_end);
+            if policy.nc == noncoherent::Mode::Skip {
+                // Only whole 64 KiB pieces of title memory are left out: a piece the card still compares
+                // holds no byte left on the card, so its stored hash never takes in a change that was not
+                // landed, and a declaration after the switch goes off finds every such change
+                // (`noncoherent::resync`).
+                nc = noncoherent::whole_pieces(&nc, PIECE as u64);
+            }
             let bytes: u64 = nc.as_slice().iter().map(|&(from, to)| to - from).sum();
             if nc.is_empty() || policy.nc == noncoherent::Mode::Check {
                 stats.nc_seen += bytes;
@@ -5505,6 +5513,13 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
         crate::finals::written(address as usize, len as usize);
+        // `LEONIDA_NONCOHERENT_NO_BACK` just turned off (`LEONIDA_AB`): the copies that left bytes on the card
+        // are declared whole with this list, so the pieces the card changed meanwhile differ from their
+        // hashes and are fetched and landed.
+        noncoherent::resync(noncoherent::mode(), |copy, at, n| {
+            copy.written.store(true, Ordering::Relaxed);
+            list.defer_gpu_write(copy, at, n);
+        });
         // (For indirect batches that end by what was written, `LEONIDA_INDIRECT_BATCH=3` and `4`:
         // the list keeps every range its shaders may write, whatever is done about copying it back.)
         if crate::draw::batch_spans() {
@@ -5575,6 +5590,9 @@ impl Shadow {
             },
         );
         if nc != noncoherent::Mode::Off {
+            if stats.nc_left != 0 {
+                noncoherent::skipped(self);
+            }
             noncoherent::left(stats.nc_left, stats.nc_left != 0 && kept == 0);
             noncoherent::seen(stats.nc_seen);
         }

@@ -4036,7 +4036,7 @@ cbuffer Span : register(b0) {
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint compare;  // 0: the hashes are stored; 3: an invalid hash is stored; else compared with those stored (2: and then stored)
     uint stride;   // bytes a piece takes in `hashes`: 16, or 144 with sub-block hashes
 };
 ByteAddressBuffer now : register(t0);
@@ -4055,6 +4055,14 @@ groupshared uint sub_mask;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint piece = first + id.x;
+    if (compare == 3u) {
+        // An invalid hash (no hash of bytes is all zero but by chance), sub-block hashes included:
+        // the next compare of the piece finds it differing (LEONIDA_NONCOHERENT_NO_BACK).
+        if (thread < stride / 16u) {
+            hashes.Store4(piece * stride + thread * 16u, uint4(0u, 0u, 0u, 0u));
+        }
+        return;
+    }
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
@@ -4224,6 +4232,26 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
     }
 }
 
+/// A step of making stored hashes invalid after a copy's pieces were hashed again (mode 3 of
+/// [`CARD_COMPARE`], `LEONIDA_NONCOHERENT_NO_BACK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashStep {
+    /// A barrier on the copy's hashes: the passes that just stored them come first, or a stored hash
+    /// could land over the invalid one.
+    Barrier,
+    /// The pass that stores invalid hashes for these pieces.
+    Invalid(crate::shadow::CardSpan),
+}
+
+/// The steps for `stale` (from `noncoherent::stale_pieces`): none if it is empty, else a barrier
+/// then a pass per span.
+fn invalidation_steps(stale: Vec<crate::shadow::CardSpan>) -> Vec<HashStep> {
+    if stale.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(HashStep::Barrier).chain(stale.into_iter().map(HashStep::Invalid)).collect()
+}
+
 /// Whether the compares of ranges of one copy in the card's memory whose
 /// pieces and result places follow each other go in one pass
 /// (`LEONIDA_CARD_COMPARE_JOIN=0`: a pass each, as before).
@@ -4277,11 +4305,23 @@ fn joined_compares(passes: impl Iterator<Item = ComparePass>, join: bool) -> Vec
 
 #[cfg(test)]
 mod compare_join_tests {
-    use super::{ComparePass, joined_compares};
+    use super::{ComparePass, HashStep, invalidation_steps, joined_compares};
     use crate::shadow::CardSpan;
 
     /// Joined, the passes hash the same pieces into the same places, in the
     /// same order; only what goes on at both is joined.
+    /// Invalid hashes come after a barrier on the hashes the re-hash just stored, and only when there
+    /// are any to make.
+    #[test]
+    fn invalid_hashes_wait_for_the_rehash() {
+        let span = |first| CardSpan { from: 0, to: 1 << 16, first, pieces: 1, skew: 0 };
+        assert_eq!(invalidation_steps(Vec::new()), vec![]);
+        assert_eq!(
+            invalidation_steps(vec![span(2), span(5)]),
+            vec![HashStep::Barrier, HashStep::Invalid(span(2)), HashStep::Invalid(span(5))]
+        );
+    }
+
     #[test]
     fn joined_compares_hash_the_same_pieces_into_the_same_places() {
         const PIECE: u32 = 64 << 10;
@@ -7820,8 +7860,28 @@ impl Host {
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        let stale = crate::shadow::noncoherent::stale_pieces(shadow, &runs);
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
+                        }
+                        // Non-coherent pieces a copy left on the card: their hashes, just taken over
+                        // what shaders wrote and title memory does not hold, are made invalid
+                        // (`LEONIDA_NONCOHERENT_NO_BACK`; empty unless it ever left bytes there).
+                        for step in invalidation_steps(stale) {
+                            match step {
+                                // The mode 0 passes above write the same hashes: theirs first.
+                                HashStep::Barrier => list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            // SAFETY: a borrowed pointer the barrier never releases.
+                                            pResource: std::mem::transmute_copy(&before),
+                                        }),
+                                    },
+                                }]),
+                                HashStep::Invalid(run) => card_pass(list, &run, size as u32, 0, 3),
+                            }
                         }
                     }
                     // The bytes the list sends are all there before it can
