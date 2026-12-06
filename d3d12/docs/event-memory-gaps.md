@@ -113,8 +113,9 @@ without the switch nothing is placed). Where ours differs from the model followe
 - The object is made at the return of the title's creation only. The model also registers it inside the creation
   when the API makes a resource for it; ours does not, so an object is not known to the layer before the creation
   returns (a buffer used inside its own creation is not placed).
-- No note of lists that use an object while a write lock on it is open, and no upload of its bytes at that list's
-  submission. A list recorded inside an open lock reads the bytes of the last close.
+- A list that uses an object while a write lock on it is open is noted (`HostList::note_open_use`, from
+  `Shadow` when `event_bufobj::class_holding` finds the object with its lock open), and the object's bytes go up again
+  at that list's submission, as the model does.
 - The readback objects, the final ranges of the heap (`finals` class), the alias pool's ownership and the
   committed-heap table are not ported: such buffers stay mirrored as before and keep their page watching. Buffers
   the GPU owns are taken now (below). `regions` keeps the two classes the objects lie in and, copied, the table of
@@ -148,10 +149,8 @@ without the switch nothing is placed). Where ours differs from the model followe
     lock in `lookup`, then the feed's lock (the order `port::place_for` already takes them in), and upload memory
     made when the staging is short is made under the table's lock. Not imposed by our runtime in the sense that a
     port of `Sends` into `shadow` would do; chosen because the feed already sends in the order the model needs.
-  - The model's `taken_written` requires the lock's opening to have been seen (`seen.is_some()` in its unlock);
-    ours uploads at the close of any lock that is not a read lock on a taken buffer. Reason: ours does not follow
-    the opens of locks on taken buffers (the table of open locks is the final ranges', not ported); an upload more
-    is a copy of bytes title memory still holds.
+  - `taken_written` requires the lock's opening to have been seen, as the model's (`seen.is_some()` in
+    `wcheap::unlocking`, from the table of open locks `wcheap::locked` keeps with their openers).
   - The model's `registering` also takes the readback objects, and ours does (`wcheap::registering`, `copyback::readbacks`):
     see "Readback objects" below.
   - The model's `Registered::Uploaded` (a buffer object registered inside the creation) does not exist here (see
@@ -295,8 +294,8 @@ as nothing in `Sparse::new` does).
   streamed textures' allocator heaps are counted as 0 (`crate::texheap`, D3D12 Memory Allocator: not in our layer);
   the kept mip textures' bytes are 0 until the mip handles are ported (the next step); the title's
   write-combined heap line says "committed whole" (the model reads its on-demand commit figures from its
-  `wcdemand`, whose counters ours keeps in `leonida-loader`); the card budget's text that ends the line is empty
-  (`crate::cardmem`, the model's card budget, is not part of this block). The account's other parts are as the model's.
+  `wcdemand`, whose counters ours keeps in `leonida-loader`); the line now ends with the card budget's text
+  (`cardmem::line`, see "Front-end calls wired" below). The account's other parts are as the model's.
 
 ### What the rest of the block rests on (not ported)
 
@@ -374,10 +373,17 @@ Where ours differs:
   arena or the copy the title asks for, as before.
 - **`LEONIDA_EVENT_STREAM_BUDGET_MB`** is the model's launch option that lowers the title's pool budget (and its ten
   category budgets in the same ratio), under our name; unset: the title's.
-- **Not done at the releases yet**, and to come with the steps that need them: the release of the pieces of buffers
-  that lie in a freed block or slot run, the end of ray-tracing structures named in it, and the texture events that
-  hear a GPU block unmapped. The calls are not made, so a buffer or texture over a freed range is as it was without
-  the arena.
+- **At the releases**: the pieces of buffers that lie in a freed block or slot run are released
+  (`pieces::released`) and the texture events hear a GPU block unmapped (`texevents::unmapped`), as the model's. Not
+  done: the end of ray-tracing structures named in a freed range (ours has no such registry in the pager's reach).
+- **Storage reads into mip handles' buffers** (`dstorage`): a read asks `mips::destination` at its enqueue and keeps
+  the answer with it to its end (`Read::into`, then `Job::into`); a read into a transient buffer is written there, a
+  read aimed at a handle (or running past a buffer) is refused (`E_INVALIDARG`, as the model's), and `mips::landed`
+  runs on the worker after the read and before the status entry after it is written. Dropping an unrun read (its queue
+  closed) lets go of its hold. Differences, imposed by our storage module: ours serves page-list destinations (the
+  model fails them), so those carry no destination and are written as before; and a read into title memory keeps our
+  own opening and telling of the written range (`kernel_writing`, `title_memory_written` or `kernel_will_write`, the
+  aliases), where the model has `kernel_write_begins`/`kernel_wrote`, which this layer does not have.
 - **Final ranges.** The streamed placements and releases (`LEONIDA_STREAMED_FINALS`) are heard whenever the switch
   is on, as the model does (the arena's chunks are the ranges it keeps final).
 - **The bilan line** (`event_bilan`): at most once a second, info level, with what is given back (nothing yet: no
@@ -510,8 +516,8 @@ objects the title creates are told to `texevents` (the host copy of one it fills
   textures between states, which a copy queue cannot do); only the pieces' buffer bytes use the copy queue.
   Differences: The model's `graphics_send` (an order behind its
   compute flights: ours has no compute queue), `sends_signal`, `cardzones`/`submitzones` markers, `keep_small` (the
-  recorders are reused once the submission has finished) and `object_send` (the video planes' uploads: no video hook
-  here) are left out; `card_sent` is called after each send as the model does.
+  recorders are reused once the submission has finished) are left out; `card_sent` is called after each send as the
+  model does. `object_send` (the video planes' uploads) is in, and fed by the video write-back hook (below).
 - `slotfree` against ours `view_slot_return`: with the switch on, the loader's detour of the title's view slot free is
   placed whatever `LEONIDA_VIEW_SLOT_RETURN` says, tells `view_slot_return::freed`, which calls
   `texevents::slot_freed` and `slotfree::defer`, and does **not** run the title's function (the layer calls it, `slotfree::placed`,
@@ -726,3 +732,53 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
   `heap_feed.rs` (`LEONIDA_HEAP_FEED`, own ring and drain thread, `u64` ranges) duplicates `heapfeed.rs` in `cards_own`,
   `written`, `flipped` and the ranges' helpers (`less`, `sorted_joined` for `outside`); `heapfeed.rs` is the closer to the
   model's `heapfeed.rs` (same signatures, same `Event`, same `outside`).
+
+## Front-end calls wired (storage, pieces, unlock mode, video, budget)
+
+- **Storage reads** into mip handles' buffers: see "The streaming pager replaced by an arena" above.
+- **Pieces at the buffer release** (`leonida-loader` `wcheap_events`, `leonida-hle` `xmem`): the buffer release detour
+  tells the buffer's address with its resource (`Sink::buffer_releasing(buffer, resource)`), and the sink calls
+  `pieces::ended(buffer, memory)` before `wcheap::buffer_releasing`, the model's order. Difference, imposed: the
+  loader does not know the layer, so the call goes through the sink, and only once every detour of the buffer objects
+  is in (the sink's `READY`), where the model's hook calls both unconditionally.
+- **Vertex copies' fills** (`leonida-loader` `streamed`, `leonida-gpu` `streamed::filled`): the model's three fill
+  functions (1.0.2.1 RVAs and entries, from its table) are detoured in `streamed::place`, after the window globals are
+  stored and before the releases and the placement, each on its own (a fill not placed is said and the rest goes on, as
+  the model's). After the function returns, the owner's copy (+32), its vertex buffer object (+32) and that object's
+  memory and length (`wcheap_events::resource_at`) go to `streamed::filled`, which feeds `pieces::filled`. Difference,
+  imposed: the events reach the layer through the streamed sink (`Sink::filled`), so only once it is set and the
+  pager's windows are known.
+- **Texture unlock mode** (`wcheap_events::unlock`): `texevents::unlocking(Some(mode))` before the title's unlock runs
+  and `unlocking(None)` after it, beside `wcheap::unlocking`, through the sink (`Sink::unlock_mode`); same reason and
+  same `READY` condition as above. The model's per-thread mode is a plain-data `thread_local!` (`Cell<u8>`), which has
+  no destructor and is kept.
+- **Video write-back** (`leonida-loader` `streamed`, `leonida-gpu` `texevents::video_written`, `video_skipped`): the
+  model's detour of `tex_bink_writeback_frame_planes` (its RVA, entry and the player's offsets, 1.0.2.1) is placed in
+  `streamed::place`, where the windows are known, as the model places it after its streamed hooks. After the function,
+  the player's fields decide as the model's do (no textures, not playing, set index) and the present planes go to
+  `video_written`; `Host::object_send` now has its producer. Differences, imposed: the events go through the streamed
+  sink (`Sink::video_written`, `video_skipped`, with the loader's own `VideoSkip` mapped to the layer's), so nothing is
+  told before the sink is set and the windows are known (the model reads the player first and reads the windows at
+  the call).
+- **Budget** (`apps/leonida` `run`, `leonida-gpu` `cardmem`, `hostmem`, `pager`):
+  - `cardmem::ask`: the model's launch option `--card-budget` is our `LEONIDA_CARD_BUDGET_MB` (the same variable
+    `card_budget` reads), passed at the same point (after the console is set, before the title's DLLs load).
+  - The texture detail: the model replaces the band choice in its application and reads `cardmem::texture_drop` there.
+    Ours already replaces it in the loader (`texture_detail`, `LEONIDA_TEXTURE_DETAIL`, placed at the image's load,
+    before the application runs; the loader does not know the layer), so that replacement stays the one band choice
+    and the application tells the layer what it takes off (`cardmem::ask_texture_drop(texture_detail::current())`)
+    and that it is placed (`texture_drop_placed`, from `texture_detail::placed`). Ours has no settings menu entry for
+    it (the model's `Target::TextureDetail`), so the level is the launch's.
+  - `wcdemand::arm/allocated/freeing` are not called. Ours commits the write-combined heap on demand in the loader
+    (`leonida_loader::wcdemand`, `LEONIDA_WC_ON_DEMAND`), on the same two entries of the title's allocator, placed at
+    the image's load; arming the layer's copy too would detour the same entries twice and commit and give back the
+    same pages from two books. The layer's `wcdemand` stays unarmed, so `wcdemand::figures` (now in the host
+    account's line, as the model's) answers `None` and the line says the heap is committed whole; the loader's own
+    line (every 10 s) has the on-demand figures. The host account's line ends with `cardmem::line`, as the model's.
+    `hostmem::title_wc_heap` still has no caller here (the model's capacities hook sets it), so the heap's part of
+    that line is not written.
+  - The pager's debug line says the textures placed in the arena (`texevents::placed_in`) and the loaded textures'
+    pages given up (`mips::given_up_bytes`), as the model's.
+  - Not ported: the model's mip-streaming counts (`texevents::mips::asked`/`queued` and the five others), a
+    diagnostics-only block of seven detours and thirteen title globals; ours has its own loader `mip_counts`
+    (`LEONIDA_TEX_EVENTS=check`) on two of the same entries, which would have to give way to it.

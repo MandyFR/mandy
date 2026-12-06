@@ -996,6 +996,8 @@ pub(crate) fn line(frames: f64) {
     let (used, budget) =
         unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let (textures, texture_bytes, texture_pages) =
+        crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \
@@ -1004,7 +1006,8 @@ pub(crate) fn line(frames: f64) {
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (the pool count, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
          frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
-         broken invariants since the start {}",
+         textures placed in it now {} of {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded \
+         textures' pages given up to the system since the start {:.1} MB; broken invariants since the start {}",
         c[BLOCKS_CPU],
         c[BLOCKS_GPU],
         c[SLOTS_CPU],
@@ -1031,6 +1034,10 @@ pub(crate) fn line(frames: f64) {
         c[SYSTEM_NS] / 1e6,
         c[IN_FLIGHT_ASKS],
         c[IN_FLIGHT_NS] / 1e6,
+        textures,
+        mb(texture_bytes),
+        mb(texture_pages),
+        mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
 }

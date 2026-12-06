@@ -3618,7 +3618,7 @@ fn register_commit_posts() {
 /// pager's placement and releases, for the 1.0.2.1 executable), go to the runtime's registry of title memory the title
 /// will not write again (`leonida_gpu::streamed`). Nothing is set with the switch off.
 fn set_streamed_sink() {
-    use leonida_gpu::streamed::{Release, Windows, placed, released};
+    use leonida_gpu::streamed::{Release, Windows, filled, placed, released};
     if !leonida_loader::streamed::asked() {
         return;
     }
@@ -3629,6 +3629,16 @@ fn set_streamed_sink() {
         placed: |w, chunks| placed(windows(w), chunks),
         released: |w, address, size, in_map| {
             released(windows(w), address, size, if in_map { Release::InMap } else { Release::Chunk });
+        },
+        filled: |w, memory, len| filled(windows(w), memory, len),
+        video_written: |w, player, set, planes| leonida_gpu::texevents::video_written(windows(w), player, set, planes),
+        video_skipped: |why| {
+            use leonida_gpu::texevents::VideoSkip;
+            leonida_gpu::texevents::video_skipped(match why {
+                leonida_loader::streamed::VideoSkip::NoTextures => VideoSkip::NoTextures,
+                leonida_loader::streamed::VideoSkip::NotPlaying => VideoSkip::NotPlaying,
+                leonida_loader::streamed::VideoSkip::SetIndex => VideoSkip::SetIndex,
+            });
         },
     });
 }
@@ -3755,8 +3765,12 @@ fn set_buffer_object_sink() {
         create_ended: gpu::create_ended,
         locked: |l| gpu::locked(lock(l)),
         unlocking: |l| gpu::unlocking(lock(l)),
+        unlock_mode: leonida_gpu::texevents::unlocking,
         released: gpu::released,
-        buffer_releasing: |r| gpu::buffer_releasing(resource(r)),
+        buffer_releasing: |buffer, r| {
+            leonida_gpu::pieces::ended(buffer, r.memory);
+            gpu::buffer_releasing(resource(r));
+        },
         ring_filling: gpu::ring_filling,
         object_rings_making: gpu::object_rings_making,
         taken_rings_making: gpu::taken_rings_making,

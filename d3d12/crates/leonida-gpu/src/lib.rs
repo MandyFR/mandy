@@ -133,7 +133,7 @@ pub mod mips;
 pub mod texevents;
 #[cfg(windows)]
 #[allow(dead_code)]
-mod cardmem;
+pub mod cardmem;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod texheap;
