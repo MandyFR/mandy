@@ -753,6 +753,12 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     `Taken` for `owned_up`'s). The model's `copies_behind_tiles` is `copy_queue::behind_tiles`.
   - The model retires the copies (`Arc<Shadow>`) with a byte count (`retire_release`); ours retires the card sides the
     copies go into (`Queued::dst`) and the upload buffers of their own with `retire`, which counts no bytes.
+  - An object the lists of one submission used under an open write lock goes up once that submission, however many
+    of its lists used it (the model's `sent_objects`, `host::texsend::open_uses_once`); before, each list queued a
+    full upload of it (k lists, k staging cuts, copies and counts). Its own function rather than inline in
+    `submit_for`, so that a test reaches it (ours has no host to test `submit_for` with). The model's
+    `bufobj::lock_event` call in that loop (a count of events on the object, which its check's generations read) is not
+    ported: ours has no such check (`event_bufobj::Object` has no `events`).
   - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
     such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
 

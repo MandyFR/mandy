@@ -10354,13 +10354,11 @@ impl Host {
             // recorded the use, and the close that would send them up has not come or comes later. Its bytes as they
             // are now go up ahead of this submission (`Host::small_and_heap_send`), as the console's GPU reads them when
             // the list runs.
-            for l in runs.iter() {
-                for object in l.take_open_uses().iter().filter(|o| o.in_class()) {
-                    if matches!(crate::objfeed::written(object).0, crate::event_bufobj::Closed::Sent) {
-                        crate::event_bufobj::sent_at_submission(object.len as u64);
-                    }
+            texsend::open_uses_once(runs.iter().map(|l| l.take_open_uses()), |object| {
+                if matches!(crate::objfeed::written(object).0, crate::event_bufobj::Closed::Sent) {
+                    crate::event_bufobj::sent_at_submission(object.len as u64);
                 }
-            }
+            });
             // The pieces', taken buffers', buffer objects' and fed graphics heap's copies queued so far, whichever
             // threads queued them: to the copy queue in one send, and this submission's lists behind them where they
             // are sent (`crate::copy_queue::behind`); the readback objects' bytes in a list ahead of everything.

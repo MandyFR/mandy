@@ -510,3 +510,43 @@ impl Host {
         sent
     }
 }
+
+/// The buffer objects the lists of a submission used under an open write lock (`used`, list by list in the order of
+/// submission), those still in the class: `send` for each. Each object goes up once a submission however many of its
+/// lists used it: every upload lands ahead of all of them and reads the same title memory (the model's
+/// `sent_objects`).
+pub(super) fn open_uses_once(
+    used: impl IntoIterator<Item = Vec<std::sync::Arc<crate::event_bufobj::Object>>>,
+    mut send: impl FnMut(&std::sync::Arc<crate::event_bufobj::Object>),
+) {
+    let mut sent_objects = std::collections::HashSet::new();
+    for used in used {
+        for object in used.iter().filter(|o| o.in_class()) {
+            if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                continue;
+            }
+            send(object);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The model's `sent_objects`: an object k lists of one submission used under an open write lock goes up once,
+    /// as every upload lands ahead of all of them and reads the same title memory; another object goes up once too.
+    #[test]
+    fn an_object_k_lists_used_is_sent_once_a_submission() {
+        let heap = crate::event_bufobj::Heap::WcHeap;
+        let a = crate::event_bufobj::Object::new(0x7100_0000_0000, 0x1000, 0x8, 0x4, heap, false);
+        let b = crate::event_bufobj::Object::new(0x7100_0000_4000, 0x1000, 0x8, 0x4, heap, false);
+        let k = 3;
+        let mut used: Vec<Vec<Arc<crate::event_bufobj::Object>>> = (0..k).map(|_| vec![a.clone()]).collect();
+        used[1].push(b.clone());
+        let mut sent: Vec<usize> = Vec::new();
+        open_uses_once(used, |object| sent.push(object.start));
+        assert_eq!(sent, [a.start, b.start]);
+    }
+}
