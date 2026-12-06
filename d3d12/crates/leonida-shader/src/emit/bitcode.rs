@@ -53,6 +53,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -177,7 +178,7 @@ struct Inst {
     op: Op,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Term {
     Br(usize),
     CondBr(V, usize, usize),
@@ -201,6 +202,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -212,13 +214,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
@@ -567,7 +570,153 @@ impl Module {
         live
     }
 
+    /// Give a conditional branch a separate block for each back edge.
+    /// dxil-spirv's pre-passes walk the input CFG before their normalizer
+    /// runs; a latch targeting two loop headers violates their one-back-edge
+    /// invariant and can recurse without making progress.
+    fn split_back_edges(mut self, splits: &[(usize, usize)]) -> Self {
+        for &(b, header) in splits {
+            let Some(Term::CondBr(c, t, _)) = self.blocks[b].term else {
+                unreachable!()
+            };
+            let branch = self.blocks.len();
+            self.blocks.push(Block {
+                term: Some(Term::Br(header)),
+                ..Block::default()
+            });
+            self.blocks[b].term = Some(Term::CondBr(c, t, branch));
+            for &i in &self.blocks[header].phis {
+                let Op::Phi(incoming) = &mut self.insts[i as usize].op else {
+                    unreachable!()
+                };
+                for (_, pred) in incoming {
+                    if *pred == b {
+                        *pred = branch;
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn split_multiple_back_edges(self) -> Option<Self> {
+        let splits = Self::dual_back_edges(&self.blocks);
+        (!splits.is_empty()).then(|| self.split_back_edges(&splits))
+    }
+
+    /// Blocks reachable from entry (`0`) in reverse postorder, plus each
+    /// block's position in that order (`usize::MAX` for unreachable blocks).
+    fn reverse_postorder(blocks: &[Block]) -> (Vec<usize>, Vec<usize>) {
+        if blocks.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut rpo = vec![usize::MAX; blocks.len()];
+        let mut post = Vec::new();
+        let mut seen = vec![false; blocks.len()];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(blocks[b].term).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        for (n, &b) in post.iter().enumerate() {
+            rpo[b] = n;
+        }
+        (post, rpo)
+    }
+
+    fn dual_back_edges(blocks: &[Block]) -> Vec<(usize, usize)> {
+        let (order, rpo) = Self::reverse_postorder(blocks);
+        order
+            .into_iter()
+            .filter_map(|b| match blocks[b].term {
+                Some(Term::CondBr(_, t, f))
+                    if t != f && rpo[t] <= rpo[b] && rpo[f] <= rpo[b] =>
+                {
+                    Some((b, f))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn has_multiple_back_edges(&self) -> bool {
+        !Self::dual_back_edges(&self.blocks).is_empty()
+    }
+
     pub fn write(&self) -> Vec<u8> {
+        let splits = Self::dual_back_edges(&self.blocks);
+        if splits.is_empty() {
+            self.write_prepared()
+        } else {
+            self.clone().split_back_edges(&splits).write_prepared()
+        }
+    }
+
+    /// An empty latch (only a branch back to its loop header) is folded into
+    /// its one predecessor so the exiting block is the latch, unless doing so
+    /// would give that predecessor two distinct back edges.
+    fn folded_empty_latches(
+        &self,
+        post: &[usize],
+        preds: &[Vec<usize>],
+        live: &[bool],
+        pos: &[usize],
+    ) -> Vec<Option<(usize, usize)>> {
+        let mut fold = vec![None; self.blocks.len()];
+        for &b in post {
+            let blk = &self.blocks[b];
+            if let (Some(Term::Br(h)), true, [p]) = (
+                blk.term,
+                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
+                &preds[b][..],
+            ) && pos[h] < pos[b]
+                && !successors(self.blocks[*p].term).contains(&h)
+            {
+                let would_make_dual = pos[h] <= pos[*p]
+                    && matches!(self.blocks[*p].term, Some(Term::CondBr(_, t, f)) if {
+                        let other = if t == b { f } else { t };
+                        let eff_other = fold[other].map_or(other, |(_, h2)| h2);
+                        eff_other != h && pos[eff_other] <= pos[*p]
+                    });
+                if !would_make_dual {
+                    fold[b] = Some((*p, h));
+                }
+            }
+        }
+        fold
+    }
+
+    /// Blocks in emitted order and the empty latches folded into their one
+    /// predecessor.
+    fn cfg_layout(&self, live: &[bool]) -> (Vec<usize>, Vec<Option<(usize, usize)>>) {
+        let (order, pos) = Self::reverse_postorder(&self.blocks);
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        for &b in &order {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        let fold = self.folded_empty_latches(&order, &preds, live, &pos);
+        let layout = order.into_iter().filter(|&b| fold[b].is_none()).collect();
+        (layout, fold)
+    }
+
+    fn write_prepared(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -705,55 +854,9 @@ impl Module {
 
         // Blocks are laid out in reverse postorder, so every block follows
         // its forward predecessors (drivers take a branch to an earlier
-        // block for a loop's back edge).
-        let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
-        for (n, &b) in post.iter().enumerate() {
-            pos[b] = n as u64;
-        }
-        // An empty latch (only a branch back to its loop header) is folded
-        // into its one predecessor, so the exiting block is the latch as in
-        // DXC's loops; the AMD driver hangs on divergent loops otherwise.
-        let mut preds = vec![Vec::new(); self.blocks.len()];
-        for &b in &post {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        let mut fold = vec![None; self.blocks.len()];
-        for &b in &post {
-            let blk = &self.blocks[b];
-            if let (Some(Term::Br(h)), true, [p]) = (
-                blk.term,
-                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
-                &preds[b][..],
-            ) && pos[h] < pos[b]
-                && !succs(*p).contains(&h)
-            {
-                fold[b] = Some((*p, h));
-            }
-        }
-        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
+        // block for a loop's back edge). An empty latch is folded into its
+        // one predecessor unless doing so would make a dual back edge.
+        let (layout, fold) = self.cfg_layout(&live);
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
@@ -1064,6 +1167,144 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ordinary_conditional_latch_keeps_its_layout() {
+        let mut m = Module::default();
+        m.new_block();
+        let head = m.new_block();
+        let exit = m.new_block();
+        let c = m.i32(0);
+        m.terminate(0, Term::Br(head));
+        m.terminate(head, Term::CondBr(c, head, exit));
+        m.terminate(exit, Term::Ret);
+        assert!(!m.has_multiple_back_edges());
+        assert!(m.clone().split_multiple_back_edges().is_none());
+        assert!(!m.write_prepared().is_empty());
+    }
+
+    #[test]
+    fn dual_latches_are_given_dedicated_back_edges() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        m.new_block();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let outer = m.new_block();
+        let inner = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        m.terminate(0, Term::Br(outer));
+        let outer_phi = m.phi(outer, i32t);
+        let outer_cond = m.cmp(outer, pred::NE, outer_phi, zero);
+        m.terminate(outer, Term::CondBr(outer_cond, inner, exit));
+        let inner_phi = m.phi(inner, i32t);
+        m.terminate(inner, Term::Br(latch));
+        let next = m.bin(latch, Bin::Xor, inner_phi, one);
+        let which = m.cmp(latch, pred::NE, next, zero);
+        m.terminate(latch, Term::CondBr(which, inner, outer));
+        m.terminate(exit, Term::Ret);
+        m.set_phi(outer_phi, vec![(zero, 0), (next, latch)]);
+        m.set_phi(inner_phi, vec![(outer_phi, outer), (next, latch)]);
+        let m = m.split_multiple_back_edges().expect("two back edges must split");
+        let Some(Term::CondBr(_, t, f)) = m.blocks[latch].term else { panic!() };
+        assert_eq!(t, inner);
+        assert_ne!(f, outer);
+        assert_eq!(m.blocks[f].term, Some(Term::Br(outer)));
+        assert!(m.clone().split_multiple_back_edges().is_none());
+        let live = m.live();
+        let (_, fold) = m.cfg_layout(&live);
+        assert!(fold[f].is_none(), "split back-edge block must stay unfolded");
+        for (header, branch, original) in [(inner, t, latch), (outer, f, latch)] {
+            for phi in &m.blocks[header].phis {
+                let Op::Phi(incoming) = &m.insts[*phi as usize].op else { panic!() };
+                if header == outer {
+                    assert!(incoming.iter().any(|&(_, b)| b == branch));
+                    assert!(!incoming.iter().any(|&(_, b)| b == original));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unreachable_condbr_does_not_split() {
+        let mut m = Module::default();
+        m.new_block();
+        let loop_head = m.new_block();
+        let loop_latch = m.new_block();
+        let exit = m.new_block();
+        let dead = m.new_block();
+        let c = m.i32(1);
+        m.terminate(0, Term::Br(loop_head));
+        m.terminate(loop_head, Term::CondBr(c, loop_latch, exit));
+        m.terminate(loop_latch, Term::Br(loop_head));
+        m.terminate(exit, Term::Ret);
+        // Unreachable block with a conditional branch targeting two reachable blocks:
+        // must not trigger splitting or suppress folding of `loop_latch`.
+        m.terminate(dead, Term::CondBr(c, loop_head, exit));
+        assert!(!m.has_multiple_back_edges());
+        assert!(m.clone().split_multiple_back_edges().is_none());
+        let live = m.live();
+        let (_, fold) = m.cfg_layout(&live);
+        assert_eq!(fold[loop_latch], Some((loop_head, loop_head)));
+    }
+
+    #[test]
+    fn empty_latches_do_not_refold_into_dual_back_edges() {
+        // Shape A: `body` jumps forward to empty latches `l1 -> inner` and `l2 -> outer`.
+        // At most one may fold so emitted bitcode keeps <= 1 back edge from `body`.
+        let mut shape_a = Module::default();
+        let c = shape_a.i32(1);
+        shape_a.new_block(); // 0: entry
+        let outer = shape_a.new_block();
+        let inner = shape_a.new_block();
+        let body = shape_a.new_block();
+        let l1 = shape_a.new_block();
+        let l2 = shape_a.new_block();
+        let exit = shape_a.new_block();
+        shape_a.terminate(0, Term::Br(outer));
+        shape_a.terminate(outer, Term::CondBr(c, inner, exit));
+        shape_a.terminate(inner, Term::Br(body));
+        shape_a.terminate(body, Term::CondBr(c, l1, l2));
+        shape_a.terminate(l1, Term::Br(inner));
+        shape_a.terminate(l2, Term::Br(outer));
+        shape_a.terminate(exit, Term::Ret);
+        assert!(!shape_a.has_multiple_back_edges());
+        let live_a = shape_a.live();
+        let (layout_a, fold_a) = shape_a.cfg_layout(&live_a);
+        assert_eq!(fold_a.iter().flatten().count(), 1);
+        let mut pos_a = vec![usize::MAX; shape_a.blocks.len()];
+        for (i, &b) in layout_a.iter().enumerate() {
+            pos_a[b] = i;
+        }
+        let eff_a = |t: usize| fold_a[t].map_or(pos_a[t], |(_, h)| pos_a[h]);
+        assert!(
+            !(eff_a(l1) <= pos_a[body] && eff_a(l2) <= pos_a[body]),
+            "Shape A folding recreated a dual back edge"
+        );
+
+        // Shape B: `body` targets `inner` directly and forward empty latch `l2 -> outer`.
+        // `l2` must remain unfolded.
+        let mut shape_b = Module::default();
+        let c = shape_b.i32(1);
+        shape_b.new_block(); // 0: entry
+        let outer = shape_b.new_block();
+        let inner = shape_b.new_block();
+        let body = shape_b.new_block();
+        let l2 = shape_b.new_block();
+        let exit = shape_b.new_block();
+        shape_b.terminate(0, Term::Br(outer));
+        shape_b.terminate(outer, Term::CondBr(c, inner, exit));
+        shape_b.terminate(inner, Term::Br(body));
+        shape_b.terminate(body, Term::CondBr(c, inner, l2));
+        shape_b.terminate(l2, Term::Br(outer));
+        shape_b.terminate(exit, Term::Ret);
+        assert!(!shape_b.has_multiple_back_edges());
+        let live_b = shape_b.live();
+        let (layout_b, fold_b) = shape_b.cfg_layout(&live_b);
+        assert!(fold_b[l2].is_none(), "Shape B latch l2 must not fold");
+        assert!(layout_b.contains(&l2));
+    }
 
     #[test]
     fn vbr_and_blocks() {

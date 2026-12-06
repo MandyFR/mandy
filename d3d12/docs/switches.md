@@ -741,7 +741,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_WINDOWS_OWN` | see the code |  |  |  | `leonida-gpu/shadow.rs` | Whether windows outside buffers have two sides too, so that submissions in the air read the bytes they were prepared with (`LEONIDA_WINDOWS_OWN=1`; off by default: it takes the windows' bytes again, 3.3 GB in capture rep... |
 | `LEONIDA_WINDOW_KB` | see the code |  |  |  | `leonida-gpu/shadow.rs` | The grid the windows of asks with a length are cut on, in bytes: 4 MiB unless `LEONIDA_WINDOW_KB` names a smaller power of two (64 at least). |
 | `LEONIDA_WINDOW_TAILS` | see the code |  |  |  | `leonida-gpu/shadow.rs` | ... goes when nothing holds it any more. shortcut: off unless `LEONIDA_WINDOW_TAILS=1`.... |
-| `LEONIDA_WRITE_SITES` | see the code |  |  | yes | `leonida-gpu/titlewrite.rs` +1 | With `LEONIDA_WRITE_SITES=&lt;file&gt;`, a place that can be made to look first (`can_look`) and mostly left it is written into that file, for the next start (`leonida_loader::write_sites`). |
+| `LEONIDA_WRITE_SITES` | see the code |  |  | yes | `leonida-gpu/titlewrite.rs` +1 | With `LEONIDA_WRITE_SITES=&lt;file&gt;`, a place that can be made to look first (`can_look`) and mostly left it is written into that file behind the executable's PE identity header, for the next start (`leonida_loader::write_s... |
 | `LEONIDA_WRITE_SKIP` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_WRITE_SKIP=0` declares every such range, as before. |
 | `LEONIDA_XMEM_LOW_WINDOW` | see the code |  |  | yes | `leonida-gpu/title_range.rs` | The same is done for the 32-bit window, [2 GiB, 4 GiB) ([`keep_low_window`], `LEONIDA_XMEM_LOW_WINDOW=0`: nothing is held there): per console behaviour a request for 32-bit memory gets an address in it and nothing else o... |
 
@@ -931,6 +931,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_SAVE_CHILD`
 - `LEONIDA_SAVE_OP`
 - `LEONIDA_SAVE_STOP`
+- `LEONIDA_SYNTHETIC_DXIL_FILE`
 - `LEONIDA_TEST_ADAPTER`
 - `LEONIDA_TEST_D3D_DEBUG`
 - `LEONIDA_TEST_FOLDER`
