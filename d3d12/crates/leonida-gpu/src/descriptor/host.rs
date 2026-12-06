@@ -932,6 +932,18 @@ fn record_key(handle: u64) -> u64 {
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
 
+/// [`record_key`] for a record read long after the title wrote its handle (a flip waits for submissions): the
+/// title may have unmapped the page of its descriptor heap meanwhile, which a plain read faults on in its process.
+/// 0 where the page is not there.
+fn record_key_later(handle: u64) -> u64 {
+    let mut record = [0u8; 12];
+    if !crate::host::read_into(handle as *const u8, &mut record) {
+        return 0;
+    }
+    let word = |at: usize| u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
+    if word(0) == VIEW_TAG { u64::from(word(8)) << 32 | u64::from(word(4)) } else { 0 }
+}
+
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose last upload left a held level without tiles (the card had no
 /// room, or no heap could be had), and when (`crate::host::moment`). A
@@ -2498,6 +2510,10 @@ impl Drop for HostHeap {
         if *self.page_writes_kept.get_mut() {
             PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.lease_id);
         }
+        // Flips the heap was owed are not run by a heap made at the same address, nor kept for ever.
+        let own = std::ptr::from_ref(self) as usize;
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.heap != own);
+        NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(heap, ..)| heap != own);
     }
 }
 
@@ -3670,7 +3686,7 @@ impl HostHeap {
             // (A slot shown late is null until now.)
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
             let there = shown != 0 || f.late.is_some();
-            let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
+            let (true, true, Some(view)) = (f.key != 0 && record_key_later(f.handle) == f.key, there, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
@@ -8910,6 +8926,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         let mut plain = TextureQueue::default();
         plain.written(40, 1, 0, false);
         assert!(plain.take_out(40));
+    }
+
+    #[test]
+    fn a_record_read_late_reads_the_key_and_survives_an_unmapped_page() {
+        let record: [u32; 3] = [VIEW_TAG, 7, 9];
+        assert_eq!(record_key_later(record.as_ptr() as u64), 9 << 32 | 7);
+        assert_eq!(record_key_later(record.as_ptr() as u64), record_key(record.as_ptr() as u64));
+        let other: [u32; 3] = [VIEW_TAG ^ 1, 7, 9];
+        assert_eq!(record_key_later(other.as_ptr() as u64), 0);
+        // A page the title unmapped: no fault, no key.
+        assert_eq!(record_key_later(0x10), 0);
     }
 
     #[test]
