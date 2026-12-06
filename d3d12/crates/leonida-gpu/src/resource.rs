@@ -4428,6 +4428,35 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
+/// Whether title texture `this` is a render target laid out linearly in
+/// title memory (layout 1, or `0x100 |` the linear swizzle mode): a layout a
+/// title picks for a target its CPU reads, as a photo it encodes to an image
+/// file from that memory; of one mip and one slice. Its host copy is the
+/// target's only picture: what the card draws there goes back into title
+/// memory (`crate::texback::wanted`).
+#[cfg(windows)]
+pub(crate) fn linear_target(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    linear_target_desc(&r.desc)
+}
+
+/// [`linear_target`] of a description.
+pub(crate) fn linear_target_desc(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    const RENDER_TARGET: u32 = 1;
+    // One mip and one slice: a draw marks every subresource written, and the
+    // host copy of one the draws never touched holds nothing the title had.
+    desc.dimension == TEXTURE_2D
+        && desc.mip_levels == 1
+        && desc.depth_or_array_size == 1
+        && desc.sample_count <= 1
+        && desc.flags & RENDER_TARGET != 0
+        && (desc.layout == 1 || desc.layout == 0x100 | texture::Swizzle::LINEAR.0)
+}
+
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
 /// a buffer or a texture with planes.
@@ -4891,6 +4920,35 @@ mod tests {
             layout: 1,
             flags: 0,
         }
+    }
+
+    /// A render target laid out linearly (a photo the CPU reads) goes back
+    /// into title memory; a target of the library's pick, a tiled one, a
+    /// texture without the target flag, or one of several samples do not.
+    #[test]
+    fn only_linear_render_targets_go_back() {
+        let target = |layout: u32, flags: u32, samples: u32| ResourceDesc {
+            layout,
+            flags,
+            sample_count: samples,
+            ..texture(960, 536, 28, 1)
+        };
+        assert!(super::linear_target_desc(&target(0x100, 0x300001, 1)));
+        assert!(super::linear_target_desc(&target(1, 0x1, 1)));
+        assert!(!super::linear_target_desc(&target(0, 0x300001, 1)));
+        assert!(!super::linear_target_desc(&target(0x100 | 27, 0x1, 1)));
+        assert!(!super::linear_target_desc(&target(0x100, 0, 1)));
+        assert!(!super::linear_target_desc(&target(0x100, 0x1, 4)));
+        // A mip chain or an array: not (a draw marks every subresource).
+        assert!(!super::linear_target_desc(&ResourceDesc {
+            mip_levels: 2,
+            ..target(0x100, 0x1, 1)
+        }));
+        assert!(!super::linear_target_desc(&ResourceDesc {
+            depth_or_array_size: 2,
+            ..target(0x100, 0x1, 1)
+        }));
+        assert!(!super::linear_target_desc(&buffer(4096)));
     }
 
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
