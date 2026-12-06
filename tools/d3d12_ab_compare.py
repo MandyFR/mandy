@@ -254,9 +254,13 @@ def phase_effects(phases, keep_jumps=False):
                 jumps += 1
                 continue
             row = {"median": statistics.fmean(p["median"] for p in on) - statistics.fmean(p["median"] for p in off)}
+            # Only counters this pair logged get a row: a counter seen in an
+            # earlier pair must not gain a fabricated 0.0 difference here.
+            pair_names = set()
             for p in off + on:
-                names.update(p["counters"])
-            for name in names:
+                pair_names.update(p["counters"])
+            names.update(pair_names)
+            for name in pair_names:
                 row[name] = (statistics.fmean(p["counters"].get(name, 0.0) for p in on)
                              - statistics.fmean(p["counters"].get(name, 0.0) for p in off))
             diffs.append(row)
