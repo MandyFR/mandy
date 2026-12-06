@@ -138,7 +138,9 @@ A change of code, or a switch that cannot be turned in play, needs separate runs
   submitting thread"; what other threads lost to it is in the line about *settles*.
 - Draws "left out on purpose" are not missing pipelines; the line gives both counts.
 - The frame stands at the longest of its walls (the card, the submitting thread, the title). Work taken off another one
-  does not show. Cards and CPUs differ: say the card, driver, CPU, memory, profile, resolution, scene and commit.
+  does not show. Cards and CPUs differ: say the card, driver, CPU, memory, profile, resolution, scene and commit. A gate
+  run's `summary.json` says which wall held its seconds and how long the card stood idle behind each (`walls`,
+  docs/game_gate.md); before measuring a change, check that it takes work off that wall.
 
 ## 5. Where a frame goes
 

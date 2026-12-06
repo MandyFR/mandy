@@ -10,6 +10,7 @@ script's output: the precompile lines), leonida.log (the runtime's log) and data
 can include caller-supplied labels and arguments. The archive is generated from numeric telemetry.
 Schema and rules: docs/game_gate.md.
 """
+import bisect
 import csv
 import datetime as dt
 import glob
@@ -74,9 +75,27 @@ VIDEO = re.compile(r"^video memory as the system counts it, [^:]*: the card's ow
 WAITS = re.compile(r"^memory, what waits to be let go: (\d+) objects let go that wait for the submissions that may use "
                    r"them \(LEONIDA_BURY_LAG\), (\d+) retired objects, landed host lists and lists' fronts handed to the "
                    r"thread that lets them go")
+# The walls of the frame (docs/measuring_fps.md, section 4: the frame stands at the longest of the card, the submitting
+# thread and the title), from lines the runtime writes every second in every build: the card's clock (how long the
+# card had nothing of ours queued, of that how long the submitting thread was still working on it, the rest the title
+# had not submitted, and how long that thread stood waiting for the card), and, with LEONIDA_ASYNC_SUBMIT=1 or
+# LEONIDA_THIN=1, how long the submitting thread worked. The frame line, every fifth second, splits that second's
+# submitting into preparing, waiting for the GPU and copying back.
+CLOCK = re.compile(r"^the card's clock per frame: nothing of ours queued ([\d.]+) ms \(the card about (\d+)% busy by this "
+                   r"count\), ([\d.]+) ms of that while the submitting thread was working \(the card idle behind us\), the "
+                   r"rest while the title had not submitted; the submitting thread stood waiting for the card ([\d.]+) ms")
+WORKED = re.compile(r"; that thread worked ([\d.]+) ms; threads of the title waited ([\d.]+) ms for room in the line, "
+                    r"([\d.]+) ms at presents")
+PARTS = re.compile(r" ms/frame \(([\d.]+) preparing: [^;]*; ([\d.]+) on the GPU; ([\d.]+) copying back ")
+# A second whose card was busy at least this much of it is the card's; below, the card's idle time says whom it waited
+# for: the submitting thread (idle behind us) or the title (the rest).
+CARD_BUSY_PCT = 90
 SERIES = "memory.csv"
 SERIES_COLUMNS = ("t_s", "private_mb", "in_memory_mb", "pc_free_mb", "pc_commit_left_mb", "vram_budget_mb",
                   "vram_in_use_mb", "shared_in_use_mb", "waiting_objects", "reaper_queue")
+WALLS = "walls.csv"
+WALLS_COLUMNS = ("t_s", "card_idle_ms", "card_busy_pct", "card_idle_behind_submit_ms", "card_idle_for_title_ms",
+                 "submit_stood_for_card_ms", "submit_worked_ms", "title_at_presents_ms", "wall")
 
 # The runtime's own words this parser reads, and where they are written: tests/test_game_gate.py checks that
 # each is still there, so a reworded line fails the test, not the next gate.
@@ -110,6 +129,14 @@ SOURCES = {
     "(LEONIDA_BURY_LAG), {handed} retired objects, landed host lists and lists' fronts handed to the thread that "
     "lets them go": "d3d12/crates/leonida-gpu/src/census.rs",
     "crate::census::log();": "d3d12/crates/leonida-gpu/src/copystat.rs",
+    "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), "
+    "{behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title "
+    "had not submitted; the submitting thread stood waiting for the card {stood:.1} ms": "d3d12/crates/leonida-gpu/src/host.rs",
+    "card_clock_line(frames, ms);": "d3d12/crates/leonida-gpu/src/host.rs",
+    "; that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the line, {:.1} ms at presents":
+        "d3d12/crates/leonida-gpu/src/queue/behind.rs",
+    " ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB, textures {texture_ms:.1} ms "
+    "{texture_mb:.1} MB; {gpu:.1} on the GPU; {back_ms:.1} copying back {back_mb:.1} MB)": "d3d12/crates/leonida-gpu/src/host.rs",
 }
 
 
@@ -159,6 +186,9 @@ class Run:
         self.memory = []        # (t, private MB, in memory MB, PC free MB, PC left to commit MB)
         self.video = []         # (t, card budget MB, card in use MB, shared budget MB, shared in use MB)
         self.waits = []         # (t, objects waiting for their submissions, the reaper's queue)
+        self.clock = []         # (t, card idle ms, card busy %, idle behind the submitting thread ms, it stood for the card ms)
+        self.worked = []        # (t, the submitting thread worked ms, the title waited at presents ms) (ASYNC_SUBMIT or THIN)
+        self.parts = []         # (t, preparing ms, waiting for the GPU ms, copying back ms) (the frame line)
         self.settings = None    # from the runtime's settings line
         self.suspend = None
         self.ended_at = None
@@ -188,6 +218,15 @@ class Run:
             f = FRAME.search(text)
             if f:
                 self.frames.append((t, float(f.group(1)), float(f.group(3)), float(f.group(4)), int(f.group(5))))
+                p = PARTS.search(text)
+                if p:
+                    self.parts.append((t,) + tuple(float(x) for x in p.groups()))
+            elif text.startswith("the card's clock per frame") and CLOCK.match(text):
+                idle, busy, behind, stood = CLOCK.match(text).groups()
+                self.clock.append((t, float(idle), int(busy), float(behind), float(stood)))
+            elif "; that thread worked " in text and WORKED.search(text):
+                worked, _room, at_presents = WORKED.search(text).groups()
+                self.worked.append((t, float(worked), float(at_presents)))
             elif text.startswith("memory: ") and MEMORY.match(text):
                 self.memory.append((t,) + tuple(int(x) for x in MEMORY.match(text).groups()))
             elif text.startswith("video memory as the system counts it") and VIDEO.match(text):
@@ -498,25 +537,34 @@ def memory_rows(run):
     return rows
 
 
-def write_series(run, folder):
-    """Writes memory.csv beside summary.json when the run has memory lines; returns its name or None. Without them
-    it removes a memory.csv already there (a folder summarized again), so no old rows sit beside `series: null`.
+def write_sidecar(folder, name, columns, rows):
+    """Writes the CSV `name` beside summary.json when there are rows; returns its name or None. Without rows it
+    removes a file of that name already there (a folder summarized again), so no old rows sit beside a null name.
     A file it cannot write or remove (open in another program) is said on stderr: the summary is written anyway."""
-    path = os.path.join(folder, SERIES)
-    rows = memory_rows(run)
+    path = os.path.join(folder, name)
     try:
         if not rows:
             if os.path.exists(path):
                 os.remove(path)
             return None
         with open(path, "w", encoding="utf-8", newline="") as f:
-            out = csv.DictWriter(f, fieldnames=SERIES_COLUMNS, lineterminator="\n")
+            out = csv.DictWriter(f, fieldnames=columns, lineterminator="\n")
             out.writeheader()
             out.writerows(rows)
     except OSError as e:
-        print(f"{SERIES} not written or removed: {e.__class__.__name__}: {e.strerror or e}", file=sys.stderr)
+        print(f"{name} not written or removed: {e.__class__.__name__}: {e.strerror or e}", file=sys.stderr)
         return None
-    return SERIES
+    return name
+
+
+def write_series(run, folder):
+    """memory.csv, one row per memory line (`write_sidecar`)."""
+    return write_sidecar(folder, SERIES, SERIES_COLUMNS, memory_rows(run))
+
+
+def write_walls(run, folder):
+    """walls.csv, one row per card's clock line (`write_sidecar`)."""
+    return write_sidecar(folder, WALLS, WALLS_COLUMNS, walls_rows(run))
 
 
 def memory_block(run, world=None, end=None):
@@ -550,6 +598,63 @@ def memory_block(run, world=None, end=None):
         over = sum(b[0] - a[0] for a, b in zip(run.video, run.video[1:]) if a[2] > a[1])
         out["vram_over_budget_s"] = round(over, 1)
         out["shared_in_use_max_mb"] = max(v[4] for v in run.video)
+    return out
+
+
+def wall_of(busy, idle, behind):
+    """Which wall held a second, from the card's clock: the card's when it was busy CARD_BUSY_PCT or more of it;
+    otherwise whoever the card stood idle behind longer, the submitting thread or the title."""
+    if busy >= CARD_BUSY_PCT:
+        return "card"
+    return "submit" if behind >= idle - behind else "title"
+
+
+def walls_rows(run):
+    """One row per card's clock line, with the submitting thread's line written with it (`walls.csv`)."""
+    rows = []
+    # The two lines come from the same meter line, so they are paired by time; both lists are in time order.
+    worked_at = [w[0] for w in run.worked]
+    for t, idle, busy, behind, stood in run.clock:
+        i = bisect.bisect_left(worked_at, t)
+        w = min((run.worked[j] for j in (i - 1, i) if 0 <= j < len(run.worked)), key=lambda w: abs(w[0] - t),
+                default=None)
+        w = w if w is not None and abs(w[0] - t) <= 0.5 else None
+        rows.append({"t_s": round(t, 3), "card_idle_ms": idle, "card_busy_pct": busy,
+                     "card_idle_behind_submit_ms": behind, "card_idle_for_title_ms": round(max(0.0, idle - behind), 1),
+                     "submit_stood_for_card_ms": stood, "submit_worked_ms": w[1] if w else None,
+                     "title_at_presents_ms": w[2] if w else None, "wall": wall_of(busy, idle, behind)})
+    return rows
+
+
+def walls_block(run, world, end):
+    """Medians per frame over the world from AFTER_WORLD_S on, to `end` (the basis of `fps`), of the card's clock, the
+    submitting thread's work and the frame line's split of it, and the seconds each wall held."""
+    out = {"source": None, "basis": f"world+{AFTER_WORLD_S:.0f}s", "lines": 0, "wall": None,
+           "seconds": {"card": 0, "submit": 0, "title": 0}, "card_idle_ms": None, "card_busy_pct": None,
+           "card_idle_behind_submit_ms": None, "card_idle_for_title_ms": None, "submit_stood_for_card_ms": None,
+           "submit_worked_ms": None, "title_at_presents_ms": None, "preparing_ms": None, "gpu_wait_ms": None,
+           "copying_back_ms": None, "series": WALLS if run.clock else None}
+    if world is None or end is None:
+        return out
+    begin = world + AFTER_WORLD_S
+
+    def median(values):
+        values = [v for v in values if v is not None]
+        return round(float(statistics.median(values)), 1) if values else None
+
+    rows = [r for c, r in zip(run.clock, walls_rows(run)) if begin <= c[0] < end]
+    if rows:
+        out["source"], out["lines"] = "card's clock lines", len(rows)
+        for r in rows:
+            out["seconds"][r["wall"]] += 1
+        # The wall that held the most seconds; a tie goes to the first of card, submit, title.
+        out["wall"] = max(("card", "submit", "title"), key=lambda k: out["seconds"][k])
+        for key in ("card_idle_ms", "card_busy_pct", "card_idle_behind_submit_ms", "card_idle_for_title_ms",
+                    "submit_stood_for_card_ms", "submit_worked_ms", "title_at_presents_ms"):
+            out[key] = median(r[key] for r in rows)
+    parts = [p for p in run.parts if begin <= p[0] < end]
+    for i, key in enumerate(("preparing_ms", "gpu_wait_ms", "copying_back_ms"), start=1):
+        out[key] = median(p[i] for p in parts)
     return out
 
 
@@ -643,6 +748,7 @@ def summary(run):
         "fps": fps,
         "pipelines": {"missed_waits": len(run.missed), "making_max": max((m for *_, m in run.frames), default=0)},
         "memory": dict(memory_block(run, world, end), stop_limits=run.meta.get("memory_stop")),
+        "walls": walls_block(run, world, end),
         "crash": {
             "kind": crash_kind,
             "at_s": round(first["at_s"], 3) if first and first["at_s"] is not None else None,
@@ -748,6 +854,7 @@ def main(argv):
         return 0
     # `series` names the file only when it was written.
     out["memory"]["series"] = write_series(run, argv[2])
+    out["walls"]["series"] = write_walls(run, argv[2])
     with open(os.path.join(argv[2], "summary.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(out, f, indent=2)
         f.write("\n")

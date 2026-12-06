@@ -83,6 +83,24 @@ class Fake:
                         f"in memory; the PC has 15000 MB free and {left} MB left to commit); host copies of title "
                         f"memory: 1 alive 1 MB, of them 0 windows outside buffers 0 MB")
 
+    def walls(self, start, end, idle, busy, behind, stood=0.0, worked=None, at_presents=0.0):
+        """The card's clock line every second, and with `worked` the submitting thread's line before it (written by
+        the same meter line, LEONIDA_ASYNC_SUBMIT=1 or LEONIDA_THIN=1)."""
+        t = start
+        while t < end:
+            if worked is not None:
+                self.log.append(f"{stamp(t)}  INFO leonida_gpu::queue::behind: submissions prepared by a thread of "
+                                f"ours, per frame (LEONIDA_ASYNC_SUBMIT): 30.0 in 1.0 presents, 10.0 in the line when "
+                                f"one was added (at most 30); that thread worked {worked:.1f} ms; threads of the title "
+                                f"waited 0.0 ms for room in the line, {at_presents:.1f} ms at presents, 0.0 ms in 0.0 "
+                                f"drains; waits not met at a present 0.00; 10.0 of the submissions were prepared "
+                                f"together with the one before them (LEONIDA_JOIN_PARTS)")
+            self.log.append(f"{stamp(t + 0.002)}  INFO leonida_gpu::host: the card's clock per frame: nothing of ours "
+                            f"queued {idle:.1f} ms (the card about {busy}% busy by this count), {behind:.1f} ms of that "
+                            f"while the submitting thread was working (the card idle behind us), the rest while the "
+                            f"title had not submitted; the submitting thread stood waiting for the card {stood:.1f} ms")
+            t += 1.0
+
     def clean_stop(self, t, exit_code=0):
         self.event(t, "stop_requested", reason="target")
         self.log.append(f"{stamp(t + 0.1)}  INFO leonida_hle::modules::lifecycle: window closed: suspending the title constrained=0 routines=1")
@@ -641,6 +659,107 @@ class Measures(unittest.TestCase):
         text = json.dumps(f.summarize())
         self.assertNotIn("someone", text)
         self.assertNotRegex(text, r"[A-Za-z]:\\\\")
+
+
+class Walls(unittest.TestCase):
+    def summary_files(self, f):
+        """`game_gate.py summary` on the folder: (summary.json, walls.csv rows or None, stderr)."""
+        f.summarize()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            game_gate.main(["game_gate.py", "summary", f.dir])
+        with open(os.path.join(f.dir, "summary.json"), encoding="utf-8") as fh:
+            s = json.load(fh)
+        path = os.path.join(f.dir, "walls.csv")
+        rows = None
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+        return s, rows, err.getvalue()
+
+    def test_a_run_held_by_the_submitting_thread(self):
+        # The card idle 10 ms a frame, 9.5 of them behind the submitting thread, which worked 39 ms and never waited.
+        f = passing()
+        f.walls(10, 390, idle=10.0, busy=75, behind=9.5, worked=39.0, at_presents=12.0)
+        s, rows, err = self.summary_files(f)
+        w = s["walls"]
+        self.assertEqual((w["source"], w["basis"], w["wall"]), ("card's clock lines", "world+60s", "submit"))
+        # From 60 s in the world (130 s) to the stop (390 s), as `fps`.
+        self.assertEqual(w["lines"], 260)
+        self.assertEqual(w["seconds"], {"card": 0, "submit": 260, "title": 0})
+        self.assertEqual((w["card_idle_ms"], w["card_busy_pct"], w["card_idle_behind_submit_ms"]), (10.0, 75, 9.5))
+        self.assertEqual((w["card_idle_for_title_ms"], w["submit_stood_for_card_ms"]), (0.5, 0.0))
+        self.assertEqual((w["submit_worked_ms"], w["title_at_presents_ms"]), (39.0, 12.0))
+        # The frame line's split of the submitting thread's frame (`frame_line` writes 1.0, 5.0 and 0.0).
+        self.assertEqual((w["preparing_ms"], w["gpu_wait_ms"], w["copying_back_ms"]), (1.0, 5.0, 0.0))
+        # walls.csv holds every clock line of the run, the menus too, numbers and the wall only.
+        self.assertEqual(w["series"], "walls.csv")
+        self.assertEqual(len(rows), 380)
+        self.assertEqual(tuple(rows[0]), game_gate.WALLS_COLUMNS)
+        self.assertEqual((rows[-1]["submit_worked_ms"], rows[-1]["card_idle_for_title_ms"], rows[-1]["wall"]),
+                         ("39.0", "0.5", "submit"))
+        with open(os.path.join(f.dir, "walls.csv"), "rb") as fh:
+            self.assertNotIn(b"\r", fh.read())
+        self.assertEqual(err, "")
+
+    def test_a_busy_card_and_a_late_title_are_their_walls(self):
+        f = passing()
+        f.walls(130, 230, idle=2.0, busy=96, behind=2.0)     # the card busy 96%: its wall, whoever it waited for
+        f.walls(230, 390, idle=30.0, busy=40, behind=5.0)    # idle 30 ms, 25 of them waiting for the title
+        w = f.summarize()["walls"]
+        self.assertEqual(w["seconds"], {"card": 100, "submit": 0, "title": 160})
+        self.assertEqual(w["wall"], "title")
+        self.assertEqual(w["card_idle_for_title_ms"], 25.0)
+        # Without LEONIDA_ASYNC_SUBMIT or LEONIDA_THIN there is no line of the submitting thread's work.
+        self.assertIsNone(w["submit_worked_ms"])
+
+    def test_the_wall_of_a_second(self):
+        self.assertEqual(game_gate.wall_of(game_gate.CARD_BUSY_PCT, 4.0, 0.0), "card")
+        self.assertEqual(game_gate.wall_of(80, 10.0, 5.0), "submit")   # a tie goes to the submitting thread
+        self.assertEqual(game_gate.wall_of(80, 10.0, 4.9), "title")
+        self.assertEqual(game_gate.wall_of(80, 5.0, 6.0), "submit")   # rounded counts: behind a little over the idle
+
+    def test_clock_lines_without_a_world_still_name_their_series(self):
+        # walls.csv holds every clock line of the run, so it is named even when none is in the world's window.
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(10, 400, 60.0, 13)          # menus only
+        f.walls(10, 400, idle=10.0, busy=75, behind=12.0)
+        f.clean_stop(400)
+        s, rows, _ = self.summary_files(f)
+        self.assertEqual((s["walls"]["source"], s["walls"]["series"]), (None, "walls.csv"))
+        self.assertEqual((rows[0]["card_idle_for_title_ms"], rows[0]["wall"]), ("0.0", "submit"))
+
+    def test_a_frame_line_without_its_split_leaves_the_split_null(self):
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(70, 400, 50.0, 4000)
+        f.log = [re.sub(r"ms/frame \([^)]*\)", "ms/frame (an older split)", l) for l in f.log]
+        f.walls(70, 400, idle=10.0, busy=75, behind=9.5)
+        f.clean_stop(400)
+        w = f.summarize()["walls"]
+        self.assertEqual(w["wall"], "submit")
+        self.assertEqual((w["preparing_ms"], w["gpu_wait_ms"], w["copying_back_ms"]), (None, None, None))
+
+    def test_a_run_without_clock_lines_has_no_walls_and_keeps_no_old_file(self):
+        f = passing()
+        f.summarize()
+        with open(os.path.join(f.dir, "walls.csv"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(",".join(game_gate.WALLS_COLUMNS) + "\n70.0,10.0,75,9.5,0.5,0.0,,,submit\n")
+        s, rows, _ = self.summary_files(f)
+        w = s["walls"]
+        self.assertEqual((w["source"], w["lines"], w["wall"], w["series"]), (None, 0, None, None))
+        self.assertIsNone(w["card_idle_ms"])
+        self.assertIsNone(rows)
+
+    def test_no_world_no_walls(self):
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(10, 400, 60.0, 13)          # menus only
+        f.walls(10, 400, idle=10.0, busy=75, behind=9.5)
+        f.clean_stop(400)
+        w = f.summarize()["walls"]
+        self.assertEqual((w["source"], w["wall"], w["preparing_ms"], w["lines"]), (None, None, None, 0))
 
 
 class Command(unittest.TestCase):
