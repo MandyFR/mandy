@@ -732,6 +732,9 @@ commits taken from elsewhere name the commit and its author.
   (`LEONIDA_EVENT_COPY_QUEUE`), with the owner's written agreement to credit them here and in no file header.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
+- **[D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator)** by AMD (MIT, v3.3.0 as
+  released): vendored unchanged in `crates/leonida-gpu/d3d12ma/` with its `LICENSE.txt` and `NOTICES.txt`, for the
+  placement of textures in heaps (`texheap`, with the layer's C functions over it in `shim.cpp`).
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
 ## License
