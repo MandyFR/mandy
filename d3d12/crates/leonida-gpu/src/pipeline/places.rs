@@ -628,7 +628,16 @@ impl Places {
         let wrote = if runs.is_empty() {
             Vec::new()
         } else {
-            probe.run(&runs, 2 * (last + 2))?
+            match probe.run(&runs, 2 * (last + 2)) {
+                Ok(wrote) => wrote,
+                Err(e) => {
+                    if stuck() {
+                        // The card may still run them ([`Probe::execute`]).
+                        std::mem::forget(runs);
+                    }
+                    return Err(e);
+                }
+            }
         };
         for n in loaded {
             let at = |slot: usize| &wrote[slot * SLOT..slot * SLOT + COMPARED];
@@ -729,6 +738,18 @@ pub(super) struct Run {
     pub(super) root: ID3D12RootSignature,
     pub(super) pso: ID3D12PipelineState,
     pub(super) constants: [u32; 4],
+}
+
+/// How long [`Probe::execute`] waits for the card before it keeps what the
+/// list uses for good and goes on.
+const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// A list of the probe was given up on ([`STUCK_AFTER`]): its callers keep
+/// what it uses instead of letting it go.
+static STUCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn stuck() -> bool {
+    STUCK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Runs small compute pipelines over textures of known contents on a queue
@@ -833,7 +854,12 @@ impl Probe {
                 );
             }
             probe._textures.extend(textures);
-            probe.execute(&list)?;
+            if let Err(e) = probe.execute(&list) {
+                if stuck() {
+                    std::mem::forget((uploads, allocator));
+                }
+                return Err(e);
+            }
             drop((uploads, allocator));
             Ok(probe)
         }
@@ -868,11 +894,15 @@ impl Probe {
             // them (an early return at 30 s freed them under it, a page fault
             // that removes the whole device). So the wait goes on until the
             // card is through or the device is removed (its fence is then at
-            // the end); without an event the fence is polled.
+            // the end); without an event the fence is polled. Past
+            // `STUCK_AFTER` (a card that never ends the list and is never
+            // removed: timeout detection off) the thread goes on, and what
+            // the list uses is kept for good instead ([`stuck`]).
             let event = CreateEventW(None, false, false, None).ok();
             let armed = event.filter(|e| self.fence.SetEventOnCompletion(value, *e).is_ok());
             let began = std::time::Instant::now();
             let mut said = false;
+            let mut gave_up = false;
             while self.fence.GetCompletedValue() < value && self.device.GetDeviceRemovedReason().is_ok() {
                 match armed {
                     Some(e) => {
@@ -884,6 +914,26 @@ impl Probe {
                     said = true;
                     tracing::warn!("the static sampler check waits for the card past 30 s; its resources are kept until it is through");
                 }
+                if began.elapsed() >= STUCK_AFTER {
+                    gave_up = true;
+                    break;
+                }
+            }
+            if gave_up {
+                STUCK.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    s = STUCK_AFTER.as_secs(),
+                    "the static sampler check gave up waiting for the card; what its list uses is kept, not let go under the card"
+                );
+                std::mem::forget((
+                    list.clone(),
+                    self.queue.clone(),
+                    self.fence.clone(),
+                    self.views.clone(),
+                    self._textures.clone(),
+                ));
+                // (The event stays open: it may still be signalled.)
+                return Err(windows::core::Error::empty());
             }
             if let Some(e) = event {
                 let _ = windows::Win32::Foundation::CloseHandle(e);
@@ -1060,7 +1110,7 @@ impl Probe {
             D3D12_RESOURCE_FLAG_NONE,
             D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
-        let (_allocator, list) = self.list()?;
+        let (allocator, list) = self.list()?;
         // SAFETY: an open list; every object it names lives until it has
         // run; the read-back buffer holds `bytes` bytes.
         unsafe {
@@ -1082,7 +1132,13 @@ impl Probe {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             list.CopyResource(&back, &wrote);
-            self.execute(&list)?;
+            if let Err(e) = self.execute(&list) {
+                if stuck() {
+                    std::mem::forget((allocator, wrote, back));
+                }
+                return Err(e);
+            }
+            drop(allocator);
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
             let read = std::slice::from_raw_parts(data.cast::<[u32; 4]>(), slots * SLOT).to_vec();
