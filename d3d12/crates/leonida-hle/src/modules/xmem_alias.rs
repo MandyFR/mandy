@@ -27,7 +27,7 @@
 //! Untested in a run: a tester watches `pages touched` in the line `alias pool` (every 10 s at a mapping).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 /// A pool granule: 64 KiB, the title's physical page.
 const GRANULE: usize = 64 << 10;
@@ -57,13 +57,14 @@ impl Views {
 
     fn leaf(&self, leaf: usize, make: bool) -> Option<&Leaf> {
         let slot = &self.top[leaf];
-        let mut p = slot.load(Relaxed);
+        // Acquire pairs with the Release of the installing CAS: the leaf's zeroed words are seen before its pointer.
+        let mut p = slot.load(Acquire);
         if p.is_null() {
             if !make {
                 return None;
             }
             let fresh = Box::into_raw(Box::new(Leaf([const { AtomicU64::new(0) }; LEAF_BITS / 64])));
-            match slot.compare_exchange(std::ptr::null_mut(), fresh, Relaxed, Relaxed) {
+            match slot.compare_exchange(std::ptr::null_mut(), fresh, Release, Acquire) {
                 Ok(_) => p = fresh,
                 Err(there) => {
                     // SAFETY: made here and never shared.
@@ -102,7 +103,7 @@ impl Views {
     pub(crate) fn contains(&self, at: usize) -> bool {
         let Some((leaf, word, bit)) = Self::spot(at) else { return false };
         // SAFETY: a leaf is never freed once installed.
-        let p = self.top[leaf].load(Relaxed);
+        let p = self.top[leaf].load(Acquire);
         !p.is_null() && unsafe { &*p }.0[word].load(Relaxed) & bit != 0
     }
 }
