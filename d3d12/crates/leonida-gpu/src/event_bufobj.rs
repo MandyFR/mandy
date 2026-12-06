@@ -94,6 +94,11 @@ impl Object {
         Arc::new(Object { start, len, bind, mem_flags, heap, left: AtomicU8::new(0), open: AtomicU32::new(0), borrowed })
     }
 
+    /// Whether a write lock on it is open now.
+    pub(crate) fn lock_open(&self) -> bool {
+        self.open.load(Relaxed) != 0
+    }
+
     /// Whether it is in the class still.
     pub(crate) fn in_class(&self) -> bool {
         self.left.load(Relaxed) == 0
@@ -356,6 +361,12 @@ pub(crate) fn closed(how: Closed, bytes: usize) {
     }
 }
 
+/// An object's bytes went up at the submission of a list that used it under an open write lock (counted).
+pub(crate) fn sent_at_submission(bytes: u64) {
+    add(AT_SUBMIT, 1);
+    add(AT_SUBMIT_BYTES, bytes);
+}
+
 /// An object's first use: its bytes, `bytes`, went up to its new card side.
 pub(crate) fn first_use(bytes: usize) {
     add(FIRST_USES, 1);
@@ -387,7 +398,9 @@ const BORROWED_IN: usize = NO_UPLOAD + 1;
 const BORROWED_IN_BYTES: usize = BORROWED_IN + 2;
 const BORROWED_OUT: usize = BORROWED_IN_BYTES + 2;
 const BORROWED_RELEASED: usize = BORROWED_OUT + OUTS;
-const N: usize = BORROWED_RELEASED + 1;
+const AT_SUBMIT: usize = BORROWED_RELEASED + 1;
+const AT_SUBMIT_BYTES: usize = AT_SUBMIT + 1;
+const N: usize = AT_SUBMIT_BYTES + 1;
 
 /// Since the start.
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -416,7 +429,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "buffer objects (LEONIDA_EVENT_MEMORY), per frame: {:.1} made ({:.1} borrowed), {:.1} released, {:.1} first uses ({:.0} KB), \
-         {:.1} lock closes uploaded ({:.0} KB; {:.1} before use, {:.1} unseen), {:.1} write locks, {:.2} left the class ({} read lock, {} shader \
+         {:.1} lock closes uploaded ({:.0} KB; {:.1} before use, {:.1} unseen), {:.1} write locks, {:.2} uploaded at the          submission of a list that used them under an open write lock ({:.0} KB), {:.2} left the class ({} read lock, {} shader \
          writes, {} copy destination, {} layer write), {:.2} left out by a GPU-write bind; {alive} alive, {:.1} MB",
         per(CREATED) + per(CREATED + 1),
         per(BORROWED_IN) + per(BORROWED_IN + 1),
@@ -428,6 +441,8 @@ pub(crate) fn line(frames: f64) {
         per(CLOSES_BEFORE_USE),
         per(CLOSES_UNSEEN),
         per(LOCKS),
+        per(AT_SUBMIT),
+        per(AT_SUBMIT_BYTES) / 1e3,
         now[LEFT..LEFT + LEAVES].iter().sum::<u64>() as f64 / frames,
         now[LEFT],
         now[LEFT + 1],

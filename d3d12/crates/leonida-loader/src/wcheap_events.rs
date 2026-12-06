@@ -62,6 +62,12 @@ pub fn set_sink(sink: Sink) {
     told_borrowed();
 }
 
+/// Whether the write-combined heap's events are told: every detour they go with is in (the release, the unlock, the
+/// ring fill, the lock and the creation are placed all or none, so a lock's event and a creation's are told together).
+pub fn heard() -> bool {
+    READY.load(Ordering::Acquire)
+}
+
 fn sink() -> Option<&'static Sink> {
     if READY.load(Ordering::Acquire) { SINK.get() } else { None }
 }

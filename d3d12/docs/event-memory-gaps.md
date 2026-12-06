@@ -203,24 +203,37 @@ watching. Where ours differs:
 - `Out::Readback` (the class's reason) stands for the model's `Out::ReadbackObject`.
 - Not ported: the model's hardware test of the object (`readbacks/tests.rs`, needs `barriers` and a device); three
   tests of the registry and the close's hash stand in.
-- **The textures' readback buffers are not ported** (`copyback::buffers`, `copyback::mapped`, `copyback::writes`, the
-  textures' half of `copyback::behind`, `list::copy_into_block`, `barriers::bracket` / `record_textures`,
-  `resource::host_copy_made`). What stops the copy, found by reading both trees:
-  - `bracket` moves each host texture from the layout the runs leave it in to the copy-source layout and back; the
-    model knows that layout at the submission (`HostList::layouts_submitted`, from its enhanced-barrier tracking).
-    Ours has one `HostTexture::state` per texture, moved by the lists when they are recorded
-    (`HostList::transition_queued`), not when they are submitted; whether it is the state the runs leave at a
-    submission, with other lists being recorded, was not established, and a wrong guess is a validation error or a
-    lost device. It needs a per-submission capture of the textures' states first.
-  - Of its five cases only two have a caller without the model's front end: the read Map of a texture the host
-    writes (`resource::map`, `mapped`) and the item block. The three by-address cases (the ocean's region maps, the
-    water query targets, the water sets A and B) are asked by title functions the model's front end replaces whole;
-    ours has no such replacements, and its `texback` (the kinds of `LEONIDA_TEXTURE_BACK`) already lands those
-    textures into title memory, so the CPU reads of them are not lost today. Replacing `texback` by the buffers for
-    the read Map alone would change what the exposure targets and the trail map's grids read, with no way here to
-    tell it from a regression short of an in-game run.
-  - Left as the next step: the capture of states, then `buffers` with the read Map and the item block, then the
-    front end's replacements as optional detours (`leonida-loader`, the form of `wcheap_events`).
+- **The textures' readback buffers** (`copyback::buffers`, `mapped`, `writes`, the textures' half of
+  `copyback::behind`, `list::copy_into_block`, `barriers::bracket` / `record_textures`) are ported, with
+  `LEONIDA_EVENT_MEMORY`. Where ours differs:
+  - **The state of each texture at a submission.** The model keeps a layout per subresource, from the entries of the
+    barriers each list recorded, applied as the list is submitted (`HostList::layouts_submitted`). Ours has one
+    `HostTexture::state`, and it is already set at the submission, not at the recording (the earlier note that it
+    moves when the lists are recorded was wrong): the list's own `states` hold the first and the last state it uses
+    of each texture, and `HostList::prepare_prelude` (planned for each run's list in order, on the submitting thread,
+    under the submission lock, before `copyback::behind`) takes the texture from its real state to the first and
+    stores the last as its real state. So after the runs' plans `state` is what the runs leave. No capture is added:
+    `barriers::bracket` reads it.
+  - `barriers::bracket` takes a texture from its state to COPY_SOURCE and back with one explicit legacy transition
+    each way where the state does not name COPY_SOURCE (the model's table of layouts that hold a copy read has no
+    host-state form; the common state is not taken to be promoted, the prelude's transitions from it are explicit as
+    well). `behind` has no `moved` out-parameter (the model orders its host queues by it; one host queue here).
+  - `HostList::wrote` is filled in `transition_queued`, with the switch on, when the state asked for writes
+    (`copyback::writes`): the model fills it where it records a use.
+  - The read Map is answered in `resource::map` (with the switch on), and the Map is counted open as any other
+    (`texevents::object_mapped`) so that its Unmap pairs with it. The buffer goes with the resource
+    (`buffers::forget`, beside `texback::released`).
+  - **Left to `texback`** (the three cases read through title functions the model's front end replaces whole, which
+    ours does not): the ocean's region maps, the water query's targets, the water sets A and B. Nothing asks
+    `texture_buffer` for `Case::RegionMap`, `QueryTarget` or `WaterTarget`; those textures keep `LEONIDA_TEXTURE_BACK`
+    and land into title memory as before. The item block (`item_block`, `item_copy`, `item_free`, `card_written`,
+    `list::copy_into_block`) is ported but has no caller either (its caller is among the replaced functions); the
+    items stay as before. The model's check module (`copyback::check`: the water samplers' reads) is not ported (its
+    callers are the replaced functions); `buffers::judge_read` is called by the read Map in diagnostics builds.
+  - No in-game run yet: what the exposure targets and the trail map's grids read through the buffer, and the
+    copy list behind a submission that has such a buffer (one per submission, with two barriers per texture not in
+    COPY_SOURCE), are to be read in game with `LEONIDA_EVENT_MEMORY=1` (frame line `readback buffers of textures`
+    in diagnostics builds).
 - Frame line (info, once a second at most, `LEONIDA_EVENT_MEMORY`): `readback objects (LEONIDA_EVENT_MEMORY), per
   frame`: copies sent and landed, frames from send to landing, read locks by what they found, CPU writes found at a
   close, objects alive. Diagnostics builds add the model's check lines (hash of title memory at a read lock, compare

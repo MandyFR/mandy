@@ -5067,6 +5067,12 @@ struct Deferred {
     readbacks: Vec<crate::copyback::readbacks::Writes>,
     /// Those copies, recorded behind the submission, landed once the list has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    /// The textures the list moved into a write state since its reset, by title resource, with their host copies
+    /// ([`HostList::wrote`]; `LEONIDA_EVENT_MEMORY`).
+    wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
+    /// The copies into textures' readback buffers recorded behind this submission of the list, counted once it has
+    /// run ([`HostList::defer_texture_backs`]).
+    texture_buffer_backs: Vec<crate::copyback::Back>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -5092,6 +5098,9 @@ struct Deferred {
     /// at the list's submission (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     reads: crate::heapfeed::Reads,
+    /// The buffer objects (`crate::event_bufobj`) the list used while a write lock on them was open
+    /// ([`HostList::note_open_use`]).
+    open_uses: Vec<std::sync::Arc<crate::event_bufobj::Object>>,
 }
 
 impl Deferred {
@@ -7730,6 +7739,11 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
+    // Copies into textures' readback buffers (`crate::copyback::buffers`): counted, nothing else is done.
+    let texture_buffer_backs = std::mem::take(&mut list.deferred().texture_buffer_backs);
+    if !texture_buffer_backs.is_empty() {
+        crate::copyback::ran(texture_buffer_backs);
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     {
@@ -10302,6 +10316,11 @@ impl Host {
             crate::slotfree::send();
         }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // Uploads into title texture objects at the title's events (`crate::texevents`, the video planes): on the
+        // queue ahead of every list of this submission (`LEONIDA_EVENT_MEMORY`; nothing without).
+        if crate::event_memory::on() {
+            self.object_send(this_submission);
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10316,6 +10335,17 @@ impl Host {
         // each a send of its own on the host queue, as the model's; nothing without `LEONIDA_EVENT_MEMORY`.
         if crate::event_memory::on() {
             self.event_sends(this_submission);
+            // An object a list used under an open write lock: the title wrote the bytes the list reads before it
+            // recorded the use, and the close that would send them up has not come or comes later. Its bytes as they
+            // are now go up ahead of this submission (`crate::objfeed::send`), as the console's GPU reads them when
+            // the list runs.
+            for l in runs.iter() {
+                for object in l.take_open_uses().iter().filter(|o| o.in_class()) {
+                    if matches!(crate::objfeed::written(object).0, crate::event_bufobj::Closed::Sent) {
+                        crate::event_bufobj::sent_at_submission(object.len as u64);
+                    }
+                }
+            }
         }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
@@ -11529,6 +11559,9 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        if crate::event_memory::on() && crate::copyback::writes(wanted) {
+            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+        }
         let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The shared copies this list used before, for the first use of one (`alias_in_list`).
@@ -12009,6 +12042,18 @@ impl HostList {
             fail(format_args!("a host list of copies back did not record ({e})"));
         }
         list.cast().ok()
+    }
+
+    /// For `crate::copyback`: the textures the list moved into a write state since its reset, by resource, with
+    /// their host copies.
+    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
+        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    }
+
+    /// For `crate::copyback`: copies into textures' readback buffers recorded behind this submission of the list,
+    /// counted once it has run (`read_backs`).
+    pub(crate) fn defer_texture_backs(&self, backs: Vec<crate::copyback::Back>) {
+        self.deferred().texture_buffer_backs.extend(backs);
     }
 
     /// For `crate::copyback`: the list declares `[address, address + len)` of the readback object whose copy is
@@ -12776,6 +12821,22 @@ impl HostList {
     /// asked for is among its steps already (`LEONIDA_FAST_BIND`, `crate::draw`).
     pub(crate) fn refresh_key(&self) -> (u64, u64, u64) {
         (self.serial, self.resets.load(Ordering::Relaxed), self.refreshes.load(Ordering::Relaxed))
+    }
+
+    /// The list uses the buffer object `object` (`crate::event_bufobj`) while a write lock on it is open: noted once
+    /// per object. Whether this was the list's first such use of it.
+    pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::event_bufobj::Object>) -> bool {
+        let mut d = self.deferred();
+        if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+            return false;
+        }
+        d.open_uses.push(object.clone());
+        true
+    }
+
+    /// The buffer objects noted by [`HostList::note_open_use`] since the reset, taken (at the list's submission).
+    pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::event_bufobj::Object>> {
+        std::mem::take(&mut self.deferred().open_uses)
     }
 
     pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {

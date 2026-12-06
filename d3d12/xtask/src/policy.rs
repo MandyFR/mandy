@@ -34,6 +34,18 @@ const ALLOWED_NAMES: &[&str] = &[
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[
     (
+        "crates/leonida-gpu/d3d12ma/D3D12MemAlloc.cpp",
+        "AMD's D3D12 Memory Allocator, vendored as released (MIT, crates/leonida-gpu/d3d12ma/LICENSE.txt and NOTICES.txt): C++ source compiled by build.rs when a C++ compiler is present (maintainer's decision, 2026-12-06)",
+    ),
+    (
+        "crates/leonida-gpu/d3d12ma/D3D12MemAlloc.h",
+        "AMD's D3D12 Memory Allocator header, vendored with D3D12MemAlloc.cpp (MIT; maintainer's decision, 2026-12-06)",
+    ),
+    (
+        "crates/leonida-gpu/d3d12ma/shim.cpp",
+        "the C entry points build.rs compiles beside the vendored D3D12 Memory Allocator (maintainer's decision, 2026-12-06)",
+    ),
+    (
         "crates/leonida-formats/src/bcpack-tables.bin",
         "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
     ),

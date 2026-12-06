@@ -53,6 +53,17 @@ fn at() -> &'static At {
     AT.get().expect("set before the replacements are placed")
 }
 
+/// Whether the write-combined heap's events of a lock and of a creation are told (the detours they go with are
+/// placed, `leonida_loader::wcheap_events`). The loader places those detours all or none and says so once they are
+/// in, so both are its one answer.
+fn wcheap_locks() -> bool {
+    leonida_loader::wcheap_events::heard()
+}
+
+fn wcheap_creates() -> bool {
+    leonida_loader::wcheap_events::heard()
+}
+
 /// A value of `T` at `at` (title memory, any alignment).
 ///
 /// # Safety
@@ -103,23 +114,26 @@ impl At {
 /// +0x38 the GPU address or record. `init` (the buffer's initial data): +0 a
 /// source, +8 its bytes, +0x10 memory to make the buffer at.
 extern "system" fn create(buf: usize, init: usize) -> u64 {
+    let wcheap = wcheap_creates();
     // SAFETY: the buffer the title passed, alive for this call, and its
     // initial data if not null.
     let (allocates, data) =
         if init == 0 { (true, false) } else { unsafe { (get::<u64>(init + 0x10) == 0, get::<u64>(init) != 0) } };
-    {
+    if wcheap {
         // SAFETY: as above; its bind and mem_flags are set before the call.
         let before = unsafe { leonida_loader::wcheap_events::resource_at(buf as *const u8) };
         leonida_loader::wcheap_events::told_creating(before.bind, before.mem_flags, allocates, data);
     }
     // SAFETY: as above.
     let ok = unsafe { create_buffer(buf, init) };
-    if ok {
-        // SAFETY: as above.
-        let resource = unsafe { leonida_loader::wcheap_events::resource_at(buf as *const u8) };
-        leonida_loader::wcheap_events::told_created(resource, allocates, data);
+    if wcheap {
+        if ok {
+            // SAFETY: as above.
+            let resource = unsafe { leonida_loader::wcheap_events::resource_at(buf as *const u8) };
+            leonida_loader::wcheap_events::told_created(resource, allocates, data);
+        }
+        leonida_loader::wcheap_events::told_create_ended(ok);
     }
-    leonida_loader::wcheap_events::told_create_ended(ok);
     u64::from(ok)
 }
 
@@ -373,7 +387,7 @@ extern "system" fn lock(lock: usize) -> u64 {
     // SAFETY: the lock the title passed and its resource, alive for this
     // call.
     let ok = unsafe { lock_resource(lock) };
-    if ok {
+    if ok && wcheap_locks() {
         // SAFETY: as above.
         leonida_loader::wcheap_events::told_locked(unsafe { leonida_loader::wcheap_events::lock_at(lock as *const u8) });
     }

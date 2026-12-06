@@ -47,6 +47,8 @@ on the day they were made.
   with no commit sample yet the runtime no longer reads "unlimited commit".
 
 ### Graphics
+- The shader translator now carries the high half of a 64-bit multiply-add correctly. Shaders are rebuilt once
+  after this update: the first start takes about 25 minutes longer while the pipelines are compiled again.
 - Our overlays (F3, F1, trainer menu, mods' drawings) are laid over the frames after frame generation: no more
   ghosting or smearing of the interface under FSR frame generation. `LEONIDA_HUD_AFTER_FG=0` draws them as before.
 - The F3 badge names the FSR frame generator FidelityFX really made (3.1 on an NVIDIA card) instead of the DLL's file
@@ -103,6 +105,9 @@ on the day they were made.
   value for a plain setting; bug reports keep every line within the limit; a relative missing path in a report is
   probed in the current folder; the archive scanner validates its limit in the Python API and no longer joins a
   stream as a continuation when it is not one.
+- New opt-in switches, all off by default: `LEONIDA_SUBRENDER_WORKERS` (6 to 8 recording threads),
+  `LEONIDA_EVENT_MEMORY` (event-driven memory, `check` to compare) and `LEONIDA_EVENT_PAGER` (its streaming pager,
+  not to be used yet). See `d3d12/docs/switches.md`.
 
 ## December 5, 2026
 
