@@ -550,6 +550,12 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
+    // Textures of the title's events (`crate::texevents`) there: what the card wrote through a view of the memory is in
+    // title memory only now, so they are counted and uploaded again (the model tells this at its one point of our writes,
+    // `watch::our_write`; ours has this one for all of them).
+    if crate::event_memory::on() {
+        crate::texevents::ours(at, len);
+    }
     let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);

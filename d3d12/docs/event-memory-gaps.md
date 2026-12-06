@@ -413,3 +413,47 @@ objects the title creates are told to `texevents` (the host copy of one it fills
   the calls from `descriptor`, `draw`, `list`, `watch`, `shadow` and `bufobj` into the block (the model has 79 in
   `descriptor/host`, 29 in `draw`, 19 in `descriptor`, 13 in `watch`, 11 in `bufobj`, 9 in `shadow`), and the `Shadow`
   flags `owned`/`taken`. Until they are, nothing creates a handle, so the object at a handle and the sends have nothing to do.
+
+## Texture block, step 3 (end): the calls into the block from the layer, behind `LEONIDA_EVENT_MEMORY` (`leonida-gpu` `descriptor`, `descriptor::host`, `host`, `list`, `draw`, `shadow`, `resource`, `heapfeed`)
+
+Every call tests `crate::event_memory::on()` first; with the switch unset nothing here runs and no fix of the VRAM line
+(budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard, `LEONIDA_SCREEN_EARLY`,
+`LEONIDA_COPY_RANGE_SEARCH`, `LEONIDA_TEXTURE_BUDGET_MB`) is touched or replaced. With it on, one old path is skipped on purpose:
+`descriptor::host::placed_texture` answers none for a view the registry takes (`texevents::takes`), as the model's does,
+so the texture the title placed in memory is never also made as a host texture of the old kind (`resource::texture_at`).
+
+- `descriptor` `create_placed_srv`: a mip handle where the address was goes to `mips::view_of`; a view the registry takes is
+  told (`texevents::placed`) and written as the slot's own record (`event_record`: `slot_writing`, the record, `slot_written`,
+  under the slot's lock, `HostHeap::apart`) and its slot is made at the next drain; any other view tells `texevents::left`.
+  The model's record kind for a mip handle's view (a handle's bits in a placed view's record) is not made: a handle's view is a
+  table entry of the views here (`words_for`), which costs a table slot per distinct handle view.
+- `descriptor::host::mirror`: the model's judgement of a slot by its record (`freed_held`, `hold` with `Keep` and `Make`,
+  `not_shown`/`not_held`, `record_as_made`, `unshown`, `slot_made`), the view of a registry texture made from what `hold` found
+  (`make_event_found`, the model's), `REMADE_AWAY` for a slot made again that shows what its record no longer names.
+  Ours keeps its own flow around it (the quick path, the kept-view and show-later paths for views of the old kind, the stale
+  list of `note_buffer`); the hold is decided before `note_buffer`, as the model's `Keep` returns before it. `remake` sets
+  `REMADE_AWAY` (not 0) for a slot that shows something. The quick path is not changed: a slot under a hold has its quick key at 0.
+- `host`: `defer_fill` reads a piece's system copy (`pieces::readable`, reader `Fill`); `copy_mapped` refuses a title copy
+  to or from a piece's address (`pieces::refused`). `list::defer_write` refuses a write at a piece's address. `resource::map`
+  of a buffer at a piece's address returns its system copy (reader `Map`). `heapfeed::layer_wrote` (our one point for the
+  layer's own writes into title memory: the model tells this from `watch::our_write`) tells `texevents::ours`.
+- `shadow`: `lookup` answers a piece's address with `pieces::answer`; `Shadow::refresh` of a buffer of pieces only keeps its card
+  buffer for the list (the model's `owned_use`: `HostList::keep_once`), and `gpu_writes` of one counts the write
+  (`pieces::gpu_written`) and returns before every path that reads title memory. **The `owned` and `taken` flags are not
+  added**: they serve memory the GPU owns and the ring members of the title's write-combined heap (the four creations of
+  rings whose members shaders write, the readback objects, the final ranges), none of which is ported (see "Buffer
+  objects" above); the `pieces` flag is the one of them the pieces need, and the fed heap and the buffer objects keep their
+  own marks (`fed`, `uploaded` do not exist here either: their copies are `heapfeed` and `objfeed`).
+- `draw`: a table's constant view inside a piece is a constant view of the piece's own buffer where its address is on 256
+  bytes, else its system copy is read into the list's scratch memory where no program was declared to write the piece
+  (`pieces::readable_unwritten`, reader `Constants`), else the slot is null; the rectangles' expansion reads a piece's system
+  copy through the kernel and zeroes the vertices where it is gone (`pieces::rects_gone`). The model's `piece_constants`
+  and `table_constants` are one function with the card path of memory the GPU owns: ours has only the first two cases.
+- Not done: `titleviews` stays unfed (the views of the title's physical pages are `inplace`'s here, as before; no consumer of
+  the block reads `titleviews`); the model's calls from `watch` into it are not made. The ray-tracing readers of a piece's bytes (the vertex
+  header and the packed indices, readers `Header` and `PackedIndices`): `hwrt` reads at an address it is given, which for a
+  piece's address is not readable and answers none (no geometry for that buffer, no fault). The diagnostics-only calls
+  (`nullviews`, `writers`, `texlevels::bind`, `shows::stale_any`) are made where the model makes them in descriptor/host
+  only as `shows::wrote` for the slots the registry makes; the other `shows::wrote` sites and the `nullviews` notes are not.
+- `host/texsend.rs` sends on the model's path (above). The copies of a piece wait behind the tile mappings
+  (`copy_queue::behind_tiles`, now counted by `pieces::copies_waited`).

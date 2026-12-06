@@ -4874,8 +4874,16 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
         return S_OK;
     }
     if !out.is_null() {
+        // A buffer at a piece's address (`crate::pieces`): its system copy.
+        let data = resource(this).data();
+        #[cfg(windows)]
+        let data = if crate::event_memory::on() && resource(this).desc.dimension == BUFFER && crate::pieces::holds(data as u64, 1) {
+            crate::pieces::readable(data as u64, resource(this).desc.width, crate::pieces::Reader::Map) as *mut u8
+        } else {
+            data
+        };
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(data) };
         // A texture's map opens (its Unmap is the event, `crate::texevents`).
         #[cfg(windows)]
         if crate::event_memory::on() && resource(this).desc.dimension != BUFFER {
