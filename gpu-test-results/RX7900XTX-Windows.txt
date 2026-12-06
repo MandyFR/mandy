@@ -21,6 +21,10 @@ Skipped:    19 documented "run by d3d12_*_test / w64_graphics.py" cases (the D3D
             quad_index 2, m2_formats 1, w64_graphics 1)
             + 1 "needs LEONIDA_TEXOFF_FALLBACK=1: vk_sampler_test enables no VK_KHR_maintenance8"
             (ps_texoff). The skip lists of the two modes are identical.
+ctest:      9/9 passed in 9.5 s: d3d12_texture_uav, d3d12_translated_draw, d3d12_quad_index,
+            d3d12_m2_textured, d3d12_m2_formats, d3d12_m3_frame, d3d12_m4_compute,
+            d3d12_m4_compute_async_small_waits, d3d12_buffer_uav: the D3D12 host tests that run
+            18 of the 19 skipped fixtures (the nineteenth is w64_graphics.py's).
 Notes:
 - Built with CMake + Ninja (RelWithDebInfo) from a "Developer PowerShell for VS 2022"; the build
   folder is outside the checkout.
