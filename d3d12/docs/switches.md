@@ -772,6 +772,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_KBM_SETTLE_MS` | see the code |  |  |  | `leonida-hle/modules/gameinput/kbm.rs` | `LEONIDA_KBM_SETTLE_MS` (400; 0..3000) is the pause after a change. |
 | `LEONIDA_KEYBOARD` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +3 | The mouse turning the camera 1:1 (`LEONIDA_KEYBOARD=1`, off by default). |
 | `LEONIDA_MAP_LEAN` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | Whether a mapping change asks the host only for what it needs: no split of a placeholder that is already the view's own, no commit of section pages that are committed (`LEONIDA_MAP_LEAN=0`: both every time, as before). |
+| `LEONIDA_MONITOR` | see the code |  |  |  | `leonida-hle/modules/lifecycle.rs` | `LEONIDA_MONITOR=&lt;n&gt;` opens the title's window on the display Windows names `\\.\DISPLAY&lt;n&gt;` (1 is the first; often the number Windows' display settings show, not always): fitted to that display's work area and centred o... |
 | `LEONIDA_MOUSE_CURVE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
 | `LEONIDA_MOUSE_DEADZONE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
 | `LEONIDA_MOUSE_INVERT_Y` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_MOUSE_SENS` (radians a count of the mouse turns the camera; 0.0015, 0.00005..0.05) and `LEONIDA_MOUSE_INVERT_Y=1`. |
