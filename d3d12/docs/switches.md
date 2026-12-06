@@ -935,9 +935,12 @@ Read by test code alone, or made up by it, one per line:
 
 Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 
+- `LEONIDA_AUDIO_MIX_UNLOCK`
 - `LEONIDA_BVH_SIZE_ANSWER`
 - `LEONIDA_PLAYER_PROBE_MAX`
+- `LEONIDA_RAIN_RANGE`
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`
 - `LEONIDA_SOFT_VIEWS`
 - `LEONIDA_UPCHECK`
+- `LEONIDA_VIEW_FINISH_GUARD`
