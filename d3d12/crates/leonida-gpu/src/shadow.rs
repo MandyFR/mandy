@@ -5551,6 +5551,21 @@ impl Shadow {
         Some(shadow)
     }
 
+    /// The first title address the copy answers for.
+    pub(crate) fn start_at(&self) -> u64 {
+        self.start
+    }
+
+    /// The bytes of title memory the copy answers for.
+    pub(crate) fn len_of(&self) -> u64 {
+        self.len
+    }
+
+    /// The card's buffer of the copy.
+    pub(crate) fn card_buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+
     /// Whether the memory is the GPU's (`crate::regions::owned`): the copy is the only holder of its bytes, in the
     /// card's memory.
     #[allow(dead_code)] // asked by the readers of title memory of the taken buffers, a later step
@@ -7707,6 +7722,11 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// The layer registered it as a buffer the GPU owns ([`Registered::Taken`]).
+    taken: bool,
+    /// A taken buffer whose bytes go up from title memory when its copy is made (its initial data, or a write lock
+    /// closed before it).
+    upload: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -7890,15 +7910,87 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title buffer exists at `start` (`len` bytes).
+/// How the layer registers a title buffer (`crate::wcheap::registering`).
+pub(crate) enum Registered {
+    /// Mirrored, as any title memory.
+    Mirrored,
+    /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`): with whether it has bytes the CPU wrote
+    /// (initial data).
+    Taken(bool),
+}
+
+/// A title buffer exists at `start` (`len` bytes). Inside the title's creation of a buffer the write-combined heap
+/// gives to the GPU (`crate::wcheap::registering`), it is taken here, before anything can ask for its copy: a copy
+/// of another title buffer still registered over its bytes (the buffer that had the address before, kept past its
+/// release) is let go first.
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    let class = crate::wcheap::registering(start as usize, len as usize);
+    insert(resource, start, len, class);
+}
+
+fn insert(resource: usize, start: u64, len: u64, class: Registered) {
+    let end = start + len;
+    let (taken, upload) = match class {
+        Registered::Mirrored => (false, false),
+        Registered::Taken(data) => (true, data),
+    };
+    let mut stale: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers();
+        if taken {
+            let over: Vec<(u64, usize)> = map
+                .range(..(end, 0))
+                .rev()
+                .take(256)
+                .filter(|(k, e)| e.end > start && k.1 != resource)
+                .map(|(k, _)| *k)
+                .collect();
+            for key in over {
+                if let Some(gone) = map.remove(&key) {
+                    crate::wcheap::stale_entry(gone.shadow.is_some());
+                    stale.extend(gone.shadow);
+                }
+            }
+        }
+        map.insert((start, resource), Entry { end, shadow: None, taken, upload });
+    }
+    for shadow in stale {
+        crate::host::retire(shadow);
+    }
+}
+
+/// The bytes of the taken buffer at `start` go up from title memory to its copy ahead of the next submission (a
+/// write lock on it closed), or when the copy is made if it is not yet. `None` if no taken buffer is registered
+/// there, `Some(true)` if the bytes were queued now.
+pub(crate) fn taken_written(start: u64) -> Option<bool> {
+    let shadow = {
+        let mut map = buffers();
+        let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
+        match &entry.shadow {
+            Some(shadow) if shadow.taken => shadow.clone(),
+            _ => {
+                entry.upload = true;
+                return Some(false);
+            }
+        }
+    };
+    Some(crate::objfeed::owned_up(&shadow))
+}
+
+/// The taken buffer at `start` is released (`crate::wcheap`): out of the table with its copy, which the lists that
+/// hold it keep alive. Returns whether one was there.
+pub(crate) fn let_go_taken(start: u64) -> bool {
+    let gone: Vec<Option<Arc<Shadow>>> = {
+        let mut map = buffers();
+        let keys: Vec<(u64, usize)> =
+            map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).map(|e| e.shadow).collect()
+    };
+    let any = !gone.is_empty();
+    for shadow in gone.into_iter().flatten() {
+        crate::host::retire(shadow);
+    }
+    any
 }
 
 /// Whether a registered title buffer shares a byte with `[start, start + len)`.
@@ -8064,7 +8156,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if crate::regions::owned(key.0 as usize, len as usize)
             && let Some(owned) = Shadow::owned_copy(key.0, len, false)
         {
-            entry.shadow = Some(Arc::new(owned));
+            let owned = Arc::new(owned);
+            // A taken buffer's bytes the CPU wrote before its copy was made go up now, with the table held: no
+            // other thread finds the copy before they are queued.
+            if std::mem::take(&mut entry.upload) && owned.taken {
+                crate::objfeed::owned_up(&owned);
+            }
+            entry.shadow = Some(owned);
             return entry.shadow.clone();
         }
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -9578,5 +9676,37 @@ mod finals_tests {
         assert_eq!(first(data), 7);
         assert_eq!(crate::finals::stats().held, held);
         assert_eq!(crate::finals::stats().skipped, skipped);
+    }
+}
+
+#[cfg(test)]
+mod taken_tests {
+    use super::*;
+
+    #[test]
+    fn a_taken_entry_keeps_its_upload_for_the_copy_and_goes_when_let_go() {
+        // Addresses no other test uses.
+        let (a, b) = (0x7800_0000_0000u64, 0x7800_0001_0000u64);
+        insert(1, a, 0x1000, Registered::Taken(true));
+        insert(2, b, 0x1000, Registered::Mirrored);
+        // No copy yet: the close is noted for the copy's making.
+        assert_eq!(taken_written(a), Some(false));
+        assert!(buffers().get(&(a, 1)).is_some_and(|e| e.taken && e.upload));
+        // A mirrored buffer is no taken buffer.
+        assert_eq!(taken_written(b), None);
+        assert!(let_go_taken(a));
+        assert!(!let_go_taken(a));
+        assert_eq!(taken_written(a), None);
+        unregister(2, b);
+    }
+
+    #[test]
+    fn a_taken_registration_takes_out_the_entries_it_lies_over() {
+        let at = 0x7810_0000_0000u64;
+        insert(3, at, 0x2000, Registered::Mirrored);
+        insert(4, at + 0x800, 0x1000, Registered::Taken(false));
+        assert!(buffers().get(&(at, 3)).is_none(), "the old buffer's entry is out");
+        assert!(buffers().get(&(at + 0x800, 4)).is_some_and(|e| e.taken && !e.upload));
+        assert!(let_go_taken(at + 0x800));
     }
 }

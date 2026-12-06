@@ -57,7 +57,7 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
 }
 
 /// Whether any of `[at, at + len)` is memory the GPU owns.
-#[allow(dead_code)] // called by the taken buffers' detours (`crate::wcheap`), a later step
+#[allow(dead_code)] // asked by the readers of title memory the readback objects need (`crate::copyback`), a later step
 pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
     if !ANY_OWNED.load(Relaxed) {
         return false;
@@ -69,7 +69,6 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 /// Whether any of `[at, at + len)` lies in a taken buffer (`crate::wcheap`): a read of title memory there reads bytes
 /// the GPU no longer keeps in it. One relaxed load while no buffer is taken.
 #[inline]
-#[allow(dead_code)] // called by the taken buffers' detours (`crate::wcheap`), a later step
 pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     if !ANY_TAKEN.load(Relaxed) {
         return false;
@@ -88,7 +87,6 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 }
 
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
-#[allow(dead_code)] // called by the taken buffers' detours (`crate::wcheap`), a later step
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     if !ANY_TAKEN.load(Relaxed) {
         return Vec::new();
@@ -99,7 +97,6 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the GPU's from now on (`crate::wcheap`). False,
 /// and nothing changes, if any of it is the GPU's already.
-#[allow(dead_code)] // called by the taken buffers' detours (`crate::wcheap`), a later step
 pub(crate) fn take(start: usize, len: usize) -> bool {
     let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
@@ -117,7 +114,6 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 
 /// The taken buffer at `start` is no longer the GPU's (its release, or a creation that failed). False if none was
 /// taken there.
-#[allow(dead_code)] // called by the taken buffers' detours (`crate::wcheap`), a later step
 pub(crate) fn untake(start: usize) -> bool {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
@@ -130,7 +126,6 @@ pub(crate) fn untake(start: usize) -> bool {
 }
 
 /// Taken buffers now and their bytes.
-#[allow(dead_code)] // called by the taken buffers' detours (`crate::wcheap`), a later step
 pub(crate) fn taken_now() -> [u64; 2] {
     std::array::from_fn(|i| TAKEN_NOW[i].load(Relaxed))
 }
@@ -212,6 +207,12 @@ pub(crate) fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: 
     }
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
+}
+
+/// A write-combined heap reservation of `[base, base + len)`, for the tests of the modules that ask for it.
+#[cfg(test)]
+pub(crate) fn test_wc_heap(base: usize, len: usize) {
+    wc_heap(base, len, WC_HEAP.0, WC_HEAP.1, WC_HEAP.2);
 }
 
 #[cfg(test)]

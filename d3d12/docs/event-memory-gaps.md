@@ -106,12 +106,11 @@ without the switch nothing is placed). Where ours differs from the model followe
   returns (a buffer used inside its own creation is not placed).
 - No note of lists that use an object while a write lock on it is open, and no upload of its bytes at that list's
   submission. A list recorded inside an open lock reads the bytes of the last close.
-- Buffers the GPU owns (a GPU-write bind), the readback objects, the final ranges of the heap (`finals` class), the
-  alias pool's ownership and the committed-heap table are not ported: such buffers stay mirrored as before and keep
-  their page watching. `regions` keeps the two classes the objects lie in and, copied, the table of ranges the GPU owns
-  (`take`, `untake`, `owned`, `touches_owned`, `touches_taken`, `in_taken`, `taken_meeting`, `taken_now`, with the
-  taken class only: the pool's class is the alias pool's ownership above). Nothing calls `take` yet (its caller is the
-  taken rings' creation detours, below), so no copy is owned and the behaviour is unchanged.
+- The readback objects, the final ranges of the heap (`finals` class), the alias pool's ownership and the
+  committed-heap table are not ported: such buffers stay mirrored as before and keep their page watching. Buffers
+  the GPU owns are taken now (below). `regions` keeps the two classes the objects lie in and, copied, the table of
+  ranges the GPU owns (`take`, `untake`, `owned`, `touches_owned`, `touches_taken`, `in_taken`, `taken_meeting`,
+  `taken_now`, with the taken class only: the pool's class is the alias pool's ownership above).
 - `Shadow` has the flags `owned` and `taken` and `Shadow::owned_copy` (a card buffer of the range's size on 64 KiB, no
   CPU side), made by `lookup` for a range `regions::owned` says is the GPU's; `update`, `nothing_new`, `writing`,
   `copy_back_with`, `copy_back_done`, `placed_copy` and the shader-write declaration treat it as they treat a copy in
@@ -121,17 +120,47 @@ without the switch nothing is placed). Where ours differs from the model followe
   `Shadow::only_held` do not exist here, and the model's pieces/`uploaded`/`fed` branches of `owned_use` are the
   textures block's and the buffer objects' own copies); the model's `readback` field of a taken copy (`copyback`) is
   not here.
-- What the buffers the GPU owns need, measured against the model (`taken` buffers: the ring members made inside four
-  detoured creations whose members shaders write, whose write lock's close sends the whole member up and whose shader
-  writes stay on the card; readback objects; the ranges the card alone writes): not ported, and not imposed by our
-  runtime. The model's `wcheap` is 65 KB against our 269 lines, its `regions` 69 KB against our 113 lines, its
-  `bufobj` with `rings` and `seen` 66 KB against our `event_bufobj` and `objfeed`, and it leans on `copyback`
-  (readback objects, about 90 KB over four files), `cardzones` (41 KB) and `writers` (20 KB), none of which is
-  here under those names (`finals` is, as another feature's module). Until they are, a ring member with a GPU-write bind stays mirrored
-  with page watching, as without the switch; the four creations' entries are in the model's hook table
-  (`taken_rings`) and are not in `heap_layout`.
-- No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame line (`event_bufobj::line`)
-  counts creations, uploads and leaves.
+- **Taken buffers** (`wcheap`, `shadow`, `objfeed`): a buffer the title's creation allocates in the write-combined
+  heap with a GPU-write bind (unordered access, or a copy destination of 0x104 or 0x108), that is not a ring member
+  and not a readback ring, and the members with that bind of the rings made inside four of the title's functions
+  (`wcheap::taken_rings_making`, detoured by the loader), is taken at the layer's registration of its resource
+  inside the creation (`wcheap::registering`, called by `shadow::register`): `regions::take`, the table entry flagged
+  `taken`, its copy made by `lookup` as `Shadow::owned_copy`. Its initial data, and the whole buffer at the close of
+  each write lock on it, go up from title memory to the copy through the buffer objects' feed (`objfeed::owned_up`,
+  sent ahead of the next submission by the same `objfeed::send`, so on the copy queue where there is one). Its
+  release (`wcheap::released`) and a failed creation (`create_ended`) give the range back (`regions::untake`,
+  `shadow::let_go_taken`); a creation that allocates over a take whose release was not seen gives it back too
+  (`stale_takes`, counted, must be 0). A read lock on a taken buffer is counted (must be 0). Frame line:
+  `wcheap::line`. Where ours differs:
+  - The model queues the uploads in `shadow`'s own `Sends` (`owned_upload`, `owned_sends`, taken by the submission
+    in `small_send`) with the table's lock and the sends' lock nested so that a copy is never in the table while
+    its first upload is not queued. Ours has the feed of `objfeed` (one staging, one list or copy-queue send per
+    submission, used for the objects since the first step): a copy's first upload is queued under the table's write
+    lock in `lookup`, then the feed's lock (the order `port::place_for` already takes them in), and upload memory
+    made when the staging is short is made under the table's lock. Not imposed by our runtime in the sense that a
+    port of `Sends` into `shadow` would do; chosen because the feed already sends in the order the model needs.
+  - The model's `taken_written` requires the lock's opening to have been seen (`seen.is_some()` in its unlock);
+    ours uploads at the close of any lock that is not a read lock on a taken buffer. Reason: ours does not follow
+    the opens of locks on taken buffers (the table of open locks is the final ranges', not ported); an upload more
+    is a copy of bytes title memory still holds.
+  - The model's `registering` also takes the readback objects (`copyback::readbacks`); ours leaves them out as the
+    model's rule does for a readback ring that is not a readback object (`Left::Readback`): they stay mirrored with
+    their page watching, so the CPU's reads of them are unchanged. They need `copyback`, below.
+  - The model's `Registered::Uploaded` (a buffer object registered inside the creation) does not exist here (see
+    the object registered at the return of the creation, above).
+  - The model's diagnostics (the registry of the heap's buffers with `Buf`, `check::now` hashes of taken ring
+    members, `NotFinal` counts) are not here: no `finals` ranges are made by the unlock of ours, and the check
+    hashes need the writers' chain (below).
+  - The four taken rings' creations are detoured by `wcheap_events` from its own table (`TAKEN_RINGS`), as the
+    other buffer events are, not from `heap_layout`; each is optional as the object rings' is (without it, its
+    rings' members are mirrored).
+  - Not ported and needed by the model's other consumers: `copyback` (readback objects: about 90 KB over four
+    files, and the CPU-write found at a lock's close), `cardzones` (profiler zones, 41 KB: nothing in `take`
+    depends on it), `writers` (the write-fault chains, 20 KB, diagnostics), `bufobj::rings` and `bufobj::seen`
+    (the ring watch and the per-creation table, diagnostics). They are the next steps; until they are, a readback
+    object stays mirrored.
+- No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame lines (`event_bufobj::line`,
+  `wcheap::line`) count creations, uploads and leaves, and the buffers taken.
 - The per-thread state is plain `Cell`s (no destructor), which is why the creation's object is not kept in a
   `RefCell<Option<Arc>>`; it is not needed without the registration inside the creation.
 - A class leave lets the copies placed over the object go (`shadow::in_place_let_go`); what shaders of a list that
@@ -143,8 +172,8 @@ without the switch nothing is placed). Where ours differs from the model followe
 - Placed from the same table of the 1.0.2.1 image (RVAs and first bytes as they are), with `LEONIDA_EVENT_MEMORY`.
   The creation and the lock are wrapped (the function runs, and its result is told), not replaced whole as the model
   replaces them with its own lines inside; the unlock, the two releases, the ring fill and the creation of the object
-  rings are wrapped the same way. The creation of the rings whose members the GPU owns and the lock of the ring
-  watched by the diagnostics are not detoured (not ported).
+  rings are wrapped the same way. The creations of the rings whose members the GPU owns are detoured (four, optional, `TAKEN_RINGS`); the lock of the ring watched by
+  the diagnostics is not (not ported).
 - Told only when the first five (release, unlock, ring fill, lock, creation) are all in; a failure there leaves the
   placed ones calling their functions and telling nothing. The release of a buffer on borrowed memory is optional.
 - The sink is given when the runtime's modules are made, after the image is loaded, so both the heap events' "all

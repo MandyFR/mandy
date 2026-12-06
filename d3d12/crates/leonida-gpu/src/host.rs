@@ -7346,6 +7346,7 @@ fn late_line(frames: f64) {
     crate::heapfeed::line(frames);
     crate::copy_queue::line(frames);
     crate::event_bufobj::line(frames);
+    crate::wcheap::line(frames);
     if crate::event_memory::on() {
         crate::hostmem::second();
         crate::pager::line(frames);

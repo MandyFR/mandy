@@ -3757,6 +3757,7 @@ fn set_buffer_object_sink() {
         buffer_releasing: |r| gpu::buffer_releasing(resource(r)),
         ring_filling: gpu::ring_filling,
         object_rings_making: gpu::object_rings_making,
+        taken_rings_making: gpu::taken_rings_making,
         borrowed_releases_seen: gpu::borrowed_releases_seen,
     });
 }

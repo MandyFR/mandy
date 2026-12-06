@@ -86,10 +86,14 @@ impl Feed {
     /// section of the lock. `made`: upload memory made for this object's [`Want`], taken first. `Err`: it needs
     /// upload memory not yet made, and nothing was taken or queued.
     fn queue(&mut self, object: &Object, card: &Card, made: &mut Option<Made>) -> Result<(), Want> {
-        let len = object.len as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        take(object.start, data, object.len);
-        self.queued.push(Queued { buffer, offset, arena, dst: card.buffer.clone(), len });
+        self.queue_range(object.start, object.len, &card.buffer, made)
+    }
+
+    /// `len` bytes of title memory at `start` into upload memory, and their copy into `dst` queued.
+    fn queue_range(&mut self, start: usize, len: usize, dst: &ID3D12Resource, made: &mut Option<Made>) -> Result<(), Want> {
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len as u64, made)?;
+        take(start, data, len);
+        self.queued.push(Queued { buffer, offset, arena, dst: dst.clone(), len: len as u64 });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -224,6 +228,52 @@ pub(crate) fn written(object: &Arc<Object>) -> (Closed, usize) {
             }
         }
     }
+}
+
+/// Taken buffers' bytes queued since the start, and those that found no upload memory.
+static OWNED_UPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The bytes of title memory under the copy `shadow` of a taken buffer (`crate::wcheap`), now, into upload memory
+/// whose copy to the card side is queued for the next host submission, as an object's: its initial data, and the
+/// whole buffer at the close of each write lock on it. Read and queued in one section of the feed's lock, so a later
+/// upload holds later bytes. Whether they were queued.
+pub(crate) fn owned_up(shadow: &crate::shadow::Shadow) -> bool {
+    let (start, len, dst) = (shadow.start_at() as usize, shadow.len_of() as usize, shadow.card_buffer());
+    let mut made: Option<Made> = None;
+    loop {
+        let mut feed = feed();
+        match feed.queue_range(start, len, dst, &mut made) {
+            Ok(()) => {
+                drop(feed);
+                drop(made);
+                OWNED_UPS[0].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPS[1].fetch_add(len as u64, Ordering::Relaxed);
+                return true;
+            }
+            Err(want) => {
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        if OWNED_UPS[2].fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::warn!(
+                                start = format_args!("{start:#x}"),
+                                len,
+                                "taken buffer: its bytes could not go up to its copy, no upload buffer (said once)"
+                            );
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Taken buffers' uploads since the start: count, bytes, and those with no upload memory.
+pub(crate) fn owned_ups() -> [u64; 3] {
+    [OWNED_UPS[0].load(Ordering::Relaxed), OWNED_UPS[1].load(Ordering::Relaxed), OWNED_UPS[2].load(Ordering::Relaxed)]
 }
 
 /// `object` is gone or left the class: its card side is let go, and the copies placed over it

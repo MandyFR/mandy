@@ -48,6 +48,7 @@ pub struct Sink {
     pub buffer_releasing: fn(Resource),
     pub ring_filling: fn(bool),
     pub object_rings_making: fn(bool),
+    pub taken_rings_making: fn(bool),
     pub borrowed_releases_seen: fn(),
 }
 
@@ -221,6 +222,33 @@ extern "system" fn object_ring(a: u64, b: u64, c: u64, d: u64) -> u64 {
     result
 }
 
+/// The creations of rings whose members the GPU owns, as they were, by their index in [`TAKEN_RINGS`].
+static TAKEN_ORIGINALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// In place of function `N` of those that make rings whose members the GPU owns (at most three arguments; the four
+/// argument registers are passed as found): the ring members with a GPU-write bind made while it runs on this
+/// thread are taken.
+extern "system" fn taken_ring<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was, stored before its detour was written; a function pointer.
+    let f: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(TAKEN_ORIGINALS[N].load(Ordering::Acquire)) };
+    let Some(s) = sink() else { return f(a, b, c, d) };
+    (s.taken_rings_making)(true);
+    let result = f(a, b, c, d);
+    (s.taken_rings_making)(false);
+    result
+}
+
+/// The build 1.0.2.1 creations of rings whose members the GPU owns (the shallow-water simulation's rings, the
+/// ray-tracing instance rings, two rings of the unordered-access ring creator and one more): RVA and first bytes.
+/// Not needed to be correct, only to be complete: without one, its rings' members stay mirrored.
+const TAKEN_RINGS: [Function; 4] = [
+    Function { rva: 0x5D1_58A0, entry: &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00], rip_relative: &[] },
+    Function { rva: 0x22_C990, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+    Function { rva: 0x15E_1170, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60], rip_relative: &[] },
+    Function { rva: 0xCB_C970, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+];
+
 /// The build 1.0.2.1 functions: RVA and first bytes, as the table of the heap events (`heap_layout`) keeps its own.
 const TABLE: [(&str, Function, usize); 7] = [
     (
@@ -301,6 +329,25 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
                     crate::event_hooks::record(crate::event_hooks::Group::BufferObjects, placed, missing);
                     return false;
                 }
+            }
+        }
+    }
+    let taken_hooks = [
+        taken_ring::<0> as *const () as usize,
+        taken_ring::<1> as *const () as usize,
+        taken_ring::<2> as *const () as usize,
+        taken_ring::<3> as *const () as usize,
+    ];
+    for ((f, hook), original) in TAKEN_RINGS.iter().zip(taken_hooks).zip(&TAKEN_ORIGINALS) {
+        // SAFETY: as above.
+        match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => {
+                tracing::debug!("hook: a creation of taken rings at title+{:#x} (buffer objects)", f.rva);
+                placed += 1;
+            }
+            Err(e) => {
+                tracing::warn!("hook: a creation of taken rings at title+{:#x} not placed: {e}; its rings' members are mirrored", f.rva);
+                missing.push("a creation of taken rings");
             }
         }
     }
