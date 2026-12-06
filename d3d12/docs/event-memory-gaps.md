@@ -73,10 +73,9 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   the guarded blocks once for the whole cover of a merge's runs); ours has no such function (`watch::landing` and
   `watch::writing` open the guards, the final ranges are told by `watch::writing`'s own calls), so the three sites call
   `layer_wrote` themselves and `put_changed` announces the chunk it was given, not the cover of the runs it wrote (more
-  bytes, never fewer). The other places where the layer writes title memory (`land`, `texback`, the readbacks'
-  landing) are not announced to this feed: they write ranges the card itself wrote, outside the heap's fed part, as far
-  as their callers say; that was not checked against the heap's range, and it is where a missing announcement for
-  `check`'s reads could still hide.
+  bytes, never fewer). The other places where the layer writes title memory (`land`, `texback`, the placed buffers' CPU copy,
+  `host/place`) announce too, the way the model's `our_write` does (the buffer object class there leaves it, the fed heap
+  is told); the readbacks of the model's `copyback` are not here (see the taken buffers below).
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not

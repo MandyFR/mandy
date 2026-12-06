@@ -127,6 +127,8 @@ impl Placed {
         crate::watch::wrote(self.dst, self.len);
         // The fed graphics heap is told, as of the title's own writes (`crate::heap_feed`).
         crate::heap_feed::ours(self.dst, self.len, crate::heap_feed::Ours::Placed);
+        crate::event_bufobj::layer_writes(self.dst, self.len);
+        crate::heapfeed::layer_wrote(self.dst, self.len);
         if !free {
             return None;
         }
