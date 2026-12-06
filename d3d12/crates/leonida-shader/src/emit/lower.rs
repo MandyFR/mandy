@@ -5105,7 +5105,6 @@ impl<'a> Lower<'a> {
     /// mask, so each possible split has its own pair of raw operations; only the crossing
     /// path looks up the second page. `access` gets the handle, the byte and which of the
     /// group's dwords it moves, and gives back the values it read (none for a store).
-    /// Copied from larp commit 9150c78 (GPL-3.0-or-later), adapted to this translator.
     fn memory_group(
         &mut self,
         lo: V,
