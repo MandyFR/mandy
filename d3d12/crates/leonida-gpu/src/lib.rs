@@ -52,6 +52,8 @@ mod drops;
 mod rootcache;
 pub mod dxgi;
 pub mod fence;
+#[cfg(windows)]
+pub mod fillclose;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;

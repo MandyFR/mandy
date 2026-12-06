@@ -4828,6 +4828,11 @@ struct Deferred {
     /// once the list has run its last time: let go when it is reset
     /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
     held: Vec<Box<dyn Send>>,
+    /// `LEONIDA_FILL_AT_CLOSE=check`: the table constant fills done at the
+    /// close (source, bytes, where their bytes start in `close_bytes`) and
+    /// the bytes they copied, compared with the source at the submission.
+    close_fills: Vec<(usize, usize, usize)>,
+    close_bytes: Vec<u8>,
 }
 
 impl Deferred {
@@ -10826,6 +10831,9 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        // `LEONIDA_FILL_AT_CLOSE`: table constant fills from execute-read
+        // memory, done here by the recording thread (`crate::fillclose`).
+        self.fill_tables_now();
         // The steps are all there: what they refresh, found once, here, by
         // the thread that closes the list ([`list_fronts`]).
         if list_fronts_kept() {
@@ -10848,6 +10856,71 @@ impl HostList {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
+        }
+    }
+
+    /// With `LEONIDA_FILL_AT_CLOSE`, at the close: every fill step of a table
+    /// constant buffer (`Step::Fill` for a slot, made by
+    /// [`HostList::constants`]) whose source [`crate::fillclose::takes`] is
+    /// copied now, and its step left empty in its place.
+    fn fill_tables_now(&self) {
+        let mode = crate::fillclose::mode();
+        if mode == crate::fillclose::Mode::Off {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut deferred = self.deferred();
+        let deferred = &mut *deferred;
+        let mut any = false;
+        for step in deferred.copies.iter_mut() {
+            let &mut Step::Fill(dst, src, len, Some(card_steps::FillTo::One(_) | card_steps::FillTo::Slots(_))) = step else {
+                continue;
+            };
+            if !crate::fillclose::takes(src, len) {
+                continue;
+            }
+            any = true;
+            // What the step at the submission would have told.
+            crate::shadow::elide::cpu_read(src, len);
+            crate::port::filled(src, len);
+            if mode == crate::fillclose::Mode::Check {
+                let at = deferred.close_bytes.len();
+                deferred.close_bytes.resize(at + len, 0);
+                copy_mapped(deferred.close_bytes[at..].as_mut_ptr(), src as *const u8, len, false);
+                // SAFETY: `dst` is `len` bytes of this list's scratch memory,
+                // which it keeps until its reset.
+                unsafe { std::ptr::copy_nonoverlapping(deferred.close_bytes[at..].as_ptr(), dst as *mut u8, len) };
+                deferred.close_fills.push((src, len, at));
+            } else {
+                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+            *step = Step::Host(Box::new(|| {}), (0, 0));
+        }
+        if any {
+            crate::fillclose::closed(started.elapsed().as_micros() as u64);
+        }
+    }
+
+    /// `LEONIDA_FILL_AT_CLOSE=check`, at the submission: the bytes the close
+    /// copied against their sources now.
+    fn check_fills_at_close(&self) {
+        let (fills, bytes) = {
+            let mut deferred = self.deferred();
+            if deferred.close_fills.is_empty() {
+                drop(deferred);
+                if crate::fillclose::mode() != crate::fillclose::Mode::Off {
+                    crate::fillclose::say_now_and_then();
+                }
+                return;
+            }
+            (std::mem::take(&mut deferred.close_fills), std::mem::take(&mut deferred.close_bytes))
+        };
+        let mut now = Vec::new();
+        for (src, len, at) in fills {
+            now.clear();
+            now.resize(len, 0);
+            copy_mapped(now.as_mut_ptr(), src as *const u8, len, false);
+            crate::fillclose::compare(src, &bytes[at..at + len], &now);
         }
     }
 
@@ -12320,6 +12393,7 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        self.check_fills_at_close();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
