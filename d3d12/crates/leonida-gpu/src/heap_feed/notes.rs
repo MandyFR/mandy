@@ -38,6 +38,9 @@ pub(crate) struct Notes {
     tail: AtomicU64,
 }
 
+/// Spins on a place claimed but not published before [`Notes::drain`] yields.
+const SPINS: u32 = 64;
+
 const LEN_BITS: u32 = 48;
 const LEN_MASK: u64 = (1 << LEN_BITS) - 1;
 
@@ -98,13 +101,24 @@ impl Notes {
     pub(crate) fn drain(&self, mut each: impl FnMut(Note)) -> usize {
         let until = self.head.load(Acquire);
         let mut n = 0;
+        let mut spins = 0u32;
         while self.tail.load(Relaxed) != until {
             match self.take() {
                 Some(note) => {
                     each(note);
                     n += 1;
+                    spins = 0;
                 }
-                None => std::hint::spin_loop(),
+                // A writer between its claim and its publication: a few spins, then the processor is given up
+                // (it may have been descheduled there).
+                None => {
+                    spins += 1;
+                    if spins < SPINS {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
             }
         }
         n
