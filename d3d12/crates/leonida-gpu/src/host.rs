@@ -12177,7 +12177,7 @@ impl HostList {
                     // Into the graphics heap's twin too, if it holds the bytes (`crate::heap_twin`).
                     crate::heap_twin::wrote_through(dst, len);
                     // And to the fed graphics heap, if it holds the bytes (`crate::heap_feed`).
-                    crate::heap_feed::layer_wrote(dst, len);
+                    crate::heap_feed::ours(dst, len, crate::heap_feed::Ours::Copy);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -12204,6 +12204,8 @@ impl HostList {
                     }
                     let started = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    // The fed graphics heap is told, as of the title's own writes (`crate::heap_feed`).
+                    crate::heap_feed::ours(dst, len, crate::heap_feed::Ours::Fill);
                     (started, len)
                 }
                 Step::Placed(p) => {
@@ -12270,6 +12272,7 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
                         crate::heap_twin::ours();
+                        crate::heap_feed::ours_unknown();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -14241,12 +14244,14 @@ impl Batch {
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                crate::heap_feed::ours(dst, len, crate::heap_feed::Ours::Fill);
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
                 for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    crate::heap_feed::ours(dst, len, crate::heap_feed::Ours::Fill);
                 }
             });
         }

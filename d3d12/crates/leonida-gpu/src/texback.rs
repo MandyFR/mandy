@@ -547,11 +547,14 @@ fn write(landing: &Landing) {
     let put = |tiled: &[u8], before: &[u8]| -> usize {
         if !copy {
             crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+            // The fed graphics heap is told, as of the title's own writes (`crate::heap_feed`).
+            crate::heap_feed::ours(at, size, crate::heap_feed::Ours::TexBack);
             return size;
         }
         let mut put = 0;
         for (start, end) in changed_pages(before, tiled) {
             crate::host::copy_mapped((at + start) as *mut u8, tiled[start..].as_ptr(), end - start, true);
+            crate::heap_feed::ours(at + start, end - start, crate::heap_feed::Ours::TexBack);
             put += end - start;
         }
         put

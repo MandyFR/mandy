@@ -729,6 +729,9 @@ fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) 
         let reserving = kind & (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_RESERVE_PLACEHOLDER) != 0;
         let ask = if reserving { super::memclass::Ask::Set } else { super::memclass::Ask::Fill };
         super::memclass::asked(ask, at, size, flags, protect);
+        // The parts of the fed graphics heap, by protection, for its check's lines (`LEONIDA_HEAP_FEED=1`).
+        #[cfg(windows)]
+        leonida_gpu::heap_feed::title_protected(at, size, protect);
     }
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);

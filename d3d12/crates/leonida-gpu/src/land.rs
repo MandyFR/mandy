@@ -794,6 +794,11 @@ unsafe fn piece_at(
         }
         blocks += done.new;
         dwords += done.dwords;
+        // What went into title memory goes to the fed graphics heap too (`crate::heap_feed`): the card buffer there
+        // is not the copy the shaders wrote.
+        if done.dwords > 0 {
+            crate::heap_feed::ours(title + from, n, crate::heap_feed::Ours::Land);
+        }
         if done.dwords > 0 && cells != [0u64; 8] {
             landed.push(((title + from) / PAGE, cells));
         }

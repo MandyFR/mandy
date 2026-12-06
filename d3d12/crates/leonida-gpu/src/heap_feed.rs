@@ -89,8 +89,9 @@ pub(crate) fn asked() -> bool {
     *ON.get_or_init(|| std::env::var(HEAP_FEED_ENV).is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Why a range is final, by the loader's numbers (`leonida_loader::heapfeed::Event`), for the line.
-const EVENTS: [&str; 11] = [
+/// Why a range is final, by the loader's numbers (`leonida_loader::heapfeed::Event`), then ours ([`Ours`], and
+/// [`REMAP`]), for the line.
+const EVENTS: [&str; 15] = [
     "write-backs",
     "flips",
     "transient releases",
@@ -100,13 +101,46 @@ const EVENTS: [&str; 11] = [
     "record pool",
     "draw records",
     "instance lists",
-    "writes of ours",
+    "copies of ours",
     "remaps",
+    "fills of ours",
+    "placed copies of ours",
+    "landings",
+    "textures back",
 ];
-/// Ours: a write of the layer's own into the fed part ([`layer_wrote`]); and pages the title mapped anew there
-/// ([`remapped`]).
-const LAYER: usize = 9;
+/// Pages the title mapped anew in the fed part ([`remapped`]).
 const REMAP: usize = 10;
+
+/// A write of the layer's own into title memory ([`ours`]): each is fed as the title's, for its own event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ours {
+    /// A copy of the title's that a submission's step ran on the CPU (`Step::Copy`).
+    Copy,
+    /// A fill of the title's that a step ran on the CPU (`Step::Fill`).
+    Fill,
+    /// A copy at its place that title memory took at the submission (`Placed::prepare`).
+    Placed,
+    /// What shaders wrote, put into title memory (`crate::land`: the copy-back and the relay).
+    Land,
+    /// A texture shaders wrote, tiled back into title memory (`crate::texback`).
+    TexBack,
+}
+
+impl Ours {
+    fn event(self) -> usize {
+        match self {
+            Ours::Copy => 9,
+            Ours::Fill => 11,
+            Ours::Placed => 12,
+            Ours::Land => 13,
+            Ours::TexBack => 14,
+        }
+    }
+}
+
+/// Steps of ours that wrote title memory where nothing says (`Step::Run`), since the last line: what they wrote in
+/// the fed part is not fed.
+static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
 /// The fed part of the heap, `[start, end)` (end 0: none known), set when the title reserves its heap
 /// ([`title_heap_reserved`]).
@@ -626,6 +660,8 @@ fn drain(f: &Feed, inner: &mut Inner) {
     let mut ranges = std::mem::take(&mut inner.ranges);
     ranges.clear();
     let taken = notes.drain(|n| {
+        #[cfg(feature = "diagnostics")]
+        check::noted(f.start, f.end, n.at, n.len, n.event);
         FED_RANGES[n.event as usize].fetch_add(1, Relaxed);
         FED_BYTES[n.event as usize].fetch_add(n.len, Relaxed);
         ranges.push((n.at, n.at + n.len));
@@ -695,12 +731,49 @@ fn drainer() {
     }
 }
 
-/// A write of the layer's own into title memory `[at, at + len)` (a copy it made for the title): fed as the
-/// title's.
-pub(crate) fn layer_wrote(at: usize, len: usize) {
+/// A write of the layer's own into title memory `[at, at + len)`: fed as the title's ([`Ours`] says which).
+#[inline]
+pub(crate) fn ours(at: usize, len: usize, what: Ours) {
     if feeding() {
-        written(at as u64, len as u64, LAYER);
+        written(at as u64, len as u64, what.event());
     }
+}
+
+/// A step of ours wrote title memory, where is not known (`Step::Run`): counted for the line.
+#[inline]
+pub(crate) fn ours_unknown() {
+    if feeding() {
+        UNKNOWN.fetch_add(1, Relaxed);
+    }
+}
+
+/// The console's protections the title asked for parts of its graphics heap, `(start, end, protection)`, the
+/// latest last (`xmem`; for the check's lines). At most [`PARTS_KEPT`].
+static PROTECTIONS: Mutex<Vec<(u64, u64, u32)>> = Mutex::new(Vec::new());
+const PARTS_KEPT: usize = 256;
+
+/// The title asked `[at, at + len)` to be `protect` (the console's protection; `xmem`): kept if it lies in the
+/// graphics heap whose part is fed.
+pub fn title_protected(at: usize, len: usize, protect: u32) {
+    if !asked() || len == 0 {
+        return;
+    }
+    let (start, end) = (PART[0].load(SeqCst), PART[1].load(SeqCst));
+    let heap = start.saturating_sub(crate::heap_twin::PREFIX as u64);
+    if !inside(heap, end, at as u64, len as u64) {
+        return;
+    }
+    let mut kept = PROTECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.len() < PARTS_KEPT {
+        kept.push((at as u64, (at + len) as u64, protect));
+    }
+}
+
+/// The protection the title asked for the part of the heap that holds `address` (the latest that does).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn protection_of(address: u64) -> Option<u32> {
+    let kept = PROTECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.iter().rev().find(|&&(a, b, _)| a <= address && address < b).map(|&(_, _, p)| p)
 }
 
 /// The title mapped other pages at `[at, at + len)` (`crate::watch::title_memory_remapped`): what they hold is fed,
@@ -863,8 +936,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
 /// included), compared with title memory at each flip over the fed part but the card's own ranges and the transient
 /// pool (whose pages of contexts still recording differ rightly). A difference is a CPU write no announcement
 /// carried: the card holds older bytes there. Each is counted once (the model takes the title's bytes after the
-/// count), and the first ones are said with their place. Expected: 0. (The compare reads title memory while other
-/// threads of the title may write it: a count that does not repeat at the same place may be such a race.)
+/// count). Each 4 KiB page found differing is said (the first 64, then at powers of two) by what can name it
+/// without an address: the part of the heap by the protection the title asked for it (0x8404, 0x2404, 0x2004 in
+/// the fed part), the offset in the heap and in the page, the bytes that differ and their span, and the event of
+/// the last note that covered the page. The frame line sums the bytes and pages by part. Expected: 0. (The
+/// compare reads title memory while other threads of the title may write it: a count that does not repeat at the
+/// same place may be such a race.)
 #[cfg(feature = "diagnostics")]
 mod check {
     use super::*;
@@ -880,8 +957,54 @@ mod check {
 
     /// Since the last line: compares, MB compared, differing bytes, differing 4 KiB pages, microseconds.
     pub(super) static CHECKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-    /// Differences said so far (the first ones, then at powers of two).
+    /// Pages said so far (the first ones, then at powers of two).
     static SAID: AtomicU64 = AtomicU64::new(0);
+    const SAID_FIRST: u64 = 64;
+
+    /// The parts of the graphics heap by the protection the title asks (`leonida-hle`'s `memclass`); a page of
+    /// none of them counts in the last place.
+    pub(super) const PARTS: [u32; 5] = [0x1004, 0x1404, 0x8404, 0x2404, 0x2004];
+    /// Since the last line, by part: differing bytes, differing pages.
+    pub(super) static BY_PART: [[AtomicU64; 2]; PARTS.len() + 1] = [const { [const { AtomicU64::new(0) }; 2] }; PARTS.len() + 1];
+
+    /// The place of `protect` in [`PARTS`] (the last place: another, or none known).
+    pub(super) fn part_index(protect: Option<u32>) -> usize {
+        protect.and_then(|p| PARTS.iter().position(|&q| q == p)).unwrap_or(PARTS.len())
+    }
+
+    /// Per 4 KiB page of the fed part, the event of the last note that covered it, plus one (0: none yet).
+    static PAGE_EVENT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    /// A note of `[at, at + len)` for `event` was taken: its pages remember the event.
+    pub(super) fn noted(start: u64, end: u64, at: u64, len: u64, event: u8) {
+        if !asked() || len == 0 || at < start || at + len > end {
+            return;
+        }
+        let mut pages = PAGE_EVENT.lock().unwrap_or_else(PoisonError::into_inner);
+        if pages.is_empty() {
+            pages.resize((end - start).div_ceil(4096) as usize, 0);
+        }
+        let (first, last) = (((at - start) / 4096) as usize, ((at + len - 1 - start) / 4096) as usize);
+        pages[first..=last].fill(event.saturating_add(1));
+    }
+
+    /// The name of the event of the last note of page `page` (from the fed part's start).
+    fn last_note(page: usize) -> &'static str {
+        let pages = PAGE_EVENT.lock().unwrap_or_else(PoisonError::into_inner);
+        match pages.get(page).copied().unwrap_or(0) {
+            0 => "none",
+            e => EVENTS.get(e as usize - 1).copied().unwrap_or("?"),
+        }
+    }
+
+    /// Of a page's bytes `title` against `model`: the first differing byte's offset, the bytes that differ, and
+    /// their span (first to last). `None`: equal.
+    pub(super) fn page_difference(title: &[u8], model: &[u8]) -> Option<(usize, usize, usize)> {
+        let first = title.iter().zip(model).position(|(a, b)| a != b)?;
+        let last = title.iter().zip(model).rposition(|(a, b)| a != b).unwrap_or(first);
+        let n = title[first..=last].iter().zip(&model[first..=last]).filter(|(a, b)| a != b).count();
+        Some((first, n, last - first + 1))
+    }
 
     /// Title memory `[at, at + len)` was just fed: the model takes it.
     pub(super) fn model_wrote(start: u64, end: u64, at: u64, len: u64) {
@@ -948,23 +1071,37 @@ mod check {
                 let at = from - start as usize;
                 let runs = differing(title, &model[at..at + (to - from)]);
                 compared += (to - from) as u64;
-                let mut last_page = usize::MAX;
+                // The pages the runs touch, each once.
+                let mut faulty: Vec<usize> = Vec::new();
                 for &(offset, n, run_end) in &runs {
                     bytes += n as u64;
                     for page in (from + offset) / 4096..=(from + run_end - 1) / 4096 {
-                        if page != last_page {
-                            pages += 1;
-                            last_page = page;
+                        if faulty.last() != Some(&page) {
+                            faulty.push(page);
                         }
                     }
+                }
+                pages += faulty.len() as u64;
+                for page in faulty {
+                    let (p_from, p_to) = ((page * 4096).max(from), (page * 4096 + 4096).min(to));
+                    let (t, m) = (&title[p_from - from..p_to - from], &model[p_from - start as usize..p_to - start as usize]);
+                    let Some((first, n, span)) = page_difference(t, m) else { continue };
+                    let protect = protection_of((page * 4096) as u64);
+                    let part = part_index(protect);
+                    BY_PART[part][0].fetch_add(n as u64, Relaxed);
+                    BY_PART[part][1].fetch_add(1, Relaxed);
                     let said = SAID.fetch_add(1, Relaxed) + 1;
-                    if said <= 16 || said.is_power_of_two() {
+                    if said <= SAID_FIRST || said.is_power_of_two() {
+                        // Never an address: the place by its offsets in the heap and in the page.
+                        let heap_offset = p_from + first - (start as usize - crate::heap_twin::PREFIX);
                         tracing::warn!(
-                            address = format_args!("{:#x}", from + offset),
-                            offset = format_args!("{:#x}", at + offset),
+                            part = protect.map_or_else(|| "unknown".to_string(), |p| format!("{p:#x}")),
+                            heap_offset = format_args!("{heap_offset:#x}"),
+                            page_offset = format_args!("{:#x}", (p_from + first) % 4096),
                             bytes = n,
-                            span = run_end - offset,
-                            "{HEAP_FEED_ENV}_CHECK: title bytes of the fed heap no announcement carried, found at a flip (difference {said})"
+                            span,
+                            last_note = last_note((page * 4096 - start as usize) / 4096),
+                            "{HEAP_FEED_ENV}_CHECK: a page of the fed heap holds title bytes no note carried, found at a flip (page {said})"
                         );
                     }
                 }
@@ -993,6 +1130,20 @@ mod check {
             title[201] = 1;
             assert_eq!(differing(&title, &model), [(3, 2, 11), (100, 1, 101), (200, 2, 202)]);
             assert!(differing(&model, &model).is_empty());
+        }
+
+        #[test]
+        fn a_differing_page_is_said_by_its_offset_bytes_and_span() {
+            let model = vec![0u8; 4096];
+            let mut title = model.clone();
+            assert_eq!(page_difference(&title, &model), None);
+            title[0x40] = 1;
+            title[0x48] = 2;
+            title[0x4f] = 3;
+            assert_eq!(page_difference(&title, &model), Some((0x40, 3, 0x10)));
+            assert_eq!(part_index(Some(0x2404)), 3);
+            assert_eq!(part_index(Some(0x4)), PARTS.len());
+            assert_eq!(part_index(None), PARTS.len());
         }
     }
 }
@@ -1038,17 +1189,28 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     if check::asked() {
         let c = check::CHECKED.each_ref().map(|c| c.swap(0, Relaxed));
+        let by_part: Vec<String> = check::BY_PART
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p[0].swap(0, Relaxed), p[1].swap(0, Relaxed)))
+            .filter(|&(_, _, pages)| pages != 0)
+            .map(|(i, bytes, pages)| {
+                let part = check::PARTS.get(i).map_or_else(|| "unknown".to_string(), |p| format!("{p:#x}"));
+                format!("{part} {bytes} bytes in {pages} pages")
+            })
+            .collect();
         check = format!(
-            "; check (LEONIDA_HEAP_FEED_CHECK): {} compares, {:.0} MB, {} bytes in {} pages of 4 KiB not announced (expected 0), {:.2} ms per frame",
+            "; check (LEONIDA_HEAP_FEED_CHECK): {} compares, {:.0} MB, {} bytes in {} pages of 4 KiB not announced (expected 0) [{}], {:.2} ms per frame",
             c[0],
             c[1] as f64 / 1e6,
             c[2],
             c[3],
+            by_part.join(", "),
             c[4] as f64 / 1000.0 / f
         );
     }
     tracing::info!(
-        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.1} sends of {:.0} copies, {:.2} ms sending (submitting thread, its drain included);          {flips} flips{check}",
+        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.1} sends of {:.0} copies, {:.2} ms sending (submitting thread, its drain included);          {:.1} steps of ours writing where nothing says (not fed); {flips} flips{check}",
         ranges.iter().sum::<u64>() as f64 / f,
         bytes.iter().sum::<u64>() as f64 / 1e6 / f,
         events_line(&ranges, &bytes, frames),
@@ -1067,6 +1229,7 @@ pub(crate) fn line(frames: f64) {
         st[SENDS],
         st[COPIES],
         st[SEND_US] / 1000.0,
+        UNKNOWN.swap(0, Relaxed) as f64 / f,
     );
 }
 

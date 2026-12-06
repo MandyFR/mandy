@@ -125,6 +125,8 @@ impl Placed {
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
+        // The fed graphics heap is told, as of the title's own writes (`crate::heap_feed`).
+        crate::heap_feed::ours(self.dst, self.len, crate::heap_feed::Ours::Placed);
         if !free {
             return None;
         }
