@@ -129,7 +129,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
 | `LEONIDA_ACTIVATE_RAYS` | see the code |  | yes |  | `leonida-gpu/pipeline/make.rs` +1 |  |
-| `LEONIDA_ADAPTER` | see the code |  | yes | yes | `leonida-gpu/host.rs` +3 | LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one. |
+| `LEONIDA_ADAPTER` | see the code |  | yes | yes | `leonida-gpu/dlss.rs` +4 | LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one. |
 | `LEONIDA_AHEAD_INDEX` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether the page ranges asked ahead ([`Journal::ahead`]) are kept in order, so that the one that holds a range is found in a few steps (`LEONIDA_AHEAD_INDEX=0`: a list looked through from its start, as before). |
 | `LEONIDA_AHEAD_KEPT_THREAD` | on, `0` turns it off | yes |  |  | `leonida-gpu/queue.rs` | `LEONIDA_AHEAD_KEPT_THREAD` (on; `0`: off, `LEONIDA_AB` can switch it): the textures' half of a split list ahead ([`crate::draw::ahead_split`]) is recorded by one thread kept for the run ([`AHEAD_BESIDE`]), instead of by... |
 | `LEONIDA_AHEAD_SPLIT` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 | `LEONIDA_AHEAD_SPLIT=1`: the list ahead of a frame is recorded as two lists by two threads at once, the buffer views' pass and the textures' pass (sent in that order), instead of one after the other into one list. |
