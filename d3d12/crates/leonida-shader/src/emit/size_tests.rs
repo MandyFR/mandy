@@ -76,6 +76,8 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        slot_views: Vec::new(),
+        constant_reads: Vec::new(),
         mesh_out: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -370,15 +372,16 @@ fn a_picked_buffer_is_read_at_its_raw_twin() {
         super::shader::RAW_VIEWS_HERE.set(Some(first));
         let shader = build(&program(at), (8, 0)).expect("translates");
         super::shader::RAW_VIEWS_HERE.set(None);
-        for (label, got) in run(&shader, &views(first != 0)) {
+        // (The table's UAV is the slot its entry names: its own.)
+        for (label, got) in run(&shader, &views(false)) {
             assert_eq!(got[..2], [0, expected], "{label}: twins from {first}, byte {at}");
         }
     }
 }
 
-/// A table's buffer read as raw bytes is read at its raw twin too.
+/// A table's buffer read as raw bytes is read at the slot its list names.
 #[test]
-fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
+fn a_tables_raw_buffer_is_read_where_the_list_says() {
     let load = [
         0xF408_0201u32, // s_load_dwordx4 s[8:11], s[2:3], 0
         0xFA00_0000,
@@ -390,11 +393,10 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
     let words = [TABLE, &load, STORE].concat();
     let (title, twin, texel) = ([1u32, 2, 3, 4], [5u32, 6, 7, 8], [[0.0; 4]; 1]);
     let raw = |data| View::Buffer { data, stride: Stride::Raw };
-    super::shader::RAW_VIEWS_HERE.set(Some(4));
     let shader = build(&words, (4, 0)).expect("translates");
-    super::shader::RAW_VIEWS_HERE.set(None);
     let other = || View::Texture(1, 1, &texel);
-    let views = [raw(&title), other(), other(), other(), raw(&twin), other(), View::RawUav(2)];
+    // (The lists of the test's host name each entry's own slot.)
+    let views = [raw(&twin), other(), View::RawUav(2), raw(&title)];
     for (label, got) in run(&shader, &views) {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
