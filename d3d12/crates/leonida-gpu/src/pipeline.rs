@@ -1353,10 +1353,30 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
-/// Whether a subobject of `size` bytes at `at` lies whole inside a stream of
-/// `stream` bytes: a cut last one is not read past the title's stream.
-fn subobject_fits(at: usize, size: usize, stream: usize) -> bool {
-    at.checked_add(size).is_some_and(|end| end <= stream)
+/// The bytes of a subobject of type `kind` that are read: its type and its
+/// data, without the padding to 8 bytes at its end (a title may leave that
+/// out of the last one). Stages: the bytecode at +8; graphics states: the
+/// description at +4 (+8 for the input layout) that `GraphicsState::read`
+/// takes; others: the type alone.
+fn subobject_read(kind: u32) -> usize {
+    match kind {
+        1..=6 | 23 | 24 => 24,
+        8 => 4 + 328,
+        10 => 4 + 44,
+        11 => 4 + 52,
+        21 => 4 + 56,
+        12 => 8 + 16,
+        15 => 4 + 36,
+        17 => 4 + 8,
+        _ => 8,
+    }
+}
+
+/// Whether the read bytes of a subobject of type `kind` at `at` lie inside a
+/// stream of `stream` bytes: a cut last one is not read past the title's
+/// stream, a whole one without its end padding still is.
+fn subobject_fits(kind: u32, at: usize, stream: usize) -> bool {
+    at.checked_add(subobject_read(kind)).is_some_and(|end| end <= stream)
 }
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
@@ -1392,7 +1412,7 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
-        if !subobject_fits(at, size, desc.size) {
+        if !subobject_fits(kind, at, desc.size) {
             tracing::warn!(
                 kind,
                 at,
@@ -1888,8 +1908,43 @@ mod tests {
         };
         assert_eq!(ask(24), [("pixel", ps.to_vec())]);
         assert!(ask(16).is_empty());
-        assert!(subobject_fits(8, 16, 24));
-        assert!(!subobject_fits(16, 24, 24));
-        assert!(!subobject_fits(usize::MAX - 4, 24, usize::MAX));
+        assert!(subobject_fits(2, 0, 24));
+        assert!(!subobject_fits(2, 8, 24));
+        assert!(!subobject_fits(2, usize::MAX - 4, usize::MAX));
+    }
+
+    /// A last subobject whole but without its padding to 8 bytes at the end
+    /// is still read: a sample description of 4 + 8 bytes (16 with padding).
+    #[cfg(windows)]
+    #[test]
+    fn a_last_subobject_without_its_end_padding_is_read() {
+        let mut stream = [0u8; 12];
+        stream[..4].copy_from_slice(&17u32.to_le_bytes());
+        stream[4..8].copy_from_slice(&4u32.to_le_bytes());
+        let desc = StreamDesc { size: 12, stream: stream.as_ptr() };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(pipeline(p).host.graphics.as_deref().unwrap().samples.Count, 4);
+    }
+
+    /// What `subobject_read` counts is what `GraphicsState::read` reads.
+    #[cfg(windows)]
+    #[test]
+    fn the_read_bytes_are_the_descriptions() {
+        use std::mem::size_of;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        assert_eq!(subobject_read(8), 4 + size_of::<D3D12_BLEND_DESC>());
+        assert_eq!(subobject_read(10), 4 + size_of::<D3D12_RASTERIZER_DESC>());
+        assert_eq!(subobject_read(11), 4 + size_of::<D3D12_DEPTH_STENCIL_DESC>());
+        assert_eq!(subobject_read(21), 4 + size_of::<D3D12_DEPTH_STENCIL_DESC1>());
+        assert_eq!(subobject_read(12), 8 + size_of::<D3D12_INPUT_LAYOUT_DESC>());
+        assert_eq!(subobject_read(15), 4 + size_of::<D3D12_RT_FORMAT_ARRAY>());
+        assert_eq!(subobject_read(17), 4 + size_of::<DXGI_SAMPLE_DESC>());
+        for kind in 0..=24 {
+            if let Some((size, _)) = subobject(kind) {
+                assert!(subobject_read(kind) <= size, "{kind}");
+            }
+        }
     }
 }
