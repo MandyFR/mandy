@@ -1343,6 +1343,44 @@ struct Hosted {
     made_base: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// [`base_level`] of the description for a first level of 1 to 16, once worked out
+    /// ([`base_level_kept`], `LEONIDA_BASE_LEVEL_MEMO=1`); [`NOT_KEPT`] until then.
+    base_levels: [std::sync::atomic::AtomicU8; 16],
+}
+
+/// A first level whose [`base_level`] [`Hosted::base_levels`] does not keep yet.
+#[cfg(windows)]
+const NOT_KEPT: u8 = u8::MAX;
+
+/// Whether [`want_level`]'s look without the lock takes the base level of a first level from
+/// [`Hosted::base_levels`] (`LEONIDA_BASE_LEVEL_MEMO=1`, off by default): each look worked it out
+/// again, a layout of the texture's whole chain of levels made and dropped, for every placed view a
+/// draw reads with a first level above 0, on every list thread.
+#[cfg(windows)]
+fn base_level_memo() -> bool {
+    crate::asked!("LEONIDA_BASE_LEVEL_MEMO")
+}
+
+/// [`base_level`] of `desc` for `first`, kept in `kept` (one place a first level of 1 to 16; others
+/// and 0 are worked out). The description does not change, so neither does the answer.
+#[cfg(any(windows, test))]
+fn base_level_kept(kept: &[std::sync::atomic::AtomicU8; 16], first: u32, work: impl FnOnce() -> u32) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(place) = (first as usize).checked_sub(1).and_then(|n| kept.get(n)) else {
+        return work();
+    };
+    match place.load(Relaxed) {
+        u8::MAX => {
+            let base = work();
+            if let Ok(b) = u8::try_from(base)
+                && b != u8::MAX
+            {
+                place.store(b, Relaxed);
+            }
+            base
+        }
+        b => u32::from(b),
+    }
 }
 
 /// [`Hosted::made_base`] of a texture without a host copy.
@@ -1528,7 +1566,14 @@ pub(crate) fn want_level(this: This, first: u32) {
     // the same lock) or a copy without the level (replaced).
     if crate::descriptor::list_lock_fast() {
         let base = r.host.made_base.load(Acquire);
-        if base != NO_COPY && (base == 0 || base <= base_level(&r.desc, first)) {
+        let level = || {
+            if base_level_memo() {
+                base_level_kept(&r.host.base_levels, first, || base_level(&r.desc, first))
+            } else {
+                base_level(&r.desc, first)
+            }
+        };
+        if base != NO_COPY && (base == 0 || base <= level()) {
             return;
         }
     }
@@ -3917,6 +3962,7 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             made_base: std::sync::atomic::AtomicU32::new(NO_COPY),
             grown: std::sync::atomic::AtomicBool::new(false),
+            base_levels: [const { std::sync::atomic::AtomicU8::new(NOT_KEPT) }; 16],
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4740,6 +4786,20 @@ mod idle_rank_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A first level's base level is worked out once and kept; level 0 and those past 16 are not kept.
+    #[test]
+    fn a_base_level_is_worked_out_once() {
+        let kept = [const { std::sync::atomic::AtomicU8::new(u8::MAX) }; 16];
+        let mut works = 0;
+        for _ in 0..3 {
+            assert_eq!(super::base_level_kept(&kept, 3, || { works += 1; 2 }), 2);
+        }
+        assert_eq!(works, 1);
+        assert_eq!(super::base_level_kept(&kept, 0, || 0), 0);
+        assert_eq!(super::base_level_kept(&kept, 40, || 7), 7);
+        assert!(kept.iter().enumerate().all(|(n, k)| (k.load(std::sync::atomic::Ordering::Relaxed) == u8::MAX) == (n != 2)));
+    }
+
     #[test]
     fn idle_sweep_restarts_past_the_last_texture() {
         let mut all = std::collections::BTreeSet::from([1usize, 3, 5, 7]);
