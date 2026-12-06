@@ -13835,6 +13835,12 @@ impl Meter {
                 crate::descriptor::host::KEEP_BY_LIST[1].load(Ordering::Relaxed)
             );
             tracing::info!(
+                "shape numbers of the placed views the title wrote (LEONIDA_SHAPE_CACHE), since the start: {} found in \
+                 the writing thread's cache, {} asked of the table",
+                crate::descriptor::SHAPE_CACHE_COUNTS[0].load(Ordering::Relaxed),
+                crate::descriptor::SHAPE_CACHE_COUNTS[1].load(Ordering::Relaxed)
+            );
+            tracing::info!(
                 "slots of textures made while lists sent before them ran, shown once those had run (LEONIDA_SHOW_NEW_LATER={}), since the start: {}",
                 u8::from(crate::descriptor::host::show_new_later()),
                 crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
