@@ -508,8 +508,9 @@ pub(crate) fn show_new_later() -> bool {
 
 /// What `made` keeps for a slot that shows a view made from its record although that record names another texture now
 /// (kept on it by a hold, `crate::texevents::hold`): any making of the record makes the slot, and a record of no view
-/// makes it null. Never the key of a record (a generation is below 2^30).
-const REMADE_AWAY: u64 = u64::MAX;
+/// makes it null. A key no record has (generation 0, which no record of a table entry carries and no record of another
+/// kind can: their generations carry the kind's bits), and not 0, which is a slot that shows nothing.
+const REMADE_AWAY: u64 = u32::MAX as u64;
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record.
 static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
@@ -5064,7 +5065,7 @@ impl HostHeap {
                         crate::texevents::Hold::Keep => {
                             // Kept: the slot shows what it was made of from this record, which names another texture
                             // now; the making that ends the hold makes it.
-                            if shown == REMADE_AWAY || (shown != 0 && shown == key) {
+                            if shown == REMADE_AWAY {
                                 self.made.set(index, REMADE_AWAY);
                             }
                             return Some(view);

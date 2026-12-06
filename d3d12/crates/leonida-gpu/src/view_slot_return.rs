@@ -128,6 +128,12 @@ pub fn freed(handle: u64) {
     // With `LEONIDA_EVENT_MEMORY` the slot is held back from the title's pool (`crate::slotfree`): the registry's hold on
     // what the slot showed ends first, the record reads as no view, and the slot is pushed when no list can name it.
     if crate::event_memory::on() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if !crate::slotfree::push_placed() {
+            WARNED.call_once(|| {
+                tracing::warn!("view slots are deferred but the push of the title's pool is not placed (slotfree): they stay held back");
+            });
+        }
         let _ = std::panic::catch_unwind(|| {
             crate::texevents::slot_freed(handle);
             crate::slotfree::defer(handle);

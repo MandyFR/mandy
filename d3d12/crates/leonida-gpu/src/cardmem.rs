@@ -240,6 +240,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
+    if !crate::event_memory::on() {
+        return true;
+    }
     let Some(f) = figures() else { return true };
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
     if may {
@@ -252,10 +255,14 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `LEONIDA_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// `LEONIDA_EVENT_POOL_SHARE=1` or `0` says it for the run, whatever the card.
+/// Never with the title's memory kept by watching its pages (no `LEONIDA_EVENT_MEMORY`).
 pub(crate) fn share_pool() -> bool {
+    if !crate::event_memory::on() {
+        return false;
+    }
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LEONIDA_ALIAS_SHARE").as_deref() {
+        std::sync::LazyLock::new(|| match std::env::var("LEONIDA_EVENT_POOL_SHARE").as_deref() {
             Ok("1") => Some(true),
             Ok("0") => Some(false),
             _ => None,

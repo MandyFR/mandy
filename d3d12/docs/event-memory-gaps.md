@@ -498,3 +498,33 @@ textures among them, and the pieces' buffers. Its other figures are fed from the
 pages given up (`mips::given_up`, which also tells the bilan), and the textures sent at the place (`mips::hand_out_loaded`).
 The `hostmem` account's two figures that were 0 for lack of the allocator's counts (`texheap::bytes`, the kept mip textures'
 bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the account reads as before.
+
+## Texture block, review fixes: what is the model's and what differs
+
+- A failure after the comparison panics, as the model's does. `event_pieces::place` (a load not rewritten, a function not
+  replaced) and `event_mips::place` (a call site not changed, a function not replaced) panic where the model's `pieces.rs`
+  and `mips.rs` panic, with the same lines: identical to the model. The reason is the model's: every entry was compared
+  with the title's bytes before the first write, so a write that then fails means a page that cannot be written, and
+  going on would leave the three replacements half placed (a handle reaching title code that takes it for an address);
+  nothing is lost by stopping, since no title code has run yet.
+- `REMADE_AWAY` is the model's value, `u32::MAX as u64` (generation 0, which no record of a table entry carries and
+  no record of another kind can). Ours had `u64::MAX` and nothing needed it; the guards that skip it before reading a
+  view at `shown` are kept.
+- The condition that keeps a slot shown for a record that names another texture is `shown == REMADE_AWAY` only: the
+  other half, `shown != 0 && shown == key`, could not be true there (the making is inside `shown != key`). The model keeps
+  the slot by `again && prev_made == key`, a different shape of the same decision (ours has no `again`).
+- Not ported, with what is missing: the model's `By::Drain` (who makes a slot: a draw, a write or the submission's drain),
+  `stated_late` and the counts `COPY_LEFT_BY_DRAIN` / `COPY_AT_WRITE`. They rest on `mirror_by`, which ours does not have
+  (ours asks `for_draw`); with them a texture the title fills and has stated written is copied at the slot's making
+  outside a drain, and left to the next submission inside one. Ours makes that copy as the registry asks
+  (`crate::texevents` `object_made`), and `wait_for` is ported (a slot of a texture with no host copy waits). The
+  difference is a copy made one submission later in a drain; no data is lost.
+- The thread-local notes of the block (`mips` `NOTES`, `ARENA_NOTES`, `texevents` read buffer, `nullviews`' stage) are
+  tables under a lock indexed by the thread's id: the title's threads must not get a thread-exit callback of ours (the
+  title aborts with `0xC0000409` before its first frame). The model has plain `thread_local!` for these. Same behaviour:
+  a thread's notes are taken when its place ends; the read buffer is taken out for a read and put back.
+- The alias pool's sharing by the card's budget (`cardmem::share_pool`, `may_place`) has no caller yet and runs only
+  with `LEONIDA_EVENT_MEMORY`. The model reads its own switch for it; ours is `LEONIDA_EVENT_POOL_SHARE=1` or `0`, as
+  `LEONIDA_ALIAS_SHARE` already means the experimental sharing of `poolshare` and keeps that meaning.
+- `view_slot_return::freed` says once, at the warn level, that slots are deferred while the push of the title's pool
+  (`slotfree`) is not placed: they stay held back. Not in the model.

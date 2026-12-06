@@ -15,8 +15,8 @@
 //! slots as the title writes them, the title slots made for a draw, the
 //! views of a stage's lists, root views).
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -96,14 +96,25 @@ static MADE_NULL: [[AtomicU64; REASONS]; PATHS] = [const { [const { AtomicU64::n
 thread_local! {
     /// Why the last placed texture view this thread made reads nothing.
     static MADE: Cell<u8> = const { Cell::new(0) };
-    /// The null entries of the stage bind this thread records.
-    static STAGE: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
-    /// The null buffer entries of that stage bind, by why.
-    static BUFFER_STAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// Its entries read raw through a structured view ([`MISMATCH`]).
     static MISMATCH_STAGE: Cell<u64> = const { Cell::new(0) };
     /// The path making views on this thread ([`PATH_WRITTEN`] and the others).
     static PATH: Cell<u8> = const { Cell::new(PATH_WRITTEN) };
+}
+
+/// What the stage bind of each thread (by its id) records: the null entries,
+/// and the null buffer entries by why. A table under a lock, not a
+/// `thread_local` with a destructor (the title's threads run this).
+#[derive(Default)]
+struct Stage {
+    seen: Vec<Seen>,
+    buffers: Vec<u8>,
+}
+static STAGES: Mutex<BTreeMap<u32, Stage>> = Mutex::new(BTreeMap::new());
+
+fn with_stage<R>(f: impl FnOnce(&mut Stage) -> R) -> R {
+    let mut g = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.entry(crate::host::thread_id()).or_default())
 }
 
 /// A table entry of a stage bind that reads a null placed texture view.
@@ -159,8 +170,10 @@ pub(crate) fn name(why: u8) -> &'static str {
 
 /// The stage bind about to make its tables.
 pub(crate) fn begin() {
-    STAGE.with_borrow_mut(Vec::clear);
-    BUFFER_STAGE.with_borrow_mut(Vec::clear);
+    with_stage(|s| {
+        s.seen.clear();
+        s.buffers.clear();
+    });
     MISMATCH_STAGE.set(0);
 }
 
@@ -177,15 +190,15 @@ pub(crate) fn note(why: u8, slot: u8, offset: u32, view: &View) {
         return;
     }
     if why >= BUF_FIRST {
-        BUFFER_STAGE.with_borrow_mut(|s| s.push(why));
+        with_stage(|s| s.buffers.push(why));
         return;
     }
     if why == 0 || !matches!(view, View::Placed(false, r, _) if r[0] != 1) {
         return;
     }
-    STAGE.with_borrow_mut(|s| {
-        if s.len() < 64 {
-            s.push(Seen { why, slot, offset, view: view.clone() });
+    with_stage(|s| {
+        if s.seen.len() < 64 {
+            s.seen.push(Seen { why, slot, offset, view: view.clone() });
         }
     });
 }
@@ -272,7 +285,7 @@ pub(crate) fn end(stage: &str, hash: &str) {
         let mut t = MISMATCH_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
         *t.get_or_insert_with(HashMap::new).entry(format!("{stage} {hash}")).or_default() += mismatched;
     }
-    let buffers = BUFFER_STAGE.with_borrow_mut(std::mem::take);
+    let buffers = with_stage(|s| std::mem::take(&mut s.buffers));
     if !buffers.is_empty() {
         let mut t = BUFFER_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
         let t = t.get_or_insert_with(Totals::default);
@@ -288,7 +301,7 @@ pub(crate) fn end(stage: &str, hash: &str) {
             t.binds[why] += u64::from(hit);
         }
     }
-    let seen = STAGE.with_borrow_mut(std::mem::take);
+    let seen = with_stage(|s| std::mem::take(&mut s.seen));
     if seen.is_empty() {
         return;
     }

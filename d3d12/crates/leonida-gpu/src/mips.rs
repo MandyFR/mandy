@@ -313,8 +313,7 @@ pub struct Range {
     /// A whole range whose bytes are the image of the description shifted
     /// to start at `first` (width and height halved `first` times, `first`
     /// levels fewer), not a prefix of the full description's image: the
-    /// title's cube view of a whole range (`desc_rewrite_texture_srv_mip_range`
-    /// 0x144ECC6C6), whose faces lie one such image apart.
+    /// title's cube view of a whole range (the descriptor rewrite for a mip range), whose faces lie one such image apart.
     pub shifted: bool,
     /// What names its content but the first level ([`Name`]); none where
     /// the front end found no file record for the texinfo.
@@ -1164,8 +1163,8 @@ unsafe fn piece_hash(data: *const u8, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ro
 }
 
 /// The console layout of the description `key` shifted to start at level
-/// `first`, as the title shifts it (`desc_rewrite_texture_srv_mip_range`
-/// 0x144ECC6C6: the width and the height shifted right by `first`, `first`
+/// `first`, as the title shifts it (the descriptor rewrite for a mip range:
+/// the width and the height shifted right by `first`, `first`
 /// levels fewer).
 fn shifted_layout(key: &[u32; 14], first: u32) -> Option<leonida_formats::texture::Layout> {
     let mut k = *key;
@@ -1828,11 +1827,11 @@ struct Unsent {
 // read under the handles' lock.
 unsafe impl Send for Unsent {}
 
-thread_local! {
-    /// The loaded textures handed out on this thread since its last place
-    /// ended ([`placed_pages`]): handle, memory, bytes.
-    static NOTES: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+/// The loaded textures handed out by each thread (by its id) since its last
+/// place ended ([`placed_pages`]): handle, memory, bytes. A table under a
+/// lock, not a `thread_local` with a destructor: this runs on the title's
+/// threads, where a thread-exit callback of ours would be one too many.
+static NOTES: Mutex<BTreeMap<u32, Vec<(u64, usize, usize)>>> = Mutex::new(BTreeMap::new());
 
 /// A handle for loaded texture `l`, its texture complete at once: the bytes
 /// at `l.memory` are detiled here, on the calling thread, into upload
@@ -1936,7 +1935,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         handle
     });
     if handle != HANDLE {
-        NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
+        NOTES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(crate::host::thread_id())
+            .or_default()
+            .push((handle, l.memory, l.size as usize));
     }
     handle
 }
@@ -2005,9 +2009,9 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         // The description's layout word (11) names how the memory at the
         // address is tiled. The title leaves it 0 where the place named
         // one, in the place's own tracked path (the texture's resource creation,
-        // its description made with no swizzle allowed, 0x14193E066) and in
+        // its description made with no swizzle allowed) and in
         // the promotion of a placed texture
-        // (the texture's resource creation at an address 0x1456F7FC0): the object is
+        // (the texture's resource creation at an address): the object is
         // of the same texels, which the handle's texture holds detiled, so
         // a 0 there is the handle's own.
         let mut asked = crate::resource::placed_desc_key(words);
@@ -2111,13 +2115,12 @@ pub(crate) fn arena_texture(address: u64, view: bool, desc: &[u32; 14]) {
         in_chunk(address, view, desc);
         return;
     }
-    ARENA_NOTES.with(|n| {
-        let mut n = n.borrow_mut();
-        if n.len() == ARENA_NOTED {
-            n.pop_front();
-        }
-        n.push_back((address, view, *desc));
-    });
+    let mut all = ARENA_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let n = all.entry(crate::host::thread_id()).or_default();
+    if n.len() == ARENA_NOTED {
+        n.pop_front();
+    }
+    n.push_back((address, view, *desc));
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
@@ -2125,7 +2128,7 @@ pub(crate) fn arena_texture(address: u64, view: bool, desc: &[u32; 14]) {
 /// since its last place that lie in one of them break the premise; the
 /// notes go, whatever they were.
 pub(crate) fn placed_arena_textures(chunks: &[(usize, usize)]) {
-    let notes = ARENA_NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let notes = ARENA_NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::host::thread_id()).unwrap_or_default();
     for (address, view, desc) in notes {
         let at = address as usize;
         if chunks.iter().any(|&(c, n)| at >= c && at - c < n) {
@@ -2160,12 +2163,10 @@ static ARENA_SEEN: Mutex<BTreeSet<(bool, [u32; 14])>> = Mutex::new(BTreeSet::new
 /// no more).
 const ARENA_NOTED: usize = 256;
 
-thread_local! {
-    /// The arena textures not in a placed chunk made on this thread since
-    /// its last place ended ([`arena_texture`]): address, view, description.
-    static ARENA_NOTES: std::cell::RefCell<VecDeque<(u64, bool, [u32; 14])>> =
-        const { std::cell::RefCell::new(VecDeque::new()) };
-}
+/// The arena textures not in a placed chunk made by each thread (by its id)
+/// since its last place ended ([`arena_texture`]): address, view,
+/// description. A table under a lock, as [`NOTES`].
+static ARENA_NOTES: Mutex<BTreeMap<u32, VecDeque<(u64, bool, [u32; 14])>>> = Mutex::new(BTreeMap::new());
 
 /// The drain sent the uploads queued ahead of `handle`'s exchange
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
@@ -2419,7 +2420,7 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
 /// the thread's notes go here whatever they were.
 pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     const SMALL: usize = 4096;
-    let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::host::thread_id()).unwrap_or_default();
     if notes.is_empty() {
         return Vec::new();
     }

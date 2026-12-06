@@ -246,7 +246,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
 /// levels from `first` on, (offset, length), smallest level first in each
 /// slice: one run from 0 for one slice (`Layout::bytes_from`), one run per
 /// slice for several (slice s at s times the slice's size, its levels from
-/// `first` a prefix of it: the mip levels' commit 0x1443C4850 reads and
+/// `first` a prefix of it: the mip levels' commit reads and
 /// maps them so per slice). `None` where the layout's slices are not the
 /// title's (3D, thick blocks, several samples) and `first` is not 0.
 fn runs(layout: &leonida_formats::texture::Layout, first: u32) -> Option<Vec<(u64, u64)>> {
@@ -1119,9 +1119,11 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 /// One event at a time: its registry decision, host texture and upload.
 static EVENT: Mutex<()> = Mutex::new(());
 
-thread_local! {
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+/// Each thread's read buffer (by its id): taken out for a read and put back
+/// after it. A table under a lock, not a `thread_local` with a destructor:
+/// this runs on the title's threads, where a thread-exit callback of ours
+/// would be one too many.
+static READ: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
 /// Who reads title memory through [`with_runs`] (counted apart where pages
 /// are not there): an entry's read by the texture thread, by a drain (one
@@ -1144,11 +1146,12 @@ enum Reader {
 /// diagnostics builds, the bytes of the runs that were not there (by
 /// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
-        }
+    let thread = crate::host::thread_id();
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&thread).unwrap_or_default();
+    if read.len() < size {
+        read.resize(size, 0);
+    }
+    let result = {
         let bytes = &mut read[..size];
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
@@ -1169,7 +1172,9 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             }
         }
         (f(bytes), missing)
-    })
+    };
+    READ.lock().unwrap_or_else(|e| e.into_inner()).insert(thread, read);
+    result
 }
 
 /// Diagnostics: the levels an entry shows were not all there at its read
@@ -1301,7 +1306,7 @@ pub(crate) fn placed(view: &View) {
     let began = std::time::Instant::now();
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
-    // (the mip slot's unplaced texture creation 0x14501F1A0 views GPU
+    // (the mip slot's unplaced texture creation views GPU
     // address 0, with 15 levels and 4095 slices, unclamped). The title
     // reads it only after the swap-in gave it a handle and wrote the view
     // again; until then its slot is null.
@@ -2131,7 +2136,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
 /// nothing from the free on ([`slot_freed`]), and is not compared.
 ///
 /// The dimensions are those the title's level rewrite writes
-/// (`desc_rewrite_texture_srv_mip_range`, and the layer's `rewrite_view`
+/// (the descriptor rewrite for a mip range, and the layer's view rewrite
 /// in its place: 2D, 2D array, 3D, cube), with the cube array. A volume's
 /// depth is in the slices' half-word of the description, which a shifted
 /// description halves: a volume is the same texture only with its
@@ -2834,7 +2839,7 @@ fn with_objects<R>(f: impl FnOnce(&mut Objects) -> R) -> R {
 /// [`serves`] answers without a lock.
 static ANY_FED: AtomicBool = AtomicBool::new(false);
 
-/// The lock mode `rage_tex_lock` +60 calls read (the title's texture lock never passes it
+/// The lock mode the title's lock calls read (the title's texture lock never passes it
 /// to Map).
 const READ_LOCK: u8 = 1;
 
@@ -2845,8 +2850,8 @@ thread_local! {
     static UNLOCKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// The calling thread enters the title's texture unlock 0x144E8ABE0 with a lock of
-/// `mode` (`rage_tex_lock` +60: 1 read, 2 write, 3 read-write, 4 discard,
+/// The calling thread enters the title's texture unlock with a lock of
+/// `mode` (the lock-mode argument, +60: 1 read, 2 write, 3 read-write, 4 discard,
 /// 5 no-overwrite), or (`None`) has left it. The Unmap it makes takes the
 /// mode ([`object_unmapped`]).
 pub fn unlocking(mode: Option<u8>) {
@@ -3408,7 +3413,7 @@ fn stated(address: u64, fill: Fill, from: u32) {
 }
 
 /// The video player wrote back the set `set` of `player`
-/// (the video decoder's frame write-back 0x14532F140, at the end of
+/// (the video decoder's frame write-back, at the end of
 /// the video decoder's frame decode after the decode was waited for): `planes` are
 /// its present planes, (index in the set, pointer in window A). Each plane
 /// is read whole at its window-B address, where the title created its
@@ -4546,7 +4551,7 @@ pub mod mips {
         reversals: u32,
         reversals_all: u64,
         /// The texture's width, height, format (the title's code) and
-        /// levels, from its `rage_tex_desc` at the last swap-in.
+        /// levels, from its texture description at the last swap-in.
         shape: (u16, u16, u8, u8),
     }
 
@@ -4701,7 +4706,7 @@ pub mod mips {
         let index = unsafe { read::<u16>(texinfo + 6) };
         let Some((texture, _, _, _)) = slot(at, index) else { return };
         // SAFETY: the slot's texture object (checked non-null), whose
-        // `rage_tex_desc` is at +0x38.
+        // the texture description is at +0x38.
         let shape = (texture != 0).then(|| unsafe {
             let d = texture + 0x38;
             (read::<u16>(d), read::<u16>(d + 2), read::<u8>(d + 7), read::<u8>(d + 10))

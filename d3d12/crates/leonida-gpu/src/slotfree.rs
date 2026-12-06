@@ -112,6 +112,11 @@ pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
 }
 
+/// Whether the detour is placed ([`placed`]): until it is, the slots deferred here cannot go back to the title's pool.
+pub(crate) fn push_placed() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it

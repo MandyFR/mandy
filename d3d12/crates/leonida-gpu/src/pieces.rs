@@ -1,7 +1,7 @@
 //! Buffers of streamed memory on the card: pieces of the layer's own
 //! buffers, named by addresses of the layer's.
 //!
-//! **What the title does.** A buffer object (`rage_gpu_buffer`) holds its
+//! **What the title does.** A buffer object (the title's GPU buffer class) holds its
 //! CPU memory at +0x18 and the address the GPU reads at +0x38 (for bind & 4
 //! a constant-view record made from it). The title's the buffer object's resource creation
 //! is the one writer of both for the buffers it creates and those placed in

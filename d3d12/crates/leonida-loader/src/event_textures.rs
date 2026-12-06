@@ -85,3 +85,84 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     tracing::info!("event memory: the pieces, the streaming pager and the mips are placed together (LEONIDA_EVENT_MEMORY)");
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Which placements ran, in order: 1 pieces, 3 mips (the pager's own placement is not recorded here).
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+    static CHECK_ANSWER_OK: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn check(_base: usize, _hash: &blake3::Hash) -> Result<(), String> {
+        if CHECK_ANSWER_OK.load(Ordering::Relaxed) { Ok(()) } else { Err("an entry differs".into()) }
+    }
+    unsafe fn pieces(_base: usize) {
+        RAN.store(RAN.load(Ordering::Relaxed) * 10 + 1, Ordering::Relaxed);
+    }
+    unsafe fn mips(_base: usize) {
+        RAN.store(RAN.load(Ordering::Relaxed) * 10 + 3, Ordering::Relaxed);
+    }
+
+    /// The build's hash as far as the code reads it (its first eight bytes); the rest is arbitrary.
+    fn build_hash() -> blake3::Hash {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&[0xb9, 0x9f, 0x87, 0x6b, 0x74, 0xd4, 0xa7, 0x7f]);
+        blake3::Hash::from_bytes(bytes)
+    }
+
+    /// Nothing of the three is placed when a single entry differs, whichever front it is in, and `placed` stays false.
+    /// A synthetic image of zeros stands for the title's (no game file): none of its entries is a prologue of the
+    /// tables. (The order pieces, pager, mips of a placement that goes through needs the title's real bytes at the
+    /// tables' addresses: not tested here.)
+    ///
+    /// The switch is read once per process and the other tests of the crate must not see it set, so the checks run in a
+    /// child process of this test binary ([`inner`]).
+    #[test]
+    fn nothing_is_placed_when_one_entry_differs() {
+        let me = std::env::current_exe().expect("this test binary");
+        let out = std::process::Command::new(me)
+            .args(["--exact", "event_textures::tests::inner", "--ignored", "--test-threads=1"])
+            .env(crate::heap_events::EVENT_MEMORY_ENV, "1")
+            .output()
+            .expect("the child process runs");
+        assert!(
+            out.status.success(),
+            "the checks failed:
+{}
+{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in a child process of nothing_is_placed_when_one_entry_differs, with the switch set"]
+    fn inner() {
+        assert!(crate::heap_events::asked(), "the switch is set in the child process");
+        set_front(Front { check, place_pieces: pieces, place_mips: mips });
+        let hash = build_hash();
+        let image = vec![0u8; 0x500_1000];
+        let base = image.as_ptr() as usize;
+
+        // A front end that finds a difference: nothing is written, nothing runs.
+        CHECK_ANSWER_OK.store(false, Ordering::Relaxed);
+        // SAFETY: `base` is a readable image as long as the table's addresses; no title code runs.
+        assert!(!unsafe { place(base, &hash) });
+        assert_eq!(RAN.load(Ordering::Relaxed), 0, "no front end placed anything");
+        assert!(!placed());
+
+        // The front ends agree and the pager's entries differ (all zeros): still none of the three.
+        CHECK_ANSWER_OK.store(true, Ordering::Relaxed);
+        // SAFETY: as above.
+        assert!(!unsafe { place(base, &hash) });
+        assert_eq!(RAN.load(Ordering::Relaxed), 0, "the pieces and the mips wait for the pager's entries too");
+        assert!(!placed());
+
+        // Another build: nothing either.
+        // SAFETY: as above.
+        assert!(!unsafe { place(base, &blake3::Hash::from_bytes([0; 32])) });
+        assert_eq!(RAN.load(Ordering::Relaxed), 0);
+    }
+}
