@@ -15144,8 +15144,29 @@ fn zero(to: *mut u8, n: usize) {
         }
         return;
     }
-    // SAFETY: inside the destination, which is mapped.
-    unsafe { to.write_bytes(0, n) };
+    // Without the safe copy (no AVX2, or `LEONIDA_SAFE_COPY=0`) nothing
+    // catches a fault: the kernel writes what is there and fails on a page
+    // that went (it changes no protection), as `lua_write` does.
+    let mut at = 0;
+    while at < n {
+        let k = (n - at).min(ZEROS.len());
+        let mut done = 0;
+        // SAFETY: the source is ours; the kernel checks the destination and
+        // writes nothing it cannot.
+        let ok = unsafe {
+            NtWriteVirtualMemory(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                to.wrapping_add(at).cast(),
+                ZEROS.as_ptr().cast(),
+                k,
+                &mut done,
+            ) >= 0
+        };
+        if !ok {
+            crate::watch::lost("zeros", to as usize + at, k);
+        }
+        at += k;
+    }
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not

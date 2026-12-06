@@ -337,7 +337,14 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
 
 /// Whether the processor has AVX2, which the put, merge and difference loops
 /// of this file need.
+///
+/// In the unit tests `LEONIDA_TEST_NO_AVX2=1` says there is none, to run the
+/// path of a processor without it (safe copy off) on one that has it.
 pub(crate) fn has_avx2() -> bool {
+    #[cfg(test)]
+    if std::env::var_os("LEONIDA_TEST_NO_AVX2").is_some_and(|v| v != "0") {
+        return false;
+    }
     std::arch::is_x86_feature_detected!("avx2")
 }
 
@@ -422,6 +429,9 @@ mod tests {
 
     #[test]
     fn copies_every_length_and_alignment() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
         a.fill();
@@ -763,6 +773,9 @@ mod tests {
     /// and the process goes on.
     #[test]
     fn faults_are_failures() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let (a, b) = (Pages::new(3 << 12), Pages::new(3 << 12));
         a.fill();
@@ -822,6 +835,9 @@ mod tests {
     /// cleared the flag, so it is set again. (zocram4cc, TaynanGT/Vice-Tay fa11650.)
     #[test]
     fn a_guard_page_fails_the_copy_and_stays_a_guard_page() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let (a, mut to) = (guard_second_page(), vec![0u8; 2 << 12]);
         // SAFETY: our allocation, its second page a guard page; the destination is ours.
@@ -832,6 +848,9 @@ mod tests {
     /// A copy into a guard page fails, and the page stays a guard page.
     #[test]
     fn a_guard_page_in_the_destination_fails_a_copy_and_stays_guarded() {
+        if !has_avx2() {
+            return;
+        }
         assert!(on());
         let pages = guard_second_page();
         let at = pages.0.addr() + 4096;
