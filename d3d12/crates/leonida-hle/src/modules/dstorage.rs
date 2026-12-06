@@ -47,6 +47,7 @@ const FACTORY: Guid = Guid::new(
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
@@ -978,7 +979,7 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = leonida_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = caught(|| execute(&job.request));
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1826,6 +1827,16 @@ extern "system" fn query_queue1(this: QueueRef, info: *mut u8) {
 /// The decoder's version, for the BCPack cache's keys.
 static BCPACK_VERSION: OnceLock<[u8; 16]> = OnceLock::new();
 
+/// A panic of a request's read (a slice of an unexpected size, a decoder's bug) fails that request instead of
+/// killing its worker, which would leave its request running forever: the queue's status never leaves pending
+/// and `close` waits without end.
+fn caught(run: impl FnOnce() -> Result<(), HRESULT>) -> Result<(), HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        tracing::error!("dstorage: a request's read panicked; the request fails");
+        Err(E_FAIL)
+    })
+}
+
 fn execute(request: &Request) -> Result<(), HRESULT> {
     execute_with(request, super::bcpack_cache::global())
 }
@@ -2378,6 +2389,13 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn a_panicking_read_fails_its_request_and_spares_the_worker() {
+        assert_eq!(caught(|| Ok(())), Ok(()));
+        assert_eq!(caught(|| Err(INVALID_DATA)), Err(INVALID_DATA));
+        assert_eq!(caught(|| panic!("a decoder's bug")), Err(E_FAIL));
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
