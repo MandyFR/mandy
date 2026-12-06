@@ -10595,10 +10595,7 @@ impl Host {
         crate::sparse::send(self);
         // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
         // `LEONIDA_EVENT_MEMORY`; nothing without).
-        if let Some(fed) = crate::heapfeed::send(&self.device, this_submission) {
-            lists.insert(0, Some(fed));
-            firsts.iter_mut().for_each(|first| *first += 1);
-        }
+        crate::heapfeed::send(&self.device, this_submission);
         // The copy queue's fence signalled behind the copies sent so far, which the lists go behind where
         // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
         let copies = crate::copy_queue::signal();

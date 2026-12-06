@@ -58,7 +58,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -429,6 +428,18 @@ fn fill(card: &'static Card) -> bool {
         );
         return true;
     }
+}
+
+/// The fed heap's copy once its card buffer is made, with no lock: it is made once and never let go (the feed holds it
+/// for the run), so what is made on its buffer or answers with it needs no count of its own.
+static FED: std::sync::OnceLock<std::sync::Arc<crate::shadow::Shadow>> = std::sync::OnceLock::new();
+
+/// [`FED`], if title memory `[at, at + len)` lies in the fed heap.
+pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static std::sync::Arc<crate::shadow::Shadow>> {
+    if !holds(at, len) {
+        return None;
+    }
+    FED.get()
 }
 
 /// Whether title memory `[at, at + len)` lies in the fed heap (two loads).
@@ -1663,8 +1674,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     }
 }
 
-/// The heap's one copy ([`fed_for`]).
-static FED_COPY: Mutex<Option<std::sync::Arc<crate::shadow::Shadow>>> = Mutex::new(None);
+/// Held while the heap's one copy is made ([`fed_for`]): two threads would each make a card buffer of the heap's size.
+static MAKING: Mutex<()> = Mutex::new(());
 
 /// The copy of the fed part of the heap for the title buffer `[start, start + len)` in it: one [`crate::shadow::Shadow`]
 /// over all of the card buffer, made at the first ask and the answer of every title buffer in the part, as the model's
@@ -1687,8 +1698,11 @@ pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shad
     if !feeding(start, len) {
         return None;
     }
-    let mut slot = FED_COPY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(fed) = &*slot {
+    if let Some(fed) = FED.get() {
+        return Some(fed.clone());
+    }
+    let making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(fed) = FED.get() {
         return Some(fed.clone());
     }
     let host = crate::host::host()?;
@@ -1700,37 +1714,23 @@ pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shad
             crate::inplace::counted(false, whole);
             let placed = crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias: 0 };
             let fed = std::sync::Arc::new(crate::shadow::Shadow::fed_heap(placed, c.start as u64, whole));
-            *slot = Some(fed.clone());
+            let _ = FED.set(fed.clone());
             Some(fed)
         }
         Err(why) => {
-            drop(slot);
+            drop(making);
             refused(start, len, why);
             None
         }
     }
 }
 
-/// A list that records the copies, and the submission that last carried it.
-struct Recorder {
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
-    sent_in: u64,
-}
-
-// SAFETY: D3D12 objects are free-threaded; the recorders are used under their lock only.
-unsafe impl Send for Recorder {}
-
-static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
-
 /// Ahead of host submission `number`'s lists: every copy queued so far, in the order queued, goes to the copy
 /// queue (`crate::copy_queue`, the staging pieces taken by `number`); the submission's queue goes behind them
 /// where its lists are sent (`crate::copy_queue::behind`); nothing comes back for the lists' queue to take first.
-/// With `LEONIDA_EVENT_COPY_QUEUE=0`, or where there is no copy queue, the copies are recorded in one list that
-/// goes first among the submission's lists instead. `None` when nothing is queued (always, with the switch off).
-pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandList> {
+pub(crate) fn send(device: &ID3D12Device, number: u64) {
     if !queued() {
-        return None;
+        return;
     }
     let (queued, buffer) = {
         let mut feed = feed();
@@ -1739,27 +1739,22 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandLi
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let heap = feed.heap.as_ref()?;
+        let Some(heap) = feed.heap.as_ref() else { return };
         (queued, heap.card.buffer.clone())
     };
     if queued.is_empty() {
-        return None;
+        return;
     }
     if crate::event_memory::checking() {
         lie(&queued);
     }
-    let list: windows::core::Result<Option<ID3D12CommandList>> = if crate::copy_queue::available(device) {
-        let copies: Vec<crate::copy_queue::Copy<'_>> = queued
-            .iter()
-            .map(|q| crate::copy_queue::Copy { to: &buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
-            .collect();
-        // The copies go in through the heap's one buffer, the only one the title's buffers there are: no aliasing
-        // barrier list for the lists' queue to take first.
-        crate::copy_queue::send(device, number, &copies);
-        Ok(None)
-    } else {
-        record(device, &buffer, &queued, number).map(Some)
-    };
+    let copies: Vec<crate::copy_queue::Copy<'_>> = queued
+        .iter()
+        .map(|q| crate::copy_queue::Copy { to: &buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
+        .collect();
+    // The copies go in through the heap's one buffer, the only one the title's buffers there are: no aliasing
+    // barrier list for the lists' queue to take first.
+    crate::copy_queue::send(device, number, &copies);
     // A buffer of its own is kept until this submission has finished (its queue goes behind the copies); an
     // arena's piece by its arena.
     for q in queued {
@@ -1767,53 +1762,6 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandLi
             crate::host::retire(q.buffer);
         }
     }
-    match list {
-        Ok(list) => list,
-        Err(e) => {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!("the fed graphics heap: no list for its copies ({e}); they did not go up (said once)"));
-            None
-        }
-    }
-}
-
-fn record(device: &ID3D12Device, card: &ID3D12Resource, queued: &[Queued], number: u64) -> windows::core::Result<ID3D12CommandList> {
-    let finished = crate::host::finished_submission();
-    let mut recorders = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
-    let at = match recorders.iter().position(|r| r.sent_in <= finished) {
-        Some(at) => {
-            let r = &recorders[at];
-            // SAFETY: the card is done with what the allocator held.
-            unsafe {
-                r.allocator.Reset()?;
-                r.list.Reset(&r.allocator, None)?;
-            }
-            at
-        }
-        None => {
-            // SAFETY: plain creation; the list is open.
-            let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)? };
-            // SAFETY: as above.
-            let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)? };
-            crate::host::name(&list, || "fed graphics heap's copies".to_string());
-            recorders.push(Recorder { allocator, list, sent_in: 0 });
-            recorders.len() - 1
-        }
-    };
-    let list = recorders[at].list.clone();
-    for q in queued {
-        // SAFETY: both buffers live; the card buffer is promoted to COPY_DEST by its first copy (a buffer).
-        unsafe { list.CopyBufferRegion(card, q.at, &q.buffer, q.offset, q.len) };
-    }
-    // The card buffer is the one buffer of the heap's title buffers (`place_for`): its state is all that is left to restore.
-    let barriers = [crate::host::transition(card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)];
-    // SAFETY: the barriers borrow the card buffer, which outlives the call.
-    unsafe {
-        list.ResourceBarrier(&barriers);
-        list.Close()?;
-    }
-    recorders[at].sent_in = number;
-    list.cast()
 }
 
 #[cfg(test)]

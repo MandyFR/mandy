@@ -728,8 +728,8 @@ commits taken from elsewhere name the commit and its author.
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (larp-DILIH, GPL-3.0): the NVIDIA
   driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (GPL-3.0-or-later), by gamingwithhomie and cnf:
-  the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue
-  (`LEONIDA_EVENT_COPY_QUEUE`), with the owner's written agreement to credit them here and in no file header.
+  the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue,
+  with the owner's written agreement to credit them here and in no file header.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - **[D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator)** by AMD (MIT, v3.3.0 as
