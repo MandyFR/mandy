@@ -918,6 +918,15 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
+    // The last reference: a wait recorded and never submitted goes with the
+    // list, before its address can be a new list's (one made open, with no
+    // Reset to take the wait off, would be held by it).
+    if !this.is_null() && object::refs(this) == 1 {
+        VALUE_WAITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(list, _)| list != this as usize);
+    }
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
@@ -4007,6 +4016,18 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// A wait recorded by a list released without a Reset or a submission
+    /// goes with the list: a new list at the same address does not inherit it.
+    #[test]
+    fn a_released_list_takes_its_waits_along() {
+        let list: This = Box::into_raw(boxed(0, std::ptr::null(), false)).cast_const().cast();
+        object::add_ref(list);
+        let wait = ValueWait::new(0x1000, 3, 1, false, u32::MAX, 0);
+        VALUE_WAITS.lock().unwrap().push((list as usize, wait));
+        assert_eq!(list_release(list), 0);
+        assert!(!VALUE_WAITS.lock().unwrap().iter().any(|&(l, _)| l == list as usize));
     }
 
     /// What a list's wait keeps of the call's own arguments, through the two
