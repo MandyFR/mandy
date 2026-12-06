@@ -269,7 +269,7 @@ static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// refused, notes refused.
 static FED_RANGES: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
 static FED_BYTES: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
-static STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const CARD_PIECES: usize = 0;
 const CARD_BYTES: usize = 1;
 const OUTSIDE: usize = 2;
@@ -292,6 +292,8 @@ const RING_WAITS: usize = 16;
 /// Microseconds of [`drain`]'s that are the check's alone (`LEONIDA_HEAP_FEED_CHECK`: the model and the pages'
 /// last notes), counted in [`DRAIN_US`] too.
 const DIAG_US: usize = 17;
+/// Copies queued before [`notes::coalesce`] joined them (the copies recorded are [`COPIES`]).
+const QUEUED_COPIES: usize = 18;
 
 /// Whether the card buffer is made: the heap is fed.
 #[inline]
@@ -611,17 +613,32 @@ fn submit(f: &Feed, inner: &mut Inner) -> windows::core::Result<u64> {
     };
     let value = inner.value + 1;
     let queued = std::mem::take(&mut inner.queued);
-    let copies = queued.len() as u64;
-    for q in queued {
-        let (source, offset) = match q.source {
-            Source::Ring(offset) => (f.ring.clone(), offset),
+    // Joined where they follow each other on both sides, in the order of their destinations ([`notes::coalesce`]).
+    let pieces: Vec<notes::Piece> = queued
+        .iter()
+        .map(|q| match &q.source {
+            Source::Ring(offset) => notes::Piece { source: 0, from: *offset, to: q.at, len: q.len },
             Source::Own(buffer, offset) => {
-                inner.own.push((value, buffer.clone()));
-                (buffer, offset)
+                notes::Piece { source: windows::core::Interface::as_raw(buffer) as usize, from: *offset, to: q.at, len: q.len }
             }
+        })
+        .collect();
+    for q in &queued {
+        if let Source::Own(buffer, _) = &q.source {
+            inner.own.push((value, buffer.clone()));
+        }
+    }
+    let joined = notes::coalesce(&pieces);
+    let copies = joined.len() as u64;
+    STATS[QUEUED_COPIES].fetch_add(queued.len() as u64, Relaxed);
+    for (p, first) in joined {
+        let source = match &queued[first].source {
+            Source::Ring(_) => &f.ring,
+            Source::Own(buffer, _) => buffer,
         };
-        // SAFETY: both buffers live; the range lies in each (cut to the fed part, taken in the source).
-        unsafe { list.CopyBufferRegion(&f.card, q.at, &source, offset, q.len) };
+        // SAFETY: both buffers live; the range lies in each (cut to the fed part, taken in the source; joined only
+        // where both sides follow).
+        unsafe { list.CopyBufferRegion(&f.card, p.to, source, p.from, p.len) };
     }
     // SAFETY: a list recorded above; the queue and fence are ours.
     unsafe {
@@ -1406,7 +1423,7 @@ pub(crate) fn line(frames: f64) {
     }
     tracing::info!(
         "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours; {:.2} of it the check's); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.2} pages left out unreadable (unmapped since noted), {:.2} waits for the upload \
-         ring; {:.1} sends of {:.0} copies, {:.2} ms sending (submitting thread, its drain included);          {:.1} steps of ours writing where nothing says (not fed); {flips} flips{check}",
+         ring; {:.1} sends of {:.0} copies (of {:.0} queued), {:.2} ms sending (submitting thread, its drain included);          {:.1} steps of ours writing where nothing says (not fed); {flips} flips{check}",
         ranges.iter().sum::<u64>() as f64 / f,
         bytes.iter().sum::<u64>() as f64 / 1e6 / f,
         events_line(&ranges, &bytes, frames),
@@ -1427,6 +1444,7 @@ pub(crate) fn line(frames: f64) {
         st[RING_WAITS],
         st[SENDS],
         st[COPIES],
+        st[QUEUED_COPIES],
         st[SEND_US] / 1000.0,
         UNKNOWN.swap(0, Relaxed) as f64 / f,
     );

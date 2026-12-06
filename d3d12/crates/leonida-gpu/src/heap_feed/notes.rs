@@ -170,6 +170,42 @@ pub(crate) fn for_each_left(from: u64, to: u64, holes: &[(u64, u64)], mut each: 
     }
 }
 
+/// A copy into the card buffer: `len` bytes from offset `from` of source `source` (0: the upload ring; else the
+/// buffer of its own, by a key) to offset `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Piece {
+    pub(crate) source: usize,
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) len: u64,
+}
+
+/// The copies of one submit, joined where both their sources and their destinations follow each other, each with
+/// the index of its first copy. In the order of their destinations when no two destinations overlap; else in their
+/// own order (a later copy of the same bytes must stay later), neighbours only joined. Gaps are not filled: the
+/// bytes between two announced ranges may be ones only the card holds (what shaders wrote in the fed heap is not
+/// read back), and a copy of title memory over them would undo those writes.
+pub(crate) fn coalesce(pieces: &[Piece]) -> Vec<(Piece, usize)> {
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    order.sort_by_key(|&i| (pieces[i].to, i));
+    let disjoint = order.windows(2).all(|w| pieces[w[0]].to + pieces[w[0]].len <= pieces[w[1]].to);
+    if !disjoint {
+        order.sort_unstable();
+    }
+    let mut joined: Vec<(Piece, usize)> = Vec::with_capacity(pieces.len());
+    for i in order {
+        let p = pieces[i];
+        if p.len == 0 {
+            continue;
+        }
+        match joined.last_mut() {
+            Some((q, _)) if q.source == p.source && q.from + q.len == p.from && q.to + q.len == p.to => q.len += p.len,
+            _ => joined.push((p, i)),
+        }
+    }
+    joined
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +296,32 @@ mod tests {
         let mut page: Vec<(u64, u64)> = (0..64).rev().map(|i| (i * 64, i * 64 + 64)).collect();
         join_in_place(&mut page);
         assert_eq!(page, [(0, 4096)]);
+    }
+
+    #[test]
+    fn copies_contiguous_in_source_and_destination_are_joined_in_destination_order() {
+        let p = |source, from, to, len| Piece { source, from, to, len };
+        // Two drains: the ring's bytes follow each other, the destinations interleave.
+        let copies = [p(0, 0, 0x2000, 0x100), p(0, 0x100, 0x1000, 0x80), p(0, 0x180, 0x1080, 0x80), p(0, 0x200, 0x2100, 0x40)];
+        let joined: Vec<Piece> = coalesce(&copies).into_iter().map(|(q, _)| q).collect();
+        // 0x1000 and 0x1080: both sides follow; 0x2000 then 0x2100 follow on the card and in the ring (0x0..0x100,
+        // 0x200): not in the ring, kept apart.
+        assert_eq!(joined, [p(0, 0x100, 0x1000, 0x100), p(0, 0, 0x2000, 0x100), p(0, 0x200, 0x2100, 0x40)]);
+        // A source of its own does not join the ring.
+        let joined = coalesce(&[p(0, 0, 0, 0x10), p(7, 0x10, 0x10, 0x10)]);
+        assert_eq!(joined.len(), 2);
+        assert_eq!(joined[1].1, 1);
+        // A gap is not filled.
+        assert_eq!(coalesce(&[p(0, 0, 0, 0x10), p(0, 0x20, 0x20, 0x10)]).len(), 2);
+    }
+
+    #[test]
+    fn overlapping_copies_keep_their_order() {
+        let p = |source, from, to, len| Piece { source, from, to, len };
+        // The same bytes noted twice: the later copy stays later.
+        let copies = [p(0, 0x400, 0x100, 0x80), p(0, 0x0, 0x0, 0x40), p(0, 0x40, 0x100, 0x10)];
+        let joined: Vec<usize> = coalesce(&copies).into_iter().map(|(_, i)| i).collect();
+        assert_eq!(joined, [0, 1, 2]);
     }
 
     #[test]
