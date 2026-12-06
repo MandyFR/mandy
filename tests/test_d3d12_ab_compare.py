@@ -252,6 +252,17 @@ class Phases(unittest.TestCase):
         self.assertAlmostEqual(s["effects"]["protect_ms"]["effect"], -6.0, places=6)
         self.assertEqual(s["verdict"], "B faster")
 
+    def test_a_pair_with_no_counter_does_not_dilute_its_effect(self):
+        phases = {0: {"bits": 0, "median": 30.0, "draws": 4000.0, "counters": {"protect_ms": 8.0}},
+                  1: {"bits": 1, "median": 29.0, "draws": 4000.0, "counters": {"protect_ms": 2.0}},
+                  2: {"bits": 0, "median": 30.0, "draws": 4000.0, "counters": {"protect_ms": 8.0}},
+                  3: {"bits": 1, "median": 29.0, "draws": 4000.0, "counters": {"protect_ms": 2.0}},
+                  4: {"bits": 0, "median": 30.0, "draws": 4000.0, "counters": {}},
+                  5: {"bits": 1, "median": 29.0, "draws": 4000.0, "counters": {}}}
+        e = ab.phase_effects(phases)["switches"][0]["effects"]["protect_ms"]
+        self.assertEqual(e["k"], 2)
+        self.assertAlmostEqual(e["effect"], -6.0, places=6)
+
     def test_a_scene_change_between_blocks_is_left_out(self):
         phases = {0: {"bits": 0, "median": 30.0, "draws": 4000.0, "counters": {}},
                   1: {"bits": 1, "median": 20.0, "draws": 9000.0, "counters": {}}}
