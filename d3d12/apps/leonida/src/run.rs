@@ -165,10 +165,6 @@ pub fn run(
     // Leonida: the Series X output's shape (`LEONIDA_OUTPUT_ASPECT`, after Darner #143), decided the same way; the
     // display mode follows it once the loader has written it, and so does the interface's place in the picture.
     output_aspect(console);
-    // Leonida: `LEONIDA_SUBRENDER_WORKERS` (6 to 8; unset or 5 keeps the title's five recording threads): moves
-    // the title's per-thread arrays, which must be done before any hook copies or compares the code that
-    // addresses them, so the loader runs it right after the image is mapped.
-    leonida_loader::before_hooks(crate::subrender::recording_threads);
     let image = leonida_loader::load(&prepared, &images)?;
     output_aspect_display_mode();
     output_aspect_size();

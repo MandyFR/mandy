@@ -22,8 +22,6 @@ mod player_context;
 mod player_find;
 mod run;
 mod shader;
-#[cfg(windows)]
-mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;
