@@ -326,6 +326,19 @@ fn framegen_vars(choice: &str) -> [(&'static str, String); 3] {
     [("LEONIDA_FRAME_GEN", dlss), ("LEONIDA_FSR_FRAMEGEN", fsr.to_owned()), ("LEONIDA_MENU_SMOOTH_MOTION", smooth.to_owned())]
 }
 
+/// Whether DLSS can run on this start: NVIDIA's DLSS files were found (`LEONIDA_DLSS_DIR`) and the card is an RTX.
+fn dlss_possible() -> bool {
+    let files = std::env::var_os("LEONIDA_DLSS_DIR").is_some_and(|d| !d.is_empty());
+    let rtx = crate::host::host().and_then(|h| h.adapter_name()).is_some_and(|(name, _)| name.to_ascii_uppercase().contains("RTX"));
+    files && rtx
+}
+
+/// The upscale a frame generation `choice` needs: DLSS's frame generation reads the depth and motion vectors of the
+/// DLSS upscale (`crate::fg`), so a DLSS choice takes the DLSS upscale with it where DLSS can run (`possible`).
+fn upscale_for(choice: &str, possible: bool) -> Option<&'static str> {
+    (choice.starts_with("dlss") && possible).then_some("dlss")
+}
+
 /// Whether a change of `item` shows at once.
 fn live(item: &Item) -> bool {
     item.live
@@ -944,11 +957,24 @@ impl Menu {
         out
     }
 
+    /// A frame generation choice that needs the DLSS upscale turns it on too (`upscale_for`).
+    fn follow(&mut self, i: usize) {
+        if ITEMS[i].var != FRAMEGEN {
+            return;
+        }
+        if let Some(upscale) = upscale_for(&self.values[i], dlss_possible())
+            && let Some(u) = ITEMS.iter().position(|it| it.var == "LEONIDA_UPSCALE")
+        {
+            self.values[u] = upscale.to_owned();
+        }
+    }
+
     /// Sets item `i` to its value number `value` (a click on a segmented control).
     fn choose(&mut self, i: usize, value: usize) {
         let item = &ITEMS[i];
         let Some((v, _)) = item.values.get(value) else { return };
         self.values[i] = (*v).to_owned();
+        self.follow(i);
         if live(item) {
             self.apply_live(i);
         }
@@ -962,6 +988,7 @@ impl Menu {
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         self.values[i] = item.values[next as usize].0.to_owned();
+        self.follow(i);
         if live(item) {
             self.apply_live(i);
         }
@@ -1460,6 +1487,16 @@ mod tests {
         for (i, a) in ITEMS.iter().enumerate() {
             assert!(ITEMS[i + 1..].iter().all(|b| b.var != a.var), "{}", a.var);
         }
+    }
+
+    #[test]
+    fn dlss_frame_generation_takes_the_dlss_upscale_where_it_can_run() {
+        assert_eq!(upscale_for("dlss2", true), Some("dlss"));
+        assert_eq!(upscale_for("dlss4", true), Some("dlss"));
+        assert_eq!(upscale_for("dlss2", false), None, "no RTX card or no DLSS files: nothing changed");
+        assert_eq!(upscale_for("fsr3", true), None);
+        assert_eq!(upscale_for("smooth", true), None);
+        assert_eq!(upscale_for("", true), None);
     }
 
     #[test]
