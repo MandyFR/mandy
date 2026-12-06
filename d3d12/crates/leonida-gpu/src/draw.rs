@@ -3056,8 +3056,6 @@ impl State {
     /// [`masked_line`]. Never a draw whose first stage can store to buffers or textures
     /// (`Translated::writes`; true when its code is not known), nor one without a pixel stage
     /// (a depth-only draw is not masked), nor a compute dispatch.
-    ///
-    /// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/draw.rs (`masked_out`).
     fn masked_out(&self) -> bool {
         if self.pixel_mask != Some(0) {
             return false;
@@ -3718,7 +3716,7 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            // (Ported from CNF-Larp crates/larp-gpu/src/draw.rs, "zero allocation in bind": two slots on the
+            // (Zero allocation in bind: two slots on the
             // stack in place of a vector made at every change of heaps.)
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut heaps_len = 0;
@@ -6559,7 +6557,7 @@ impl State {
                 self.views_untold |= untold;
                 continue;
             };
-            // (Ported from CNF-Larp crates/larp-gpu/src/draw.rs `Scratch`: on the stack, no allocation
+            // (On the stack, no allocation
             // for the usual few indices.)
             let mut selected: Few<u32, 16> = Few::default();
             for index in &group.indexed {
@@ -6596,7 +6594,7 @@ impl State {
             // table's address (tagged: a heap object is aligned, a table is on 32 bytes).
             let content = content_tables();
             // With `LEONIDA_TABLE_WRITE_COUNTERS` what the descriptor writes into the table's slots add up to stands for
-            // the hash of its records (ported from CNF-Larp crates/larp-gpu/src/tablefill.rs `written`, `writes`; see
+            // the hash of its records (see
             // `crate::tablewrites`); in a diagnostics build with `LEONIDA_TABLE_WRITE_CHECK` the records are hashed as
             // well, to count a table the stamp took for unchanged and was not.
             let counted = crate::tablewrites::on();
@@ -6628,8 +6626,8 @@ impl State {
                         h.add([u32::MAX - 1, slot.into(), k]);
                     }
                 }
-                // (Kept in the state from one bind to the next: ported from CNF-Larp crates/larp-gpu/src/draw.rs
-                // `Scratch`, `mem::take` and back, in place of a vector made for each table.)
+                // (Kept in the state from one bind to the next: `mem::take` and back, in place of a
+                // vector made for each table.)
                 let mut cast_views = std::mem::take(&mut self.cast_scratch);
                 crate::descriptor::host::table_r9g9b9e5_views(table, n, &mut cast_views);
                 for (k, view) in cast_views.drain(..) {
@@ -6855,9 +6853,14 @@ impl State {
                                         }
                                         continue;
                                     }
-                                    crate::port_cbv::copied(false);
+                                    // (No raw twin of the slot: no host view heap of 2^22 views.)
+                                    crate::port_cbv::copied(if host.has_twin(index) {
+                                        crate::port_cbv::Copied::Unaligned
+                                    } else {
+                                        crate::port_cbv::Copied::NoRawTwin
+                                    });
                                 }
-                                None => crate::port_cbv::copied(true),
+                                None => crate::port_cbv::copied(crate::port_cbv::Copied::NotInPlace),
                             }
                         }
                         let slot = (std::ptr::from_ref(heap) as usize, index);

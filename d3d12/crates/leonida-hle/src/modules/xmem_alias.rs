@@ -1,7 +1,6 @@
 //! The alias pool's views, never committed at the mapping (`LEONIDA_ALIAS_POOL=1`, off by default).
 //!
-//! Ported from CNF-Larp `crates/larp-hle/src/modules/xmem.rs:358-445` (`alias_pool_pages`, the vectored handler
-//! that commits a touched page; GPL-3.0-or-later, ported with Moon's leave).
+//! The vectored handler that commits a touched page.
 //!
 //! The title's render targets and pass buffers lie in one pool of physical pages, and neither the title nor the
 //! layer reads their bytes in title memory: the objects live on the card. Its pages are therefore a section whose

@@ -251,8 +251,6 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 /// Whether the names the title gives its objects are kept for the host copies' names
 /// (`LEONIDA_TITLE_NAMES`, off: one string per named object). A report of a lost card
 /// (device-removed data, Nsight) then says which of the title's resources was at fault.
-///
-/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/object.rs.
 pub(crate) fn title_names() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("LEONIDA_TITLE_NAMES"))

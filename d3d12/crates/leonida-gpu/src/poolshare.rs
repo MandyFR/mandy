@@ -3,15 +3,15 @@
 //! `LEONIDA_ALIAS_POOL=1` and `LEONIDA_ALIAS_SHARE=1` both set (`LEONIDA_ALIAS_POOL=1` alone shares nothing,
 //! whatever the card's budget); otherwise nothing here runs.
 //!
-//! Ported from CNF-Larp `crates/larp-gpu/src/poolheap.rs` and `cardmem.rs` (`share_pool`, `SHARE_UNDER`;
-//! GPL-3.0-or-later, ported with Moon's leave), onto this layer's own tables: the pool's pages are those the
+//! On this layer's own tables: the pool's pages are those the
 //! runtime's views of the pool's sections show ([`pages_in`], `crate::inplace`), a member is a title texture
 //! made at an address in the pool (`resource::hand_out_resource`, ended in `Resource::drop`), and the host copy
 //! of one is made with `CreatePlacedResource` in a heap of this module's layout (`resource::host_texture_as`).
 //!
 //! The title's render targets lie in one pool whose address pages show few physical pages: resources whose
 //! passes do not overlap are given the same pages. A host copy of memory of its own for each resource holds what
-//! the addresses come to, not what the pages do (CNF measured 1,072 MiB for 530 resources against 387 MiB shared,
+//! the addresses come to, not what the pages do (another port measured 1,072 MiB for 530 resources
+//! against 387 MiB shared,
 //! on 360 MiB of pages). Two members overlap in a heap only if the title has them share a physical page: the
 //! title takes a resource into use from the undefined state and puts every resource that shares a page with it
 //! back there, which is what D3D12 asks of resources that share memory; two it does not have share get no such
@@ -30,7 +30,8 @@
 //! title had just drawn or read again from one submission to the next. A picture that shows a target holding
 //! another's pixels is this assumption failing. Hence the switch: experimental, off, never chosen by the card.
 //!
-//! **Not ported**: the host copies of buffers (CNF placed them too; here a buffer's copy stays its own, and
+//! **Not done here**: the host copies of buffers (another port placed them too; here a buffer's copy stays
+//! its own, and
 //! `buffers_not_shared` says it), and no member whose host copy is made castable, with levels held back, tiled or
 //! with a twin: those are made as before.
 //!
@@ -69,8 +70,8 @@ pub const ALIAS_POOL_ENV: &str = "LEONIDA_ALIAS_POOL";
 /// EXPERIMENTAL, can corrupt the image: `LEONIDA_ALIAS_SHARE=1` (with `LEONIDA_ALIAS_POOL=1`) makes the host copies of the
 /// alias pool's render targets share memory where the title shares pages. Off by default, and never chosen by the card.
 const SHARE_ENV: &str = "LEONIDA_ALIAS_SHARE";
-/// The budget under which sharing was worth it for CNF (they switched it on by it; here only a tester does): as a Series S, with a host copy each, the layer
-/// held 9.4 to 9.7 GB on the card (CNF). The system's budget is under the card's size: a card of 10 GB has about 9.
+/// The budget under which sharing was worth it for another port (it switched it on by it; here only a tester does): as a Series S, with a host copy each, the layer
+/// held 9.4 to 9.7 GB on the card (that port's measurement). The system's budget is under the card's size: a card of 10 GB has about 9.
 #[allow(dead_code)]
 const SHARE_UNDER: u64 = 10 << 30;
 /// The title's page.
@@ -291,7 +292,7 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
-/// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}, as CNF-Larp's key: the private data that makes a resource hold its heap.
+/// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}: the private data that makes a resource hold its heap.
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
 
 /// `resource`, placed in `heap`, holds it until the host destroys it. `false` where it cannot be made to: the

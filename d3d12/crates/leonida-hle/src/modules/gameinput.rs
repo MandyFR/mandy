@@ -249,8 +249,8 @@ impl MouseLook {
     }
 }
 
-/// Leonida: where the mouse's motion goes while the window holds the pointer (`LEONIDA_KEYBOARD=1`, after GIMZZY
-/// larp's mouse look; `leonida_loader::keyboard_look`).
+/// Leonida: where the mouse's motion goes while the window holds the pointer (`LEONIDA_KEYBOARD=1`,
+/// `leonida_loader::keyboard_look`).
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LookRoute {
@@ -274,7 +274,7 @@ fn look_route(hooked: bool, wheel_held: bool, wheel_at: (f32, f32), dx: i64, dy:
     }
 }
 
-/// While the weapon wheel is held the mouse points the right stick instead (GIMZZY larp): the point `at` moved by
+/// While the weapon wheel is held the mouse points the right stick instead: the point `at` moved by
 /// the counts and brought back into the unit disc (x right, y up).
 #[cfg(any(windows, test))]
 fn wheel_step(at: (f32, f32), dx: i64, dy: i64) -> (f32, f32) {
@@ -324,7 +324,6 @@ trait Source: Send {
 /// Leonida: whether the title's `SetRumble` only leaves the motor levels (an atomic per pad) for a thread of
 /// our own to set on the host (`LEONIDA_RUMBLE_THREAD=1`; off by default: the call sets them itself, under the
 /// source's lock the poll thread takes every millisecond, and the driver call can hold the title's thread up).
-/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-hle/src/modules/gameinput.rs.
 fn rumble_thread() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LEONIDA_RUMBLE_THREAD").is_some_and(|v| v == "1"));
     *ON
@@ -819,8 +818,7 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         // Leonida: while the book of pipelines is made at the menu the title gets pads at rest and no keys, and
-        // the mouse does not turn the camera. Ported from CNF-Larp crates/larp-hle/src/modules/gameinput.rs:325
-        // (`held_at_menu`), GPL-3.0-or-later.
+        // the mouse does not turn the camera.
         let (pads, keys, look, mouse) = held_at_menu(leonida_gpu::PIPELINES_HOLD_INPUT.load(std::sync::atomic::Ordering::Relaxed), pads, keys, look, mouse);
         // Leonida: mouse look turns the camera through the right stick of the pad the title plays with.
         let look = PadState { right_x: look.0, right_y: look.1, ..Default::default() };

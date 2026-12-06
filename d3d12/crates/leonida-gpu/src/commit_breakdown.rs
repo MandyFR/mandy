@@ -278,7 +278,8 @@ fn own_posts() -> Vec<Post> {
             post("streamed_final_ranges", finals.range_bytes, Detail),
             post("streamed_final_held_by_copies", finals.held, Detail),
             post("streamed_final_taken_once", finals.taken, Detail),
-            post("streamed_final_refresh_passed_over", finals.skipped, Detail),
+            // (Not the bytes of refresh asks passed over: a sum over every refresh, the same held bytes again at each,
+            // is work saved and not memory; posted here it read as millions of MB. `crate::finals::line` says it.)
         ]);
         if let Some(line) = crate::finals::line() {
             tracing::info!("{line}");

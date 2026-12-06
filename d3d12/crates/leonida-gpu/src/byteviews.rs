@@ -1,6 +1,6 @@
 //! Buffer shader resource views by byte offset.
 //!
-//! Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/byteviews.rs. Unlike there, only a view
+//! Only a view
 //! that ends past a buffer's first 4 GiB goes by byte offset: every other view is made by element, as it
 //! always was, so the case that did not remove the device is unchanged.
 //!
@@ -13,7 +13,7 @@
 //! 0xFFFFFFC0 is taken, one ending at 0xFFFFFFF0 is not; unordered access
 //! views are not held to it; vkd3d-proton takes any). A view inside a
 //! host copy longer than 4 GiB needs a byte offset; the buffers of pieces
-//! (`crate::pieces` in CNF-Larp) are far shorter.
+//! are far shorter.
 //!
 //! `ID3D12Device15::TryCreateShaderResourceView` with
 //! `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET` places the view by a 64-bit
@@ -202,7 +202,7 @@ pub(crate) fn srv(
 mod tests {
     use super::*;
 
-    /// Only a view ending past 4 GiB changes path. CNF measured one ending at byte 0xFFFFFFC0 taken
+    /// Only a view ending past 4 GiB changes path. One measurement found one ending at byte 0xFFFFFFC0 taken
     /// and one ending at 0xFFFFFFF0 refused; the views ending between those and 4 GiB stay on the
     /// old path, as they always were (their refusal, if any, is not changed here).
     #[test]

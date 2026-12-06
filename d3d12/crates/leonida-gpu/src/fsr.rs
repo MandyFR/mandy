@@ -17,6 +17,10 @@
 //!   `amd_fidelityfx_framegeneration_dx12.dll` (the FidelityFX SDK's `bin`; default: a `fidelityfx` folder beside
 //!   our exe). Their signatures are checked before they are loaded.
 //! - `LEONIDA_FSR_FRAMEGEN_DEBUG=1`: FidelityFX draws its tear and pacing lines.
+//! - Our overlays (F3, F1, the trainer menu, the mods' drawings) are drawn onto a layer of their own while this swap
+//!   chain has the presents, which is registered with it as the interface it lays over every frame it shows after
+//!   generation, so that they are not made into frames with the scene (`crate::host`'s `ui_layer`,
+//!   `LEONIDA_HUD_AFTER_FG`, on; `0`: drawn into the picture as before).
 //!
 //! Anything missing (the folder, a signature, the swap chain, the context) leaves the plain present as it was, with
 //! a warning in the log. The title gives no camera: as for DLSS Frame Generation, a 60 degree field of view, the
@@ -52,6 +56,9 @@ const DISPATCH_PREPARE_V2: u64 = 0x0002_000c;
 const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000e;
 const CREATE_SWAPCHAIN_FOR_HWND_DX12: u64 = 0x0003_0006;
 const DISPATCH_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`: the interface the swap chain lays over each
+/// frame it shows.
+const CONFIGURE_SWAPCHAIN_REGISTER_UI_DX12: u64 = 0x0003_0002;
 const CREATE_SWAPCHAIN_VERSION_DX12: u64 = 0x0003_000b;
 /// The versions our structures are those of.
 const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
@@ -78,6 +85,10 @@ const UPSCALE_DEPTH_INFINITE: u32 = 1 << 4;
 // Dispatch flags (`LEONIDA_FSR_FRAMEGEN_DEBUG=1`).
 const FG_DRAW_DEBUG_TEAR_LINES: u32 = 1 << 0;
 const FG_DRAW_DEBUG_PACING_LINES: u32 = 1 << 4;
+// Interface composition flags (`FfxApiUiCompositionFlags`): its colour premultiplied by its alpha, and copied by the
+// swap chain at the present (the texture may be drawn again after it).
+const UI_PREMUL_ALPHA: u32 = 1 << 0;
+const UI_DOUBLE_BUFFERING: u32 = 1 << 1;
 
 // Resource states, types and usages as FidelityFX names them.
 const STATE_COMMON: u32 = 1 << 0;
@@ -297,6 +308,14 @@ struct ConfigureFrameGeneration {
     frame_id: u64,
 }
 
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
+#[repr(C)]
+struct RegisterUi {
+    header: Header,
+    ui: Resource,
+    flags: u32,
+}
+
 #[repr(C)]
 struct PrepareV2 {
     header: Header,
@@ -391,6 +410,8 @@ struct Live {
     last_fresh: Option<Instant>,
     /// The FSR 4 providers the swap chain was made with (`None`: AMD's default ones, FSR 3).
     fsr4: Option<Fsr4Providers>,
+    /// Our overlays' layer is registered with the swap chain as its interface ([`register_ui`]).
+    ui_registered: bool,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -789,6 +810,7 @@ pub(crate) fn swap_chain(
         refused: None,
         last_fresh: None,
         fsr4,
+        ui_registered: false,
     });
     SWAP_CHAIN.store(true, Release);
     tracing::info!(
@@ -859,7 +881,10 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// off) for the back buffer of `size` and `format`. `hudless` is the colour without the interface and its state
 /// (Series S's base plane), if there is one; `one_plane` the plane presented when it is the only one and fills the
 /// back buffer (Series X without bars), whose copy without the interface stands for it with
-/// `LEONIDA_FSR_FRAMEGEN_HUDLESS` (on; `0` off). `keep` holds a texture until `list` has run.
+/// `LEONIDA_FSR_FRAMEGEN_HUDLESS` (on; `0` off). `ui` is the layer of our overlays and its state at the present
+/// (`crate::host`'s `ui_layer`, the back buffer's size, premultiplied), if they were drawn onto one: while frames are
+/// generated it is registered with the swap chain, which lays it over every frame it shows, made and rendered;
+/// whether it was (else the caller lays it over the back buffer itself). `keep` holds a texture until `list` has run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     device: &ID3D12Device,
@@ -869,12 +894,13 @@ pub(crate) fn before_present(
     format: DXGI_FORMAT,
     hudless: Option<(&ID3D12Resource, u32)>,
     one_plane: Option<&ID3D12Resource>,
+    ui: Option<(&ID3D12Resource, u32)>,
     keep: &dyn Fn(&ID3D12Resource),
-) {
+) -> bool {
     if !SWAP_CHAIN.load(Acquire) {
-        return;
+        return false;
     }
-    let Some(ffx) = FFX.get() else { return };
+    let Some(ffx) = FFX.get() else { return false };
     let wanted = wanted_now();
     // Series X: the copy taken in front of the title's interface composite since this plane's last present, always
     // a copy's destination. Taken at every present (with the draws disarmed, none is and older ones go).
@@ -904,7 +930,7 @@ pub(crate) fn before_present(
     // again would generate from old inputs.
     let fresh = crate::fg::inputs_for_present().filter(|i| i.fresh && wanted);
     let mut guard = live();
-    let Some(live) = guard.as_mut() else { return };
+    let Some(live) = guard.as_mut() else { return false };
     if let Some(inputs) = &fresh {
         let render = inputs.render;
         let title = (title_flags_on() && inputs.from_upscale)
@@ -942,7 +968,8 @@ pub(crate) fn before_present(
     }
     let Some((context, _)) = live.framegen.as_mut() else {
         PRESENTS_OFF.fetch_add(1, Relaxed);
-        return;
+        register_ui(ffx, live, None, keep);
+        return false;
     };
     live.frame_id += 1;
     let frame_id = live.frame_id;
@@ -1058,6 +1085,9 @@ pub(crate) fn before_present(
     if ON.swap(on, Relaxed) != on {
         tracing::info!(on, frame_id, "FSR 3 frame generation switched");
     }
+    // Our overlays laid over each frame shown while generating; without generation the caller lays them over the
+    // back buffer and the swap chain is told there is none.
+    let ui_taken = register_ui(ffx, live, ui.filter(|_| on), keep);
     if on {
         PRESENTS_ON.fetch_add(1, Relaxed);
         if hudless.is_some() {
@@ -1078,6 +1108,33 @@ pub(crate) fn before_present(
             "FSR 3 frame generation: presents with it on and off, failed prepares and presents given the colour without the interface, since the last line"
         );
     }
+    ui_taken
+}
+
+/// Registers `ui` (a texture and its state at the present) with the swap chain as the interface it lays over each
+/// frame it shows (premultiplied, copied at the present), or with `None` takes one registered before away. Whether
+/// `ui` was registered.
+fn register_ui(ffx: &Ffx, live: &mut Live, ui: Option<(&ID3D12Resource, u32)>, keep: &dyn Fn(&ID3D12Resource)) -> bool {
+    if ui.is_none() && !live.ui_registered {
+        return false;
+    }
+    let mut register = RegisterUi {
+        header: Header::new(CONFIGURE_SWAPCHAIN_REGISTER_UI_DX12),
+        ui: ui.map_or(Resource::NONE, |(texture, state)| Resource::texture(texture, state)),
+        flags: if ui.is_some() { UI_PREMUL_ALPHA | UI_DOUBLE_BUFFERING } else { 0 },
+    };
+    // SAFETY: the swap chain's context and a filled description of a live texture (or none).
+    let code = unsafe { (ffx.configure)(&mut *live.swap_chain_context, (&raw mut register).cast()) };
+    let taken = ui.is_some() && code == OK;
+    if let Some((texture, _)) = ui.filter(|_| taken) {
+        keep(texture);
+        once!(info, "FSR 3 frame generation: our overlays are laid over each frame shown by the swap chain (LEONIDA_HUD_AFTER_FG=0: drawn into the picture)");
+    } else if ui.is_some() {
+        once!(warn, code, "FSR 3 frame generation: the swap chain did not take our overlays' layer; they are laid over the picture before generation");
+    }
+    // Refused, the last one may still be registered: told again at the next present.
+    live.ui_registered = taken || (ui.is_none() && code != OK);
+    taken
 }
 
 /// Whether a colour without the interface of format `now` (unknown: none this frame) needs another context than
@@ -1373,6 +1430,10 @@ mod tests {
         assert_eq!(size_of::<CreateFrameGeneration>(), 40);
         assert_eq!(size_of::<CreateSwapChainForHwnd>(), 64);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, hudless_color), 64);
+        // ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12: header, FfxApiResource, flags.
+        assert_eq!(std::mem::offset_of!(RegisterUi, ui), 16);
+        assert_eq!(std::mem::offset_of!(RegisterUi, flags), 64);
+        assert_eq!(size_of::<RegisterUi>(), 72);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, generation_rect), 120);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, frame_id), 136);
         assert_eq!(size_of::<ConfigureFrameGeneration>(), 144);
@@ -1803,6 +1864,7 @@ mod tests {
             refused: None,
             last_fresh: None,
             fsr4: None,
+            ui_registered: false,
         });
         SWAP_CHAIN.store(true, Release);
 
@@ -1867,6 +1929,7 @@ mod tests {
                     &spy_list,
                     [64, 64],
                     DXGI_FORMAT_R8G8B8A8_UNORM,
+                    None,
                     None,
                     None,
                     &|t| kept.borrow_mut().push(t.clone()),

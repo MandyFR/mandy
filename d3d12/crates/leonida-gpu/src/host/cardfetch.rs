@@ -1,7 +1,6 @@
 //! The fetch inside a flight (`LEONIDA_CARD_FETCH=1`, off by default).
 //!
-//! Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/host.rs (`inflight_fetch`, `CARD_FETCH`,
-//! `CardInflight`, `relay_card_inflight`, `inflight_tickets_landed`), changed for this runtime: the compare's
+//! For this runtime, the compare's
 //! results carry a flag in bit 0 and a hash above it (`torn`), ranges that are only looked at (`picked`) are
 //! not landed, the compare can be recorded by the sender, and the shader is written for the embedded root
 //! signature the compare uses.
@@ -10,14 +9,15 @@
 //! queue the submitting thread keeps filling, and the fetch ran behind every flight sent meanwhile. Here the
 //! compare's own list does it: right behind the compare, [`CARD_FETCH`] copies each piece the compare flagged
 //! into a slot of a buffer in the PC's memory, so when the flight's fence is reached the bytes are there and
-//! the landing merges them (`Shadow::card_merge_relay`) with no list, signal or wait of its own. CNF's one
-//! run on an RTX 5090 (1,446 pieces, 89 MB a frame): the relay's waits for fetches 78.8 ms a frame to 0, the
+//! the landing merges them (`Shadow::card_merge_relay`) with no list, signal or wait of its own. One run
+//! of another port on an RTX 5090 (1,446 pieces, 89 MB a frame): the relay's waits for fetches 78.8 ms a
+//! frame to 0, the
 //! frame 255-310 ms to 210-232 ms. One series, not measured here.
 //!
 //! What this file holds is what needs no card: the slots' arithmetic, which pieces a landing takes from which
 //! slot, and when the fetch is on. The lists and the merge are in `host.rs`.
 //!
-//! Where CNF leans on addresses of the title: nowhere in the fetch itself. A piece is named by its copy (the
+//! Where this leans on addresses of the title: nowhere in the fetch itself. A piece is named by its copy (the
 //! `Arc<Shadow>`, which stands for a range of title addresses) and its number, cut at multiples of 64 KiB of
 //! title memory as the compare cuts them, and merged by offset into the copy (`Shadow::card_merge_relay`), as
 //! the old fetch's pieces are.

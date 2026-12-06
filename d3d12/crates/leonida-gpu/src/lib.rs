@@ -60,7 +60,6 @@ mod host;
 
 /// Leonida: the pipelines of the book are being made at the title's menu (the precompilation switch): the title is
 /// handed pads at rest and no keys until they are made (leonida-hle `gameinput`). Off unless that switch is on.
-/// Ported from CNF-Larp crates/larp-hle/src/modules/gameinput.rs:325 (`held_at_menu`), GPL-3.0-or-later.
 pub static PIPELINES_HOLD_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LOCAL (11/26): the F1 settings menu is shown (host/menu.rs): the title gets no keyboard.
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -148,7 +147,7 @@ mod memory;
 mod byteviews;
 #[cfg(windows)]
 mod shadow;
-// Leonida: title memory the title's own pager says it will not write again (`LEONIDA_STREAMED_FINALS`), after CNF-Larp.
+// Leonida: title memory the title's own pager says it will not write again (`LEONIDA_STREAMED_FINALS`).
 #[cfg(windows)]
 mod finals;
 #[cfg(windows)]

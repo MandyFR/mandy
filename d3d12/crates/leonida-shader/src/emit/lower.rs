@@ -3889,8 +3889,8 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
         // ray queries (no longer loops) nor blocks inside them (a callback's
         // own loops get their counters in `emit_ray_query`).
-        // With `LEONIDA_COUNTED_LOOPS=1` a loop that counts to a literal (`super::counted`, ported from
-        // CNF-Larp, GPL-3.0-or-later) keeps its counter but gets the limit its passes ask for
+        // With `LEONIDA_COUNTED_LOOPS=1` a loop that counts to a literal (`super::counted`)
+        // keeps its counter but gets the limit its passes ask for
         // ([`Self::loop_cap_for`]), not the stage's alone.
         let mut counted = None;
         for &b in &order {
@@ -15947,7 +15947,7 @@ impl<'a> Lower<'a> {
     /// The limit of loop `h`: the stage's ([`Self::loop_cap`]), or for a loop that counts to a literal
     /// (`LEONIDA_COUNTED_LOOPS=1`) the passes it makes where they are more, but never past 8 times
     /// the stage's (pixel 1,024, vertex and mesh 2,048, compute 32,768): the three pixel programs of
-    /// 1,024 samples a pixel CNF found fit, and two such loops nested stay bounded. A limit named by
+    /// 1,024 samples a pixel found elsewhere fit, and two such loops nested stay bounded. A limit named by
     /// `LEONIDA_SHADER_LOOP_LIMIT` is kept.
     fn loop_cap_for(&self, h: usize) -> u32 {
         let base = self.loop_cap();

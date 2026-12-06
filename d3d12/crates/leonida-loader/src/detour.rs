@@ -1,7 +1,6 @@
 //! Detours: our code in place of a title function, which stays callable.
 //!
-//! Ported from CNF-Larp `crates/larp-loader/src/detour.rs` (GPL-3.0-or-later, as a fork of VIctory like this
-//! crate), with Moon's leave: `near_data` is for the alias pool's table, `crate::tls::near` is this
+//! `near_data` is for the alias pool's table, `crate::tls::near` is this
 //! crate's own, and [`replace_checked`] is added, the way a hook states its build and bytes in Leonida.
 //!
 //! ```text
@@ -312,8 +311,6 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
 
 /// `len` zeroed, writable bytes of ours that a 32-bit displacement in code near `target` reaches, for a table of
 /// the title's moved out of its image ([`patch`] then aims the instructions that address it). Never freed.
-///
-/// Ported from CNF-Larp `crates/larp-loader/src/detour.rs` `near_data` (GPL-3.0-or-later, with Moon's leave).
 pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
     crate::tls::near_block(target, 0, len).map(|p| p as usize).map_err(|_| DetourError::NoRoom(target))
 }

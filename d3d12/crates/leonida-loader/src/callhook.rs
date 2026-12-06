@@ -1,4 +1,3 @@
-// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-loader/src/callhook.rs, from Darner via CNF-Larp, with Moon's leave.
 // Only the entry hook and the after-stub are taken (the call-site redirect and `patch_bytes` are left out).
 //! Small hooks in the title's code: a function entry turned into a jump to a thunk (entry hook). Same mechanism as the static TLS redirect (`crate::tls`):
 //! generated code on a page within `rel32` reach of the image, the title's

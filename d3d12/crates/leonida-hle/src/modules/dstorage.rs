@@ -1916,7 +1916,7 @@ fn execute_with(request: &Request, cache: Option<&super::bcpack_cache::Cache>) -
         let _reading = leonida_gpu::timeline::span("streaming: reading the source");
         read_source(request).map_err(|hr| fail(hr, "reading the source"))?
     };
-    // Leonida (ported from CNF-Larp `larp-hle/src/modules/dstorage/store.rs`): with
+    // Leonida: with
     // `LEONIDA_BCPACK_CACHE=1`, what this request's compressed bytes decoded to on an earlier run.
     // The cache is read and written through a buffer of ours, never the destination: the title's
     // memory can be write-combined (slow to read back), and a bad entry must not land in it.

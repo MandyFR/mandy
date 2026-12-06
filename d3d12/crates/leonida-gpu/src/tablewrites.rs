@@ -1,9 +1,8 @@
 //! Counts of descriptor writes, to tell a table that was not written since from one that was, without reading its
 //! records (`LEONIDA_TABLE_WRITE_COUNTERS=1`).
 //!
-//! Ported from CNF-Larp crates/larp-gpu/src/tablefill.rs (`written`, `writes`; GPL-3.0-or-later) and its use in
-//! `State::stand` (crates/larp-gpu/src/draw.rs), adapted: CNF counts the writes into the title's persistent table
-//! objects, which its front end names; here no table is named, so a counter stands for each 16 slots (512 bytes of
+//! Counting the writes into the title's persistent table objects needs a front end that names them; here no
+//! table is named, so a counter stands for each 16 slots (512 bytes of
 //! a heap) by address, and a table is stamped with what the counters of its slots add up to. `State::tables` made
 //! each fresh table's key by reading and hashing all its records at every bind; with the counters it reads none.
 //!

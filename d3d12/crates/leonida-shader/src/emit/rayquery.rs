@@ -44,10 +44,9 @@ pub(super) mod ray_flag {
 }
 
 /// Whether the ray is one DXR defines (`LEONIDA_RAY_GUARDS=1`), in `block`: origin and direction
-/// finite, direction not all zero, `0 <= TMin <= TMax` (`TMax` +inf is allowed, as DXR and CNF do; NaN
-/// and -inf fail the compare). Ported from CNF-Larp
-/// (GPL-3.0-or-later), crates/larp-shader/src/emit/rayquery.rs (`ray_valid`: ordered inputs and
-/// `tmin <= tmax`); finiteness is tested on the bits, so no float mode can fold it away.
+/// finite, direction not all zero, `0 <= TMin <= TMax` (`TMax` +inf is allowed, as DXR does; NaN
+/// and -inf fail the compare; ordered inputs and `tmin <= tmax`); finiteness is tested on the bits,
+/// so no float mode can fold it away.
 pub(crate) fn ray_valid(
     s: &mut super::super::shader::Shader,
     block: usize,
@@ -6919,7 +6918,6 @@ impl<'a> Lower<'a> {
             None
         };
         // 3c. `LEONIDA_RAY_GUARDS=1`: a ray DXR does not define is not traced (the lane misses).
-        //     Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-shader/src/emit/rayquery.rs.
         let valid = super::super::ray_guards().then(|| self.ray_valid(entry_blk, tmin, tmax, origin, dir));
         let guard_cond = match (active_cond, valid) {
             (Some(a), Some(v)) => Some(self.s.m.bin(entry_blk, Bin::And, a, v)),

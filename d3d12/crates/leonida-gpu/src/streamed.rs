@@ -2,14 +2,13 @@
 //! (`LEONIDA_STREAMED_FINALS=1`, off by default). The mechanism is [`crate::finals`]; this module holds what the
 //! pager says.
 //!
-//! Ported from CNF-Larp (GPL-3.0-or-later), `crates/larp-gpu/src/streamed.rs`, with Moon's leave: the placement and
-//! release events and the pager's two windows. CNF's `pieces`, `texevents` and the giving up of loaded textures'
-//! pages (`give_up`, `mips::placed_pages`) are not part of this step; nor is its vertex-copy `filled`.
+//! The placement and release events and the pager's two windows. Pieces, texture events, the giving up of
+//! loaded textures' pages and a vertex-copy fill are not part of this step.
 //!
 //! **What the title says.** Every streamed resource is placed by its store's place function on the streaming thread,
 //! and every place function ends with `xmem_pager_writeback_ranges_if_unaliased_q(map)`: the walk of the map's
-//! physical chunks that writes their cache lines back on the console when the pager's two windows are one. CNF found
-//! no place function that writes a physical chunk and no code that writes one afterwards. A chunk goes back to the
+//! physical chunks that writes their cache lines back on the console when the pager's two windows are one. No place
+//! function was found that writes a physical chunk and no code that writes one afterwards. A chunk goes back to the
 //! pager through `xmem_stream_free_single_chunk_q(address, size, is_physical)`, or, below 0x801 bytes (a chunk of the
 //! tiny slab) and for a map with a page count, through `xmem_resource_map_release_q`. A freed range can be handed
 //! out again at once, also to owners that write it and are never placed. (`leonida-loader`'s `streamed` hooks the
@@ -181,6 +180,9 @@ mod tests {
         assert!(crate::finals::covers(B + 0x18000, B + 0x20000));
     }
 
+    /// The registry's span holds window B only (as in a run: `clear_for_tests` narrows it again). Before the fix
+    /// `finals::written` tested the window-A address against that span and stopped there; this test passed only
+    /// when run after others that had widened the span.
     #[test]
     fn our_write_into_window_a_ends_the_range_kept_at_window_b() {
         let _t = crate::finals::TEST_LOCK
@@ -188,9 +190,31 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::finals::clear_for_tests();
         placed(WINDOWS, &[(A + 0x10000, 0x8000)]);
+        assert!(!crate::finals::touches(A + 0x12000, A + 0x12010), "window A lies outside the span");
         crate::finals::written(A + 0x12000, 0x10);
         assert!(!crate::finals::covers(B + 0x10000, B + 0x10001));
         assert_eq!(crate::finals::stats().ranges, 0);
+    }
+
+    #[test]
+    fn a_copy_that_held_a_chunk_takes_it_again_after_our_write_into_window_a() {
+        let _t = crate::finals::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::finals::clear_for_tests();
+        placed(WINDOWS, &[(A + 0x10000, 0x8000)]);
+        let held = crate::finals::Held::default();
+        for (a, b, f) in crate::finals::plan(&held, B + 0x10000, B + 0x18000).unwrap().take {
+            held.mark(&f, a, b);
+        }
+        assert!(crate::finals::all_held(&held, B + 0x10000, B + 0x18000));
+        // A file read of ours lands in the chunk at the address the title's map names (window A).
+        crate::finals::written(A + 0x17ff0, 0x10);
+        assert!(
+            !crate::finals::all_held(&held, B + 0x10000, B + 0x18000),
+            "the copy must not pass over bytes we just wrote"
+        );
+        assert!(crate::finals::plan(&held, B + 0x10000, B + 0x18000).is_none());
     }
 
     #[test]

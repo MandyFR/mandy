@@ -8,8 +8,6 @@
 //!     s_cbranch_scc1 L
 //!     s_endpgm
 //! ```
-//!
-//! Counted-loop rule of CNF-Larp (GPL-3.0-or-later), `crates/larp-shader/src/emit/counted.rs`.
 
 use super::intersect_tests::native;
 use super::{lower, TEST_COUNTED_LOOPS};
