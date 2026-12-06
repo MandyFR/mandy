@@ -427,15 +427,24 @@ int main() {
           "XLaunchUri is not available offline");
     check(at<AcquireDeferral>(launcher, 4)(launcher, nullptr) == E_POINTER,
           "XDisplayAcquireTimeoutDeferral rejects null out pointer");
-    check(at<AcquireDeferral>(launcher, 4)(launcher, &deferral) == S_OK && deferral != nullptr,
-          "XDisplayAcquireTimeoutDeferral acquires a display power request handle");
-    void* second = nullptr;
-    check(at<AcquireDeferral>(launcher, 4)(launcher, &second) == S_OK && second && second != deferral,
-          "concurrent display deferrals have distinct handles");
-    at<CloseDeferral>(launcher, 5)(launcher, second);
-    at<CloseDeferral>(launcher, 5)(launcher, deferral);
-    at<CloseDeferral>(launcher, 5)(launcher, nullptr);
-    check(true, "XDisplayCloseTimeoutDeferralHandle closes handle and ignores null");
+    const HRESULT acquired = at<AcquireDeferral>(launcher, 4)(launcher, &deferral);
+    // A service window station has no display to keep awake, and there PowerSetRequest(PowerRequestDisplayRequired)
+    // answers ERROR_NOT_SUPPORTED (measured on a session whose station is Service-0x0-...), which the shim passes on.
+    // Those two checks are then left out and the file skips (77) at the end: the rest of it needs no display.
+    const bool no_display_requests = acquired == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if (no_display_requests) {
+        check(true, "display power requests are not supported here: the deferral checks are left out");
+    } else {
+        check(acquired == S_OK && deferral != nullptr,
+              "XDisplayAcquireTimeoutDeferral acquires a display power request handle");
+        void* second = nullptr;
+        check(at<AcquireDeferral>(launcher, 4)(launcher, &second) == S_OK && second && second != deferral,
+              "concurrent display deferrals have distinct handles");
+        at<CloseDeferral>(launcher, 5)(launcher, second);
+        at<CloseDeferral>(launcher, 5)(launcher, deferral);
+        at<CloseDeferral>(launcher, 5)(launcher, nullptr);
+        check(true, "XDisplayCloseTimeoutDeferralHandle closes handle and ignores null");
+    }
     GUID other = kLauncherClass;
     other.Data1 ^= 1;
     void* none = reinterpret_cast<void*>(1);
@@ -443,5 +452,9 @@ int main() {
           "XLauncherImpl refuses an interface id it doesn't implement");
 
     std::printf("xgameruntime_offline_test: %d checks, %d failures\n", g_checks, g_failures);
+    if (no_display_requests && g_failures == 0) {
+        std::printf("xgameruntime_offline_test: skipped: this session cannot hold a display power request\n");
+        return 77;
+    }
     return g_failures == 0 ? 0 : 1;
 }
