@@ -108,7 +108,19 @@ without the switch nothing is placed). Where ours differs from the model followe
   submission. A list recorded inside an open lock reads the bytes of the last close.
 - Buffers the GPU owns (a GPU-write bind), the readback objects, the final ranges of the heap (`finals` class), the
   alias pool's ownership and the committed-heap table are not ported: such buffers stay mirrored as before and keep
-  their page watching. `regions` keeps only the two classes the objects lie in.
+  their page watching. `regions` keeps the two classes the objects lie in and, copied, the table of ranges the GPU owns
+  (`take`, `untake`, `owned`, `touches_owned`, `touches_taken`, `in_taken`, `taken_meeting`, `taken_now`, with the
+  taken class only: the pool's class is the alias pool's ownership above). Nothing calls `take` yet (its caller is the
+  taken rings' creation detours, below), so no copy is owned and the behaviour is unchanged.
+- `Shadow` has the flags `owned` and `taken` and `Shadow::owned_copy` (a card buffer of the range's size on 64 KiB, no
+  CPU side), made by `lookup` for a range `regions::owned` says is the GPU's; `update`, `nothing_new`, `writing`,
+  `copy_back_with`, `copy_back_done`, `placed_copy` and the shader-write declaration treat it as they treat a copy in
+  place (nothing copied either way). Differences: `Host::owned_title_buffer` (and its alias-pool placement,
+  `poolheap`, which is the alias pool's block) is `Host::uav_buffer` here; `Shadow::refresh` goes through the ordinary
+  deferred step, which then copies nothing, where the model's `owned_use` only holds the copy (`HostList::hold_copy` and
+  `Shadow::only_held` do not exist here, and the model's pieces/`uploaded`/`fed` branches of `owned_use` are the
+  textures block's and the buffer objects' own copies); the model's `readback` field of a taken copy (`copyback`) is
+  not here.
 - What the buffers the GPU owns need, measured against the model (`taken` buffers: the ring members made inside four
   detoured creations whose members shaders write, whose write lock's close sends the whole member up and whose shader
   writes stay on the card; readback objects; the ranges the card alone writes): not ported, and not imposed by our

@@ -408,6 +408,11 @@ pub(crate) struct Shadow {
     /// What the copy holds of the title's final ranges (`crate::finals`, `LEONIDA_STREAMED_FINALS`): the parts it
     /// took at their range's generation, which a refresh then passes over. Empty with the switch off.
     finals_held: crate::finals::Held,
+    /// Memory the GPU owns (`crate::regions::owned`): `buffer` is in the card's memory and the only holder of the
+    /// bytes. Nothing is copied to it, put back from it or compared: a list needs of it only that it is held.
+    owned: bool,
+    /// Of an owned copy: its buffer is a taken buffer of the write-combined heap (`crate::regions::in_taken`).
+    taken: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4685,6 +4690,23 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Copies of memory the GPU owns alive now ([`Shadow::owned`]), and their buffers' bytes in the card's memory.
+static OWNED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Of them, copies of taken buffers of the write-combined heap, and their buffers' bytes.
+static TAKEN_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Copies of memory the GPU owns alive now: how many, and their buffers' bytes in the card's memory.
+#[allow(dead_code)] // told by the frame line of the taken buffers, a later step
+pub(crate) fn owned_copies() -> [u64; 2] {
+    std::array::from_fn(|i| OWNED_LIVE[i].load(Ordering::Relaxed))
+}
+
+/// Of them, copies of taken buffers of the write-combined heap ([`Shadow::taken`]): how many, and their buffers' bytes.
+#[allow(dead_code)] // told by the frame line of the taken buffers, a later step
+pub(crate) fn taken_copies() -> [u64; 2] {
+    std::array::from_fn(|i| TAKEN_LIVE[i].load(Ordering::Relaxed))
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -4694,6 +4716,14 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.owned {
+            OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            if self.taken {
+                TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            }
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -5491,6 +5521,43 @@ impl Shadow {
         shadow
     }
 
+    /// The host copy of `[start, start + len)`, memory the GPU owns (`crate::regions::owned`): a buffer in the card's
+    /// memory of the copy's size on 64 KiB, made zeroed, that no CPU maps. Shaped as a copy so that everything that
+    /// binds, views or keeps one works on it unchanged; what copies does nothing ([`Shadow::refresh`],
+    /// [`Shadow::writing`], [`Shadow::update`]).
+    fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+        let size = len.next_multiple_of(1 << 16);
+        let buffer = host()?.uav_buffer(size)?;
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = window;
+        shadow.owned = true;
+        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        if shadow.taken {
+            TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        }
+        tracing::trace!(
+            start = format_args!("{start:#x}"),
+            len,
+            window,
+            "host copy: of memory the GPU owns, made in the card's memory"
+        );
+        Some(shadow)
+    }
+
+    /// Whether the memory is the GPU's (`crate::regions::owned`): the copy is the only holder of its bytes, in the
+    /// card's memory.
+    #[allow(dead_code)] // asked by the readers of title memory of the taken buffers, a later step
+    pub(crate) fn owned(&self) -> bool {
+        self.owned
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
@@ -5542,6 +5609,8 @@ impl Shadow {
             mapped: false,
             place: None,
             finals_held: Default::default(),
+            owned: false,
+            taken: false,
         }
     }
 
@@ -5583,7 +5652,8 @@ impl Shadow {
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        // Memory the GPU owns: what shaders write stays in the card's buffer, the only holder.
+        if self.place.is_some() || self.owned {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5696,7 +5766,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return;
         }
         let range = (address, address + len);
@@ -5816,7 +5886,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -6021,7 +6091,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -6379,7 +6449,7 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6448,7 +6518,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6992,7 +7062,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.place.is_some() || self.owned {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -7990,6 +8060,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `LEONIDA_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
+        // Memory the GPU owns (a taken buffer): its copy is a buffer of the card's own, nothing is copied to it.
+        if crate::regions::owned(key.0 as usize, len as usize)
+            && let Some(owned) = Shadow::owned_copy(key.0, len, false)
+        {
+            entry.shadow = Some(Arc::new(owned));
+            return entry.shadow.clone();
+        }
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
