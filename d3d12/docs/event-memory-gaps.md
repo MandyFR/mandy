@@ -10,9 +10,23 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 
 - The shadow copy of the heap that port keeps is replaced by our own default-heap card buffer (made at the first
   placement from the reservation `event_heap_reserved` notes).
-- The copy queue that port drains on its own queue is replaced by a copy list put at the head of our submission
-  (`heapfeed::send`, called from `Host` before the other lists), so copies are ordered before the draws that read
-  them without a second queue.
+- The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
+  the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
+  wait at a value already signalled, put once before the lists of the submission that follows the copies
+  (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
+  it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
+  their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
+  (a barrier between runs in one list). Where ours differs: only the heap's copies go there (the buffer objects'
+  copies, `objfeed`, are still one list at the head of the submission); the aliasing barrier the lists' queue took
+  after the copies (the title's buffers placed over the heap are used where the copies went in through the heap's
+  one buffer) is one list made once, sent first among a submission's lists when copies went; our runs take a quick
+  path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
+  is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
+  for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
+  finished, as in the port. `LEONIDA_EVENT_COPY_QUEUE=0` sends the copies as before, in a list at the head. The
+  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
+  sent, megabytes, lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
+  time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
@@ -44,9 +58,23 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 
 - The shadow copy of the heap that port keeps is replaced by our own default-heap card buffer (made at the first
   placement from the reservation `title_heap_reserved` notes).
-- The copy queue that port drains on its own queue is replaced by a copy list put at the head of our submission
-  (`heapfeed::send`, called from `Host` before the other lists), so copies are ordered before the draws that read
-  them without a second queue.
+- The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
+  the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
+  wait at a value already signalled, put once before the lists of the submission that follows the copies
+  (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
+  it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
+  their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
+  (a barrier between runs in one list). Where ours differs: only the heap's copies go there (the buffer objects'
+  copies, `objfeed`, are still one list at the head of the submission); the aliasing barrier the lists' queue took
+  after the copies (the title's buffers placed over the heap are used where the copies went in through the heap's
+  one buffer) is one list made once, sent first among a submission's lists when copies went; our runs take a quick
+  path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
+  is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
+  for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
+  finished, as in the port. `LEONIDA_EVENT_COPY_QUEUE=0` sends the copies as before, in a list at the head. The
+  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
+  sent, megabytes, lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
+  time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover

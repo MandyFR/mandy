@@ -10,8 +10,8 @@
 //! the bytes are taken from title memory into upload memory at once, on the
 //! caller's thread, and a copy of them into the card buffer is queued.
 //! Ahead of every host submission the copies queued so far go to the copy
-//! queue (`crate::host`, `Host::copy_send`), and the submission's queue
-//! waits for them (`Host::behind_copies`). Nothing comes back from the card
+//! queue (`crate::copy_queue`), and the submission's queue waits for them
+//! (`crate::copy_queue::behind`). Nothing comes back from the card
 //! and nothing is compared: the card's own writes live in the card buffer
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
@@ -1525,9 +1525,12 @@ unsafe impl Send for Recorder {}
 
 static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
 
-/// Ahead of host submission `number`'s lists: every copy queued so far, in the order queued, recorded in one list
-/// that goes first among the submission's lists (the staging pieces taken by `number`). `None` when nothing is
-/// queued (always, with the switch off).
+/// Ahead of host submission `number`'s lists: every copy queued so far, in the order queued, goes to the copy
+/// queue (`crate::copy_queue`, the staging pieces taken by `number`); the submission's queue goes behind them
+/// where its lists are sent (`crate::copy_queue::behind`). What comes back is the one aliasing barrier the lists'
+/// queue takes first among the submission's lists after copies went. With `LEONIDA_EVENT_COPY_QUEUE=0`, or where
+/// there is no copy queue, the copies are recorded in one list that goes first among the submission's lists
+/// instead. `None` when nothing is queued (always, with the switch off).
 pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandList> {
     if !queued() {
         return None;
@@ -1548,15 +1551,24 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandLi
     if crate::event_memory::checking() {
         lie(&queued);
     }
-    let list = record(device, &buffer, &queued, number);
-    // A buffer of its own is kept until this submission has finished; an arena's piece by its arena.
+    let list: windows::core::Result<Option<ID3D12CommandList>> = if crate::copy_queue::available(device) {
+        let copies: Vec<crate::copy_queue::Copy<'_>> = queued
+            .iter()
+            .map(|q| crate::copy_queue::Copy { from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
+            .collect();
+        Ok(crate::copy_queue::send(device, number, &buffer, &copies).then(|| crate::copy_queue::after_list(device)).flatten())
+    } else {
+        record(device, &buffer, &queued, number).map(Some)
+    };
+    // A buffer of its own is kept until this submission has finished (its queue goes behind the copies); an
+    // arena's piece by its arena.
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
     }
     match list {
-        Ok(list) => Some(list),
+        Ok(list) => list,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("the fed graphics heap: no list for its copies ({e}); they did not go up (said once)"));

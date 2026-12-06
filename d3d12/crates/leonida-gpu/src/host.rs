@@ -5588,6 +5588,8 @@ struct Handoff {
     compare: Option<PendingCompare>,
     fence: u64,
     gated: u64,
+    /// The copy queue's fence value the lists go behind (`crate::copy_queue::behind`).
+    copies: u64,
     heaps_on: bool,
     heaps: crate::descriptor::SyncedHeaps,
 }
@@ -7326,6 +7328,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::heap_twin::log(frames);
     crate::heapfeed::line(frames);
+    crate::copy_queue::line(frames);
     crate::event_bufobj::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);
@@ -9559,10 +9562,12 @@ impl Host {
 
     /// The separate ExecuteCommandLists for the compare is required for buffer-state decay.
     fn dispatch_late_lists(&self, lists: &[Option<ID3D12CommandList>], firsts: &[usize], parts: &[usize],
-        compare_at: Option<usize>, gated: u64, fence: u64) {
+        compare_at: Option<usize>, (gated, copies): (u64, u64), fence: u64) {
         let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
         let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
         self.wait_at_gate(gated);
+        // Behind the copies the copy queue was sent for the fed graphics heap, whichever thread queued them.
+        crate::copy_queue::behind(&self.queue, copies);
         // SAFETY: closed lists; the fence is ours.
         let signalled = unsafe {
             let mut from = 0;
@@ -9621,7 +9626,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let at = crate::timeline::ticks();
-        self.dispatch_late_lists(&h.lists, &h.firsts, &h.parts, h.compare_at, h.gated, h.fence);
+        self.dispatch_late_lists(&h.lists, &h.firsts, &h.parts, h.compare_at, (h.gated, h.copies), h.fence);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(at, h.fence, stamp);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -10439,6 +10444,9 @@ impl Host {
             lists.insert(0, Some(fed));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
+        // The copy queue's fence signalled behind the copies sent so far, which the lists go behind where
+        // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
+        let copies = crate::copy_queue::signal();
         // And the buffer objects' copies (`crate::objfeed`), ahead of everything.
         if let Some(sent) = crate::objfeed::send(&self.device, this_submission) {
             lists.insert(0, Some(sent));
@@ -10461,7 +10469,7 @@ impl Host {
             let writes = runs.iter().flat_map(|list| list.deferred().writes.clone()).collect();
             let compare = card.as_mut().and_then(|c| c.pending.take());
             let handoff = Handoff {
-                lists, firsts, parts, compare_at, compare, gated, heaps_on, heaps: heaps_synced, fence: *submitted,
+                lists, firsts, parts, compare_at, compare, gated, copies, heaps_on, heaps: heaps_synced, fence: *submitted,
             };
             let sent = Sent { number: this_submission, card, back, own, texture_back_ranges, writes,
                 handoff: Some(Box::new(handoff)) };
@@ -10515,7 +10523,7 @@ impl Host {
             } else {
                 compare_at
             };
-            self.dispatch_late_lists(&lists, &firsts, &parts, compare_at, gated, *submitted);
+            self.dispatch_late_lists(&lists, &firsts, &parts, compare_at, (gated, copies), *submitted);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             stage.next("submit: noting what is in the air");
@@ -10564,6 +10572,8 @@ impl Host {
         let groups = [lists];
         submitting(2, runs.len());
         self.wait_at_gate(gated);
+        // Behind the copies of the fed graphics heap, as in `dispatch_late_lists`.
+        crate::copy_queue::behind(&self.queue, copies);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
