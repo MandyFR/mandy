@@ -772,6 +772,8 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
 }
 
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
+    // (A wait for the call is a wait, not work of ours: the timeline has it.)
+    let _ours = (!wait).then(|| leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXasync));
     if block.is_null() {
         return E_INVALIDARG;
     }
@@ -783,6 +785,7 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
 }
 
 pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXasync);
     if block.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -816,6 +819,7 @@ pub fn XAsyncGetResult(
     buffer: *mut c_void,
     used: *mut usize,
 ) -> HRESULT {
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXasync);
     if block.is_null() {
         return E_INVALIDARG;
     }

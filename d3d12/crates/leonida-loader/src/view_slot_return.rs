@@ -43,6 +43,7 @@ pub fn set_sink(sink: fn(u64)) {
 extern "system" fn freed(slot: u64) -> u64 {
     let sink = SINK.load(Ordering::Acquire);
     if sink != 0 {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
         // SAFETY: stored by `set_sink` from a `fn(u64)`.
         let sink: fn(u64) = unsafe { std::mem::transmute(sink) };
         sink(slot);

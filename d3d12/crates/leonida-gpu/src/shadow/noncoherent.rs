@@ -459,6 +459,8 @@ fn install() {
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_guard(info: *mut EXCEPTION_POINTERS) -> i32 {
+        use leonida_core::title_stats::{Cat, enter};
+        let mut entry = enter(Cat::Declined);
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         if r.ExceptionCode != STATUS_GUARD_PAGE_VIOLATION as NTSTATUS
@@ -492,6 +494,7 @@ fn install() {
                 GUARD[OURS].fetch_add(1, Relaxed);
             }
         }
+        entry.set(if ours { Cat::OurCopy } else { Cat::PageGuard });
         EXCEPTION_CONTINUE_EXECUTION
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
