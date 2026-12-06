@@ -1554,9 +1554,9 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandLi
     let list: windows::core::Result<Option<ID3D12CommandList>> = if crate::copy_queue::available(device) {
         let copies: Vec<crate::copy_queue::Copy<'_>> = queued
             .iter()
-            .map(|q| crate::copy_queue::Copy { from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
+            .map(|q| crate::copy_queue::Copy { to: &buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
             .collect();
-        Ok(crate::copy_queue::send(device, number, &buffer, &copies).then(|| crate::copy_queue::after_list(device)).flatten())
+        Ok(crate::copy_queue::send(device, number, &copies).then(|| crate::copy_queue::after_list(device)).flatten())
     } else {
         record(device, &buffer, &queued, number).map(Some)
     };

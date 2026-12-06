@@ -16,8 +16,7 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
   it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
   their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
-  (a barrier between runs in one list). Where ours differs: only the heap's copies go there (the buffer objects'
-  copies, `objfeed`, are still one list at the head of the submission); the aliasing barrier the lists' queue took
+  (a barrier between runs in one list). The buffer objects' copies (`objfeed`) go there too. Where ours differs: the aliasing barrier the lists' queue took
   after the copies (the title's buffers placed over the heap are used where the copies went in through the heap's
   one buffer) is one list made once, sent first among a submission's lists when copies went; our runs take a quick
   path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
@@ -64,8 +63,7 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
   it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
   their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
-  (a barrier between runs in one list). Where ours differs: only the heap's copies go there (the buffer objects'
-  copies, `objfeed`, are still one list at the head of the submission); the aliasing barrier the lists' queue took
+  (a barrier between runs in one list). The buffer objects' copies (`objfeed`) go there too. Where ours differs: the aliasing barrier the lists' queue took
   after the copies (the title's buffers placed over the heap are used where the copies went in through the heap's
   one buffer) is one list made once, sent first among a submission's lists when copies went; our runs take a quick
   path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
@@ -101,7 +99,7 @@ the class stays empty with the switch on and nothing changes). Where ours differ
 - The model's copy for an object is a host copy made inside its `shadow`, whose upload memory and per-object lookup
   go through that module. Ours is `objfeed`: a card buffer of the object's own over a default heap, made at the
   first placement (`port::place_for`), whole bytes queued at the first use and at each close of a write lock, and
-  recorded in one list that goes first among a submission's lists, ahead of the fed heap's list. `shadow` got three
+  sent to the copy queue with the fed heap's copies (`copy_queue`; `LEONIDA_EVENT_COPY_QUEUE=0`: recorded in one list that goes first among a submission's lists). `shadow` got three
   small calls only: `meets_registered`, the class's leave at `gpu_writes`, and the copies' destination in
   `list::buffer_copy`.
 - The object is made at the return of the title's creation only. The model also registers it inside the creation

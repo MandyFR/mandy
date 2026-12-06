@@ -33,8 +33,9 @@ pub(crate) fn wanted() -> bool {
     crate::toggled!("LEONIDA_EVENT_COPY_QUEUE")
 }
 
-/// A copy: `len` bytes from `offset` of upload buffer `from` to `at` of the destination buffer.
+/// A copy: `len` bytes from `offset` of upload buffer `from` to `at` of buffer `to`.
 pub(crate) struct Copy<'a> {
+    pub(crate) to: &'a ID3D12Resource,
     pub(crate) from: &'a ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) at: u64,
@@ -176,33 +177,37 @@ impl Spans {
 /// offsets of the one destination. A copy all of whose bytes later copies write is left out (those hold later
 /// bytes); a copy that writes a byte an earlier copy of the run writes begins the next run, which the queue runs
 /// after it. Copies of no length are left out.
-fn runs(copies: &[(u64, u64)]) -> Vec<Vec<usize>> {
+fn runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     let n = copies.len();
     // The common case first: no two copies touch, one run of them all.
-    let mut order: Vec<usize> = (0..n).filter(|&i| copies[i].1 != 0).collect();
-    order.sort_unstable_by_key(|&i| copies[i].0);
-    if order.windows(2).all(|w| copies[w[0]].0 + copies[w[0]].1 <= copies[w[1]].0) {
+    let mut order: Vec<usize> = (0..n).filter(|&i| copies[i].2 != 0).collect();
+    order.sort_unstable_by_key(|&i| (copies[i].0, copies[i].1));
+    if order.windows(2).all(|w| {
+        let (a, b) = (copies[w[0]], copies[w[1]]);
+        a.0 != b.0 || a.1 + a.2 <= b.1
+    }) {
         let mut all: Vec<usize> = order;
         all.sort_unstable();
         return if all.is_empty() { Vec::new() } else { vec![all] };
     }
     let mut scratch = Vec::new();
-    let mut later = Spans::default();
+    let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
     let mut kept = vec![false; n];
-    for (i, &(at, len)) in copies.iter().enumerate().rev() {
+    for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
+        let later = later.entry(to).or_default();
         if len != 0 && !later.covers(at, at + len) {
             kept[i] = true;
             later.add(at, at + len, &mut scratch);
         }
     }
     let mut runs: Vec<Vec<usize>> = Vec::new();
-    let mut run = Spans::default();
-    for (i, &(at, len)) in copies.iter().enumerate().filter(|&(i, _)| kept[i]) {
-        if runs.is_empty() || run.meets(at, at + len) {
+    let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
+    for (i, &(to, at, len)) in copies.iter().enumerate().filter(|&(i, _)| kept[i]) {
+        if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
             runs.push(Vec::new());
-            run.0.clear();
+            run.clear();
         }
-        run.add(at, at + len, &mut scratch);
+        run.entry(to).or_default().add(at, at + len, &mut scratch);
         if let Some(last) = runs.last_mut() {
             last.push(i);
         }
@@ -214,7 +219,7 @@ fn runs(copies: &[(u64, u64)]) -> Vec<Vec<usize>> {
 /// and whose bytes follow each other in it and in the destination are one. `(first copy, length)` of each.
 fn joined(copies: &[Copy<'_>], run: &mut [usize]) -> Vec<(usize, u64)> {
     if run.len() > 2 {
-        run.sort_unstable_by_key(|&i| (copies[i].from.as_raw() as usize, copies[i].at));
+        run.sort_unstable_by_key(|&i| (copies[i].to.as_raw() as usize, copies[i].from.as_raw() as usize, copies[i].at));
     }
     let mut out = Vec::with_capacity(run.len());
     let mut i = 0;
@@ -224,7 +229,7 @@ fn joined(copies: &[Copy<'_>], run: &mut [usize]) -> Vec<(usize, u64)> {
         let mut len = first.len;
         while i + 1 < run.len() {
             let next = &copies[run[i + 1]];
-            if next.from.as_raw() == first.from.as_raw() && first.at + len == next.at && first.offset + len == next.offset {
+            if next.to.as_raw() == first.to.as_raw() && next.from.as_raw() == first.from.as_raw() && first.at + len == next.at && first.offset + len == next.offset {
                 len += next.len;
                 i += 1;
             } else {
@@ -257,14 +262,14 @@ fn recorder(device: &ID3D12Device, recorders: &mut Vec<Recorder>, finished: u64)
     Ok(recorders.len() - 1)
 }
 
-/// Ahead of host submission `number`'s lists, under the submission lock: `copies` into `to`, on the copy queue,
+/// Ahead of host submission `number`'s lists, under the submission lock: `copies`, on the copy queue,
 /// in the order given. Not signalled: the fence is signalled behind everything sent since its last signal where
-/// the submission's lists are prepared ([`signal`]). The upload buffers and `to` are the caller's to keep until
+/// the submission's lists are prepared ([`signal`]). The upload buffers and the destinations are the caller's to keep until
 /// `number` has finished (its queue goes behind the copies). False if nothing went to the queue.
-pub(crate) fn send(device: &ID3D12Device, number: u64, to: &ID3D12Resource, copies: &[Copy<'_>]) -> bool {
+pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[Copy<'_>]) -> bool {
     let Some(q) = queue(device) else { return false };
     count(QUEUED, copies.len() as u64);
-    let mut all = runs(&copies.iter().map(|c| (c.at, c.len)).collect::<Vec<_>>());
+    let mut all = runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>());
     count(LEFT_OUT, (copies.len() - all.iter().map(Vec::len).sum::<usize>()) as u64);
     if all.is_empty() {
         return false;
@@ -307,7 +312,7 @@ pub(crate) fn send(device: &ID3D12Device, number: u64, to: &ID3D12Resource, copi
                 let c = &copies[first];
                 // SAFETY: both buffers live (the caller keeps them until `number` has finished); the
                 // destination is promoted to COPY_DEST by its first copy, and decays to common after.
-                unsafe { list.CopyBufferRegion(to, c.at, c.from, c.offset, len) };
+                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
                 copied += 1;
                 bytes += len;
             }
@@ -406,16 +411,18 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     count(NOT_REACHED, 1);
 }
 
+struct Kept(Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Sync for Kept {}
+// SAFETY: as above.
+unsafe impl Send for Kept {}
+static AFTER: OnceLock<Kept> = OnceLock::new();
+
 /// A list of the one barrier the lists' queue takes after the copies, made once and sent with each submission
 /// that carries copies: the buffers the title placed over the heap's memory are used where the copies went in
 /// through the heap's one buffer (an aliasing barrier of every resource to every other).
 pub(crate) fn after_list(device: &ID3D12Device) -> Option<ID3D12CommandList> {
-    struct Kept(Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>);
-    // SAFETY: D3D12 objects are free-threaded.
-    unsafe impl Sync for Kept {}
-    unsafe impl Send for Kept {}
-    static KEPT: OnceLock<Kept> = OnceLock::new();
-    let kept = KEPT.get_or_init(|| {
+    let kept = AFTER.get_or_init(|| {
         // SAFETY: plain creation of a list that is recorded once and closed.
         let made = unsafe {
             (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
@@ -441,6 +448,15 @@ pub(crate) fn after_list(device: &ID3D12Device) -> Option<ID3D12CommandList> {
         Kept(made.ok())
     });
     kept.0.as_ref().and_then(|(_, list)| list.cast().ok())
+}
+
+/// Whether `list` is the one [`after_list`] gives.
+pub(crate) fn is_after_list(list: &ID3D12CommandList) -> bool {
+    after_list_raw() == Some(list.as_raw() as usize)
+}
+
+fn after_list_raw() -> Option<usize> {
+    AFTER.get().and_then(|k| k.0.as_ref()).map(|(_, l)| l.as_raw() as usize)
 }
 
 /// The frame line of the copy queue: at most one a second, at the info level, when the heap's copies went to it
@@ -553,24 +569,25 @@ mod tests {
 
     /// The runs by the straightforward rule: later copies cover earlier ones, a copy that meets its run begins
     /// the next.
-    fn reference(copies: &[(u64, u64)]) -> Vec<Vec<usize>> {
-        let mut later = Spans::default();
+    fn reference(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+        let mut later: std::collections::HashMap<usize, Spans> = Default::default();
         let mut kept = vec![false; copies.len()];
         let mut scratch = Vec::new();
-        for (i, &(at, len)) in copies.iter().enumerate().rev() {
+        for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
+            let later = later.entry(to).or_default();
             if len != 0 && !later.covers(at, at + len) {
                 kept[i] = true;
                 later.add(at, at + len, &mut scratch);
             }
         }
         let mut runs: Vec<Vec<usize>> = Vec::new();
-        let mut run = Spans::default();
-        for (i, &(at, len)) in copies.iter().enumerate().filter(|&(i, _)| kept[i]) {
-            if runs.is_empty() || run.meets(at, at + len) {
+        let mut run: std::collections::HashMap<usize, Spans> = Default::default();
+        for (i, &(to, at, len)) in copies.iter().enumerate().filter(|&(i, _)| kept[i]) {
+            if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
                 runs.push(Vec::new());
-                run.0.clear();
+                run.clear();
             }
-            run.add(at, at + len, &mut scratch);
+            run.entry(to).or_default().add(at, at + len, &mut scratch);
             runs.last_mut().unwrap().push(i);
         }
         runs
@@ -578,18 +595,18 @@ mod tests {
 
     #[test]
     fn apart_copies_are_one_run_in_their_order() {
-        assert_eq!(runs(&[(100, 10), (0, 10), (50, 10)]), vec![vec![0, 1, 2]]);
-        assert_eq!(runs(&[(0, 10), (10, 10)]), vec![vec![0, 1]]);
+        assert_eq!(runs(&[(1, 100, 10), (1, 0, 10), (1, 50, 10)]), vec![vec![0, 1, 2]]);
+        assert_eq!(runs(&[(1, 0, 10), (1, 10, 10)]), vec![vec![0, 1]]);
         assert!(runs(&[]).is_empty());
-        assert!(runs(&[(5, 0)]).is_empty());
+        assert!(runs(&[(1, 5, 0)]).is_empty());
     }
 
     #[test]
     fn a_copy_that_later_ones_cover_is_left_out_and_one_that_meets_begins_a_run() {
-        assert_eq!(runs(&[(0, 20), (0, 10), (10, 10)]), vec![vec![1, 2]]);
-        assert_eq!(runs(&[(5, 10), (0, 10), (10, 10)]), vec![vec![1, 2]]);
-        assert_eq!(runs(&[(0, 10), (5, 10)]), vec![vec![0], vec![1]]);
-        assert_eq!(runs(&[(0, 10), (10, 10), (5, 10)]), vec![vec![0, 1], vec![2]]);
+        assert_eq!(runs(&[(1, 0, 20), (1, 0, 10), (1, 10, 10)]), vec![vec![1, 2]]);
+        assert_eq!(runs(&[(1, 5, 10), (1, 0, 10), (1, 10, 10)]), vec![vec![1, 2]]);
+        assert_eq!(runs(&[(1, 0, 10), (1, 5, 10)]), vec![vec![0], vec![1]]);
+        assert_eq!(runs(&[(1, 0, 10), (1, 10, 10), (1, 5, 10)]), vec![vec![0, 1], vec![2]]);
     }
 
     #[test]
@@ -604,8 +621,9 @@ mod tests {
         for _ in 0..3000 {
             let n = (next() % 40) as usize;
             let max_at = 1 + (next() % 64);
-            let case: Vec<(u64, u64)> =
-                (0..n).map(|_| (next() % max_at, if next() % 20 == 0 { 0 } else { 1 + next() % 16 })).collect();
+            let bufs = 1 + next() % 3;
+            let case: Vec<(usize, u64, u64)> =
+                (0..n).map(|_| ((next() % bufs) as usize, next() % max_at, if next() % 20 == 0 { 0 } else { 1 + next() % 16 })).collect();
             assert_eq!(runs(&case), reference(&case), "{case:?}");
         }
     }

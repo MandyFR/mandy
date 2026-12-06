@@ -280,7 +280,15 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandLi
     if queued.is_empty() {
         return None;
     }
-    let list = record(device, &queued, number);
+    let list: windows::core::Result<Option<ID3D12CommandList>> = if crate::copy_queue::available(device) {
+        let copies: Vec<crate::copy_queue::Copy<'_>> = queued
+            .iter()
+            .map(|q| crate::copy_queue::Copy { to: &q.dst, from: &q.buffer, offset: q.offset, at: 0, len: q.len })
+            .collect();
+        Ok(crate::copy_queue::send(device, number, &copies).then(|| crate::copy_queue::after_list(device)).flatten())
+    } else {
+        record(device, &queued, number).map(Some)
+    };
     // A buffer of its own is kept until this submission has finished; an arena's piece by its arena.
     for q in queued {
         if q.arena.is_none() {
@@ -288,7 +296,7 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandLi
         }
     }
     match list {
-        Ok(list) => Some(list),
+        Ok(list) => list,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("buffer objects: no list for their copies ({e}); they did not go up (said once)"));
