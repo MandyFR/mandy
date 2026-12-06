@@ -1003,7 +1003,11 @@ pub(crate) struct Barrier {
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    alias: &mut Vec<crate::host::AliasWork<windows::Win32::Graphics::Direct3D12::ID3D12Resource>>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
@@ -1016,7 +1020,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            let (texture, before) = list.transition_queued(b.first, wanted, Some(alias))?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
@@ -1165,13 +1169,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
             // SAFETY: the title passes `count` barriers.
             let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            // (The aliasing work of a shared copy's first use in the list is not in the batch: it is recorded
+            // after it, below, so that a title copy the batch changes the state of (a render target made a
+            // texture, whose decompression writes memory) is done before the copy that takes its memory
+            // starts; and before any use of that copy, which has no transition of its own at its first use.
+            // Nor before the copy's transition, which made undefined a target the title had just drawn.
+            // `crate::poolshare::take_into_use` decides, in the prelude.)
+            let mut alias = Vec::new();
             let mut host: Vec<Barrier> = barriers
                 .iter()
-                .flat_map(|b| {
-                    // (No aliasing barrier before a shared copy's transition: that made undefined a target the
-                    // title had just drawn. `crate::poolshare::take_into_use` decides, in the prelude.)
-                    host_barrier(list, b).into_iter().chain(plane_twin_barrier(b))
-                })
+                .flat_map(|b| host_barrier(list, b, &mut alias).into_iter().chain(plane_twin_barrier(b)))
                 .collect();
             // Buffers have host copies, not resources the barrier can name:
             // a barrier on one waits for every shader write before it (unless
@@ -1197,6 +1204,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 };
                 // SAFETY: an open list and live resources.
                 unsafe { list.list.ResourceBarrier(host) };
+            }
+            if !alias.is_empty() {
+                list.record_alias(&mut alias);
             }
         });
     }

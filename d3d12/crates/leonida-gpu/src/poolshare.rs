@@ -317,6 +317,23 @@ pub(crate) fn is_shared(resource: &ID3D12Resource) -> bool {
 
 /// The aliasing barrier a shared copy needs when it is taken into use after one it overlaps ([`Activations`]).
 pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
+    aliasing_between(None, texture)
+}
+
+/// The interface pointer of `resource` (`None`: null) as a barrier holds it, borrowed: the barrier never releases
+/// it. (Not `transmute_copy(&resource)` of the `Option<&T>`: that copies the address of the reference, which is no
+/// interface pointer; the interface is the pointer inside `*resource`.)
+fn borrowed<T>(resource: Option<&T>) -> std::mem::ManuallyDrop<Option<T>> {
+    // SAFETY: an interface type is one pointer, `Option` of it null when none: the copy of `*resource` is the
+    // pointer it holds, and `ManuallyDrop` never gives its reference back.
+    resource.map_or(std::mem::ManuallyDrop::new(None), |r| unsafe { std::mem::transmute_copy(r) })
+}
+
+/// An aliasing barrier from `before` (`None`: any resource) to `texture`.
+pub(crate) fn aliasing_between(
+    before: Option<&ID3D12Resource>,
+    texture: &ID3D12Resource,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
         D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
@@ -326,8 +343,8 @@ pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> windows::Win32::Grap
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                pResourceBefore: std::mem::ManuallyDrop::new(None),
-                // SAFETY: a borrowed pointer the barrier never releases.
+                pResourceBefore: borrowed(before),
+                // SAFETY: as above.
                 pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
             }),
         },
@@ -361,6 +378,20 @@ impl<K: std::hash::Hash + Eq + Copy> Activations<K> {
 
     fn place(&mut self, key: K, heap: usize, from: u64, size: u64) {
         self.spans.insert(key, Span { heap, from, to: from + size, used: 0 });
+    }
+
+    /// Which of `others` (indexes) overlap `key`'s memory: the copies a list used before `key`, and which it
+    /// needs an aliasing barrier from (and a discard after, if it is a target). Never `key` itself.
+    fn sharing_with(&self, key: &K, others: &[K]) -> Vec<usize> {
+        let Some(me) = self.spans.get(key) else { return Vec::new() };
+        others
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                *o != key && self.spans.get(o).is_some_and(|s| s.heap == me.heap && s.from < me.to && me.from < s.to)
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// One submission takes `keys` into use. For each, whether it was never used, or memory it shares was used by
@@ -413,6 +444,17 @@ pub(crate) fn released(resource: &ID3D12Resource) {
     if let Some(a) = ACTIVATIONS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         a.remove(&(resource.as_raw() as usize));
     }
+}
+
+/// Which of `others` (indexes) share memory with `texture`: see [`Activations::sharing_with`].
+pub(crate) fn sharing(texture: &ID3D12Resource, others: &[&ID3D12Resource]) -> Vec<usize> {
+    use windows::core::Interface;
+    let keys: Vec<usize> = others.iter().map(|t| t.as_raw() as usize).collect();
+    ACTIVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |a| a.sharing_with(&(texture.as_raw() as usize), &keys))
 }
 
 /// A submission takes `textures` (shared host copies) into use: which of them need an aliasing barrier and, for a
@@ -820,5 +862,60 @@ mod tests {
         assert_eq!(discard_state(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), Some(0x4));
         assert_eq!(discard_state(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), Some(0x10));
         assert_eq!(discard_state(D3D12_RESOURCE_FLAGS(0)), None);
+    }
+
+    /// What a list does at each use of a copy, as `HostList::transition` does: only its first use asks which
+    /// copies it used before overlap this one.
+    fn use_in_list(a: &Activations<u32>, used: &mut Vec<u32>, key: u32) -> Vec<u32> {
+        if used.contains(&key) {
+            return Vec::new();
+        }
+        let before: Vec<u32> = a.sharing_with(&key, used).into_iter().map(|i| used[i]).collect();
+        used.push(key);
+        before
+    }
+
+    #[test]
+    fn overlapping_copies_of_one_list_get_a_barrier_from_the_earlier() {
+        let mut a = Activations::<u32>::default();
+        a.place(1, 7, 0, 0x20000);
+        a.place(2, 7, 0x10000, 0x20000);
+        let mut used = Vec::new();
+        assert!(use_in_list(&a, &mut used, 1).is_empty(), "the first has nothing before it");
+        assert_eq!(use_in_list(&a, &mut used, 2), vec![1], "barrier from 1 to 2 (and a discard of 2)");
+    }
+
+    #[test]
+    fn a_copy_alone_or_used_again_gets_nothing() {
+        let mut a = Activations::<u32>::default();
+        a.place(1, 7, 0, 0x20000);
+        a.place(2, 7, 0x10000, 0x20000);
+        a.place(3, 7, 0x40000, 0x10000);
+        let mut used = Vec::new();
+        assert!(use_in_list(&a, &mut used, 1).is_empty());
+        assert!(use_in_list(&a, &mut used, 1).is_empty(), "A then A: nothing");
+        assert!(use_in_list(&a, &mut used, 3).is_empty(), "overlaps none of the list");
+        let mut other_heap = Activations::<u32>::default();
+        other_heap.place(1, 7, 0, 0x20000);
+        other_heap.place(2, 8, 0, 0x20000);
+        assert!(other_heap.sharing_with(&2, &[1]).is_empty(), "another heap shares nothing");
+    }
+
+    #[test]
+    fn a_borrowed_barrier_resource_is_the_interface_pointer_not_the_address_of_the_reference() {
+        // A stand-in for an interface: one non-null pointer, as `ID3D12Resource` is.
+        #[repr(transparent)]
+        struct Fake(std::ptr::NonNull<u8>);
+        let mut object = 0u8;
+        let fake = Fake(std::ptr::NonNull::from(&mut object));
+        let raw = |f: &Fake| f.0.as_ptr() as usize;
+        let held = borrowed(Some(&fake));
+        // SAFETY: the same one-pointer layout.
+        let held: usize = unsafe { std::mem::transmute_copy(&held) };
+        assert_eq!(held, raw(&fake));
+        assert_ne!(held, std::ptr::from_ref(&fake) as usize);
+        let none = borrowed::<Fake>(None);
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::mem::transmute_copy::<_, usize>(&none) }, 0);
     }
 }

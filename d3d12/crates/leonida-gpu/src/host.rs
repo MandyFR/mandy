@@ -10801,15 +10801,35 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        self.transition_queued(resource, wanted, None)
+    }
+
+    /// [`HostList::transition`], with the aliasing work of a shared copy's first use put in `queue` instead of
+    /// recorded at once: a title's batch of barriers is recorded as a whole after this returns, and that work
+    /// must come after the batch (the copy it follows may still change state in it), see
+    /// [`record_alias_work`].
+    pub(crate) fn transition_queued(
+        &self,
+        resource: crate::object::This,
+        wanted: u32,
+        queue: Option<&mut Vec<AliasWork<ID3D12Resource>>>,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        // The shared copies this list used before, for the first use of one (`alias_in_list`).
+        let earlier = if copy.shared && crate::poolshare::enabled() && !states.contains_key(&key) {
+            shared_before(&states, &copy)
+        } else {
+            Vec::new()
+        };
+        let moved = match states.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted, wanted, copy.clone()));
                 self.changed_something();
                 #[cfg(feature = "diagnostics")]
                 crate::texture::alias_source_moved(texture, wanted);
@@ -10824,7 +10844,41 @@ impl HostList {
                 }
                 (before != wanted).then_some((texture, before))
             }
+        };
+        drop(states);
+        if !earlier.is_empty() {
+            // SAFETY: a plain query on a live resource.
+            let flags = unsafe { copy.texture.GetDesc() }.Flags;
+            let work = AliasWork {
+                earlier,
+                texture: copy.texture.clone(),
+                key,
+                wanted,
+                discard: crate::poolshare::discard_state(flags),
+            };
+            match queue {
+                Some(queue) => queue.push(work),
+                None => self.record_alias(&mut [work]),
+            }
         }
+        moved
+    }
+
+    /// Leonida: a shared host copy (`crate::poolshare`) is used for the first time in this list after copies that
+    /// overlap it were used earlier in it: D3D12 wants an aliasing barrier between the uses of two resources that
+    /// share memory, and a render target or a depth texture discarded (or cleared) before its first use after
+    /// that. The prelude cannot do either: it comes before every use of the list and holds back from copies that
+    /// overlap another of the list. Recorded at the copy's first use, from the state the list expects it
+    /// in (`wanted`: where the prelude leaves it), through a state a discard is allowed in and back.
+    /// Not covered: a copy used again after one that overlaps it took the memory in between (what the title reads
+    /// of it then is the other's: the title's fault, and a discard would only add to it); the first copy used in
+    /// the list is left to the prelude, which holds back from it too.
+    pub(crate) fn record_alias(&self, work: &mut [AliasWork<ID3D12Resource>]) {
+        {
+            let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            settle_alias_work(work, |key| states.get(&key).map(|(_, last, _)| *last));
+        }
+        record_alias_work(&mut ListSink(&self.list), work);
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -16780,6 +16834,84 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     text
 }
 
+/// The aliasing work of a shared copy's first use in a list (`HostList::transition_queued`).
+pub(crate) struct AliasWork<T> {
+    /// The copies of the list that overlap it, used before.
+    earlier: Vec<T>,
+    texture: T,
+    /// The copy's key in the list's states.
+    key: usize,
+    /// The state the list expects the copy in: where it was at its first use, and by the time the work is
+    /// recorded, after the title's batch, where the list's states say it is now ([`settle_alias_work`]).
+    wanted: u32,
+    /// For a render target or a depth texture, the state a discard is recorded in.
+    discard: Option<u32>,
+}
+
+/// The state each copy of `work` is in now (`current`, by key; kept if unknown): a batch may name a copy twice,
+/// the second barrier moving all of it (`[B sub0 -> render target, B sub1 -> shader resource]`), and a discard
+/// recorded from the state first seen would name one it is not in.
+fn settle_alias_work<T>(work: &mut [AliasWork<T>], current: impl Fn(usize) -> Option<u32>) {
+    for w in work {
+        if let Some(state) = current(w.key) {
+            w.wanted = state;
+        }
+    }
+}
+
+/// What [`record_alias_work`] records on, so that its order is tested without a device.
+trait AliasSink<T> {
+    fn aliasing(&mut self, before: &[T], after: &T);
+    fn transition(&mut self, texture: &T, from: u32, to: u32);
+    fn discard(&mut self, texture: &T);
+}
+
+/// Records `work` in order: for each copy, the aliasing barrier from each earlier one, then (a target) a
+/// transition to the discard state, the discard, and the transition back. Always after the title's own barriers
+/// of the batch it came with: the copy it follows may change state in them (a decompression that writes the
+/// memory), and the barrier must come after that and before any use of the new copy.
+fn record_alias_work<T, S: AliasSink<T>>(sink: &mut S, work: &[AliasWork<T>]) {
+    for w in work {
+        sink.aliasing(&w.earlier, &w.texture);
+        if let Some(state) = w.discard {
+            if w.wanted != state {
+                sink.transition(&w.texture, w.wanted, state);
+            }
+            sink.discard(&w.texture);
+            if w.wanted != state {
+                sink.transition(&w.texture, state, w.wanted);
+            }
+        }
+    }
+}
+
+struct ListSink<'a>(&'a ID3D12GraphicsCommandList);
+
+impl AliasSink<ID3D12Resource> for ListSink<'_> {
+    fn aliasing(&mut self, before: &[ID3D12Resource], after: &ID3D12Resource) {
+        let barriers: Vec<_> =
+            before.iter().map(|b| crate::poolshare::aliasing_between(Some(b), after)).collect();
+        // SAFETY: an open list and live textures.
+        unsafe { self.0.ResourceBarrier(&barriers) };
+    }
+    fn transition(&mut self, texture: &ID3D12Resource, from: u32, to: u32) {
+        let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
+        // SAFETY: as above.
+        unsafe { self.0.ResourceBarrier(&[transition(texture, state(from), state(to))]) };
+    }
+    fn discard(&mut self, texture: &ID3D12Resource) {
+        // SAFETY: as above; the texture is in a state a discard is allowed in.
+        unsafe { self.0.DiscardResource(texture, None) };
+    }
+}
+
+/// The textures of the shared host copies in `states` that overlap `copy` ([`crate::poolshare::sharing`]).
+fn shared_before(states: &States, copy: &crate::resource::HostTexture) -> Vec<ID3D12Resource> {
+    let others: Vec<&ID3D12Resource> =
+        states.values().filter(|(_, _, c)| c.shared).map(|(_, _, c)| &c.texture).collect();
+    crate::poolshare::sharing(&copy.texture, &others).into_iter().map(|i| others[i].clone()).collect()
+}
+
 pub(crate) fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -17987,3 +18119,66 @@ mod gate_tests {
     }
 }
 
+#[cfg(test)]
+mod alias_order_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake(Vec<String>);
+
+    impl AliasSink<char> for Fake {
+        fn aliasing(&mut self, before: &[char], after: &char) {
+            self.0.push(format!("alias {before:?}->{after}"));
+        }
+        fn transition(&mut self, t: &char, from: u32, to: u32) {
+            self.0.push(format!("transition {t} {from}->{to}"));
+        }
+        fn discard(&mut self, t: &char) {
+            self.0.push(format!("discard {t}"));
+        }
+    }
+
+    #[test]
+    fn the_aliasing_work_of_a_batch_comes_after_the_batch_and_a_discard_between_its_transitions() {
+        // The title's batch [A: RT->SRV, B: first use]: B's work is recorded after A's transition.
+        let mut f = Fake::default();
+        f.0.push("batch A render target->shader resource".into());
+        record_alias_work(&mut f, &[AliasWork { earlier: vec!['A'], texture: 'B', key: 2, wanted: 1, discard: Some(4) }]);
+        assert_eq!(
+            f.0,
+            [
+                "batch A render target->shader resource",
+                "alias ['A']->B",
+                "transition B 1->4",
+                "discard B",
+                "transition B 4->1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_texture_that_is_no_target_gets_the_barrier_alone_and_none_gets_nothing() {
+        let mut f = Fake::default();
+        record_alias_work(&mut f, &[AliasWork { earlier: vec!['A'], texture: 'B', key: 2, wanted: 1, discard: None }]);
+        assert_eq!(f.0, ["alias ['A']->B"]);
+        let mut f = Fake::default();
+        record_alias_work::<char, _>(&mut f, &[]);
+        assert!(f.0.is_empty());
+    }
+
+    #[test]
+    fn a_copy_named_twice_in_a_batch_is_discarded_from_the_state_the_batch_left_it_in() {
+        // [B sub0 -> render target (first use: queued with 4), B sub1 -> shader resource]: B ends in 0x80.
+        const RT: u32 = 4;
+        const SRV: u32 = 0x80;
+        let mut work = vec![AliasWork { earlier: vec!['A'], texture: 'B', key: 2, wanted: RT, discard: Some(RT) }];
+        let tracked = std::collections::HashMap::from([(2usize, SRV)]);
+        settle_alias_work(&mut work, |key| tracked.get(&key).copied());
+        let mut f = Fake::default();
+        record_alias_work(&mut f, &work);
+        assert_eq!(f.0, ["alias ['A']->B", "transition B 128->4", "discard B", "transition B 4->128"]);
+        // Unknown to the list: left as it was queued.
+        settle_alias_work(&mut work, |_| None);
+        assert_eq!(work[0].wanted, SRV);
+    }
+}
