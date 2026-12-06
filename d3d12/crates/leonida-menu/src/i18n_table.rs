@@ -47,7 +47,7 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("DLSS model", ["Modèle DLSS", "Modelo DLSS", "Modelo DLSS", "DLSS-Modell"]),
     ("DLSS sharpness", ["Netteté DLSS", "Nitidez DLSS", "Nitidez DLSS", "DLSS-Schärfe"]),
     ("Sharpness", ["Netteté", "Nitidez", "Nitidez", "Schärfe"]),
-    ("How sharp the picture looks, with any upscaler. 0 is off; higher can shimmer.", ["Netteté de l'image, quel que soit l'upscaler. 0 la coupe ; plus haut peut scintiller.", "Nitidez de la imagen, con cualquier escalador. 0 la desactiva; más alto puede parpadear.", "Nitidez da imagem, com qualquer upscaler. 0 desliga; mais alto pode cintilar.", "Schärfe des Bildes, mit jedem Upscaler. 0 schaltet sie aus; höher kann flimmern."]),
+    ("Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", ["Netteté pour tout upscaler. 0,6 convient le plus souvent ; 0,2-0,4 si ça scintille (DLSS M ou L) ; 0,8 seulement en basse résolution.", "Nitidez para cualquier escalador. 0,6 sirve casi siempre; 0,2-0,4 si parpadea (DLSS M o L); 0,8 solo a baja resolución.", "Nitidez para qualquer upscaler. 0,6 serve quase sempre; 0,2-0,4 se cintilar (DLSS M ou L); 0,8 só em baixa resolução.", "Schärfe für jeden Upscaler. 0,6 passt meist; 0,2-0,4 bei Flimmern (DLSS M oder L); 0,8 nur bei niedriger Auflösung."]),
     ("0.6 (default)", ["0,6 (défaut)", "0,6 (predeterminado)", "0,6 (padrão)", "0,6 (Standard)"]),
     ("Console", ["Console", "Consola", "Console", "Konsole"]),
     ("Graphics card", ["Carte graphique", "Tarjeta gráfica", "Placa de vídeo", "Grafikkarte"]),
