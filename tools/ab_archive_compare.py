@@ -8,6 +8,7 @@ import io
 import json
 import math
 from pathlib import Path, PureWindowsPath
+import sys
 import re
 import zipfile
 import zlib
@@ -458,4 +459,8 @@ def main():
 
 
 if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     raise SystemExit(main())
