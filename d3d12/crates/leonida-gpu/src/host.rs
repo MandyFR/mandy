@@ -14577,7 +14577,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let since = crate::watch::changes();
     // (A title destination that is away only while the runtime changes a
     // mapping beside it is written when that is done.)
-    let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
+    let whole = {
+        let _copy = crate::timeline::on().then(|| crate::timeline::span(copy_span_name(len)));
+        read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len))
+    };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
@@ -14594,10 +14597,13 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
-    if !title_dst && len >= 64 << 10 {
-        read_sparse(src, dst, len);
-    } else {
-        read_pieces(src, dst, len);
+    {
+        let _sparse = crate::timeline::span("copy mapped: sparse fallback");
+        if !title_dst && len >= 64 << 10 {
+            read_sparse(src, dst, len);
+        } else {
+            read_pieces(src, dst, len);
+        }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
@@ -14866,6 +14872,29 @@ fn zero_between(dst: &mut [u8], start: usize, runs: &[(usize, usize)]) {
     }
     let rest = done.min(dst.len());
     dst[rest..].fill(0);
+}
+
+#[inline(always)]
+fn copy_span_name(len: usize) -> &'static str {
+    if crate::safecopy::on() {
+        if len >= 16 << 20 {
+            "copy mapped: leonida_safe_copy >=16M"
+        } else if len >= 1 << 20 {
+            "copy mapped: leonida_safe_copy 1M-16M"
+        } else if len >= 64 << 10 {
+            "copy mapped: leonida_safe_copy 64K-1M"
+        } else {
+            "copy mapped: leonida_safe_copy <64K"
+        }
+    } else if len >= 16 << 20 {
+        "copy mapped: ReadProcessMemory >=16M"
+    } else if len >= 1 << 20 {
+        "copy mapped: ReadProcessMemory 1M-16M"
+    } else if len >= 64 << 10 {
+        "copy mapped: ReadProcessMemory 64K-1M"
+    } else {
+        "copy mapped: ReadProcessMemory <64K"
+    }
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not

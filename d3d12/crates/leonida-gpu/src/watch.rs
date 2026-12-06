@@ -3025,6 +3025,7 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    let mut stage = crate::timeline::span("watch: guard query");
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -3084,6 +3085,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
+    stage.next("watch: guard protect");
     if port_guard() {
         // (Renderer port #6: known for a view from now on.)
         if !VIEWS.all(first, last) {
