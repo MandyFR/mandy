@@ -113,9 +113,9 @@ impl Host {
     /// host queue (`crate::sparse`): the mappings of every chunk taken so far go out first, and the copy queue goes
     /// behind them. What the copies read and write is kept until this submission has finished.
     ///
-    /// A readback object's bytes (`crate::copyback`) stay on the host queue: recorded in a list given back, which
-    /// goes first among the submission's lists.
-    pub(crate) fn small_and_heap_send(&self, number: u64) -> Option<ID3D12CommandList> {
+    /// A readback object's bytes (`crate::copyback`) stay on the host queue: a UAV barrier and their copies in a list
+    /// sent at once on its own, ahead of the submission's lists (the model's, on its graphics queue).
+    pub(crate) fn small_and_heap_send(&self, number: u64) {
         let _zone = leonida_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::objfeed::queued() { crate::objfeed::take_for_send(number) } else { Vec::new() };
@@ -167,22 +167,19 @@ impl Host {
             }
         }
         if owned.is_empty() {
-            return None;
+            return;
         }
-        let list = match crate::objfeed::record(&self.device, &owned, number) {
-            Ok(list) => Some(list),
-            Err(e) => {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| tracing::warn!("buffer objects: no list for their copies ({e}); they did not go up (said once)"));
-                None
-            }
-        };
-        for send in owned {
-            if send.arena.is_none() {
-                retire(send.buffer);
-            }
+        // Behind the submissions before on the host queue, which may still write the objects: with the submission
+        // sender (`Host::send_late`) the last ones may not be sent yet, and this send would go ahead of them.
+        super::wait_sent();
+        match crate::objfeed::record(&self.device, &owned, number) {
+            Ok(list) => self.send_now(Some(list)),
+            Err(e) => super::fail(format_args!("readback objects' bytes could not be sent up ({e})")),
         }
-        list
+        let retired_up: Vec<ID3D12Resource> = owned.into_iter().filter(|send| send.arena.is_none()).map(|send| send.buffer).collect();
+        if !retired_up.is_empty() {
+            retire(retired_up);
+        }
     }
 
     /// The textures of the layer's own that lists left out of their resting state: taken back to it.

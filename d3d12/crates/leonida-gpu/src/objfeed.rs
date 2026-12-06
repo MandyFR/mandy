@@ -368,7 +368,9 @@ pub(crate) fn take_for_send(number: u64) -> Vec<Queued> {
 }
 
 /// The readback objects' copies of submission `number` (`queued`, those flagged `graphics`) recorded in one list of
-/// the host queue's type, closed.
+/// the host queue's type, closed: a UAV barrier, then the copies (the model's; the list goes in an
+/// `ExecuteCommandLists` of its own, so the card sides are promoted to COPY_DEST by their copies and decay to common
+/// at its end, with no transition).
 pub(crate) fn record(device: &ID3D12Device, queued: &[Queued], number: u64) -> windows::core::Result<ID3D12CommandList> {
     let finished = crate::host::finished_submission();
     let mut recorders = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -393,19 +395,13 @@ pub(crate) fn record(device: &ID3D12Device, queued: &[Queued], number: u64) -> w
         }
     };
     let list = recorders[at].list.clone();
-    let mut targets: Vec<ID3D12Resource> = Vec::new();
-    for q in queued {
-        // SAFETY: both buffers live; a card side is promoted to COPY_DEST by its first copy (a buffer in COMMON).
-        unsafe { list.CopyBufferRegion(&q.dst, 0, &q.buffer, q.offset, q.len) };
-        if !targets.iter().any(|t| t.as_raw() == q.dst.as_raw()) {
-            targets.push(q.dst.clone());
-        }
-    }
-    let barriers: Vec<D3D12_RESOURCE_BARRIER> =
-        targets.iter().map(|t| crate::host::transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)).collect();
-    // SAFETY: the barriers borrow the card sides, which outlive the call (`targets`).
+    // SAFETY: the list is open; both buffers of each copy live (kept until `number` has finished); a card side is
+    // promoted to COPY_DEST by its first copy (a buffer in COMMON).
     unsafe {
-        list.ResourceBarrier(&barriers);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        for q in queued {
+            list.CopyBufferRegion(&q.dst, 0, &q.buffer, q.offset, q.len);
+        }
         list.Close()?;
     }
     recorders[at].sent_in = number;

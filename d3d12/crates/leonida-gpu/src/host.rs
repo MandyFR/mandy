@@ -10347,7 +10347,6 @@ impl Host {
         // The texture block's sends, ahead of everything of the submission, before the lists' states are prepared (their
         // textures are in the states the submissions before left them in): each a send of its own on the host queue, as
         // the model's; then the copies of every class on the copy queue; nothing without `LEONIDA_EVENT_MEMORY`.
-        let mut readback = None;
         if crate::event_memory::on() {
             self.event_sends(this_submission);
             // An object a list used under an open write lock: the title wrote the bytes the list reads before it
@@ -10361,8 +10360,9 @@ impl Host {
             });
             // The pieces', taken buffers', buffer objects' and fed graphics heap's copies queued so far, whichever
             // threads queued them: to the copy queue in one send, and this submission's lists behind them where they
-            // are sent (`crate::copy_queue::behind`); the readback objects' bytes in a list ahead of everything.
-            readback = self.small_and_heap_send(this_submission);
+            // are sent (`crate::copy_queue::behind`); the readback objects' bytes in a send of their own on the host
+            // queue, ahead of everything.
+            self.small_and_heap_send(this_submission);
         }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
@@ -10643,10 +10643,6 @@ impl Host {
         // The copy queue's fence signalled behind the copies sent so far, which the lists go behind where
         // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
         let copies = crate::copy_queue::signal();
-        if let Some(sent) = readback {
-            lists.insert(0, Some(sent));
-            firsts.iter_mut().for_each(|first| *first += 1);
-        }
         let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
             let at = lists.len();
             lists.push(Some(list));

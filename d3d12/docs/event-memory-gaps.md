@@ -185,8 +185,10 @@ watching. Where ours differs:
 - **Where a readback object's CPU write goes (checked against the model, step 0).** The model sends it as a list of
   its own on the graphics queue, ahead of everything else of the submission (`Host::small_send`: a UAV barrier, the
   copy regions, `ExecuteCommandLists` before the lists, after `graphics_send` has waited for the compute flights that
-  may still write it). Ours is the same path: `objfeed::send` records those in a list on the host's queue, first among
-  the submission's lists (one queue here, so no wait for compute flights). Identical to the model: kept. It is only
+  may still write it). Ours is the same path: `Host::small_and_heap_send` sends them as a list of their own on the
+  host's queue (`objfeed::record`: a UAV barrier, then the copies, no transition), in an `ExecuteCommandLists` of its
+  own ahead of the submission's lists (one queue here, so no wait for compute flights; before, the list went first
+  among the submission's lists, with a transition back to common). It is only
   made when a lock's close found a CPU write (the vfx triangle collection's seed), not every submission. The list
   that did cost frames was the aliasing barrier list at the head of every submission with copies, which is gone (see
   the graphics heap above).
@@ -196,8 +198,11 @@ watching. Where ours differs:
   (the textures' layouts after the runs, which only the textures' copies need) do not exist here.
 - The model sends a readback object's CPU write on the graphics queue (`small_send`, partitioned out by
   `readback()`); ours goes through the buffer objects' feed (`objfeed::owned_up`) with the entry flagged `graphics`:
-  `objfeed::send` records those in a list on the host's queue, first among the submission's lists, and sends the
-  others on the copy queue as before. The feed's one list is now up to two (`send` returns them in order).
+  `Host::small_and_heap_send` sends those in a list of their own on the host's queue and the others on the copy queue.
+  Where ours differs, forced: with the submission sender (`LEONIDA_SUBMIT_SENDER`, `Host::send_late`), the
+  submissions before may not be on the queue yet when this one is prepared, so the readback send first waits for them
+  to be sent (`wait_sent`), which the model (no sender thread) does not need; without the sender nothing is waiting by
+  then and the wait returns at once.
 - The bytes of an upload are read into memory of ours first and hashed beside the upload (`Feed::queue_readback`), as
   the model does for the write-combined upload memory.
 - `watch::our_write` does not exist here: `host::write_mapped` opens the guards itself (`watch::writing`).
@@ -721,9 +726,11 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
   queue) and the switch `LEONIDA_EVENT_COPY_QUEUE` are removed, as the model has none: the copy queue always carries the copies.
   Where it cannot be made (`copy_queue::queue`), the copies do not go up and it is said once; to diagnose, turn off
   `LEONIDA_EVENT_MEMORY` altogether, which brings the old path back. `copy_queue::available` and `wanted` went with them;
-  `heapfeed::send` and `objfeed::send` are now the model's `take_for_send` (see "The copy queue's sends as the model's"). The graphics-queue upload of readback objects (`objfeed::record`
-  for `graphics` copies) is still there: the model sends it apart, after the graphics send, UAV barrier first and no transition.
-- Audit of the maintainer (not done, in this order): `objfeed` readback uploads in a send of their own; `make_card`, one heap
+  `heapfeed::send` and `objfeed::send` are now the model's `take_for_send` (see "The copy queue's sends as the model's"). The
+  host-queue upload of readback objects (`objfeed::record` for `graphics` copies) is now sent apart, UAV barrier first and no
+  transition, as the model's (see "Readback objects").
+- Audit of the maintainer (in this order; the first done, see "The copy queue's sends as the model's"): `objfeed` readback
+  uploads in a send of their own; `make_card`, one heap
   per object, for the model's `owned_title_buffer` copies; `AWAY`/`rest_send` for the model's `own_use`/`own_back` in the
   list before it closes; `retire((buffers, textures))` in `texsend` for the buffers alone; the pager's hooks
   (`pieces::released`, `texevents::unmapped`), `watch::our_write` at the landing of readbacks, `object_send`, `take_open_uses`.
