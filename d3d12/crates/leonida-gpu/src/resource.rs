@@ -1232,6 +1232,9 @@ enum Backing {
     },
     /// Memory the title mapped itself, at this address.
     Address(*mut u8),
+    /// A loaded mip handle (`crate::mips`, `LEONIDA_EVENT_MEMORY`): the title's object at a texture's place that has
+    /// no memory, only the handle the object's GPU address answers.
+    Handle(u64),
 }
 
 impl Drop for Backing {
@@ -1299,6 +1302,9 @@ pub(crate) struct HostTexture {
     pub(crate) shared: bool,
     /// Its contents go up at the title's events (`crate::texevents`) from the moment it was fed.
     fed: std::sync::atomic::AtomicBool,
+    /// A texture of the layer's own (an object at a loaded handle, `crate::mips`): the legacy state it rests in between the
+    /// lists that use it ([`crate::host::rest_texture`]).
+    rest: Option<u32>,
     /// Diagnostics: a list recorded it in a write state since the last ask ([`HostTexture::take_list_write`]).
     #[cfg(feature = "diagnostics")]
     list_wrote: std::sync::atomic::AtomicBool,
@@ -3495,6 +3501,22 @@ impl HostTexture {
         self.list_wrote.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The host copy of a resource object at a loaded handle (`crate::mips`): the handle's own texture, which rests in
+    /// `rest`. Its bytes on the card are counted with the handle's texture (`crate::texevents`), not here.
+    pub(crate) fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut own = HostTexture::new(texture, rest);
+        own.rest = Some(rest);
+        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
+        own.bytes = 0;
+        own
+    }
+
+    /// The state it rests in, if it is a texture of the layer's own ([`HostTexture::at_handle`]).
+    pub(crate) fn rest(&self) -> Option<u32> {
+        self.rest
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -3517,6 +3539,7 @@ impl HostTexture {
             castable_r9g9b9e5: false,
             shared: false,
             fed: std::sync::atomic::AtomicBool::new(false),
+            rest: None,
             #[cfg(feature = "diagnostics")]
             list_wrote: std::sync::atomic::AtomicBool::new(false),
         }
@@ -3547,6 +3570,7 @@ impl HostTexture {
             castable_r9g9b9e5: false,
             shared: false,
             fed: std::sync::atomic::AtomicBool::new(false),
+            rest: None,
             #[cfg(feature = "diagnostics")]
             list_wrote: std::sync::atomic::AtomicBool::new(false),
         }
@@ -3974,13 +3998,14 @@ impl OnDemand {
     }
 }
 
-/// A texture's console memory and description; `None` for buffers.
+/// A texture's console memory and description; `None` for buffers and for an object at a loaded handle, which has
+/// no memory.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
         return None;
     }
     let r = resource(this);
-    (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+    (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -4005,6 +4030,8 @@ impl Resource {
                     .add(offset as usize)
             },
             Backing::Address(at) => at,
+            // Not memory: what the object's GPU address answers.
+            Backing::Handle(handle) => handle as *mut u8,
         }
     }
 }
@@ -4014,21 +4041,18 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
-// The creation methods' own arguments, passed on.
-#[allow(clippy::too_many_arguments)]
-fn hand_out_resource(
+/// A resource of the layer's, not yet in any table and not handed out.
+fn new_resource(
     desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
     state: u32,
     clear: *const c_void,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
+) -> Box<Resource> {
     #[cfg(not(windows))]
     let _ = (state, clear);
-    let resource = Box::new(Resource {
+    Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
         heap,
@@ -4054,7 +4078,22 @@ fn hand_out_resource(
             evented: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
         },
-    });
+    })
+}
+
+// The creation methods' own arguments, passed on.
+#[allow(clippy::too_many_arguments)]
+fn hand_out_resource(
+    desc: ResourceDesc,
+    heap: HeapProperties,
+    heap_flags: u32,
+    backing: Backing,
+    state: u32,
+    clear: *const c_void,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    let resource = new_resource(desc, heap, heap_flags, backing, state, clear);
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
     if desc.dimension != BUFFER {
@@ -4103,6 +4142,24 @@ impl Drop for Resource {
                 let mut all = textures();
                 all.remove(&address);
                 copied().remove(&address);
+            }
+            if crate::event_memory::on() {
+                crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
+                // One the title created at an address ([`ADDRESSED`]; those `texture_at` makes are marked placed).
+                if let Backing::Address(at) = self.backing
+                    && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(objects) = addressed.get_mut(&(at as u64)) {
+                        let this = std::ptr::from_ref::<Resource>(self) as usize;
+                        objects.retain(|&o| o != this);
+                        if objects.is_empty() {
+                            addressed.remove(&(at as u64));
+                            drop(addressed);
+                            object_changed(at as u64);
+                        }
+                    }
+                }
             }
             if crate::poolshare::enabled()
                 && let Backing::Address(address) = self.backing
@@ -4163,6 +4220,11 @@ impl Drop for Resource {
                 self.data() as u64,
             );
         }
+        // The title's last Release of an object at a loaded handle: the object names the handle no longer (its host
+        // copy, the handle's texture, was retired above with the lists that hold it).
+        if let Backing::Handle(handle) = self.backing {
+            crate::mips::object_gone(handle);
+        }
     }
 }
 
@@ -4194,7 +4256,7 @@ pub(crate) extern "system" fn create_committed(
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
-    hand_out_resource(
+    let made = hand_out_resource(
         desc,
         heap,
         heap_flags,
@@ -4203,7 +4265,12 @@ pub(crate) extern "system" fn create_committed(
         clear,
         iid,
         out,
-    )
+    );
+    if made == S_OK && crate::event_memory::on() {
+        // SAFETY: on success the title's out pointer holds the resource.
+        evented_from_creation(unsafe { out.read() }, Creation::Committed);
+    }
+    made
 }
 
 /// Device method 0x3f8, inferred from the title's calls
@@ -4276,7 +4343,7 @@ pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HR
 /// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
 /// description; its sampler feedback region is not needed.
 pub(crate) extern "system" fn create_at_address(
-    _: This,
+    this: This,
     address: u64,
     desc: *const ResourceDesc,
     layout: u32,
@@ -4290,6 +4357,19 @@ pub(crate) extern "system" fn create_at_address(
     };
     if address == 0 {
         return E_INVALIDARG;
+    }
+    let events = crate::event_memory::on();
+    #[cfg(windows)]
+    if events && crate::mips::is_handle(address) {
+        return at_handle(address, desc, layout, clear, iid, out);
+    }
+    // A texture object of the title's in the streaming arena: in a resource's chunk, where a loaded texture's object
+    // is at its handle, it is counted (`crate::mips::arena_texture`).
+    #[cfg(windows)]
+    if events && !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        crate::mips::arena_texture(address, false, &words);
     }
     tracing::debug!(
         address = format_args!("{address:#x}"),
@@ -4306,7 +4386,7 @@ pub(crate) extern "system" fn create_at_address(
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    hand_out_resource(
+    let made = hand_out_resource(
         desc,
         DEFAULT,
         0,
@@ -4315,7 +4395,63 @@ pub(crate) extern "system" fn create_at_address(
         clear,
         iid,
         out,
-    )
+    );
+    // The title's own texture objects at addresses (not those `texture_at` makes, which pass no device): placed views
+    // of their memory are theirs ([`object_at`]).
+    #[cfg(windows)]
+    if events && made == S_OK && !this.is_null() && desc.dimension != BUFFER {
+        // SAFETY: on success the title's out pointer holds the resource.
+        let object = unsafe { out.read() } as usize;
+        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        object_changed(address);
+        evented_from_creation(object as This, Creation::Address);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, events, layout);
+    made
+}
+
+/// [`create_at_address`] at a handle (`crate::mips`).
+///
+/// A mip handle: the title asks for an object at the texture's memory for a class that is always in place. Such a
+/// texture has no resource object, like every other mip texture: the title's paths to one test for it. Success, with
+/// none.
+///
+/// A loaded handle: a resource object whose host copy is the handle's own texture, so the title's lists use it
+/// (copies, barriers, the states its uses need) as any object's. It has no memory: nothing reads or uploads one for
+/// it ([`texture_memory`] has none, and it is in no table of the textures the host fills), and its GPU address is the
+/// handle. The handle's texture is the layer's own ([`HostTexture::rest`]): a list that leaves it out of its resting
+/// state has it taken back before the next submission's lists ([`crate::host::rest_texture`]), so every drain finds
+/// it resting.
+#[cfg(windows)]
+fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
+        crate::mips::AtHandle::Mip => {
+            if !out.is_null() {
+                // SAFETY: the title's out pointer.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return S_OK;
+        }
+        crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
+        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+    };
+    const COMMON: u32 = 0;
+    const DEFAULT: HeapProperties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear);
+    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+    *resource.host.made_base.get_mut() = 0;
+    // (Refused, the object is dropped here, and names the handle no more.)
+    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -4641,6 +4777,21 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    // Views placed at the memory of the title's own object there show what that object's events put there: so does
+    // this texture's host copy.
+    if crate::event_memory::on() && fills(&d) {
+        let covered = ADDRESSED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&address)
+            .into_iter()
+            .flatten()
+            .any(|&o| evented(o as This) && footprint(&resource(o as This).desc).is_some_and(|f| within(out, f.size)));
+        if covered {
+            resource(out).host.evented.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::texevents::object_created(out, Creation::PlacedView);
+        }
+    }
     Some(out)
 }
 
@@ -4680,7 +4831,7 @@ pub(crate) extern "system" fn create_placed(
     }
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
-    hand_out_resource(
+    let made = hand_out_resource(
         desc,
         h.desc.properties,
         h.desc.flags,
@@ -4689,7 +4840,12 @@ pub(crate) extern "system" fn create_placed(
         clear,
         iid,
         out,
-    )
+    );
+    if made == S_OK && crate::event_memory::on() {
+        // SAFETY: on success the title's out pointer holds the resource.
+        evented_from_creation(unsafe { out.read() }, Creation::Heap);
+    }
+    made
 }
 
 extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -4706,13 +4862,38 @@ pub(crate) extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    // An object at a loaded handle has no memory: the title's use of the pointer faults at the instruction that names
+    // the reader (said here first, counted).
+    #[cfg(windows)]
+    if let Backing::Handle(handle) = resource(this).backing {
+        crate::mips::object_mapped(handle);
+        if !out.is_null() {
+            // SAFETY: checked non-null; the title passes room for a pointer.
+            unsafe { out.write(handle as *mut u8) };
+        }
+        return S_OK;
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
+        // A texture's map opens (its Unmap is the event, `crate::texevents`).
+        #[cfg(windows)]
+        if crate::event_memory::on() && resource(this).desc.dimension != BUFFER {
+            crate::texevents::object_mapped(this);
+        }
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+/// A texture's Unmap after a lock that may have written it is the title's statement that its memory holds new
+/// contents (`crate::texevents`); the written range is not used (the title passes none for textures).
+extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+    #[cfg(windows)]
+    if crate::event_memory::on() && resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
+        crate::texevents::object_unmapped(this);
+    }
+    #[cfg(not(windows))]
+    let _ = this;
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -4918,7 +5099,9 @@ pub(crate) fn creation(this: This) -> Creation {
         Backing::Committed(_) => Creation::Committed,
         Backing::Placed { .. } => Creation::Heap,
         Backing::Address(_) if r.host.placed.load(std::sync::atomic::Ordering::Relaxed) => Creation::PlacedView,
-        Backing::Address(_) => Creation::Address,
+        // (An object at a loaded handle is the title's object at its texture's place; it has no memory and no
+        // events.)
+        Backing::Address(_) | Backing::Handle(_) => Creation::Address,
     }
 }
 
@@ -4933,6 +5116,62 @@ pub(crate) fn evented(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn addressed(this: This) -> bool {
     !this.is_null() && matches!(resource(this).backing, Backing::Address(_)) && creation(this) == Creation::Address
+}
+
+/// A texture object the title fills was created (`kind`): its contents come from the title's texture events from now
+/// on ([`Hosted::evented`]). The textures [`texture_at`] made for placed views at the memory of the title's own
+/// object take theirs from the same events: the creation is the first, so those with a host copy are filled now.
+/// Only with `LEONIDA_EVENT_MEMORY`.
+#[cfg(windows)]
+fn evented_from_creation(this: This, kind: Creation) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return;
+    }
+    crate::texevents::object_created(this, kind);
+    if !fills(&r.desc) {
+        return;
+    }
+    r.host.evented.store(true, Relaxed);
+    if kind != Creation::Address {
+        return;
+    }
+    let address = r.data() as u64;
+    let size = footprint(&r.desc).map_or(0, |f| f.size);
+    let placed: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, &p)| p)
+        .collect();
+    for p in placed {
+        let p = p as This;
+        if !within(p, size) {
+            continue;
+        }
+        resource(p).host.evented.store(true, Relaxed);
+        if let Some(host) = host_copy_made(p) {
+            crate::texevents::object_made(p, &host);
+        }
+    }
+}
+
+/// Whether placed texture `placed` lies within `size` bytes of its start.
+#[cfg(windows)]
+fn within(placed: This, size: u64) -> bool {
+    footprint(&resource(placed).desc).is_some_and(|f| f.size <= size)
+}
+
+/// What [`object_at`] says for `address` may be another answer from now on (with the title's texture events, and
+/// with `crate::formatviews`: a view there in another format may be a view of another texture, or of none): a
+/// staged view of a placed texture there (`crate::descriptor::stage`) is made again at its next use.
+#[cfg(windows)]
+fn object_changed(address: u64) {
+    crate::descriptor::stage::changed(address, address + 1);
 }
 
 /// The title wrote texture `this`, one the host writes or wrote, by a lock: its lock writes are its content
