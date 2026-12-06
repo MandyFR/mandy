@@ -198,6 +198,9 @@ fn murmur3_x64_128_low(data: &[u8]) -> u64 {
 /// nothing and gives the player's ped as a script reference of two slots; SET_ENTITY_INVINCIBLE takes an entity's
 /// reference (two slots) and on or off.
 const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
+/// Not called here (asked for any model it reads through a null for some vehicles): its handler is read for the
+/// function that gives an entity's reference ([`reference_of_entity`]).
+const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 /// SET_ENTITY_COORDS: an entity's reference (two slots), a place as four packed floats (two slots), three axis
 /// flags, a flag to clear the area, and a float; the database has it go to the title's teleport. CLEAR_PLAYER_WANTED_LEVEL:
@@ -246,6 +249,78 @@ unsafe fn call_native(entry: usize, args: &[u64]) -> [u64; 4] {
     unsafe { handler(&mut context) };
     [ret.0[0], ret.0[1], ret.0[2], ret.0[3]]
 }
+
+/// Where `pattern` is in `code` (`None`: any byte), when it is there once only.
+fn find_once(code: &[u8], pattern: &[Option<u8>]) -> Option<usize> {
+    let fits = |window: &[u8]| window.iter().zip(pattern).all(|(byte, want)| want.is_none_or(|w| w == *byte));
+    let mut places = code.windows(pattern.len()).enumerate().filter(|(_, window)| fits(window)).map(|(at, _)| at);
+    let first = places.next()?;
+    places.next().is_none().then_some(first)
+}
+
+/// What a `rel32` at `code[field..]` of an instruction that ends at `code[end]` reaches, `code` being at `at`.
+fn rel32_target(code: &[u8], at: usize, field: usize, end: usize) -> Option<usize> {
+    let rel = i32::from_le_bytes(code.get(field..field + 4)?.try_into().ok()?);
+    (at + end).checked_add_signed(rel as isize)
+}
+
+const ANY4: [Option<u8>; 4] = [None; 4];
+
+fn bytes(pattern: &[u8]) -> Vec<Option<u8>> {
+    pattern.iter().map(|b| Some(*b)).collect()
+}
+
+/// In the title's vehicle spawn (`code` at `at`): where it keeps the id of the vehicle it made last, and the
+/// function that gives an entity for an id. The spawn begins by taking that vehicle away: `mov ecx, [rip+id];
+/// call entity_of; test rax, rax`, then `or dword [rip+id], 1FFFFh` (no entity). Both must name the same place.
+fn spawned_id_and_entity_of(code: &[u8], at: usize) -> Option<(usize, usize)> {
+    let take = [&bytes(&[0x8B, 0x0D])[..], &ANY4, &bytes(&[0xE8]), &ANY4, &bytes(&[0x48, 0x85, 0xC0])].concat();
+    let t = find_once(code, &take)?;
+    let id = rel32_target(code, at, t + 2, t + 6)?;
+    let entity_of = rel32_target(code, at, t + 7, t + 11)?;
+    let forget = [&bytes(&[0x81, 0x0D])[..], &ANY4, &bytes(&[0xFF, 0xFF, 0x01, 0x00])].concat();
+    let f = find_once(code, &forget)?;
+    (rel32_target(code, at, f + 2, f + 10)? == id).then_some((id, entity_of))
+}
+
+/// In GET_CLOSEST_VEHICLE's handler (`code` at `at`): the search it calls, `mov rcx, rbx; call search;
+/// vmovups xmm0, [rbx]` (the reference found, two slots, goes to the result).
+fn closest_vehicle_search(code: &[u8], at: usize) -> Option<usize> {
+    let call = [&bytes(&[0x48, 0x89, 0xD9, 0xE8])[..], &ANY4, &bytes(&[0xC5, 0xF8, 0x10, 0x03])].concat();
+    let c = find_once(code, &call)?;
+    rel32_target(code, at, c + 4, c + 8)
+}
+
+/// In that search (`code` at `at`): the function that gives a script its reference for an entity, `mov rcx, r14;
+/// mov rdx, rbx; mov r8d, 2; call reference_of` (entity, where the two slots go, 2: made when there is none).
+fn reference_of_entity(code: &[u8], at: usize) -> Option<usize> {
+    let call = [&bytes(&[0x4C, 0x89, 0xF1, 0x48, 0x89, 0xDA, 0x41, 0xB8, 0x02, 0x00, 0x00, 0x00, 0xE8])[..], &ANY4].concat();
+    let c = find_once(code, &call)?;
+    rel32_target(code, at, c + 13, c + 17)
+}
+
+/// What the spawned vehicle's reference is read through ([`Game::spawned_places`]).
+#[derive(Clone, Copy)]
+struct SpawnedPlaces {
+    id: usize,
+    entity_of: usize,
+    reference_of: usize,
+}
+
+/// An entity keeps its id here (the title's spawn reads it there when the vehicle is made).
+const ENTITY_ID: usize = 0x9C;
+
+/// The spawned vehicle as a script sees it: the id it was read for and its reference, while the title has it.
+/// `hold`: a spawn is asked and not done yet, the vehicle before it is not given any more.
+struct Spawned {
+    wanted: bool,
+    hold: bool,
+    id: u32,
+    reference: Option<[u64; 2]>,
+}
+
+static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned { wanted: false, hold: false, id: 0, reference: None });
+static SPAWNED_PLACES: OnceLock<Result<SpawnedPlaces, String>> = OnceLock::new();
 
 /// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp, 28h; mov rcx, imm64` (the model's key),
 /// then `call rel32` (`code` from `at` on, 19 bytes or more).
@@ -674,6 +749,9 @@ impl Game {
                     unsafe { std::mem::transmute(spawn) };
                 // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
                 unsafe { call(key) };
+                // The vehicle before is gone or going: the next one read is this spawn's.
+                let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                (spawned.hold, spawned.id, spawned.reference) = (false, 0, None);
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
             Request::God(on) => {
@@ -754,6 +832,88 @@ impl Game {
         }
         // SAFETY: a handler the scan found in the image; the rest is the caller's contract.
         Ok(unsafe { call_native(self.base + rva as usize, args) })
+    }
+
+    /// Where the spawned vehicle is read: the id the title's spawn keeps and its function from an id to an entity
+    /// (from the spawn's own code), and the function from an entity to a script's reference (from the code of
+    /// GET_CLOSEST_VEHICLE). All inside the image, or nothing is read.
+    fn spawned_places(&self) -> Result<SpawnedPlaces, String> {
+        let inside = |at: usize| (self.base..self.base + self.size).contains(&at);
+        let spawn = self.spawn_function()?;
+        let (id, entity_of) = mem::read_vec(spawn, 0x80)
+            .and_then(|code| spawned_id_and_entity_of(&code, spawn))
+            .filter(|(id, entity_of)| inside(*id) && inside(*entity_of))
+            .ok_or("the title's spawn does not keep its vehicle as it did")?;
+        let handler = self.base
+            + self.natives.find(GET_CLOSEST_VEHICLE).ok_or("GET_CLOSEST_VEHICLE: not found in this executable")? as usize;
+        let search = mem::read_vec(handler, 0x60)
+            .and_then(|code| closest_vehicle_search(&code, handler))
+            .filter(|at| inside(*at))
+            .ok_or("GET_CLOSEST_VEHICLE's handler is not as it was")?;
+        let reference_of = mem::read_vec(search, 0x180)
+            .and_then(|code| reference_of_entity(&code, search))
+            .filter(|at| inside(*at))
+            .ok_or("the title's vehicle search does not give its reference as it did")?;
+        Ok(SpawnedPlaces { id, entity_of, reference_of })
+    }
+
+    /// Keeps [`SPAWNED`] as the title has it, once a script asked for it: the reference is made when the id the
+    /// spawn keeps changes, and dropped when the title has no entity for it any more.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn keep_spawned(&self) {
+        {
+            let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+            if !spawned.wanted || spawned.hold {
+                return;
+            }
+        }
+        let places = match SPAWNED_PLACES.get_or_init(|| {
+            let places = self.spawned_places();
+            match &places {
+                Ok(p) => log(&format!(
+                    "the spawned vehicle: its id at +{:#x}, entity of an id +{:#x}, reference of an entity +{:#x}",
+                    p.id - self.base,
+                    p.entity_of - self.base,
+                    p.reference_of - self.base
+                )),
+                Err(why) => log(&format!("the spawned vehicle is not read: {why}")),
+            }
+            places
+        }) {
+            Ok(places) => *places,
+            Err(_) => return,
+        };
+        let id = read_u32(places.id).unwrap_or(0x1FFFF);
+        let entity_of: unsafe extern "win64" fn(u32) -> usize =
+            // SAFETY: the function the title's spawn calls with this id, taken from its code.
+            unsafe { std::mem::transmute(places.entity_of) };
+        // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
+        let entity = if id & 0x1FFFF == 0x1FFFF { 0 } else { unsafe { entity_of(id) } };
+        // The entity must be the one with this id, or it is not what the reference is made of.
+        let entity = if entity != 0 && read_u32(entity + ENTITY_ID) == Some(id) { entity } else { 0 };
+        let known = {
+            let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+            spawned.id == id && spawned.reference.is_some()
+        };
+        let reference = if entity == 0 {
+            None
+        } else if known {
+            return;
+        } else {
+            let reference_of: unsafe extern "win64" fn(usize, *mut [u64; 2], u32) =
+                // SAFETY: the function the title's vehicle search calls with an entity, taken from its code.
+                unsafe { std::mem::transmute(places.reference_of) };
+            let mut slots = [0u64; 2];
+            // SAFETY: as that search calls it on this thread: the entity, where its two slots go, and 2.
+            unsafe { reference_of(entity, &mut slots, 2) };
+            (slots != [0, 0]).then_some(slots)
+        };
+        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        if !spawned.hold {
+            (spawned.id, spawned.reference) = (id, reference);
+        }
     }
 
     /// The title's vehicle spawn: the function its vehicle cheats call with their model's key, read from their
@@ -881,6 +1041,8 @@ impl Game {
                 Err(why) => log(&format!("update {frame}: {request:?} not done: {why}")),
             }
         }
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.keep_spawned() };
         let never = NEVER_WANTED.load(Ordering::Relaxed);
         if (SAMPLE.swap(false, Ordering::Relaxed) || never)
             && self.sites.has(WANTED_SITES)
@@ -1031,6 +1193,11 @@ fn script_command(text: &str) -> Result<(), String> {
         }
     };
     log(&format!("a script asks {request:?}"));
+    if matches!(request, Request::Spawn(_)) {
+        // From now the vehicle before is not the script's answer: the title's thread gives the new one.
+        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        (spawned.hold, spawned.reference) = (true, None);
+    }
     ask(request);
     Ok(())
 }
@@ -1049,6 +1216,14 @@ fn script_natives(calls: Vec<(u64, Vec<u64>)>) -> Result<(), String> {
 
 fn script_results() -> Vec<(Vec<Option<[u64; 4]>>, Vec<u64>)> {
     SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+}
+
+/// `leonida.spawned_vehicle()`: what the title's thread last read ([`Game::keep_spawned`]); the first call asks
+/// for it to be read.
+fn script_spawned() -> Option<[u64; 2]> {
+    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+    spawned.wanted = true;
+    if spawned.hold { None } else { spawned.reference }
 }
 
 fn script_look(x: f32, y: f32) {
@@ -1328,6 +1503,7 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         natives: script_natives,
         results: script_results,
         scratch: script_scratch_address,
+        spawned: script_spawned,
         look: script_look,
         exit: script_exit,
     });
@@ -1341,7 +1517,10 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
 
 #[cfg(test)]
 mod spawn_tests {
-    use super::{CallContext, call_native, model_key, murmur3_x64_128_low, spawn_call_target};
+    use super::{
+        CallContext, call_native, closest_vehicle_search, model_key, murmur3_x64_128_low, reference_of_entity,
+        spawn_call_target, spawned_id_and_entity_of,
+    };
 
     /// Writes the sum of its arguments, their count and whether both slot arrays are 16-byte aligned (0) into
     /// its first three result slots, as a native handler writes its results.
@@ -1376,6 +1555,33 @@ mod spawn_tests {
         assert_eq!(murmur3_x64_128_low(b"0123456789abcdefXYZ"), 0x99d3_7502_6c4a_901d);
         assert_eq!(model_key("The quick brown fox jumps over the lazy dog"), 0xbce4_e9fe_e2ad_86b3);
         assert_eq!(model_key("SANCHEZ"), model_key("sanchez"));
+    }
+
+    #[test]
+    fn the_spawned_vehicle_is_read_through_the_titles_own_code() {
+        // The title's bytes (build 1.0.2.1), each with the place it was at.
+        let spawn = [
+            0xE8, 0x35, 0xFC, 0xFF, 0xFF, 0x8B, 0x0D, 0xBF, 0x14, 0xA8, 0x03, 0xE8, 0x5A, 0xEE, 0xDB, 0x01, 0x48, 0x85,
+            0xC0, 0x74, 0x14, 0x48, 0x89, 0xC1, 0x31, 0xD2, 0xE8, 0x5B, 0x8A, 0x9D, 0xFD, 0x81, 0x0D, 0xA1, 0x14, 0xA8,
+            0x03, 0xFF, 0xFF, 0x01, 0x00,
+        ];
+        assert_eq!(spawned_id_and_entity_of(&spawn, 0x1_4301_1D66), Some((0x1_46A9_3230, 0x1_44DD_0BD0)));
+        // The two must name the same place.
+        let mut other = spawn;
+        other[33] ^= 1;
+        assert_eq!(spawned_id_and_entity_of(&other, 0x1_4301_1D66), None);
+        let handler = [
+            0xC5, 0xF8, 0x29, 0x02, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0xD9, 0xE8, 0x74, 0x12, 0x03, 0x00, 0xC5, 0xF8,
+            0x10, 0x03, 0x48, 0x8B, 0x46, 0x08,
+        ];
+        assert_eq!(closest_vehicle_search(&handler, 0x1_44A8_24FC), Some(0x1_44AB_3780));
+        let search = [
+            0x84, 0xC0, 0x74, 0x15, 0x4C, 0x89, 0xF1, 0x48, 0x89, 0xDA, 0x41, 0xB8, 0x02, 0x00, 0x00, 0x00, 0xE8, 0x43,
+            0x82, 0x50, 0xFD, 0xC5, 0xF8, 0x28, 0xF7,
+        ];
+        assert_eq!(reference_of_entity(&search, 0x1_44AB_3868), Some(0x1_41FB_BAC0));
+        // Twice in the code is not the one place it was taken for.
+        assert_eq!(reference_of_entity(&[search, search].concat(), 0x1_44AB_3868), None);
     }
 
     #[test]

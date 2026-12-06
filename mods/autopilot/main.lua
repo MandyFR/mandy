@@ -31,7 +31,6 @@ local SET_PED_KEEP_TASK                = 0xF043FD1068E2C789  -- ped, flag
 local CLEAR_PED_TASKS                  = 0xE9500D321E10C3ED  -- ped, flag, flag
 local CLEAR_AREA                     = 0x15882A4EC477D569  -- place, radius, flag
 local GET_ENTITY_HEADING             = 0x91D0AAF83DCF226A  -- entity -> degrees
-local GET_CLOSEST_VEHICLE              = 0xC9BAE7E4AD0BA2FC  -- place, radius, model (0: any), flags -> vehicle
 local SET_PED_INTO_VEHICLE             = 0x61E3F9C208A4F29D  -- ped, vehicle, seat (-1: the driver's)
 local SET_VEHICLE_ENGINE_ON            = 0x3465D18749B305EB  -- vehicle, on, at once, flag
 local GET_CLOSEST_VEHICLE_NODE_WITH_HEADING = 0x34DBCCABDC3002B3 -- place, *place, *heading, node type, float, flag
@@ -55,14 +54,11 @@ local STYLES = {
 
 -- The vehicles to spawn: models seen to spawn in the title (1.0.2.1). Only these: asking the title's spawn
 -- for a model it does not have ends the title.
--- `model` is the key the title knows the model by (MurmurHash3 x64 128, low half, of the lower-cased name): the
--- search for the spawned vehicle asks for that model only. Asked for any model, the title's search looks at every
--- vehicle around and crashes on some of them (a null it does not check, in its look at their seats).
 local VEHICLES = {
-  { key = "sultan",    name = "Sultan (car)",       command = "spawn sultan", model = 0x17e47fd641c94862 },
-  { key = "buffalo",   name = "Buffalo (car)",      command = "spawn buffalo", model = 0x4a107770fe63d53a },
-  { key = "dominator", name = "Dominator (car)",    command = "spawn dominator", model = 0x01a1ae9ab2380f78 },
-  { key = "sanchez",   name = "Sanchez (dirt bike)", command = "spawn sanchez", model = 0x10d323d555ac74db },
+  { key = "sultan",    name = "Sultan (car)",       command = "spawn sultan" },
+  { key = "buffalo",   name = "Buffalo (car)",      command = "spawn buffalo" },
+  { key = "dominator", name = "Dominator (car)",    command = "spawn dominator" },
+  { key = "sanchez",   name = "Sanchez (dirt bike)", command = "spawn sanchez" },
 }
 
 -- config.txt: `name = value` lines, `#` for comments. What is not there keeps the value here.
@@ -240,9 +236,9 @@ local function spawn_vehicle(road)
   local now = leonida.time()
   if road then
     -- The vehicle is made where the player stands and set on `road` with the player in it.
-    spawn = { stage = "before", at = now, tries = 14, road = road }
+    spawn = { stage = "spawn", at = now, tries = 40, road = road }
   else
-    spawn = { stage = "road", at = now, tries = 14 }
+    spawn = { stage = "road", at = now, tries = 40 }
   end
   tell("Spawning a vehicle (" .. VEHICLES[vehicle_choice].name .. ")")
 end
@@ -257,10 +253,7 @@ local function spawn_now()
   spawn.stage, spawn.at, spawn.asked = "find", leonida.time() + 0.3, nil
 end
 
--- The search for a vehicle. A vehicle's reference is two slots: the first is the same for every vehicle, the
--- second is the vehicle (it is what tells the spawned one from the one that was there).
-local GET_CLOSEST = function(v0, v1, flags, radius) return { GET_CLOSEST_VEHICLE, v0, v1, f(radius or 30), VEHICLES[vehicle_choice].model, flags or 70 } end
-local GET_HEADING = function() return { GET_ENTITY_HEADING, me[1], me[2] } end
+local take_spawned
 
 local function spawn_step(now)
   if not spawn or now < spawn.at or spawn.asked then return end
@@ -270,9 +263,8 @@ local function spawn_step(now)
     return
   end
   local v0, v1 = leonida.vector_slots(x, y, z)
-  if spawn.stage == "before" then
-    -- The vehicle nearest now: the spawned one is another.
-    spawn.asked = natives("before", { GET_CLOSEST(v0, v1), GET_CLOSEST(v0, v1), GET_HEADING() })
+  if spawn.stage == "spawn" then
+    spawn_now()
   elseif spawn.stage == "road" then
     -- The node's place goes to slots 0 to 3 of the scratch, its heading to slot 4.
     local place, heading = leonida.native_scratch(0), leonida.native_scratch(4)
@@ -284,28 +276,15 @@ local function spawn_step(now)
     -- Asked three ways at once (any road, main roads only, the side of the road), each into its own slots:
     -- place at 0, 8 and 16, heading at 4 and 12.
     spawn.asked = natives("road", {
-      GET_CLOSEST(v0, v1),
-      GET_CLOSEST(v0, v1),
-      GET_HEADING(),
       { GET_CLOSEST_VEHICLE_NODE_WITH_HEADING, v0, v1, place, heading, 1, f(3), 0 },
       { GET_CLOSEST_VEHICLE_NODE_WITH_HEADING, v0, v1, leonida.native_scratch(8), leonida.native_scratch(12), 0, f(3), 0 },
       { GET_POSITION_BY_SIDE_OF_ROAD, v0, v1, 0, leonida.native_scratch(16) },
     })
   elseif spawn.stage == "find" then
-    local list = { GET_CLOSEST(v0, v1) }
-    spawn.asked = natives("closest", list)
+    -- The vehicle the title's spawn made, from the title itself: nothing until it is there (its model may
+    -- have to be loaded first).
+    take_spawned(leonida.spawned_vehicle())
   end
-end
-
--- What was there before the spawn (the nearest vehicles by both searches, the one the player is in) and the
--- way the player faces: the first three answers of the batch.
-local function before_spawn(batch)
-  spawn.old = {}
-  for i = 1, 2 do
-    if batch[i] and batch[i][1] ~= 0 then spawn.old[batch[i][2]] = true end
-  end
-  if vehicle then spawn.old[vehicle[2]] = true end
-  spawn.heading = batch[3] and leonida.bits_f32(batch[3][1]) or nil
 end
 
 -- The node the title found: a vector written as three floats, either one after the other or one a slot.
@@ -314,8 +293,6 @@ local function road_found(batch)
   spawn.asked = nil
   local raw, from = batch.scratch, spawn.from
   local road = nil
-  before_spawn(batch)
-  for _ = 1, 3 do table.remove(batch, 1) end
   say(string.format("road lookup from %.1f %.1f %.1f, scratch %s", from[1], from[2], from[3], raw and #raw or "none"))
   if raw then
     local function hex(i) return string.format("%x", raw[i]) end
@@ -349,27 +326,11 @@ local function road_found(batch)
   spawn_now()
 end
 
-local function take_spawned(batch)
+take_spawned = function(v1, v2)
   if not spawn then return end
-  spawn.asked = nil
-  -- The first vehicle found that was not the nearest one before the spawn; that one only when nothing else
-  -- comes.
-  local found, fallback, seen = nil, nil, {}
-  for i = 1, #batch do
-    local v = batch[i]
-    seen[i] = v and string.format("%x", v[2] or 0) or "-"
-    if v and v[1] ~= 0 then
-      if not (spawn.old and spawn.old[v[2]]) then found = found or v else fallback = fallback or v end
-    end
-  end
-  if not spawn.logged or not found ~= not spawn.logged_found then
-    local old = {}
-    for ref in pairs(spawn.old or {}) do old[#old + 1] = string.format("%x", ref) end
-    say("spawn: before " .. table.concat(old, " ") .. ", found " .. table.concat(seen, " "))
-    spawn.logged, spawn.logged_found = true, found
-  end
-  if not found and spawn.tries <= 1 then found = fallback end
+  local found = v1 and v2 and { v1, v2 } or nil
   if me and found then
+    say(string.format("spawn: the title's vehicle %x", found[2]))
     local list = {
       { SET_PED_INTO_VEHICLE, me[1], me[2], found[1], found[2], -1 },
       { SET_VEHICLE_ENGINE_ON, found[1], found[2], 1, 1, 0 },
@@ -391,7 +352,7 @@ local function take_spawned(batch)
     spawn.at = leonida.time() + 0.25
     if spawn.tries <= 0 then
       spawn = nil
-      tell("No vehicle was found after the spawn", 8)
+      tell("No vehicle came from the spawn", 8)
     end
   end
 end
@@ -566,13 +527,6 @@ local function answers()
         tell(string.format("Benchmark start: %.0f %.0f %.0f, heading %.0f", x, y, ground, heading % 360), 6)
       else
         tell("The benchmark start was not saved: no heading from the title", 6)
-      end
-    elseif what == "closest" then
-      take_spawned(batch)
-    elseif what == "before" then
-      if spawn then
-        before_spawn(batch)
-        spawn_now()
       end
     elseif what == "road" then
       road_found(batch)

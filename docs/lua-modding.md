@@ -246,6 +246,8 @@ keep them on your machine.
     `leonida.native_scratch(i)` is the address of slot `i` (0 to 31, 8 bytes each) of a scratch zeroed before each
     batch, for a native that writes what it finds through a pointer; what the batch left there is the batch's
     `scratch` (32 integers).
+    `leonida.spawned_vehicle()` gives the two slots of the vehicle `leonida.game("spawn ...")` made last, as the
+    natives take a vehicle: nil until the title has made it, and from the moment the next spawn is asked.
   - `leonida.look(x, y)` pushes the right stick that far (-1..1 each axis) until told otherwise: part of the way, so
     the view turns slowly and with no steps, which held keys cannot do.
   - `leonida.exit([seconds])` ends the run (two seconds on by default).
