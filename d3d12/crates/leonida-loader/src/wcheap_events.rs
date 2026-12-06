@@ -279,11 +279,14 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
         object_ring as *const () as usize,
         buffer_release as *const () as usize,
     ];
+    let mut placed = 0;
+    let mut missing: Vec<&'static str> = Vec::new();
     for (i, ((name, f, row), hook)) in TABLE.iter().zip(hooks).enumerate() {
         // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
         match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[*row]) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (buffer objects)", f.rva);
+                placed += 1;
                 if i == 6 {
                     BORROWED_SEEN.store(true, Ordering::Release);
                 }
@@ -293,12 +296,15 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
                 // The ends go first, then what begins: a failure among the first five stops the rest and nothing
                 // is told. The object rings and the release of a buffer on borrowed memory are not needed to be
                 // correct, only to be complete.
+                missing.push(name);
                 if i < 5 {
+                    crate::event_hooks::record(crate::event_hooks::Group::BufferObjects, placed, missing);
                     return false;
                 }
             }
         }
     }
+    crate::event_hooks::record(crate::event_hooks::Group::BufferObjects, placed, missing);
     READY.store(true, Ordering::Release);
     tracing::info!("LEONIDA_EVENT_MEMORY: the title's creations, locks and releases of buffers are heard (buffer objects)");
     // The sink is given when the runtime's modules are made, after the image is loaded: told then if not yet.

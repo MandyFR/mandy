@@ -234,6 +234,31 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(crate::event_memory::checking)
 }
 
+/// A line of the check: at the info level with `LEONIDA_EVENT_MEMORY=check`, where a tester reads it, at the
+/// debug level otherwise.
+macro_rules! check_line {
+    ($($arg:tt)*) => {
+        if crate::event_memory::checking() {
+            tracing::info!($($arg)*)
+        } else {
+            tracing::debug!($($arg)*)
+        }
+    };
+}
+
+/// Whether a line of the check may go out now: with `LEONIDA_EVENT_MEMORY=check` at most one a second for the
+/// line that asks (`last` is its own clock, in milliseconds since the first ask, plus one); always otherwise.
+fn check_line_due(last: &AtomicU64) -> bool {
+    if !crate::event_memory::checking() {
+        return true;
+    }
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let before = last.load(Ordering::Relaxed);
+    (before == 0 || now.saturating_sub(before) >= 1000)
+        && last.compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -376,9 +401,17 @@ fn fill(card: &'static Card) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        let checks = if cfg!(feature = "diagnostics") && crate::event_memory::checking() {
+            "title memory is compared with what went up at each flip and at each list's submission \
+             (LEONIDA_EVENT_MEMORY=check), the lines of it at info; nothing fetched back, no guards"
+        } else if crate::event_memory::checking() {
+            "nothing compared (LEONIDA_EVENT_MEMORY=check compares only in a diagnostics build), nothing fetched back, no guards"
+        } else {
+            "nothing compared, nothing fetched back, no guards"
+        };
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+             title's announcements through the copy queue; {checks}"
         );
         return true;
     }
@@ -621,9 +654,10 @@ fn check() {
     for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
         c.fetch_add(v, Ordering::Relaxed);
     }
-    if bytes > 0 || unread > 0 {
+    static FLIP_LINE: AtomicU64 = AtomicU64::new(0);
+    if (bytes > 0 || unread > 0) && check_line_due(&FLIP_LINE) {
         let first: Vec<String> = first.iter().map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}")).collect();
-        tracing::debug!(
+        check_line!(
             "the fed graphics heap at the flip: {bytes} bytes of title memory differ from what went up, in {pages} pages \
              of 4 KiB, {in_own} of them in the card's own ranges; by part: {}; the first (address, the byte that went \
              up > the byte there now) {}; {unread} bytes could not be read",
@@ -641,7 +675,11 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     let [flips, bytes, pages, own] = CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
-    tracing::debug!(
+    static REPORT_LINE: AtomicU64 = AtomicU64::new(0);
+    if !check_line_due(&REPORT_LINE) {
+        return;
+    }
+    check_line!(
         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
     );
@@ -672,7 +710,11 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    static FRAME_LINE: AtomicU64 = AtomicU64::new(0);
+    if !check_line_due(&FRAME_LINE) {
+        return;
+    }
+    check_line!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \

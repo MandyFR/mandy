@@ -1473,7 +1473,7 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
         ("a draw packet's build", &e.drawpacket_build, drawpacket_built as *const () as usize, DRAWPACKET_BUILD),
         ("a view's finish job", &e.view_finish, view_finished as *const () as usize, VIEW_FINISH),
     ];
-    for (name, f, hook, row) in detours {
+    for (placed, (name, f, hook, row)) in detours.into_iter().enumerate() {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
@@ -1483,10 +1483,12 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
                     "hook {name} at title+{:#x} not placed: {e}; the hooks after it are not placed and the                      graphics heap is not fed ({EVENT_MEMORY_ENV})",
                     f.rva
                 );
+                crate::event_hooks::record(crate::event_hooks::Group::Heap, placed, vec![name]);
                 return false;
             }
         }
     }
+    crate::event_hooks::record(crate::event_hooks::Group::Heap, 17, Vec::new());
     heapfeed::hooks_in();
     tracing::info!("{EVENT_MEMORY_ENV}: all 17 heap event hooks in; the title's statements that a range of the graphics heap is written are heard");
     true

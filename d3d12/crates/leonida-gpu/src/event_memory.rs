@@ -48,6 +48,11 @@ pub(crate) fn checking() -> bool {
     asked() == Asked::Check
 }
 
+/// Whether `LEONIDA_HEAP_TWIN` keeps the graphics heap, which excludes feeding it (for the start's line).
+pub fn twin_keeps_heap() -> bool {
+    crate::heap_twin::asked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

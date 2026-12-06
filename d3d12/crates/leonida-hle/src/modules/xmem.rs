@@ -3735,6 +3735,14 @@ pub(crate) fn module() -> HleModule {
         set_heap_sink();
         set_buffer_object_sink();
         set_root_size_sink();
+        // The three groups of hooks were placed when the image was loaded and the three sinks are given now: say once
+        // what is in and whether the heap is taken over (`LEONIDA_EVENT_MEMORY`).
+        let why = if leonida_gpu::event_memory::twin_keeps_heap() {
+            "LEONIDA_HEAP_TWIN keeps it, the two exclude each other"
+        } else {
+            "the GPU layer's feed is not on"
+        };
+        leonida_loader::event_hooks::say(leonida_gpu::event_feed::on(), why);
     }
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]

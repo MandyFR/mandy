@@ -98,8 +98,10 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     if !crate::heap_events::asked() || !crate::hooks::is_build_1_0_2_1(hash) {
         return false;
     }
-    for (name, s, hook, row) in
+    for (placed, (name, s, hook, row)) in
         [("the graphics root view setter", &GRAPHICS, graphics as *const () as usize, 0), ("the compute root view setter", &COMPUTE, compute as *const () as usize, 1)]
+    .into_iter()
+    .enumerate()
     {
         let f = &s.function;
         // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
@@ -107,10 +109,12 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (root view sizes)", f.rva),
             Err(e) => {
                 tracing::warn!("hook {name} at title+{:#x} not placed: {e}; root views have no size (LEONIDA_EVENT_MEMORY)", f.rva);
+                crate::event_hooks::record(crate::event_hooks::Group::RootSizes, placed, vec![name]);
                 return false;
             }
         }
     }
+    crate::event_hooks::record(crate::event_hooks::Group::RootSizes, 2, Vec::new());
     IN.store(true, Ordering::Release);
     told_hooked();
     true
