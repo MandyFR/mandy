@@ -10,11 +10,32 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 
 - The shadow copy of the heap that port keeps is replaced by our own default-heap card buffer (made at the first
   placement from the reservation `event_heap_reserved` notes).
-- The copy queue that port drains on its own queue is replaced by a copy list put at the head of our submission
-  (`heapfeed::send`, called from `Host` before the other lists), so copies are ordered before the draws that read
-  them without a second queue.
-- `check` mode does not track the title's reads of the heap, and the views the source keeps on the heap's buffer
-  are not made.
+- The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
+  the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
+  wait at a value already signalled, put once before the lists of the submission that follows the copies
+  (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
+  it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
+  their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
+  (a barrier between runs in one list). Where ours differs: only the heap's copies go there (the buffer objects'
+  copies, `objfeed`, are still one list at the head of the submission); the aliasing barrier the lists' queue took
+  after the copies (the title's buffers placed over the heap are used where the copies went in through the heap's
+  one buffer) is one list made once, sent first among a submission's lists when copies went; our runs take a quick
+  path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
+  is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
+  for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
+  finished, as in the port. `LEONIDA_EVENT_COPY_QUEUE=0` sends the copies as before, in a list at the head. The
+  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
+  sent, megabytes, lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
+  time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
+- `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
+  the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
+  the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
+  them (`Follow`, settled counts) and the bytes that differ at a flip crossed with the ranges lists read since the flip
+  before. The lines are at info, one a second at most, counters and names of parts only. Left out against the model
+  followed: the asker's kind and program of each range (our binds do not tell them), the host queue and released parts,
+  and the lines that said a differing range in full with its addresses; asks of more than 1 MiB are counted, not
+  compared, and unordered views and copy destinations are not told apart from reads (both ask for a refresh). The views
+  the source keeps on the heap's buffer are not made.
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not
@@ -37,11 +58,32 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 
 - The shadow copy of the heap that port keeps is replaced by our own default-heap card buffer (made at the first
   placement from the reservation `title_heap_reserved` notes).
-- The copy queue that port drains on its own queue is replaced by a copy list put at the head of our submission
-  (`heapfeed::send`, called from `Host` before the other lists), so copies are ordered before the draws that read
-  them without a second queue.
-- `check` mode does not track the title's reads of the heap, and the views the source keeps on the heap's buffer
-  are not made.
+- The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
+  the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
+  wait at a value already signalled, put once before the lists of the submission that follows the copies
+  (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
+  it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
+  their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
+  (a barrier between runs in one list). Where ours differs: only the heap's copies go there (the buffer objects'
+  copies, `objfeed`, are still one list at the head of the submission); the aliasing barrier the lists' queue took
+  after the copies (the title's buffers placed over the heap are used where the copies went in through the heap's
+  one buffer) is one list made once, sent first among a submission's lists when copies went; our runs take a quick
+  path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
+  is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
+  for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
+  finished, as in the port. `LEONIDA_EVENT_COPY_QUEUE=0` sends the copies as before, in a list at the head. The
+  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
+  sent, megabytes, lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
+  time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
+- `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
+  the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
+  the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
+  them (`Follow`, settled counts) and the bytes that differ at a flip crossed with the ranges lists read since the flip
+  before. The lines are at info, one a second at most, counters and names of parts only. Left out against the model
+  followed: the asker's kind and program of each range (our binds do not tell them), the host queue and released parts,
+  and the lines that said a differing range in full with its addresses; asks of more than 1 MiB are counted, not
+  compared, and unordered views and copy destinations are not told apart from reads (both ask for a refresh). The views
+  the source keeps on the heap's buffer are not made.
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not
@@ -124,11 +166,12 @@ as nothing in `Sparse::new` does).
 - `sparse`: the two switches `LARP_RT_WHOLE` and `LARP_WINE_NO_SPARSE` are `LEONIDA_RT_WHOLE` and
   `LEONIDA_WINE_NO_SPARSE`. Reason: the other port's name may not appear.
 - `sparse`: `crate::host::on_wine` is added to `host.rs` as the model has it. No difference.
-- `host.rs`: `Host::tiles_send(unmaps, send)` and `Host::geometry_tiles_sent()` have the model's signatures. Their bodies
-  are not the model's: ours has one host queue (`send` is given it; the model's wait of its graphics queue for the
-  compute flights, its mark for the compute queues and its fence signalled for the copy queue are about queues ours
-  does not have). Reason: the model's queue set (graphics, compute, copy) is being ported by another change, which
-  gives these two their bodies; until then they are the one-queue forms.
+- `host.rs`: `Host::tiles_send(unmaps, send)` and `Host::geometry_tiles_sent()` have the model's signatures. The queue set
+  differs: ours runs the lists and the mappings on one host queue (`send` is given it, so the model's wait of its
+  graphics queue for the compute flights and its mark for the compute queues are not needed), and the copy queue is
+  the one `copy_queue` makes. The model's fence for the copy queue is `copy_queue::tiles_sent` (signalled on the host
+  queue behind the mappings) and `copy_queue::behind_tiles` (the copy queue's wait for it before a copy into a piece),
+  as the model's `geometry_tiles_sent` and `copies_behind_tiles`; the pieces call the second, a later step.
 - `hostmem`: the model's, with: the pool names are the English fallbacks (our core has no translation table); the
   streamed textures' allocator heaps are counted as 0 (`crate::texheap`, D3D12 Memory Allocator: not in our layer);
   the kept mip textures' bytes are 0 until the mip handles are ported (the next step); the title's

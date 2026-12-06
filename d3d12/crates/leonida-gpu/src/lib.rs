@@ -133,6 +133,8 @@ mod objfeed;
 #[cfg(windows)]
 mod staging;
 #[cfg(windows)]
+mod copy_queue;
+#[cfg(windows)]
 mod heapfeed;
 mod fresh_stats;
 #[cfg(windows)]
