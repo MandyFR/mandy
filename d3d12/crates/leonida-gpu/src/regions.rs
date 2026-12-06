@@ -149,6 +149,19 @@ pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
     WC_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(base, n)| base <= at && end <= base + n)
 }
 
+/// Whether any of `[at, at + len)` lies in the write-combined heap.
+pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
+    if !ANY_WC_HEAP.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    WC_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(base, n)| base < end && at < base + n)
+}
+
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined heap's ([`WC_HEAP`]).
 pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
     (kind, flags, protect) == WC_HEAP
