@@ -4597,7 +4597,9 @@ pub(crate) fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
-        let _fault = crate::timeline::span("a fault looked at");
+        use leonida_core::title_stats::{Cat, enter};
+        // A span of what it turned out to be (with a timeline), and `LEONIDA_TITLE_THREAD_STATS`.
+        let mut entry = enter(Cat::Declined);
         #[cfg(feature = "diagnostics")]
         let _timed = FaultTimed(std::time::Instant::now(), page_ask());
         // SAFETY: the system passes the exception being dispatched.
@@ -4625,6 +4627,7 @@ pub(crate) fn install() {
                     if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION {
                         rearm_guard((r.NumberParameters >= 2).then(|| r.ExceptionInformation[1]));
                     }
+                    entry.set(Cat::OurCopy);
                     fail(exit)
                 }
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -4632,6 +4635,7 @@ pub(crate) fn install() {
                     && r.ExceptionInformation[0] == READ
                     && came_back(r.ExceptionInformation[1], false) =>
                 {
+                    entry.set(Cat::WatchRead);
                     EXCEPTION_CONTINUE_EXECUTION
                 }
                 None => EXCEPTION_CONTINUE_SEARCH,
@@ -4644,6 +4648,7 @@ pub(crate) fn install() {
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            entry.set(Cat::WatchStore);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Another thread may have opened the block since this one faulted
@@ -4654,6 +4659,7 @@ pub(crate) fn install() {
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
+                entry.set(Cat::WatchOpen);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             #[cfg(feature = "diagnostics")]
@@ -4674,15 +4680,23 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                 }
+                entry.set(Cat::WatchOpen);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
         if writable(at) {
+            entry.set(Cat::WatchOpen);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         match ours {
-            Some(exit) => fail(exit),
-            None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
+            Some(exit) => {
+                entry.set(Cat::OurCopy);
+                fail(exit)
+            }
+            None if came_back(at, true) => {
+                entry.set(Cat::WatchRead);
+                EXCEPTION_CONTINUE_EXECUTION
+            }
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }

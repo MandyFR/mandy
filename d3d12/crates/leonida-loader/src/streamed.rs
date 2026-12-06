@@ -148,6 +148,7 @@ extern "system" fn chunks_placed(map: *const u8) -> u64 {
     let original: extern "system" fn(*const u8) -> u64 =
         unsafe { std::mem::transmute(PLACE_AS_WAS.load(Relaxed)) };
     if let (Some(sink), Some(windows)) = (SINK.get(), windows()) {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
         // SAFETY: the map the title passed, alive for this call.
         let chunks = physical_chunks(unsafe { map_bytes(map) });
         (sink.placed)(windows, &chunks);
@@ -165,6 +166,7 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
     if is_physical & 0xff != 0
         && let (Some(sink), Some(windows)) = (SINK.get(), windows())
     {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
         (sink.released)(windows, address as usize, size as usize, false);
     }
     original(address, size, is_physical)
@@ -178,6 +180,7 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP_AS_WAS.load(Relaxed)) };
     if let (Some(sink), Some(windows)) = (SINK.get(), windows()) {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
         // SAFETY: the map the title passed, alive for this call.
         let bytes = unsafe { map_bytes(map) };
         for (address, size) in leaving_in_map(bytes) {

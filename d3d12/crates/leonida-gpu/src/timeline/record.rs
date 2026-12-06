@@ -329,6 +329,14 @@ impl Drop for Span {
     }
 }
 
+/// A span of ours on a title thread, timed by `leonida_core::title_stats` (the same
+/// performance counter): kept as [`span`] keeps one. Safe in an exception handler.
+fn title_span(name: &'static str, t0: u64, t1: u64) {
+    if on() && !in_recorder() && micros(t1.saturating_sub(t0)) >= SHORTEST {
+        put(Kind::Span, name, (t0, t1), 0, 0, 0);
+    }
+}
+
 /// List calls closer than this (microseconds) are one event.
 const RUN_GAP: u64 = 10;
 
@@ -1243,7 +1251,14 @@ fn asked() -> Option<&'static Asked> {
                 stall_ms: stall_ms.as_deref(),
             };
             match parse_config(inputs, frequency(), Instant::now(), ticks()) {
-                Ok(asked) => asked,
+                Ok(asked) => {
+                    if asked.is_some() {
+                        // Our faults, emulated instructions, hooks and HLE calls on the title's
+                        // threads become spans of their own (`leonida_core::title_stats`).
+                        leonida_core::title_stats::set_sink(title_span);
+                    }
+                    asked
+                }
                 Err(reason) => {
                     tracing::warn!(
                         reason,

@@ -142,6 +142,7 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         // SAFETY: by the caller.
         return unsafe { real(to, from, n) };
     }
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HookCopy);
     let same = |at: usize, offset: usize, len: usize| {
         // SAFETY: both are the title's, the one read-only by our hand, the other read by it next.
         unsafe { std::slice::from_raw_parts(at as *const u8, len) == std::slice::from_raw_parts(from.add(offset), len) }
@@ -161,6 +162,7 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
         // SAFETY: the title's, as it asked for it.
         return unsafe { real(to, byte, n) };
     }
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HookCopy);
     let same = |at: usize, _: usize, len: usize| {
         // SAFETY: the title's, read-only by our hand.
         unsafe { std::slice::from_raw_parts(at as *const u8, len) }.iter().all(|&there| there == byte as u8)

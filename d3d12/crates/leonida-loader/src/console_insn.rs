@@ -737,7 +737,35 @@ fn replaced(rip: usize, code: &[u8]) -> bool {
 ///
 /// # Safety
 /// `ctx` is the faulting thread's context, from the exception being dispatched.
+#[cfg(test)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+    let mut entry = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Exception);
+    // SAFETY: forwarded from the caller.
+    unsafe { emulate_into(ctx, &mut entry) }
+}
+
+/// The category of `LEONIDA_TITLE_THREAD_STATS` an emulated instruction counts in.
+fn stats_cat(what: ConsoleOnly) -> leonida_core::title_stats::Cat {
+    use leonida_core::title_stats::Cat;
+    match what {
+        ConsoleOnly::Clwb => Cat::InsnClwb,
+        ConsoleOnly::Monitorx => Cat::InsnMonitorx,
+        ConsoleOnly::Mwaitx => Cat::InsnMwaitx,
+        ConsoleOnly::Clzero => Cat::InsnClzero,
+        ConsoleOnly::ClzeroLoop { .. } => Cat::InsnClzeroLoop,
+        ConsoleOnly::Rdpru => Cat::InsnRdpru,
+        ConsoleOnly::Extrq { .. } | ConsoleOnly::Insertq { .. } => Cat::InsnSse4a,
+        ConsoleOnly::Rdpid(_) => Cat::InsnOther,
+        ConsoleOnly::Ud2 => Cat::Exception,
+    }
+}
+
+/// Emulates the instruction that faulted (see `emulate` above for what it returns), `entry` told which
+/// instruction it was (`LEONIDA_TITLE_THREAD_STATS`, timeline spans).
+///
+/// # Safety
+/// `ctx` is the faulting thread's context, from the exception being dispatched.
+pub(crate) unsafe fn emulate_into(ctx: &mut CONTEXT, entry: &mut leonida_core::title_stats::Entry) -> i32 {
     let rip = ctx.Rip as usize;
     // The same few instructions fault again and again: their bytes are asked about once.
     let known = if remembers() { CODE.with(Cell::get) } else { [(0, 0); 8] };
@@ -777,6 +805,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     if what != ConsoleOnly::Ud2 {
         sites::count(rip, what);
     }
+    entry.set(stats_cat(what));
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
