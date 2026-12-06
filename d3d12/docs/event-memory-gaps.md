@@ -26,7 +26,7 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   under the read lock, makes with none and stores under the write lock), and `copy_holding`. A raw view with no length
   now reaches to the end of the heap (`Shadow::left`, as in the model), not to the end of its buffer. No typed-view grid
   (`on_element`, `Lines`) is made, on the reading (not measured in game) that the descriptors here read a typed view off its element through the raw view
-  (`byteviews`, `listed_raw`). The buffer objects' copy queue sends and the `LEONIDA_EVENT_COPY_QUEUE=0` list lost
+  (`byteviews`, `listed_raw`). The buffer objects' copy queue sends lost
   their aliasing barrier for the same reason (each object's card side is one buffer in a heap of its own).
 - The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
   the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
@@ -38,7 +38,7 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
   is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
   for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
-  finished, as in the port. `LEONIDA_EVENT_COPY_QUEUE=0` sends the copies as before, in a list at the head. The
+  finished, as in the port. The
   frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
   sent, megabytes, lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
   time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
@@ -107,7 +107,7 @@ without the switch nothing is placed). Where ours differs from the model followe
 - The model's copy for an object is a host copy made inside its `shadow`, whose upload memory and per-object lookup
   go through that module. Ours is `objfeed`: a card buffer of the object's own over a default heap, made at the
   first placement (`port::place_for`), whole bytes queued at the first use and at each close of a write lock, and
-  sent to the copy queue with the fed heap's copies (`copy_queue`; `LEONIDA_EVENT_COPY_QUEUE=0`: recorded in one list that goes first among a submission's lists). `shadow` got three
+  sent to the copy queue with the fed heap's copies (`copy_queue`). `shadow` got three
   small calls only: `meets_registered`, the class's leave at `gpu_writes`, and the copies' destination in
   `list::buffer_copy`.
 - The object is made at the return of the title's creation only. The model also registers it inside the creation
@@ -508,8 +508,7 @@ objects the title creates are told to `texevents` (the host copy of one it fills
   in lists at the head of the submission's own call: that is the difference that cost 45 % of the frame rate, and it is
   gone. The model sends the textures' uploads on its graphics queue, not on the copy queue (their copies move
   textures between states, which a copy queue cannot do); only the pieces' buffer bytes use the copy queue.
-  Differences: with the copy queue off (`LEONIDA_EVENT_COPY_QUEUE=0`, which the model has no equivalent of) the pieces' bytes
-  are a send of their own on the host queue, never a head list. The model's `graphics_send` (an order behind its
+  Differences: The model's `graphics_send` (an order behind its
   compute flights: ours has no compute queue), `sends_signal`, `cardzones`/`submitzones` markers, `keep_small` (the
   recorders are reused once the submission has finished) and `object_send` (the video planes' uploads: no video hook
   here) are left out; `card_sent` is called after each send as the model does.
@@ -674,3 +673,56 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     `fed_bytes`), `regions::{told, graphics_heap}`: none is in the tree.
   - The model's per-thread set of views of per-frame memory is a `thread_local!` of an `Arc` (a destructor): it has to
     be a table under a lock indexed by the thread's id, as the other thread notes of the block are.
+## The one Shadow, step 2: `holding_span`, `Kept`, `Plan`, `Seen`, `copy_holding` (`leonida-gpu` `shadow`, `heapfeed`)
+
+- `holding_span`, `Kept` (and its `KEPT` of 4), `Plan`, `Seen` and `copy_holding` are the model's, in `shadow::lookup` (our `planned`
+  and the kept answer ahead of `FOUND`) and `heapfeed` (`FED`, set when the fed heap's copy is made, as the model's `OnceLock`).
+  Closed: the fed heap's copy is made with no lock of the table held (before, `fed_for` ran under the table's write lock, which
+  every recording thread's find waits for), and the table is read, not written, for the answers of every ask after the first.
+- Where ours differs, and why:
+  - `Kept` is a table under a lock by `host::thread_id()` (16 tables, a thread takes the one of its id; at most 16 threads each;
+    the oldest ids go) and not a `thread_local` with a destructor, which the title's threads must not get (a thread-exit
+    callback of ours aborts the title with `0xC0000409`). The model's answer is an `Rc<Arc<Shadow>>` counted on its thread
+    alone (`Found::Kept`); a table under a lock holds an `Arc` (an `Rc` is not `Send`), so the answer takes the copy's own
+    count, as `Found::Shared` does in the model, and `find` keeps returning `Arc<Shadow>`: ours has no `Found`. The saving
+    the model's `Rc` makes (no write to the line of the copy's count) is not made; the saving of the table's lock is.
+  - `OPENED` of the model is `BUFFERS_CHANGED` here, which our `buffers()` (the write lock) already counts.
+  - Our write lock is `buffers()` and our read lock `buffers_read()`; the model's are `buffers_mut()` and `buffers()`. Not
+    renamed: every other caller of ours uses these names.
+  - Our old `Plan` (the stale-pages plan of `CopiedState`) is `StalePlan` now: the name was taken.
+  - `Plan` has `Owned`, `Fed` and `Mirrored` only: ours has no buffer objects (`Uploaded`), no `first_sends`, `no_upload`
+    nor `owned_upload_held`. A taken buffer's bytes go up with `objfeed::owned_up` under the write lock, as before.
+  - `Mirrored` copies are still made under the write lock, as before: their making (`note_carded`, the elision book in
+    `shadow/elide`) is registered in the same place as the table's entry, and a copy made and let go would run
+    `elide_gone` for a copy `elide::made` never saw.
+  - `Plan::Fed` is decided by `event_memory::on()` and the answer of `heapfeed::fed_for` (which refuses a buffer outside the
+    fed part) and not by `feeding`/`heap_buffer` under the read lock: our `fed_for` makes its own decisions (`PART`, `beside`).
+    Where it answers `None` the copy is the mirrored one.
+  - The model's span-keeping answers only the fed heap (`shadow.fed`): ours has no such flag, so the answer is the fed copy
+    of `heapfeed::copy_holding` (`Arc::ptr_eq`).
+  - The comments' addresses of the title's functions (in `view_extent`) are not copied, and `view_extent`, `fed_copy`'s grids
+    (`Lines`, `on_element`) and `copy_holding`'s callers in `descriptor::host` and `draw` are not ported yet.
+- Not closed: `fed_copy` with `Lines` and `on_element` (typed views of a copy placed over a heap of the layer's on the
+  element grid); `Found`; the flag `fed` on `Shadow`.
+- Seen in ours, not in the model (to remove or justify): `copy_queue::behind` keeps one `waited` value for all host queues
+  (the model's `copy_waited` is by queue, `host.rs` `behind_copies`): ours waits less, and a second host queue is not made to
+  wait. The two designs of the wait are the same otherwise (one signal per submission, wait unless the fence is reached).
+- Texture block, review fixes (B): `texevents::READ` keeps at most 64 buffers (`READ_MOST`: the table was never let go of a
+  thread that ended); the child process of `event_textures::tests` is checked to have run 1 test.
+- Closed: the fallbacks without the copy queue (`heapfeed::record`, the rest of `objfeed::send`, `texsend::pieces_send` without the
+  queue) and the switch `LEONIDA_EVENT_COPY_QUEUE` are removed, as the model has none: the copy queue always carries the copies.
+  Where it cannot be made (`copy_queue::queue`), the copies do not go up and it is said once; to diagnose, turn off
+  `LEONIDA_EVENT_MEMORY` altogether, which brings the old path back. `copy_queue::available` and `wanted` went with them, and
+  `heapfeed::send` returns nothing (no list to put first). The graphics-queue upload of readback objects (`objfeed::record`
+  for `graphics` copies) is still there: the model sends it apart, after the graphics send, UAV barrier first and no transition.
+- Audit of the maintainer (not done, in this order): `objfeed` readback uploads in a send of their own; `make_card`, one heap
+  per object, for the model's `owned_title_buffer` copies; `AWAY`/`rest_send` for the model's `own_use`/`own_back` in the
+  list before it closes; `retire((buffers, textures))` in `texsend` for the buffers alone; the pager's hooks
+  (`pieces::released`, `texevents::unmapped`), `watch::our_write` at the landing of readbacks, `object_send`, `take_open_uses`.
+- Levers of the copy volume, against the model: `behind_copies` is `copy_queue::behind` (one `waited` for all queues, the
+  model's is by queue); `copy_runs`/`copy_runs_core`/`Spans` is `copy_queue::runs` (present); one list and one signal per
+  submission is `copy_queue::send` + `signal` (present); `small_and_heap_send` (one `copy_send_refs` for heap, objects,
+  taken and pieces) is not: ours sends three times; heapfeed `written`/`outside`/`cards_own` are present and as the model's.
+  `heap_feed.rs` (`LEONIDA_HEAP_FEED`, own ring and drain thread, `u64` ranges) duplicates `heapfeed.rs` in `cards_own`,
+  `written`, `flipped` and the ranges' helpers (`less`, `sorted_joined` for `outside`); `heapfeed.rs` is the closer to the
+  model's `heapfeed.rs` (same signatures, same `Event`, same `outside`).
