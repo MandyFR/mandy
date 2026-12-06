@@ -245,7 +245,10 @@ def join_resource(rows, index, read, check_gap=True):
     blob = read(row)
     chunks = 1
     parsed = parse_rbf0(blob, string_limit=None)
-    if parsed["complete"] or row["size"] != MAX_CHUNK:
+    # Only a first chunk that is still truncated has continuations. A full
+    # 64 KiB chunk whose parse ended as trailing/bad is final: joining the
+    # next stream would swallow an unrelated resource.
+    if parsed["status"] != "truncated" or row["size"] != MAX_CHUNK:
         return blob, chunks, parsed
     j = index + 1
     while j < len(rows) and chunks < MAX_CHUNKS and len(blob) < MAX_BYTES:
