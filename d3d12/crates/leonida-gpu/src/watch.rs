@@ -1603,6 +1603,8 @@ thread_local! {
     pub(crate) static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`port_guard`], for what this thread does.
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`open_fast`], for what this thread does.
+    pub(crate) static OPEN_FAST_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The blocks a thread holding [`GUARDS`] shared is changing the state of
@@ -2003,6 +2005,98 @@ pub(crate) fn opened_for_writing(at: usize) {
     open_faulted(at);
 }
 
+/// Whether a write fault that follows the thread's last one block by block
+/// opens the guarded blocks ahead of it too (`LEONIDA_WATCH_OPEN_FAST=1`, off
+/// by default; A/B-able by that name): 2, 4, ... up to [`OPEN_AHEAD_MOST`]
+/// blocks a fault while the thread goes on writing in order.
+///
+/// What a fault costs (findings.md, the row of the faults' page question): 84 us, the wait for the
+/// guards' lock and the change of protection, not the question; 472 faults a
+/// frame and 43.8 ms of the title's threads on an RTX 4070 (`watch_open`,
+/// `LEONIDA_TITLE_THREAD_STATS`). A title filling a buffer page by page took
+/// one fault, one wait and one `VirtualProtect` a page. Opened ahead, the
+/// blocks it writes next take none, and those it does not write are only told
+/// as written at the next asking (looked at, copied and guarded again in a
+/// run): nothing is missed, opening is always on the safe side.
+fn open_fast() -> bool {
+    #[cfg(test)]
+    if OPEN_FAST_IN_TEST.get() {
+        return true;
+    }
+    crate::asked!("LEONIDA_WATCH_OPEN_FAST")
+}
+
+/// The most blocks a fault opens with [`open_fast`] (128 KiB).
+const OPEN_AHEAD_MOST: usize = 32;
+
+/// A thread's write faults in order ([`open_fast`]): where its last fault
+/// was, the block after what that one opened, and how many faults in a row
+/// came at that next block (each one doubles what is opened).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Streak {
+    last: usize,
+    next: usize,
+    run: u32,
+}
+
+impl Streak {
+    /// How many blocks a fault at `block` asks to open, from `block` on, and
+    /// the streak after it. A fault past the last one and no further than
+    /// the block after what it opened goes on the streak; any other starts
+    /// again at one block.
+    fn ahead(self, block: usize) -> (usize, Streak) {
+        let on = self.next != 0 && block > self.last && block <= self.next;
+        let most = OPEN_AHEAD_MOST.trailing_zeros();
+        let run = if on { (self.run + 1).min(most) } else { 0 };
+        let want = 1usize << run;
+        (want, Streak { last: block, next: block.saturating_add(want), run })
+    }
+}
+
+// Plain data, no destructor (`AGENTS.md`: none in the title's process).
+const _: () = assert!(!std::mem::needs_drop::<std::cell::Cell<Streak>>());
+
+thread_local! {
+    /// The faulting thread's [`Streak`].
+    static STREAK: std::cell::Cell<Streak> = const { std::cell::Cell::new(Streak { last: 0, next: 0, run: 0 }) };
+}
+
+/// How many blocks the write fault at `block` asks to open ([`open_fast`]).
+fn fault_wants(block: usize) -> usize {
+    if !open_fast() {
+        return 1;
+    }
+    STREAK.with(|s| {
+        let (want, after) = s.get().ahead(block);
+        s.set(after);
+        want
+    })
+}
+
+/// How many blocks from `block` (guarded) on, up to `want`, are opened
+/// together: they follow it, are guarded, have one view only and are taken
+/// (`take`, their claim with renderer port #6).
+fn ahead_run(g: &Guards, block: usize, want: usize, mut take: impl FnMut(usize) -> bool) -> usize {
+    let mut n = 1;
+    while n < want {
+        let Some(b) = block.checked_add(n) else { break };
+        if !take(b) || !g.protected.contains(b) || g.aliased.contains(b) {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Diagnostics: a fault opened `opened` blocks.
+#[cfg(feature = "diagnostics")]
+fn count_ahead(opened: usize) {
+    if opened > 1 {
+        fault_count(FA_AHEAD, 1);
+        fault_count(FA_AHEAD_BLOCKS, opened as u64 - 1);
+    }
+}
+
 /// Opens the guarded block at `at` for a write of the title's that faulted
 /// there (or is about to be made), and notes it opened: how many blocks were
 /// opened (0: it was not guarded, or another thread opened it first), and how
@@ -2012,15 +2106,25 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// and of its page's other views are waited for, in order: the block's state
 /// is changed by nobody else meanwhile, and other faults go on beside this.
 fn open_faulted(at: usize) -> (usize, std::time::Duration) {
+    open_faulted_ahead(at, 1)
+}
+
+/// [`open_faulted`], with up to `want` blocks from `at`'s on opened together
+/// ([`open_fast`], [`ahead_run`]); 1: the one block, as before.
+fn open_faulted_ahead(at: usize, want: usize) -> (usize, std::time::Duration) {
     let block = at / BLOCK;
     let began = std::time::Instant::now();
     if !port_guard() {
         let g = guards();
         let waited = began.elapsed();
-        let opened = open(&g, at, at + 1);
+        let n = if want > 1 && g.protected.contains(block) { ahead_run(&g, block, want, |_| true) } else { 1 };
+        let end = if n > 1 { (block + n) * BLOCK } else { at + 1 };
+        let opened = open(&g, at, end);
         if opened != 0 {
-            g.opened(block);
+            g.opened_all(block..block + n);
         }
+        #[cfg(feature = "diagnostics")]
+        count_ahead(opened);
         return (opened, waited);
     }
     let g = guards_shared();
@@ -2028,7 +2132,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
     let mut views: Vec<usize> = vec![block];
     loop {
-        let _claims = Claims::wait_for(&views);
+        let mut claims = Claims::wait_for(&views);
         if !g.protected.contains(block) {
             return (0, waited);
         }
@@ -2049,11 +2153,20 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         } else {
             None
         };
-        let opened = open_given(&g, at, at + 1, given.as_deref());
+        // (Tried for, not waited for: claims of higher blocks than those held.)
+        let n = if want > 1 {
+            ahead_run(&g, block, want, |b| claims.holds(b) || BUSY.try_set(b) && { claims.0.push(b); true })
+        } else {
+            1
+        };
+        let end = if n > 1 { (block + n) * BLOCK } else { at + 1 };
+        let opened = open_given(&g, at, end, given.as_deref());
         if opened != 0 {
-            g.opened(block);
+            g.opened_all(block..block + n);
             port6_count(P6_FAULTS, 1);
         }
+        #[cfg(feature = "diagnostics")]
+        count_ahead(opened);
         return (opened, waited);
     }
 }
@@ -2534,7 +2647,13 @@ impl Guards {
     }
 
     /// A write fault opened `block`.
+    #[cfg(test)]
     fn opened(&self, block: usize) {
+        self.opened_all(block..block + 1);
+    }
+
+    /// A write fault opened `blocks` (one lock of the notes for all).
+    fn opened_all(&self, blocks: std::ops::Range<usize>) {
         const MANY: usize = 1 << 13;
         let rest = rest();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
@@ -2545,17 +2664,19 @@ impl Guards {
                 opened.clear();
             }
         }
-        put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         let now = std::time::Instant::now();
-        let hot = match opened.get(&block) {
-            // Written again within its rest and a little more: hotter.
-            Some(o) if !hot_rest().is_zero() && now.duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(50) => {
-                port6_count(P6_HOT, 1);
-                o.hot.saturating_add(1).min(16)
-            }
-            _ => 0,
-        };
-        opened.insert(block, Opened { at: now, hot });
+        for block in blocks {
+            put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+            let hot = match opened.get(&block) {
+                // Written again within its rest and a little more: hotter.
+                Some(o) if !hot_rest().is_zero() && now.duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(50) => {
+                    port6_count(P6_HOT, 1);
+                    o.hot.saturating_add(1).min(16)
+                }
+                _ => 0,
+            };
+            opened.insert(block, Opened { at: now, hot });
+        }
     }
 }
 
@@ -4660,6 +4781,8 @@ pub(crate) fn install() {
             entry.set(Cat::WatchStore);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // How many blocks from this one on it opens (`LEONIDA_WATCH_OPEN_FAST`).
+        let want = fault_wants(block);
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
@@ -4675,7 +4798,7 @@ pub(crate) fn install() {
             let began = std::time::Instant::now();
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
-            let (opened, _waited) = open_faulted(at);
+            let (opened, _waited) = open_faulted_ahead(at, want);
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
@@ -4763,13 +4886,13 @@ fn page_protection(at: usize) -> Option<(u32, bool)> {
 /// nanoseconds of both; faults looked at with [`page_ask`] off and their
 /// nanoseconds, and the same with it on (all threads).
 #[cfg(feature = "diagnostics")]
-static FAULT_ASKS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static FAULT_ASKS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 /// What of [`FAULT_ASKS`] the frame line took.
 #[cfg(feature = "diagnostics")]
-static FAULT_TAKEN: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static FAULT_TAKEN: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 /// [`FAULT_ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
-pub(crate) const FAULT_NAMES: [&str; 9] = [
+pub(crate) const FAULT_NAMES: [&str; 11] = [
     "fault_region_questions",
     "fault_region_ns",
     "fault_page_questions",
@@ -4779,11 +4902,13 @@ pub(crate) const FAULT_NAMES: [&str; 9] = [
     "faults_regions_only_ns",
     "faults_page_first",
     "faults_page_first_ns",
+    "faults_opened_ahead",
+    "blocks_opened_ahead",
 ];
 
 /// [`FAULT_ASKS`] since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn fault_totals() -> [u64; 9] {
+pub(crate) fn fault_totals() -> [u64; 11] {
     crate::ab::load(&FAULT_ASKS)
 }
 #[cfg(feature = "diagnostics")]
@@ -4798,6 +4923,11 @@ const FA_PAGES_UNSAID: usize = 3;
 const FA_PAGES_NS: usize = 4;
 #[cfg(feature = "diagnostics")]
 const FA_FAULTS: usize = 5;
+/// Faults that opened blocks ahead of theirs ([`open_fast`]), and how many.
+#[cfg(feature = "diagnostics")]
+const FA_AHEAD: usize = 9;
+#[cfg(feature = "diagnostics")]
+const FA_AHEAD_BLOCKS: usize = 10;
 
 #[cfg(feature = "diagnostics")]
 fn fault_count(what: usize, n: u64) {
@@ -6107,6 +6237,115 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A thread's faults in order open twice as much each time, up to the
+    /// most; any other fault starts again at one block.
+    #[test]
+    fn faults_in_order_open_more_ahead() {
+        let mut s = Streak::default();
+        let mut wants = Vec::new();
+        let mut at = 100;
+        for _ in 0..8 {
+            let (want, after) = s.ahead(at);
+            wants.push(want);
+            s = after;
+            // The next fault is at the first block it did not open.
+            at += want;
+        }
+        assert_eq!(wants, [1, 2, 4, 8, 16, 32, 32, 32]);
+        // Again at the last fault, back of it, or past the block after what
+        // it opened: one block.
+        assert_eq!(s.ahead(s.last).0, 1);
+        assert_eq!(s.ahead(s.last - 1).0, 1);
+        assert_eq!(s.ahead(at + 1).0, 1);
+        // Inside what it opened (another thread guarded it again): on.
+        assert_eq!(s.ahead(at - 5).0, 32);
+        // A first fault, and one at block 0, open one block.
+        assert_eq!(Streak::default().ahead(0).0, 1);
+        assert_eq!(Streak::default().ahead(7).0, 1);
+        // The end of the address space does not overflow.
+        let (_, end) = Streak::default().ahead(usize::MAX);
+        assert_eq!(end.next, usize::MAX);
+        assert!(!std::mem::needs_drop::<std::cell::Cell<Streak>>());
+    }
+
+    /// With `LEONIDA_WATCH_OPEN_FAST` a title writing a view page by page in
+    /// order opens 1, 2, 4, ... blocks a fault, and every block it opened is
+    /// told as written at the next asking; without it, a block a fault.
+    #[test]
+    fn writes_in_order_open_blocks_ahead() {
+        for port in [false, true] {
+            for fast in [false, true] {
+                writes_in_order(port, fast);
+            }
+        }
+    }
+
+    fn writes_in_order(port: bool, fast: bool) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        // (1 + 2 + 4 + 8: no fault opens past the view, into another test's.)
+        const BLOCKS: usize = 15;
+        // SAFETY: a fresh pagefile section with one view, unmapped at the end.
+        let (section, view) = unsafe {
+            let section =
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCKS * BLOCK).Value as usize;
+            assert_ne!(view, 0);
+            crate::inplace::title_memory_view(view, BLOCKS * BLOCK, section as usize, 0);
+            (section, view)
+        };
+        let first = view / BLOCK;
+        let all: Vec<usize> = (first..first + BLOCKS).collect();
+        // On a thread of its own: a streak of its own.
+        let (opened_at, open_after) = std::thread::scope(|s| {
+            s.spawn(|| {
+                PORT_GUARD_IN_TEST.set(port);
+                OPEN_FAST_IN_TEST.set(fast);
+                assert_eq!(guard(view, view + BLOCKS * BLOCK), Some(all.clone()));
+                assert!(PROTECTED.any(first, first + BLOCKS));
+                let mut opened_at = Vec::new();
+                let mut open_after = Vec::new();
+                for b in 0..BLOCKS {
+                    if PROTECTED.any(first + b, first + b + 1) {
+                        opened_at.push(b);
+                    }
+                    // SAFETY: a page of our view; the handler opens it.
+                    unsafe { ((view + b * BLOCK + 8) as *mut u64).write_volatile(b as u64 + 1) };
+                    open_after.push((0..BLOCKS).filter(|&o| !PROTECTED.any(first + o, first + o + 1)).count());
+                }
+                (opened_at, open_after)
+            })
+            .join()
+            .unwrap()
+        });
+        let ctx = format!("port #6 {port}, fast {fast}: {opened_at:?} {open_after:?}");
+        if fast {
+            // 1 + 2 + 4 + 8 blocks.
+            assert_eq!(opened_at, [0, 1, 3, 7], "{ctx}");
+            assert_eq!(&open_after[..4], [1, 3, 3, 7], "{ctx}");
+        } else {
+            assert_eq!(opened_at, (0..BLOCKS).collect::<Vec<_>>(), "{ctx}");
+        }
+        assert_eq!(open_after[BLOCKS - 1], BLOCKS, "{ctx}");
+        // Every block, written or opened ahead, is told as written; and what
+        // was written is there.
+        assert_eq!(guard(view, view + BLOCKS * BLOCK), Some(all.clone()), "{ctx}");
+        for b in 0..BLOCKS {
+            // SAFETY: as above, read.
+            assert_eq!(unsafe { ((view + b * BLOCK + 8) as *const u64).read_volatile() }, b as u64 + 1, "{ctx}");
+        }
+        assert_eq!(guard(view, view + BLOCKS * BLOCK), Some(Vec::new()), "{ctx}: nothing written since");
+        title_memory_unmapping(view, BLOCKS * BLOCK);
+        // SAFETY: our view and its section.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+            CloseHandle(section);
+        }
     }
 
     /// Unmapping a view clears any `Guards::opened` rest entry for its blocks
