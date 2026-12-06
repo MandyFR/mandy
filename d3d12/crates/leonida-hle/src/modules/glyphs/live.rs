@@ -22,10 +22,9 @@
 //!   (a `GFX`/`FWS` header of the movie's length less than its length before it, [`in_movie`]); both kinds of
 //!   rejects are counted in the log. Reads go through `ReadProcessMemory`, which fails rather than faults on memory
 //!   freed meanwhile;
-//! - then, as soon as the slots are found (and again whenever they are lost and found again) and whenever
-//!   [`super::super::gameinput::active_family`] changes, the current family is written into every slot found whose
-//!   sentinels are still in place ([`write_family`]); a slot whose sentinels are gone is dropped, and when none is
-//!   left the search starts again.
+//! - then, whenever [`super::super::gameinput::active_family`] changes, the new family is written into every slot
+//!   found whose sentinels are still in place ([`write_family`]); a slot whose sentinels are gone is dropped, and
+//!   when none is left the search starts again.
 //!
 //! The sentinels are doubles whose bytes spell `LEONIDA1`/`LEONIDA2`. A first version kept them as the slots'
 //! defaults in the movie; in the title it then found four copies of the three defaults eight bytes apart (a stride
@@ -302,7 +301,7 @@ fn follow_with(
     let mut slots: Vec<Slot> = Vec::new();
     let mut looks = 0usize;
     let mut since = Duration::ZERO; // the time the looks are counted from (the serve, or when the slots went)
-    let mut written: Option<Family> = None;
+    let mut written = served;
     let mut gave_up = false;
     let mut reported = begun;
     let report = |slots: &[Slot], why: &str| {
@@ -350,9 +349,8 @@ fn follow_with(
                             first.family,
                             begun.elapsed().as_secs_f32()
                         );
-                        // Write the current family right away (even if it matches `served`), and again whenever
-                        // the slots are lost and found again.
-                        written = None;
+                        // The family may have changed since the serve.
+                        written = served;
                         report(&slots, "found");
                         reported = Instant::now();
                     }
@@ -371,7 +369,7 @@ fn follow_with(
         }
         if !slots.is_empty() {
             let now = family();
-            if written != Some(now) {
+            if now != written {
                 let n = write_family(memory, &mut slots, now);
                 if slots.is_empty() {
                     tracing::info!("prompt glyphs: the live family slot is gone; looking for it again");
@@ -379,25 +377,13 @@ fn follow_with(
                     since = begun.elapsed();
                 } else {
                     if n > 0 {
-                        match written {
-                            Some(prev) => tracing::info!(
-                                slots = n,
-                                "prompt glyphs: family written {} -> {}",
-                                prev.name(),
-                                now.name()
-                            ),
-                            None => tracing::info!(
-                                slots = n,
-                                "prompt glyphs: family written {} (at find)",
-                                now.name()
-                            ),
-                        }
+                        tracing::info!(slots = n, "prompt glyphs: family written {} -> {}", written.name(), now.name());
                         report(&slots, "family written");
                     } else {
                         tracing::warn!("prompt glyphs: the live family slot could not be written ({})", now.name());
                     }
-                    // Tried once when found or on a change, written or not.
-                    written = Some(now);
+                    // Tried once a change, written or not.
+                    written = now;
                 }
             }
         }
@@ -738,22 +724,7 @@ mod tests {
         let ps = slot_bits(Family::PlayStation);
         let kb = slot_bits(Family::KeyboardMouse);
         assert_eq!(seen, vec![ps, ps, ps, kb, kb, kb, ps, ps, ps]);
-        assert_eq!(heap.writes.get(), 3, "once when found, and once a change");
-    }
-
-    #[test]
-    fn family_found_while_keyboard_writes_keyboard_once_without_switch() {
-        let heap = Fake::new(BASE, 1 << 14);
-        heap.slots(BASE + 0x400, 16, FAMILY_UNSET);
-        let turn = Cell::new(0usize);
-        let seen = RefCell::new(Vec::new());
-        follow_from(&heap, Family::KeyboardMouse, || Family::KeyboardMouse, |_| {
-            seen.borrow_mut().push(heap.get(BASE + 0x410));
-            turn.set(turn.get() + 1);
-        }, || turn.get() > 4);
-        let kb = slot_bits(Family::KeyboardMouse);
-        assert_eq!(seen.into_inner(), vec![kb; 5]);
-        assert_eq!(heap.writes.get(), 1, "written once when found, without a switch");
+        assert_eq!(heap.writes.get(), 2, "one write a change");
     }
 
     #[test]

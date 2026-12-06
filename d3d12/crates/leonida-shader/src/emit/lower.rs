@@ -2300,24 +2300,10 @@ fn ticket_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_THREAD_TICKET").is_none_or(|v| v != "0"))
 }
 
-/// Whether a title-memory access of two to four dwords that runs past the end of its 64 KiB
-/// page reads (writes) its last dwords through the next page's copy ([`Lower::memory_group`]).
-/// `LEONIDA_PAGE_CROSS_OFF=1`: the whole access through the first page's copy, as before.
-fn page_cross_on() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_PAGE_CROSS.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_PAGE_CROSS_OFF").is_none_or(|v| v != "1"))
-}
-
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`ticket_on`], for its thread only.
     pub(super) static TEST_THREAD_TICKET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// A test's choice for [`page_cross_on`], for its thread only.
-    pub(super) static TEST_PAGE_CROSS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -5090,106 +5076,10 @@ impl<'a> Lower<'a> {
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
-        let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
+        let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (h, byte)
-    }
-
-    /// The size of a page of title memory: each has its own host copy ([`Lower::memory`]).
-    const MEMORY_PAGE_BYTES: u32 = 1 << 16;
-
-    /// Accesses a group of one to four aligned dwords of title memory at `lo`, `hi`. A group
-    /// that runs past the end of its page takes its last dwords from the next page's copy,
-    /// which need not follow the first in the host's views. DXIL needs a constant component
-    /// mask, so each possible split has its own pair of raw operations; only the crossing
-    /// path looks up the second page. `access` gets the handle, the byte and which of the
-    /// group's dwords it moves, and gives back the values it read (none for a store).
-    fn memory_group(
-        &mut self,
-        lo: V,
-        hi: V,
-        guard: Option<V>,
-        store: bool,
-        count: u8,
-        mut access: impl FnMut(&mut Self, V, V, std::ops::Range<u8>) -> Vec<V>,
-    ) -> Vec<V> {
-        let (handle, byte) = self.memory(lo, hi, guard, store);
-        if count == 1 || !page_cross_on() {
-            return access(self, handle, byte, 0..count);
-        }
-
-        let c = self.cur;
-        let page_mask = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 1);
-        let within = self.s.m.bin(c, Bin::And, lo, page_mask);
-        let fast = self.s.m.new_block();
-        let split = self.s.m.new_block();
-        let join = self.s.m.new_block();
-        let last_start = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 4 * u32::from(count));
-        let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
-        self.s.m.terminate(c, Term::CondBr(fits, fast, split));
-
-        self.cur = fast;
-        let words = access(self, handle, byte, 0..count);
-        let mut paths = vec![(self.cur, words)];
-        self.s.m.terminate(self.cur, Term::Br(join));
-
-        self.cur = split;
-        // The last dword is on the second page. Keep the high word from
-        // the full addition and clear the offset to address its start.
-        let (last_lo, next_hi) = self.address_plus(lo, hi, 4 * i32::from(count - 1));
-        let page_start = self.s.m.i32(!(Self::MEMORY_PAGE_BYTES - 1));
-        let next_lo = self.s.m.bin(self.cur, Bin::And, last_lo, page_start);
-        let (next_handle, next_byte) = self.memory(next_lo, next_hi, guard, store);
-
-        for first in (1..count).rev() {
-            let next_case = if first > 1 {
-                let c = self.cur;
-                let last_start = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 4 * u32::from(first));
-                let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
-                let here = self.s.m.new_block();
-                let next_case = self.s.m.new_block();
-                self.s.m.terminate(c, Term::CondBr(fits, here, next_case));
-                self.cur = here;
-                Some(next_case)
-            } else {
-                None
-            };
-            let mut words = access(self, handle, byte, 0..first);
-            words.extend(access(self, next_handle, next_byte, first..count));
-            paths.push((self.cur, words));
-            self.s.m.terminate(self.cur, Term::Br(join));
-            if let Some(next_case) = next_case {
-                self.cur = next_case;
-            }
-        }
-
-        self.cur = join;
-        (0..paths[0].1.len())
-            .map(|k| {
-                let result = self.s.m.phi(join, self.s.t.i32);
-                self.s.m.set_phi(result, paths.iter().map(|(block, words)| (words[k], *block)).collect());
-                result
-            })
-            .collect()
-    }
-
-    /// One to four dwords of title memory at `lo`, `hi` ([`Lower::memory_group`]).
-    fn memory_load(&mut self, lo: V, hi: V, guard: Option<V>, count: u8) -> Vec<V> {
-        let iu = self.s.m.undef(self.s.t.i32);
-        let align = self.s.m.i32(4);
-        self.memory_group(lo, hi, guard, false, count, |l, handle, byte, words| {
-            let count = words.end - words.start;
-            let mask = l.s.m.i8((1u8 << count) - 1);
-            let c = l.cur;
-            let r = l.buffer_op(c, "rawBufferLoad.f32", Attr::ReadOnly, l.s.t.res_ret, 139, &[handle, byte, iu, mask, align]);
-            (0..count)
-                .map(|k| {
-                    let x = l.s.m.extract(c, r, u32::from(k));
-                    l.as_int(x)
-                })
-                .collect()
-        })
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -5292,8 +5182,20 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let words = self.memory_load(lo, hi, guard, n);
-            for (k, x) in (0..n).zip(words) {
+            let (h, byte) = self.memory(lo, hi, guard, false);
+            let c = self.cur;
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.buffer_op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                let x = self.as_int(x);
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -5302,16 +5204,14 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
+            let (h, byte) = self.memory(lo, hi, guard, true);
+            let mut args = vec![h, byte, iu];
+            args.extend(&vals);
+            args.resize(3 + 4, iu);
+            args.push(self.s.m.i8((1u8 << n) - 1));
+            args.push(align);
             let at = self.begin_guarded(guard);
-            self.memory_group(lo, hi, None, true, n, |l, handle, byte, words| {
-                let mask = l.s.m.i8((1u8 << (words.end - words.start)) - 1);
-                let mut args = vec![handle, byte, iu];
-                args.extend(&vals[usize::from(words.start)..usize::from(words.end)]);
-                args.resize(3 + 4, iu);
-                args.extend([mask, align]);
-                l.buffer_op(l.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
-                Vec::new()
-            });
+            self.buffer_op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -5451,7 +5351,7 @@ impl<'a> Lower<'a> {
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
-        let i32t = self.s.t.i32;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -5461,11 +5361,24 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
+        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let words = self.memory_load(lo, hi, None, n);
-            for (k, x) in (0..n).zip(words) {
+            let (h, byte) = self.memory(lo, hi, None, false);
+            let c = self.cur;
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.buffer_op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                let x = self.as_int(x);
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }
@@ -10951,23 +10864,19 @@ impl<'a> Lower<'a> {
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.
-                //
-                // The sum is taken on 32-bit halves, as two chained 32-bit
-                // adds, not as one 64-bit add and a 64-bit unsigned compare:
-                // a 64-bit `icmp ult` on the sum was reported wrong on AMD's
-                // shader compiler for some operands. The product is at most
-                // (2^32 - 1)^2, so its high dword is at most 2^32 - 2 and the
-                // carry out of the high add is the whole carry of the sum.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let x = self.src64(inst, 2)?;
-                let p_lo = self.s.m.bin(c, Bin::Mul, a, b);
-                let p_hi = self.mul_hi(a, b, false);
-                let (x_lo, x_hi) = self.split64(x);
-                let (lo, c_lo) = self.add_sub_carry(c, true, p_lo, x_lo, None);
-                let (hi, carry) = self.add_sub_carry(c, true, p_hi, x_hi, Some(c_lo));
+                let i64t = self.s.m.int(64);
+                self.s.flags |= flags::INT64;
+                let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                let r = self.s.m.bin(c, Bin::Add, product, x);
+                let carry = self.s.m.cmp(c, pred::IULT, r, x);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
+                let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry

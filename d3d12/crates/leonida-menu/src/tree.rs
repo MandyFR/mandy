@@ -126,7 +126,6 @@ pub fn pages() -> Vec<Page> {
                 "Clear wanted level",
                 "Lose the police at once.",
             ),
-            action("player.cash", "Money: 20 000 $", "Fills the cash you carry up to the game's cap (20 000 $)."),
             action("player.heal", "Heal and armour", "Full health and armour."),
             toggle(
                 "player.stamina",
@@ -163,12 +162,7 @@ pub fn pages() -> Vec<Page> {
                 SPAWN,
             ),
             action("vehicle.repair", "Repair", "Fix the current vehicle."),
-            action("vehicle.clean", "Clean", "Wash the current vehicle: dirt and marks (not worn paint)."),
-            action("vehicle.tracker", "Remove tracker", "Take the GPS tracker off the current vehicle (done by itself for a spawned one once you get in). Writes what it finds to the log."),
-            action("vehicle.parts", "Vehicle parts", "Lists the items the current vehicle carries (its garage parts), as codes. Only reads."),
-            action("vehicle.fix_tyres", "Fix tyres", "Mend the current vehicle's burst tyres."),
-            toggle("vehicle.tyres", "Bulletproof tyres", "The current vehicle's tyres cannot burst."),
-            toggle("vehicle.lights", "Unbreakable lights", "The current vehicle's lights cannot break."),
+            action("vehicle.clean", "Clean", "Wash the current vehicle."),
             action(
                 "vehicle.flip",
                 "Flip upright",

@@ -16,7 +16,7 @@
 //!   invincible, through the title's natives found by their handlers: `leonida_loader::natives`),
 //!   `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
 //!   Teleport page goes there too), `lift <metres>` (that far above the player's place in the world),
-//!   `action <menu id>` (a menu action, such as `action weapons.all`) and
+//!   and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
@@ -36,9 +36,6 @@ use leonida_menu::model::Value;
 
 use crate::out::{say, say_err};
 use crate::player::mem;
-
-mod effects;
-mod weapons;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
 /// copied into the queue and how the copy is dropped (the pattern of `Site::Defer` fills them in that order).
@@ -90,8 +87,6 @@ pub enum Request {
     Natives { owner: u64, ticket: u64, calls: Vec<(u64, Vec<u64>)> },
     /// What the runtime sees of the title, into the log.
     Info,
-    /// A trainer action done by natives ([`effects`]), by its index there.
-    Effect(usize),
 }
 
 /// The title's functions, each at the address its pattern gave.
@@ -121,6 +116,7 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// The wanted level last seen (-1: not yet), and whether the menu wants it read again.
 static WANTED: AtomicI32 = AtomicI32::new(-1);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
+static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 /// God mode as last asked, and the update it was last given to the title at: kept up (a ped made anew, after a
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
@@ -426,10 +422,6 @@ fn parse_command(text: &str) -> Result<Command, String> {
         "god" => Request::God(int(0)? != 0),
         "teleport" => Request::Teleport { to: [float(0)?, float(1)?, float(2)?] },
         "lift" => Request::Lift(float(0)?),
-        "action" => {
-            let id = rest.first().ok_or("action: a menu id")?;
-            Request::Effect(effects::action_index(id).ok_or_else(|| format!("action: {id} is not a menu action"))?)
-        }
         "native" => {
             let slot = |word: &str| -> Result<u64, String> {
                 match word.strip_prefix("0x") {
@@ -763,8 +755,6 @@ impl Game {
                 // The vehicle before is gone or going: the next one read is this spawn's.
                 let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
                 (spawned.id, spawned.reference) = (0, None);
-                // SAFETY: on the title's thread, from the deferred call.
-                unsafe { effects::spawned(self, frame) };
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
             Request::God(on) => {
@@ -815,8 +805,6 @@ impl Game {
             }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
-            // SAFETY: forwarded from this function's contract.
-            Request::Effect(index) => unsafe { effects::run(self, index) },
         }
     }
 
@@ -1066,13 +1054,20 @@ impl Game {
         }
         // SAFETY: forwarded from this function's contract.
         unsafe { self.keep_spawned() };
-        if SAMPLE.swap(false, Ordering::Relaxed)
+        let never = NEVER_WANTED.load(Ordering::Relaxed);
+        if (SAMPLE.swap(false, Ordering::Relaxed) || never)
             && self.sites.has(WANTED_SITES)
             && let Some(ped) = self.ped()
         {
             // SAFETY: forwarded from this function's contract.
             let level = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
             WANTED.store(level, Ordering::Relaxed);
+            if never && level > 0 {
+                // SAFETY: forwarded from this function's contract.
+                if let Err(why) = unsafe { self.perform(&Request::Wanted(0), frame) } {
+                    log(&format!("update {frame}: never wanted: {why}"));
+                }
+            }
         }
         if WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY {
             WORLD_AT.store(frame, Ordering::Relaxed);
@@ -1087,10 +1082,6 @@ impl Game {
                 log(&format!("update {frame}: god mode kept up: {why}"));
             }
         }
-        // SAFETY: forwarded from this function's contract.
-        unsafe { effects::keep_up(self, frame) };
-        // SAFETY: forwarded from this function's contract.
-        unsafe { effects::tracker_after_spawn(self, frame) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self.clock().is_some_and(|(h, m, _)| (h, m) != (hour, minute)) {
@@ -1130,10 +1121,9 @@ fn work_waits(frame: u64) -> bool {
         // A script reads the spawned vehicle: kept up as the rest.
         || (frame.is_multiple_of(30) && SPAWNED.try_lock().is_ok_and(|s| s.wanted))
         // What is kept up is looked at twice a second or so.
-        || (frame.is_multiple_of(30) && CLOCK_SYNC.load(Ordering::Relaxed))
+        || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
-        || effects::waits(frame)
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -1379,13 +1369,13 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
         }),
         id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
-        "player.wanted" | "player.clear_wanted" => game.ready(WANTED_SITES, true),
+        "player.wanted" | "player.clear_wanted" | "player.never_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => game.ready(CLOCK_SITES, false),
         "time.paused" => game.ready(PAUSE_SITES, false),
         "weather.type" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
             game.weather().map(|_| ()).ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
         }),
-        _ => return effects::available(game, id),
+        _ => return None,
     })
 }
 
@@ -1397,6 +1387,7 @@ fn value(id: &str) -> Option<Value> {
             SAMPLE.store(true, Ordering::Relaxed);
             Value::Number(f64::from(WANTED.load(Ordering::Relaxed).max(0)))
         }
+        "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
@@ -1412,7 +1403,7 @@ fn value(id: &str) -> Option<Value> {
             Value::Index(shown.unwrap_or(0))
         }
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
-        _ => return effects::value(id).map(Value::Bool),
+        _ => return None,
     })
 }
 
@@ -1449,6 +1440,10 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 if on { "God mode: the title is asked to make the player invincible." } else { "God mode off." }.into(),
             )
         }
+        ("player.never_wanted", Value::Bool(on)) => {
+            NEVER_WANTED.store(on, Ordering::Relaxed);
+            Ok(Some(if on { "The wanted level is cleared whenever it rises." } else { "The wanted level is the title's again." }.into()))
+        }
         ("time.hour", Value::Number(hour)) => {
             let hour = (hour.round() as i32).rem_euclid(24);
             asked(Request::Hour(hour), format!("Asked for {hour}:00."))
@@ -1475,11 +1470,6 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             if on { Request::WeatherFreeze } else { Request::WeatherFree },
             if on { "Asked for the weather to stay as it is." } else { "Asked for the weather to run again." }.into(),
         ),
-        (id, Value::Bool(on)) if effects::value(id).is_some() => Ok(effects::set(id, on)),
-        (id, _) if effects::action_index(id).is_some() => {
-            let index = effects::action_index(id).unwrap_or_default();
-            asked(Request::Effect(index), format!("Asked the title: {id}."))
-        }
         _ => return None,
     })
 }
@@ -1786,14 +1776,13 @@ mod tests {
         assert_eq!(parse_command("god 0"), d(Request::God(false)));
         assert_eq!(parse_command("teleport 1 2.5 -3"), d(Request::Teleport { to: [1.0, 2.5, -3.0] }));
         assert_eq!(parse_command("lift 4"), d(Request::Lift(4.0)));
-        assert_eq!(parse_command("action weapons.all"), d(Request::Effect(effects::action_index("weapons.all").unwrap())));
         assert_eq!(parse_command("native 0x6471F11FF69D8A77"), d(Request::Native { hash: 0x6471_F11F_F69D_8A77, args: vec![] }));
         assert_eq!(
             parse_command("native 0x10 1 -1 0xff"),
             d(Request::Native { hash: 0x10, args: vec![1, u64::MAX, 0xff] })
         );
         for wrong in [
-            "", "fly", "action", "action weapons.none", "cheat", "cheat x", "cheat -1", "wanted", "time", "weather", "nudge 1 2", "nudge 1 2 nan", "spawn",
+            "", "fly", "cheat", "cheat x", "cheat -1", "wanted", "time", "weather", "nudge 1 2", "nudge 1 2 nan", "spawn",
             "spawn 0xzz", "god", "native", "native 10", "native 0x10 x", "teleport 1 2", "teleport 1 2 inf",
         ] {
             assert!(parse_command(wrong).is_err(), "{wrong:?}");

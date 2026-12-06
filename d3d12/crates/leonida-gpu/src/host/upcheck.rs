@@ -869,7 +869,7 @@ mod tests {
             let result: Vec<u8> = (0..256).map(|i| (round * 17 + i + 1) as u8).collect();
             let between = vec![0u8; 256];
             let a = host.new_list().unwrap();
-            shadow.refresh(&a, start as u64, LEN as u64, crate::askwhy::Ask::test());
+            shadow.refresh(&a, start as u64, LEN as u64);
             shadow.gpu_writes(&a, start as u64, LEN as u64);
             write(host, &a, &shadow, 1024, &result);
             a.close();
@@ -886,7 +886,7 @@ mod tests {
             // The title writes beside it: the refresh takes the 64 KiB.
             title[4096] = round as u8 + 1;
             let c = host.new_list().unwrap();
-            shadow.refresh(&c, start as u64, LEN as u64, crate::askwhy::Ask::test());
+            shadow.refresh(&c, start as u64, LEN as u64);
             c.close();
             host.execute_own(&c);
             settle_now(WHY_SYNC);
@@ -915,7 +915,7 @@ mod tests {
         assert!(on(), "set LEONIDA_UPCOPY_CHECK=1");
         let (title, start, shadow) = title(0x4444, false);
         let a = host.new_list().unwrap();
-        shadow.refresh(&a, start as u64, LEN as u64, crate::askwhy::Ask::test());
+        shadow.refresh(&a, start as u64, LEN as u64);
         shadow.gpu_writes(&a, start as u64, 1 << 16);
         write(host, &a, &shadow, (5 << 16) + 512, &[0x77; 64]);
         a.close();
@@ -928,7 +928,7 @@ mod tests {
         // (on by default) uploads this block rather than skipping it.
         title[(5 << 16) + 1000] = 1;
         let b = host.new_list().unwrap();
-        shadow.refresh(&b, start as u64, LEN as u64, crate::askwhy::Ask::test());
+        shadow.refresh(&b, start as u64, LEN as u64);
         b.close();
         host.execute_own(&b);
         settle_now(WHY_SYNC);
@@ -959,7 +959,7 @@ mod tests {
         for _ in 0..8 {
             crate::frame::test_advance();
             let list = host.new_list().unwrap();
-            shadow.refresh(&list, start as u64, LEN as u64, crate::askwhy::Ask::test());
+            shadow.refresh(&list, start as u64, LEN as u64);
             crate::picked::runs_in(&list);
             write(host, &list, &shadow, AT, &[0x47; BYTES]);
             list.close();
@@ -994,7 +994,7 @@ mod tests {
         });
         crate::frame::test_advance();
         let writer = host.new_list().unwrap();
-        shadow.refresh(&writer, start as u64, LEN as u64, crate::askwhy::Ask::test());
+        shadow.refresh(&writer, start as u64, LEN as u64);
         crate::picked::runs_in(&writer);
         write(host, &writer, &shadow, AT, &[0x79; BYTES]);
         writer.close();
@@ -1038,7 +1038,7 @@ mod tests {
             crate::frame::test_advance();
             title[(37 << 16) + 9000] = round + 1;
             let list = host.new_list().unwrap();
-            shadow.refresh(&list, start as u64, LEN as u64, crate::askwhy::Ask::test());
+            shadow.refresh(&list, start as u64, LEN as u64);
             crate::picked::runs_in(&list);
             write(host, &list, &shadow, at, &[0x40 + round; 64]);
             list.close();
@@ -1048,7 +1048,7 @@ mod tests {
             // The title's own write beside it is on the card, and the
             // shader's stays, once its buffer is known.
             let next = host.new_list().unwrap();
-            shadow.refresh(&next, start as u64, LEN as u64, crate::askwhy::Ask::test());
+            shadow.refresh(&next, start as u64, LEN as u64);
             next.close();
             host.execute_own(&next);
             settle_now(WHY_SYNC);
@@ -1080,7 +1080,7 @@ mod tests {
         const AT: usize = 8192;
         // All there once.
         let all = host.new_list().unwrap();
-        shadow.refresh(&all, start as u64, len as u64, crate::askwhy::Ask::test());
+        shadow.refresh(&all, start as u64, len as u64);
         all.close();
         host.execute_own(&all);
         settle_now(WHY_SYNC);
@@ -1098,7 +1098,7 @@ mod tests {
             for v in 0..3usize {
                 let list = host.new_list().unwrap();
                 list.defer_copy((start + AT) as *mut u8, (start + 65_536 + v * 256) as *const u8, 256);
-                shadow.refresh(&list, (start + AT) as u64, 256, crate::askwhy::Ask::test());
+                shadow.refresh(&list, (start + AT) as u64, 256);
                 // SAFETY: an open list; live buffers.
                 unsafe {
                     list.list.CopyBufferRegion(&out, (v * 256) as u64, &shadow.buffer, AT as u64, 256);
@@ -1141,7 +1141,7 @@ mod tests {
 
     /// What a draw of `list` reads at `at`: comes to `out`.
     fn read_out(list: &HostList, shadow: &std::sync::Arc<Shadow>, at: usize, n: usize, out: (&ID3D12Resource, u64)) {
-        shadow.refresh(list, shadow.span().0 + at as u64, n as u64, crate::askwhy::Ask::test());
+        shadow.refresh(list, shadow.span().0 + at as u64, n as u64);
         // SAFETY: an open list; live buffers.
         unsafe {
             list.list.CopyBufferRegion(out.0, out.1, &shadow.buffer, at as u64, n as u64);
@@ -1183,7 +1183,7 @@ mod tests {
         let mut lists = Vec::new();
         for (start, shadow) in &made {
             let all = host.new_list().unwrap();
-            shadow.refresh(&all, *start as u64, ALL as u64, crate::askwhy::Ask::test());
+            shadow.refresh(&all, *start as u64, ALL as u64);
             all.close();
             host.execute_own(&all);
             lists.push(all);
@@ -1229,7 +1229,7 @@ mod tests {
                             let (b, at, n) = (next(2), word(&mut next), 4 * (1 + next(32)));
                             let value = next(255) as u8 + 1;
                             let (start, shadow) = &made[b];
-                            shadow.refresh(&list, (*start + at) as u64, n as u64, crate::askwhy::Ask::test());
+                            shadow.refresh(&list, (*start + at) as u64, n as u64);
                             shadow.gpu_writes(&list, (*start + at) as u64, n as u64);
                             write(host, &list, shadow, at, &vec![value; n]);
                             model[b][at..at + n].fill(value);
@@ -1319,7 +1319,7 @@ mod tests {
         let (title, start, shadow) = title_of(0x9400, true, LEN);
         let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
         let all = host.new_list().unwrap();
-        shadow.refresh(&all, start as u64, LEN as u64, crate::askwhy::Ask::test());
+        shadow.refresh(&all, start as u64, LEN as u64);
         all.close();
         host.execute_own(&all);
         settle_now(WHY_SYNC);
@@ -1426,7 +1426,7 @@ mod tests {
                     (a, a + 256 * (1 + next(16)))
                 }
             };
-            shadow.refresh(&list, (start + from) as u64, (to - from) as u64, crate::askwhy::Ask::test());
+            shadow.refresh(&list, (start + from) as u64, (to - from) as u64);
             if next(5) > 0 {
                 shadow.gpu_writes(&list, (start + from) as u64, (to - from) as u64);
                 if next(3) == 0 {
@@ -1451,12 +1451,12 @@ mod tests {
             if round % 40 == 39 {
                 // Everything refreshed, landed and looked at.
                 let all = host.new_list().unwrap();
-                shadow.refresh(&all, start as u64, LEN as u64, crate::askwhy::Ask::test());
+                shadow.refresh(&all, start as u64, LEN as u64);
                 all.close();
                 host.execute_own(&all);
                 settle_now(WHY_SYNC);
                 let all = host.new_list().unwrap();
-                shadow.refresh(&all, start as u64, LEN as u64, crate::askwhy::Ask::test());
+                shadow.refresh(&all, start as u64, LEN as u64);
                 all.close();
                 host.execute_own(&all);
                 settle_now(WHY_SYNC);

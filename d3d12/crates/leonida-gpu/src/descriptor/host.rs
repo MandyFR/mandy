@@ -113,24 +113,6 @@ impl Made {
     }
 }
 
-/// Whether a view heap keeps its table of strides by slot
-/// ([`HostHeap::write_stride`]) in ordinary memory too, so that a write of
-/// the word a slot holds already leaves the table alone
-/// (`LEONIDA_STRIDES_HELD=1`; off by default; read when a heap is made).
-/// The table is upload memory, write-combined: every write of a slot's
-/// stride went there, the same word again for most writes of a buffer view
-/// the title makes anew each frame. Costs 4 bytes per slot of each view heap
-/// (some 5 MB for the title's). After the stride shadow of another port of
-/// this build (its view mirror path); not measured on this tree.
-fn strides_held() -> bool {
-    crate::asked!("LEONIDA_STRIDES_HELD")
-}
-
-/// Since the last frame-rate line: stride writes [`strides_held`] left out
-/// (the slot held the word), and those it let through.
-pub(crate) static STRIDE_WRITES: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// Whether free dynamic slots are searched for a word of the set at a time,
 /// and a list's tables given back under one taking of the locks
 /// (`LEONIDA_DYNAMIC_BITS=0`: the search looks at slot after slot and each
@@ -363,10 +345,6 @@ pub(crate) struct HostHeap {
     /// (`leonida_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// What `strides` holds, by slot, in ordinary memory (`LEONIDA_STRIDES_HELD=1`,
-    /// [`strides_held`]; empty without): a write of the word a slot holds
-    /// already does not touch the table, which is write-combined upload memory.
-    strides_held: Box<[std::sync::atomic::AtomicU32]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1104,10 +1082,9 @@ pub(crate) struct Spans {
 pub(crate) enum Rule {
     /// When it starts where the older one starts: at the same address
     /// with another length, or within the older one's first [`HEAD`]
-    /// bytes (or the older within its own), and their bytes overlap:
-    /// textures smaller than [`HEAD`] (linear ones) can share one 4 KiB
-    /// block side by side and stay apart. A view that only reaches into
-    /// the address range of an older texture's larger levels says nothing.
+    /// bytes (or the older within its own). No two textures share the
+    /// block of their smallest levels. A view that only reaches into the
+    /// address range of an older texture's larger levels says nothing.
     #[default]
     Start,
     /// Whenever their spans at full size overlap (the rule until run
@@ -1123,8 +1100,7 @@ pub(crate) enum Rule {
 /// The first bytes of a placed texture that are its own under
 /// [`Rule::Start`]: the 4 KiB block its smallest levels share. (Of 129
 /// pairs of overlapping neighbours in the listings of runs 188 and 189,
-/// none starts closer than 0x2000 to the one before it; textures smaller
-/// than this block can sit closer, side by side, without overlapping.)
+/// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
 
 impl Spans {
@@ -1173,9 +1149,6 @@ impl Spans {
             Rule::Start => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                // Linear textures can occupy less than HEAD. Two nearby starts
-                // conflict only if the occupied allocation ranges also intersect.
-                .filter(|&(&at, &(old_end, _))| at < end && start < old_end)
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -1234,11 +1207,7 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        let first = start.saturating_add(HEAD);
-        if first >= end {
-            return None;
-        }
-        self.by_start.range(first..end).next().map(|(at, _)| *at)
+        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -2743,12 +2712,6 @@ impl HostHeap {
             page_writes_kept: std::sync::atomic::AtomicBool::new(false),
             bake_page_written: Mutex::default(),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            // (Zeros, as the table's mapping is filled above.)
-            strides_held: if strides.is_some() && strides_held() {
-                (0..size.min(leonida_shader::emit::SLOT_STRIDES_COUNT)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
-            } else {
-                Box::default()
-            },
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -4156,18 +4119,6 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < leonida_shader::emit::SLOT_STRIDES_COUNT
         {
-            // (`LEONIDA_STRIDES_HELD=1`) The word the table holds already is
-            // not written again. Kept on every write once the heap has it,
-            // whatever the switch says later; a slot is written by the one
-            // that holds its lock (or owns the dynamic slot), so the two agree.
-            if let Some(held) = self.strides_held.get(index as usize) {
-                if held.load(std::sync::atomic::Ordering::Relaxed) == word {
-                    STRIDE_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return;
-                }
-                held.store(word, std::sync::atomic::Ordering::Relaxed);
-                STRIDE_WRITES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -8875,25 +8826,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(spans.note(2, 0x2000, 0x4000, true).is_empty());
         assert!(spans.note(3, 0x1000, 0x2000, true).is_empty());
         assert_eq!(spans.slots_in(0, u64::MAX), [1]);
-    }
-
-    #[test]
-    fn compact_texture_spans_keep_disjoint_neighbours() {
-        for reverse in [false, true] {
-            let mut spans = Spans::default();
-            let mut textures = [(1, 0x1e00, 0x1f00), (2, 0x1f00, 0x2000), (3, 0x2000, 0x6000)];
-            if reverse { textures.reverse(); }
-            for (slot, start, end) in textures {
-                assert!(spans.note(slot, start, end, true).is_empty());
-            }
-            assert_eq!(spans.slots_holding(0x1e00, 0x1e34), [1]);
-            assert_eq!(spans.slots_holding(0x1f00, 0x1f34), [2]);
-            assert_eq!(spans.slots_holding(0x2000, 0x2040), [3]);
-            assert_eq!(spans.next_start(0x1e00, 0x1f00), None);
-            assert_eq!(spans.note(4, 0x1e80, 0x1f00, true), [1]);
-            assert_eq!(spans.note(5, 0x1f00, 0x1f80, true), [2]);
-            assert_eq!(spans.slots_at(0x2000), [3]);
-        }
     }
 
     /// The rule until run 188 (`LEONIDA_STALE_TEXTURES=overlap`): a view

@@ -87,12 +87,6 @@ pub(crate) struct Pending {
     bulk: AtomicBool,
     /// Made on a thread that needs the host pipeline now ([`now`]): never let go.
     needed: AtomicBool,
-    /// A draw or dispatch with it was already dropped because it was not made in time: the
-    /// next ones wait for it within the frame's bound of [`compute_waits_most`] whatever their
-    /// kind or the ordinary budget ([`ready`]), so a draw made once (a lookup table, a bake)
-    /// is lost at most once, not for the whole scene. `LEONIDA_PIPELINE_DROPPED_ONCE_OFF=1`:
-    /// dropped as often as the budget runs out, as before.
-    dropped_once: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -263,7 +257,6 @@ impl Pending {
             warmed: AtomicBool::new(false),
             bulk: AtomicBool::new(false),
             needed: AtomicBool::new(false),
-            dropped_once: AtomicBool::new(false),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -288,35 +281,14 @@ impl Pending {
     }
 
     fn make(&self) {
-        let before = self.made.get().is_some();
         self.make_with(|| {
             let began = Instant::now();
-            let made = super::library::making_title(&self.key, || {
-                HostPipeline::new(&self.shaders, self.graphics.as_deref())
-            });
-            // (A pipeline passed over makes nothing: no time to note.)
-            if !super::library::naming() {
-                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            }
+            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
         if self.bulk.swap(false, Ordering::Relaxed) {
             PRECOMPILED.fetch_add(1, Ordering::Relaxed);
-        }
-        // Made here and now in the game: one the title never created is learned for the next precompile. In the
-        // game only two kinds are made that are no title creation (the book has every one of those): the title's
-        // pipeline made again for the formats bound at a draw ([`variant`]) and a masked twin
-        // (`super::host_pipeline_masked`, which may be made for other formats too). The mesh-as-compute fallback
-        // and the static-sampler forms are made inside a title pipeline's own making, which `leonida warm`
-        // repeats; our own fixed pipelines (composition, indirect, ray tracing helpers) do not go through the
-        // pipeline blobs or the library at all.
-        if !before
-            && super::known::learn_on()
-            && self.made.get().is_some_and(Option::is_some)
-            && super::known::learn(&self.key, &self.shaders, self.graphics.as_deref())
-        {
-            let masked = self.shaders.iter().any(|s| s.mask.is_some());
-            (if masked { &LEARNED_MASKED } else { &LEARNED_FORMATS }).fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -325,16 +297,13 @@ impl Pending {
     /// the draws about to come, and no thread waits for it. Decided under the queue's lock, where a first ask
     /// queues it ([`start`]); when it is, the pipeline stands as not queued again, and a later ask makes it from
     /// the library.
-    ///
-    /// With `LEONIDA_PIPELINE_RELEASE` (on unless `0`, [`release_on`]) one on the early list is let go too, as every graphics
-    /// pipeline nothing has asked for yet: its blob makes it again in milliseconds when a draw does.
     fn lets_go(&self) -> bool {
         if self.used.load(Ordering::Relaxed)
             || self.needed.load(Ordering::Relaxed)
             || self.sibling.load(Ordering::Relaxed)
             || self.scene_input
             || self.waiters.load(Ordering::SeqCst) > 0
-            || (!release_on() && super::library::listed(&self.key))
+            || super::library::listed(&self.key)
         {
             return false;
         }
@@ -370,11 +339,7 @@ impl Pending {
     ///
     /// From aki-gta6/aki-runtime d9d1341 (Aki-Developer; their port of
     /// fxceless/victory-fork 46da5ee, pull request 1353), GPL-3.0.
-    ///
-    /// With `LEONIDA_PIPELINE_RELEASE` (on unless `0`, [`release_on`]) a graphics pipeline nothing has asked for whose blob
-    /// is kept already is not made at all (`super::library::unless_kept`, a look at the disk): it stands as let
-    /// go, and the first draw with it makes it from that blob. One asked for meanwhile is made after all.
-    fn make_with(&self, build: impl Fn() -> Option<HostPipeline>) {
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         static CATCH: OnceLock<bool> = OnceLock::new();
         let catch = *CATCH.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_PANIC_CATCH").is_none_or(|v| v != "0"));
         let me = guard::claim();
@@ -386,30 +351,11 @@ impl Pending {
                 // (Dropped when this block ends: the claim goes back and the
                 // waiters wake, also if the build unwinds.)
                 let _claim = Claim { p: self, me };
-                let graphics = self.graphics.is_some() && !self.shaders.is_empty();
-                let releasing = graphics && release_on();
-                let release = graphics && (let_go_warmed() || releasing);
-                // Let go before and asked for since: this build makes it again ([`note_again`]).
-                let again = graphics && self.warmed.load(Ordering::Relaxed);
+                let release = self.graphics.is_some() && !self.shaders.is_empty() && let_go_warmed();
                 if release {
                     // (Clears what an earlier pipeline on this thread left.)
                     let _ = super::library::take_last_kept();
                 }
-                let _ = super::library::take_last_came();
-                let began = Instant::now();
-                let run = || {
-                    if !catch {
-                        build()
-                    } else {
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&build)) {
-                            Ok(pipeline) => pipeline,
-                            Err(_) => {
-                                tracing::warn!(shaders = ?self.shaders, "a host pipeline's build panicked: it counts as refused");
-                                None
-                            }
-                        }
-                    }
-                };
                 let made = if guard::bad_key(&self.key) {
                     tracing::warn!(
                         pipeline = %self.key,
@@ -417,25 +363,17 @@ impl Pending {
                         "not made: the driver's compiler crashed on it before"
                     );
                     None
-                } else if releasing && !again && !self.used.load(Ordering::Relaxed) {
-                    let (made, passed) = super::library::unless_kept(run);
-                    if passed {
-                        let _ = super::library::take_last_kept();
-                        if self.lets_go() {
-                            PASSED_OVER.fetch_add(1, Ordering::Relaxed);
-                            break;
-                        }
-                        // (Asked for meanwhile: made after all, from its blob.)
-                        run()
-                    } else {
-                        made
-                    }
+                } else if !catch {
+                    build()
                 } else {
-                    run()
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+                        Ok(pipeline) => pipeline,
+                        Err(_) => {
+                            tracing::warn!(shaders = ?self.shaders, "a host pipeline's build panicked: it counts as refused");
+                            None
+                        }
+                    }
                 };
-                if again && made.is_some() {
-                    note_again(super::library::take_last_came(), began.elapsed());
-                }
                 if release && made.is_some() && super::library::take_last_kept() && self.lets_go() {
                     LET_GO.fetch_add(1, Ordering::Relaxed);
                     drop(made);
@@ -697,15 +635,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         let frame = crate::frame::current();
-        let again = dropped_once_on() && p.dropped_once.load(Ordering::Relaxed);
         // (The switch and the kind first: `compute_left` takes a global lock.)
-        if let Some(left) = (again || p.graphics.is_none() && compute_waits()).then(|| compute_left(frame)).flatten() {
+        if let Some(left) = (p.graphics.is_none() && compute_waits()).then(|| compute_left(frame)).flatten() {
             wait_for_compute(p, frame, left);
         } else {
             wait(p, frame);
-        }
-        if p.made.get().is_none() && dropped_once_on() {
-            p.dropped_once.store(true, Ordering::Relaxed);
         }
     }
     p.made.get()?.as_ref()
@@ -733,15 +667,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// meanwhile. The cap keeps a first start from waiting for dozens of them
 /// one after the other in a frame: the title's own watchdog ends the game
 /// when its frames stop for 30 s.
-/// Whether a pipeline that has lost a draw or dispatch once is waited for after that
-/// ([`Pending::dropped_once`]); on unless `LEONIDA_PIPELINE_DROPPED_ONCE_OFF=1`. The wait is
-/// [`wait_for_compute`]'s: never a build on the title's thread, and within what is left of
-/// the frame's [`compute_waits_most`] (3 s), so a cold start cannot stall on many of them.
-fn dropped_once_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_DROPPED_ONCE_OFF").is_none_or(|v| v != "1"))
-}
-
 fn compute_waits() -> bool {
     crate::asked!("LEONIDA_PIPELINE_COMPUTE_WAIT")
 }
@@ -849,116 +774,6 @@ fn let_go_warmed() -> bool {
 /// Graphics pipelines let go after they were made, and graphics pipelines kept (the switch on), since the start.
 static LET_GO: AtomicU64 = AtomicU64::new(0);
 static KEPT_GRAPHICS: AtomicU64 = AtomicU64::new(0);
-
-/// `LEONIDA_PIPELINE_RELEASE` (on by default on this line, `0`: off; needs the blobs, `LEONIDA_PIPELINE_BLOBS`,
-/// else it is ignored, said once): every graphics pipeline made ahead of any draw (the early list's, the prefetch's, the precompilation's,
-/// a worker's) is let go once its blob is kept ([`Pending::lets_go`]), and one whose blob is kept already is not
-/// made at all ([`Pending::make_with`]); the first draw that asks for one makes it again from its blob (4 to 6 ms
-/// against 200 to 400 ms of compile, RTX 4070), on a worker, within the frame's budget. What a draw has asked
-/// for stays made; compute pipelines are kept. `LEONIDA_PIPELINE_LET_GO_WARMED` keeps the early list's made.
-///
-/// Why: kept alive, each pipeline made ahead holds the driver's code of it for the whole run, for the few
-/// thousand a session draws with; another port of this build measured 11.7 GB resident for 95,000 of them,
-/// the size of their blobs on disk, and released them in the same way. The run's end says what came of it
-/// ([`release_line`]).
-fn release_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let asked = std::env::var_os("LEONIDA_PIPELINE_RELEASE").is_none_or(|v| v != "0");
-        let on = release_from(asked, super::blobs::on());
-        if asked && !on {
-            tracing::warn!("LEONIDA_PIPELINE_RELEASE needs the blobs (LEONIDA_PIPELINE_BLOBS=0 here): pipelines are kept as before");
-        }
-        on
-    })
-}
-
-/// Whether the release is on: asked for, with the blobs on.
-fn release_from(asked: bool, blobs: bool) -> bool {
-    asked && blobs
-}
-
-/// Graphics pipelines not made because their blob was kept and nothing asked for them ([`release_on`]); made
-/// again after they were let go, from their blob or compiled (no blob), with the milliseconds of those
-/// makings and the longest; and pipelines learned in the game ([`super::known::learn`]), since the start.
-static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
-static AGAIN_FROM_BLOB: AtomicU64 = AtomicU64::new(0);
-static AGAIN_COMPILED: AtomicU64 = AtomicU64::new(0);
-static AGAIN_MS: AtomicU64 = AtomicU64::new(0);
-static AGAIN_MOST_MS: AtomicU64 = AtomicU64::new(0);
-static LEARNED_FORMATS: AtomicU64 = AtomicU64::new(0);
-static LEARNED_MASKED: AtomicU64 = AtomicU64::new(0);
-
-/// A pipeline let go before was made again in `took`: from its blob (`came` 1) or not (no blob, or a blob
-/// the driver refused; with the library, any), counted.
-fn note_again(came: u8, took: Duration) {
-    let ms = took.as_millis() as u64;
-    (if came == 1 { &AGAIN_FROM_BLOB } else { &AGAIN_COMPILED }).fetch_add(1, Ordering::Relaxed);
-    AGAIN_MS.fetch_add(ms, Ordering::Relaxed);
-    AGAIN_MOST_MS.fetch_max(ms, Ordering::Relaxed);
-}
-
-/// The counts [`release_line`] says: let go, passed over, made again from a blob and without one, the
-/// milliseconds of those, the longest, kept, learned.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Released {
-    let_go: u64,
-    passed_over: u64,
-    again_from_blob: u64,
-    again_compiled: u64,
-    again_ms: u64,
-    again_most_ms: u64,
-    kept_graphics: u64,
-    learned_formats: u64,
-    learned_masked: u64,
-}
-
-impl Released {
-    fn now() -> Released {
-        Released {
-            let_go: LET_GO.load(Ordering::Relaxed),
-            passed_over: PASSED_OVER.load(Ordering::Relaxed),
-            again_from_blob: AGAIN_FROM_BLOB.load(Ordering::Relaxed),
-            again_compiled: AGAIN_COMPILED.load(Ordering::Relaxed),
-            again_ms: AGAIN_MS.load(Ordering::Relaxed),
-            again_most_ms: AGAIN_MOST_MS.load(Ordering::Relaxed),
-            kept_graphics: KEPT_GRAPHICS.load(Ordering::Relaxed),
-            learned_formats: LEARNED_FORMATS.load(Ordering::Relaxed),
-            learned_masked: LEARNED_MASKED.load(Ordering::Relaxed),
-        }
-    }
-
-    /// The mean milliseconds of a making again, `None` before any.
-    fn again_mean_ms(&self) -> Option<f64> {
-        let again = self.again_from_blob + self.again_compiled;
-        (again > 0).then(|| self.again_ms as f64 / again as f64)
-    }
-}
-
-/// The run's line on the pipelines let go (`LEONIDA_PIPELINE_RELEASE`, `LEONIDA_PIPELINE_LET_GO_WARMED`) and
-/// learned (`LEONIDA_PIPELINE_LEARN`), with the process's private memory: said at each save that waits for the
-/// blobs' writer (the end of the run, the end of the precompilation), with the switches off too, so that runs
-/// with and without them have the same line to compare.
-pub(super) fn release_line() {
-    let r = Released::now();
-    tracing::info!(
-        release = release_on(),
-        let_go_warmed = let_go_warmed(),
-        learn = super::known::learn_on(),
-        let_go = r.let_go,
-        passed_over_blob_on_disk = r.passed_over,
-        made_again_from_blob = r.again_from_blob,
-        made_again_without_blob = r.again_compiled,
-        made_again_mean_ms = r.again_mean_ms().map_or(0.0, |ms| (ms * 10.0).round() / 10.0),
-        made_again_most_ms = r.again_most_ms,
-        kept_graphics = r.kept_graphics,
-        made_for_bound_formats = VARIANTS.load(Ordering::Relaxed),
-        learned_formats_this_run = r.learned_formats,
-        learned_masked_this_run = r.learned_masked,
-        private_mb = private_mb(),
-        "pipelines let go and made again (LEONIDA_PIPELINE_RELEASE), learned (LEONIDA_PIPELINE_LEARN)"
-    );
-}
 
 /// What the "host pipelines all made" line says of memory: pipelines let go, graphics pipelines kept, and the
 /// process's private memory in MB (what the kept ones weigh is not known one by one).
@@ -1150,9 +965,7 @@ fn precompile(dir: &std::path::Path, armed: Instant, hold: &Hold) {
         tracing::info!("precompilation of the book (LEONIDA_PRECOMPILE_ALL=1): no pipeline known yet, the title is not held");
         return;
     }
-    // (Those learned in the game by earlier runs come after the book's, `LEONIDA_PIPELINE_LEARN`.)
-    let learned = if super::known::learn_on() { keys.len().saturating_sub(super::known::learned_from(dir)) } else { 0 };
-    tracing::info!(pipelines = keys.len(), learned, most_s = most.as_secs(), "precompilation of the book: the title is held at its menu");
+    tracing::info!(pipelines = keys.len(), most_s = most.as_secs(), "precompilation of the book: the title is held at its menu");
     let mut stopped = false;
     let wanted: std::collections::HashSet<String> = keys.iter().cloned().collect();
     super::known::recipe_batches(dir, &wanted, PRECOMPILE_BATCH, |batch| {
@@ -1558,9 +1371,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
 }
 
 fn early_start(p: &Arc<Pending>) {
-    // (One made ahead and let go already, its blob kept: a draw makes it again, the early start would only
-    // load it to let it go once more.)
-    if p.left_out.is_some() || p.warmed.load(Ordering::Relaxed) {
+    if p.left_out.is_some() {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
@@ -3407,57 +3218,6 @@ mod tests {
         p.used.store(true, Ordering::Relaxed);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         assert!(!p.lets_go(), "once asked for, it stays");
-    }
-
-    /// `LEONIDA_PIPELINE_RELEASE` is on only with the blobs: without them there is no blob to make a pipeline
-    /// let go again from.
-    #[test]
-    fn the_release_needs_the_blobs() {
-        assert!(release_from(true, true));
-        assert!(!release_from(true, false), "asked without the blobs: kept as before");
-        assert!(!release_from(false, true));
-        assert!(!release_from(false, false));
-    }
-
-    /// A pipeline made again after it was let go is counted by how it came, with its time and the longest.
-    #[test]
-    fn a_pipeline_made_again_is_counted_by_how_it_came() {
-        let before = Released::now();
-        note_again(1, ms(5));
-        note_again(2, ms(300));
-        note_again(0, ms(7));
-        let after = Released::now();
-        assert!(after.again_from_blob > before.again_from_blob);
-        assert!(after.again_compiled >= before.again_compiled + 2, "no blob, and not told (the library)");
-        assert!(after.again_ms >= before.again_ms + 312);
-        assert!(after.again_most_ms >= 300);
-    }
-
-    /// The mean time of a making again is said only once there was one.
-    #[test]
-    fn the_mean_of_the_makings_again_needs_one() {
-        assert_eq!(Released::default().again_mean_ms(), None);
-        let r = Released { again_from_blob: 3, again_compiled: 1, again_ms: 20, ..Released::default() };
-        assert_eq!(r.again_mean_ms(), Some(5.0));
-    }
-
-    /// A pipeline let go (made ahead) and asked for since is made again, not passed over: its build runs and
-    /// what it gives is kept.
-    #[test]
-    fn a_let_go_pipeline_asked_for_is_built_again() {
-        let mut pending = Pending::new(Vec::new(), None);
-        pending.key = "made-again-test-pipeline".to_owned();
-        pending.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(pending.lets_go());
-        assert!(pending.made.get().is_none(), "let go: nothing made");
-        pending.used.store(true, Ordering::Relaxed);
-        let builds = AtomicUsize::new(0);
-        pending.make_with(|| {
-            builds.fetch_add(1, Ordering::SeqCst);
-            None
-        });
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-        assert!(matches!(pending.made.get(), Some(None)));
     }
 
     #[test]

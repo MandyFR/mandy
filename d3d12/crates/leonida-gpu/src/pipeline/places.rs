@@ -52,12 +52,6 @@
 //! with static samplers are made by the driver every run, as before.
 //! `=1`: they are kept in the library under their plain names, with no
 //! care for the places (for comparison: that is the fault).
-//!
-//! With the pipeline blobs on ([`super::blobs`], `LEONIDA_PIPELINE_BLOBS`) all
-//! of this holds as it is: a blob is handed back to the driver as it was
-//! stored, the hazard of a library entry, so pipelines with static samplers
-//! are kept as blobs under the same names, or not at all, and the check
-//! loads its small pipelines from their blobs ([`Kept`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -69,7 +63,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::library::Kept;
+use super::library::Library;
 
 /// The list of static samplers, in the folder of the pipeline library.
 const FILE: &str = "static-samplers.txt";
@@ -511,7 +505,7 @@ impl Places {
 
     /// Whether the places are those the library's pipelines were made with:
     /// looked at once ([`Places::check`]), with the first pipeline that asks.
-    pub(super) fn same(&self, device: &ID3D12Device, library: Kept) -> bool {
+    pub(super) fn same(&self, device: &ID3D12Device, library: &Library) -> bool {
         *self.same.get_or_init(|| {
             let began = std::time::Instant::now();
             let ms = || began.elapsed().as_secs_f64() * 1e3;
@@ -551,7 +545,7 @@ impl Places {
     /// made now (from code that differs by a number, so that it is not the
     /// loaded one again) writes. One that is not in the library yet is made
     /// and, if all the others agree, stored.
-    fn check(&self, device: &ID3D12Device, library: Kept) -> windows::core::Result<Checked> {
+    fn check(&self, device: &ID3D12Device, library: &Library) -> windows::core::Result<Checked> {
         let probe = Probe::new(device)?;
         // The code stored and the code made now, for each kind of sampler.
         let mut codes: [Option<[Vec<u8>; 2]>; 2] = [None, None];
@@ -604,13 +598,9 @@ impl Places {
             let name =
                 super::library::name("static sampler place", upto.as_bytes(), &[&stored[..]], "");
             // SAFETY: the descriptions point at live data.
-            match library.load(
-                &name,
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc(stored)) },
-                |blob| unsafe {
-                    device.CreateComputePipelineState(&super::library::compute_with(&desc(stored), blob))
-                },
-            ) {
+            match library.load(&name, |library, name| unsafe {
+                library.LoadComputePipeline(name, &desc(stored))
+            }) {
                 Some(pso) => {
                     // SAFETY: as above.
                     let made: ID3D12PipelineState =
@@ -1264,8 +1254,8 @@ pub(super) fn library_use(host: &crate::host::Host, samplers: &[D3D12_STATIC_SAM
     if !places.writes {
         return Use::Skip;
     }
-    match super::library::kept() {
-        Some(kept) if places.same(&host.device, kept) => Use::Placed(key),
+    match super::library::host_library() {
+        Some(library) if places.same(&host.device, library) => Use::Placed(key),
         _ => Use::Skip,
     }
 }

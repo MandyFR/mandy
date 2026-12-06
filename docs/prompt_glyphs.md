@@ -333,8 +333,7 @@ tells it the family in use. `LEONIDA_PROMPTS_LIVE=0` turns it off (one family's 
   its size. The buffer it reads into is left out. A find counts only when `lnMade` and `lnShown` after it hold whole
   numbers and it does not lie inside a copy of the movie (a `GFX`/`FWS` header with the movie's length less than
   that length before it); both rejects are counted in the log. Every copy found is kept.
-- **Writing.** As soon as the slots are found (and again if they are lost and found again) and on each change of
-  `gameinput::active_family`, the family (0, 1 or 2 as a double; the low 32 bits are
+- **Writing.** On each change of `gameinput::active_family`, the family (0, 1 or 2 as a double; the low 32 bits are
   zero, so a read while it is written sees the old value or the new) goes into every slot whose sentinels are still
   there (read again just before, written with `WriteProcessMemory`); a slot whose sentinels are gone is dropped, and
   with none left the looks start again. Unit-tested on a fake heap (`cargo test -p leonida-hle --lib glyphs`).

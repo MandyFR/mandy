@@ -35,7 +35,6 @@ use windows_sys::core::BOOL;
 use leonida_gpu::title_range;
 
 use crate::{HleModule, hle_export};
-use super::dstorage::destination_in_flight;
 
 const MIB: usize = 1 << 20;
 
@@ -418,15 +417,6 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         leonida_gpu::title_memory_allocated(at as usize, size);
     }
-    // The title's graphics heap, for the fed heap (`LEONIDA_HEAP_FEED=1`; nothing without).
-    #[cfg(windows)]
-    if !at.is_null() && base.is_null() {
-        leonida_gpu::heap_feed::title_heap_reserved(asked_kind, at as usize, size);
-    }
-    // The graphics heap's reservation, for the part its own announcements feed (`LEONIDA_EVENT_MEMORY`).
-    if !at.is_null() && !placeholder {
-        leonida_gpu::event_heap_reserved(kind, at as usize, size);
-    }
     // Write-combined (the console's 0x400): memory the title's CPU writes and
     // does not read (`LEONIDA_WC_NO_BACK`; trustno1-coder/VIctory-NVIDIA
     // 50c15a1, GPL-3.0).
@@ -450,8 +440,6 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
-    // The write-combined heap and the GPU coherent reservations, for the buffer objects (`LEONIDA_EVENT_MEMORY`).
-    leonida_gpu::title_memory_reserved(at as usize, size, kind, flags, protect);
     if at.is_null() && fallback_error_on() {
         // The host's error, kept (the logging above asked the host for more and can change it),
         // and for a refused commit of 2 MiB pages the one that makes the title retry.
@@ -754,9 +742,6 @@ fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) 
         let reserving = kind & (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_RESERVE_PLACEHOLDER) != 0;
         let ask = if reserving { super::memclass::Ask::Set } else { super::memclass::Ask::Fill };
         super::memclass::asked(ask, at, size, flags, protect);
-        // The parts of the fed graphics heap, by protection, for its check's lines (`LEONIDA_HEAP_FEED=1`).
-        #[cfg(windows)]
-        leonida_gpu::heap_feed::title_protected(at, size, protect);
     }
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
@@ -3633,198 +3618,12 @@ fn set_streamed_sink() {
     });
 }
 
-/// `LEONIDA_EVENT_MEMORY`: the entries the loader's replacement of the title's streaming pager (`leonida_loader::event_pager`)
-/// calls: the arena, and the allocator that serves the pager's hand-outs (`leonida_gpu::pager`).
-fn set_pager_sink() {
-    use leonida_loader::event_pager as title;
-    if !title::asked() {
-        return;
-    }
-    title::set_sink(title::Sink {
-        reserve: |size| {
-            const MEM_RESERVE: u32 = 0x2000;
-            const PAGE_READWRITE: u32 = 4;
-            // The title's window range (4 GiB to 2^40), as its own reservation of the windows asks.
-            XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE) as usize
-        },
-        open: leonida_gpu::pager::open,
-        not_reserved: leonida_gpu::pager::not_reserved,
-        alloc_map: leonida_gpu::pager::alloc_map,
-        free_map: leonida_gpu::pager::free_map,
-        install: |l| {
-            let budget = std::env::var("LEONIDA_EVENT_STREAM_BUDGET_MB")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|&mb| mb > 0)
-                .map(|mb| mb << 20);
-            leonida_gpu::pager::install(
-                leonida_gpu::pager::Title {
-                    lock: l.lock,
-                    lock_fn: l.lock_fn,
-                    unlock_fn: l.unlock_fn,
-                    used: l.used,
-                    budget: l.budget,
-                    starved: l.starved,
-                    peak: l.peak,
-                    categories: l.categories,
-                },
-                destination_in_flight,
-                budget,
-            );
-        },
-    });
-}
-
-/// `LEONIDA_BUFOBJ_FINALS=1`: the loader's buffer object events (`leonida_loader::bufobj`) go to the GPU layer's
-/// class of buffer objects final between unlocks (`leonida_gpu::bufobj`).
-#[cfg(windows)]
-fn set_bufobj_sink() {
-    use leonida_gpu::bufobj as gpu;
-    use leonida_loader::bufobj as title;
-    fn buffer(b: title::Buffer) -> gpu::Buffer {
-        gpu::Buffer { memory: b.memory, len: b.len, bind: b.bind, mem_flags: b.mem_flags }
-    }
-    fn lock(l: title::Lock) -> gpu::Lock {
-        gpu::Lock { ptr: l.ptr, size: l.size, mode: l.mode, buffer: l.buffer.map(buffer) }
-    }
-    title::set_sink(title::Sink {
-        created: |b, data| gpu::created(buffer(b), data),
-        locked: |l| gpu::locked(lock(l)),
-        unlocking: |l| gpu::unlocking(lock(l)),
-        released: gpu::released,
-    });
-}
-
-/// `LEONIDA_EVENT_MEMORY`: the title's announcements that its graphics heap is written, which
-/// `leonida_loader::heap_events` hears, go to the GPU layer's fed heap (`leonida_gpu::event_feed`).
-fn set_heap_sink() {
-    use leonida_gpu::event_feed as feed;
-    use leonida_loader::heap_sink::{Event as Told, Sink};
-    if !leonida_loader::heap_events::asked() {
-        return;
-    }
-    leonida_loader::heap_sink::set(Sink {
-        on: feed::on,
-        hooked: feed::hooked,
-        written: |address, len, event| {
-            let event = match event {
-                Told::WriteBack => feed::Event::WriteBack,
-                Told::Flip => feed::Event::Flip,
-                Told::TransientRelease => feed::Event::TransientRelease,
-                Told::TransientKick => feed::Event::TransientKick,
-                Told::TransientRetired => feed::Event::TransientRetired,
-                Told::Material => feed::Event::Material,
-                Told::RecordPool => feed::Event::RecordPool,
-                Told::InstanceLists => feed::Event::InstanceLists,
-            };
-            feed::written(address, len, event);
-        },
-        cards_own: feed::cards_own,
-        regions: |named| {
-            let named: Vec<feed::Region> =
-                named.iter().map(|r| feed::Region { name: r.name, from: r.from, to: r.to }).collect();
-            feed::regions(&named);
-        },
-        transient_pool: feed::transient_pool,
-        flipped: feed::flipped,
-        #[cfg(feature = "diagnostics")]
-        table: leonida_gpu::tableslots::table,
-    });
-}
-
-/// `LEONIDA_EVENT_MEMORY`: the title's creations, locks and releases of buffers, which `leonida_loader::wcheap_events`
-/// hears, go to the GPU layer's buffer objects (`leonida_gpu::wcheap`).
-fn set_buffer_object_sink() {
-    use leonida_gpu::wcheap as gpu;
-    use leonida_loader::wcheap_events as told;
-    if !leonida_loader::heap_events::asked() {
-        return;
-    }
-    fn resource(r: told::Resource) -> gpu::Resource {
-        gpu::Resource { mem_flags: r.mem_flags, bind: r.bind, memory: r.memory, len: r.len }
-    }
-    fn lock(l: told::Lock) -> gpu::Lock {
-        gpu::Lock { ptr: l.ptr, size: l.size, mode: l.mode, resource: l.resource.map(resource) }
-    }
-    told::set_sink(told::Sink {
-        creating: gpu::creating,
-        created: |r, data| gpu::created(resource(r), data),
-        created_borrowed: |r| gpu::created_borrowed(resource(r)),
-        create_ended: gpu::create_ended,
-        locked: |l| gpu::locked(lock(l)),
-        unlocking: |l| gpu::unlocking(lock(l)),
-        released: gpu::released,
-        buffer_releasing: |r| gpu::buffer_releasing(resource(r)),
-        ring_filling: gpu::ring_filling,
-        object_rings_making: gpu::object_rings_making,
-        borrowed_releases_seen: gpu::borrowed_releases_seen,
-    });
-}
-
-/// `LEONIDA_EVENT_MEMORY`: the sizes the title's root view setters store, which `leonida_loader::rootsize_events`
-/// hears, go to the GPU layer (`leonida_gpu::event_rootsize`).
-fn set_root_size_sink() {
-    if !leonida_loader::heap_events::asked() {
-        return;
-    }
-    leonida_loader::rootsize_events::set_sink(leonida_loader::rootsize_events::Sink {
-        learned: leonida_gpu::event_rootsize::learned,
-        hooked: leonida_gpu::event_rootsize::hooked,
-    });
-}
-
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
-    #[cfg(windows)]
-    {
-        set_heap_sink();
-        set_buffer_object_sink();
-        set_root_size_sink();
-        // The three groups of hooks were placed when the image was loaded and the three sinks are given now: say once
-        // what is in and whether the heap is taken over (`LEONIDA_EVENT_MEMORY`).
-        let why = if leonida_gpu::event_memory::twin_keeps_heap() {
-            "LEONIDA_HEAP_TWIN keeps it, the two exclude each other"
-        } else {
-            "the GPU layer's feed is not on"
-        };
-        leonida_loader::event_hooks::say(leonida_gpu::event_feed::on(), why);
-    }
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]
     leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
-    set_pager_sink();
     set_streamed_sink();
-    // The loader's detours of the engine's root view setters tell the GPU layer the views' sizes
-    // (`LEONIDA_ROOT_SIZES=1`).
-    #[cfg(windows)]
-    if leonida_loader::rootsize::asked() {
-        leonida_loader::rootsize::set_sink(leonida_gpu::rootsize::learned, leonida_gpu::rootsize::hooked);
-    }
-    // The loader's detours of the title's buffer object functions tell the GPU layer their events
-    // (`LEONIDA_BUFOBJ_FINALS=1`).
-    #[cfg(windows)]
-    if leonida_loader::bufobj::asked() {
-        set_bufobj_sink();
-    }
-    // The loader's detour of the heap's write-back tells the GPU layer each announced range (`LEONIDA_HEAP_EVENTS=1`).
-    #[cfg(windows)]
-    if leonida_loader::heapevents::asked() {
-        leonida_loader::heapevents::set_sink(leonida_gpu::heapevents::announced);
-    }
-    // The loader's detours of the graphics heap's announcements tell the fed heap each call and the ranges they
-    // make final (`LEONIDA_HEAP_FEED=1`).
-    #[cfg(windows)]
-    if leonida_loader::heapfeed::asked() {
-        use leonida_gpu::heap_feed as feed;
-        leonida_loader::heapfeed::set_sinks(leonida_loader::heapfeed::Sinks {
-            heard: feed::heard,
-            hooked: feed::hooked,
-            feeding: feed::feeding,
-            written: feed::written,
-            cards_own: feed::cards_own,
-            flipped: feed::flipped,
-        });
-    }
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

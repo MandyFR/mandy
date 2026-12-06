@@ -252,15 +252,6 @@ fn live(item: &Item) -> bool {
     item.live
         || (item.var == "LEONIDA_FRAME_GEN" && crate::fg::active())
         || (item.var == "LEONIDA_FSR_FRAMEGEN" && crate::fsr::live_swap_chain())
-        // Leonida: the upscaler taken at the title's frame reset (`LEONIDA_LIVE_UPSCALER=1`; the loader unsets the
-        // switch when its hooks are not placed). The render scale is written in the title's code at the start: a
-        // restart still.
-        || (item.var == "LEONIDA_UPSCALE" && live_upscaler())
-}
-
-/// Whether `LEONIDA_LIVE_UPSCALER` asks for the upscaler to change while running.
-fn live_upscaler() -> bool {
-    std::env::var("LEONIDA_LIVE_UPSCALER").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as

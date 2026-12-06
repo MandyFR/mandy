@@ -145,9 +145,6 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
-        // Leonida: the start's advice in the log (NVIDIA shader heap, memory below its rating); read-only,
-        // `LEONIDA_NO_ADVISOR=1` skips it.
-        crate::advisor::check();
     }
     // A title that relaunched itself: the old process must be gone first.
     leonida_hle::modules::lifecycle::wait_for_previous();
@@ -168,15 +165,7 @@ pub fn run(
     // Leonida: the Series X output's shape (`LEONIDA_OUTPUT_ASPECT`, after Darner #143), decided the same way; the
     // display mode follows it once the loader has written it, and so does the interface's place in the picture.
     output_aspect(console);
-    // Leonida: `LEONIDA_SUBRENDER_WORKERS` (6 to 8; unset or 5 keeps the title's five recording threads): moves
-    // the title's per-thread arrays, which must be done before any hook copies or compares the code that
-    // addresses them, so the loader runs it right after the image is mapped.
-    leonida_loader::before_hooks(crate::subrender::recording_threads);
     let image = leonida_loader::load(&prepared, &images)?;
-    // Leonida: texture events, phase 0 (`LEONIDA_TEX_EVENTS=check`): the title's counts beside the layer's reads.
-    if leonida_loader::mip_counts::on() {
-        leonida_gpu::texcheck::set_title_counts(leonida_loader::mip_counts::counts);
-    }
     output_aspect_display_mode();
     output_aspect_size();
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -425,9 +414,6 @@ pub fn run(
     leonida_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // Experimental: native mod DLLs (a script hook, say) are told where the title is mapped, before
-    // any title code runs.
-    load_native_mods(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -435,125 +421,6 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     say!("title exited with {code}");
     Ok(())
-}
-
-/// The folder native mod DLLs are loaded from: the one `LEONIDA_NATIVE_MODS` names, else
-/// `%LOCALAPPDATA%\leonida\native-mods`, else none. The title's own folder is never a default: its
-/// DLLs are the title's, not mods. That is why this is given no path to the exe.
-#[cfg(any(windows, test))]
-fn native_mods_dir(
-    from_env: Option<std::ffi::OsString>,
-    local_app_data: Option<std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
-    from_env.map(std::path::PathBuf::from).or_else(|| {
-        local_app_data.map(|d| std::path::PathBuf::from(d).join("leonida").join("native-mods"))
-    })
-}
-
-/// Whether a path is named like a native mod: a `.dll`, in any case.
-#[cfg(any(windows, test))]
-fn is_native_mod_dll(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-}
-
-/// The mod DLLs of `dir` (files only, not its sub-folders), in name order. No folder, or one that
-/// cannot be read, is no mods.
-#[cfg(any(windows, test))]
-fn native_mod_paths(dir: Option<&Path>) -> Vec<std::path::PathBuf> {
-    let mut dlls: Vec<std::path::PathBuf> = dir
-        .and_then(|dir| std::fs::read_dir(dir).ok())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && is_native_mod_dll(path))
-        .collect();
-    dlls.sort();
-    dlls
-}
-
-/// Experimental, may change between releases. Loads every `.dll` of
-/// `%LOCALAPPDATA%\leonida\native-mods` (or of the folder `LEONIDA_NATIVE_MODS` names), by name,
-/// and calls `victory_on_title_mapped(&TitleInfo)` in each one that exports it, once the title is
-/// mapped and before any title code runs. A DLL that does not load is logged and left out. One that
-/// loads but has no such export stays loaded (its `DllMain` has run) and is not called; one whose
-/// callback returns nonzero stays loaded too, with the value logged. The title runs on in every
-/// case. A mod runs inside the process with full access: only put DLLs there that you trust, and
-/// say so when you report a crash.
-#[cfg(windows)]
-fn load_native_mods(base: usize, size: u64, exe: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-
-    /// Experimental: this struct and the callback may change between releases.
-    #[repr(C)]
-    struct TitleInfo {
-        struct_size: u32,
-        version: u32,
-        image_base: *mut core::ffi::c_void,
-        image_size: u64,
-        exe_path: *const u16,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
-        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
-    }
-    let dir = native_mods_dir(
-        std::env::var_os("LEONIDA_NATIVE_MODS"),
-        std::env::var_os("LOCALAPPDATA"),
-    );
-    let dlls = native_mod_paths(dir.as_deref());
-    // An absolute path, so a mod can find files beside the title's exe. Kept for the whole run.
-    let exe_abs = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
-    let exe_w: &'static [u16] = Vec::leak(exe_abs.as_os_str().encode_wide().chain([0]).collect());
-    let mut report = Vec::new();
-    let mut loaded = Vec::new();
-    for dll in dlls {
-        let name = dll.file_name().map_or_else(
-            || dll.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let path_w: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
-        // The mod itself is found by its full path; what it imports is found by the standard search
-        // order (the runtime's own folder, the system folders, the current folder, PATH), not in the
-        // mod's folder. docs/native-mods.md says so.
-        // SAFETY: a NUL-terminated path that outlives the call.
-        let module = unsafe { LoadLibraryW(path_w.as_ptr()) };
-        if module.is_null() {
-            let why = std::io::Error::last_os_error();
-            report.push(format!("Mod {name} did not load ({why}): running without it."));
-            continue;
-        }
-        loaded.push(name.clone());
-        // SAFETY: a NUL-terminated name and a loaded module.
-        let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
-        if entry.is_null() {
-            report.push(format!(
-                "Mod {name} loaded; it has no victory_on_title_mapped export, so it was not called."
-            ));
-            continue;
-        }
-        let info = TitleInfo {
-            struct_size: size_of::<TitleInfo>() as u32,
-            version: 1,
-            image_base: base as *mut _,
-            image_size: size,
-            exe_path: exe_w.as_ptr(),
-        };
-        // SAFETY: the export's documented signature; `info` outlives the call.
-        let entry: unsafe extern "C" fn(*const TitleInfo) -> i32 =
-            unsafe { std::mem::transmute(entry) };
-        let rc = unsafe { entry(&info) };
-        report.push(format!("Mod {name} loaded, told of the mapped title: returned {rc}."));
-    }
-    // Reports from a modded run have to say so.
-    println!(
-        "Mods: {}",
-        if loaded.is_empty() { "none".to_owned() } else { loaded.join(", ") }
-    );
-    for line in report {
-        println!("{line}");
-    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -818,111 +685,6 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
-    }
-}
-
-#[cfg(test)]
-mod native_mod_tests {
-    use std::ffi::OsString;
-    use std::path::{Path, PathBuf};
-
-    use super::{is_native_mod_dll, native_mod_paths, native_mods_dir};
-
-    fn os(s: &str) -> Option<OsString> {
-        Some(OsString::from(s))
-    }
-
-    /// A scratch folder that goes away with the test, even a failing one.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("leonida-native-mods-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Scratch(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn the_default_folder_is_leonida_native_mods_under_local_app_data() {
-        let expected = PathBuf::from("LOCAL").join("leonida").join("native-mods");
-        assert_eq!(native_mods_dir(None, os("LOCAL")), Some(expected));
-    }
-
-    #[test]
-    fn the_environment_override_wins_over_the_default() {
-        assert_eq!(
-            native_mods_dir(os("elsewhere"), os("LOCAL")),
-            Some(PathBuf::from("elsewhere"))
-        );
-        // Without a LOCALAPPDATA to fall back on, the override still names the folder.
-        assert_eq!(native_mods_dir(os("elsewhere"), None), Some(PathBuf::from("elsewhere")));
-    }
-
-    #[test]
-    fn no_override_and_no_local_app_data_is_no_folder() {
-        assert_eq!(native_mods_dir(None, None), None);
-    }
-
-    #[test]
-    fn the_titles_folder_is_never_the_default() {
-        // The helper is given no path to the exe, so the title's folder cannot be a fallback: a change
-        // that wants one has to change this signature, and with it these tests. What it can return is
-        // what the environment names, or the folder under LOCALAPPDATA, and nothing for neither.
-        let title_dir = PathBuf::from("C:/Games/Title");
-        for (from_env, local) in [(None, None), (None, os("C:/Users/me/AppData/Local"))] {
-            let dir = native_mods_dir(from_env, local);
-            assert!(
-                dir.as_deref().is_none_or(|d| !d.starts_with(&title_dir)),
-                "{dir:?}"
-            );
-        }
-        assert_eq!(native_mods_dir(None, None), None);
-    }
-
-    #[test]
-    fn only_dll_names_count_in_any_case() {
-        for yes in ["a.dll", "A.DLL", "mod.Dll", "dir/with.dots.dll"] {
-            assert!(is_native_mod_dll(Path::new(yes)), "{yes}");
-        }
-        for no in ["a.exe", "a.dll.bak", "a.dll.txt", "dll", ".dll", "a.dl", "a"] {
-            assert!(!is_native_mod_dll(Path::new(no)), "{no}");
-        }
-    }
-
-    #[test]
-    fn an_absent_folder_or_none_is_no_mods() {
-        assert!(native_mod_paths(None).is_empty());
-        let scratch = Scratch::new("absent");
-        assert!(native_mod_paths(Some(&scratch.0.join("not-there"))).is_empty());
-        // A path that is a file, not a folder, cannot be listed either.
-        let file = scratch.0.join("file.dll");
-        std::fs::write(&file, b"").unwrap();
-        assert!(native_mod_paths(Some(&file)).is_empty());
-    }
-
-    #[test]
-    fn the_folder_lists_its_dlls_by_name_and_nothing_else() {
-        let scratch = Scratch::new("listing");
-        for name in ["b.dll", "a.dll", "notes.txt", "c.exe", "d.dll.bak"] {
-            std::fs::write(scratch.0.join(name), b"").unwrap();
-        }
-        // A folder named like a DLL is not one, and a DLL below the folder is not looked at.
-        std::fs::create_dir(scratch.0.join("folder.dll")).unwrap();
-        std::fs::write(scratch.0.join("folder.dll").join("inner.dll"), b"").unwrap();
-        let names: Vec<_> = native_mod_paths(Some(&scratch.0))
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["a.dll", "b.dll"]);
     }
 }
 

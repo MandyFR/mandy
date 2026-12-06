@@ -125,10 +125,6 @@ impl Placed {
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
-        // The fed graphics heap is told, as of the title's own writes (`crate::heap_feed`).
-        crate::heap_feed::ours(self.dst, self.len, crate::heap_feed::Ours::Placed);
-        crate::event_bufobj::layer_writes(self.dst, self.len);
-        crate::heapfeed::layer_wrote(self.dst, self.len);
         if !free {
             return None;
         }
@@ -359,13 +355,13 @@ impl HostList {
         };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
-        to.refresh(self, dst as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len as u64));
+        to.refresh(self, dst as u64, len as u64);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         unsafe { wait_for_all(host, &self.list) };
         match (&own, &scratch) {
             (Some(from), _) => {
-                from.refresh(self, src as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len as u64));
+                from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between(host, len as u64) else {
@@ -422,7 +418,7 @@ impl HostList {
         let host = host()?;
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
-        from.refresh(self, src as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len as u64));
+        from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {

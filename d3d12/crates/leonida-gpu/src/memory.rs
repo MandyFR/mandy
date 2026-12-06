@@ -759,7 +759,7 @@ impl Memory {
             if let Some(k) = self.copy_of(page)
                 && !self.pages.contains_key(&page)
             {
-                self.copies[k].refresh(list, at, n, crate::askwhy::Ask::sized(crate::askwhy::Who::RtWhole, n));
+                self.copies[k].refresh(list, at, n);
                 self.copies[k].gpu_writes(list, at, n);
                 self.stats.back += 1;
             }
@@ -771,10 +771,10 @@ impl Memory {
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
         let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len, crate::askwhy::Ask::sized(crate::askwhy::Who::RtWhole, len));
+        self.directory.1.refresh(list, start, len);
         for shadow in &self.copies {
             let (start, len) = shadow.span();
-            shadow.refresh(list, start, len, crate::askwhy::Ask::sized(crate::askwhy::Who::RtWhole, len));
+            shadow.refresh(list, start, len);
         }
     }
 

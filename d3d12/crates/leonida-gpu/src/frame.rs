@@ -497,11 +497,6 @@ pub(crate) extern "system" fn wait(
         crate::fg::frame_begins();
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-        // Leonida: the driver cache's trim starts with the title's first frame (`LEONIDA_DRIVER_CACHE_TRIM`).
-        #[cfg(windows)]
-        if frame == 1 {
-            crate::drivercache::start();
-        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

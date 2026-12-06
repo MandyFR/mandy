@@ -421,7 +421,7 @@ struct Card {
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<crate::host::CardHash>>,
+    before: Mutex<Option<ID3D12Resource>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -2027,10 +2027,9 @@ impl Flights {
 /// stretch (its snapshot, or the CPU's side of a copy in the card's
 /// memory): what the card's memory held when it was last looked at;
 /// `title` is title memory as just read. Every byte the card changed
-/// (`now` differs from `held`) goes into `held`; it goes into `title` too
-/// unless the title wrote that byte meanwhile (`title` differs from
-/// `held`), in which case the title's value stays. Every other byte of
-/// both stays as it is. Whether `title` changed.
+/// (`now` differs from `held`) goes into `title` and into `held`; every
+/// other byte of both stays as it is, so a byte the title wrote and the
+/// card did not keeps the title's value. Whether `title` changed.
 ///
 /// Nothing is stored into `now`'s source: the card may be writing it for a
 /// later flight at this moment, and a store there, even of the value just
@@ -2050,13 +2049,8 @@ fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = false;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         if *n != *h {
-            // The title wrote this byte while the card ran: the card's
-            // byte was computed from the copy's older data, so the title's
-            // stays. The reference still takes the card's byte, so the
-            // write watch sends the title's byte up to the card next time.
-            let keep_title = *t != *h;
             *h = *n;
-            if !keep_title && *t != *n {
+            if *t != *n {
                 *t = *n;
                 differs = true;
             }
@@ -2088,12 +2082,7 @@ unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8], len: u
             if _mm256_movemask_epi8(eq) != -1i32 {
                 _mm256_storeu_si256(hp.add(i).cast(), vn);
                 let vt = _mm256_loadu_si256(tp.add(i).cast());
-                // Keep the title's byte where the card did not change it
-                // (`eq`) or the title wrote it (`vt != vh`). `vh` is the
-                // held value from before the store above.
-                let title_eq = _mm256_cmpeq_epi8(vt, vh);
-                let keep_title = _mm256_or_si256(eq, _mm256_andnot_si256(title_eq, _mm256_set1_epi8(-1)));
-                let merged = _mm256_blendv_epi8(vn, vt, keep_title);
+                let merged = _mm256_blendv_epi8(vn, vt, eq);
                 let xor = _mm256_xor_si256(merged, vt);
                 if _mm256_testz_si256(xor, xor) == 0 {
                     _mm256_storeu_si256(tp.add(i).cast(), merged);
@@ -2179,11 +2168,7 @@ mod relay_tests {
         assert!(merge_piece(&now, &mut held, &mut title));
         for at in 0..200 {
             if now[at] != held0[at] {
-                // The card wrote it. The title's byte wins where the title
-                // wrote too (5); the reference takes the card's byte in
-                // both cases so the write watch sends the title's byte up.
-                let expected = if title0[at] != held0[at] { title0[at] } else { now[at] };
-                assert_eq!((title[at], held[at]), (expected, now[at]), "the card's byte at {at}");
+                assert_eq!((title[at], held[at]), (now[at], now[at]), "the card's byte at {at}");
             } else {
                 assert_eq!((title[at], held[at]), (title0[at], held0[at]), "untouched at {at}");
             }
@@ -2192,31 +2177,6 @@ mod relay_tests {
         let (title1, held1) = (title.clone(), held.clone());
         assert!(!merge_piece(&now, &mut held, &mut title));
         assert_eq!((title, held), (title1, held1));
-    }
-
-    /// Where the title and the card both wrote a byte while the card ran,
-    /// the title's byte stays: the card computed its byte from the copy's
-    /// older data, and copying it back breaks the title's object (the
-    /// `0xffffffff00000000` access violation `back_piece` stops on the
-    /// waited path). The reference still takes the card's byte, so the
-    /// write watch sends the title's byte up to the card next time.
-    #[test]
-    fn a_title_write_wins_over_a_card_write_of_the_same_byte() {
-        let base: Vec<u8> = (0..96u32).map(|i| (i * 7 + 3) as u8).collect();
-        // 96 bytes takes the AVX2 blocks; 1 and 5 take the scalar tail.
-        for len in [1usize, 5, 32, 96] {
-            let mut now = base[..len].to_vec();
-            let mut title = base[..len].to_vec();
-            let mut held = base[..len].to_vec();
-            for at in 0..len {
-                now[at] ^= 0x5a;
-                title[at] = 0xee;
-            }
-            let title_was = title.clone();
-            assert!(!merge_piece(&now, &mut held, &mut title), "title memory is unchanged at len {len}");
-            assert_eq!(title, title_was, "the title's byte stays at len {len}");
-            assert_eq!(held, now, "the reference takes the card's byte at len {len}");
-        }
     }
 
     #[test]
@@ -4212,16 +4172,6 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
-    // A buffer object of the class there leaves it (`crate::event_bufobj`), as for every write of the layer's own.
-    crate::event_bufobj::layer_writes(at, title.len());
-    let put = put_changed_in(at, title, merged);
-    // And what lies in the fed graphics heap goes up to its card buffer, whose truth is title memory (`crate::heapfeed`).
-    crate::heapfeed::layer_wrote(at, title.len());
-    put
-}
-
-/// [`put_changed`] without the notices of a write of the layer's own.
-fn put_changed_in(at: usize, title: &[u8], merged: &[u8]) -> usize {
     crate::watch::landing(at, title.len());
     crate::watch::landing_cells_whole(at, title.len());
     if !exact_back() {
@@ -4711,9 +4661,8 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
-                crate::host::retire(before);
             }
         }
     }
@@ -5493,9 +5442,9 @@ impl Shadow {
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
-    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        list.defer_refresh(self, address as usize, len as usize);
     }
 
     /// The bytes of the host buffer.
@@ -5562,8 +5511,6 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        // Shaders writing a buffer object of the class is a fault of the class's rule: it leaves (`crate::event_bufobj`).
-        crate::event_bufobj::shader_writes(address as usize, len as usize);
         // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
         crate::finals::written(address as usize, len as usize);
         // `LEONIDA_NONCOHERENT_NO_BACK` just turned off (`LEONIDA_AB`): the copies that left bytes on the card
@@ -7038,7 +6985,7 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<crate::host::CardHash>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some((&card.staging, before, card.size))
@@ -7049,7 +6996,7 @@ impl Shadow {
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
-    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<crate::host::CardHash>) -> bool {
+    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
         let Some(card) = &self.card else {
             return false;
         };
@@ -7175,14 +7122,13 @@ impl Shadow {
         if crate::host::read_into((start + at) as *const u8, title) {
             // The stretch as read: what the card did not change is the
             // title's, and may have been written again since.
-            // As in `copy_back`: the card's byte where it changed and the
-            // title did not, else the title's. Where both wrote, the card
-            // computed its byte from the copy's older data, so the title's
-            // stays and the reference takes it for the next write watch.
+            // As in `copy_back`: the card's byte where it is not what it
+            // was before the submission, else the title's.
             let mut differs = 0u8;
             let was = title.clone();
             for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
-                let merged = if *g != *o && *t == *o { *g } else { *t };
+                let wrote = if *g != *o { 0xffu8 } else { 0 };
+                let merged = (*t & !wrote) | (*g & wrote);
                 differs |= merged ^ *t;
                 *t = merged;
                 *o = merged;
@@ -7493,9 +7439,6 @@ mod land_tests {
     /// behind the fetch, or have not gone up, left out.
     #[test]
     fn pieces_land_as_the_merge_one_by_one_lands_them() {
-        if !crate::safecopy::has_avx2() {
-            return;
-        }
         assert!(crate::safecopy::on());
         const LEN: usize = 3 * PIECE;
         let mut seed = 0x1234_5678_9abcu64;
@@ -7565,9 +7508,6 @@ mod land_tests {
     /// ones there, which must not be taken for shaders' writes.
     #[test]
     fn landings_and_title_bytes_going_in_keep_each_others_bytes() {
-        if !crate::safecopy::has_avx2() {
-            return;
-        }
         assert!(crate::safecopy::on());
         const BLOCKS: usize = 16;
         const LEN: usize = BLOCKS * PIECE;
@@ -7730,20 +7670,6 @@ fn quick_windows() -> bool {
 /// How often [`LOOSE`] was taken to lose a window (before it is looked at).
 static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
 
-/// How often [`loose`] put a new window into [`LOOSE`] (with [`tails`] a new window can be the answer to an ask
-/// another window answered before).
-static LOOSE_MADE: AtomicU64 = AtomicU64::new(0);
-
-/// A count that moves whenever the copy [`find`] gives for an address may have changed: a change of the table of
-/// buffers' copies, a window let go or a window made. While it stands, an ask answered before is answered the same
-/// (`LEONIDA_FAST_BIND`, `crate::draw`: a root view bound before stands).
-pub(crate) fn answers() -> u64 {
-    BUFFERS_CHANGED
-        .load(Ordering::SeqCst)
-        .wrapping_add(LOOSE_CHANGED.load(Ordering::SeqCst))
-        .wrapping_add(LOOSE_MADE.load(Ordering::SeqCst))
-}
-
 /// [`LOOSE`] to take a window out of. As [`buffers`]: the count goes up once
 /// the lock is held and before anything is looked at, so a thread that took
 /// an answer out of its memory and finds the count as it was has an answer
@@ -7829,12 +7755,6 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
-}
-
-/// Whether a registered title buffer shares a byte with `[start, start + len)`.
-pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
-    let (start, end) = (start as u64, (start + len.max(1)) as u64);
-    buffers_read().range(..(end, 0)).rev().take(256).any(|(key, entry)| key.0 < end && entry.end > start && key.0 < entry.end)
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -8333,7 +8253,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
         drop(map);
         elide::made(&shadow);
         return Some(shadow);
@@ -8350,7 +8269,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
         drop(map);
         elide::made(&shadow);
         return Some(shadow);
@@ -8397,7 +8315,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
-    LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
     drop(map);
     elide::made(&shadow);
     Some(shadow)

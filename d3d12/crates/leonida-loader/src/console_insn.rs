@@ -439,16 +439,12 @@ pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     Some([0xe9, a, b, c, d])
 }
 
-fn valid_clzero_cmp(cmp: [u8; 3]) -> bool {
-    matches!(cmp[0], 0x48 | 0x4c) && cmp[1] == 0x39 && cmp[2] & 0xc7 == 0xc0 && !(cmp[0] == 0x48 && cmp[2] == 0xc0)
-}
-
 /// The `clzero` loop of 12 bytes at `at` with plain stores, as code at `stub`: every register
 /// and the flags come out as the loop leaves them. `cmp` is its `cmp rax, reg` (3 bytes, the
 /// register not `rax`), `None` for another form. (The scratch register is saved on the stack
 /// and back before the compare, whose register it may be.)
 fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
-    if !valid_clzero_cmp(cmp) {
+    if !matches!(cmp[0], 0x48 | 0x4c) || cmp[1] != 0x39 || cmp[2] & 0xc7 != 0xc0 || (cmp[0] == 0x48 && cmp[2] == 0xc0) {
         return None;
     }
     let mut code = vec![
@@ -469,26 +465,19 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Rooms for [`clzero_stub`]s near code that faults: each entry is `(place, used)`.
-/// Kept as a list so loops in regions more than 2 GiB apart (such as a DLL and the main
-/// executable, or separate test allocations) each stay within `jmp rel32` reach.
-static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
+static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
 pub(crate) fn near(at: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
     let at = at & !0xffff;
-    (0x10_0000..0x7000_0000)
-        .step_by(0x10_0000)
-        .flat_map(|d| [at.checked_sub(d), at.checked_add(d)])
-        .flatten()
-        .filter(|&place| place >= 0x1_0000)
-        .find_map(|place| {
-            // SAFETY: reserves free memory at that address or fails.
-            let got = unsafe { VirtualAlloc(place as *const _, STUBS_LEN, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
-            (got != 0).then_some(got)
-        })
+    (0x10_0000..0x7000_0000).step_by(0x10_0000).flat_map(|d| [at.checked_sub(d), at.checked_add(d)]).flatten().find_map(|place| {
+        // SAFETY: reserves free memory at that address or fails.
+        let got = unsafe { VirtualAlloc(place as *const _, STUBS_LEN, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        (got != 0).then_some(got)
+    })
 }
 
 /// Replaces the `clzero` loop at `at`, whose 12 bytes are `code`: whether it did.
@@ -499,68 +488,28 @@ pub(crate) fn near(at: usize) -> Option<usize> {
 /// # Safety
 /// `at` is in the title's code, which stays mapped.
 unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
-    if (at & 15) + 5 > 16 || !valid_clzero_cmp([x, y, z]) {
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    if stubs.is_none() {
+        *stubs = near(at).map(|place| (place, 0));
+    }
+    let Some((place, used)) = stubs.as_mut() else {
+        return false;
+    };
+    let stub = *place + *used;
+    let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
+        return false;
+    };
+    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
         return false;
     }
-    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    let found = stubs.iter().enumerate().find_map(|(idx, &(place, used))| {
-        if used >= STUBS_LEN {
-            return None;
-        }
-        let stub = place + used;
-        let jmp = jump(at, stub)?;
-        let body = clzero_stub(at, stub, [x, y, z])?;
-        let aligned = body.len().next_multiple_of(16);
-        used.checked_add(aligned).is_some_and(|end| end <= STUBS_LEN).then_some((Some(idx), stub, body, aligned, jmp))
-    });
-    let (existing_idx, stub, body, aligned, jmp) = match found {
-        Some(target) => target,
-        None => {
-            let Some(place) = near(at) else {
-                return false;
-            };
-            let Some(jmp) = jump(at, place) else {
-                // SAFETY: `place` was just allocated by `near(at)` with `MEM_RESERVE`.
-                unsafe { VirtualFree(place as *mut _, 0, MEM_RELEASE) };
-                return false;
-            };
-            let Some(body) = clzero_stub(at, place, [x, y, z]) else {
-                // SAFETY: `place` was just allocated by `near(at)` with `MEM_RESERVE`.
-                unsafe { VirtualFree(place as *mut _, 0, MEM_RELEASE) };
-                return false;
-            };
-            let aligned = body.len().next_multiple_of(16);
-            if aligned > STUBS_LEN {
-                // SAFETY: `place` was just allocated by `near(at)` with `MEM_RESERVE`.
-                unsafe { VirtualFree(place as *mut _, 0, MEM_RELEASE) };
-                return false;
-            }
-            (None, place, body, aligned, jmp)
-        }
-    };
     // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
     unsafe {
         std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        FlushInstructionCache(GetCurrentProcess(), stub as *const _, body.len());
-        if patch(at, [a, b, c, d, e], jmp) {
-            match existing_idx {
-                Some(idx) => stubs[idx].1 += aligned,
-                None => stubs.push((stub, aligned)),
-            }
-            true
-        } else {
-            if existing_idx.is_none() {
-                VirtualFree(stub as *mut _, 0, MEM_RELEASE);
-            }
-            false
-        }
+        *used += body.len().next_multiple_of(16);
+        patch(at, [a, b, c, d, e], jump)
     }
 }
 
@@ -776,7 +725,7 @@ fn replaced(rip: usize, code: &[u8]) -> bool {
         &[0xe9, a, b, c, d, ..] => {
             let to = (rip as i64 + 5).wrapping_add(i64::from(i32::from_le_bytes([a, b, c, d]))) as usize;
             let stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-            stubs.iter().any(|&(place, _)| (place..place + STUBS_LEN).contains(&to))
+            stubs.is_some_and(|(place, _)| (place..place + STUBS_LEN).contains(&to))
         }
         _ => false,
     }
@@ -1354,77 +1303,6 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
-    }
-
-    /// Two `clzero` loops placed more than 2 GiB apart each get a reachable stub slab instead of
-    /// failing once the first slab is allocated in another region of the address space.
-    #[test]
-    fn clzero_loops_far_apart_each_get_a_reachable_stub() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
-        struct ExecPage(usize);
-        impl Drop for ExecPage {
-            fn drop(&mut self) {
-                if self.0 != 0 {
-                    // SAFETY: allocated by `VirtualAlloc` with `MEM_RESERVE`.
-                    unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
-                }
-            }
-        }
-        // SAFETY: allocates private RWX pages, writes a self-contained loop, and frees on drop.
-        unsafe {
-            let page_a = ExecPage(VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize);
-            assert_ne!(page_a.0, 0);
-            let min_gap = i32::MAX as usize + STUBS_LEN + 0x1000;
-            let anchor = page_a.0 & !0xffff;
-            let page_b = ExecPage(
-                (0x1_0000_0000usize..0x80_0000_0000)
-                    .step_by(0x1000_0000)
-                    .flat_map(|d| [anchor.checked_add(d), anchor.checked_sub(d)])
-                    .flatten()
-                    .filter(|&hint| hint >= 0x1_0000)
-                    .find_map(|hint| {
-                        let got = VirtualAlloc(hint as *const _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
-                        if got == 0 {
-                            return None;
-                        }
-                        if got.abs_diff(page_a.0) > min_gap {
-                            Some(got)
-                        } else {
-                            VirtualFree(got as *mut _, 0, MEM_RELEASE);
-                            None
-                        }
-                    })
-                    .expect("a second RWX page more than 2 GiB from page_a"),
-            );
-
-            let mut code = vec![0x48, 0x89, 0xc8]; // mov rax, rcx
-            code.resize(16, 0x90);
-            code.extend([0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3]);
-
-            let mut block = vec![0xaau8; 64 * 4 + 64];
-            let base = block.as_mut_ptr() as usize;
-            let first = base.next_multiple_of(64);
-            let at = first - base;
-
-            for page in [page_a.0, page_b.0] {
-                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
-                block.fill(0xaa);
-                let mut context: CONTEXT = std::mem::zeroed();
-                context.Rip = page as u64 + 16;
-                context.Rax = first as u64;
-                context.Rdx = first as u64 + 128;
-                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
-                assert_eq!((context.Rip, context.Rax), (page as u64 + 28, first as u64 + 128));
-                if patches_clzero() {
-                    assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump");
-                    block.fill(0xaa);
-                    let run: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
-                    assert_eq!(run(first, first + 128), first + 128);
-                    assert!(block[at..at + 128].iter().all(|&b| b == 0));
-                    assert!(block[..at].iter().chain(&block[at + 128..]).all(|&b| b == 0xaa));
-                }
-            }
-        }
     }
 
     /// A range that runs past the top of the address space is neither

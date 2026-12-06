@@ -35,8 +35,6 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use leonida_formats::bcpack::{self, Tables};
 
-mod destinations;
-
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
@@ -599,8 +597,6 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
-    /// The destinations of reads enqueued and not landed, for [`destination_in_flight`] (`LEONIDA_EVENT_MEMORY`).
-    destinations: destinations::Destinations,
 }
 
 /// A queue's requests in the scheduler.
@@ -743,7 +739,6 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
-                    destinations: Default::default(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -1097,7 +1092,6 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
-        self.destinations.remove(address_destination(&job.request));
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -1251,19 +1245,12 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.closed = true;
-    for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r) = &command {
-            destinations.remove(address_destination(&r.request));
-        }
-    }
-    for (_, r) in lane.reads.drain(..) {
-        destinations.remove(address_destination(&r.request));
-    }
+    lane.unsubmitted.clear();
+    lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
     lane.markers.clear(); // never played; releases their fences
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
@@ -1274,21 +1261,6 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
-}
-
-/// Where a read writes in title memory, if it names an address: start and bytes (none for page destinations).
-fn address_destination(request: &Request) -> Option<(usize, usize)> {
-    (request.options & PAGE_DESTINATION == 0 && !request.destination.is_null())
-        .then_some((request.destination as usize, request.destination_size as usize))
-}
-
-/// Whether a read that names addresses, enqueued and not landed, writes any of `len` bytes at `at`: the streaming
-/// allocator asks it, with its own lock held, before it hands a freed block out again (`leonida-gpu` `pager`).
-pub fn destination_in_flight(at: usize, len: usize) -> bool {
-    let Some(scheduler) = scheduler() else {
-        return false;
-    };
-    scheduler.lock().destinations.meets(at, len)
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1633,13 +1605,9 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
-    if let Command::Read(r) = &command {
-        destinations.add(address_destination(&r.request));
-    }
     lane.unsubmitted.push(command);
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
@@ -2966,7 +2934,6 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
-            destinations: Default::default(),
         }
     }
 

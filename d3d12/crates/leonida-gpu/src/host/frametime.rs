@@ -111,8 +111,6 @@ impl Meter {
 
     /// A frame was presented at `now`.
     pub(super) fn presented(&mut self, now: Instant) {
-        // The profiler's frame (`leonida-tracy`, nothing without its feature).
-        leonida_tracy::frame_mark();
         if let Some(last) = self.last.replace(now) {
             self.times.push((now - last).as_secs_f32() * 1000.0);
         }

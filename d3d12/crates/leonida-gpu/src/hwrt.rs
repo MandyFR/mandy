@@ -3772,7 +3772,7 @@ impl HwRtManager {
         }
         let bytes = aabb_span(count, stride)?;
         let sh = crate::shadow::find(start_address, bytes)?;
-        sh.refresh(list, start_address, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, bytes));
+        sh.refresh(list, start_address, bytes);
         list.keep(&sh.buffer);
         let host_aabb = sh.gpu(start_address);
         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
@@ -3892,7 +3892,7 @@ impl HwRtManager {
                 .saturating_add(fmt_sz.max(vstride))
                 .max(16);
             let sh = crate::shadow::find(vertex_buffer, vbytes)?;
-            sh.refresh(list, vertex_buffer, vbytes, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, vbytes));
+            sh.refresh(list, vertex_buffer, vbytes);
             list.keep(&sh.buffer);
             let host_vb = sh.gpu(vertex_buffer);
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
@@ -3951,7 +3951,7 @@ impl HwRtManager {
                 let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                 let ibytes = u64::from(icount).saturating_mul(isize).max(4);
                 let sh = crate::shadow::find(index_buffer, ibytes)?;
-                sh.refresh(list, index_buffer, ibytes, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, ibytes));
+                sh.refresh(list, index_buffer, ibytes);
                 list.keep(&sh.buffer);
                 let host_ib = sh.gpu(index_buffer);
                 if host_ib == 0 || !host_ib.is_multiple_of(isize) {
@@ -3993,7 +3993,7 @@ impl HwRtManager {
                         && let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
                         && sh_exp.gpu(vertex_buffer) == host_vb
                     {
-                        sh_exp.refresh(list, vertex_buffer, exp_bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, exp_bytes));
+                        sh_exp.refresh(list, vertex_buffer, exp_bytes);
                         list.keep(&sh_exp.buffer);
                         eff_vc = exp_vc;
                     } else {
@@ -4056,7 +4056,7 @@ impl HwRtManager {
 
         let host_tx = if transform3x4 != 0 {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
-                sh.refresh(list, transform3x4, 48, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, 48));
+                sh.refresh(list, transform3x4, 48);
                 list.keep(&sh.buffer);
                 let tx = sh.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
@@ -4141,7 +4141,7 @@ impl HwRtManager {
                     );
                     return;
                 };
-                src_shadow.refresh(list, b.instance_descs_va, ibytes, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, ibytes));
+                src_shadow.refresh(list, b.instance_descs_va, ibytes);
                 list.keep(&src_shadow.buffer);
                 let src_gpu = src_shadow.gpu(b.instance_descs_va);
                 let src_bias = (src_gpu & 15) as u32;
@@ -4430,7 +4430,7 @@ impl HwRtManager {
                     let Some(sh) = crate::shadow::find(dest_va, 8) else {
                         continue;
                     };
-                    sh.refresh(list, dest_va, 8, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, 8));
+                    sh.refresh(list, dest_va, 8);
                     sh.gpu_writes(list, dest_va, 8);
                     list.keep(&sh.buffer);
                     // SAFETY: live buffer.
@@ -4457,7 +4457,7 @@ impl HwRtManager {
             let Some(sh) = crate::shadow::find(dest_va, bytes) else {
                 continue;
             };
-            sh.refresh(list, dest_va, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::RtRange, bytes));
+            sh.refresh(list, dest_va, bytes);
             sh.gpu_writes(list, dest_va, bytes);
             list.keep(&sh.buffer);
             let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
@@ -5211,9 +5211,6 @@ mod tests {
     /// lengths `VirtualQuery` gives, and leaves a guard page a guard page.
     #[test]
     fn probing_the_pages_gives_the_lengths_virtual_query_gives() {
-        if !crate::safecopy::has_avx2() {
-            return;
-        }
         assert!(crate::safecopy::on());
         let m = Layout::new();
         for (at, max, want) in readable_cases(&m) {

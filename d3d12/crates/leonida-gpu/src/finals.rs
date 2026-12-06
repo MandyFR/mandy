@@ -31,7 +31,7 @@ pub const CHECK_ENV: &str = "LEONIDA_STREAMED_FINALS_CHECK";
 /// Whether the switch is on (read once).
 pub(crate) fn asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on(STREAMED_FINALS_ENV) || crate::event_memory::on())
+    *ON.get_or_init(|| crate::switch::on(STREAMED_FINALS_ENV))
 }
 
 /// A final range: title addresses `[start, end)` (for a streamed chunk, the address the GPU is given).
@@ -151,8 +151,6 @@ pub(crate) enum Ended {
     Released,
     /// A write of ours: a file or storage read, a title copy, what shaders wrote put back.
     Written,
-    /// The title opened a write lock over it (`crate::bufobj`, counted there).
-    Opened,
 }
 
 /// Takes the final ranges sharing a byte with `[from, to)` out of the registry and counts them under `why`.
@@ -165,7 +163,7 @@ fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: Op
         match why {
             Some(Ended::Released) => COUNTS[ENDED_BY_TITLE].fetch_add(1, Relaxed),
             Some(Ended::Written) => COUNTS[ENDED_BY_US].fetch_add(1, Relaxed),
-            Some(Ended::Opened) | None => 0,
+            None => 0,
         };
     }
 }

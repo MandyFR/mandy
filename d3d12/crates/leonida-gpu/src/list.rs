@@ -480,10 +480,6 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    if recycle_batched() {
-        recycle_batch(lists, ran);
-        return;
-    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -526,85 +522,6 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
 }
 
-/// Whether [`recycle`] takes the pools' locks once for a batch of lists
-/// instead of twice for each (`LEONIDA_RECYCLE_BATCH=1`; off by default).
-/// The lists are reset outside the locks either way, and those the pools have
-/// no room for are let go as before. After the recycle batching of another
-/// port of this build (its list reuse path, which also cleared each list
-/// once instead of twice: ours is reset once already); not measured on this
-/// tree. The lists are recycled on the reaper thread here, not the
-/// submitting one.
-#[cfg(windows)]
-fn recycle_batched() -> bool {
-    crate::asked!("LEONIDA_RECYCLE_BATCH")
-}
-
-/// [`recycle`] with [`recycle_batched`]: the room the pools have is read once,
-/// the lists that get some are reset, and each pool's lock is taken once to
-/// put them there.
-#[cfg(windows)]
-fn recycle_batch(lists: Vec<Detached>, ran: &[usize]) {
-    let closed_room =
-        if closed_ahead() { CLOSED_MOST.saturating_sub(IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len()) } else { 0 };
-    let idle_room = IDLE_MOST.0.saturating_sub(IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len());
-    let mut closed = Vec::new();
-    let mut idle = Vec::new();
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
-        if !ran.contains(&i) {
-            continue;
-        }
-        if closed.len() < closed_room {
-            host.reset();
-            host.close_empty();
-            closed.push(Closed(host));
-        } else if idle.len() < idle_room {
-            host.reset();
-            let bytes = host.scratch_kept();
-            idle.push((host, bytes));
-        }
-    }
-    let turned_away = {
-        let mut turned_away = Vec::new();
-        if !closed.is_empty() {
-            let mut pool = IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner());
-            for list in closed {
-                if pool.len() < CLOSED_MOST {
-                    pool.push(list);
-                } else {
-                    turned_away.push(list.0);
-                }
-            }
-        }
-        if !idle.is_empty() {
-            let now = crate::host::now_ms();
-            let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in idle {
-                if pool.0.len() < IDLE_MOST.0 && pool.1 + bytes <= IDLE_MOST.1 {
-                    pool.0.push(Idle(host, bytes, now));
-                    pool.1 += bytes;
-                } else {
-                    turned_away.push(host);
-                }
-            }
-            // (`LEONIDA_ALLOCATOR_TRIM=1`) As [`recycle`] does, once for the batch.
-            if let Some(secs) = crate::host::allocator_trim() {
-                let n = stale(pool.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = pool.0.drain(..n).collect();
-                pool.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                crate::host::ALLOCATOR_TRIMS[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(pool);
-                turned_away.extend(gone.into_iter().map(|i| i.0));
-            }
-        }
-        turned_away
-    };
-    // Let go of outside the locks.
-    drop(turned_away);
-}
-
 /// A wait for a memory value recorded into list `this`, with waits cut
 /// into lists (`crate::queue::cuts`). On the console the queue runs the
 /// list up to the wait, stands there until the value is in memory, and
@@ -645,8 +562,6 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
-    // Live occlusion queries go on in the next part.
-    let carried = crate::query::on_host::carry_out(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -662,7 +577,6 @@ fn cut(this: This, wait: ValueWait) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
-        crate::query::on_host::carry_in(host, carried);
     }
 }
 
@@ -1641,8 +1555,6 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    // A buffer object of the class as the destination leaves it before the copy is recorded (`crate::event_bufobj`).
-    crate::event_bufobj::destination(to as usize, len);
     if list.place_copy(to as usize, from as usize, len) {
         with_state_untimed(this, |_, state| state.copied());
     } else {
@@ -2545,73 +2457,33 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery(heap, type, index)`: answered when resolved, except an
-/// occlusion query with `LEONIDA_OCCLUSION=1`, which the host counts
-/// (`crate::query`).
-extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    #[cfg(windows)]
-    if kind == crate::query::OCCLUSION
-        && crate::query::on()
-        && let Some(host) = host_list(this)
-    {
-        crate::query::on_host::begin(host, heap, index);
-    }
-    #[cfg(not(windows))]
-    let _ = (this, heap, kind, index);
-}
-
-/// `EndQuery(heap, type, index)`, as [`begin_query`].
-extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    #[cfg(windows)]
-    if kind == crate::query::OCCLUSION
-        && crate::query::on()
-        && let Some(host) = host_list(this)
-    {
-        crate::query::on_host::end(host, heap, index);
-    }
-    #[cfg(not(windows))]
-    let _ = (this, heap, kind, index);
-}
+/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
+/// resolved.
+extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
 /// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query. With `LEONIDA_OCCLUSION=1` the occlusion counts of a heap
-/// the host counts are its tallies (`crate::query`) as they stand when this
-/// list has run.
-/// shortcut: otherwise no query runs on the host GPU; results are plausible
-/// values, not measured ones (time spans come out as the submission's length).
+/// by a query.
+/// shortcut: no query runs on the host GPU; results are plausible values,
+/// not measured ones (time spans come out as the submission's length).
 extern "system" fn resolve_queries(
     this: This,
-    heap: This,
+    _heap: This,
     kind: u32,
-    first: u32,
+    _first: u32,
     count: u32,
     buffer: This,
     offset: u64,
 ) {
-    use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
+    const OCCLUSION: u32 = 0;
+    const BINARY: u32 = 1;
+    const TIMESTAMP: u32 = 2;
+    const PIPELINE_STATISTICS: u32 = 3;
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
-    if let Some((tallies, at)) = crate::query::tallies_resolved(heap, kind, first, count) {
-        if offset.checked_add(at.len() as u64 * 8).is_none_or(|end| end > size) {
-            return;
-        }
-        #[cfg(windows)]
-        if let Some(list) = host_list(this) {
-            list.queries().keep(tallies);
-        }
-        #[cfg(not(windows))]
-        drop(tallies);
-        for (i, &from) in at.iter().enumerate() {
-            // SAFETY: inside the buffer, checked above.
-            let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
-            defer_write(this, to as u64, Written::Tally(from), 8);
-        }
-        return;
-    }
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
         BINARY => (Written::Value(1), 8),
@@ -3009,43 +2881,21 @@ mod state {
         );
     }
     /// Root constant buffer, shader resource and unordered access views.
-    /// The engine's size for the view is taken here, on the title's thread (`crate::rootsize::bound`).
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        compute_view_sized(this, slot, address, crate::rootsize::bound(true, address));
-    }
-    pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        graphics_view_sized(this, slot, address, crate::rootsize::bound(false, address));
-    }
-    /// A root view with the engine's `size` for it, taken on the title's thread (0: none).
-    pub(super) fn compute_view_sized(this: This, slot: u32, address: u64, size: u64) {
         with_state!(
             this,
             "a long list call: SetComputeRootView",
             [self::compute_view as *const () as usize, 0],
-            |_, s| s.set_view(true, slot, address, size)
+            |_, s| s.set_view(true, slot, address)
         );
     }
-    pub(super) fn graphics_view_sized(this: This, slot: u32, address: u64, size: u64) {
+    pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         with_state!(
             this,
             "a long list call: SetGraphicsRootView",
             [self::graphics_view as *const () as usize, 0],
-            |_, s| s.set_view(false, slot, address, size)
+            |_, s| s.set_view(false, slot, address)
         );
-    }
-    /// The size of a root shader resource view, taken on the title's thread: the one the engine's setter stored
-    /// (`crate::event_rootsize`, `LEONIDA_EVENT_MEMORY`), else the one `LEONIDA_ROOT_SIZES` heard
-    /// (`crate::rootsize`); 0: none.
-    pub(super) fn srv_size(compute: bool, address: u64) -> u64 {
-        let heard = crate::rootsize::bound(compute, address);
-        crate::event_rootsize::bound(compute, false, address).unwrap_or(heard)
-    }
-    /// A root shader resource view: bound as the views above, with the size of [`srv_size`].
-    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
-        compute_view_sized(this, slot, address, srv_size(true, address));
-    }
-    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
-        graphics_view_sized(this, slot, address, srv_size(false, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
@@ -3193,8 +3043,6 @@ mod state {
     pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
     pub(super) use super::ignored_state as graphics_view;
-    pub(super) use super::ignored_state as compute_srv;
-    pub(super) use super::ignored_state as graphics_srv;
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
@@ -3256,10 +3104,6 @@ extern "system" fn execute_indirect(
             [execute_indirect as *const () as usize, 0],
             |list, s| {
                 ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-                // A draw (not a dispatch) counts for live occlusion queries.
-                if kind != DISPATCH {
-                    crate::query::on_host::drawn(list, ran);
-                }
             }
         );
     } else {
@@ -3676,8 +3520,6 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
-        // Live occlusion queries go on in the next part.
-        let carried = crate::query::on_host::carry_out(current);
         current.close();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
@@ -3690,7 +3532,6 @@ fn value_written(this: This, address: u64, value: u64) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .replay(host);
-            crate::query::on_host::carry_in(host, carried);
         }
     }
     #[cfg(not(windows))]
@@ -3747,8 +3588,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (40, state::graphics_constants as *const ()), // 0x140
     (41, state::compute_view as *const ()),       // 0x148 CBV
     (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_srv as *const ()),        // 0x158 SRV
-    (44, state::graphics_srv as *const ()),       // 0x160 SRV
+    (43, state::compute_view as *const ()),       // 0x158 SRV
+    (44, state::graphics_view as *const ()),      // 0x160 SRV
     (45, state::compute_view as *const ()),       // 0x168 UAV
     (46, state::graphics_view as *const ()),      // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178
@@ -3771,8 +3612,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, begin_query as *const ()),            // 0xe0 BeginQuery
-    (29, end_query as *const ()),              // 0xe8 EndQuery
+    (28, query_mark as *const ()),             // 0xe0 BeginQuery
+    (29, query_mark as *const ()),             // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310

@@ -910,8 +910,8 @@ impl HostPipeline {
                 library.name(&name).as_deref(),
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above; the blob lives through the call.
-                |blob| unsafe { host.device.CreateComputePipelineState(&super::library::compute_with(&desc, blob)) },
+                // SAFETY: as above.
+                || unsafe { host.device.CreateComputePipelineState(&desc) },
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -1107,8 +1107,8 @@ impl HostPipeline {
                 library_name,
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
-                // SAFETY: as above; the blob lives through the call.
-                |blob| unsafe { host.device.CreateGraphicsPipelineState(&super::library::graphics_with(desc, blob)) },
+                // SAFETY: as above.
+                || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
@@ -1202,39 +1202,17 @@ pub(super) fn stream_pipeline<S>(
     name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
-    // One pointer for both uses below.
-    let stream: *mut S = std::ptr::from_mut(stream);
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
-        pPipelineStateSubobjectStream: stream.cast(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
-    // The stream and a `CACHED_PSO` subobject after it, for a pipeline made
-    // from its blob ([`super::blobs`]): the stream's subobjects are each
-    // pointer-aligned ([`Sub`]), so the new one follows the last with no gap.
-    #[repr(C)]
-    struct WithBlob<S> {
-        stream: std::mem::ManuallyDrop<S>,
-        blob: Sub<D3D12_CACHED_PIPELINE_STATE>,
-    }
     super::library::pipeline(
         name,
         // SAFETY: the stream holds whole subobjects pointing at live data.
         |library, name| unsafe { library.LoadPipeline(name, &desc) },
-        // SAFETY: as above; the copy of the stream is of its bits (raw
-        // pointers and plain descriptions, never dropped), the blob lives
-        // through the call.
-        |blob| unsafe {
-            let Some(blob) = blob else { return device.CreatePipelineState(&desc) };
-            let mut with = WithBlob {
-                stream: std::mem::ManuallyDrop::new(std::ptr::read(stream)),
-                blob: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, super::library::cached(Some(blob))),
-            };
-            device.CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC {
-                SizeInBytes: size_of::<WithBlob<S>>(),
-                pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
-            })
-        },
+        // SAFETY: as above.
+        || unsafe { device.CreatePipelineState(&desc) },
     )
 }
 

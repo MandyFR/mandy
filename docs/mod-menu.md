@@ -140,15 +140,13 @@ cheats; a thread of ours only queues what was asked.
 | Page, item | What is asked of the title | How sure |
 |---|---|---|
 | Player, Wanted level / Clear wanted level | its function that sets a ped's wanted level (ped, level, three flags; level 0 is its clear), with the flags its own two wanted cheats pass | found once; arguments read from its two callers in the cheat table |
-| Player, Never wanted | its script natives: the player's wanted level disabled, the police told to ignore the player, the most stars set to 0 (put back when off) and stars already there cleared | the native database's confidence for each, named in `game_actions/effects.rs` |
+| Player, Never wanted | the same, to 0, whenever the level is above 0 (looked at twice a second) | as above |
 | Player, Heal and armour | cheat 2 of its table, through its dispatcher | the handler is in the table; that it is the health cheat is read from its code (it returns at once when the ped's health is 0 or less, resets the ped's health state, repairs the player's vehicle), not seen |
 | Time, Hour / Hour forward / Hour back / Sync with system | its function that sets the time of day (hour, minute, second) | found once; three plain numbers, checked to be a time before the call |
 | Time, Clock paused | the byte its clock's rate function tests (its own setter is that one store) | found once |
 | Weather, Weather / Freeze weather | its function that forces a weather type by index, and the one that lets the weather run again | found once each; the index is looked up by the type's name (below) |
 | Vehicle, Spawn vehicle, nine items | cheats 7 to 15 of its table, in the table's order | the handlers are in the table; **which vehicle each holds is not known**: the labels are the menu's, the answer line says so |
 | Teleport, Save position (and `leonida.player_position()`) | nothing: the ped's own position is read | the title's own position function reads the same place |
-| Player (invisible, no ragdoll, stamina, fast run, cash), Vehicle (repair, wash, upright, invincible, more power, parts, tyres, lights, Remove tracker), Weapon (no reload, full ammunition) | the title's script natives, called by their hashes (`d3d12/apps/leonida/src/game_actions/effects.rs`); cash, parts and the tracker on 1.0.2.1 only | each native's confidence from the native database, named next to its hash |
-| Weapon, Get all weapons | the title's give of an item to a ped (its inventory add, then the transaction handed on to be finished), for every weapon item of its item registry (`game_actions/weapons.rs`); on 1.0.2.1 only, each function's first bytes checked before the call | read from the binary; in runs (2026-12-04) 65 of 131 given in the story prologue and 61 of 131 on an open-world save, each with the title's pickup notice; a given weapon picked on the wheel aims and fires (at Jason's house the title keeps every weapon holstered, its own too) |
 
 The other items still say why they are not there (next section). `d3d12/crates/leonida-loader/src/game_actions.rs`
 has the places and the hook, `d3d12/apps/leonida/src/game_actions.rs` the work, `knobs::GameHook` lends it to the
@@ -221,9 +219,8 @@ the title's. A panic in our own work stops the work and not the title.
 (what the runtime sees: threads, whether the work ran at once or at the queue's point of rest, the ped, its
 position and forward vector, wanted level, clock, the weather types, the cheat table), `cheat <n>`, `wanted <n>`,
 `time <h> [m [s]]`, `hours <n>`, `pause <0|1>`, `weather <index|NAME|freeze|free>`, `nudge <dx> <dy> <dz>
-[frames]`, `spawn <model name|0x key>` (a vehicle of any model, by the spawn the vehicle cheats call), `god <0|1>`,
-`action <menu id>` (a menu action done by natives or the title's functions, such as `action weapons.all`) and
-`native <0x hash> [slots]` (below). Everything asked and done is written to `%TEMP%\leonida-actions\log.txt`
+[frames]`, `spawn <model name|0x key>` (a vehicle of any model, by the spawn the vehicle cheats call), `god <0|1>`
+and `native <0x hash> [slots]` (below). Everything asked and done is written to `%TEMP%\leonida-actions\log.txt`
 (addresses of the run: not for the repository).
 
 ### Any vehicle, and the natives by their handlers (2026-11-30)

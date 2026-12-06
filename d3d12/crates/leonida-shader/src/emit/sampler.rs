@@ -68,9 +68,7 @@ impl StaticSampler {
         let (min_lod, max_lod) = if mip == 0 {
             (0.0, 0.0)
         } else {
-            // The console applies its minimum last when the bounds cross.
-            let min = lod(bits(w[1], 0, 12));
-            (min, lod(bits(w[1], 12, 12)).max(min))
+            (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
         };
         StaticSampler {
             filter,
@@ -171,12 +169,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn an_inverted_lod_range_keeps_min_lod() {
-        let s = StaticSampler::from_words([0x92, 0x200, 1 << 26, 0]);
-        assert_eq!((s.min_lod, s.max_lod), (2.0, 2.0));
     }
 
     #[test]

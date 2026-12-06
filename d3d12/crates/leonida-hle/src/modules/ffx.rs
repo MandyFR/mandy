@@ -163,9 +163,6 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
             }
             #[cfg(windows)]
             {
-                // Leonida: the choice taken at the start or, with `LEONIDA_LIVE_UPSCALER=1`, at the title's last frame
-                // reset (`leonida_loader::upscaler_reset`).
-                let upscale = leonida_loader::upscaler_reset::upscale();
                 let up = leonida_gpu::list::Upscale {
                     colour: d.colour.resource as u64,
                     depth: d.depth.resource as u64,
@@ -180,10 +177,10 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
                     near: d.camera_near,
                     far: d.camera_far,
                     frame_ms: d.frame_time_delta,
-                    dlss: upscale.as_deref() == Some("dlss"),
+                    dlss: std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "dlss"),
                     mv_jittered: context_mv_jittered(),
                     // AMD's PC FSR 4 (`leonida_gpu`'s `fsr4.rs`, AMD cards only), else the stretch.
-                    fsr4: upscale.as_deref() == Some("fsr4"),
+                    fsr4: std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "fsr4"),
                     fov: d.camera_fov,
                 };
                 if leonida_gpu::list::upscale(d.list, &up) {

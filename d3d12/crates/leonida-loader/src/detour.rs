@@ -398,51 +398,8 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     unsafe { patch(target, old, &new) }
 }
 
-/// A function's first instructions known without their bytes: how many bytes the detour displaces and the first 16
-/// bytes of the BLAKE3 of them. The title's own bytes stay out of the sources; the bytes a detour moves are read from
-/// the mapped image at run time once their hash matches ([`entry_bytes`]).
-#[derive(Clone, Copy, Debug)]
-pub struct EntryHash {
-    pub len: usize,
-    pub hash: [u8; 16],
-}
-
-/// The first 16 bytes of the BLAKE3 of `bytes`.
-pub fn entry_hash(bytes: &[u8]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&blake3::hash(bytes).as_bytes()[..16]);
-    out
-}
-
-/// The `entry.len` bytes at `at`, if their hash is `entry.hash`; `None` otherwise (nothing to displace there).
-///
-/// # Safety
-/// `at` is in mapped code, `entry.len` bytes readable.
-pub unsafe fn entry_bytes(at: usize, entry: &EntryHash) -> Option<Vec<u8>> {
-    // SAFETY: by the contract.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, entry.len) };
-    (entry_hash(bytes) == entry.hash).then(|| bytes.to_vec())
-}
-
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn an_entry_is_given_only_when_its_hash_matches() {
-        // Hand-made bytes, not the title's.
-        let code = [0x90u8, 0x90, 0x90, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC];
-        let at = code.as_ptr() as usize;
-        let entry = EntryHash { len: 5, hash: entry_hash(&code[..5]) };
-        // SAFETY: a buffer of the test's, eight bytes.
-        assert_eq!(unsafe { entry_bytes(at, &entry) }.as_deref(), Some(&code[..5]));
-        let other = EntryHash { len: 5, hash: entry_hash(&code[1..6]) };
-        // SAFETY: as above.
-        assert_eq!(unsafe { entry_bytes(at, &other) }, None);
-        let longer = EntryHash { len: 6, ..entry };
-        // SAFETY: as above.
-        assert_eq!(unsafe { entry_bytes(at, &longer) }, None);
-    }
-
     use super::*;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
 

@@ -22,15 +22,12 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
-    /// BLAKE3 of the prepared bytes, computed once by [`prepare`].
-    pub prepared_hash: blake3::Hash,
 }
 
 impl PreparedImage {
-    /// File name for the patched copy, content-addressed by the full BLAKE3
-    /// hash of the prepared bytes.
+    /// File name for the patched copy, unique per original build.
     pub fn file_name(&self) -> String {
-        crate::publish::content_addressed_name(&self.prepared_hash)
+        format!("leonida-image-{}.dll", &self.original_hash.to_hex()[..16])
     }
 }
 
@@ -109,12 +106,10 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         }
     }
 
-    let prepared_hash = blake3::hash(&bytes);
     Ok(PreparedImage {
         info,
         bytes,
         original_hash: blake3::hash(original),
-        prepared_hash,
     })
 }
 
@@ -292,19 +287,6 @@ mod tests {
         let a = prepare(&original).unwrap();
         let b = prepare(&original).unwrap();
         assert_eq!(a.file_name(), b.file_name());
-    }
-
-    #[test]
-    fn file_name_uses_full_blake3_of_prepared_bytes() {
-        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-        let prepared = prepare(&original).unwrap();
-        let expected_hash = blake3::hash(&prepared.bytes);
-        assert_eq!(prepared.prepared_hash, expected_hash);
-        assert_ne!(expected_hash, prepared.original_hash, "prepare() patches image bytes");
-        assert_eq!(
-            prepared.file_name(),
-            format!("leonida-image-{}.dll", expected_hash.to_hex())
-        );
     }
 
     /// A relocation block of an odd size whose page lies so high that its entry's place

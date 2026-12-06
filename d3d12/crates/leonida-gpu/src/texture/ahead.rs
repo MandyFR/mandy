@@ -87,14 +87,6 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-fn reserve_bytes(pending: &AtomicU64, bytes: u64, limit: u64) -> bool {
-    pending
-        .fetch_update(Relaxed, Relaxed, |used| {
-            used.checked_add(bytes).filter(|&next| next <= limit)
-        })
-        .is_ok()
-}
-
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
@@ -141,11 +133,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    if !reserve_bytes(&BYTES, staging.read as u64, most) {
-        copy.ahead.store(LISTED, Relaxed);
-        return turned_down();
-    }
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
@@ -389,48 +378,6 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn budget_charges_the_whole_job_and_can_be_reused() {
-        const MIB: u64 = 1 << 20;
-        const LIMIT: u64 = 32 * MIB;
-        let bytes = AtomicU64::new(28 * MIB);
-        assert!(!reserve_bytes(&bytes, 8 * MIB, LIMIT));
-        assert_eq!(bytes.load(Relaxed), 28 * MIB);
-        assert!(reserve_bytes(&bytes, 4 * MIB, LIMIT));
-        assert!(!reserve_bytes(&bytes, 1, LIMIT));
-        bytes.fetch_sub(4 * MIB, Relaxed);
-        assert!(reserve_bytes(&bytes, 4 * MIB, LIMIT));
-    }
-
-    #[test]
-    fn budget_rejects_overflow_without_changing_the_total() {
-        let bytes = AtomicU64::new(1);
-        assert!(!reserve_bytes(&bytes, u64::MAX, u64::MAX));
-        assert_eq!(bytes.load(Relaxed), 1);
-    }
-
-    #[test]
-    fn budget_is_shared_by_concurrent_copy_jobs() {
-        use std::sync::Barrier;
-
-        const MIB: u64 = 1 << 20;
-        let bytes = AtomicU64::new(0);
-        let start = Barrier::new(8);
-        let admitted = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..8)
-                .map(|_| {
-                    scope.spawn(|| {
-                        start.wait();
-                        reserve_bytes(&bytes, 8 * MIB, 32 * MIB)
-                    })
-                })
-                .collect();
-            workers.into_iter().map(|worker| worker.join().unwrap()).filter(|&ok| ok).count()
-        });
-        assert_eq!(admitted, 4);
-        assert_eq!(bytes.load(Relaxed), 32 * MIB);
-    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the

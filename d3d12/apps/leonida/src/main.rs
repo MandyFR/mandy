@@ -3,7 +3,6 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-mod advisor;
 mod agility;
 mod census;
 mod inspect;
@@ -23,8 +22,6 @@ mod player_context;
 mod player_find;
 mod run;
 mod shader;
-#[cfg(windows)]
-mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -148,7 +145,7 @@ enum Command {
         exes: Vec<String>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs write them down unless `LEONIDA_PIPELINE_BOOK=0`), so that the
+    /// (runs with `LEONIDA_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
@@ -195,7 +192,7 @@ enum Command {
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(Box<replay::Replay>),
+    Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -258,9 +255,6 @@ fn main() -> Result<()> {
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     let renamed = leonida::apply_settings_names();
     leonida_core::logging::init("info");
-    // With the `tracy` feature, the profiler client (nothing without it).
-    leonida_tracy::start();
-    leonida_tracy::thread_name("leonida: main");
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if leonida_hle::modules::audio::capture::child() {
@@ -356,7 +350,7 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(*options),
+        Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
     }
 }
