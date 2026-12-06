@@ -326,8 +326,9 @@ const GIB: u64 = 1 << 30;
 const AUTO_TIER_LIMITS: [u64; 4] = [GIB * 11 / 2, 9 * GIB, 14 * GIB, 20 * GIB];
 /// `AUTO_RAM_CAP`: "16 GB" PCs show a little under 16 GiB.
 const AUTO_RAM_CAP: u64 = 16 * GIB + GIB / 2;
-/// `AUTO_DLSS_MODES`, by tier, with DLSS.
-const AUTO_DLSS_MODES: [&str; 5] = ["ultra", "performance", "quality", "", "quality"];
+/// `AUTO_DLSS_MODES`, by tier, with DLSS. Leonida (OreoFR, 2026-12-06): Quality on every tier, the lower modes
+/// looked too soft as a default; a player picks Performance or Ultra performance by hand.
+const AUTO_DLSS_MODES: [&str; 5] = ["quality"; 5];
 
 /// The launcher's `auto_tier`: 0 under 5.5 GB up to 4 at 20 GB and more; 1 when the memory is unknown (0).
 fn auto_tier(vram: u64) -> usize {
@@ -1836,6 +1837,10 @@ impl Menu {
             _ => "",
         };
         self.set_if_runs("LEONIDA_RENDER_SCALE", scale);
+        // The DLSS version: 4.0 (K), NVIDIA's model for Quality, for everyone.
+        if dlss {
+            self.set_if_runs("LEONIDA_DLSS_PRESET", "");
+        }
         // Frame generation through its one row, so its three settings stay together (`framegen_vars`).
         if !(pick.frame_gen && dlss && self.set_if_runs(FRAMEGEN, "dlss2")) {
             self.set_if_runs(FRAMEGEN, "");
@@ -2952,19 +2957,19 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         assert_eq!(auto_tier(0), 1);
         // test_picks_by_tier_on_an_rtx_40
         let p = pick(4.0, Some(32.0), "NVIDIA GeForce RTX 4050 Laptop GPU");
-        assert_eq!((p.series_s, p.dlss, p.dlss_mode, p.frame_gen), (true, true, "ultra", false));
-        for (vram, mode) in [(5.5, "performance"), (8.0, "performance"), (9.0, "quality"), (12.0, "quality")] {
+        assert_eq!((p.series_s, p.dlss, p.dlss_mode, p.frame_gen), (true, true, "quality", false));
+        for (vram, mode) in [(5.5, "quality"), (8.0, "quality"), (9.0, "quality"), (12.0, "quality")] {
             let p = pick(vram, Some(32.0), rtx4070);
             assert_eq!((p.series_s, p.dlss, p.dlss_mode, p.resolution, p.frame_gen), (true, true, mode, "", true), "{vram}");
         }
         let p = pick(16.0, Some(32.0), "NVIDIA GeForce RTX 4060 Ti");
-        assert_eq!((p.series_s, p.dlss_mode, p.frame_gen), (false, "", true));
+        assert_eq!((p.series_s, p.dlss_mode, p.frame_gen), (false, "quality", true));
         let p = pick(24.0, Some(32.0), "NVIDIA GeForce RTX 4090");
         assert_eq!((p.series_s, p.dlss_mode, p.frame_gen), (false, "quality", true));
         // test_16_gb_of_ram_caps_at_series_s
         for ram in [8.0, 15.8, 16.0, 16.4] {
             let p = pick(24.0, Some(ram), "NVIDIA GeForce RTX 4090");
-            assert_eq!((p.tier, p.memory_tier, p.cap, p.series_s, p.dlss_mode), (1, 4, "ram", true, "performance"), "{ram}");
+            assert_eq!((p.tier, p.memory_tier, p.cap, p.series_s, p.dlss_mode), (1, 4, "ram", true, "quality"), "{ram}");
         }
         let p = pick(24.0, Some(31.8), "NVIDIA GeForce RTX 4090");
         assert_eq!((p.tier, p.cap, p.series_s), (4, "", false));
@@ -2974,7 +2979,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         let p = pick(16.0, Some(64.0), "NVIDIA GeForce RTX 4090 Laptop GPU");
         assert_eq!((p.tier, p.cap, p.series_s, p.dlss_mode), (2, "laptop", true, "quality"));
         let p = pick(8.0, Some(64.0), "NVIDIA GeForce RTX 4070 Laptop GPU");
-        assert_eq!((p.tier, p.cap, p.dlss_mode), (1, "", "performance"));
+        assert_eq!((p.tier, p.cap, p.dlss_mode), (1, "", "quality"));
         let p = pick(16.0, Some(16.0), "NVIDIA GeForce RTX 4090 Laptop GPU");
         assert_eq!((p.tier, p.cap), (1, "ram"));
         // test_amd_and_intel_get_no_dlss_and_no_frame_generation
@@ -2990,7 +2995,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         let p = pick(24.0, Some(64.0), "NVIDIA GeForce RTX 3090");
         assert_eq!((p.tier, p.series_s, p.dlss_mode, p.frame_gen), (4, false, "quality", false));
         let p = pick(8.0, Some(32.0), "NVIDIA GeForce RTX 2070 SUPER");
-        assert_eq!((p.tier, p.dlss, p.dlss_mode, p.frame_gen), (1, true, "performance", false));
+        assert_eq!((p.tier, p.dlss, p.dlss_mode, p.frame_gen), (1, true, "quality", false));
         let p = pick(16.0, Some(32.0), "NVIDIA GeForce RTX 3080 Ti");
         assert_eq!((p.tier, p.series_s, p.frame_gen), (3, false, false));
         assert!(pick(16.0, Some(32.0), "NVIDIA RTX A4000").frame_gen);
@@ -3036,10 +3041,12 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         assert_eq!((value(&menu, CONSOLE), value(&menu, "LEONIDA_UPSCALE"), value(&menu, "LEONIDA_RENDER_SCALE"), value(&menu, FRAMEGEN)), ("series-s".into(), "dlss".into(), "".into(), "dlss2".into()));
         assert!(menu.waiting() >= 1);
         assert_eq!(menu.note, trf("Auto: {what} ({card}). Save to keep it", &[("what", &format!("Series S, DLSS, {}", trf("frame generation: {choice}", &[("choice", tr("NVIDIA \u{b7} DLSS 2x"))]))), ("card", &format!("{}, {}", trf("{gb} GB card", &[("gb", "12")]), trf("{gb} GB of RAM", &[("gb", "32")])))]));
-        // 8 GB: DLSS Performance; the launcher's NoFrameGen mask: frame generation off.
+        // 8 GB: DLSS Quality too (Series S's own 2/3) and the DLSS version back on K; the launcher's NoFrameGen mask:
+        // frame generation off.
         let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070 Laptop GPU"), "-CardMask 'NoFrameGen'");
+        menu.values[ITEMS.iter().position(|i| i.var == "LEONIDA_DLSS_PRESET").unwrap()] = "M".into();
         menu.auto("NVIDIA GeForce RTX 4070 Laptop GPU", 8 * GIB, Some(32 * GIB), None);
-        assert_eq!((value(&menu, "LEONIDA_RENDER_SCALE"), value(&menu, FRAMEGEN)), ("0.5".into(), "".into()));
+        assert_eq!((value(&menu, "LEONIDA_RENDER_SCALE"), value(&menu, FRAMEGEN), value(&menu, "LEONIDA_DLSS_PRESET")), ("".into(), "".into(), "".into()));
         // 24 GB RTX 4090: Series X, DLSS Quality, 2x; an RTX 3090: no frame generation.
         let mut menu = menu_on(Some("NVIDIA GeForce RTX 4090"), "");
         menu.auto("NVIDIA GeForce RTX 4090", 24 * GIB, Some(64 * GIB), None);
