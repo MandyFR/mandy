@@ -710,7 +710,8 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let address = address & !0x7ff;
+    let Some(data) = heap_bytes(address, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -718,7 +719,11 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let frame = xma::read_frame(data, at);
+    let split = frame.is_none();
+    let Some(frame) =
+        frame.or_else(|| read_published_continuation(context, current, valid, address, data, at))
+    else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -765,11 +770,48 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
+    if split && !looping {
+        // The carried frame is in PCM before the title gets its old input
+        // back. The next offset now belongs to the continuation input.
+        let next = next.saturating_sub(data.len() * 8);
+        context.set_field(2, 0, 26, next as u32);
+        context.set_field(4, 31, 1, 1 - current);
+        if next == 0 {
+            context.set_field(0, 20, 2, 0);
+        } else {
+            context.set_field(0, 20 + current, 1, 0);
+        }
+        return true;
+    }
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
     }
     context.set_field(2, 0, 26, next as u32);
     true
+}
+
+fn read_published_continuation(
+    context: Context,
+    current: u32,
+    valid: u32,
+    address: u32,
+    data: &[u8],
+    at: usize,
+) -> Option<xma::Frame> {
+    let other = 1 - current;
+    if valid & (1 << other) == 0 {
+        return None;
+    }
+    let next_address = context.get(5 + other as usize) & !0x7ff;
+    let next_len = context.field(other as usize, 0, 12) as usize * xma::PACKET_BYTES;
+    // Both heap views must be disjoint before borrowing them simultaneously.
+    let first = address as u64;
+    let second = next_address as u64;
+    if first < second + next_len as u64 && second < first + data.len() as u64 {
+        return None;
+    }
+    let next = heap_bytes(next_address, next_len)?;
+    xma::read_split_frame(data, next, at)
 }
 
 /// `LEONIDA_XMA_DUMP=<dir>`: saves the context words (`<n>-<index>.ctx`)
@@ -1255,6 +1297,113 @@ mod tests {
         assert!(buffer.iter().all(|&b| b == 0x5a));
         ApuFree(input);
         ApuFree(overlap);
+    }
+
+    fn decode_inputs(
+        inputs: [&[u8]; 2],
+        current: u32,
+        publish_second: bool,
+        loop_at: Option<usize>,
+    ) -> Voice {
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set_field(1, 27, 2, 3); // 48 kHz mono
+        context.set_field(4, 31, 1, current);
+        if let Some(at) = loop_at {
+            context.set_field(0, 12, 8, 1);
+            context.set_field(1, 12, 2, 1);
+            context.set_field(3, 0, 26, at as u32);
+            context.set_field(4, 0, 26, at as u32);
+        }
+        let mut valid = 1 << current;
+        let mut allocations = [std::ptr::null_mut(); 2];
+        for (index, (bytes, ptr)) in inputs.into_iter().zip(&mut allocations).enumerate() {
+            if bytes.is_empty() {
+                continue;
+            }
+            let slot = (current as usize + index) % 2;
+            let mut apu = 0;
+            assert_eq!(
+                ApuAlloc(ptr, &mut apu, bytes.len() as u32, xma::PACKET_BYTES as u32, 1),
+                S_OK
+            );
+            // SAFETY: ApuAlloc provided a separate allocation of bytes.len() bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len()) };
+            context.set(5 + slot, apu);
+            context.set_field(slot, 0, 12, (bytes.len() / xma::PACKET_BYTES) as u32);
+            if index == 1 && publish_second {
+                valid |= 1 << slot;
+            }
+        }
+        context.set_field(0, 20, 2, valid);
+        let mut voice = Voice {
+            decoder: None,
+            carry: false,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        for _ in 0..8 {
+            if !decode(context, &mut voice) {
+                break;
+            }
+        }
+        for ptr in allocations.into_iter().filter(|ptr| !ptr.is_null()) {
+            ApuFree(ptr);
+        }
+        assert!(voice.ended);
+        assert_eq!(context.field(0, 20, 2), 0);
+        voice
+    }
+
+    #[test]
+    fn published_xma_inputs_keep_the_frame_across_the_boundary() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let frame = xma::read_frame(&silent_stream(), 32).unwrap();
+        let boundary = xma::PACKET_BYTES * 8;
+        let at = boundary - 8; // Even the frame length needs both packets.
+        for has_next in [false, true] {
+            let frame_count = 1 + usize::from(has_next);
+            let mut packets = vec![0u8; 2 * xma::PACKET_BYTES];
+            let first_header = (1 << 26) | ((at as u32 - 32) << 11);
+            let second_header = (u32::from(has_next) << 26) | (((frame.bits - 8) as u32) << 11);
+            packets[..4].copy_from_slice(&first_header.to_be_bytes());
+            packets[xma::PACKET_BYTES..xma::PACKET_BYTES + 4]
+                .copy_from_slice(&second_header.to_be_bytes());
+            for bit in 0..frame_count * frame.bits {
+                let src = bit % frame.bits;
+                let dst = if bit < 8 { at + bit } else { boundary + 32 + bit - 8 };
+                let value = (frame.data[src / 8] >> (7 - src % 8)) & 1;
+                packets[dst / 8] |= value << (7 - dst % 8);
+            }
+            let (first, second) = packets.split_at(xma::PACKET_BYTES);
+            for loop_at in [None, Some(at)] {
+                let joined = decode_inputs([&packets, &[]], 0, false, loop_at);
+                assert_eq!(joined.trace.frames, frame_count as u32 + u32::from(loop_at.is_some()));
+                assert_eq!(joined.trace.bad_frames, 0);
+                assert!(!joined.pcm.is_empty());
+                for current in [0, 1] {
+                    let split = decode_inputs([first, second], current, true, loop_at);
+                    assert_eq!(split.trace.frames, joined.trace.frames, "input slot {current}");
+                    assert_eq!(split.trace.bad_frames, 0);
+                    assert_eq!(split.pcm, joined.pcm);
+                }
+            }
+            let unpublished = decode_inputs([first, second], 0, false, None);
+            assert_eq!(unpublished.trace.frames, 0);
+            assert!(unpublished.pcm.is_empty());
+        }
     }
 
     /// A read block past the end of the ring (6 on a ring of four) is block
