@@ -206,6 +206,13 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() && unsafe { crate::view_finish_guard::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("view finish guard ({})", crate::view_finish_guard::VIEW_FINISH_GUARD_ENV);
     }
+    // Leonida: the title's announcements that its graphics heap is written told to the GPU layer's fed heap
+    // (`LEONIDA_EVENT_MEMORY`): its detours, placed only for the 1.0.2.1 hash and each function's first bytes (the
+    // heap is not fed if one is missing); excludes `LEONIDA_VIEW_FINISH_GUARD`.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::heap_events::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("heap events ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
     // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`): a
     // detour of `desc_view_pool_free`, placed only for the 1.0.2.1 hash and the function's first bytes.
     // SAFETY: just mapped, and no title code has run.

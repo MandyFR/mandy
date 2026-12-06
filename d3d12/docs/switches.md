@@ -286,6 +286,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_EARLY_DEPTH` | see the code |  | yes | yes | `leonida-gpu/queue.rs` +3 | `LEONIDA_EARLY_DEPTH=1` (off unless asked for): a pixel program whose console code tests depth and stencil before it runs ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early depth-stencil test too (the DXIL shader flag ForceEar... |
 | `LEONIDA_EARLY_TEXTURES_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` | The milliseconds of every frame the pass that uploads textures picked by index takes before a shader that picks by index has asked for it (`LEONIDA_EARLY_TEXTURES_MS`, 12; 0: never, as before), and the milliseconds it ma... |
 | `LEONIDA_ENTRY_ONCE` | on, `0` turns it off | yes |  | yes | `leonida-gpu/draw.rs` | `LEONIDA_ENTRY_ONCE=0`: every entry is brought up to date at every draw, as before; by turns under A/B. |
+| `LEONIDA_EVENT_MEMORY` | see the code |  |  |  | `leonida-gpu/event_memory.rs` +11 | Title memory kept by the title's own announcements instead of by watching its pages (`LEONIDA_EVENT_MEMORY`, read once at the start; off by default). |
 | `LEONIDA_EXACT_BACK` | see the code |  |  |  | `leonida-gpu/shadow.rs` | Whether what shaders wrote goes into title memory run by run ([`put_changed`]; on by default, `LEONIDA_EXACT_BACK=0` writes the whole stretch from the first changed byte to the last, as before). |
 | `LEONIDA_EXCHANGE_SITES` | see the code |  |  | yes | `leonida-gpu/shader_cache.rs` +1 | How many exchanges of a console wave64 program in two host waves get dwords of their own (`LEONIDA_EXCHANGE_SITES`, 24 unless set; 0: all share one pair, as before). |
 | `LEONIDA_EXPOSURE` | see the code |  |  | yes | `leonida-gpu/compose.rs` +1 | Leonida: the scene's exposure offset in EV (`LEONIDA_EXPOSURE`, -2 to +2; unset or 0: off), its linear light multiplied by 2^EV under the interface, in SDR and HDR10 alike. |
@@ -723,6 +724,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_VIEW_CACHE` | off unless set and not `0` | yes |  | yes | `leonida-gpu/descriptor.rs` | Off unless `LEONIDA_VIEW_CACHE=1`; by turns under A/B. |
 | `LEONIDA_VIEW_COPY` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_VIEW_COPY=0`: made in place, as before. |
 | `LEONIDA_VIEW_EXTENT` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` +1 | `LEONIDA_VIEW_EXTENT=0` looks the copy up by the view's range alone, as before. |
+| `LEONIDA_VIEW_FINISH_GUARD` | see the code |  |  |  | `leonida-gpu/event_memory.rs` +3 | The title's view finish job kept from turning for ever (`LEONIDA_VIEW_FINISH_GUARD=1`, off by default). |
 | `LEONIDA_VIEW_GUARD` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_VIEW_GUARD=0`: each address for itself, as before. |
 | `LEONIDA_VIEW_INLINE` | see the code |  |  |  | `leonida-gpu/descriptor.rs` +1 | `LEONIDA_VIEW_INLINE=0`: every view is an entry, as before. |
 | `LEONIDA_VIEW_RANGE_CHECK` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_VIEW_RANGE_CHECK=0` makes every such view as before. |
@@ -849,7 +851,6 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SIM_MAX_STEP_MS` | see the code |  |  |  | `leonida-loader/hooks.rs` +1 | The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them. |
 | `LEONIDA_STACKS` | see the code |  |  |  | `leonida-loader/profile.rs` +1 | `LEONIDA_STACKS=&lt;seconds&gt;[,&lt;seconds&gt;...]` prints each thread's unwound stack as `module+rva` that many seconds after [`dump_stacks_on_schedule`], to find what a title waits on. |
 | `LEONIDA_TEXTURE_DETAIL` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | Environment variable `LEONIDA_TEXTURE_DETAIL`: 0 (default, the title's own choice), 1 or 2 levels below it. |
-| `LEONIDA_VIEW_FINISH_GUARD` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | The title's view finish job kept from turning for ever (`LEONIDA_VIEW_FINISH_GUARD=1`, off by default). |
 
 ## leonida-lua
 

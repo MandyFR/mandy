@@ -1,0 +1,86 @@
+//! Where the heap events go (`crate::heap_events`, `LEONIDA_EVENT_MEMORY`): the GPU layer's fed heap, through
+//! entries `leonida-hle` sets at the start ([`set`]). Before it is set, or with the switch off, nothing is told.
+
+use std::sync::OnceLock;
+
+/// What the title's announcement was, as the GPU layer's fed heap counts them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A cache write-back of cached heap memory.
+    WriteBack,
+    /// The frame heaps' flip.
+    Flip,
+    /// A transient page released.
+    TransientRelease,
+    /// A kept transient page at a kick, up to its cursor.
+    TransientKick,
+    /// A retired transient page still held, at the enqueue of lists that read it.
+    TransientRetired,
+    /// The material constants pool.
+    Material,
+    /// The record pool.
+    RecordPool,
+    /// The instance lists a view's finish job fills.
+    InstanceLists,
+}
+
+/// A named part of the heap's title memory, `[from, to)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub name: &'static str,
+    pub from: usize,
+    pub to: usize,
+}
+
+/// The GPU layer's entries.
+#[derive(Clone, Copy)]
+pub struct Sink {
+    pub on: fn() -> bool,
+    pub hooked: fn(),
+    pub written: fn(usize, usize, Event),
+    pub cards_own: fn(&[(usize, usize)]),
+    pub regions: fn(&[Region]),
+    pub transient_pool: fn((usize, usize)),
+    pub flipped: fn(),
+}
+
+static SINK: OnceLock<Sink> = OnceLock::new();
+
+/// Sets the entries (once; a second call is ignored).
+pub fn set(sink: Sink) {
+    let _ = SINK.set(sink);
+}
+
+pub(crate) fn on() -> bool {
+    SINK.get().is_some_and(|s| (s.on)())
+}
+pub(crate) fn hooked() {
+    if let Some(s) = SINK.get() {
+        (s.hooked)();
+    }
+}
+pub(crate) fn written(address: usize, len: usize, event: Event) {
+    if let Some(s) = SINK.get() {
+        (s.written)(address, len, event);
+    }
+}
+pub(crate) fn cards_own(ranges: &[(usize, usize)]) {
+    if let Some(s) = SINK.get() {
+        (s.cards_own)(ranges);
+    }
+}
+pub(crate) fn regions(named: &[Region]) {
+    if let Some(s) = SINK.get() {
+        (s.regions)(named);
+    }
+}
+pub(crate) fn transient_pool(range: (usize, usize)) {
+    if let Some(s) = SINK.get() {
+        (s.transient_pool)(range);
+    }
+}
+pub(crate) fn flipped() {
+    if let Some(s) = SINK.get() {
+        (s.flipped)();
+    }
+}
