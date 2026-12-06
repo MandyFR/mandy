@@ -176,6 +176,8 @@ mod staging;
 mod copy_queue;
 mod copyback;
 #[cfg(windows)]
+mod barriers;
+#[cfg(windows)]
 mod heapfeed;
 mod askwhy;
 mod fresh_stats;

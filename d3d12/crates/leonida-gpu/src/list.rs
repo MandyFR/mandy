@@ -2277,6 +2277,43 @@ fn read_back(
     Ok(())
 }
 
+/// The title's copy of a readback item's level, where it states it (`crate::copyback::buffers` `item_copy`):
+/// subresource `subresource` of title texture `resource` into the item's block `buffer` at `footprint`, recorded in
+/// title list `this` where it stands, as a read back of [`copy_texture_region`]'s. False if there is no list or host
+/// copy.
+#[cfg(windows)]
+#[allow(dead_code)] // asked by `item_copy`, which nothing calls here (see `crate::copyback::buffers`)
+pub(crate) fn copy_into_block(
+    this: This,
+    resource: This,
+    subresource: u32,
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+        return false;
+    };
+    ensure_state(list, resource, COPY_SOURCE);
+    // SAFETY: an open list; a live texture and our buffer, which the list keeps until it is reset; the footprint
+    // lies in the buffer.
+    unsafe {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+        };
+        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    list.keep(buffer);
+    true
+}
+
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
     this: This,
