@@ -253,7 +253,8 @@ def join_resource(rows, index, read, check_gap=True):
     j = index + 1
     while j < len(rows) and chunks < MAX_CHUNKS and len(blob) < MAX_BYTES:
         nxt = rows[j]
-        if rows[j - 1]["size"] != MAX_CHUNK or nxt["size"] > MAX_CHUNK or nxt["head"][:4] in (MAGIC, b"PSIN"):
+        if (rows[j - 1]["size"] != MAX_CHUNK or nxt["size"] > MAX_CHUNK
+                or nxt.get("bink2") or nxt["head"][:4] in (MAGIC, b"PSIN")):
             break
         if check_gap and nxt["offset"] > rows[j - 1]["offset"] + rows[j - 1]["stored"] + 16:
             break
@@ -389,7 +390,9 @@ def scan_rpf(path, start=None, limit=None, progress=None, string_limit=16):
                 gap_zero, gap_unread = gap_split(mm, last, s)
                 zero += gap_zero
                 unread += gap_unread
-                rows.append({"offset": s, "stored": blen, "size": blen, "head": mm[s:s + 8]})
+                # A Bink stream is not a zlib/RBF0 continuation of the
+                # previous chunk; join_resource must not try to inflate it.
+                rows.append({"offset": s, "stored": blen, "size": blen, "head": mm[s:s + 8], "bink2": True})
                 last = pos = s + blen
                 continue
             d = zlib.decompressobj()
