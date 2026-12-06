@@ -51,6 +51,9 @@ pub mod alias_pool;
 // Leonida: LEONIDA_VIEW_SLOT_RETURN, a `view_pool_free` detour (a freed view slot told to the GPU layer).
 #[cfg(windows)]
 pub mod view_slot_return;
+// Leonida: LEONIDA_EVENT_MEMORY, the title's statements that its graphics heap is written told to the GPU layer's fed heap.
+#[cfg(windows)]
+pub mod heap_events;
 // Leonida: two faults of the title fixed in its code: the audio mix's lock without an output (`LEONIDA_AUDIO_MIX_UNLOCK`,
 // on unless 0) and the rain height range read with its view (`LEONIDA_RAIN_RANGE=1`).
 #[cfg(windows)]

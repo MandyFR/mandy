@@ -97,6 +97,10 @@ mod port_journal;
 mod port;
 #[cfg(windows)]
 mod heap_twin;
+#[cfg(windows)]
+mod event_memory;
+#[cfg(windows)]
+mod fedheap;
 mod fresh_stats;
 #[cfg(windows)]
 pub mod view_slot_return;
@@ -235,6 +239,21 @@ pub fn heap_twin_wanted(kind: u32, size: usize) -> bool {
 #[cfg(windows)]
 pub fn title_heap_private(at: usize, len: usize) {
     heap_twin::heap_private(at, len);
+}
+
+/// The title reserved `size` bytes at `at` with allocation type `kind` in its 32-bit space (`xmem`): with
+/// `LEONIDA_EVENT_MEMORY`, the known graphics heap's part to be fed by the title's statements is noted (`fedheap`).
+/// Nothing without the switch.
+#[cfg(windows)]
+pub fn title_heap_reserved(kind: u32, at: usize, size: usize) {
+    fedheap::reserved(kind, at, size);
+}
+
+/// The entries the loader's detours of the title's statements that its graphics heap is written call
+/// (`LEONIDA_EVENT_MEMORY`, `leonida_loader::heap_events`; each returns at once without the switch).
+#[cfg(windows)]
+pub mod fed_heap {
+    pub use crate::fedheap::{cards_own, flipped, hooked, on, regions, transient_pool, written};
 }
 
 #[cfg(windows)]

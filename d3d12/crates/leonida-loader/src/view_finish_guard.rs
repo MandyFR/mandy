@@ -297,6 +297,15 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     {
         return false;
     }
+    // The title's graphics heap fed by its own statements (`LEONIDA_EVENT_MEMORY`) detours the same job: the
+    // two exclude each other, and the guard gives way.
+    if crate::heap_events::asked() {
+        tracing::warn!(
+            "{VIEW_FINISH_GUARD_ENV}: not placed, {} is on and detours the same job; the two exclude each other",
+            crate::heap_events::EVENT_MEMORY_ENV
+        );
+        return false;
+    }
     IMAGE.store(base, Ordering::Release);
     // SAFETY: the entry's bytes are compared before the write; no title code runs yet.
     match unsafe {

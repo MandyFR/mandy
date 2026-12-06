@@ -414,6 +414,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if wc_on_demand && !at.is_null() {
         leonida_loader::wcdemand::reserved(at as usize, size, protect);
     }
+    // The title's graphics heap, with `LEONIDA_EVENT_MEMORY`: its part to be fed is noted
+    // (`leonida_gpu::fedheap`; nothing without the switch).
+    if base.is_null() && !at.is_null() && flags & ADDRESS_32BIT != 0 {
+        leonida_gpu::title_heap_reserved(asked_kind, at as usize, size);
+    }
     if !at.is_null() && !placeholder {
         leonida_gpu::title_memory_allocated(at as usize, size);
     }
@@ -3623,6 +3628,21 @@ pub(crate) fn module() -> HleModule {
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]
     leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
+    // The loader's detours of the title's statements that its graphics heap is written tell the GPU layer's fed
+    // heap (`LEONIDA_EVENT_MEMORY`; nothing is placed without the switch).
+    #[cfg(windows)]
+    leonida_loader::heap_events::set_sink(leonida_loader::heap_events::Sink {
+        on: leonida_gpu::fed_heap::on,
+        hooked: leonida_gpu::fed_heap::hooked,
+        written: |address, len, event| leonida_gpu::fed_heap::written(address, len, event as u8),
+        cards_own: leonida_gpu::fed_heap::cards_own,
+        regions: |named| {
+            let named: Vec<(&'static str, usize, usize)> = named.iter().map(|r| (r.name, r.from, r.to)).collect();
+            leonida_gpu::fed_heap::regions(&named);
+        },
+        transient_pool: leonida_gpu::fed_heap::transient_pool,
+        flipped: leonida_gpu::fed_heap::flipped,
+    });
     set_streamed_sink();
     HleModule {
         name: "xmem",

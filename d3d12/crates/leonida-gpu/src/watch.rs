@@ -1303,6 +1303,11 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    // The fed graphics heap (`crate::fedheap`, `LEONIDA_EVENT_MEMORY`): kept by the title's statements, its
+    // pages are not watched; nothing is said written there, and no guard is set.
+    if crate::fedheap::holds(start as u64, end.saturating_sub(start) as u64) {
+        return Some((next_asking(), Vec::new()));
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
