@@ -2984,6 +2984,87 @@ class LauncherBatTests(unittest.TestCase):
         self.assertIn('call set "RC=%%errorlevel%%"', run[0])
         self.assertIn("exit /b !RC!", run[0])
         self.assertNotIn("call :", run[0])
+        # The windowed start is one line too: started, then the script ends on that same line.
+        windowed = [line for line in raw.decode("ascii").split("\r\n") if line.startswith("if defined PYW_EXE")]
+        self.assertEqual(len(windowed), 1)
+        self.assertIn('start "" "%PYW_EXE%"', windowed[0])
+        self.assertIn("&& exit /b 0)", windowed[0])
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("py"), "needs cmd.exe and the py launcher")
+    def test_the_window_runs_on_pythonw_and_the_console_stays_only_when_asked(self):
+        # A stub launcher that writes which Python ran it, with what: no window opens.
+        stub = ("import os, sys\n"
+                "with open(os.path.join(os.path.dirname(__file__), 'ran.txt'), 'a') as f:\n"
+                "    f.write(os.path.basename(sys.executable).lower() + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+                "raise SystemExit(3 if sys.argv[1:] else 0)\n")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "tools").mkdir()
+            shutil.copy2(ROOT / "Launcher.bat", Path(td) / "Launcher.bat")
+            (Path(td) / "tools" / "leonida_launcher.py").write_text(stub, encoding="utf-8", newline="\n")
+            ran = Path(td) / "tools" / "ran.txt"
+
+            def start(args="", **env):
+                environ = {k: v for k, v in os.environ.items() if k != "LEONIDA_LAUNCHER_CONSOLE"}
+                environ.update(LEONIDA_NO_PAUSE="1", LEONIDA_PY_INSTALL_DRYRUN="1", **env)
+                code = subprocess.run(f'cmd.exe /d /c call "{Path(td) / "Launcher.bat"}" {args}', env=environ,
+                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=60).returncode
+                for _ in range(100):   # pythonw runs on after the batch ended
+                    if ran.exists():
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.2)
+                line = ran.read_text(encoding="utf-8").strip()
+                ran.unlink()
+                return code, line
+
+            self.assertEqual(start(), (0, "pythonw.exe"))
+            self.assertEqual(start("--update x"), (3, "python.exe --update x"))   # its exit code comes back
+            self.assertEqual(start(LEONIDA_LAUNCHER_CONSOLE="1"), (0, "python.exe"))
+            self.assertEqual(start(LEONIDA_LAUNCHER_CONSOLE="0"), (0, "pythonw.exe"))
+
+
+class WindowlessTests(unittest.TestCase):
+    """Without a console (pythonw from Launcher.bat, the installed app): errors before the window go to a log file and
+    a message box, and the console programs the launcher runs for their output open no window of their own."""
+
+    def test_the_error_log_is_in_the_logs_folder(self):
+        path = launcher.error_log_path({"LOCALAPPDATA": "L", "XDG_DATA_HOME": "L"}, now=0)
+        self.assertEqual(os.path.dirname(path), os.path.join("L", "Leonida", "logs"))
+        self.assertRegex(os.path.basename(path), r"^launcher-error-\d{8}-\d{6}\.log$")
+
+    def test_an_error_without_a_console_is_logged_and_shown(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "logs", "launcher-error-x.log")
+            shown = []
+            with patch.object(sys, "stderr", None):
+                self.assertEqual(launcher.report_startup_error("Traceback: boom", path, box=shown.append), path)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "Traceback: boom\n")
+            self.assertEqual(len(shown), 1)
+            self.assertIn(path, shown[0])
+            self.assertIn("Traceback: boom", shown[0])
+            # With a console the traceback is printed there, no box.
+            err = io.StringIO()
+            with patch.object(sys, "stderr", err):
+                launcher.report_startup_error("again", path, box=shown.append)
+            self.assertEqual(len(shown), 1)
+            self.assertIn("again", err.getvalue())
+
+    def test_the_hook_reports_an_uncaught_error(self):
+        seen = []
+        with patch.object(launcher, "report_startup_error", seen.append):
+            try:
+                raise ValueError("no Tcl")
+            except ValueError:
+                launcher.windowless_excepthook(*sys.exc_info())
+        self.assertIn("ValueError: no Tcl", seen[0])
+
+    def test_console_programs_get_no_window_without_a_console(self):
+        self.assertEqual(launcher.quiet_child(windows=False, shown=lambda: False), {})
+        self.assertEqual(launcher.quiet_child(windows=True, shown=lambda: True), {})   # a terminal: shared
+        if os.name == "nt":
+            self.assertEqual(launcher.quiet_child(windows=True, shown=lambda: False),
+                             {"creationflags": subprocess.CREATE_NO_WINDOW, "stdin": subprocess.DEVNULL})
 
 
 class InstalledAppTests(unittest.TestCase):
