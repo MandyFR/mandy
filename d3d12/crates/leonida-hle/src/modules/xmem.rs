@@ -3631,6 +3631,15 @@ fn set_streamed_sink() {
             released(windows(w), address, size, if in_map { Release::InMap } else { Release::Chunk });
         },
         filled: |w, memory, len| filled(windows(w), memory, len),
+        video_written: |w, player, set, planes| leonida_gpu::texevents::video_written(windows(w), player, set, planes),
+        video_skipped: |why| {
+            use leonida_gpu::texevents::VideoSkip;
+            leonida_gpu::texevents::video_skipped(match why {
+                leonida_loader::streamed::VideoSkip::NoTextures => VideoSkip::NoTextures,
+                leonida_loader::streamed::VideoSkip::NotPlaying => VideoSkip::NotPlaying,
+                leonida_loader::streamed::VideoSkip::SetIndex => VideoSkip::SetIndex,
+            });
+        },
     });
 }
 

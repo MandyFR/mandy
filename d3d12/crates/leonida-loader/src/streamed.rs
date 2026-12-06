@@ -65,6 +65,40 @@ const VERTEX_COPY_FILLS: [Function; 3] = [
     Function { rva: 0xF8_33E0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
     Function { rva: 0x336_1680, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
 ];
+/// The video player's statement that a decoded frame is complete, which the texture events (`leonida_gpu`
+/// `texevents`) hear for the movie's planes: the decoder writes them through pointers it keeps, with no lock.
+/// `tex_bink_writeback_frame_planes(player)`: called at the end of `tex_bink_decode_frame` after the decode was waited
+/// for; it covers every present plane of the set just decoded (CLWB), and does nothing unless the player has plane
+/// textures of its own and plays. One argument in rcx. push rsi, rdi, rbx; sub rsp, 20h.
+const VIDEO_WRITEBACK: Function =
+    Function { rva: 0x532_F140, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] };
+/// Offsets in the player: a byte that is 0 when the player has plane textures of its own (1: none, nothing is
+/// decoded), the state byte and its value while playing (the only state in which frames are decoded), the set just
+/// decoded (a dword, Bink's `FrameNum`), and the sets' planes: plane `p` of set `i` at `sets_at + set_stride * i +
+/// plane_stride * p`, its pointer (window A) at +0 and, present when not 0, its `Allocate` dword at +8; the sets and
+/// planes a set the player has at most.
+struct VideoPlanes {
+    no_textures_at: usize,
+    state_at: usize,
+    playing: u8,
+    set_at: usize,
+    sets_at: usize,
+    set_stride: usize,
+    plane_stride: usize,
+    sets: u32,
+    planes: u32,
+}
+const VIDEO_PLANES: VideoPlanes = VideoPlanes {
+    no_textures_at: 408,
+    state_at: 452,
+    playing: 9,
+    set_at: 108,
+    sets_at: 112,
+    set_stride: 80,
+    plane_stride: 16,
+    sets: 3,
+    planes: 5,
+};
 /// The title's globals of the pager: window A's base (the CPU's), the windows' size, window B's base (the GPU's).
 const WINDOW_GLOBALS_RVA: [usize; 3] = [0x9E1_DAC0, 0x9E1_DAC8, 0x9E1_DAD0];
 
@@ -85,6 +119,22 @@ pub struct Sink {
     /// The title finished writing a vertex copy whose vertex buffer is that many bytes at that address (0 if the
     /// owner has no copy).
     pub filled: fn(Windows, usize, usize),
+    /// The video player wrote back a decoded set: the player, the set, and its present planes (index in the set,
+    /// pointer in window A).
+    pub video_written: fn(Windows, usize, u32, &[(u32, usize)]),
+    /// The video player's write-back did nothing, and why.
+    pub video_skipped: fn(VideoSkip),
+}
+
+/// Why the video player's write-back did nothing.
+#[derive(Clone, Copy, Debug)]
+pub enum VideoSkip {
+    /// The player has no plane textures of its own.
+    NoTextures,
+    /// The player is not playing.
+    NotPlaying,
+    /// The set index is past the sets a player has.
+    SetIndex,
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
@@ -94,6 +144,8 @@ static RELEASE_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_MAP_AS_WAS: AtomicUsize = AtomicUsize::new(0);
 static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 static VERTEX_FILLS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// `tex_bink_writeback_frame_planes` as it was.
+static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the switch asks for the pager to be heard.
 pub fn asked() -> bool {
@@ -245,6 +297,55 @@ fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64
     result
 }
 
+/// In place of `tex_bink_writeback_frame_planes(player)`: the function itself (it only writes cache lines back), then,
+/// as it decides, the present planes of the set just decoded are told to the texture events
+/// (`leonida_gpu::texevents::video_written`) with their window-A pointers, or why it did nothing. Wrapped: one argument
+/// in rcx, nothing read above its return address; the other argument registers are passed on as they come and `rax`
+/// is passed back.
+extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WRITEBACK.load(Relaxed)) };
+    let result = original(player, b, c, d);
+    let VideoPlanes { no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes } =
+        VIDEO_PLANES;
+    let p = player as *const u8;
+    if p.is_null() {
+        return result;
+    }
+    let (Some(sink), Some(windows)) = (SINK.get(), windows()) else { return result };
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
+    // SAFETY: the player the title passed, alive through its own call; the offsets are the build's.
+    let (no_textures, state) = unsafe { (p.add(no_textures_at).read(), p.add(state_at).read()) };
+    if no_textures != 0 {
+        (sink.video_skipped)(VideoSkip::NoTextures);
+        return result;
+    }
+    if state != playing {
+        (sink.video_skipped)(VideoSkip::NotPlaying);
+        return result;
+    }
+    // SAFETY: as above.
+    let set = unsafe { p.add(set_at).cast::<u32>().read_unaligned() };
+    if set >= sets {
+        (sink.video_skipped)(VideoSkip::SetIndex);
+        return result;
+    }
+    let mut present = Vec::with_capacity(planes as usize);
+    for plane in 0..planes as usize {
+        // SAFETY: as above: the set's planes, 16 bytes each.
+        let (buffer, allocate) = unsafe {
+            let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+            (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+        };
+        if allocate != 0 && buffer != 0 {
+            present.push((plane as u32, buffer as usize));
+        }
+    }
+    (sink.video_written)(windows, player as usize, set, &present);
+    result
+}
+
 /// Of a map's physical chunks, those that go back through the map's release and not through the pager's function:
 /// all if the map has a page count at +2, else those under [`TINY`] bytes.
 fn leaving_in_map(map: &[u8]) -> Vec<(usize, usize)> {
@@ -303,6 +404,24 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
                 "{STREAMED_FINALS_ENV}: hook not placed: {e}; vertex copies it fills keep the bytes they were made with"
             ),
         }
+    }
+    // The video player's write-back of a decoded frame's planes: each plane of the set just decoded goes up whole
+    // into the host textures at its window-B address (`leonida_gpu::texevents`). The windows are known from here (the
+    // plane pointers are window-A addresses).
+    let f = &VIDEO_WRITEBACK;
+    // SAFETY: as above.
+    match unsafe {
+        crate::detour::detour(base + f.rva, f.entry, f.rip_relative, planes_written_back as *const () as usize, &WRITEBACK)
+    } {
+        Ok(()) => tracing::debug!(
+            rva = format_args!("{:#x}", f.rva),
+            "{STREAMED_FINALS_ENV}: tex_bink_writeback_frame_planes hooked (texture events)"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            "{STREAMED_FINALS_ENV}: tex_bink_writeback_frame_planes not hooked: {e}; video planes get no statement of \
+             their write-back (texture events)"
+        ),
     }
     // The releases first: a placement hooked without them would leave ranges final after their release.
     let hooks = [
@@ -452,6 +571,8 @@ mod tests {
             placed: heard_placed,
             released: heard_released,
             filled: |_, _, _| {},
+            video_written: |_, _, _, _| {},
+            video_skipped: |_| {},
         });
         PLACE_AS_WAS.store(original_place as *const () as usize, Relaxed);
         RELEASE_AS_WAS.store(original_release as *const () as usize, Relaxed);
