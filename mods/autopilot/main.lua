@@ -46,12 +46,19 @@ local PASSED = 35            -- metres from a checkpoint of the circuit at which
 local POLL = 0.5             -- seconds between two looks at the title
 
 -- Driving styles: the title's own style flags (what the driver stops for, avoids and obeys), the cruise
--- speed in metres a second, and the driver's ability and aggressiveness.
+-- speed in metres a second, and the driver's ability and aggressiveness. Aggressive goes faster and passes:
+-- as Normal it stops for cars and peds (1 + 2) and changes lanes around what blocks it (524288), and it also
+-- swerves around cars, stopped cars, peds and objects (4 + 8 + 16 + 32), does not stop at lights, and keeps to its side of the road.
 local STYLES = {
-  { name = "Cautious",   flags = 786603,     speed = 12, ability = 1.0, aggressiveness = 0.0, wrong_way = 0 },
-  { name = "Normal",     flags = 786603,     speed = 20, ability = 0.9, aggressiveness = 0.4, wrong_way = 0 },
-  { name = "Aggressive", flags = 1074528293, speed = 36, ability = 1.0, aggressiveness = 1.0, wrong_way = 1 },
+  { name = "Cautious",   flags = 786603, speed = 12, ability = 1.0, aggressiveness = 0.0, wrong_way = 0 },
+  { name = "Normal",     flags = 786603, speed = 16, ability = 1.0, aggressiveness = 0.3, wrong_way = 0 },
+  { name = "Aggressive", flags = 786495, speed = 25, ability = 1.0, aggressiveness = 0.5, wrong_way = 0 },
 }
+-- Straight-line distance of the drive to a place: the road is followed until 5 m from it (with 20 the driver
+-- left the road 20 m before each checkpoint and cut the corners into walls; -1 took detours).
+local STRAIGHT = 5
+-- Seconds the benchmark waits at the wheel, at its start, before it drives.
+local START_WAIT = 5
 
 -- The vehicles to spawn: models seen to spawn in the title (1.0.2.1). Only these: asking the title's spawn
 -- for a model it does not have ends the title.
@@ -206,7 +213,7 @@ local function drive()
     -- A checkpoint of the circuit is driven through, not stopped at.
     local reached = mode == "circuit" and PASSED * 0.4 or ARRIVED * 0.5
     list[#list + 1] = { TASK_VEHICLE_MISSION_COORS_TARGET, me[1], me[2], vehicle[1], vehicle[2], v0, v1,
-                        MISSION_GOTO, f(s.speed), s.flags, f(reached), f(20), s.wrong_way }
+                        MISSION_GOTO, f(s.speed), s.flags, f(reached), f(STRAIGHT), s.wrong_way }
     driving = { vehicle = vehicle[2], mode = mode, x = to[1], y = to[2] }
   else
     list[#list + 1] = { TASK_VEHICLE_DRIVE_WANDER, me[1], me[2], vehicle[1], vehicle[2], f(s.speed), s.flags, 0 }
@@ -492,7 +499,17 @@ local function bench_think()
       if bench.waited > 12 then bench_stop("Benchmark stopped: no vehicle") end
       return "Benchmark: getting in"
     end
+    -- At the wheel: the title is given 5 s to load around the start before the drive is asked.
+    local now = leonida.time()
+    bench.go_at = bench.go_at or now + START_WAIT
+    if now < bench.go_at then return string.format("Benchmark: starting in %.0f s", bench.go_at - now) end
     bench.stage, bench.ms, bench.last = "laps", {}, nil
+    local x, y, z = leonida.player_position()
+    if x then
+      local st = circuit.start
+      say(string.format("Benchmark start: at %.1f %.1f %.1f, the start is %.1f %.1f %.1f (%.1f m apart)", x, y, z,
+        st[1], st[2], st[3], math.sqrt((x - st[1]) ^ 2 + (y - st[2]) ^ 2)))
+    end
     set_on(true)
     tell("Benchmark: lap 1 of " .. config.benchmark_laps)
   end
