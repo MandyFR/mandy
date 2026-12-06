@@ -16,6 +16,11 @@
 //!   own pool check on the title screen with the Series S budgets), and at any output above 1920x1080 without a DLSS
 //!   scene pinned, since the title's own 2/3 of it is above 720 lines.
 //!
+//! - at 3440x1440, the title's temporal scene scale (0x28f1e7e, 2/3 as shipped) set to 1.0, as the other port's native
+//!   ultrawide output does (its `ultrawide_output`, GPL-3.0-or-later):
+//!   only when no scene scale is pinned or asked for (`LEONIDA_RENDER_SCALE`, `LEONIDA_RENDER_SCALE_MIN`), which write
+//!   that float themselves ([`Output::full_temporal`]).
+//!
 //! The scene: on Series S with DLSS above 1920x1080 it is held to 1280x720 at most, as for the older
 //! `LEONIDA_SERIES_S_OUTPUT` ([`crate::series_s_output::scene_scale`]); otherwise the render scale asked for, or the
 //! title's own. `LEONIDA_SERIES_S_OUTPUT=1440|2160` stays as an alias of 2560x1440 and 3840x2160 here.
@@ -26,6 +31,10 @@ use std::sync::OnceLock;
 
 /// The switch: one of [`SIZES`] as `WIDTHxHEIGHT`; unset, empty or `native`: the console's own output.
 pub const ENV: &str = "LEONIDA_RESOLUTION";
+
+/// The native ultrawide output: the one size the title does not list ([`Output::mode_row`]), which also takes the
+/// temporal scale of 1.0 ([`Output::full_temporal`]).
+pub const ULTRAWIDE: (u32, u32) = (3440, 1440);
 
 /// The sizes offered, largest first: the title's own mode list (1280x720 to 3840x2160) and 3440x1440.
 pub const SIZES: [(u32, u32); 6] = [(3840, 2160), (3440, 1440), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
@@ -85,6 +94,10 @@ pub struct Output {
     pub larger_budgets: bool,
     /// The SDR mode row is replaced by the output (a size the title does not list).
     pub mode_row: bool,
+    /// [`ULTRAWIDE`]: the title's temporal scene scale is set from 2/3 to 1.0, as the other port's
+    /// `ultrawide_output` does, with no scene scale pinned here. The loader leaves it out when a render scale is asked
+    /// for (that scale is written to the same float).
+    pub full_temporal: bool,
 }
 
 /// What [`ENV`] (or its alias) comes to for one start.
@@ -152,6 +165,7 @@ pub fn plan(
         scale,
         larger_budgets,
         mode_row: crate::output_aspect::display_mode(size).is_some(),
+        full_temporal: size == ULTRAWIDE && scale.is_none(),
     })
 }
 
@@ -257,5 +271,21 @@ mod tests {
         }
         assert!(on(plan(Some("3440x1440"), None, false, false, false, None)).mode_row);
         assert!(on(plan(Some("3440x1440"), None, true, true, false, None)).mode_row);
+    }
+
+    #[test]
+    fn only_the_ultrawide_output_takes_the_full_temporal_scale() {
+        // 3440x1440 on Series X, any upscaler; on Series S unless DLSS pins the scene.
+        for (dlss, own) in [(false, false), (true, false), (false, true)] {
+            assert!(on(plan(Some("3440x1440"), None, false, dlss, own, None)).full_temporal, "{dlss} {own}");
+        }
+        assert!(on(plan(Some("3440x1440"), None, true, false, false, None)).full_temporal);
+        let pinned = on(plan(Some("3440x1440"), None, true, true, false, None));
+        assert!(pinned.scale.is_some() && !pinned.full_temporal, "the pinned scene scale writes that float");
+        // No other size.
+        for size in ["2560x1440", "1920x1080", "1664x936", "1280x720"] {
+            assert!(!on(plan(Some(size), None, false, false, false, None)).full_temporal, "{size}");
+        }
+        assert!(!on(plan(Some("3840x2160"), None, true, false, false, None)).full_temporal);
     }
 }

@@ -448,6 +448,16 @@ fn resolution_own_patches(out: &crate::resolution::Output) -> Vec<OwnedPatch> {
             new: pair(out.width, out.height),
         });
     }
+    if out.full_temporal {
+        // The other port's native ultrawide output (`ultrawide_output`, GPL-3.0-or-later): the temporal scene scale
+        // from the stock 2/3 to 1.0, checked with the rest.
+        patches.push(OwnedPatch {
+            what: "resolution: the temporal scene scale 1.0 at the native ultrawide output",
+            rva: TEMPORAL_SCALE,
+            expect: (2.0f32 / 3.0).to_le_bytes().to_vec(),
+            new: 1.0f32.to_le_bytes().to_vec(),
+        });
+    }
     if out.series_s && out.larger_budgets {
         patches.extend(
             SERIES_S_LARGER
@@ -456,6 +466,21 @@ fn resolution_own_patches(out: &crate::resolution::Output) -> Vec<OwnedPatch> {
         );
     }
     patches
+}
+
+/// `out` as written when a render scale is asked for or not (`asked`: [`RENDER_SCALE_ENV`] or
+/// [`RENDER_SCALE_MIN_ENV`]): that scale is written to the temporal scale itself, so the ultrawide output's 1.0
+/// ([`crate::resolution::Output::full_temporal`]) is left out then.
+fn resolution_with_scale_asked(out: &crate::resolution::Output, asked: bool) -> crate::resolution::Output {
+    let mut out = *out;
+    if out.full_temporal && asked {
+        out.full_temporal = false;
+        tracing::info!(
+            "{}: the render scale asked for decides the scene, not the ultrawide output's temporal scale of 1.0",
+            crate::resolution::ENV
+        );
+    }
+    out
 }
 
 /// Writes `out` (`LEONIDA_RESOLUTION`) into the image at `base`. Returns how many places were written; 0 when they
@@ -895,6 +920,7 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
             );
             (output, series_s, aspect) = (None, None, None);
         }
+        let out = &resolution_with_scale_asked(out, scale.is_some() || min.is_some());
         // SAFETY: forwarded from this function's contract.
         let done = unsafe { resolution(base, out) };
         if done > 0 {
@@ -904,6 +930,7 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
                 series_s = out.series_s,
                 scale = ?out.scale,
                 larger_budgets = out.larger_budgets,
+                full_temporal = out.full_temporal,
                 "{}: experimental, the title outputs this size",
                 crate::resolution::ENV
             );
@@ -1833,8 +1860,19 @@ mod tests {
         let o = out("2560x1440", false, true);
         let p = &resolution_own_patches(&o)[0];
         assert_eq!((places(&o), p.expect.clone(), pool(p)), (vec![SCANOUT_RESERVATION], vec![0xB9, 0, 0, 0, 4], 0x05E0_0000));
-        assert_eq!(places(&out("3440x1440", false, false)), [SCANOUT_RESERVATION, OUTPUT_ROW]);
+        // 3440x1440: the mode row, and the other port's temporal scale of 1.0 unless a scene scale is pinned (Series S
+        // with DLSS) or a render scale asked for.
+        let o = out("3440x1440", false, false);
+        assert_eq!(places(&o), [SCANOUT_RESERVATION, OUTPUT_ROW, TEMPORAL_SCALE]);
+        let p = resolution_own_patches(&o).pop().unwrap();
+        assert_eq!((p.expect, p.new), ([0xAB, 0xAA, 0x2A, 0x3F].to_vec(), 1.0f32.to_le_bytes().to_vec()));
+        assert_eq!(places(&resolution_with_scale_asked(&o, true)), [SCANOUT_RESERVATION, OUTPUT_ROW]);
+        assert_eq!(resolution_with_scale_asked(&o, false), o);
         assert_eq!(places(&out("3440x1440", true, true)), [UI_POOL_S, OUTPUT_ROW]);
+        assert_eq!(
+            places(&out("3440x1440", true, false)),
+            [UI_POOL_S, OUTPUT_ROW, TEMPORAL_SCALE, SERIES_S_TARGET_POOL.rva, SERIES_S_TRANSIENT_HEAP.rva]
+        );
         // Not the stock settings store: nothing at all.
         assert!(resolution_patches(&[0; SETTINGS_STORE_LEN], &out("1920x1080", false, true)).is_none());
         // The pool of the older Series S output and of the output aspect is this one.
