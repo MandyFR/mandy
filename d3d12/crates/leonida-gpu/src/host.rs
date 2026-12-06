@@ -2016,6 +2016,12 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// Runs `f` on the host queue: the reserved buffers' tile mappings (`crate::sparse`, `LEONIDA_EVENT_MEMORY`), which
+    /// the queue orders with the lists sent after them.
+    pub(crate) fn tiles_send(&self, f: impl FnOnce(&ID3D12CommandQueue)) {
+        f(&self.queue);
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -7323,6 +7329,10 @@ fn late_line(frames: f64) {
     crate::heap_twin::log(frames);
     crate::heapfeed::line(frames);
     crate::event_bufobj::line(frames);
+    if crate::event_memory::on() {
+        crate::hostmem::second();
+        crate::made::log(frames);
+    }
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);
     crate::port_cbv::log(frames);
@@ -10421,6 +10431,9 @@ impl Host {
         // decay to COMMON between ExecuteCommandLists calls, so submit
         // the compare separately before signalling this submission's fence.
         // Keep it in the list array so the timing end markers follow it.
+        // The reserved buffers' mappings, on the queue ahead of the lists (`crate::sparse`, `LEONIDA_EVENT_MEMORY`; nothing
+        // without).
+        crate::sparse::send(self);
         // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
         // `LEONIDA_EVENT_MEMORY`; nothing without).
         if let Some(fed) = crate::heapfeed::send(&self.device, this_submission) {

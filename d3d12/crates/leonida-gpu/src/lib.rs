@@ -106,6 +106,18 @@ mod port;
 #[cfg(windows)]
 mod heap_twin;
 pub mod event_memory;
+#[cfg(windows)]
+#[allow(dead_code)] // until the pieces (`LEONIDA_EVENT_MEMORY`) take them
+mod made;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod hostmem;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod heaps;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod sparse;
 pub(crate) mod regions;
 pub(crate) mod event_bufobj;
 pub mod wcheap;

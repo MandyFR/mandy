@@ -112,3 +112,55 @@ differs from the model followed:
 - No tallies of binds, uses and fallbacks (the model's diagnostics report); `bound` keeps no address-to-size map.
 - The ray-tracing structure builder's binds in the model are not detoured here either (nothing of ours reads
   them).
+
+## Streamed memory: reserved buffers and the host's heaps (`leonida-gpu` `made`, `hostmem`, `heaps`, `sparse`)
+
+First step of the textures-and-streamed-memory block, behind `LEONIDA_EVENT_MEMORY=1` (read once at the start; off
+by default). The code is the model's, with the changes below. Nothing in the layer takes a reserved buffer yet: the
+modules are in and compiled, `Sparse::new` answers `None` with the switch off, and with it on until a consumer
+(the pieces of streamed geometry) exists. What is still to come of the block, and what each part rests on, is at the
+end of this section.
+
+- **`hostmem`** keeps the pools, the places (the card's memory, the PC's), `committed`/`heap`/`piece` and the private
+  data that ends a count when the host destroys an object. Not ported: the read of the streamed textures' heaps (we
+  have no allocator heaps of our own for them: `Pool::Streamed` stays at 0), the card's budget line and what each pool
+  gives up for it, the read of the title's write-combined heap and of the system's own figures, the pool names'
+  translation. The account's line (`hostmem::second`) is written at most every 30 s, at debug level.
+- **`heaps`** is the model's whole: heaps of 128 MiB per kind (card, upload, read-back, shared), pieces on 64 KiB, the
+  fullest heap first, one empty spare per kind. Only `sparse` takes pieces from it here; the other buffer makers of
+  the layer still make committed buffers (the model routes the host copies, ray tracing's buffers and the lists'
+  upload memory through it).
+- **`made`** is the model's; its line is written with `hostmem`'s, with the switch on.
+- **`sparse`** is the model's, with: the queue operations sent on our one host queue (`Host::tiles_send`, called by
+  `sparse::send` from `Host::submit` just before the fed heap's list is put first, so the mappings come before the
+  lists on the same queue); no copy queue, so the model's `geometry_tiles_sent` and `copies_behind_tiles` (the copy
+  queue's wait on the mappings) are not there, and the `Class::Geometry` writes that need them are not made here;
+  `LEONIDA_RT_WHOLE` and `LEONIDA_WINE_NO_SPARSE` are the names of the model's two switches under our prefix; the
+  Wine check is `event_memory::on_wine`.
+- The bilan line (megabytes given back, pages given up, textures sent at the place) is not here yet: it needs the
+  pager's and the textures' parts below.
+
+### What the rest of the block rests on (not ported)
+
+The model's gain is the RAM of textures the title loads whole (`tex_init_loaded_q`'s textures): their bytes go to the
+card when the title places them and the pages that hold only such bytes are given back to the system
+(`DiscardVirtualMemory`, `MEM_RESET` where it refuses). That is one design, not five independent modules; each
+piece rests on the next:
+
+1. The pages can be given back only if they are ordinary private memory. The model replaces the title's pager
+   (`xmem_pager_init`, `alloc_resource_map`, `free_resource_map`, `span_encode`, the read-back destination) with an
+   arena of private memory published as both windows. Ours leaves the pager to the title, which maps its pool's
+   pages as sections of the runtime (`leonida-hle` `xmem`): a discard on a section's view frees nothing.
+2. A texture bytes are on the card from the place only because the place constructor is replaced whole and hands the
+   texture out under a handle (bit 62 of the address field, a generation and an index): the title's views and
+   objects then name the handle, and the layer's descriptor, resource and list code resolves it to the host texture
+   (`mips`, `texevents`: about 7,700 lines in the model, `apps` mips replacements 2,800 and the build tables
+   about 450). Ours finds a texture by the title address its resource is made at and uploads at its first use.
+3. A buffer whose memory lies in the arena is served by pieces of the layer's own buffers at addresses the title
+   never had (`pieces`, about 2,100 lines with the replacements of the buffer creation and lock), read in ours from
+   title memory through `shadow`.
+
+So the pager, the handles and the pieces move together: the pager alone leaves the title's streamed buffers with no
+GPU address, the handles alone leave the pages shared, and the discard without the handles reads zeros at the first
+draw of every texture the title loaded. About 17,000 lines of the model remain, with edits in `descriptor`,
+`resource`, `list`, `shadow` and `host`. They are not started.
