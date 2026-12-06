@@ -8327,8 +8327,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let width = len.next_multiple_of(256);
     let spare = {
         let mut spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept: u64 = spare.iter().map(|(w, ..)| *w).sum();
         for shadow in gone.drain(..) {
-            if spare.len() < SPARE_MOST && shadow.place.is_none() {
+            // Bound in bytes too: views of hundreds of widths, up to 64 MiB
+            // each, were kept mapped for the whole session.
+            if spare.len() < SPARE_MOST && shadow.place.is_none() && kept + shadow.width() <= SPARE_BYTES {
+                kept += shadow.width();
                 spare.push((shadow.width(), shadow.buffer.clone(), shadow.data as usize));
             }
         }
@@ -8361,6 +8365,8 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 static EXACT_SPARE: Mutex<Vec<(u64, ID3D12Resource, usize)>> = Mutex::new(Vec::new());
 /// At most so many are kept (what comes after goes, as before).
 const SPARE_MOST: usize = 1024;
+/// And at most so many bytes of them (the rest are let go with their copy).
+const SPARE_BYTES: u64 = 256 << 20;
 
 /// Copies of single views' bytes made since the start.
 pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
