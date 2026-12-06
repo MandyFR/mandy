@@ -93,6 +93,34 @@ int test_mode_parsing() {
     return 0;
 }
 
+int test_external_windows_budget() {
+    CHECK(parse_external_windows_budget(nullptr) == UINT64_MAX);
+    CHECK(parse_external_windows_budget("") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("0") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("weird") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("2G") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("-1") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("-18446744073709551615") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("  -18446744073709551614") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("+2048") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("99999999999999999999") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("2048") == 2 * GiB);
+    CHECK(parse_external_windows_budget("8192") == 8 * GiB);
+    CHECK(parse_external_windows_budget("64 ") == 64 * MiB);
+    CHECK(parse_external_windows_budget("\t64\n") == 64 * MiB);
+    CHECK(parse_external_windows_budget("17592186044415") == 17592186044415ull << 20);
+    bool rejected = true;
+    CHECK(parse_external_windows_budget(nullptr, &rejected) == UINT64_MAX && !rejected);
+    CHECK(parse_external_windows_budget("  ", &rejected) == UINT64_MAX && !rejected);
+    CHECK(parse_external_windows_budget("0", &rejected) == UINT64_MAX && !rejected);
+    CHECK(parse_external_windows_budget("64 ", &rejected) == 64 * MiB && !rejected);
+    for (const char* junk : {"64MB", "1.5", "1e3", "0x10", "-1", "+2048", "6 4", "17592186044416"}) {
+        rejected = false;
+        CHECK(parse_external_windows_budget(junk, &rejected) == UINT64_MAX && rejected);
+    }
+    return 0;
+}
+
 int test_decision_policy() {
     const VkMemoryRequirements req_4g{4094 * MiB, 256, 0xffffffffu};
     const VkMemoryRequirements req_128m{128 * MiB, 256, 0xffffffffu};
@@ -877,6 +905,7 @@ int test_concurrent_readers_during_destroy_and_reuse() {
 
 int main() {
     if (test_mode_parsing()) return 1;
+    if (test_external_windows_budget()) return 1;
     if (test_decision_policy()) return 1;
     if (test_exact_byte_dirty_coalescing()) return 1;
     if (test_mapped_ranges_and_readback_subtract()) return 1;

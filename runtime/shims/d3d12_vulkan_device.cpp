@@ -4610,20 +4610,19 @@ struct DeviceState {
         }
     }
 
-    static VkDeviceSize external_window_cap(bool staged) {
-        static const VkDeviceSize env_cap = []() -> VkDeviceSize {
+    static VkDeviceSize external_window_cap() {
+        static const VkDeviceSize cap = [] {
             char text[32] = {};
             const DWORD n = GetEnvironmentVariableA("LEONIDA_EXTERNAL_WINDOWS_MB", text, sizeof(text));
-            if (n > 0 && n < sizeof(text)) {
-                const unsigned long long mb = std::strtoull(text, nullptr, 10);
-                if (mb > 0) return VkDeviceSize(mb) << 20;
-            }
-            return 0;
+            bool rejected = n >= sizeof(text);
+            const VkDeviceSize budget =
+                rejected ? UINT64_MAX : leonida::parse_external_windows_budget(n ? text : nullptr, &rejected);
+            if (rejected)
+                std::fprintf(stderr, "[rt] d3d12: LEONIDA_EXTERNAL_WINDOWS_MB is not a whole number of MiB; ignored, "
+                                     "so the windows outside the arena have no budget\n");
+            return budget;
         }();
-        if (env_cap) return env_cap;
-        // Staged mode counts both VRAM and host staging mirror in reserved_; 4 GiB total = up to 2 GiB VRAM + 2 GiB
-        // sysmem mirror. Unstaged mode caps at 2 GiB.
-        return staged ? (4096ull << 20) : (2048ull << 20);
+        return cap;
     }
 
     bool external_windows_allocate(VkDeviceSize bytes, VkDeviceSize& offset, std::uint8_t*& mapped,
@@ -4631,8 +4630,7 @@ struct DeviceState {
                                    VkDeviceAddress* out_address = nullptr) {
         std::lock_guard lock(external_windows_mutex);
         drain_deferred_external_frees_locked();
-        if (!external_windows.allocate(*this, bytes, offset, mapped, false,
-                                       external_window_cap(external_windows.staged()), nullptr, out_buffer,
+        if (!external_windows.allocate(*this, bytes, offset, mapped, false, external_window_cap(), nullptr, out_buffer,
                                        out_buffer_offset, out_address))
             return false;
         external_window_made.store(true, std::memory_order_release);
@@ -19365,11 +19363,13 @@ public:
         bool graphics_writes_buffer = false;
         bool graphics_reads_glc_buffer = false;
         std::string skipped_graphics_name;
+        bool graphics_writes_storage = false;
         for (Stage& stage : stages) {
             if (!stage.entry) continue;
             if (skipped_graphics_name.empty() && skip_graphics(stage.entry->name))
                 skipped_graphics_name = stage.entry->name;
             if (stage.entry->writes_buffer) graphics_writes_buffer = true;
+            if (leonida::spirv_declares_writable_storage(stage.words)) graphics_writes_storage = true;
             if (stage.entry->reads_glc_buffer) graphics_reads_glc_buffer = true;
             // After the f16 link above, which can also edit the pixel shader's words.
             if (depth24_fragment && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
@@ -19787,6 +19787,7 @@ public:
         graphics_.depth_bounds = depth_bounds;
         graphics_.reads_glc_buffer = graphics_reads_glc_buffer;
         graphics_.writes_buffer = graphics_writes_buffer;
+        graphics_.writes_storage = graphics_writes_storage;
         const auto stencil_face_writes = [](const VkStencilOpState& f) {
             return f.writeMask != 0 && (f.failOp != VK_STENCIL_OP_KEEP || f.passOp != VK_STENCIL_OP_KEEP ||
                                         f.depthFailOp != VK_STENCIL_OP_KEEP);
