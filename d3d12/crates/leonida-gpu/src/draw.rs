@@ -1659,6 +1659,12 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// What [`State::heap_buffers`] ([0]) and [`State::heap_strides`] ([1])
+    /// last gave, by the host list's recording (its serial and resets) and
+    /// the heaps bound: a draw that asks again with the same takes no lock
+    /// of the list's (`LEONIDA_HEAP_TABLE_CACHE=1`, [`heap_table_cache`]).
+    /// Emptied when heaps are set.
+    heap_tables: [std::cell::Cell<HeapTable>; 2],
     /// The root arguments and the vertex and index buffers the host list
     /// has, so that equal ones are not recorded again (`crate::rootcache`).
     cache: crate::rootcache::Cache,
@@ -1971,6 +1977,30 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// A host list's recording (its serial and its resets) and the heaps bound
+/// ([`State::heap_tables`]).
+type HeapTableKey = (u64, u64, [usize; 2]);
+
+/// A [`HeapTableKey`] and the table's GPU address it found (0: none).
+type HeapTable = (HeapTableKey, u64);
+
+/// Whether a draw that binds the view heap's table of strides
+/// ([`State::heap_buffers`], [`State::heap_strides`]) takes it from what the
+/// last draw of the same host list's recording with the same heaps found
+/// (`LEONIDA_HEAP_TABLE_CACHE=1`; off by default). Without, each such draw
+/// looks the title's heap up in the registry and asks the host list, under
+/// its lock, whether it has had the table: the same answer for every draw of
+/// the recording after its first. The table cache per list and bound heaps of
+/// another port of this build, measured there at 99.4 % of lookups (7.7 ms a
+/// frame in its profile on the recording threads); not measured on this tree.
+fn heap_table_cache() -> bool {
+    crate::asked!("LEONIDA_HEAP_TABLE_CACHE")
+}
+
+/// Since the last frame-rate line: [`State::heap_tables`] lookups that found
+/// the table, and those that did not ([`heap_table_cache`]).
+pub(crate) static HEAP_TABLE_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
 /// the spans and refreshes of their copies, the texture side.
@@ -3097,6 +3127,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -4239,6 +4270,37 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+        let cached = self.heap_table(0, list);
+        if let Ok(gpu) = cached {
+            return Some(gpu);
+        }
+        let gpu = self.heap_buffers_looked(list)?;
+        if let Err(Some(key)) = cached {
+            self.heap_tables[0].set((key, gpu));
+        }
+        Some(gpu)
+    }
+
+    /// What [`State::heap_tables`] holds for `which` and `list`'s recording
+    /// with the heaps bound now: `Ok`, the table's address; `Err` with the
+    /// key to note the address under once it is looked up (`None`: the
+    /// cache is off, [`heap_table_cache`]).
+    fn heap_table(&self, which: usize, list: &HostList) -> Result<u64, Option<HeapTableKey>> {
+        if !heap_table_cache() {
+            return Err(None);
+        }
+        let key = (list.serial(), list.resets(), self.heaps);
+        let (held, gpu) = self.heap_tables[which].get();
+        if held == key && gpu != 0 {
+            HEAP_TABLE_LOOKS[0].fetch_add(1, Ordering::Relaxed);
+            return Ok(gpu);
+        }
+        HEAP_TABLE_LOOKS[1].fetch_add(1, Ordering::Relaxed);
+        Err(Some(key))
+    }
+
+    /// [`State::heap_buffers`] without [`State::heap_tables`].
+    fn heap_buffers_looked(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -4304,6 +4366,19 @@ impl State {
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
     fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        let cached = self.heap_table(1, list);
+        if let Ok(gpu) = cached {
+            return Some(gpu);
+        }
+        let gpu = self.heap_strides_looked(list)?;
+        if let Err(Some(key)) = cached {
+            self.heap_tables[1].set((key, gpu));
+        }
+        Some(gpu)
+    }
+
+    /// [`State::heap_strides`] without [`State::heap_tables`].
+    fn heap_strides_looked(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()

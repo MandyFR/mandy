@@ -15341,6 +15341,14 @@ impl Meter {
                 );
             }
         }
+        {
+            let [found, looked] = [0, 1].map(|i| crate::draw::HEAP_TABLE_LOOKS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if found + looked > 0.0 {
+                tracing::info!(
+                    "view heap tables per frame (LEONIDA_HEAP_TABLE_CACHE=1): {found:.0} taken from the draw before, {looked:.0} looked up"
+                );
+            }
+        }
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
