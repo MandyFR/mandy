@@ -125,7 +125,7 @@ const ITEMS: &[Item] = &[
     // this pass is what sharpens, for every upscaler. Read at the start (the pass is built with it), hence not live.
     Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Image" },
     // DLSS's model by its version: K is DLSS 4.0, M and L DLSS 4.5. Greyed unless the upscale is DLSS (`Avail::Needs`).
-    Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS version", help: "Which DLSS model draws the picture. 4.5 is sharper and costs a little more.", values: &[("", "4.0 (K, default)"), ("K", "4.0 (K)"), ("M", "4.5 (M)"), ("L", "4.5 (L)"), ("J", "J (older)")], live: false, page: Page::Picture, group: "DLSS" },
+    Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS version", help: "Which DLSS model draws the picture. NVIDIA's advice is below.", values: &[("", "4.0 (K, default)"), ("K", "4.0 (K)"), ("M", "4.5 (M)"), ("L", "4.5 (L)"), ("J", "J (older)")], live: false, page: Page::Picture, group: "DLSS" },
     // Frame generation, one at a time: DLSS's (2x to 6x; on Series X the launcher turns DLSS on with it), AMD's FSR
     // (`4`: FSR 4 where the card is offered it, RDNA 4; auto: FSR 4 on AMD cards) or NVIDIA's driver Smooth Motion.
     // Grouped by maker (NVIDIA's, then AMD's); what this card cannot run is greyed (`framegen_avail`).
@@ -414,6 +414,38 @@ fn memory_advice_line(vram: Option<u64>) -> Option<usize> {
         7..=10 => 2,
         _ => 3,
     })
+}
+
+/// Leonida: NVIDIA's advice for the DLSS version (its "Recommended" model per mode, in our words), best first.
+const DLSS_ADVICE: [&str; 4] = [
+    "NVIDIA's advice: 4.0 (K) for Quality, Balanced and DLAA",
+    "4.5 (M) for Performance",
+    "4.5 (L) for Ultra performance at 4K",
+    "RTX 20 and 30: stay on 4.0 (K), 4.5 costs more there",
+];
+
+/// The line of [`DLSS_ADVICE`] that fits: an RTX 20 or 30 card (`card` names it) the last one, else by the render
+/// scale chosen (`scale`, `LEONIDA_RENDER_SCALE`): 0.5 performance, 0.3333 ultra performance, anything else K's.
+fn dlss_advice_line(card: &str, scale: &str) -> usize {
+    let upper = card.to_ascii_uppercase();
+    if ["RTX 20", "RTX 30"].iter().any(|s| upper.contains(s)) {
+        return 3;
+    }
+    match scale.trim() {
+        "0.5" => 1,
+        "0.3333" => 2,
+        _ => 0,
+    }
+}
+
+/// [`DLSS_ADVICE`] as Info lines, the one that fits marked and in the Ok tone.
+fn dlss_advice(card: &str, scale: &str) -> Vec<(String, Tone)> {
+    let mine = dlss_advice_line(card, scale);
+    DLSS_ADVICE
+        .iter()
+        .enumerate()
+        .map(|(n, line)| if n == mine { (format!("\u{203a} {}", tr(line)), Tone::Ok) } else { (tr(line).to_owned(), Tone::Info) })
+        .collect()
 }
 
 /// [`MEMORY_ADVICE`] as Info lines of the detail panel, the one for this card (`vram`) marked and in the Ok tone.
@@ -1222,6 +1254,11 @@ impl Menu {
         let avail = self.avail(i);
         let mut lines = avail_lines(&avail, card.chosen);
         lines.extend(status_lines(item, &self.values[i], &self.started[i], &shown_now, &self.card().1, live(item)));
+        if item.var == "LEONIDA_DLSS_PRESET" {
+            let name = crate::host::host().and_then(|h| h.adapter_name()).map(|(name, _)| name).unwrap_or_default();
+            let scale = ITEMS.iter().position(|it| it.var == "LEONIDA_RENDER_SCALE").map(|k| self.values[k].clone()).unwrap_or_default();
+            lines.extend(dlss_advice(&name, &scale));
+        }
         if item.var == "LEONIDA_CARD_BUFFERS_MB" {
             lines.extend(memory_advice(crate::host::host().and_then(|h| h.adapter_name()).map(|(_, memory)| memory)));
         }
@@ -2029,6 +2066,18 @@ mod tests {
         assert_eq!(upscale_for("fsr3", true), None);
         assert_eq!(upscale_for("smooth", true), None);
         assert_eq!(upscale_for("", true), None);
+    }
+
+    #[test]
+    fn the_dlss_version_shows_nvidias_advice_for_the_mode_and_the_card() {
+        assert_eq!(dlss_advice_line("NVIDIA GeForce RTX 4070 Laptop GPU", "0.6667"), 0);
+        assert_eq!(dlss_advice_line("NVIDIA GeForce RTX 4070 Laptop GPU", "1"), 0, "DLAA: K");
+        assert_eq!(dlss_advice_line("NVIDIA GeForce RTX 5090", "0.5"), 1);
+        assert_eq!(dlss_advice_line("NVIDIA GeForce RTX 5090", "0.3333"), 2);
+        assert_eq!(dlss_advice_line("NVIDIA GeForce RTX 3080", "0.5"), 3, "RTX 30: K whatever the mode");
+        assert_eq!(dlss_advice_line("", ""), 0);
+        let lines = dlss_advice("NVIDIA GeForce RTX 3060", "");
+        assert_eq!(lines.iter().filter(|(_, t)| *t == Tone::Ok).count(), 1);
     }
 
     #[test]
