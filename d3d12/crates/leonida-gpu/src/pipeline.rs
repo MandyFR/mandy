@@ -1340,6 +1340,12 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// Whether a subobject of `size` bytes at `at` lies whole inside a stream of
+/// `stream` bytes: a cut last one is not read past the title's stream.
+fn subobject_fits(at: usize, size: usize, stream: usize) -> bool {
+    at.checked_add(size).is_some_and(|end| end <= stream)
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -1373,6 +1379,16 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if !subobject_fits(at, size, desc.size) {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                stream = desc.size,
+                "pipeline subobject past the end of the stream; the rest is ignored"
+            );
+            break;
+        }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8; the title's
             // own stream need not be aligned for a `Bytecode`.
@@ -1380,7 +1396,7 @@ pub(crate) extern "system" fn create_stream(
             shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
+        // SAFETY: a whole subobject of this kind lies at `at` (`subobject_fits`).
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
@@ -1839,5 +1855,28 @@ mod tests {
             shaders(odd_p),
             [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]
         );
+    }
+
+    /// A last subobject cut by the stream's size is not read past the
+    /// stream: the pixel shader whose bytecode lies past `size` is left out
+    /// (it was read from beyond the title's stream).
+    #[test]
+    fn a_subobject_cut_by_the_stream_size_is_not_read() {
+        let ps = [4u8; 5];
+        let mut stream = [0u8; 24];
+        stream[..4].copy_from_slice(&2u32.to_le_bytes());
+        stream[8..16].copy_from_slice(&(ps.as_ptr() as u64).to_le_bytes());
+        stream[16..24].copy_from_slice(&(ps.len() as u64).to_le_bytes());
+        let ask = |size: usize| {
+            let desc = StreamDesc { size, stream: stream.as_ptr() };
+            let mut p = std::ptr::null();
+            assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            shaders(p)
+        };
+        assert_eq!(ask(24), [("pixel", ps.to_vec())]);
+        assert!(ask(16).is_empty());
+        assert!(subobject_fits(8, 16, 24));
+        assert!(!subobject_fits(16, 24, 24));
+        assert!(!subobject_fits(usize::MAX - 4, 24, usize::MAX));
     }
 }
