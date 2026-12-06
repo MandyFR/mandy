@@ -759,7 +759,7 @@ if (-not $DryRun -and $menu.Count -ne $menuRead) {
     }
 }
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
-if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
+if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' } else { $settings.LEONIDA_PIPELINE_BOOK = '0' }
 # -More wins over the menu, except on a SAVE AND RESTART: there it is the start before's -More again, and a value
 # the menu saved for the same setting was chosen after it.
 foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { $settings[$k] = $More[$k] } }

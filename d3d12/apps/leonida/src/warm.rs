@@ -289,7 +289,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
-    // `LEONIDA_PIPELINE_LEARN=1`: the pipelines the game learned (made, never created by the title) are numbered
+    // `LEONIDA_PIPELINE_LEARN`: the pipelines the game learned (made, never created by the title) are numbered
     // after the book's ([`known::learned_from`]).
     let learned_from = if known::learn_on() { known::learned_from(&dir) } else { keys.len() };
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
@@ -397,7 +397,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     if known::learn_on() {
         let (held, to_make) = learned_counts(keys.len(), learned_from, &all);
-        say!("LEONIDA_PIPELINE_LEARN=1: {held} pipelines learned in the game are in the list, {to_make} of them to make");
+        say!("LEONIDA_PIPELINE_LEARN: {held} pipelines learned in the game are in the list, {to_make} of them to make");
     }
     let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -499,7 +499,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.iter().sum::<f64>() / 1e3
     );
     if known::learn_on() {
-        say!("LEONIDA_PIPELINE_LEARN=1: {} made from the list of pipelines learned in the game", made_learned.into_inner());
+        say!("LEONIDA_PIPELINE_LEARN: {} made from the list of pipelines learned in the game", made_learned.into_inner());
     }
     // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
     // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it

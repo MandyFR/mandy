@@ -319,7 +319,7 @@ impl Pending {
     /// queues it ([`start`]); when it is, the pipeline stands as not queued again, and a later ask makes it from
     /// the library.
     ///
-    /// With `LEONIDA_PIPELINE_RELEASE=1` ([`release_on`]) one on the early list is let go too, as every graphics
+    /// With `LEONIDA_PIPELINE_RELEASE` (on unless `0`, [`release_on`]) one on the early list is let go too, as every graphics
     /// pipeline nothing has asked for yet: its blob makes it again in milliseconds when a draw does.
     fn lets_go(&self) -> bool {
         if self.used.load(Ordering::Relaxed)
@@ -364,7 +364,7 @@ impl Pending {
     /// From aki-gta6/aki-runtime d9d1341 (Aki-Developer; their port of
     /// fxceless/victory-fork 46da5ee, pull request 1353), GPL-3.0.
     ///
-    /// With `LEONIDA_PIPELINE_RELEASE=1` ([`release_on`]) a graphics pipeline nothing has asked for whose blob
+    /// With `LEONIDA_PIPELINE_RELEASE` (on unless `0`, [`release_on`]) a graphics pipeline nothing has asked for whose blob
     /// is kept already is not made at all (`super::library::unless_kept`, a look at the disk): it stands as let
     /// go, and the first draw with it makes it from that blob. One asked for meanwhile is made after all.
     fn make_with(&self, build: impl Fn() -> Option<HostPipeline>) {
@@ -830,8 +830,8 @@ fn let_go_warmed() -> bool {
 static LET_GO: AtomicU64 = AtomicU64::new(0);
 static KEPT_GRAPHICS: AtomicU64 = AtomicU64::new(0);
 
-/// `LEONIDA_PIPELINE_RELEASE=1` (off by default; needs `LEONIDA_PIPELINE_BLOBS=1`, else it is ignored, said
-/// once): every graphics pipeline made ahead of any draw (the early list's, the prefetch's, the precompilation's,
+/// `LEONIDA_PIPELINE_RELEASE` (on by default on this line, `0`: off; needs the blobs, `LEONIDA_PIPELINE_BLOBS`,
+/// else it is ignored, said once): every graphics pipeline made ahead of any draw (the early list's, the prefetch's, the precompilation's,
 /// a worker's) is let go once its blob is kept ([`Pending::lets_go`]), and one whose blob is kept already is not
 /// made at all ([`Pending::make_with`]); the first draw that asks for one makes it again from its blob (4 to 6 ms
 /// against 200 to 400 ms of compile, RTX 4070), on a worker, within the frame's budget. What a draw has asked
@@ -844,10 +844,10 @@ static KEPT_GRAPHICS: AtomicU64 = AtomicU64::new(0);
 fn release_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("LEONIDA_PIPELINE_RELEASE").is_some_and(|v| v == "1");
+        let asked = std::env::var_os("LEONIDA_PIPELINE_RELEASE").is_none_or(|v| v != "0");
         let on = release_from(asked, super::blobs::on());
         if asked && !on {
-            tracing::warn!("LEONIDA_PIPELINE_RELEASE=1 needs LEONIDA_PIPELINE_BLOBS=1: pipelines are kept as before");
+            tracing::warn!("LEONIDA_PIPELINE_RELEASE needs the blobs (LEONIDA_PIPELINE_BLOBS=0 here): pipelines are kept as before");
         }
         on
     })

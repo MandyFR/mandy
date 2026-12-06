@@ -1,5 +1,5 @@
 //! The graphics driver's shader cache files, mapped into the process, kept
-//! out of its working set (`LEONIDA_DRIVER_CACHE_TRIM`, off by default).
+//! out of its working set (`LEONIDA_DRIVER_CACHE_TRIM`, on by default on this line).
 //!
 //! NVIDIA's driver maps its disk cache of compiled shaders
 //! (`%LOCALAPPDATA%\NVIDIA\DXCache\*.nvph`) whole into the process, and the
@@ -25,9 +25,9 @@
 //! keep page faults of other threads from waiting on the working set's lock for
 //! long. Other drivers' caches are not mapped this way and are left alone.
 //!
-//! `LEONIDA_DRIVER_CACHE_TRIM`: unset or `0`, off (the views stay, as before);
-//! `1`, a look every [`DEFAULT_EVERY`] seconds; another number, the seconds
-//! between looks. Each look that took views out says so in one line, with the
+//! `LEONIDA_DRIVER_CACHE_TRIM`: unset, `1` or anything not a number, a look
+//! every [`DEFAULT_EVERY`] seconds; `0`, off (the views stay, as before);
+//! another number, the seconds between looks. Each look that took views out says so in one line, with the
 //! MB of the views and the working set before and after.
 //!
 //! Ported from a GPL-3.0 fork of this port (credited in the README).
@@ -44,12 +44,11 @@ fn every() -> u64 {
     every_from(std::env::var("LEONIDA_DRIVER_CACHE_TRIM").ok().as_deref())
 }
 
-/// [`every`] from the switch's value: unset, `0` or anything not a number, 0; `1`, [`DEFAULT_EVERY`].
+/// [`every`] from the switch's value: `0`, 0 (off); unset, `1` or anything not a number, [`DEFAULT_EVERY`].
 fn every_from(value: Option<&str>) -> u64 {
     match value.and_then(|v| v.trim().parse::<u64>().ok()) {
-        Some(1) => DEFAULT_EVERY,
+        Some(1) | None => DEFAULT_EVERY,
         Some(n) => n,
-        None => 0,
     }
 }
 
@@ -201,10 +200,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_off_unless_set() {
-        assert_eq!(every_from(None), 0);
+    fn the_switch_is_on_unless_0() {
+        assert_eq!(every_from(None), DEFAULT_EVERY);
         assert_eq!(every_from(Some("0")), 0);
-        assert_eq!(every_from(Some("yes")), 0);
+        assert_eq!(every_from(Some("yes")), DEFAULT_EVERY);
         assert_eq!(every_from(Some("1")), DEFAULT_EVERY);
         assert_eq!(every_from(Some(" 30 ")), 30);
     }

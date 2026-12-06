@@ -1,11 +1,11 @@
 //! Compiled host pipelines kept on disk one file each: the driver's own blob
 //! of a pipeline (`ID3D12PipelineState::GetCachedBlob`), handed back to the
 //! driver when the same pipeline is made again (`CachedPSO`, a
-//! `D3D12_CACHED_PIPELINE_STATE`). `LEONIDA_PIPELINE_BLOBS=1`: this store
+//! `D3D12_CACHED_PIPELINE_STATE`). `LEONIDA_PIPELINE_BLOBS` (on unless `0`): this store
 //! keeps the named host pipelines and the pipeline library
-//! ([`super::library`]) is neither loaded nor saved. Unset or `0` (the
-//! default until a measure shows no more compiles in game than the
-//! library's): the library, as before.
+//! ([`super::library`]) is neither loaded nor saved. On by default on this
+//! line (the test line, beta2); `0`: the library, as before. A first run
+//! with no blob folder yet fills it (the writer makes the folders).
 //!
 //! Why: the library is one file written whole at every save (1.3 GB and
 //! more), so it is not written while the title runs once it is larger than
@@ -58,18 +58,18 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Whether `LEONIDA_PIPELINE_BLOBS` turns the blob store on: set, to anything
-/// but `0`, `off` or `false`.
+/// Whether `LEONIDA_PIPELINE_BLOBS` turns the blob store on: unset (on by
+/// default), or set to anything but `0`, `off` or `false`.
 fn switch(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|v| {
+    value.is_none_or(|v| {
         let v = v.to_string_lossy();
         let v = v.trim();
         !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
     })
 }
 
-/// Whether named host pipelines are kept as blobs (`LEONIDA_PIPELINE_BLOBS=1`;
-/// unset or `0`: in the pipeline library, as before).
+/// Whether named host pipelines are kept as blobs (`LEONIDA_PIPELINE_BLOBS`, on
+/// unless `0`: then in the pipeline library, as before).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch(std::env::var_os("LEONIDA_PIPELINE_BLOBS").as_deref()))
@@ -312,7 +312,7 @@ pub(super) fn store() -> Option<&'static Store> {
             });
             match &dir {
                 Some(dir) => {
-                    tracing::info!(folder = %dir.display(), "pipeline blobs: host pipelines are kept as blobs (LEONIDA_PIPELINE_BLOBS unset or 0: in the library)");
+                    tracing::info!(folder = %dir.display(), "pipeline blobs: host pipelines are kept as blobs (LEONIDA_PIPELINE_BLOBS=0: in the library)");
                     let dir = dir.clone();
                     let _ = std::thread::Builder::new()
                         .name("leonida-pipeline-blobs-tidy".into())
@@ -651,8 +651,8 @@ mod tests {
     const NAME: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
     #[test]
-    fn the_switch_is_off_unless_turned_on() {
-        assert!(!switch(None));
+    fn the_switch_is_on_unless_turned_off() {
+        assert!(switch(None));
         assert!(switch(Some(OsStr::new("1"))));
         assert!(switch(Some(OsStr::new("yes"))));
         assert!(!switch(Some(OsStr::new("0"))));

@@ -49,7 +49,7 @@
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `LEONIDA_LIBRARY_HANDLE=0`: closed, as before.
 //!
-//! With `LEONIDA_PIPELINE_BLOBS=1` (off by default) none of the above is used:
+//! With `LEONIDA_PIPELINE_BLOBS` (on unless `0`) none of the above is used:
 //! the named host pipelines are kept one blob each ([`super::blobs`]), under
 //! the same names, and the library is neither loaded nor saved. [`pipeline`]
 //! and [`kept`] choose; the counters, the early list and [`save`] serve both.

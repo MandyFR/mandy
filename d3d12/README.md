@@ -726,7 +726,7 @@ commits taken from elsewhere name the commit and its author.
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
   known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (larp-DILIH, GPL-3.0): the NVIDIA
-  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`, off).
+  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).

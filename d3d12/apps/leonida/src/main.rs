@@ -145,7 +145,7 @@ enum Command {
         exes: Vec<String>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `LEONIDA_PIPELINE_BOOK=1` write them down), so that the
+    /// (runs write them down unless `LEONIDA_PIPELINE_BOOK=0`), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]

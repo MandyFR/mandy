@@ -1,5 +1,5 @@
 //! Every pipeline the title has ever created, kept on disk
-//! (`LEONIDA_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
+//! (`LEONIDA_PIPELINE_BOOK`, on unless `0`), and their host pipelines made ahead of a run
 //! (`leonida warm`), so that the driver's own cache on disk has them before
 //! a draw asks for one.
 //!
@@ -18,7 +18,7 @@
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
 //!
-//! `LEONIDA_PIPELINE_LEARN=1` (off by default, with the book on): a third file
+//! `LEONIDA_PIPELINE_LEARN` (on unless `0`, with the book on): a third file
 //! beside them, `learned-pipelines.bin`, of the same records, holds the host
 //! pipelines the game made that the title never created (one made again for
 //! the formats bound at a draw, a masked twin: [`learn`]), and the lists of
@@ -50,22 +50,22 @@ const MASKED: u8 = 0x80;
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
-/// `LEONIDA_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
+/// `LEONIDA_PIPELINE_BOOK` (on by default on this line; `0`: off): the pipelines the title creates are kept.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_BOOK").is_none_or(|v| v != "0"))
 }
 
-/// `LEONIDA_PIPELINE_LEARN=1` (off by default): the host pipelines the game made that the title never
+/// `LEONIDA_PIPELINE_LEARN` (on by default on this line; `0`: off): the host pipelines the game made that the title never
 /// created (made again for the formats bound at a draw, the masked twins of its pixel shaders) are put down
 /// in `learned-pipelines.bin` beside the book, on this PC alone ([`learn`]), and the next `leonida warm`
 /// and precompilation (`LEONIDA_PRECOMPILE_ALL`) make them with the book's ([`walk_listed`]): the book holds
 /// what the title creates, some 89,000 pipelines, and a session draws with these others too, each compiled
-/// in the game the first time. Needs the book (`LEONIDA_PIPELINE_BOOK=1`) in the game: the learned records
-/// name its shaders' file.
+/// in the game the first time. Needs the book (`LEONIDA_PIPELINE_BOOK`, on by default) in the game: the learned
+/// records name its shaders' file.
 pub fn learn_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_LEARN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_LEARN").is_none_or(|v| v != "0"))
 }
 
 struct Book {
@@ -121,7 +121,7 @@ fn book() -> Option<&'static Mutex<Book>> {
         }
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
         if learn_on() {
-            tracing::info!(learned = learned.len(), "pipelines learned in the game by earlier runs (LEONIDA_PIPELINE_LEARN=1)");
+            tracing::info!(learned = learned.len(), "pipelines learned in the game by earlier runs (LEONIDA_PIPELINE_LEARN)");
         }
         let _ = WRITER.set(writer::Writer::start(flush).ok()?);
         Some(Mutex::new(Book {
@@ -161,7 +161,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.added += 1;
 }
 
-/// The game made the host pipeline `key` of `shaders` and `graphics` (`LEONIDA_PIPELINE_LEARN=1`): one the
+/// The game made the host pipeline `key` of `shaders` and `graphics` (`LEONIDA_PIPELINE_LEARN`): one the
 /// title never created (its creations are in the book from the moment it makes them) is put down once,
 /// for the next precompile, with the shaders the book lacks. Whether it was new.
 pub(super) fn learn(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> bool {
@@ -364,7 +364,7 @@ fn flush() {
             written = learned_added,
             learned_this_run = learned_run,
             in_the_list = learned_held,
-            "pipelines learned in the game written down for the next precompile (LEONIDA_PIPELINE_LEARN=1)"
+            "pipelines learned in the game written down for the next precompile (LEONIDA_PIPELINE_LEARN)"
         );
     }
 }
@@ -457,7 +457,7 @@ fn walk_entries_read(path: &Path, mut f: impl FnMut(usize, &[u8])) -> Option<u64
     Some(at as u64)
 }
 
-/// The pipelines to make ahead in `dir`: the book's, then with `LEONIDA_PIPELINE_LEARN=1` the learned ones
+/// The pipelines to make ahead in `dir`: the book's, then with `LEONIDA_PIPELINE_LEARN` the learned ones
 /// ([`LEARNED`]), numbered on from the book's. `leonida warm` hands its processes these numbers.
 fn walk_listed(dir: &Path, f: impl FnMut(usize, &[u8])) {
     walk_listed_with(dir, learn_on(), f);
