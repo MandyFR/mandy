@@ -77,6 +77,12 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     if !asked(std::env::var(TEX_EVENTS_ENV).ok().as_deref()) || !crate::hooks::is_build_1_0_2_1(hash) {
         return false;
     }
+    // Under `LEONIDA_EVENT_MEMORY` the two entries are the event memory's mip counts' (diagnostics builds, in the
+    // application): one detour per entry, so these are not placed.
+    if crate::heap_events::asked() {
+        tracing::info!("{TEX_EVENTS_ENV}: not placed: the event memory's mip counts take the two entries ({})", crate::heap_events::EVENT_MEMORY_ENV);
+        return false;
+    }
     // SAFETY: the build's image, compared first by `detour`; no title code runs yet.
     if let Err(e) = unsafe {
         crate::detour::detour(base + ADD_LEVELS, &ADD_LEVELS_ENTRY, &[], levels_added as *const () as usize, &ADD_LEVELS_AS_WAS)

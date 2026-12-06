@@ -14,6 +14,8 @@ mod native_scan;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 #[cfg(windows)]
+mod event_detours;
+#[cfg(windows)]
 mod event_mips;
 #[cfg(windows)]
 mod event_pieces;
