@@ -344,6 +344,10 @@ fn main() -> Result<()> {
             // library in the process takes them (`LEONIDA_TITLE_RANGE`).
             #[cfg(windows)]
             leonida_gpu::title_range::keep();
+            // Early write-watched arena space in [2^37, 2^40) (`LEONIDA_LOW_EARLY_MB`) and
+            // low-window upload pool fallback when `title_range` is not holding the range.
+            #[cfg(windows)]
+            leonida_hle::reserve_upload_space();
             leonida_hle::runtime::set_title_args(title_args);
             // What this run was started with, in its log.
             leonida_hle::runtime::log_settings(&leonida::settings_line(std::env::vars(), &renamed));
