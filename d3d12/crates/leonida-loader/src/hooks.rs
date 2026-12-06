@@ -792,6 +792,34 @@ mod tests {
     }
 
     #[test]
+    fn output_profiles_route_by_console_and_size() {
+        let mut image = vec![0_u8; OUTPUT_ROW + 16];
+        for ((width, height), x_uses_table, s_uses_table) in [
+            ((1920, 1080), false, true),
+            ((2560, 1440), false, true),
+            ((3840, 2160), false, false),
+            ((3440, 1440), true, true),
+            ((3840, 1080), true, true),
+        ] {
+            let patches = output_patches(width, height);
+            let levers = Levers { output: Some(format!("{width}x{height}")), ..Default::default() };
+            for (series_x, uses_table) in [(true, x_uses_table), (false, s_uses_table)] {
+                for patch in &patches {
+                    image[patch.rva..patch.rva + patch.expect.len()].copy_from_slice(&patch.expect);
+                }
+                // SAFETY: the synthetic image covers the output sites. Its zeroed settings store cannot
+                // pass the native branch's signature check, so that branch must leave the mode table alone.
+                let written = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers, series_x) };
+                assert_eq!(written, if uses_table { patches.len() } else { 0 }, "{width}x{height}, Series X: {series_x}");
+                for patch in &patches {
+                    let expected = if uses_table { &patch.new } else { &patch.expect };
+                    assert_eq!(&image[patch.rva..patch.rva + expected.len()], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_fidelityfx_patch_gives_every_console_the_series_s_answer() {
         // test al, al -> or al, 1; the mov eax, 6 and the cmovne eax, ecx after it stay.
         assert_eq!(FSR_UPSCALER.expect[..2], [0x84, 0xC0]);
@@ -867,6 +895,7 @@ mod tests {
         for p in output_patches(2560, 1440).iter().chain(scales.iter().filter(|p| p.rva != 0x6300ba8)) {
             assert_eq!(at(p.rva, p.expect.len()), p.expect, "{}", p.what);
         }
+        native_sdr::assert_retail_expectations(at);
         for (value, rva) in FSR_SCALES {
             assert_eq!(at(rva, 4), value.to_le_bytes(), "{value} at {rva:#x}");
         }
