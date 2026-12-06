@@ -120,7 +120,11 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         drop(waiters);
         return without_event(this, value, crate::toggled!("LEONIDA_FENCE_BLOCK"));
     }
-    waiters.push((value, event as usize));
+    // The same event asked for the same value again (a title that asks at
+    // each try) is one wait, not one more each time.
+    if !waiters.contains(&(value, event as usize)) {
+        waiters.push((value, event as usize));
+    }
     S_OK
 }
 /// A wait for `value` with no event: [`block`] (`blocking`), or what was
@@ -361,6 +365,20 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// The same event asked for the same value twice is one wait.
+    #[test]
+    fn the_same_wait_asked_twice_is_kept_once() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let event = 0x1234usize as *mut c_void;
+        assert_eq!(set_event_on_completion(f, 5, event), S_OK);
+        assert_eq!(set_event_on_completion(f, 5, event), S_OK);
+        assert_eq!(set_event_on_completion(f, 6, event), S_OK);
+        assert_eq!(fence(f).waiters.lock().unwrap().len(), 2);
+        fence(f).waiters.lock().unwrap().clear();
+        assert_eq!(release(f), 0);
+    }
 
     #[cfg(windows)]
     #[test]
