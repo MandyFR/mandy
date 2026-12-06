@@ -5601,6 +5601,15 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
+        // A buffer object's copy (`crate::objfeed`, placed): a list that uses it while a write lock on it is open is
+        // noted, and the object's bytes go up again at the list's submission (`HostList::note_open_use`).
+        if self.place.is_some()
+            && crate::event_bufobj::any()
+            && let Some(object) = crate::event_bufobj::class_holding(address as usize, len as usize)
+            && object.lock_open()
+        {
+            list.note_open_use(&object);
+        }
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 

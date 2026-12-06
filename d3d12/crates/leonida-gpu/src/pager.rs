@@ -598,6 +598,9 @@ impl State {
         self.counted = self.counted.saturating_sub(round64k(bytes));
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
+        crate::pieces::released(address, PAGE << b.order);
+        // (No ray-tracing structure of ours is named by arena memory: the reference's
+        // `rt::released` has no counterpart here, so nothing ends.)
         Some(b)
     }
 
@@ -704,6 +707,9 @@ impl State {
         s.used &= !mask;
         // The buffers whose memory lies in the slots have their pieces
         // released, and the ray-tracing structures named in them end.
+        crate::pieces::released(address, (n as usize) << 12);
+        // (No ray-tracing structure of ours is named by arena memory: the reference's
+        // `rt::released` has no counterpart here, so nothing ends.)
         if s.used != 0 {
             self.set_small(page, s);
             return;
@@ -714,6 +720,9 @@ impl State {
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
+        // The title's pager unmaps it for both processors.
+        let at = self.address(page);
+        crate::texevents::unmapped(at, PAGE);
     }
 }
 
@@ -868,6 +877,9 @@ pub unsafe fn free_map(map: *mut u8) {
         }
         t.set_used(t.used().wrapping_sub(bytes));
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
+        if gpu {
+            crate::texevents::unmapped(at, bytes as usize);
+        }
     }
 }
 

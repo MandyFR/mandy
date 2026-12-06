@@ -505,8 +505,10 @@ pub(crate) fn land(backs: Vec<Back>) {
         for &(from, to) in &c.ranges {
             let at = rb.start + from;
             let len = to - from;
-            // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-            crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+            our_write(at, len, || {
+                // SAFETY: this interval lies in the mapped range and was copied by the GPU.
+                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+            });
         }
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
@@ -520,6 +522,19 @@ pub(crate) fn land(backs: Vec<Back>) {
         add(LANDED, 1);
         add(LANDED_BYTES, c.bytes());
     }
+}
+
+/// The layer's own write `write` into title memory `[at, at + len)`, with the notices every write of the layer's own
+/// gives, as `crate::shadow` gives them when it puts back what the card wrote: buffer objects of the class there leave
+/// it, the landing is told to the write watch (its guarded blocks opened), and after the bytes are in, the fed heap and
+/// the textures of the title's events there hear it (`crate::heapfeed::layer_wrote`, which tells `crate::texevents`).
+fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
+    crate::event_bufobj::layer_writes(at, len);
+    crate::watch::landing(at, len);
+    crate::watch::landing_cells_whole(at, len);
+    let r = write();
+    crate::heapfeed::layer_wrote(at, len);
+    r
 }
 
 /// `bytes`, the object's title memory, went up to its card copy
