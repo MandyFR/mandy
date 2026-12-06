@@ -21,9 +21,10 @@
 
 extern "C" {
 
-// Exported by every msvcp140.dll, Windows' and Wine's; no longer declared by the 14.4x headers. The deadline is
-// absolute, in TIME_UTC seconds and nanoseconds, and the result uses _Thrd_result's values (0, or 2 on timeout).
-__declspec(dllimport) int __cdecl _Cnd_timedwait(_Cnd_t, _Mtx_t, const _timespec64*) noexcept;
+// Exported by every msvcp140.dll, Windows' and Wine's; removed from the 14.4x headers, while 14.39 <xthreads.h>
+// still declares it with _CRTIMP2_PURE _Thrd_result. The deadline is absolute, in TIME_UTC seconds and nanoseconds,
+// and the result uses _Thrd_result's values (0, or 2 on timeout).
+_CRTIMP2_PURE _Thrd_result __cdecl _Cnd_timedwait(_Cnd_t, _Mtx_t, const _timespec64*) noexcept;
 
 namespace {
 

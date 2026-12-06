@@ -98,6 +98,7 @@ extern "system" fn alloc_hook(allocator: u64, size: u64, align: u64) -> u64 {
     // SAFETY: the function as it was, set before the detour was written.
     let original: extern "system" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(ALLOC_AS_WAS.load(Relaxed)) };
     let at = original(allocator, size, align);
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
     allocated(allocator as usize, at as usize, size as usize);
     at
 }
@@ -105,7 +106,10 @@ extern "system" fn alloc_hook(allocator: u64, size: u64, align: u64) -> u64 {
 /// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only this allocation holds are given
 /// back, then the function as it was.
 extern "system" fn free_hook(allocator: u64, at: u64) -> u64 {
-    freeing(allocator as usize, at as usize);
+    {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
+        freeing(allocator as usize, at as usize);
+    }
     // SAFETY: the function as it was, set before the detour was written.
     let original: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(FREE_AS_WAS.load(Relaxed)) };
     original(allocator, at)
@@ -335,6 +339,8 @@ fn install() {
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn outside(info: *mut EXCEPTION_POINTERS) -> i32 {
+        use leonida_core::title_stats::{Cat, enter};
+        let mut entry = enter(Cat::Declined);
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
@@ -359,6 +365,7 @@ fn install() {
             e[2].store(what, Relaxed);
             e[0].store(at, Relaxed);
         }
+        entry.set(Cat::WcPage);
         EXCEPTION_CONTINUE_EXECUTION
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

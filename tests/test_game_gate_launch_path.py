@@ -29,11 +29,12 @@ class GateLaunchPathTests(unittest.TestCase):
         # Exactly what the gate's call passes to -ArgumentList (a list, or a variable), and the lines before it that
         # set the variables it names: a call that went back to an inline list fails even while $launchArgs remains.
         text = GATE.read_text(encoding="utf-8-sig")
-        call = re.search(r"^\$launcher = Start-Process pwsh -ArgumentList (.+?) -WindowStyle", text, re.M)
+        # The call sits in the gate's attempt function: leading spaces are part of the text, not of the argument.
+        call = re.search(r"^\s*\$launcher = Start-Process pwsh -ArgumentList (.+?) -WindowStyle", text, re.M)
         self.assertIsNotNone(call, "game-gate.ps1: the run's Start-Process was not found")
         arguments = call.group(1)
         setup = [m.group(0) for name in re.findall(r"\$(\w+)", arguments) if name != "launch"
-                 for m in [re.search(rf"^\${name} = .*$", text[:call.start()], re.M)] if m]
+                 for m in [re.search(rf"^\s*\${name} = .*$", text[:call.start()], re.M)] if m]
         with tempfile.TemporaryDirectory() as td:
             run = Path(os.path.realpath(td)) / "John Doe" / "gate-runs" / "one run"
             run.mkdir(parents=True)

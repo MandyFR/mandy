@@ -147,6 +147,9 @@ fn adopt_now(start: u64, count: u32) -> bool {
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
+    // (The versions of `LEONIDA_TABLES_UNCHANGED` know nothing of what the heap held before: moved before the
+    // length makes the heap's tables judged at all.)
+    crate::tablewrites::everything();
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
     *adopted = Some(Adopted { start, count, slots, chunks, writers });
@@ -165,6 +168,7 @@ pub(crate) fn let_go(start: u64) {
     if adopted.as_ref().is_some_and(|a| a.start == start) {
         MARKS.len.store(0, Release);
         *adopted = None;
+        crate::tablewrites::everything();
         tracing::info!(start = format_args!("{start:#x}"), "renderer port 2: the marked view heap went");
     }
 }
@@ -173,6 +177,32 @@ pub(crate) fn let_go(start: u64) {
 /// port is on (the page route is taken otherwise).
 pub(crate) fn adopted(start: u64) -> bool {
     on() && ADOPTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|a| a.start == start)
+}
+
+/// Whether no slot of `[at, at + len)` has a mark not taken yet (`LEONIDA_TABLES_UNCHANGED`): `Some(true)` if
+/// none has, `Some(false)` if one may have, `None` if the range is not wholly in the marked heap or the port is off
+/// (its marks are then never taken). Read without a lock, as the stores write them: the chunk of a marked slot is
+/// set after it, and [`take`] moves the write counters before it clears a chunk, so a range found with no mark here
+/// finds its counters moved for whatever the marks told.
+pub(crate) fn quiet(at: u64, len: u64) -> Option<bool> {
+    if !on() {
+        return None;
+    }
+    let marked_len = MARKS.len.load(Acquire);
+    let from = at.checked_sub(MARKS.start.load(Relaxed))?;
+    if len == 0 || from.checked_add(len)? > marked_len {
+        return None;
+    }
+    // SAFETY: the maps are leaked, as long as the length says.
+    // (Read as `mark` reads them: the length last stored, the rest before it.)
+    let chunks = unsafe { std::slice::from_raw_parts(MARKS.chunks.load(Relaxed), ((marked_len / 32) as usize).div_ceil(CHUNK)) };
+    Some(chunks_quiet(chunks, from / 32, (from + len - 1) / 32))
+}
+
+/// Whether the chunks over slots `first..=last` are all clear.
+fn chunks_quiet(chunks: &[AtomicU8], first: u64, last: u64) -> bool {
+    let (a, b) = ((first / CHUNK as u64) as usize, (last / CHUNK as u64) as usize);
+    chunks.get(a..=b).is_some_and(|c| c.iter().all(|c| c.load(Acquire) == 0))
 }
 
 /// Marks the slot at `handle` (a record our own calls wrote), if it is in the
@@ -218,6 +248,8 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
         if chunk.load(Relaxed) == 0 {
             continue;
         }
+        // `LEONIDA_TABLES_UNCHANGED`: the counters over the chunk move before it is cleared ([`quiet`]).
+        crate::tablewrites::title_marked(a.start, (c * CHUNK) as u32, CHUNK.min(a.count - c * CHUNK) as u32);
         // Cleared before its slots are read: a mark set meanwhile sets it again.
         chunk.swap(0, AcqRel);
         let first = c * CHUNK;
@@ -500,10 +532,13 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
     let len = MARKS.len.load(Acquire);
-    if len != 0 && n >= 4 {
-        let start = MARKS.start.load(Relaxed);
-        let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
-        if lo < hi {
+    let start = MARKS.start.load(Relaxed);
+    if let Some((lo, hi)) = in_marked(to as u64, n, start, len) {
+        // `LEONIDA_TABLES_UNCHANGED`: every byte of the copy moves the counters over it, whatever its size, a record
+        // partly covered (its words at 8, a second half, a single byte) as well; the marks below are for views whose
+        // first word it holds.
+        crate::tablewrites::title_bytes(lo, hi - lo);
+        if n >= 4 {
             COPIES[0].fetch_add(1, Relaxed);
             // Each slot whose first word now lies in the copy and is a view's.
             let mut slot = (lo - start).div_ceil(32);
@@ -528,6 +563,16 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     out
 }
 
+/// The bytes `[lo, hi)` of a copy of `n` bytes to `to` that lie in the marked heap (`len` bytes at `start`; 0: none),
+/// if any do: of any size, one byte included.
+fn in_marked(to: u64, n: usize, start: u64, len: u64) -> Option<(u64, u64)> {
+    if len == 0 || n == 0 {
+        return None;
+    }
+    let (lo, hi) = (to.max(start), to.saturating_add(n as u64).min(start + len));
+    (lo < hi).then_some((lo, hi))
+}
+
 /// Our own calls' marks since the last line.
 static MARKED_BY_US: AtomicU64 = AtomicU64::new(0);
 /// Since the last line: slots taken, takings, nanoseconds taking.
@@ -538,6 +583,12 @@ static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static CHECKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Since the start: view records the fallback found that no mark told of.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the fallback has found a view record that no mark told of since the start: a writer of the heap the
+/// patched stores miss (`LEONIDA_TABLES_UNCHANGED` then judges no table: `crate::tables_unchanged::version`).
+pub(crate) fn missed_any() -> bool {
+    MISSED_ALL.load(Relaxed) != 0
+}
 /// Since the start: the missed records by the place that last faulted on their block.
 static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Since the start: slots taken, of them marked by our calls; pages checked.
@@ -595,6 +646,37 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy of one to three bytes into a record of the marked heap is told as a copy into it (its version moves
+    /// for `LEONIDA_TABLES_UNCHANGED`), as a longer one is; one beside the heap is not.
+    #[test]
+    fn a_copy_of_a_few_bytes_into_the_heap_is_told() {
+        let (start, len) = (0x1000_0000u64, 64 * 32);
+        for n in 1..=3 {
+            let to = start + 5 * 32 + 9;
+            assert_eq!(in_marked(to, n, start, len), Some((to, to + n as u64)));
+        }
+        assert_eq!(in_marked(start - 2, 3, start, len), Some((start, start + 1)));
+        assert_eq!(in_marked(start + len - 1, 3, start, len), Some((start + len - 1, start + len)));
+        assert_eq!(in_marked(start - 3, 3, start, len), None);
+        assert_eq!(in_marked(start + len, 1, start, len), None);
+        assert_eq!(in_marked(start, 0, start, len), None);
+        assert_eq!(in_marked(start, 1, start, 0), None);
+    }
+
+    /// A range is quiet while no chunk over its slots is marked, a chunk across its end included.
+    #[test]
+    fn a_range_with_a_mark_over_it_is_not_quiet() {
+        let chunks: Vec<AtomicU8> = (0..4).map(|_| AtomicU8::new(0)).collect();
+        assert!(chunks_quiet(&chunks, 0, 4 * CHUNK as u64 - 1));
+        chunks[2].store(1, Release);
+        assert!(!chunks_quiet(&chunks, 2 * CHUNK as u64 + 5, 2 * CHUNK as u64 + 20));
+        assert!(!chunks_quiet(&chunks, CHUNK as u64 + 100, 2 * CHUNK as u64));
+        assert!(chunks_quiet(&chunks, CHUNK as u64, 2 * CHUNK as u64 - 1));
+        assert!(chunks_quiet(&chunks, 3 * CHUNK as u64, 3 * CHUNK as u64 + 9));
+        // Past the maps: not quiet.
+        assert!(!chunks_quiet(&chunks, 4 * CHUNK as u64, 4 * CHUNK as u64));
+    }
 
     #[test]
     fn marks_layout_is_what_the_stores_read() {

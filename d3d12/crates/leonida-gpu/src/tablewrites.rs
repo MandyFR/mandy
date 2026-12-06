@@ -99,28 +99,38 @@ pub(crate) fn check() -> bool {
     crate::switch::on("LEONIDA_TABLE_WRITE_CHECK") && on()
 }
 
+/// Whether the counters are kept at all: for the stamp as key ([`on`]), or for the versions of
+/// `LEONIDA_TABLES_UNCHANGED` (`crate::tables_unchanged`), which read the same counters. Neither on: every hook
+/// here does nothing, as before.
+#[inline]
+pub(crate) fn feeding() -> bool {
+    on() || crate::tables_unchanged::wanted()
+}
+
 /// Writes seen since the last line: by our copy and view calls, and by the title itself (its own stores and
 /// `memcpy` into its heap, and the records the sync found changed with no call), in slots.
 static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The descriptor bytes `[at, at + len)` were written through a device call.
 pub(crate) fn written(at: u64, len: u64) {
-    if on() {
+    if feeding() {
         COUNTERS.written(at, len);
-        SEEN[0].fetch_add(1, Ordering::Relaxed);
+        if on() {
+            SEEN[0].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
 /// Whether anything listens to the title's own writes: the hooks in `port_descriptors` do nothing when not.
 #[inline]
 pub(crate) fn listening() -> bool {
-    on()
+    feeding()
 }
 
 /// The title wrote `count` slots from `first` of the heap that starts at `start` itself (a `memcpy` of its own into
 /// the heap, or stores `port_descriptors` was told of): their counters move. Does nothing unless the counters are on.
 pub(crate) fn title_slots(start: u64, first: u32, count: u32) {
-    if on() {
+    if feeding() {
         title_slots_into(&COUNTERS, &SEEN[1], start, first, count);
     }
 }
@@ -128,8 +138,33 @@ pub(crate) fn title_slots(start: u64, first: u32, count: u32) {
 /// Same, at the moment of the title's `memcpy`, before the marks are taken: the counters move, the count waits for
 /// the taking (which sees the same slots).
 pub(crate) fn title_moved(start: u64, slot: u32) {
-    if on() {
+    if feeding() {
         COUNTERS.written(start + u64::from(slot) * 32, 32);
+    }
+}
+
+/// The title's `memcpy` or `memmove` put bytes `[at, at + len)` into the marked heap, whatever they are: the
+/// counters over them move, a record only partly covered (the second half of one, or 8 bytes of its words) too.
+/// Only for `LEONIDA_TABLES_UNCHANGED`: the stamp as key keeps what it did.
+pub(crate) fn title_bytes(at: u64, len: u64) {
+    if crate::tables_unchanged::wanted() {
+        COUNTERS.written(at, len);
+    }
+}
+
+/// The marks of `count` slots from `first` of the heap at `start` are about to be cleared
+/// (`port_descriptors::take`): their counters move first, so that a table found with no mark over it also finds
+/// its version moved. Only for `LEONIDA_TABLES_UNCHANGED`.
+pub(crate) fn title_marked(start: u64, first: u32, count: u32) {
+    if crate::tables_unchanged::wanted() {
+        COUNTERS.written(start + u64::from(first) * 32, u64::from(count) * 32);
+    }
+}
+
+/// Something of a heap changed that no write told of (a marked heap came or went): every counter moves.
+pub(crate) fn everything() {
+    if feeding() {
+        COUNTERS.all.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -158,13 +193,15 @@ pub(crate) fn line(frames: f64) {
 /// `sync_heaps` found these records (slot numbers of the heap that starts at `start`, `step` bytes each) changed
 /// in the title's memory with no descriptor call: their counters move.
 pub(crate) fn synced(start: u64, step: u64, changed: &[u32]) {
-    if on() {
+    if feeding() {
         synced_into(&COUNTERS, start, step, changed);
-        SEEN[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
+        if on() {
+            SEEN[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
+        }
     }
 }
 
-fn synced_into(counters: &Counters, start: u64, step: u64, changed: &[u32]) {
+pub(crate) fn synced_into(counters: &Counters, start: u64, step: u64, changed: &[u32]) {
     for &index in changed {
         counters.written(start + u64::from(index) * step, step);
     }
@@ -209,6 +246,18 @@ pub(crate) fn stale_line(frames: f64) {
         looked as f64 / f,
         stale as f64 / f
     );
+}
+
+/// A set of counters of its own, all zero, for the tests of `crate::tables_unchanged`.
+#[cfg(test)]
+pub(crate) fn counters_for_tests() -> Box<Counters> {
+    // SAFETY: all zero is a valid `Counters` (atomics); boxed from zeroed memory, not built on the stack.
+    unsafe {
+        let layout = std::alloc::Layout::new::<Counters>();
+        let p = std::alloc::alloc_zeroed(layout).cast::<Counters>();
+        assert!(!p.is_null());
+        Box::from_raw(p)
+    }
 }
 
 #[cfg(test)]

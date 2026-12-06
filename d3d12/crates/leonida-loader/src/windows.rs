@@ -168,6 +168,27 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if unsafe { crate::alias_pool::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("alias pool enlarged ({})", crate::alias_pool::ALIAS_POOL_ENV);
     }
+    // Leonida: faults of the title's own code (`title_fixes.rs`): the audio mix's lock given back when it has no
+    // output stream (on unless `LEONIDA_AUDIO_MIX_UNLOCK=0`), the rain height range read with its view
+    // (`LEONIDA_RAIN_RANGE=1`); placed only for the 1.0.2.1 hash and the bytes they replace.
+    if !loaded.info.is_dll() {
+        // SAFETY: just mapped, and no title code has run.
+        let fixed = unsafe { crate::title_fixes::place(loaded.base(), &prepared.original_hash) };
+        if fixed > 0 {
+            tracing::info!(
+                fixed,
+                "title fixes ({}, {})",
+                crate::title_fixes::AUDIO_MIX_UNLOCK_ENV,
+                crate::title_fixes::RAIN_RANGE_ENV
+            );
+        }
+    }
+    // Leonida: the view finish job spared listed objects the frame's instance map lacks
+    // (`LEONIDA_VIEW_FINISH_GUARD=1`): a detour placed only for the 1.0.2.1 hash and the job's first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::view_finish_guard::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("view finish guard ({})", crate::view_finish_guard::VIEW_FINISH_GUARD_ENV);
+    }
     // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`): a
     // detour of `desc_view_pool_free`, placed only for the 1.0.2.1 hash and the function's first bytes.
     // SAFETY: just mapped, and no title code has run.

@@ -29,6 +29,7 @@ import tempfile
 import time
 import zlib
 from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -499,6 +500,8 @@ DPP_MODS = ("quad_perm", "row_", "wave_", "dpp8", "bank_mask", "bound_ctrl", "fi
 MIN_ACTIVE_RUN = 2
 
 
+# Analysis and emission repeatedly normalize the same finite set of opcode spellings.
+@lru_cache(maxsize=2048)
 def base_op(op):
     for suf in ("_e32", "_e64", "_sdwa", "_dpp"):
         if op.endswith(suf):

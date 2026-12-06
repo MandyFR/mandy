@@ -3,6 +3,7 @@
     python -I tools/game_gate.py state <run dir>     # JSON on stdout: what the supervisor stops on
     python -I tools/game_gate.py summary <run dir>   # writes <run dir>/summary.json; exit 0 PASS, 1 FAIL, 2 ERROR
     python -I tools/game_gate.py summary <run dir> --archive  # also writes a verified run.zip beside the summary
+    python -I tools/game_gate.py retry <run dir> [within s] [attempt]   # JSON: whether the gate may start it again
 
 Standard library only. It reads run.json and events.jsonl (written by the gate script), launcher.txt (the play
 script's output: the precompile lines), leonida.log (the runtime's log) and data/*/crashes.log. The local summary
@@ -26,6 +27,9 @@ import zlib
 SCHEMA = "leonida-gate-summary/1"
 # The runtime's first 3D frames draw hundreds of times a frame; its menus and loading screens a few dozen
 # (capture.rs uses the same threshold). Two frame lines in a row, so a single busy menu frame does not count.
+# This is where the menu ends and the title's opening scene begins, not where the player gets control: the opening
+# cinematic draws thousands of times a frame too. `Run.world` uses it for the world only in a run without the gate
+# driver (an older run) or as the menu time of one with it.
 WORLD_DRAWS = 500
 WORLD_LINES = 2
 # Warm: this long in the world with no pipeline being made and no wait for one that ran out. (Draws dropped for
@@ -41,6 +45,10 @@ ALIVE_S = 30.0
 # The memory stop: the PC under its commit floor this long (5 s memory lines).
 COMMIT_LOW_S = 20.0
 DEVICE_LOST = 0x887A0005
+# The startup retry: a run that never started and never drew anything, gone within this long, may be started once
+# more (a transient device loss, or a launcher that never got a game process). Two attempts in all, never more.
+RETRY_WITHIN_S = 30.0
+RETRY_ATTEMPTS = 2
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+([\w:]+): (.*)$")
@@ -84,6 +92,7 @@ SOURCES = {
     "host GPU failure: ": "d3d12/crates/leonida-gpu/src/host.rs",
     "host command list did not close": "d3d12/crates/leonida-gpu/src/host.rs",
     "Leonida: panic on thread": "d3d12/crates/leonida-loader/src/crash.rs",
+    "unix time {now}, process {}": "d3d12/crates/leonida-loader/src/crash.rs",
     "Leonida: {what} {:#010x} at {}{detail}": "d3d12/crates/leonida-loader/src/crash.rs",
     "unhandled exception": "d3d12/crates/leonida-loader/src/crash.rs",
     "shaders in the cache, {} do not translate, {:.0} s": "d3d12/apps/leonida/src/translate.rs",
@@ -154,6 +163,8 @@ class Run:
         self.suspend = None
         self.ended_at = None
         self.relaunched = False
+        self.gate_driver = False  # the gate driver mod loaded (its GATE loaded line)
+        self.gate_control = None  # t of its GATE CONTROL: the first time it proved the player moves
         self.crashes = []       # dicts: kind, at_s, ...
         self.last_at = None
         self.read_log(read_lines(os.path.join(folder, "leonida.log")))
@@ -185,6 +196,8 @@ class Run:
                 self.waits.append((t,) + tuple(int(x) for x in WAITS.match(text).groups()))
             elif text.startswith("a pipeline not made within its wait"):
                 self.missed.append(t)
+            elif target == "lua" and text.startswith("GATE "):
+                self.read_gate_line(text, t)
             elif target == "settings":
                 self.settings = parse_settings(text)
             elif text.endswith("; ending the title"):
@@ -193,6 +206,14 @@ class Run:
             elif text.startswith("relaunched"):
                 self.relaunched = True
             self.read_crash_line(text, t)
+
+    def read_gate_line(self, text, t):
+        """The gate driver's own lines (docs/lua-modding.md, "The gate's driver mod"). Any GATE line says the driver
+        was in use; GATE CONTROL is the first movement it proved. GATE MENU, PRESS, PROBE, MARK and SHOT are for a
+        person reading the log."""
+        self.gate_driver = True
+        if text.startswith("GATE CONTROL") and self.gate_control is None:
+            self.gate_control = t
 
     def read_crash_line(self, text, t):
         if "host GPU failure" in text:
@@ -232,13 +253,28 @@ class Run:
     def event(self, name):
         return next((e for e in self.events if e.get("event") == name), None)
 
-    def world_at(self):
+    def menu_at(self):
+        """When the title's menu ended: the first of two frame lines in a row with WORLD_DRAWS draws or more. That
+        is the opening scene's start in the runs seen so far, not gameplay: the scene draws thousands a frame too.
+        None when the log never leaves the menu's few draws."""
         run = 0
         for i, (t, _fps, draws, _dropped, _making) in enumerate(self.frames):
             run = run + 1 if draws >= WORLD_DRAWS else 0
             if run == WORLD_LINES:
                 return self.frames[i - WORLD_LINES + 1][0]
         return None
+
+    def world(self):
+        """(time, source) of the world, or (None, source): the gate driver's GATE CONTROL when it logged one, else
+        the draw threshold. The draw threshold is only the world in a run without the driver (an older run, where
+        it is all there is): a run with the driver but no GATE CONTROL is still in the menu or its opening scene,
+        and `source` is `draws` only to say which fallback saw it."""
+        if self.gate_control is not None:
+            return self.gate_control, "gate_control"
+        menu = self.menu_at()
+        if menu is None:
+            return None, None
+        return (None, "draws") if self.gate_driver else (menu, "draws")
 
     def warm_at(self, world):
         """The first time in the world from which WARM_QUIET_S passed with nothing being made or waited for in vain."""
@@ -340,10 +376,12 @@ def memory_alarm(run):
 
 
 def state(run):
-    world = run.world_at()
+    world, source = run.world()
     last = run.last_at
     return {
         "world_at_s": world,
+        "world_source": source,
+        "menu_at_s": run.menu_at(),
         "world_s": (last - world) if world is not None and last is not None else 0.0,
         "warm_at_s": run.warm_at(world),
         "last_line_s": last,
@@ -354,17 +392,43 @@ def state(run):
     }
 
 
-def fps_block(run, world, end):
-    """Frame statistics over the world from AFTER_WORLD_S on, to `end`."""
-    out = {"source": None, "basis": f"world+{AFTER_WORLD_S:.0f}s", "frames": 0, "median": None, "p5": None,
-           "frame_p95_ms": None, "end_median": None, "under_2_at_s": None, "longest_present_gap_s": None,
-           "longest_gap_at_s": None, "draws_median": None}
-    if world is None or end is None:
+def retry_reason(run, summary, within=RETRY_WITHIN_S, attempt=1, attempts=RETRY_ATTEMPTS):
+    """Why this run may be started again, or None.
+
+    Only a run that never reached the world and never drew a frame line may retry: `not_started` or a device loss
+    among its first `within` seconds. Anything that reached the world or drew is a real failure: retrying it would
+    hide it. The second attempt never retries, so there are at most `attempts` launches.
+    """
+    if attempt >= attempts:
+        return None
+    if summary["times"]["world_at_s"] is not None or run.frames:
+        return None
+    reasons = summary["verdict"]["reasons"]
+    if "not_started" not in reasons and "device_lost" not in reasons:
+        return None
+    at = summary["times"]["exit_at_s"]
+    if at is None:
+        at = run.last_at
+    if at is None or at > within:
+        return None
+    return "device_lost" if "device_lost" in reasons else "not_started"
+
+
+def fps_block(run, world, menu, end):
+    """Frame statistics over the world from AFTER_WORLD_S on, to `end`. `world` is None unless the gate driver
+    proved control; then `menu` (the menu's end) is the anchor and the basis says so: a menu's or an opening
+    scene's frame rate is not the world's."""
+    real = world is not None
+    anchor = world if real else menu
+    out = {"source": None, "basis": f"{'world' if real else 'menu'}+{AFTER_WORLD_S:.0f}s", "frames": 0,
+           "median": None, "p5": None, "frame_p95_ms": None, "end_median": None, "under_2_at_s": None,
+           "longest_present_gap_s": None, "longest_gap_at_s": None, "draws_median": None}
+    if anchor is None or end is None:
         return out
-    begin = world + AFTER_WORLD_S
+    begin = anchor + AFTER_WORLD_S
     draws = [d for t, _f, d, _x, _m in run.frames if begin <= t < end]
     out["draws_median"] = statistics.median(draws) if draws else None
-    shown = [t for t in run.presents if world <= t <= end]
+    shown = [t for t in run.presents if anchor <= t <= end]
     if len(shown) >= 2:
         out["source"] = "presents"
         gaps = [(b - a, a) for a, b in zip(shown, shown[1:])]
@@ -490,7 +554,8 @@ def memory_block(run, world=None, end=None):
 
 
 def summary(run):
-    world = run.world_at()
+    world, world_source = run.world()
+    menu = run.menu_at()
     stop = run.stop_at()
     end = stop if stop is not None else run.last_at
     game_exit = run.event("game_exited")
@@ -499,7 +564,9 @@ def summary(run):
     min_world = float(run.meta.get("world_seconds", 300))
     reason = (run.event("stop_requested") or {}).get("reason")
     world_s = (end - world) if world is not None and end is not None else 0.0
-    fps = fps_block(run, world, end)
+    # A real world window: the driver's control, or the draw threshold of an older run without the driver.
+    real_world = world_source == "gate_control" or (world_source == "draws" and not run.gate_driver)
+    fps = fps_block(run, world if world_source == "gate_control" else None, menu, end)
     code = exited.get("exit_code") if exited else None
     if code is not None and code & 0xFFFFFFFF == DEVICE_LOST:
         run.crashes.append({"kind": "device_lost", "at_s": exited["t_s"]})
@@ -525,7 +592,7 @@ def summary(run):
         fails.append("fault_before_stop")
     if exited_before_stop and not run.crashes:
         fails.append("exited_before_stop")
-    if fps["longest_present_gap_s"] is not None and fps["longest_present_gap_s"] > GAP_FAIL_S:
+    if real_world and fps["longest_present_gap_s"] is not None and fps["longest_present_gap_s"] > GAP_FAIL_S:
         fails.append("present_gap")
     if reason == "memory":
         # Stopped before memory ran out: the run was on its way to a crash, not short by choice.
@@ -558,13 +625,16 @@ def summary(run):
 
     return {
         "schema": SCHEMA,
-        "run": {key: run.meta.get(key) for key in ("name", "started_utc", "commit", "dirty", "untracked", "exe_sha16",
-                                                    "built_with", "gpu", "driver", "play_args", "world_seconds",
-                                                    "max_minutes")},
+        "run": {key: run.meta.get(key) for key in (
+            "name", "started_utc", "commit", "dirty", "untracked", "exe_sha16", "built_with", "gpu", "driver",
+            "play_args", "world_seconds", "max_minutes", "attempt", "display_awake", "video_idle_ac", "video_idle_dc",
+            "standby_idle_ac", "standby_idle_dc", "idle_s", "keep_awake")},
         "settings": run.settings or {},
         "precompile": run.precompile,
         "times": {
+            "menu_s": round(menu, 3) if menu is not None else None,
             "world_at_s": round(world, 3) if world is not None else None,
+            "world_source": world_source,
             "warm_at_s": round(run.warm_at(world), 3) if run.warm_at(world) is not None else None,
             "stop_at_s": round(stop, 3) if stop is not None else None,
             "world_s": round(world_s, 3),
@@ -661,7 +731,8 @@ def write_run_archive(run, folder):
 
 def main(argv):
     archive = len(argv) == 4 and argv[1] == "summary" and argv[3] == "--archive"
-    if not archive and (len(argv) != 3 or argv[1] not in ("state", "summary")):
+    if not archive and (len(argv) < 3 or argv[1] not in ("state", "summary", "retry")
+                        or (argv[1] != "retry" and len(argv) != 3)):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     run = Run(argv[2])
@@ -669,13 +740,22 @@ def main(argv):
         print(json.dumps(state(run)))
         return 0
     out = summary(run)
+    if argv[1] == "retry":
+        within = float(argv[3]) if len(argv) > 3 else RETRY_WITHIN_S
+        attempt = int(argv[4]) if len(argv) > 4 else 1
+        why = retry_reason(run, out, within, attempt)
+        print(json.dumps({"retry": why is not None, "why": why, "attempt": attempt, "within_s": within}))
+        return 0
     # `series` names the file only when it was written.
     out["memory"]["series"] = write_series(run, argv[2])
     with open(os.path.join(argv[2], "summary.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(out, f, indent=2)
         f.write("\n")
     v = out["verdict"]
-    print(f"{v['result']}: {out['times']['world_s']:.0f} s in the world"
+    # An older run without the driver has only the draw threshold; it is still the only world time there is.
+    in_world = out["times"]["world_source"] == "gate_control" or (out["times"]["world_source"] == "draws"
+                                                                  and not run.gate_driver)
+    print(f"{v['result']}: {out['times']['world_s']:.0f} s {'in the world' if in_world else 'in the menu'}"
           + (f"; {', '.join(v['reasons'])}" if v["reasons"] else "")
           + (f" (warnings: {', '.join(v['warnings'])})" if v["warnings"] else ""))
     if archive:

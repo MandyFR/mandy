@@ -254,9 +254,13 @@ def phase_effects(phases, keep_jumps=False):
                 jumps += 1
                 continue
             row = {"median": statistics.fmean(p["median"] for p in on) - statistics.fmean(p["median"] for p in off)}
+            # Only counters this pair logged get a row: a counter seen in an
+            # earlier pair must not gain a fabricated 0.0 difference here.
+            pair_names = set()
             for p in off + on:
-                names.update(p["counters"])
-            for name in names:
+                pair_names.update(p["counters"])
+            names.update(pair_names)
+            for name in pair_names:
                 row[name] = (statistics.fmean(p["counters"].get(name, 0.0) for p in on)
                              - statistics.fmean(p["counters"].get(name, 0.0) for p in off))
             diffs.append(row)
@@ -326,7 +330,9 @@ def check_run(path, exe=None, more=""):
         got = shown.get(name)
         if got is None:
             return f"{name} is not in the settings line", run_exe
-        if not got.startswith("<hidden") and got != value:
+        # A hidden answer can only stand for a value the settings line cannot
+        # show as itself. A plain value must be there verbatim.
+        if (shows_as_it_is(value) or not got.startswith("<hidden")) and got != value:
             return f"{name} shows another value", run_exe
     return None, run_exe
 

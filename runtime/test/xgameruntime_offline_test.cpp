@@ -63,6 +63,18 @@ void check(bool condition, const char* what) {
     if (!condition) ++g_failures;
 }
 
+// A window station without WSF_VISIBLE is a service station: there is no desktop behind it, so there is no display to
+// keep awake and a display power request has nothing to hold. That is the condition the display checks below need, and
+// it is read from the station rather than inferred from the HRESULT one call happened to answer with.
+bool station_has_a_display() {
+    const HWINSTA station = GetProcessWindowStation();
+    if (!station) return false;
+    USEROBJECTFLAGS flags{};
+    DWORD needed = 0;
+    if (!GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), &needed)) return false;
+    return (flags.dwFlags & WSF_VISIBLE) != 0;
+}
+
 constexpr GUID kEventClass = {0xbbfbdcc7, 0xbfe7, 0x409b, {0xa5, 0xca, 0xed, 0xf0, 0x54, 0x96, 0x0b, 0x4d}};
 constexpr GUID kUiClass = {0xdfcd4649, 0x4ff8, 0x4043, {0xba, 0x07, 0x35, 0xd6, 0x07, 0xdf, 0x98, 0xb0}};
 constexpr GUID kUiImpl = {0x6eeaa73e, 0x9669, 0x43ad, {0xa2, 0xc7, 0xd0, 0xda, 0x4e, 0x1f, 0x50, 0xa1}};
@@ -427,13 +439,27 @@ int main() {
           "XLaunchUri is not available offline");
     check(at<AcquireDeferral>(launcher, 4)(launcher, nullptr) == E_POINTER,
           "XDisplayAcquireTimeoutDeferral rejects null out pointer");
-    check(at<AcquireDeferral>(launcher, 4)(launcher, &deferral) == S_OK && deferral != nullptr,
-          "XDisplayAcquireTimeoutDeferral acquires a display power request handle");
-    void* second = nullptr;
-    check(at<AcquireDeferral>(launcher, 4)(launcher, &second) == S_OK && second && second != deferral,
-          "concurrent display deferrals have distinct handles");
-    at<CloseDeferral>(launcher, 5)(launcher, second);
-    at<CloseDeferral>(launcher, 5)(launcher, deferral);
+    const HRESULT acquired = at<AcquireDeferral>(launcher, 4)(launcher, &deferral);
+    // Two answers mean there is nothing to test here, and either one leaves the two checks that need a request out (the
+    // file then skips with 77 at the end). The station says it first: a service station has no desktop, so no display to
+    // keep awake. The HRESULT covers a station that does have one but where the request itself is refused, which is
+    // what PowerSetRequest(PowerRequestDisplayRequired) answered on the first machine this was seen on
+    // (ERROR_NOT_SUPPORTED, a station Service-0x0-...). The close call below needs no request, so it is made either way.
+    const bool no_display = !station_has_a_display();
+    const bool refused = acquired == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    const bool no_display_requests = no_display || refused;
+    if (no_display_requests) {
+        check(true, no_display ? "this session's window station has no display: the two deferral checks are left out"
+                               : "display power requests are not supported here: the two deferral checks are left out");
+    } else {
+        check(acquired == S_OK && deferral != nullptr,
+              "XDisplayAcquireTimeoutDeferral acquires a display power request handle");
+        void* second = nullptr;
+        check(at<AcquireDeferral>(launcher, 4)(launcher, &second) == S_OK && second && second != deferral,
+              "concurrent display deferrals have distinct handles");
+        at<CloseDeferral>(launcher, 5)(launcher, second);
+        at<CloseDeferral>(launcher, 5)(launcher, deferral);
+    }
     at<CloseDeferral>(launcher, 5)(launcher, nullptr);
     check(true, "XDisplayCloseTimeoutDeferralHandle closes handle and ignores null");
     GUID other = kLauncherClass;
@@ -443,5 +469,10 @@ int main() {
           "XLauncherImpl refuses an interface id it doesn't implement");
 
     std::printf("xgameruntime_offline_test: %d checks, %d failures\n", g_checks, g_failures);
+    if (no_display_requests && g_failures == 0) {
+        std::printf("xgameruntime_offline_test: skipped: %s\n",
+                    no_display ? "this session's window station has no display" : "this session cannot hold a display power request");
+        return 77;
+    }
     return g_failures == 0 ? 0 : 1;
 }

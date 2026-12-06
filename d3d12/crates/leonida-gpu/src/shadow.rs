@@ -318,6 +318,8 @@ impl CopiedState {
 }
 
 pub(crate) mod elide;
+pub(crate) mod noncoherent;
+pub use noncoherent::title_memory_noncoherent;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -3464,11 +3466,13 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
         all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
         any.store(!all.is_empty(), Ordering::Relaxed);
     }
+    noncoherent::freed(at as usize, len);
 }
 
-/// Whether any write-combined or GPU read-only regions are currently registered.
+/// Whether any write-combined, GPU read-only or non-coherent regions are currently registered (a
+/// release of length 0 then has its extent looked up, so that what lies past its start is forgotten too).
 pub(crate) fn has_memory_classes() -> bool {
-    ANY_WRITE_COMBINED.load(Ordering::Relaxed) || ANY_GPU_READ_ONLY.load(Ordering::Relaxed)
+    ANY_WRITE_COMBINED.load(Ordering::Relaxed) || ANY_GPU_READ_ONLY.load(Ordering::Relaxed) || noncoherent::any()
 }
 
 // Leonida: title memory the console has the GPU read only.
@@ -3720,6 +3724,8 @@ struct GpuWritePolicy {
     ro_on: bool,
     wc_subrange_on: bool,
     wc_min: u64,
+    /// What is done with the parts in non-coherent memory (`LEONIDA_NONCOHERENT_NO_BACK`).
+    nc: noncoherent::Mode,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -3727,6 +3733,10 @@ struct GpuWriteStats {
     ro_declared: u64,
     ro_left: u64,
     wc_left: u64,
+    /// Bytes in non-coherent memory left on the card (`Mode::Skip`).
+    nc_left: u64,
+    /// Bytes in non-coherent memory seen and kept (`Mode::Check`).
+    nc_seen: u64,
 }
 
 fn subtract_sorted_parts_into(start: u64, end: u64, excluded: &[(u64, u64)], out: &mut SmallRanges) {
@@ -3794,6 +3804,30 @@ fn for_each_gpu_write_range(
         }
         drop(all);
         segments = after_wc;
+    }
+    // Leonida: then the parts in non-coherent memory, which the title's CPU reads only after dropping its
+    // own cache lines of them (`LEONIDA_NONCOHERENT_NO_BACK`); the control counts them and keeps them.
+    if policy.has_card && policy.nc != noncoherent::Mode::Off && !segments.is_empty() && noncoherent::any() {
+        let mut after_nc = SmallRanges::new();
+        for &(seg_start, seg_end) in segments.as_slice() {
+            let mut nc = noncoherent::parts(seg_start, seg_end);
+            if policy.nc == noncoherent::Mode::Skip {
+                // Only whole 64 KiB pieces of title memory are left out: a piece the card still compares
+                // holds no byte left on the card, so its stored hash never takes in a change that was not
+                // landed, and a declaration after the switch goes off finds every such change
+                // (`noncoherent::resync`).
+                nc = noncoherent::whole_pieces(&nc, PIECE as u64);
+            }
+            let bytes: u64 = nc.as_slice().iter().map(|&(from, to)| to - from).sum();
+            if nc.is_empty() || policy.nc == noncoherent::Mode::Check {
+                stats.nc_seen += bytes;
+                after_nc.push((seg_start, seg_end));
+            } else {
+                stats.nc_left += bytes;
+                subtract_sorted_parts_into(seg_start, seg_end, nc.as_slice(), &mut after_nc);
+            }
+        }
+        segments = after_nc;
     }
     for &(from, to) in segments.as_slice() {
         emit(from, to);
@@ -4955,6 +4989,7 @@ mod write_combined_tests {
             ro_on,
             wc_subrange_on,
             wc_min: min_1mib,
+            nc: super::noncoherent::Mode::Off,
         };
 
         // With both GPU_RO and WC_SUBRANGE enabled: 27 MiB counted as RO, 47 MiB as WC, 100 MiB kept.
@@ -5053,6 +5088,7 @@ mod write_combined_tests {
                     ro_on: true,
                     wc_subrange_on: true,
                     wc_min: mib,
+                    nc: super::noncoherent::Mode::Off,
                 },
             ),
             GpuWritePlan {
@@ -5477,6 +5513,13 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
         crate::finals::written(address as usize, len as usize);
+        // `LEONIDA_NONCOHERENT_NO_BACK` just turned off (`LEONIDA_AB`): the copies that left bytes on the card
+        // are declared whole with this list, so the pieces the card changed meanwhile differ from their
+        // hashes and are fetched and landed.
+        noncoherent::resync(noncoherent::mode(), |copy, at, n| {
+            copy.written.store(true, Ordering::Relaxed);
+            list.defer_gpu_write(copy, at, n);
+        });
         // (For indirect batches that end by what was written, `LEONIDA_INDIRECT_BATCH=3` and `4`:
         // the list keeps every range its shaders may write, whatever is done about copying it back.)
         if crate::draw::batch_spans() {
@@ -5520,12 +5563,16 @@ impl Shadow {
         // Fast zero-allocation path when neither GPU read-only nor write-combined sub-range
         // filtering can apply to this copy.
         let wc_subrange = wc_subrange_on && wc_kind == WcKind::Partial;
-        if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) && !wc_subrange {
+        // (Off unless `LEONIDA_NONCOHERENT_NO_BACK` or its control is asked for: then as before.)
+        let nc = if has_card && noncoherent::any() { noncoherent::mode() } else { noncoherent::Mode::Off };
+        if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) && !wc_subrange && nc == noncoherent::Mode::Off {
             list.defer_gpu_write(self, address as usize, len as usize);
             return;
         }
         // Leonida: subtract GPU read-only parts first, then qualifying write-combined sub-ranges
-        // inside mixed copies (`LEONIDA_WC_SUBRANGE_NO_BACK`).
+        // inside mixed copies (`LEONIDA_WC_SUBRANGE_NO_BACK`), then non-coherent parts
+        // (`LEONIDA_NONCOHERENT_NO_BACK`).
+        let mut kept = 0u32;
         let stats = for_each_gpu_write_range(
             address,
             len,
@@ -5535,9 +5582,20 @@ impl Shadow {
                 ro_on: gpu_ro_no_back(),
                 wc_subrange_on: wc_subrange,
                 wc_min,
+                nc,
             },
-            |from, to| list.defer_gpu_write(self, from as usize, (to - from) as usize),
+            |from, to| {
+                kept += 1;
+                list.defer_gpu_write(self, from as usize, (to - from) as usize)
+            },
         );
+        if nc != noncoherent::Mode::Off {
+            if stats.nc_left != 0 {
+                noncoherent::skipped(self);
+            }
+            noncoherent::left(stats.nc_left, stats.nc_left != 0 && kept == 0);
+            noncoherent::seen(stats.nc_seen);
+        }
         if stats.ro_declared != 0 {
             GPU_RO_DECLARED[0].fetch_add(stats.ro_declared, Ordering::Relaxed);
         }
@@ -7241,8 +7299,10 @@ impl Shadow {
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
+            noncoherent::landing(self.start as usize + lo, hi - lo);
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+            noncoherent::landed(self.start as usize + lo, hi - lo, merged);
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);

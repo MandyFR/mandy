@@ -73,6 +73,14 @@ const GRAPHICS: u64 = 3;
 const GPU_ACCESS: u32 = 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
 const GPU_WRITES: u32 = 0x2000 | 0x1_0000;
 
+/// Tells `leonida-gpu` of title memory asked for with the GPU reading and writing it, not coherent
+/// with the CPU's cache (the memory class `noncoherent_rw`; `LEONIDA_NONCOHERENT_NO_BACK`).
+fn note_noncoherent(flags: u64, protect: u32, at: usize, size: usize) {
+    if super::memclass::classify(flags, protect) == super::memclass::Class::NonCoherentRw {
+        leonida_gpu::title_memory_noncoherent(at, size);
+    }
+}
+
 /// Whether the console's protection `protect` has the GPU reach the memory without writing it.
 fn gpu_read_only(protect: u32) -> bool {
     protect & GPU_ACCESS != 0 && protect & GPU_WRITES == 0
@@ -256,6 +264,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXmem);
     // The title's graphics heap as private memory ([`private_heap`]; only with `LEONIDA_HEAP_TWIN=1` and
     // the known build's heap).
     if base.is_null()
@@ -276,6 +285,7 @@ pub extern "system" fn XMemVirtualAlloc(
         if gpu_read_only(protect) {
             leonida_gpu::title_memory_gpu_read_only(base as usize, size);
         }
+        note_noncoherent(flags, protect, base as usize, size);
         return base;
     }
     let (lowest, highest) = address_range(flags);
@@ -313,6 +323,9 @@ pub extern "system" fn XMemVirtualAlloc(
             }
             if !base.is_null() && gpu_read_only(asked) {
                 leonida_gpu::title_memory_gpu_read_only(base as usize, size);
+            }
+            if !base.is_null() {
+                note_noncoherent(flags, asked, base as usize, size);
             }
             return base;
         }
@@ -419,6 +432,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // (`LEONIDA_GPU_READ_ONLY_NO_BACK`).
     if !at.is_null() && gpu_read_only(asked) {
         leonida_gpu::title_memory_gpu_read_only(at as usize, size);
+    }
+    // Leonida: memory the GPU reads and writes without coherence with the CPU's cache
+    // (`LEONIDA_NONCOHERENT_NO_BACK`).
+    if !at.is_null() {
+        note_noncoherent(flags, asked, at as usize, size);
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -768,6 +786,7 @@ pub extern "system" fn XMemVirtualQuery(
     address: *const c_void,
     out: *mut BasicInformation,
 ) -> BOOL {
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXmem);
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
@@ -861,6 +880,7 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXmem);
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -899,6 +919,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
+    let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::HleXmem);
     if address.is_null() {
         return;
     }

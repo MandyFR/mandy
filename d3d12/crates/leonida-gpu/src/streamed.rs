@@ -48,6 +48,9 @@ impl Windows {
     }
 }
 
+/// A chunk under this many bytes is one of the tiny slab's (`leonida-loader`'s `streamed::TINY`).
+pub(crate) const TINY: usize = 0x801;
+
 /// The windows last told ([`placed`], [`released`]): our own writes into window A are found in the registry
 /// through them.
 static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
@@ -91,6 +94,13 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 /// bytes): each is final from now on, with a new generation, in place of any final range it overlaps. Called from
 /// the hook of `xmem_pager_writeback_ranges_if_unaliased_q`, on the thread whose place constructors ran, before the
 /// title's own function runs.
+///
+/// Only the whole pages of a chunk (`crate::watch::PAGE`, the write watch's) are made final; its edges, and a
+/// chunk with no whole page, are left to the write watch and the guards as before. A run with the check
+/// (`LEONIDA_STREAMED_FINALS_CHECK`, RTX 3090, beta 9496ac556c) found 278 ranges changed while final, 64 B to
+/// 192 KiB, median 5.9 KiB, 11 of them multiples of 4 KiB: chunks of the tiny slab and sub-allocations that share
+/// their page with bytes handed out again without a release the hooks hear. Big chunks, where the saving is, keep
+/// nearly all their bytes final.
 pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     for &(title, size) in chunks {
@@ -101,8 +111,25 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         let Some(end) = start.checked_add(size) else {
             continue;
         };
-        crate::finals::make(start, end, title);
+        // The placement replaces what was final under any of its bytes, edges and sub-page chunks included: the
+        // tiny slab hands a range to another resource with no release the hooks hear.
+        crate::finals::replaced(start, end);
+        let (from, to) = whole_pages(start, end);
+        if from >= to {
+            crate::finals::left_to_guards(size, true);
+            continue;
+        }
+        if size != to - from {
+            crate::finals::left_to_guards(size - (to - from), false);
+        }
+        crate::finals::make_chunk(from, to, (size, start % crate::watch::PAGE));
     }
+}
+
+/// The whole pages (`crate::watch::PAGE`) of `[start, end)`: empty (`from >= to`) if there is none.
+fn whole_pages(start: usize, end: usize) -> (usize, usize) {
+    let page = crate::watch::PAGE;
+    (start.div_ceil(page).saturating_mul(page), end / page * page)
 }
 
 /// Which of the title's releases a [`released`] is.
@@ -155,16 +182,16 @@ mod tests {
         placed(
             WINDOWS,
             &[
-                (A + 0x10000, 0x8000),
+                (A + 0x100000, 0x80000),
                 (0, 0x100),
-                (A + 0x40000, 0),
-                (A + 0x50000, 0x1000),
+                (A + 0x400000, 0),
+                (A + 0x500000, 0x10000),
             ],
         );
         // Window B holds them; empty and null chunks were left out.
-        assert!(crate::finals::covers(B + 0x10000, B + 0x18000));
-        assert!(crate::finals::covers(B + 0x50000, B + 0x51000));
-        assert!(!crate::finals::covers(A + 0x10000, A + 0x18000));
+        assert!(crate::finals::covers(B + 0x100000, B + 0x180000));
+        assert!(crate::finals::covers(B + 0x500000, B + 0x510000));
+        assert!(!crate::finals::covers(A + 0x100000, A + 0x180000));
         assert_eq!(crate::finals::stats().ranges, 2);
     }
 
@@ -174,10 +201,10 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::finals::clear_for_tests();
-        placed(WINDOWS, &[(A + 0x10000, 0x8000), (A + 0x18000, 0x8000)]);
-        released(WINDOWS, A + 0x10000, 0x8000, Release::Chunk);
-        assert!(!crate::finals::covers(B + 0x10000, B + 0x10001));
-        assert!(crate::finals::covers(B + 0x18000, B + 0x20000));
+        placed(WINDOWS, &[(A + 0x100000, 0x80000), (A + 0x180000, 0x80000)]);
+        released(WINDOWS, A + 0x100000, 0x80000, Release::Chunk);
+        assert!(!crate::finals::covers(B + 0x100000, B + 0x100010));
+        assert!(crate::finals::covers(B + 0x180000, B + 0x200000));
     }
 
     /// The registry's span holds window B only (as in a run: `clear_for_tests` narrows it again). Before the fix
@@ -189,10 +216,10 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::finals::clear_for_tests();
-        placed(WINDOWS, &[(A + 0x10000, 0x8000)]);
-        assert!(!crate::finals::touches(A + 0x12000, A + 0x12010), "window A lies outside the span");
-        crate::finals::written(A + 0x12000, 0x10);
-        assert!(!crate::finals::covers(B + 0x10000, B + 0x10001));
+        placed(WINDOWS, &[(A + 0x100000, 0x80000)]);
+        assert!(!crate::finals::touches(A + 0x120000, A + 0x120100), "window A lies outside the span");
+        crate::finals::written(A + 0x120000, 0x10);
+        assert!(!crate::finals::covers(B + 0x100000, B + 0x100010));
         assert_eq!(crate::finals::stats().ranges, 0);
     }
 
@@ -202,19 +229,19 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::finals::clear_for_tests();
-        placed(WINDOWS, &[(A + 0x10000, 0x8000)]);
+        placed(WINDOWS, &[(A + 0x100000, 0x80000)]);
         let held = crate::finals::Held::default();
-        for (a, b, f) in crate::finals::plan(&held, B + 0x10000, B + 0x18000).unwrap().take {
+        for (a, b, f) in crate::finals::plan(&held, B + 0x100000, B + 0x180000).unwrap().take {
             held.mark(&f, a, b);
         }
-        assert!(crate::finals::all_held(&held, B + 0x10000, B + 0x18000));
+        assert!(crate::finals::all_held(&held, B + 0x100000, B + 0x180000));
         // A file read of ours lands in the chunk at the address the title's map names (window A).
-        crate::finals::written(A + 0x17ff0, 0x10);
+        crate::finals::written(A + 0x17ff00, 0x10);
         assert!(
-            !crate::finals::all_held(&held, B + 0x10000, B + 0x18000),
+            !crate::finals::all_held(&held, B + 0x100000, B + 0x180000),
             "the copy must not pass over bytes we just wrote"
         );
-        assert!(crate::finals::plan(&held, B + 0x10000, B + 0x18000).is_none());
+        assert!(crate::finals::plan(&held, B + 0x100000, B + 0x180000).is_none());
     }
 
     #[test]
@@ -223,7 +250,69 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::finals::clear_for_tests();
-        released(WINDOWS, A + 0x30000, 0x1000, Release::InMap);
+        released(WINDOWS, A + 0x300000, 0x10000, Release::InMap);
+        assert_eq!(crate::finals::stats().ranges, 0);
+    }
+
+    #[test]
+    fn only_the_whole_pages_of_a_chunk_are_final_and_the_rest_is_left_to_the_guards() {
+        let _t = crate::finals::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::finals::clear_for_tests();
+        let page = crate::watch::PAGE;
+        // The sizes the check found changed (1 408, 960, 3 712 bytes, a 5.9 KiB one): no whole page, not final.
+        placed(WINDOWS, &[(A + 0x100, 1408), (A + 2 * page, 960), (A + 3 * page + 0x40, 3712), (A + 4 * page, 6042)]);
+        assert_eq!(crate::finals::stats().ranges, 0);
+        assert!(!crate::finals::touches(B, B + 5 * page));
+        // A chunk from mid-page over two pages and a half: the two whole pages inside it.
+        placed(WINDOWS, &[(A + 8 * page + page / 2, 2 * page + page / 2)]);
+        assert!(crate::finals::covers(B + 9 * page, B + 11 * page));
+        assert!(!crate::finals::covers(B + 9 * page - 1, B + 9 * page), "the edge before it");
+        assert!(!crate::finals::covers(B + 11 * page, B + 11 * page + 1), "past its end");
+        assert_eq!(crate::finals::stats().ranges, 1);
+        // An aligned chunk of whole pages stays whole.
+        placed(WINDOWS, &[(A + 16 * page, 4 * page)]);
+        assert!(crate::finals::covers(B + 16 * page, B + 20 * page));
+        let line = crate::finals::line().unwrap();
+        let edges = 1408 + 960 + 3712 + 6042 + page / 2;
+        assert!(
+            line.contains(&format!("4 chunks and {:.1} MB left to the guards (sub-page)", edges as f64 / 1_048_576.0)),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_tiny_chunk_rewritten_in_place_without_a_release_is_never_passed_over() {
+        let _t = crate::finals::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::finals::clear_for_tests();
+        // The tiny slab hands the bytes of a chunk to another owner with no release the hooks hear: whatever a
+        // copy holds of that page, the refresh asks the write watch about it as before.
+        placed(WINDOWS, &[(A + 0x300, 1024)]);
+        let held = crate::finals::Held::default();
+        assert!(crate::finals::plan(&held, B, B + crate::watch::PAGE).is_none());
+        assert!(!crate::finals::all_held(&held, B + 0x300, B + 0x700));
+    }
+
+    #[test]
+    fn a_sub_page_placement_over_a_final_range_ends_it() {
+        let _t = crate::finals::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::finals::clear_for_tests();
+        let page = crate::watch::PAGE;
+        placed(WINDOWS, &[(A + page, 2 * page)]);
+        assert!(crate::finals::covers(B + page, B + 3 * page));
+        // The tiny slab places 1 KiB inside it, with no release: nothing of the old range stays final.
+        placed(WINDOWS, &[(A + page + 0x300, 1024)]);
+        assert!(!crate::finals::covers(B + page, B + page + 1));
+        assert!(!crate::finals::covers(B + 2 * page, B + 2 * page + 1));
+        assert_eq!(crate::finals::stats().ranges, 0);
+        // A chunk that overlaps an edge only (no whole page of its own over the range) ends it too.
+        placed(WINDOWS, &[(A + 4 * page, page)]);
+        placed(WINDOWS, &[(A + 5 * page - 0x100, 0x200)]);
         assert_eq!(crate::finals::stats().ranges, 0);
     }
 }

@@ -37,6 +37,12 @@ def case_insensitive_volume(path):
         return False
     while not os.path.exists(path):
         parent = os.path.dirname(path)
+        if not parent:
+            # A relative name with no existing parent: ask about the
+            # current directory, not the empty string (pathconf("") fails
+            # and would be taken as "case-insensitive").
+            path = "."
+            break
         if parent == path:
             break
         path = parent

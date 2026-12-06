@@ -64,6 +64,13 @@ pub mod alias_pool;
 // Leonida: LEONIDA_VIEW_SLOT_RETURN, a `view_pool_free` detour (a freed view slot told to the GPU layer).
 #[cfg(windows)]
 pub mod view_slot_return;
+// Leonida: two faults of the title fixed in its code: the audio mix's lock without an output (`LEONIDA_AUDIO_MIX_UNLOCK`,
+// on unless 0) and the rain height range read with its view (`LEONIDA_RAIN_RANGE=1`).
+#[cfg(windows)]
+pub mod title_fixes;
+// Leonida: LEONIDA_VIEW_FINISH_GUARD, the view finish job spared objects the frame's instance map lacks.
+#[cfg(windows)]
+pub mod view_finish_guard;
 // Leonida: the game patches after VI-Patch (60 fps always, the others by `LEONIDA_VIPATCH_*`); docs/vi_patch.md.
 mod vipatch;
 // Leonida: where the title's own cheat system is, and the once-a-frame hook the trainer menu's game actions

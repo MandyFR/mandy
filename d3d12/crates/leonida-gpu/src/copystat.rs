@@ -1134,6 +1134,7 @@ pub(crate) fn recorded_op(
     }
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
+    leonida_core::title_stats::add(leonida_core::title_stats::Cat::ListCall, 1, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));

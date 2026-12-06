@@ -189,13 +189,18 @@ pub(super) fn enable() {
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        use leonida_core::title_stats::{Cat, enter};
+        let mut entry = enter(Cat::Declined);
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         match VIEWS.get() {
-            Some(v) if serve(v, r.ExceptionInformation[0], r.ExceptionInformation[1]) => EXCEPTION_CONTINUE_EXECUTION,
+            Some(v) if serve(v, r.ExceptionInformation[0], r.ExceptionInformation[1]) => {
+                entry.set(Cat::AliasPage);
+                EXCEPTION_CONTINUE_EXECUTION
+            }
             _ => EXCEPTION_CONTINUE_SEARCH,
         }
     }

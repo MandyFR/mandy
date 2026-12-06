@@ -158,6 +158,17 @@ class MacVolumeTests(unittest.TestCase):
             asked = report_paths.os.pathconf.call_args[0][0]
             self.assertTrue(os.path.exists(asked), asked)
 
+    def test_macos_probe_walks_a_relative_missing_path_to_the_current_folder(self):
+        def pathconf(path, name):
+            if not path:
+                raise FileNotFoundError(path)
+            return 1  # a case-sensitive volume
+
+        with mock.patch.multiple(report_paths, sys=mock.Mock(platform="darwin"),
+                                 os=mock.Mock(wraps=os, pathconf=mock.Mock(side_effect=pathconf))):
+            self.assertFalse(report_paths.case_insensitive_volume("definitely_missing_dir/x.json"))
+            self.assertEqual(report_paths.os.pathconf.call_args[0][0], ".")
+
 
 class FoldingVolumeTests(unittest.TestCase):
     """A volume that ignores case without normcase or pathconf saying so is found with one scratch folder."""

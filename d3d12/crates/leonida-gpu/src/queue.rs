@@ -1604,6 +1604,10 @@ extern "system" fn present(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
     crate::timeline::presented();
+    // `LEONIDA_TITLE_THREAD_STATS=1`: what our code did on the title's threads this frame.
+    if let Some(line) = leonida_core::title_stats::frame_line() {
+        tracing::info!("{line}");
+    }
     crate::faultbook::frame();
     crate::ab::presented(|switch, was, will| {
         if switch == "LEONIDA_ASYNC_SUBMIT" && was && !will {

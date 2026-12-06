@@ -337,6 +337,23 @@ class DisasmInputTest(unittest.TestCase):
         self.assertNotIn("stale.s", entries)
         self.assertIn("removed 1 stale .s file(s)", result.stdout)
 
+    def test_a_full_rerun_removes_old_output_for_a_skipped_input(self):
+        for name in ("current", "no_end", "unscannable"):
+            self.write(name + ".fssm", fssm())
+        out = os.path.join(self.dir, "out")
+        first = self.run_tool(self.src, "--out", out, "--jobs", "1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(sorted(os.listdir(out)), ["current.s", "no_end.s", "unscannable.s"])
+
+        self.write("no_end.fssm", b"FSSM")
+        self.write("unscannable.fssm", b"FSSM" + CODE)
+        second = self.run_tool(self.src, "--out", out, "--jobs", "1")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("'no s_endpgm': 1", second.stdout)
+        self.assertIn("'scan failed': 1", second.stdout)
+        self.assertEqual(os.listdir(out), ["current.s"])
+        self.assertIn("removed 2 stale .s file(s)", second.stdout)
+
     def test_a_limited_run_leaves_the_other_listings_alone(self):
         self.write("a_shader.fssm", fssm())
         self.write("b_shader.fssm", fssm())

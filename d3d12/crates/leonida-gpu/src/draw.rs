@@ -1673,6 +1673,8 @@ pub(crate) struct State {
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The R9G9B9E5 views of a table found while its key is made ([`State::tables`]), kept for the next one.
     cast_scratch: Vec<(u32, View)>,
+    /// With `LEONIDA_TABLES_UNCHANGED`: the table each root slot last hashed, at what version, to what.
+    last_seen: crate::tables_unchanged::LastSeen,
     /// With `LEONIDA_TABLE_WRITE_CHECK`: what the records of a table hashed to when its key was made, by key.
     #[cfg(feature = "diagnostics")]
     stamp_records: std::collections::HashMap<(u64, u32, u64), u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -6688,15 +6690,51 @@ impl State {
             let check = counted && crate::tablewrites::check();
             #[cfg(not(feature = "diagnostics"))]
             let check = false;
+            // `LEONIDA_TABLES_UNCHANGED`: the hash of the records as this root slot last made it, if the table is the
+            // same range at the same version (`crate::tables_unchanged`); the records are read and hashed otherwise,
+            // and with its check always, to count a stale one. (Not with the stamp as key, which reads none.)
+            let unchanged = !counted && crate::tables_unchanged::on();
+            let records = unchanged.then(|| {
+                let version = crate::tables_unchanged::version(table, u64::from(n) * 32);
+                let known = version.and_then(|v| self.last_seen.get(compute, slot, table, n, v));
+                let records = match known {
+                    Some(known) if !crate::tables_unchanged::check() => {
+                        crate::tables_unchanged::skipped();
+                        known
+                    }
+                    _ => {
+                        let mut r = RecordHash::default();
+                        for k in 0..n {
+                            // SAFETY: a descriptor slot in title memory.
+                            r.add(unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() });
+                        }
+                        if let Some(known) = known {
+                            crate::tables_unchanged::skipped();
+                            crate::tables_unchanged::checked(known == r.0);
+                        } else {
+                            crate::tables_unchanged::hashed();
+                        }
+                        r.0
+                    }
+                };
+                if let Some(v) = version {
+                    self.last_seen.put(compute, slot, table, n, v, records);
+                }
+                records
+            });
             let key = {
                 let mut h = RecordHash::default();
                 let mut hashed = RecordHash::default();
                 if counted {
                     h.0 = crate::tablewrites::stamp(table, u64::from(n) * 32);
                 }
+                if let Some(records) = records {
+                    h.0 = records;
+                }
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
-                    if !counted {
+                    // (With `LEONIDA_TABLES_UNCHANGED` the records are in `h` already.)
+                    if !counted && records.is_none() {
                         // SAFETY: a descriptor slot in title memory.
                         h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                     } else if check {

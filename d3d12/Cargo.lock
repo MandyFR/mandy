@@ -294,6 +294,7 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -314,6 +315,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "leonida-core",
  "leonida-formats",
  "leonida-lua",
  "leonida-menu",
