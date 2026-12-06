@@ -9,6 +9,7 @@ Nothing here needs a real window; the point is the difference between "Tk starts
 
 import os
 import sys
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,20 +33,28 @@ class ShowsWindowsTests(unittest.TestCase):
             import tkinter
         except ImportError:
             self.skipTest("Tkinter is unavailable")
+        says = shows_windows()
         top = tkinter.Toplevel(root)
         top.geometry("40x30+0+0")
         top.deiconify()
-        root.update_idletasks()
-        root.update()
         try:
-            viewable = bool(top.winfo_viewable())
+            # The two directions are not symmetrical. A session that shows no window must never report a viewable one, so
+            # one update is enough to prove it. A session that says it can show one is allowed to take a moment — a window
+            # manager may map lazily — so the wait is bounded rather than immediate, and the test still cannot hang.
+            viewable = False
+            deadline = time.monotonic() + (2.0 if says else 0.0)
+            while True:
+                root.update_idletasks()
+                root.update()
+                viewable = bool(top.winfo_viewable())
+                if viewable or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
         finally:
             top.destroy()
             root.destroy()
-        # One direction only: a session that shows no window must not report a viewable one. The other way round would
-        # fail on a desktop whose window manager maps lazily, which is not what this guards.
-        if not shows_windows():
-            self.assertFalse(viewable, "reported no window yet a window came out viewable")
+        self.assertEqual(viewable, says,
+                         f"shows_windows() said {says} but a mapped Toplevel came out viewable={viewable}")
 
     def test_the_tk_root_helper_is_withdrawn_when_it_answers(self):
         root = visible_root()
