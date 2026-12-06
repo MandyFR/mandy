@@ -168,7 +168,12 @@ impl Pool {
         let mut state = lock(&self.state);
         state.0.push_back(task);
         if state.0.len() > state.1 {
-            std::thread::spawn(move || self.work());
+            // A refused thread (out of resources) leaves the task queued for a
+            // worker that frees up; a panic here would abort the process.
+            if let Err(e) = std::thread::Builder::new().spawn(move || self.work()) {
+                tracing::error!("xasync: no thread for a pool worker ({e}); the task waits for a busy one");
+                self.ready.notify_one();
+            }
         } else {
             self.ready.notify_one();
         }
@@ -240,7 +245,7 @@ impl Queue {
             delayed.insert(id, task);
         }
         let queue = self.clone();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
             // Gone if the queue was terminated meanwhile, which canceled it.
             let task = lock(&queue.delayed).remove(&id);
@@ -248,6 +253,14 @@ impl Queue {
                 queue.deliver(port, task);
             }
         });
+        if let Err(e) = spawned {
+            // No thread to wait out the delay: deliver now rather than abort.
+            tracing::error!("xasync: no thread for a delayed callback ({e}); delivered without its delay");
+            let task = lock(&self.delayed).remove(&id);
+            if let Some(task) = task {
+                self.deliver(port, task);
+            }
+        }
         S_OK
     }
 
