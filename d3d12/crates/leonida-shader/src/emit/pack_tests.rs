@@ -169,8 +169,6 @@ fn translate(native: &NativeProgram, k: u32) -> Result<HostShader, ShaderError> 
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: lowered.half_views,
-        slot_views: Vec::new(),
-        constant_reads: Vec::new(),
         mesh_out: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {

@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{GUID, Interface, PCSTR};
+use windows::core::{Interface, PCSTR};
 
 use super::HostShader;
 use super::container::SigElement;
@@ -180,14 +180,8 @@ impl Host {
                 cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();
-        views.sort_unstable_by_key(|&(slot, kind)| (is_list(slot), slot, kind));
+        views.sort_unstable();
         views.dedup();
-        let lists = [super::SLOT_TABLES, super::SLOT_SHIFTS].map(|list| {
-            views
-                .iter()
-                .position(|&(slot, kind)| kind == 1 && slot == list)
-                .map_or(0, |at| (stages.len() + at) as u32 + 1)
-        });
         for (slot, kind) in views {
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
@@ -263,11 +257,7 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            let signature: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
-            signature
-                .SetPrivateData(&LISTS_DATA, 8, Some(lists.as_ptr().cast()))
-                .map_err(err)?;
-            Ok(signature)
+            self.device.CreateRootSignature(0, bytes).map_err(err)
         }
     }
 
@@ -638,70 +628,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
-        slot_views: Vec::new(),
-        constant_reads: Vec::new(),
         mesh_out: None,
     }
-}
-
-/// The root SRVs of the host's lists of view slots and shifts
-/// ([`super::SLOT_TABLES`], [`super::SLOT_SHIFTS`]): in a test's root
-/// signature they follow every other root view, so that a test names the
-/// parameter of the others as before.
-fn is_list(slot: u8) -> bool {
-    slot == super::SLOT_TABLES || slot == super::SLOT_SHIFTS
-}
-
-/// What a root signature of [`Host::root_signature_for`] keeps of its lists
-/// (private data): the parameter plus one of `t<SLOT_TABLES>` and of
-/// `t<SLOT_SHIFTS>` (0: none).
-const LISTS_DATA: GUID = GUID::from_u128(0x6c3a_5e0b_91d2_4f77_8a1e_2b94_c0d3_7e55);
-
-/// Entries of the lists a test binds where it names none.
-#[cfg(test)]
-const LIST_WORDS: u32 = 4096;
-
-/// The lists `root` declares that `given` binds none of: a view table's
-/// descriptor `i` is the heap slot `i`, and no raw view begins early.
-#[cfg(test)]
-fn unbound_lists(root: &ID3D12RootSignature, given: &[(u32, Root)]) -> Vec<(u32, Root)> {
-    let mut lists = [0u32; 2];
-    let mut size = 8u32;
-    // SAFETY: the call writes at most `size` bytes into `lists`.
-    let known = unsafe { root.GetPrivateData(&LISTS_DATA, &mut size, Some(lists.as_mut_ptr().cast())) };
-    if known.is_err() || size != 8 {
-        return Vec::new();
-    }
-    let identity: Vec<u32> = (0..LIST_WORDS).collect();
-    [identity, vec![0; LIST_WORDS as usize]]
-        .into_iter()
-        .zip(lists)
-        .filter(|&(_, at)| at != 0 && !given.iter().any(|(param, _)| *param == at - 1))
-        .map(|(data, at)| (at - 1, Root::View { srv: true, data }))
-        .collect()
-}
-
-/// The roots of a compute shader's lists ([`super::SLOT_TABLES`] and
-/// [`super::SLOT_SHIFTS`]) with these words, at their parameters in
-/// [`Host::compute_pipeline`]'s root signature.
-#[cfg(test)]
-pub fn lists_root(cs: &HostShader, tables: Vec<u32>, shifts: Vec<u32>) -> Vec<(u32, Root)> {
-    let mut views: Vec<(u8, u8)> = cs
-        .root_cbvs
-        .iter()
-        .map(|&r| (r, 0))
-        .chain(cs.root_srvs.iter().map(|&r| (r, 1)))
-        .chain(cs.root_uavs.iter().map(|&r| (r, 2)))
-        .collect();
-    views.sort_unstable_by_key(|&(slot, kind)| (is_list(slot), slot, kind));
-    views.dedup();
-    [(super::SLOT_TABLES, tables), (super::SLOT_SHIFTS, shifts)]
-        .into_iter()
-        .filter_map(|(list, data)| {
-            let at = views.iter().position(|&(slot, kind)| kind == 1 && slot == list)?;
-            Some((1 + at as u32, Root::View { srv: true, data }))
-        })
-        .collect()
 }
 
 /// For a compute shader that reads the host's table of strides
@@ -718,7 +646,7 @@ pub fn strides_root(cs: &HostShader, words: Vec<u32>) -> Option<(u32, Root)> {
         .chain(cs.root_srvs.iter().map(|&r| (r, 1)))
         .chain(cs.root_uavs.iter().map(|&r| (r, 2)))
         .collect();
-    views.sort_unstable_by_key(|&(slot, kind)| (is_list(slot), slot, kind));
+    views.sort_unstable();
     views.dedup();
     let at = views
         .iter()
@@ -967,8 +895,7 @@ impl Host {
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
             list.SetGraphicsRootSignature(root);
-            let lists = unbound_lists(root, &d.roots);
-            for (param, arg) in d.roots.iter().chain(&lists) {
+            for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetGraphicsRoot32BitConstants(
                         *param,
@@ -1600,8 +1527,7 @@ impl Host {
             }
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(root);
-            let lists = unbound_lists(root, &d.roots);
-            for (param, arg) in d.roots.iter().chain(&lists) {
+            for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetComputeRoot32BitConstants(
                         *param,

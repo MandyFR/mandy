@@ -1,7 +1,8 @@
-//! Raw views that begin before their view (`shader.rs` `VIEW_BIAS_MASK`, `SLOT_SHIFTS`): picks
-//! from the view heap through raw twins, and a table's views through the lists, where the shifts
-//! of the raw views come from the host's table of shifts. Accesses stay on the view's own dwords
-//! and out-of-bounds offsets stay out.
+//! Raw twins that begin before their view (`shader.rs` `VIEW_BIAS_MASK`): a hand-written compute
+//! program that reads a table's buffer as raw bytes (a vector load, a scalar load) and writes and
+//! adds to another (a store, an atomic), all through the raw twins of their slots, lowered with
+//! twins on, run on the host GPU and WARP with twins that begin 0, 4, 8 and 12 bytes early and the
+//! bias in the slots' words of the table of strides: every access lands on the view's own dwords.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::{HostShader, lower, validator};
@@ -78,12 +79,86 @@ fn lowered() -> lower::Lowered {
     l.unwrap()
 }
 
-/// A table's views are read through the lists of slots and shifts, not through twins.
+/// The program reads each twin's bias from the table of strides that leaves the heap alone
+/// (`SLOT_TABLE_STRIDES`), not the one that has the host sweep it.
 #[test]
-fn a_tables_views_are_read_through_the_lists() {
+fn twins_read_their_bias_from_the_table_of_strides() {
     let l = lowered();
-    assert_eq!(l.root_srvs, [super::SLOT_TABLES, super::SLOT_SHIFTS], "the lists alone");
+    assert_eq!(l.root_srvs, [super::SLOT_TABLE_STRIDES], "the bias's table alone");
     assert!(l.root_cbvs.is_empty() && l.root_uavs.is_empty());
+}
+
+#[test]
+fn accesses_through_twins_begin_where_the_view_does() {
+    let l = lowered();
+    let mut dxil = l.dxil.clone();
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut dxil).unwrap();
+    }
+    let cs = HostShader {
+        ray_queries: Default::default(),
+        stage: super::HwStage::Cs,
+        dxil,
+        user_data: l.user_data.clone(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs.clone(),
+        root_srvs: l.root_srvs.clone(),
+        root_uavs: l.root_uavs.clone(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        mesh_out: None,
+    };
+    let data: Vec<u32> = (0..32u32).map(|i| 0x5100_0000 | (i * 0x0101)).collect();
+    let title: Vec<u32> = vec![0xdead_beef; 32];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap_or_else(|e| panic!("{backend}: {e}"));
+        for (source_bias, target_bias) in [(0u32, 0u32), (4, 8), (8, 12), (12, 4), (4, 4)] {
+            // The twins begin `bias` bytes before the views; the title's slots (which the program
+            // must not read) hold other bytes.
+            let strides = vec![
+                1 | source_bias << super::VIEW_BIAS_SHIFT,
+                1 | target_bias << super::VIEW_BIAS_SHIFT,
+            ];
+            let views = [
+                View::Buffer { data: &title, stride: Stride::Raw },
+                View::RawUav(32),
+                View::Buffer { data: &data, stride: Stride::Raw },
+                View::RawUav(32),
+            ];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(vec![0; 5])), (1, Root::View { srv: true, data: strides })],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{backend}: {e}"));
+            let (s, t) = ((source_bias / 4) as usize, (target_bias / 4) as usize);
+            let mut want = vec![0u32; 32];
+            for lane in 0..4 {
+                want[t + lane] = data[s + lane];
+                want[t + 8 + lane] = 5;
+            }
+            want[t + 4] = data[s + 1];
+            let label = format!("{backend}, twins {source_bias} and {target_bias} bytes early");
+            assert_eq!(out.len(), 2, "{label}: two UAVs");
+            assert_eq!(out[0], vec![0; 32], "{label}: the title's UAV is not written");
+            assert_eq!(out[1], want, "{label}");
+            eprintln!("{label}: right");
+        }
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("no D3D12 device; the dispatch is skipped");
+    }
 }
 
 fn mubuf(op: u32, vdata: u32, vaddr: u32, srsrc: u32, idxen: bool, offen: bool, offset: u32) -> [u32; 2] {
@@ -225,18 +300,15 @@ fn sentinel_and_wrapped_offsets_stay_out_of_bounds_on_biased_twins() {
         root_uavs: l.root_uavs.clone(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
-        slot_views: Vec::new(),
-        constant_reads: Vec::new(),
         mesh_out: None,
     };
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for (backend, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else { continue };
         let (root, pso) = host.compute_pipeline(&cs).unwrap_or_else(|e| panic!("{backend}: {e}"));
-        // (A table's UAV is no raw shader view: the lists' shifts begin the SRVs' only.)
-        for source_bias in [0u32, 4, 8, 12] {
+        for (source_bias, target_bias) in [(0u32, 0u32), (4, 8), (8, 12), (12, 8)] {
             let s = (source_bias / 4) as usize;
-            let t = 0usize;
+            let t = (target_bias / 4) as usize;
             // Fill the pre-view prefix `[0..s]` with non-zero poison floats/ints (`0x7f7f_7f7f`)
             // and the view's own dwords `[s..]` with known payload.
             let mut src_words = vec![0x7f7f_7f7fu32; 32];
@@ -244,6 +316,12 @@ fn sentinel_and_wrapped_offsets_stay_out_of_bounds_on_biased_twins() {
                 *slot = 0x6200_0000 | (offset as u32 * 0x0101);
             }
             let title_dummy = vec![0xdead_beefu32; 32];
+            let strides = vec![
+                8 | source_bias << super::VIEW_BIAS_SHIFT,
+                4 | source_bias << super::VIEW_BIAS_SHIFT,
+                4 | target_bias << super::VIEW_BIAS_SHIFT,
+                0,
+            ];
             let views = [
                 View::Buffer { data: &title_dummy, stride: Stride::Raw },
                 View::Buffer { data: &title_dummy, stride: Stride::Raw },
@@ -254,22 +332,24 @@ fn sentinel_and_wrapped_offsets_stay_out_of_bounds_on_biased_twins() {
                 View::RawUav(32),
                 View::Buffer { data: &title_dummy, stride: Stride::Raw },
             ];
-            let mut roots = vec![(0, Root::Constants(vec![0; 5]))];
-            // The entries name the slots 4, 5 and 6; the SRVs there begin `source_bias` early.
-            roots.extend(super::host::lists_root(
-                &cs,
-                vec![4, 5, 6],
-                vec![0, 0, 0, 0, source_bias, source_bias, 0, 0],
-            ));
             let out = host
-                .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] })
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(vec![0; 5])), (1, Root::View { srv: true, data: strides })],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
                 .unwrap_or_else(|e| panic!("{backend}: {e}"));
             let mut want = vec![0u32; 32];
             want[t] = src_words[s];
             want[t + 1] = src_words[s + 1];
             // Slots t + 2 .. t + 9 are all OOB reads and must be 0; pre-view `[0..t]` must stay 0.
-            let label = format!("{backend}, source_bias={source_bias}");
-            assert_eq!(out[1], want, "{label}: wrapped OOB accesses touched pre-view bytes");
+            let label = format!("{backend}, source_bias={source_bias}, target_bias={target_bias}");
+            assert_eq!(out[1], want, "{label}: wrapped OOB accesses touched pre-view twin bytes");
         }
     }
 }
@@ -349,8 +429,6 @@ fn resource_heap_structured_twins_validate_and_guard_wrapped_elements() {
         root_uavs: l.root_uavs.clone(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
-        slot_views: Vec::new(),
-        constant_reads: Vec::new(),
         mesh_out: None,
     };
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

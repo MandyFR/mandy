@@ -51,23 +51,17 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   and the lines that said a differing range in full with its addresses; asks of more than 1 MiB are counted, not
   compared, and unordered views and copy destinations are not told apart from reads (both ask for a refresh). The views
   the source keeps on the heap's buffer are not made.
-- The heap view, translator side (ported): `leonida-shader` reads a view table's descriptors through the stage's lists of host
-  view slots and a table's constants and a buffer view's bytes where the list's dword says, in the raw view of the card
-  buffer at `heap_view_slot()` (`SLOT_TABLES`, `SLOT_SHIFTS`, `CONSTANTS_IN_HEAP`, `BYTES_IN_HEAP`, `CONSTANTS_REACH`,
-  `set_view_title_limit`, `HostShader::slot_views` and `constant_reads`; `lower.rs` `heap_slot`, `listed`, `in_heap`,
-  `note_slot`, `table_constants`, `listed_shift`, `through_tables`; the cache of translated shaders keeps the two new
-  fields). Where ours differs: the slot numbers are the first two free in the workspace, `SLOT_SHIFTS` = 248 and
-  `SLOT_TABLES` = 249 (the model has 253 and 252, which are `SLOT_FAULTS` and `SLOT_TABLE_STRIDES` here); the model's
-  shift of a raw view is added by its own `shifted`, ours rides on `twin_bias`, so every raw access already adds it
-  (`buffer_op`, the size query), and a raw handle through a table no longer takes a raw twin (`raw_twin`: the list's slot
-  is the raw view, so a table's descriptor has no twin of its own; picks from the view heap keep theirs; where a
-  descriptor is chosen between a table's and a pick from the heap, the list rule applies to both); `heap_slot` also
-  clamps a pick from the view heap to `view_title_limit()` where it is set (the model's; 0 here until the runtime sets
-  it). The `bitcode/opt.rs` pass `FIXED` (reads of the host's own tables reused over stores) is not ported: ours has no
-  such pass and its `LOADS` pass reuses reads of the lists only where no store lies between. The translator's output
-  changes for every program with a view table, with or without event memory (the model's does the same): the
-  runtime must bind `t<SLOT_TABLES>` and `t<SLOT_SHIFTS>` for them, and the shader cache is invalidated.
-  Still to do: the model's `descriptor/stage.rs` and table fill in `descriptor/host.rs`, and the binds of `draw.rs`.
+- Not ported: the heap view (`HostHeap::heap_view`, `fed_bytes`, the list dword's `BYTES_IN_HEAP` and
+  `CONSTANTS_IN_HEAP` bits, `heap_view_slot`, `CONSTANTS_REACH`): a raw view of the card buffer at the first dynamic
+  slot of a view heap, by which a shader reads a table's constants and a buffer view's bytes at an offset in the heap,
+  with no view made at the bind. Measured here: it rests on the model's lists of view slots (`SLOT_TABLES`, a table's
+  user-data dword is the offset of its list in a raw buffer the host binds for the stage, and `HostShader::slot_views`),
+  and neither `leonida-shader` nor `descriptor` has them (no `SLOT_TABLES`, `slot_views` or `CONSTANTS_IN_HEAP` in the
+  tree; the translator reads title memory by pages through `SLOT_MEMORY`, and the draw makes its tables' views itself),
+  so an offset in the heap would have no reader. It is the port of that layer, not an adaptation of one call: the
+  translator's lowering of table reads (`lower.rs`, `shader.rs`, `opt.rs`), the model's `descriptor/stage.rs` (107 KB,
+  no counterpart here), the table fill in `descriptor/host.rs` and the binds of `draw.rs`. Its change of the translator
+  invalidates the shader cache, which is accepted.
 - The asker of each range in `check` is ported: `Shadow::refresh` and `HostList::defer_refresh` take an `Ask` (`askwhy`: the
   asker's kind and the bytes the title's call declares; zero-sized outside diagnostics builds) from every caller (`draw`,
   `host/place`, `host/card_steps`, `hwrt`, `memory`), and `heapfeed` has `Binding` (the program whose stage binds), `Submitting`

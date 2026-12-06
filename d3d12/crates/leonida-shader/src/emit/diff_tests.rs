@@ -1261,8 +1261,6 @@ fn translated_compute_matches_pc() {
         let mut roots = vec![(0, Root::Constants(user_data(&cs_c, &k)))];
         let mut root_views: Vec<(u8, bool)> = cs_c.root_cbvs.iter().map(|&s| (s, false)).collect();
         root_views.extend(cs_c.root_srvs.iter().map(|&s| (s, true)));
-        // (The host's lists of view slots and shifts, `host::unbound_lists`, follow them.)
-        root_views.retain(|&(slot, srv)| !(srv && matches!(slot, super::SLOT_TABLES | super::SLOT_SHIFTS)));
         root_views.sort_unstable();
         let view_strides: Vec<u32> = views
             .iter()

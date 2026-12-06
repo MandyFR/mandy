@@ -124,8 +124,6 @@ fn mesh_runs_in_one_list_draw_their_own_groups_and_the_strip_after_them_its_stri
         root_uavs: vec![],
         root_indexed_views: vec![],
         half_views: vec![],
-        slot_views: Vec::new(),
-        constant_reads: Vec::new(),
         mesh_out: None,
         ray_queries: Default::default(),
     };
