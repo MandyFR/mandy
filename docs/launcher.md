@@ -17,6 +17,10 @@ game assets in the repository. It is not an official product.
   `%LOCALAPPDATA%\Programs\Python`. Without one it asks, then installs Python 3.12 for your user account only (no
   admin): winget if present, else the python.org installer pinned and checked against its SHA-256, the same one
   `Build.bat` uses, with Tcl/Tk. `LEONIDA_PY_INSTALL_DRYRUN=1` prints those commands and runs nothing.
+  Once Python is found, the window runs on its windowed twin (`pythonw.exe` beside it, `pyw` for the `py`
+  launcher) and the console closes; an error before the window is up is shown in a message box and saved as
+  `%LOCALAPPDATA%\Leonida\logs\launcher-error-<date>-<time>.log`. The console stays for the launcher's whole run
+  with arguments (`Launcher.bat --update ...`), without `pythonw`, or with `LEONIDA_LAUNCHER_CONSOLE=1` (to debug).
 - Linux: `python3 tools/leonida_launcher.py` (needs Tkinter: the `python3-tk` package).
 
 Standard library only (`tools/leonida_launcher.py`). The window tells Windows it draws at the screen's own scale, so
@@ -120,7 +124,8 @@ proxy may be blocking Git.
 
 **The desktop shortcut** (from the repository only; Mandy Setup makes the installed app's). Once, when the desktop
 has no `Mandy.lnk`, the launcher asks **Add a Mandy shortcut to your desktop?** (Add, or No thanks: kept as
-`shortcut_offered`). The shortcut starts `Launcher.bat` in the repository, its console minimized, with Mandy's icon
+`shortcut_offered`). The shortcut starts `Launcher.bat` in the repository, its console minimized and closed once
+the window is up (`LEONIDA_LAUNCHER_CONSOLE=1` keeps it, see above), with Mandy's icon
 (`assets/mandy.ico`, else one made once from `assets/mandy.png` in the settings folder) and the AppUserModelID
 `ProjectLeonida.Mandy`, so it groups with the launcher's window. **Tools > Create desktop shortcut** makes it later.
 An existing `Mandy.lnk` is never changed.

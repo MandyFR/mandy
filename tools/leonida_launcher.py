@@ -52,6 +52,55 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FROZEN = bool(getattr(sys, "frozen", False))
 
 
+# Without a console (Launcher.bat starts pythonw.exe once it found Python; the installed app is a window too), an
+# error before the window is up would vanish: it is written to the logs folder and shown in a message box.
+def error_log_path(environ=None, now: float | None = None) -> str:
+    """<LOCALAPPDATA>/Leonida/logs/launcher-error-<YYYYMMDD-HHMMSS>.log: logs_dir's folder (defined further down,
+    after this is needed)."""
+    environ = os.environ if environ is None else environ
+    if WINDOWS:
+        base = environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    return os.path.join(base, "Leonida", "logs", f"launcher-error-{stamp}.log")
+
+
+def report_startup_error(text: str, path: str | None = None, box=None) -> str:
+    """Writes `text` (a traceback) to the error log, and shows it in a message box when there is no console to read
+    it in (sys.stderr is None). Returns the log's path, "" when it could not be written."""
+    path = path or error_log_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(text if text.endswith("\n") else text + "\n")
+    except OSError:
+        path = ""
+    if sys.stderr is not None:
+        print(text, file=sys.stderr)
+        return path
+    message = "The launcher stopped with an error" + (f" (saved in {path})" if path else "") + ":\n\n" + text[-1500:]
+    try:
+        if box is not None:
+            box(message)
+        elif WINDOWS:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, message, "Mandy Launcher", 0x10)   # MB_ICONERROR
+    except (AttributeError, OSError):
+        pass
+    return path
+
+
+def windowless_excepthook(kind, value, tb) -> None:
+    """sys.excepthook without a console: an error that ends the launcher (its imports included) is reported."""
+    import traceback
+    report_startup_error("".join(traceback.format_exception(kind, value, tb)))
+
+
+if sys.stderr is None:
+    sys.excepthook = windowless_excepthook
+
+
 def bundle_dir(frozen: bool = FROZEN, meipass: str | None = None, executable: str | None = None) -> str:
     """Where the launcher's own files are: tools/ from the repository, or the PyInstaller bundle when frozen (its
     _MEIPASS folder, else the exe's folder)."""
@@ -2862,7 +2911,7 @@ def install_git(windows: bool = WINDOWS, run=None, find=find_git, winget=find_wi
               "then update again.", flush=True)
         return None
     print("Installing Git with winget (Windows may ask for permission) ...", flush=True)
-    code = (run or subprocess.call)([program, *GIT_WINGET])
+    code = run([program, *GIT_WINGET]) if run else subprocess.call([program, *GIT_WINGET], **quiet_child())
     found = find()
     if found is None:
         print(f"Git could not be installed (winget ended with code {code}): install it from "
@@ -3018,7 +3067,7 @@ def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WIN
         return 0
     print("Updated. d3d12/ changed: rebuilding the runtime's release build (a few minutes) ...", flush=True)
     if build is None:
-        build = lambda: subprocess.call(tool_command("build", repo))
+        build = lambda: subprocess.call(tool_command("build", repo), **quiet_child())
     return build()
 
 
@@ -3208,7 +3257,8 @@ def shortcut_icon(repo: str = REPO, folder: str | None = None) -> str:
 
 
 def make_desktop_shortcut(repo: str = REPO, desktop: str | None = None, create=None, icon=None) -> str:
-    """The "Mandy" desktop shortcut from source: Launcher.bat (its console minimized), started in the repository,
+    """The "Mandy" desktop shortcut from source: Launcher.bat (its console minimized, closed once pythonw runs the
+    window), started in the repository,
     Mandy's icon, the AppUserModelID the window and Mandy Setup's shortcuts have. Returns its path; an existing
     Mandy.lnk is left as it is (FileExistsError). OSError when it could not be written."""
     lnk = desktop_shortcut(desktop)
@@ -5306,12 +5356,34 @@ def stop_tree(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
     if WINDOWS:
-        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
     else:
         try:
             os.killpg(os.getpgid(process.pid), signal.SIGTERM)
         except OSError:
             process.terminate()
+
+
+def console_window_shown() -> bool:
+    """Whether this process has a console window on screen: not in the installed app (Mandy.exe has none), under
+    pythonw (Launcher.bat's windowed start) or in an --update the window started (spawn: CREATE_NO_WINDOW)."""
+    try:
+        import ctypes
+        window = ctypes.windll.kernel32.GetConsoleWindow()
+        return bool(window) and bool(ctypes.windll.user32.IsWindowVisible(window))
+    except (AttributeError, OSError):
+        return False
+
+
+def quiet_child(windows: bool = WINDOWS, shown=console_window_shown) -> dict:
+    """Popen arguments for a console program whose output is this process's own (winget, the runtime's build under
+    --update): without a console window here, Windows would open a black one for it, so it gets CREATE_NO_WINDOW,
+    and stdin from nul so that its output still goes to this process's stdout and stderr (the window's pipe). None
+    in a terminal, which the program shares as before."""
+    if not windows or shown():
+        return {}
+    return {"creationflags": subprocess.CREATE_NO_WINDOW, "stdin": subprocess.DEVNULL}
 
 
 def spawn(command: list[str], cwd: str) -> subprocess.Popen:
@@ -11319,7 +11391,7 @@ def run_gui() -> int:
     except Exception:
         # The window could not be built: say why in a dialog too, since Launcher.bat's console may be hidden.
         text = traceback.format_exc()
-        print(text, file=sys.stderr)
+        report_startup_error(text, box=lambda message: None)   # the log; the dialog is Tk's, below
         try:
             tk_messagebox.showerror("Mandy Launcher", "The launcher could not open its window:\n\n" + text[-1500:])
         except tk.TclError:

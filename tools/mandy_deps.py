@@ -24,6 +24,8 @@ import subprocess
 import sys
 
 WINDOWS = os.name == "nt"
+# A console program run for its output alone: no window of its own (Mandy.exe, a GUI app, has no console to share).
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
 
 GIT, RUST, BUILD_TOOLS = "git", "rust", "build_tools"
 ORDER = (GIT, RUST, BUILD_TOOLS)
@@ -81,8 +83,9 @@ def msvc_present(run=None, isfile=os.path.isfile, env=None) -> bool:
         return False
     command = [vswhere, "-products", "*", "-prerelease", "-requires", MSVC_COMPONENT, "-property", "installationPath"]
     try:
+        # vswhere is a console program: from the installed app (no console) it would flash a window at every start.
         done = (run or (lambda c: subprocess.run(c, capture_output=True, text=True, timeout=30, check=False,
-                                                 stdin=subprocess.DEVNULL)))(command)
+                                                 stdin=subprocess.DEVNULL, **NO_WINDOW)))(command)
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0 and bool(done.stdout.strip())
@@ -513,8 +516,9 @@ def install_missing(names, winget=None, workdir=None, runner=None, out=print) ->
     import tempfile
 
     def stream(args, on_line):
+        # Output piped here and no window of its own (rustup-init is a console program; Mandy.exe has no console).
         proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                                errors="replace")
+                                errors="replace", stdin=subprocess.DEVNULL, **NO_WINDOW)
         for line in proc.stdout:
             if line.strip():
                 on_line(line.rstrip())
