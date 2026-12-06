@@ -45,6 +45,9 @@ pub mod rootsize;
 // Leonida: the title's buffer object events heard (`LEONIDA_BUFOBJ_FINALS=1`): locks, unlocks, creations, releases.
 #[cfg(windows)]
 pub mod bufobj;
+// Leonida: the title's graphics heap write-backs heard and counted (`LEONIDA_HEAP_EVENTS=1`).
+#[cfg(windows)]
+pub mod heapevents;
 // Leonida: small hooks (an entry turned into a jump to a thunk of ours), from GIMZZY larp's `callhook.rs`.
 #[cfg(windows)]
 pub mod callhook;

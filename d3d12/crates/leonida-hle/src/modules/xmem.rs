@@ -3635,6 +3635,11 @@ pub(crate) fn module() -> HleModule {
     if leonida_loader::bufobj::asked() {
         set_bufobj_sink();
     }
+    // The loader's detour of the heap's write-back tells the GPU layer each announced range (`LEONIDA_HEAP_EVENTS=1`).
+    #[cfg(windows)]
+    if leonida_loader::heapevents::asked() {
+        leonida_loader::heapevents::set_sink(leonida_gpu::heapevents::announced);
+    }
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
