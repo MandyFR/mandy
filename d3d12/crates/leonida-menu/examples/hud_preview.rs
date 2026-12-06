@@ -3,7 +3,7 @@
 //! without the game: `cargo run -p leonida-menu --example hud_preview -- <out.png> [height]`.
 
 use leonida_menu::hud::{self, Chip, Graph, Line, PanelData, PillData, Section, Tile};
-use leonida_menu::settings::{ButtonKind, Device, Entry, Mark, MenuView, Setting};
+use leonida_menu::settings::{ButtonKind, Detail, Device, Entry, Mark, MenuView, Setting, Tone};
 use leonida_menu::style::{Canvas, Type, colour};
 
 fn backdrop(width: u32, height: u32) -> Vec<u8> {
@@ -152,9 +152,19 @@ fn main() {
         button: None,
         device: if pad { Device::Pad } else { Device::Keyboard },
         lang,
+        detail: Some(Detail {
+            title: t("Fill the window"),
+            text: t("How a 16:9 picture fills a wider window."),
+            choices: ["Auto", "Black bars", "Stretch to fill"].iter().map(|v| t(v)).collect(),
+            chosen: Some(1),
+            status: vec![(t("Changes the picture now"), Tone::Ok)],
+        }),
+        hover: None,
+        first: None,
     };
     let started = std::time::Instant::now();
-    let m = leonida_menu::settings::paint(&view, height, &mut fonts);
+    let s = leonida_menu::settings::scale_for(width, height);
+    let (m, _, _) = leonida_menu::settings::paint_scaled(&view, s, &mut fonts);
     eprintln!("menu {}x{} painted in {:?}", m.w, m.h, started.elapsed());
     let at = leonida_menu::settings::origin(width, height, (m.w as u32, m.h as u32));
     lay(&mut rgb2, width, &m, at);

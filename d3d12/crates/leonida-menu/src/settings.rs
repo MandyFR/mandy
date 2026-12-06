@@ -1,10 +1,14 @@
 //! Leonida: the F1 settings menu (`leonida-gpu`, `host/menu.rs`) in the
-//! launcher's look ([`crate::style`]): a rail of pages on the left, the
-//! page's settings as cards with every choice shown as a segmented control
-//! (or `‹ value ›` when the choices do not fit), each marked Live or
-//! Restart, and a bar along the bottom with the keys (or the pad's
-//! buttons, whichever was used last) and the save actions. Plain data in,
-//! pixels out: what the settings are and what the keys do is `host/menu.rs`'s.
+//! launcher's look ([`crate::style`]): the pages as tabs across the top
+//! (Q and E, Tab, LB and RB, or a click turn them), the page's settings as
+//! cards under small group headings with every choice shown as a segmented
+//! control (or `‹ value ›` when the choices do not fit), each marked Live or
+//! Restart, a panel on the right that tells what the picked setting does,
+//! its choices and how it stands this run, and a bar along the bottom with
+//! the keys (or the pad's buttons, whichever was used last) and the save
+//! actions. Plain data in, pixels and where each part was drawn
+//! ([`Layout`], for the mouse: [`hit`]) out: what the settings are and what
+//! the keys do is `host/menu.rs`'s.
 
 use crate::font::{Atlas, Face};
 use crate::i18n::{Lang, tr_in};
@@ -62,8 +66,40 @@ pub enum ButtonKind {
     Warn,
 }
 
+/// How a status line of the detail panel is coloured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// Applies now.
+    Ok,
+    /// Waits, or is not used.
+    Warn,
+    /// Only tells.
+    Info,
+}
+
+/// The panel on the right: what the picked setting is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Detail {
+    pub title: String,
+    /// One or two plain sentences on what it does.
+    pub text: String,
+    pub choices: Vec<String>,
+    pub chosen: Option<usize>,
+    /// How it stands this run (waits for a restart, set elsewhere, what runs now).
+    pub status: Vec<(String, Tone)>,
+}
+
+/// A part of the menu under the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot {
+    Tab(usize),
+    /// An entry of the page (a setting's card).
+    Entry(usize),
+    Button(usize),
+}
+
 /// The menu as it is to be painted.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MenuView {
     pub pages: Vec<String>,
     pub page: usize,
@@ -78,6 +114,12 @@ pub struct MenuView {
     pub device: Device,
     /// The language of the menu's own words (the view's texts come translated).
     pub lang: Lang,
+    /// The panel on the right (none: the page's lead stands there).
+    pub detail: Option<Detail>,
+    /// What the mouse is over.
+    pub hover: Option<Spot>,
+    /// The first entry shown, when the wheel moved the list (else the list follows the picked one).
+    pub first: Option<usize>,
 }
 
 /// Where the bar along the bottom put its parts: the hints' end and the
@@ -90,16 +132,85 @@ pub struct Footer {
     pub close_shown: bool,
 }
 
+/// Where the parts of a painted menu stand, in its pixels: what a click or the mouse is over ([`hit`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    /// The menu's size.
+    pub size: (u32, u32),
+    /// Each page's tab.
+    pub tabs: Vec<Rect>,
+    /// The cards shown: their entry and box.
+    pub cards: Vec<(usize, Rect)>,
+    /// The choices of a segmented control: entry, choice, box.
+    pub choices: Vec<(usize, usize, Rect)>,
+    /// The arrows of a `‹ value ›`: entry, step (-1, +1), box.
+    pub steps: Vec<(usize, isize, Rect)>,
+    /// The buttons along the bottom, in the view's order.
+    pub buttons: Vec<Rect>,
+    /// The list of cards, the first entry shown and the one after the last.
+    pub list: Option<Rect>,
+    pub first: usize,
+    pub last: usize,
+}
+
+/// What a point of the menu is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Tab(usize),
+    /// A choice of a segmented control.
+    Choice { entry: usize, value: usize },
+    /// An arrow of a `‹ value ›`.
+    Step { entry: usize, step: isize },
+    /// A card elsewhere than its controls.
+    Entry(usize),
+    Button(usize),
+}
+
+fn inside(r: &Rect, x: f32, y: f32) -> bool {
+    x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1
+}
+
+/// What the point (`x`, `y`) of the menu laid out as `layout` is on.
+pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
+    if let Some(i) = layout.tabs.iter().position(|r| inside(r, x, y)) {
+        return Some(Hit::Tab(i));
+    }
+    if let Some(i) = layout.buttons.iter().position(|r| inside(r, x, y)) {
+        return Some(Hit::Button(i));
+    }
+    if let Some(&(entry, value, _)) = layout.choices.iter().find(|(_, _, r)| inside(r, x, y)) {
+        return Some(Hit::Choice { entry, value });
+    }
+    if let Some(&(entry, step, _)) = layout.steps.iter().find(|(_, _, r)| inside(r, x, y)) {
+        return Some(Hit::Step { entry, step });
+    }
+    layout.cards.iter().find(|(_, r)| inside(r, x, y)).map(|&(entry, _)| Hit::Entry(entry))
+}
+
+/// What the mouse at (`x`, `y`) lights: a tab, a card or a button.
+pub fn spot(layout: &Layout, x: f32, y: f32) -> Option<Spot> {
+    match hit(layout, x, y)? {
+        Hit::Tab(i) => Some(Spot::Tab(i)),
+        Hit::Button(i) => Some(Spot::Button(i)),
+        Hit::Choice { entry, .. } | Hit::Step { entry, .. } | Hit::Entry(entry) => Some(Spot::Entry(entry)),
+    }
+}
+
 /// Sizes at a 1000-line picture (the menu is scaled with the picture's height).
 pub mod size {
-    pub const WIDTH: f32 = 900.0;
-    pub const HEIGHT: f32 = 780.0;
+    pub const WIDTH: f32 = 1120.0;
+    pub const HEIGHT: f32 = 790.0;
     pub const RADIUS: f32 = 16.0;
-    pub const BAR: f32 = 3.0;
-    pub const RAIL: f32 = 200.0;
+    pub const BRAND_ROW: f32 = 48.0;
+    /// The tab strip: as high as a page of the old rail, its text as the rail's.
+    pub const TAB: f32 = 36.0;
+    pub const TAB_PX: f32 = 14.0;
+    pub const TAB_PAD: f32 = 12.0;
+    pub const HEADER: f32 = 92.0;
+    pub const DETAIL: f32 = 300.0;
     pub const FOOTER: f32 = 56.0;
     pub const MAIN_PAD_X: f32 = 28.0;
-    pub const MAIN_PAD_TOP: f32 = 22.0;
+    pub const MAIN_PAD_TOP: f32 = 18.0;
     pub const TITLE_PX: f32 = 22.0;
     pub const LEAD_PX: f32 = 13.0;
     pub const GROUP_PX: f32 = 12.0;
@@ -114,17 +225,26 @@ pub mod size {
     pub const SEG_HEIGHT: f32 = 28.0;
     pub const SEG_PAD: f32 = 10.0;
     pub const MARK: f32 = 58.0;
-    pub const RAIL_PX: f32 = 14.0;
-    pub const RAIL_ROW: f32 = 38.0;
     pub const KEY: f32 = 24.0;
     pub const HINT_PX: f32 = 12.5;
     pub const BUTTON_PX: f32 = 13.0;
-    pub const BUTTON: f32 = 30.0;
-}
+    pub const BUTTON: f32 = 30.0;}
 
 /// The scale for a picture `height` lines high.
 pub fn scale(height: u32) -> f32 {
     (height.max(1) as f32 / 1000.0).clamp(0.5, 2.5)
+}
+
+/// The most of the picture the menu takes: it is a window over the game, never the whole screen.
+pub const MOST_WIDE: f32 = 0.70;
+pub const MOST_HIGH: f32 = 0.75;
+
+/// The scale for a picture of `width` by `height`: by its height, and smaller when the menu would take more than
+/// [`MOST_WIDE`] of its width or [`MOST_HIGH`] of its height.
+pub fn scale_for(width: u32, height: u32) -> f32 {
+    let by_width = width.max(1) as f32 * MOST_WIDE / size::WIDTH;
+    let by_height = height.max(1) as f32 * MOST_HIGH / size::HEIGHT;
+    scale(height).min(by_width).min(by_height)
 }
 
 /// Where the menu stands on a picture of that size: in the middle.
@@ -138,24 +258,26 @@ pub fn segmented_fits(widths: &[f32], gap: f32, room: f32) -> bool {
     !widths.is_empty() && widths.len() <= 6 && widths.iter().sum::<f32>() + gap * (widths.len() as f32 + 1.0) <= room
 }
 
+/// The entries shown from `first`: the one after the last that fits `room`.
+fn fits_from(heights: &[f32], first: usize, room: f32) -> usize {
+    let mut used = 0.0;
+    let mut end = first;
+    while end < heights.len() && used + heights[end] <= room {
+        used += heights[end];
+        end += 1;
+    }
+    end
+}
+
 /// The first of `heights` (each with its gap) to show so that `selected`
 /// is in a window `room` high, and the one after the last shown.
 pub fn window(heights: &[f32], selected: Option<usize>, room: f32) -> (usize, usize) {
-    let fits_from = |first: usize| {
-        let mut used = 0.0;
-        let mut end = first;
-        while end < heights.len() && used + heights[end] <= room {
-            used += heights[end];
-            end += 1;
-        }
-        end
-    };
     let Some(sel) = selected.filter(|&s| s < heights.len()) else {
-        return (0, fits_from(0));
+        return (0, fits_from(heights, 0, room));
     };
     // From the top while the picked one shows; else the first that shows it at the bottom, and a heading before it.
-    if fits_from(0) > sel {
-        return (0, fits_from(0));
+    if fits_from(heights, 0, room) > sel {
+        return (0, fits_from(heights, 0, room));
     }
     let mut first = sel;
     let mut used = heights[sel];
@@ -163,7 +285,19 @@ pub fn window(heights: &[f32], selected: Option<usize>, room: f32) -> (usize, us
         first -= 1;
         used += heights[first];
     }
-    (first, fits_from(first))
+    (first, fits_from(heights, first, room))
+}
+
+/// The window from `first` (the wheel's), no further down than where the last entry still ends the window.
+pub fn window_from(heights: &[f32], first: usize, room: f32) -> (usize, usize) {
+    let mut lowest = heights.len();
+    let mut used = 0.0;
+    while lowest > 0 && used + heights[lowest - 1] <= room {
+        lowest -= 1;
+        used += heights[lowest];
+    }
+    let first = first.min(lowest);
+    (first, fits_from(heights, first, room))
 }
 
 /// The atlases the menu is painted with.
@@ -176,7 +310,7 @@ struct Fonts<'a> {
     help: &'a Atlas,
     seg: &'a Atlas,
     seg_on: &'a Atlas,
-    rail: &'a Atlas,
+    tab: &'a Atlas,
     key: &'a Atlas,
     hint: &'a Atlas,
     button: &'a Atlas,
@@ -191,7 +325,7 @@ impl Fonts<'_> {
     }
 }
 
-/// The height of an entry (with the gap after it) for a main column `width` wide.
+/// The height of an entry (with the gap after it) for a list `width` wide.
 fn entry_height(entry: &Entry, f: &Fonts, s: f32, width: f32) -> f32 {
     use size::*;
     match entry {
@@ -223,15 +357,25 @@ fn keycap(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str) -> f3
     x + w
 }
 
+/// A keycap's width.
+fn keycap_width(f: &Fonts, s: f32, text: &str) -> f32 {
+    (f.key.measure(text) as f32 + 12.0 * s).max(size::KEY * s)
+}
+
 /// A round pad button (A, B) or a pill (LB, RB) with `text`; where it ends.
 fn pad_button(c: &mut Canvas, f: &Fonts, s: f32, x: f32, top: f32, text: &str) -> f32 {
     let h = size::KEY * s;
-    let w = if text.len() == 1 { h } else { f.key.measure(text) as f32 + 16.0 * s };
+    let w = pad_button_width(f, s, text);
     let b = Rect::new(x, top, w, h);
     c.round_rect(b, h / 2.0, colour::SURFACE_2);
     c.outline(b, h / 2.0, 1.0, colour::KEY_EDGE);
     c.text(f.key, x + (w - f.key.measure(text) as f32) / 2.0, baseline(f.key, top, h), text, colour::TEXT);
     x + w
+}
+
+fn pad_button_width(f: &Fonts, s: f32, text: &str) -> f32 {
+    let h = size::KEY * s;
+    if text.len() == 1 { h } else { f.key.measure(text) as f32 + 16.0 * s }
 }
 
 /// The pad's d-pad: a cross on a round key, its right arm lit when `right`; where it ends.
@@ -263,9 +407,8 @@ enum Hint<'a> {
 fn hint_width(f: &Fonts, s: f32, part: &Hint) -> f32 {
     let h = size::KEY * s;
     match part {
-        Hint::Key(t) => (f.key.measure(t) as f32 + 12.0 * s).max(h) + 4.0 * s,
-        Hint::Pad(t) if t.len() == 1 => h + 4.0 * s,
-        Hint::Pad(t) => f.key.measure(t) as f32 + 16.0 * s + 4.0 * s,
+        Hint::Key(t) => keycap_width(f, s, t) + 4.0 * s,
+        Hint::Pad(t) => pad_button_width(f, s, t) + 4.0 * s,
         Hint::Dpad(_) => h + 4.0 * s,
         Hint::Label(t) => f.hint.measure(t) as f32 + 1.0 * s + 14.0 * s,
         Hint::Dim(t) => f.hint.measure(t) as f32 + 3.0 * s,
@@ -341,9 +484,9 @@ fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, top: f32, h: f32, device
     (x, close)
 }
 
-/// A button; `focused` gets the violet ring.
+/// A button; `focused` gets the violet ring, `hovered` the violet edge. Its box.
 #[allow(clippy::too_many_arguments)]
-fn button(c: &mut Canvas, f: &Fonts, s: f32, right: f32, top: f32, text: &str, kind: ButtonKind, focused: bool) -> f32 {
+fn button(c: &mut Canvas, f: &Fonts, s: f32, right: f32, top: f32, text: &str, kind: ButtonKind, focused: bool, hovered: bool) -> Rect {
     let h = size::BUTTON * s;
     let w = f.button.measure(text) as f32 + 24.0 * s;
     let b = Rect::new(right - w, top, w, h);
@@ -360,11 +503,13 @@ fn button(c: &mut Canvas, f: &Fonts, s: f32, right: f32, top: f32, text: &str, k
         c.outline(b.inset(-3.0 * s), r + 3.0 * s, (2.0 * s).max(1.5), colour::VIOLET);
     }
     if let Some(e) = edge {
-        c.outline(b, r, 1.0, if focused { colour::VIOLET } else { e });
+        c.outline(b, r, 1.0, if focused || hovered { colour::VIOLET } else { e });
+    } else if hovered && !focused {
+        c.outline(b, r, 1.0, colour::VIOLET);
     }
-    let ink = if focused && kind == ButtonKind::Ghost { colour::TEXT } else { ink };
+    let ink = if (focused || hovered) && kind == ButtonKind::Ghost { colour::TEXT } else { ink };
     c.text(f.button, b.x0 + 12.0 * s, baseline(f.button, top, h), text, ink);
-    b.x0
+    b
 }
 
 /// Paints the menu for a picture `height` lines high.
@@ -374,10 +519,16 @@ pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
 
 /// [`paint`], and where the bar along the bottom put its parts.
 pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas, Footer) {
+    let (c, footer, _) = paint_scaled(view, scale(height), fonts);
+    (c, footer)
+}
+
+/// The menu painted at scale `s` ([`scale_for`]), where the bar along the bottom put its parts and where every
+/// part stands ([`Layout`]).
+pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Footer, Layout) {
     use size::*;
-    let s = scale(height);
-    let px = |v: f32| (v * s).round() as u32;
-    let [brand, title, lead, group, label, help, seg, seg_on, rail, key, hint, button_font] = fonts.atlases([
+    let px = |v: f32| (v * s).round().max(1.0) as u32;
+    let [brand, title, lead, group, label, help, seg, seg_on, tab, key, hint, button_font] = fonts.atlases([
         (Face::Bold, px(20.0)),
         (Face::Bold, px(TITLE_PX)),
         (Face::Body, px(LEAD_PX)),
@@ -386,7 +537,7 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
         (Face::Body, px(HELP_PX)),
         (Face::Body, px(SEG_PX)),
         (Face::Bold, px(SEG_PX)),
-        (Face::Body, px(RAIL_PX)),
+        (Face::Body, px(TAB_PX)),
         (Face::Bold, px(12.0)),
         (Face::Body, px(HINT_PX)),
         (Face::Body, px(BUTTON_PX)),
@@ -396,46 +547,32 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
         .iter()
         .map(|t| help.measure(t) as f32 + 14.0 * s)
         .fold(MARK * s, f32::max);
-    let f = Fonts { brand, title, lead, group, label, help, seg, seg_on, rail, key, hint, button: button_font, lang, mark };
+    let f = Fonts { brand, title, lead, group, label, help, seg, seg_on, tab, key, hint, button: button_font, lang, mark };
     let (w, h) = ((WIDTH * s).round(), (HEIGHT * s).round());
     let mut c = Canvas::new(w as u32, h as u32);
+    let mut layout = Layout { size: (w as u32, h as u32), ..Default::default() };
     let all = Rect::new(0.0, 0.0, w, h);
     let r = RADIUS * s;
     c.round_rect(all, r, colour::with_alpha(colour::GROUND, 242));
-    // The rail, inside the menu's rounded corners.
-    let rail_w = (RAIL * s).round();
+    let header = (HEADER * s).round();
     let footer_top = (h - FOOTER * s).round();
-    c.shape(all, r, (0.0, footer_top), |x| if (x as f32) < rail_w { colour::RAIL } else { [0, 0, 0, 0] });
+    // The band of the brand and the tabs, in the old rail's colour, inside the rounded corners.
+    c.shape(all, r, (0.0, header), |_| colour::RAIL);
     c.outline(all, r, 1.0, colour::HAIRLINE);
     // (No violet-to-pink bar on top: OreoFR, 2026-12-05.)
-    // Brand and pages.
-    let x = 20.0 * s;
-    c.text(f.brand, x, (BAR + 40.0) * s, "Mandy", colour::TEXT);
-    c.text(f.help, x, (BAR + 58.0) * s, &fit(f.help, f.tr("Settings \u{b7} F1"), rail_w - x - 8.0 * s), colour::MUTED);
-    let mut y = (BAR + 82.0) * s;
-    for (i, name) in view.pages.iter().enumerate() {
-        let row = Rect::new(0.0, y, rail_w, (RAIL_ROW - 2.0) * s);
-        let on = i == view.page;
-        if on {
-            c.rect(row, colour::SURFACE);
-            c.rect(Rect::new(0.0, row.y0, (3.0 * s).round().max(2.0), row.h()), colour::PINK);
-        }
-        let name = fit(f.rail, name, rail_w - x - 12.0 * s);
-        c.text(f.rail, x + 3.0 * s, baseline(f.rail, row.y0, row.h()), &name, if on { colour::TEXT } else { colour::MUTED });
-        y += RAIL_ROW * s;
-    }
-    // Under the pages, the key that turns them, so it shows even when the bar of hints is short of room.
-    let turn = match view.device {
-        Device::Keyboard => format!("Tab \u{b7} {}", f.tr("Page")),
-        Device::Pad => format!("LB / RB \u{b7} {}", f.tr("Page")),
-    };
-    if y + 18.0 * s < footer_top {
-        c.text(f.help, x + 3.0 * s, y + 14.0 * s, &fit(f.help, &turn, rail_w - x - 12.0 * s), colour::MUTED);
-    }
-    // The page.
-    let left = rail_w + MAIN_PAD_X * s;
-    let right = w - MAIN_PAD_X * s;
-    let mut y = (BAR + MAIN_PAD_TOP) * s;
+    let x = MAIN_PAD_X * s;
+    let brand_base = baseline(f.brand, 0.0, BRAND_ROW * s);
+    let end = c.text(f.brand, x, brand_base, "Mandy", colour::TEXT);
+    c.text(f.help, end + 12.0 * s, brand_base, f.tr("Settings \u{b7} F1"), colour::MUTED);
+    paint_tabs(&mut c, &f, s, view, (x, w - x), (BRAND_ROW * s, TAB * s), &mut layout);
+    c.rect(Rect::new(0.0, header - 1.0, w, 1.0), colour::HAIRLINE);
+    // The detail panel on the right, a card as the settings are.
+    let detail = Rect { x0: (w - (DETAIL + MAIN_PAD_X) * s).round(), y0: header + MAIN_PAD_TOP * s, x1: w - MAIN_PAD_X * s, y1: footer_top - 12.0 * s };
+    paint_detail(&mut c, &f, s, view, detail);
+    // The page: its title and lead, then the cards.
+    let left = MAIN_PAD_X * s;
+    let right = detail.x0 - 16.0 * s;
+    let mut y = header + MAIN_PAD_TOP * s;
     let page = view.pages.get(view.page).cloned().unwrap_or_default();
     c.text(f.title, left, y + f.title.ascent as f32, &fit(f.title, &page, right - left), colour::TEXT);
     y += f.title.height() as f32 + 4.0 * s;
@@ -446,10 +583,14 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
         c.text(f.lead, end, lead_base, &fit(f.lead, &text, (right - end).max(0.0)), if *good { colour::OK } else { colour::WARN });
     }
     y += f.lead.height() as f32 + 6.0 * s;
-    // The cards that fit, the picked one among them.
     let room = footer_top - 12.0 * s - y;
+    layout.list = Some(Rect { x0: left, y0: y, x1: right, y1: footer_top });
     let heights: Vec<f32> = view.entries.iter().map(|e| entry_height(e, &f, s, right - left)).collect();
-    let (first, last) = window(&heights, view.selected, room);
+    let (first, last) = match view.first {
+        Some(first) => window_from(&heights, first, room),
+        None => window(&heights, view.selected, room),
+    };
+    (layout.first, layout.last) = (first, last);
     if first > 0 {
         c.text_right(f.help, right, y - 2.0 * s, f.tr("\u{2191} more"), colour::MUTED);
     }
@@ -462,9 +603,11 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
             Entry::Setting(setting) => {
                 let card = Rect::new(left, y, right - left, eh - ROW_GAP * s);
                 let picked = view.selected == Some(i);
-                c.round_rect(card, ROW_RADIUS * s, if picked { colour::SURFACE_2 } else { colour::SURFACE });
+                let hovered = view.hover == Some(Spot::Entry(i));
+                c.round_rect(card, ROW_RADIUS * s, if picked || hovered { colour::SURFACE_2 } else { colour::SURFACE });
                 c.outline(card, ROW_RADIUS * s, 1.0, if picked { colour::VIOLET } else { colour::HAIRLINE });
-                paint_setting(&mut c, &f, s, card, setting, picked);
+                layout.cards.push((i, card));
+                paint_setting(&mut c, &f, s, card, setting, picked, i, &mut layout);
             }
         }
         y += eh;
@@ -479,16 +622,158 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
     let btop = footer_top + (fh - BUTTON * s) / 2.0;
     // The buttons share at most half the bar, the keys the rest; a longer label is cut.
     let most = (w - 2.0 * MAIN_PAD_X * s) / 2.0 / view.buttons.len().max(1) as f32 - 8.0 * s;
+    let mut boxes = vec![Rect::new(0.0, 0.0, 0.0, 0.0); view.buttons.len()];
     for (i, (text, kind)) in view.buttons.iter().enumerate().rev() {
         let text = fit(f.button, text, most - 24.0 * s);
-        bx = button(&mut c, &f, s, bx, btop, &text, *kind, view.button == Some(i)) - 8.0 * s;
+        let hovered = view.hover == Some(Spot::Button(i));
+        let b = button(&mut c, &f, s, bx, btop, &text, *kind, view.button == Some(i), hovered);
+        boxes[i] = b;
+        bx = b.x0 - 8.0 * s;
     }
+    layout.buttons = boxes;
     let (hints_end, close_shown) = hints(&mut c, &f, s, MAIN_PAD_X * s, footer_top, fh, view.device, bx - 8.0 * s);
-    (c, Footer { hints_end, buttons_left: bx + 8.0 * s, close_shown })
+    (c, Footer { hints_end, buttons_left: bx + 8.0 * s, close_shown }, layout)
 }
 
-/// A setting's card: label and help on the left; the choices and the mark on the right.
-fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Setting, picked: bool) {
+/// The tab strip's first tab shown and the x it starts at, for tabs `widths` wide in `room`: all from the left
+/// when they fit, else scrolled so that tab `page` shows whole (an arrow at each end tells there is more).
+pub fn strip(widths: &[f32], page: usize, room: f32) -> (usize, f32) {
+    let total: f32 = widths.iter().sum();
+    if total <= room || widths.is_empty() {
+        return (0, 0.0);
+    }
+    let page = page.min(widths.len() - 1);
+    // The first tab from which `page` still ends inside the room.
+    let mut first = page;
+    let mut used = widths[page];
+    while first > 0 && used + widths[first - 1] <= room {
+        first -= 1;
+        used += widths[first];
+    }
+    (first, -widths[..first].iter().sum::<f32>())
+}
+
+/// The tabs across `(left, right)` in a band `(top, height)`, in the look the rail's pages had: the page shown on
+/// the surface colour with the pink mark, the others muted. Too many to fit: the strip scrolls to the page shown.
+fn paint_tabs(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, (left, right): (f32, f32), (top, height): (f32, f32), layout: &mut Layout) {
+    let pad = size::TAB_PAD * s;
+    let widths: Vec<f32> = view.pages.iter().map(|t| f.tab.measure(t) as f32 + 2.0 * pad).collect();
+    let arrow = f.help.measure("\u{203a}") as f32 + 8.0 * s;
+    let total: f32 = widths.iter().sum();
+    let scrolled = total > right - left;
+    let (from, to) = if scrolled { (left + arrow, right - arrow) } else { (left, right) };
+    let (first, shift) = strip(&widths, view.page, to - from);
+    let mut x = from + shift;
+    let mut shown_last = 0;
+    for (i, (name, tw)) in view.pages.iter().zip(&widths).enumerate() {
+        let b = Rect::new(x, top, *tw, height);
+        x += tw;
+        if i < first || b.x1 > to + 0.5 {
+            // Off the strip: no box for the mouse.
+            layout.tabs.push(Rect::new(0.0, 0.0, 0.0, 0.0));
+            continue;
+        }
+        shown_last = i;
+        let on = i == view.page;
+        let hovered = view.hover == Some(Spot::Tab(i));
+        if on || hovered {
+            c.rect(b, colour::SURFACE);
+        }
+        if on {
+            c.rect(Rect::new(b.x0, b.y1 - (3.0 * s).round().max(2.0), b.w(), (3.0 * s).round().max(2.0)), colour::PINK);
+        }
+        c.text(f.tab, b.x0 + pad, baseline(f.tab, b.y0, b.h()), name, if on || hovered { colour::TEXT } else { colour::MUTED });
+        layout.tabs.push(b);
+    }
+    if scrolled {
+        let base = baseline(f.help, top, height);
+        if first > 0 {
+            c.text(f.help, left, base, "\u{2039}", colour::MUTED);
+        }
+        if shown_last + 1 < view.pages.len() {
+            c.text_right(f.help, right, base, "\u{203a}", colour::MUTED);
+        }
+    }
+}
+
+/// The panel on the right, a card as the settings are: the picked setting's name, what it does, its choices and
+/// its status lines; with none picked (a button, the Controls page), the page's name and lead.
+fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
+    use size::*;
+    c.round_rect(b, ROW_RADIUS * s, colour::SURFACE);
+    c.outline(b, ROW_RADIUS * s, 1.0, colour::HAIRLINE);
+    let (left, right) = (b.x0 + ROW_PAD_X * s, b.x1 - ROW_PAD_X * s);
+    let width = right - left;
+    let bottom = b.y1 - ROW_PAD_Y * s;
+    let mut y = b.y0 + ROW_PAD_Y * 1.5 * s;
+    let line = |atlas: &Atlas| atlas.height() as f32 * 1.05;
+    let Some(detail) = &view.detail else {
+        let page = view.pages.get(view.page).cloned().unwrap_or_default();
+        c.text(f.label, left, y + f.label.ascent as f32, &fit(f.label, &page, width), colour::TEXT);
+        y += line(f.label) + 4.0 * s;
+        for l in wrap(f.help, &view.lead, width).iter().take(8) {
+            c.text(f.help, left, y + f.help.ascent as f32, l, colour::MUTED);
+            y += line(f.help);
+        }
+        return;
+    };
+    for l in wrap(f.label, &detail.title, width).iter().take(2) {
+        c.text(f.label, left, y + f.label.ascent as f32, l, colour::TEXT);
+        y += line(f.label);
+    }
+    y += 4.0 * s;
+    for l in wrap(f.help, &detail.text, width).iter().take(6) {
+        c.text(f.help, left, y + f.help.ascent as f32, l, colour::MUTED);
+        y += line(f.help);
+    }
+    // The status lines go at the bottom; the choices fill what is between.
+    let status: Vec<(Vec<String>, Tone)> = detail.status.iter().map(|(t, tone)| (wrap(f.help, t, width - 14.0 * s), *tone)).collect();
+    let status_h: f32 = status.iter().map(|(lines, _)| lines.len().min(3) as f32 * line(f.help) + 6.0 * s).sum();
+    let status_top = (bottom - status_h).max(y);
+    if !detail.choices.is_empty() {
+        y += 12.0 * s;
+        c.text(f.group, left, y + f.group.ascent as f32, &fit(f.group, f.tr("Choices"), width), colour::MUTED);
+        y += line(f.group) + 4.0 * s;
+        let row = line(f.seg) + 6.0 * s;
+        let room = ((status_top - 8.0 * s - y) / row).floor().max(0.0) as usize;
+        let many = detail.choices.len();
+        // Too many to show: those around the chosen one.
+        let shown = room.min(many);
+        let start = detail.chosen.map_or(0, |k| k.saturating_sub(shown / 2)).min(many - shown);
+        for (k, choice) in detail.choices.iter().enumerate().skip(start).take(shown) {
+            let on = detail.chosen == Some(k);
+            if on {
+                // The chosen one as a segmented control shows it.
+                let seg_box = Rect::new(left - 6.0 * s, y, width + 12.0 * s, row - 2.0 * s);
+                c.round_rect(seg_box, 6.0 * s, colour::SURFACE_2);
+                c.outline(seg_box, 6.0 * s, 1.0, colour::VIOLET);
+            }
+            let atlas = if on { f.seg_on } else { f.seg };
+            c.text(atlas, left, baseline(atlas, y, row - 2.0 * s), &fit(atlas, choice, width), if on { colour::TEXT } else { colour::MUTED });
+            y += row;
+        }
+    }
+    let mut y = status_top;
+    for (lines, tone) in &status {
+        let ink = match tone {
+            Tone::Ok => colour::OK,
+            Tone::Warn => colour::WARN,
+            Tone::Info => colour::MUTED,
+        };
+        let first = y;
+        for l in lines.iter().take(3) {
+            c.text(f.help, left + 12.0 * s, y + f.help.ascent as f32, l, if *tone == Tone::Info { colour::MUTED } else { ink });
+            y += line(f.help);
+        }
+        // The dot the Live mark has.
+        c.dot(left + 3.0 * s, first + f.help.ascent as f32 * 0.62, 3.0 * s, ink);
+        y += 6.0 * s;
+    }
+}
+/// A setting's card: label and help on the left; the choices and the mark on the right. Where its choices or
+/// arrows are goes into `layout` under entry `entry`.
+#[allow(clippy::too_many_arguments)]
+fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Setting, picked: bool, entry: usize, layout: &mut Layout) {
     use size::*;
     let (left, right) = (card.x0 + ROW_PAD_X * s, card.x1 - ROW_PAD_X * s);
     // The mark.
@@ -530,6 +815,7 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
             let atlas = if on { f.seg_on } else { f.seg };
             let tx = x + (sw - atlas.measure(v) as f32) / 2.0;
             c.text(atlas, tx, baseline(atlas, seg_box.y0, seg_box.h()), v, if on { colour::TEXT } else { colour::MUTED });
+            layout.choices.push((entry, i, seg_box));
             x += sw + 2.0 * s;
         }
         b.x0
@@ -538,19 +824,21 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
         let value = fit(f.label, &setting.shown, room - f.label.measure("\u{2039}  \u{203a}") as f32);
         let base = baseline(f.label, mid - 10.0 * s, 20.0 * s);
         let arrows = if picked { colour::VIOLET } else { colour::MUTED };
-        let x = c.text_right(f.label, controls_right, base, "\u{203a}", arrows);
-        let x = c.text_right(f.label, x - 8.0 * s, base, &value, colour::TEXT);
-        c.text_right(f.label, x - 8.0 * s, base, "\u{2039}", arrows)
+        let after = c.text_right(f.label, controls_right, base, "\u{203a}", arrows);
+        let x = c.text_right(f.label, after - 8.0 * s, base, &value, colour::TEXT);
+        let before = c.text_right(f.label, x - 8.0 * s, base, "\u{2039}", arrows);
+        // The arrows' boxes, wider than their marks for the mouse.
+        let half = SEG_HEIGHT * s / 2.0;
+        layout.steps.push((entry, -1, Rect { x0: before - 8.0 * s, y0: mid - half, x1: x - 2.0 * s, y1: mid + half }));
+        layout.steps.push((entry, 1, Rect { x0: after - 2.0 * s, y0: mid - half, x1: controls_right + 8.0 * s, y1: mid + half }));
+        before
     };
     // Label and help.
     let text_w = (controls_left - 16.0 * s - left).max(40.0 * s);
     let lines = if setting.help.is_empty() { Vec::new() } else { wrap(f.help, &setting.help, text_w) };
     let block = f.label.height() as f32 + lines.len().min(2) as f32 * f.help.height() as f32 * 0.95;
     let mut y = mid - block / 2.0;
-    let label_end = c.text(f.label, left, y + f.label.ascent as f32, &fit(f.label, &setting.label, text_w), colour::TEXT);
-    if setting.changed {
-        c.dot(label_end + 8.0 * s, y + f.label.ascent as f32 * 0.62, 3.0 * s, colour::VIOLET);
-    }
+    c.text(f.label, left, y + f.label.ascent as f32, &fit(f.label, &setting.label, text_w), colour::TEXT);
     y += f.label.height() as f32;
     for line in lines.iter().take(2) {
         c.text(f.help, left, y + f.help.ascent as f32, line, colour::MUTED);
@@ -573,6 +861,38 @@ mod tests {
             mark,
             changed: false,
         }
+    }
+
+    fn view() -> MenuView {
+        MenuView {
+            pages: vec!["Picture".into(), "Display".into(), "Tools".into()],
+            page: 1,
+            lead: "Rows marked Live change the picture now".into(),
+            note: Some(("1 change waiting".into(), false)),
+            entries: vec![
+                Entry::Group("Window".into()),
+                Entry::Setting(setting(&["16:9", "21:9", "32:9", "Screen"], 0, Mark::Restart)),
+                Entry::Setting(setting(&["Default (K)", "K transformer", "J transformer", "M transformer", "L transformer", "x", "y"], 1, Mark::Live)),
+            ],
+            selected: Some(1),
+            buttons: vec![("Save for next start".into(), ButtonKind::Ghost), ("Save and restart now".into(), ButtonKind::Primary)],
+            button: None,
+            device: Device::Keyboard,
+            lang: Lang::En,
+            detail: Some(Detail {
+                title: "Window shape".into(),
+                text: "The shape of the game's window.".into(),
+                choices: vec!["16:9".into(), "21:9".into()],
+                chosen: Some(0),
+                status: vec![("Applies at the next start".into(), Tone::Warn)],
+            }),
+            hover: None,
+            first: None,
+        }
+    }
+
+    fn centre(r: &Rect) -> (f32, f32) {
+        ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0)
     }
 
     #[test]
@@ -598,36 +918,134 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_scrolls_no_further_than_the_last_card() {
+        let h = [10.0; 20];
+        assert_eq!(window_from(&h, 0, 55.0), (0, 5));
+        assert_eq!(window_from(&h, 7, 55.0), (7, 12));
+        assert_eq!(window_from(&h, 99, 55.0), (15, 20), "the last card ends the window");
+        assert_eq!(window_from(&[10.0; 3], 2, 55.0), (0, 3), "all fit: from the top");
+    }
+
+    #[test]
     fn the_menu_paints_at_its_size_with_its_parts() {
-        let view = MenuView {
-            pages: vec!["Picture".into(), "Display".into()],
-            page: 1,
-            lead: "Rows marked Live change the picture now".into(),
-            note: Some(("1 change waiting".into(), false)),
-            entries: vec![
-                Entry::Group("Window".into()),
-                Entry::Setting(setting(&["16:9", "21:9", "32:9", "Screen"], 0, Mark::Restart)),
-                Entry::Setting(setting(&["Default (K)", "K transformer", "J transformer", "M transformer", "L transformer"], 1, Mark::Live)),
-            ],
-            selected: Some(1),
-            buttons: vec![("Save for next start".into(), ButtonKind::Ghost), ("Save and restart now".into(), ButtonKind::Primary)],
-            button: None,
-            device: Device::Keyboard,
-            lang: Lang::En,
-        };
+        let view = view();
         let mut fonts = Type::new(Box::new(Dots));
         let c = paint(&view, 1000, &mut fonts);
-        assert_eq!((c.w, c.h), (900, 780));
+        assert_eq!((c.w, c.h), (1120, 790));
         assert_eq!(c.at(0, 0)[3], 0, "rounded corner");
-        assert_eq!(c.at(100, 400), colour::RAIL, "the rail");
+        assert_eq!(c.at(600, 20), colour::RAIL, "the header band");
         let pad = MenuView { device: Device::Pad, ..view };
-        assert_eq!(paint(&pad, 1000, &mut fonts).w, 900);
+        assert_eq!(paint(&pad, 1000, &mut fonts).w, 1120);
+    }
+
+    #[test]
+    fn a_narrow_picture_gets_a_smaller_menu() {
+        assert_eq!(scale_for(1920, 1000), 1000.0 * MOST_HIGH / size::HEIGHT, "by the height share");
+        assert!(scale_for(800, 1200) * size::WIDTH <= 800.0 * MOST_WIDE);
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1080), (1024, 768), (3840, 2160)] {
+            let s = scale_for(w, h);
+            assert!(s * size::WIDTH <= w as f32 * MOST_WIDE + 0.5 && s * size::HEIGHT <= h as f32 * MOST_HIGH + 0.5, "{w}x{h}");
+        }
+        assert!(scale_for(3840, 2160) <= scale(2160));
     }
 
     #[test]
     fn the_menu_stands_in_the_middle() {
         assert_eq!(origin(1920, 1080, (972, 842)), (474, 119));
         assert_eq!(origin(800, 600, (972, 842)), (0, 0));
+    }
+
+    #[test]
+    fn a_click_on_a_tab_names_its_page() {
+        let view = view();
+        let mut fonts = Type::new(Box::new(Dots));
+        for s in [0.72, 1.0, 2.16] {
+            let (_, _, layout) = paint_scaled(&view, s, &mut fonts);
+            assert_eq!(layout.tabs.len(), view.pages.len());
+            for (i, tab) in layout.tabs.iter().enumerate() {
+                let (x, y) = centre(tab);
+                assert_eq!(hit(&layout, x, y), Some(Hit::Tab(i)), "scale {s}");
+                assert_eq!(spot(&layout, x, y), Some(Spot::Tab(i)));
+            }
+            // Left to right, not overlapping, inside the menu.
+            for pair in layout.tabs.windows(2) {
+                assert!(pair[0].x1 <= pair[1].x0 + 0.01, "{pair:?}");
+            }
+            assert!(layout.tabs.last().unwrap().x1 <= layout.size.0 as f32);
+            assert_eq!(hit(&layout, 2.0, 2.0), None, "the corner is nothing");
+        }
+    }
+
+    #[test]
+    fn too_many_tabs_scroll_to_the_page_shown() {
+        // All fit: from the left.
+        assert_eq!(strip(&[10.0; 5], 4, 60.0), (0, 0.0));
+        // Not all: the page shown ends the strip, whole.
+        assert_eq!(strip(&[10.0; 9], 0, 35.0), (0, 0.0));
+        assert_eq!(strip(&[10.0; 9], 8, 35.0), (6, -60.0));
+        assert_eq!(strip(&[10.0; 9], 5, 35.0), (3, -30.0));
+        let mut v = view();
+        v.pages = (0..9).map(|i| format!("A rather long page name {i}")).collect();
+        let mut fonts = Type::new(Box::new(Dots));
+        for page in [0, 4, 8] {
+            v.page = page;
+            let (_, _, layout) = paint_scaled(&v, 1.0, &mut fonts);
+            assert_eq!(layout.tabs.len(), 9);
+            let shown: Vec<&Rect> = layout.tabs.iter().filter(|r| r.w() > 0.0).collect();
+            assert!(shown.len() < 9, "they do not all fit");
+            for r in &shown {
+                assert!(r.x0 >= size::MAIN_PAD_X && r.x1 <= layout.size.0 as f32 - size::MAIN_PAD_X, "{r:?}");
+            }
+            let (x, y) = centre(&layout.tabs[page]);
+            assert_eq!(hit(&layout, x, y), Some(Hit::Tab(page)), "the page shown is on the strip");
+        }
+    }
+
+    #[test]
+    fn every_page_name_fits_one_strip_at_1080p() {
+        use crate::i18n::{LANGS, tr_in};
+        let pages = ["Picture", "Lighting", "Memory", "Frame generation", "Display", "Stats", "Controls", "Tools", "Advanced"];
+        for lang in LANGS {
+            let mut v = view();
+            v.pages = pages.iter().map(|p| tr_in(lang, p).to_owned()).collect();
+            v.lang = lang;
+            let mut fonts = Type::new(Box::new(Dots));
+            let (_, _, layout) = paint_scaled(&v, scale_for(1920, 1080), &mut fonts);
+            assert!(layout.tabs.iter().all(|r| r.w() > 0.0), "{lang:?}: every tab on one line");
+        }
+    }
+    #[test]
+    fn a_click_on_a_card_its_choices_or_its_arrows_names_them() {
+        let view = view();
+        let mut fonts = Type::new(Box::new(Dots));
+        let (_, _, layout) = paint_scaled(&view, 1.0, &mut fonts);
+        // Both settings shown; the group heading is no card.
+        assert_eq!(layout.cards.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [1, 2]);
+        // The first: a segmented control of four.
+        let segs: Vec<_> = layout.choices.iter().filter(|(e, ..)| *e == 1).collect();
+        assert_eq!(segs.len(), 4);
+        for &&(entry, value, r) in &segs {
+            let (x, y) = centre(&r);
+            assert_eq!(hit(&layout, x, y), Some(Hit::Choice { entry, value }));
+        }
+        // The second has seven choices: `‹ value ›`, its arrows step back and forth.
+        let steps: Vec<_> = layout.steps.iter().filter(|(e, ..)| *e == 2).collect();
+        assert_eq!(steps.iter().map(|(_, st, _)| *st).collect::<Vec<_>>(), [-1, 1]);
+        for &&(entry, step, r) in &steps {
+            let (x, y) = centre(&r);
+            assert_eq!(hit(&layout, x, y), Some(Hit::Step { entry, step }));
+        }
+        assert!(steps[0].2.x1 <= steps[1].2.x0, "back is left of on");
+        // The label side of a card is the card.
+        let (_, card) = layout.cards[0];
+        assert_eq!(hit(&layout, card.x0 + 20.0, (card.y0 + card.y1) / 2.0), Some(Hit::Entry(1)));
+        assert_eq!(spot(&layout, card.x0 + 20.0, (card.y0 + card.y1) / 2.0), Some(Spot::Entry(1)));
+        // The buttons.
+        assert_eq!(layout.buttons.len(), 2);
+        for (i, b) in layout.buttons.iter().enumerate() {
+            let (x, y) = centre(b);
+            assert_eq!(hit(&layout, x, y), Some(Hit::Button(i)));
+        }
     }
 
     #[test]
@@ -648,7 +1066,7 @@ mod tests {
                     })
                 };
                 let view = MenuView {
-                    pages: ["Picture", "Lighting", "Memory", "Frame generation", "Display", "Stats panel", "Controls", "Tools", "Advanced"]
+                    pages: ["Picture", "Lighting", "Memory", "Frame generation", "Display", "Stats", "Controls", "Tools", "Advanced"]
                         .iter()
                         .map(|p| t(p))
                         .collect(),
@@ -657,9 +1075,9 @@ mod tests {
                     note: Some((t("Reset. Play defaults at the next start"), true)),
                     entries: vec![
                         Entry::Group(t("DLSS frame generation")),
-                        card("Frame gen (not with ray tr.)", "Live between 2x and 6x once it runs; turning it on needs a restart", &["Off", "2x", "3x", "4x", "5x", "6x"], Mark::Restart),
-                        card("Picture in another shape", "How the 16:9 picture fills a wider window", &["Auto", "Bars", "Stretch"], Mark::Live),
-                        card("Texture recheck (oil test)", "", &["Off", "Every 60 frames", "Every 15 frames"], Mark::Restart),
+                        card("DLSS frame generation", "3x and more: RTX 50. With ray tracing, only if asked for.", &["Off", "2x", "3x", "4x", "5x", "6x"], Mark::Restart),
+                        card("Fill the window", "How a 16:9 picture fills a wider window.", &["Auto", "Black bars", "Stretch to fill"], Mark::Live),
+                        card("Texture recheck", "", &["Off", "Every 60 frames", "Every 15 frames"], Mark::Restart),
                     ],
                     selected: Some(1),
                     buttons: vec![
@@ -670,15 +1088,26 @@ mod tests {
                     button: None,
                     device,
                     lang,
+                    detail: Some(Detail {
+                        title: t("DLSS frame generation"),
+                        text: t("3x and more: RTX 50. With ray tracing, only if asked for."),
+                        choices: ["Off", "2x", "3x", "4x", "5x", "6x"].iter().map(|v| t(v)).collect(),
+                        chosen: Some(0),
+                        status: vec![(t("Applied at the next start"), Tone::Warn)],
+                    }),
+                    hover: None,
+                    first: None,
                 };
-                for height in [720, 1080, 2160] {
+                for (width, height) in [(1280, 720), (1920, 1080), (3840, 2160), (1024, 768)] {
                     let mut fonts = Type::new(Box::new(Dots));
-                    let (c, footer) = paint_laid_out(&view, height, &mut fonts);
-                    let s = scale(height);
+                    let s = scale_for(width, height);
+                    let (c, footer, layout) = paint_scaled(&view, s, &mut fonts);
                     assert!(footer.hints_end <= footer.buttons_left, "{lang:?} {device:?} {height}: {footer:?}");
                     assert!(footer.buttons_left >= size::MAIN_PAD_X * s, "{lang:?} {height}: buttons off the menu");
                     assert!(footer.close_shown, "{lang:?} {device:?} {height}: the key that closes it is shown");
                     assert_eq!(c.w as f32, (size::WIDTH * s).round());
+                    assert!(c.w as u32 <= width, "{lang:?} {width}x{height}: wider than the picture");
+                    assert_eq!(layout.tabs.len(), 9);
                 }
             }
         }
