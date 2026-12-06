@@ -440,6 +440,8 @@ struct Card {
     has_sent: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Bytes [`by_address`] counted in its card total for this copy (0: none).
+    on_card: u64,
 }
 
 impl Card {
@@ -4617,6 +4619,9 @@ impl Drop for Shadow {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
+            if card.on_card != 0 {
+                BY_ADDRESS_CARD.fetch_sub(card.on_card, Ordering::Relaxed);
+            }
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -7157,6 +7162,7 @@ impl Shadow {
                 has_dirty: Default::default(),
                 has_sent: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                on_card: 0,
             });
         }
         let shadow = Arc::new(shadow);
@@ -7328,6 +7334,7 @@ mod land_tests {
                 has_dirty: Default::default(),
                 has_sent: Default::default(),
             size: len as u64,
+            on_card: 0,
         });
         Some(shadow)
     }
@@ -7862,6 +7869,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 has_dirty: Default::default(),
                 has_sent: Default::default(),
                     size,
+                    on_card: 0,
                 };
                 (on_card, Some(card))
             }
@@ -8064,18 +8072,26 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `LEONIDA_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("LEONIDA_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    // (Counted only while the copy is on the card, and counted down when it goes.)
+    let on_card = if room && BY_ADDRESS_CARD.fetch_add(len, Ordering::Relaxed) + len <= most {
+        let buffer = host.uav_buffer(len);
+        if buffer.is_none() {
+            BY_ADDRESS_CARD.fetch_sub(len, Ordering::Relaxed);
+        }
+        buffer
     } else {
+        if room {
+            BY_ADDRESS_CARD.fetch_sub(len, Ordering::Relaxed);
+        }
         None
     };
+    let counted = if on_card.is_some() { len } else { 0 };
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
@@ -8098,12 +8114,16 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         has_dirty: Default::default(),
         has_sent: Default::default(),
         size: len,
+        on_card: counted,
     });
     let shadow = Arc::new(shadow);
     note_carded(&shadow);
     elide::made(&shadow);
     Some(shadow)
 }
+
+/// Bytes of [`by_address`] copies on the card's own memory now.
+static BY_ADDRESS_CARD: AtomicU64 = AtomicU64::new(0);
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
@@ -8199,6 +8219,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 has_dirty: Default::default(),
                 has_sent: Default::default(),
                 size: len,
+                on_card: 0,
             };
             // (Counted where it was made: `window_card_for`.)
             (on_card, Some(card))
