@@ -103,10 +103,12 @@ impl Heap {
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
-    let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    let apu = lock(&HEAP).take(u32::try_from(layout.size()).ok()?, align as u32)?;
+    // Allocated and zeroed with the lock let go (the APU range is taken already): a load's blocks of 32 MB
+    // and more do not hold the decoder and the mixer, which look addresses up in the same heap.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let mut heap = lock(&HEAP);
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
