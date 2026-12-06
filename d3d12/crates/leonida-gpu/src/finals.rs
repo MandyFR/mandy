@@ -73,7 +73,7 @@ fn finals_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Fina
 /// Counts for the commit breakdown and the journal: ranges made, ended by a write of ours, ended by the title's
 /// release; ranges final now and their bytes; bytes of refresh asks passed over; bytes a copy took once; bytes of
 /// host copies let go early because they lay in final ranges; ranges whose bytes changed (the check).
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const MADE: usize = 0;
 const ENDED_BY_US: usize = 1;
 const ENDED_BY_TITLE: usize = 2;
@@ -83,6 +83,25 @@ const SKIPPED_BYTES: usize = 5;
 const TAKEN_BYTES: usize = 6;
 const LET_GO_BYTES: usize = 7;
 const CHANGED: usize = 8;
+/// Refreshes passed over without asking the write watch (one per refresh, whatever its bytes).
+const ASKS_AVOIDED: usize = 9;
+/// Per frame: the frame the count below is for, its count so far, the count of the frame before, and the frame
+/// of the first avoided ask (plus one; 0 none yet). Racy by a few asks at a frame's edge, which is fine for a count.
+static FRAME_ASKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A refresh was passed over without asking the write watch.
+fn ask_avoided() {
+    COUNTS[ASKS_AVOIDED].fetch_add(1, Relaxed);
+    let frame = crate::frame::current();
+    let _ = FRAME_ASKS[3].compare_exchange(0, frame + 1, Relaxed, Relaxed);
+    let seen = FRAME_ASKS[0].load(Relaxed);
+    if seen != frame && FRAME_ASKS[0].compare_exchange(seen, frame, Relaxed, Relaxed).is_ok() {
+        // The frame moved on: what was counted is the last frame's. (A frame with no ask leaves 0 only if the
+        // next one is the very next; older counts stand until a frame with asks comes.)
+        FRAME_ASKS[2].store(FRAME_ASKS[1].swap(0, Relaxed), Relaxed);
+    }
+    FRAME_ASKS[1].fetch_add(1, Relaxed);
+}
 /// Bytes the copies hold at their ranges' current generation (a range counts once per copy), and entries of
 /// [`Held`] alive.
 static HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -164,11 +183,15 @@ pub(crate) fn make(start: usize, end: usize, origin: usize) -> u64 {
             check: Check::default(),
         }),
     );
-    COUNTS[MADE].fetch_add(1, Relaxed);
+    let first = COUNTS[MADE].fetch_add(1, Relaxed) == 0;
     COUNTS[NOW].fetch_add(1, Relaxed);
     COUNTS[NOW_BYTES].fetch_add((end - start) as u64, Relaxed);
     SPAN[0].fetch_min(start, Relaxed);
     SPAN[1].fetch_max(end, Relaxed);
+    drop(map);
+    if first && let Some(line) = line() {
+        tracing::info!("{line}");
+    }
     generation
 }
 
@@ -368,6 +391,7 @@ pub(crate) fn plan(held: &Held, from: usize, to: usize) -> Option<Plan> {
     }
     if skipped != 0 {
         COUNTS[SKIPPED_BYTES].fetch_add(skipped, Relaxed);
+        ask_avoided();
     }
     for f in passed {
         check_passed(f);
@@ -400,6 +424,7 @@ pub(crate) fn all_held(held: &Held, from: usize, to: usize) -> bool {
     drop(h);
     if all {
         COUNTS[SKIPPED_BYTES].fetch_add((to - from) as u64, Relaxed);
+        ask_avoided();
         for f in &over {
             check_passed(f);
         }
@@ -424,6 +449,8 @@ pub(crate) struct Stats {
     pub(crate) taken: u64,
     pub(crate) let_go: u64,
     pub(crate) changed: u64,
+    /// Refreshes passed over without asking the write watch, since the start.
+    pub(crate) asks_avoided: u64,
     pub(crate) held: u64,
     pub(crate) own_bytes: u64,
 }
@@ -437,9 +464,17 @@ pub(crate) fn stats() -> Stats {
         taken: COUNTS[TAKEN_BYTES].load(Relaxed),
         let_go: COUNTS[LET_GO_BYTES].load(Relaxed),
         changed: COUNTS[CHANGED].load(Relaxed),
+        asks_avoided: COUNTS[ASKS_AVOIDED].load(Relaxed),
         held: HELD[0].load(Relaxed),
         own_bytes: (ranges + HELD[1].load(Relaxed)) * ENTRY_BYTES,
     }
+}
+
+/// Asks avoided a frame on average, from the frame of the first one.
+fn per_frame(total: u64) -> f64 {
+    let first = FRAME_ASKS[3].load(Relaxed).saturating_sub(1);
+    let frames = crate::frame::current().saturating_sub(first).max(1);
+    total as f64 / frames as f64
 }
 
 /// The journal's line about the ranges (every 10 s with `LEONIDA_COMMIT_BREAKDOWN`, and at the first range).
@@ -452,7 +487,7 @@ pub(crate) fn line() -> Option<String> {
     Some(format!(
         "streamed final ranges: {} now ({:.1} MB), {} made, {} ended by the title's releases, {} by writes of ours; \
          copies took {:.1} MB once, {:.1} MB of refresh asks passed over, {:.1} MB held now, {:.1} MB of host copies let go early; \
-         {} ranges whose bytes changed while final (the check, expected 0)",
+         {} write-watch asks avoided since the start, {} in the last whole frame and {:.0} a frame on average;          {} ranges whose bytes changed while final (the check, expected 0)",
         s.ranges,
         s.range_bytes as f64 / MB,
         COUNTS[MADE].load(Relaxed),
@@ -462,6 +497,9 @@ pub(crate) fn line() -> Option<String> {
         s.skipped as f64 / MB,
         s.held as f64 / MB,
         s.let_go as f64 / MB,
+        s.asks_avoided,
+        FRAME_ASKS[2].load(Relaxed),
+        per_frame(s.asks_avoided),
         s.changed,
     ))
 }
@@ -555,7 +593,7 @@ fn check_passed(f: &Arc<Final>) {
 #[cfg(test)]
 pub(crate) fn clear_for_tests() {
     finals_mut().clear();
-    for c in &COUNTS {
+    for c in COUNTS.iter().chain(&FRAME_ASKS) {
         c.store(0, Relaxed);
     }
 }
@@ -727,5 +765,31 @@ mod tests {
             assert_eq!(stats().held, before + 0x2000);
         }
         assert_eq!(stats().held, before);
+    }
+
+    #[test]
+    fn the_line_says_the_asks_avoided_in_total_and_per_frame() {
+        let _t = fresh();
+        assert!(line().is_none(), "nothing made, nothing said");
+        make(A, A + 0x4000, A);
+        let said = line().expect("said once a range is made");
+        assert!(said.contains("0 write-watch asks avoided since the start, 0 in the last whole frame"), "{said}");
+        assert!(said.starts_with("streamed final ranges: 1 now"), "{said}");
+        let held = Held::default();
+        for (a, b, f) in plan(&held, A, A + 0x4000).unwrap().take {
+            held.mark(&f, a, b);
+        }
+        // Three refreshes passed over in this frame (one by `plan`, two by `all_held`), then the next frame begins.
+        assert!(all_held(&held, A, A + 0x4000));
+        assert!(all_held(&held, A, A + 0x1000));
+        assert!(plan(&held, A, A + 0x4000).unwrap().take.is_empty());
+        assert_eq!(stats().asks_avoided, 3);
+        crate::frame::test_advance();
+        assert!(all_held(&held, A, A + 0x4000));
+        let said = line().unwrap();
+        // (Other tests may move the frame counter meanwhile: the last frame's own count is not pinned.)
+        assert!(said.contains("4 write-watch asks avoided since the start, "), "{said}");
+        assert!(said.contains(" in the last whole frame and "), "{said}");
+        assert!(said.contains("MB of refresh asks passed over"), "{said}");
     }
 }
