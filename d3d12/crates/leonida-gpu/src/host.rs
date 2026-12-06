@@ -10368,10 +10368,17 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        // The shared copies this list used before, for the first use of one (`alias_in_list`).
+        let earlier = if copy.shared && crate::poolshare::enabled() && !states.contains_key(&key) {
+            shared_before(&states, &copy)
+        } else {
+            Vec::new()
+        };
+        let moved = match states.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted, wanted, copy.clone()));
                 self.changed_something();
                 #[cfg(feature = "diagnostics")]
                 crate::texture::alias_source_moved(texture, wanted);
@@ -10385,6 +10392,42 @@ impl HostList {
                     crate::texture::alias_source_moved(texture, wanted);
                 }
                 (before != wanted).then_some((texture, before))
+            }
+        };
+        drop(states);
+        if !earlier.is_empty() {
+            self.alias_in_list(&copy, &earlier, wanted);
+        }
+        moved
+    }
+
+    /// Leonida: a shared host copy (`crate::poolshare`) is used for the first time in this list after copies that
+    /// overlap it were used earlier in it: D3D12 wants an aliasing barrier between the uses of two resources that
+    /// share memory, and a render target or a depth texture discarded (or cleared) before its first use after
+    /// that. The prelude cannot do either: it comes before every use of the list and holds back from copies that
+    /// overlap another of the list. Recorded here, at the copy's first use, from the state the list expects it
+    /// in (`wanted`: where the prelude leaves it), through a state a discard is allowed in and back.
+    /// Not covered: a copy used again after one that overlaps it took the memory in between (what the title reads
+    /// of it then is the other's: the title's fault, and a discard would only add to it); the first copy used in
+    /// the list is left to the prelude, which holds back from it too.
+    fn alias_in_list(&self, copy: &crate::resource::HostTexture, earlier: &[ID3D12Resource], wanted: u32) {
+        let barriers: Vec<_> =
+            earlier.iter().map(|before| crate::poolshare::aliasing_between(Some(before), &copy.texture)).collect();
+        // SAFETY: an open list and live textures.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+        // SAFETY: a plain query on a live resource.
+        let flags = unsafe { copy.texture.GetDesc() }.Flags;
+        if let Some(state) = crate::poolshare::discard_state(flags) {
+            let state_of = |s: u32| D3D12_RESOURCE_STATES(s as i32);
+            if wanted != state {
+                // SAFETY: as above.
+                unsafe { self.list.ResourceBarrier(&[transition(&copy.texture, state_of(wanted), state_of(state))]) };
+            }
+            // SAFETY: as above; the texture is in a state a discard is allowed in.
+            unsafe { self.list.DiscardResource(&copy.texture, None) };
+            if wanted != state {
+                // SAFETY: as above.
+                unsafe { self.list.ResourceBarrier(&[transition(&copy.texture, state_of(state), state_of(wanted))]) };
             }
         }
     }
@@ -16129,6 +16172,13 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// The textures of the shared host copies in `states` that overlap `copy` ([`crate::poolshare::sharing`]).
+fn shared_before(states: &States, copy: &crate::resource::HostTexture) -> Vec<ID3D12Resource> {
+    let others: Vec<&ID3D12Resource> =
+        states.values().filter(|(_, _, c)| c.shared).map(|(_, _, c)| &c.texture).collect();
+    crate::poolshare::sharing(&copy.texture, &others).into_iter().map(|i| others[i].clone()).collect()
 }
 
 pub(crate) fn transition(
