@@ -10292,10 +10292,12 @@ impl Host {
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        // The texture block's copies and uploads, ahead of everything of the submission, before the lists' states are
-        // prepared (their textures are in the states the submissions before left them in); nothing without
-        // `LEONIDA_EVENT_MEMORY`.
-        let event_lists = if crate::event_memory::on() { self.event_lists(this_submission) } else { Vec::new() };
+        // The texture block's sends, ahead of everything of the submission, before the lists' states are prepared (their
+        // textures are in the states the submissions before left them in): the pieces' bytes on the copy queue, the rest
+        // each a send of its own on the host queue, as the model's; nothing without `LEONIDA_EVENT_MEMORY`.
+        if crate::event_memory::on() {
+            self.event_sends(this_submission);
+        }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
@@ -10567,11 +10569,6 @@ impl Host {
         // The reserved buffers' mappings, on the queue ahead of the lists (`crate::sparse`, `LEONIDA_EVENT_MEMORY`; nothing
         // without).
         crate::sparse::send(self);
-        // The texture block's lists, first of all.
-        for list in event_lists.into_iter().rev() {
-            lists.insert(0, Some(list));
-            firsts.iter_mut().for_each(|first| *first += 1);
-        }
         // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
         // `LEONIDA_EVENT_MEMORY`; nothing without).
         let mut fed_listed = false;

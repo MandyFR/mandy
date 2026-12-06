@@ -2,9 +2,10 @@
 //! (`crate::pieces`), the textures taken back to their resting state, the mip handles' copies (`crate::mips`) and the
 //! texture events' uploads (`crate::texevents`).
 //!
-//! The model sends each as a submission of its own on its graphics queue; ours runs the lists of a submission on one
-//! host queue, so each is recorded in a list that goes first among the submission's lists, as the fed heap's and the
-//! buffer objects' copies are (`crate::heapfeed`, `crate::objfeed`). Nothing here runs without the switch.
+//! The same path as the model's: the pieces' bytes go to the copy queue (`crate::copy_queue`, behind the tile mappings,
+//! the host queue going behind them by the submission's own wait), and each of the others is a submission of its own,
+//! sent at once on the host queue (the model's graphics queue) ahead of the submission's lists, not a list among them.
+//! Nothing here runs without the switch.
 
 use std::sync::Mutex;
 
@@ -84,21 +85,29 @@ fn record(device: &ID3D12Device, number: u64, what: &str, record: impl FnOnce(&I
 
 impl Host {
     /// Ahead of submission `number`'s lists, under the submission lock, before the lists' states are prepared: what
-    /// the texture block queued, as lists that go first, in this order (the pieces' bytes go on the copy queue where
-    /// there is one, and are not lists then).
-    pub(crate) fn event_lists(&self, number: u64) -> Vec<ID3D12CommandList> {
-        let mut lists = Vec::new();
-        self.pieces_send(number, &mut lists);
-        lists.extend(self.rest_send(number));
-        lists.extend(self.mips_send(number));
-        self.texture_send(number, &mut lists);
-        lists
+    /// the texture block queued, sent in this order, each on its own: the pieces' bytes, the textures back to rest,
+    /// the mip handles' copies, the texture events' uploads. None is among the submission's lists.
+    pub(crate) fn event_sends(&self, number: u64) {
+        self.pieces_send(number);
+        self.send_now(self.rest_send(number));
+        self.send_now(self.mips_send(number));
+        self.texture_send(number);
+    }
+
+    /// `list`, if any, as a submission of its own on the host queue, ahead of the submission's lists (the model's send
+    /// on its graphics queue: its own `ExecuteCommandLists` call, made while the rest of the submission is still
+    /// being prepared).
+    fn send_now(&self, list: Option<ID3D12CommandList>) {
+        let Some(list) = list else { return };
+        // SAFETY: a closed list of the host queue's type, kept until the submission has finished (its recorder).
+        unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
+        self.card_sent();
     }
 
     /// The pieces' bytes waiting to go up (`crate::pieces`), ahead of everything of the submission. A piece's memory is
     /// a chunk of a reserved buffer, mapped on the host queue (`crate::sparse`): the mappings of every chunk taken so
     /// far go out first here, and the copy queue goes behind them.
-    fn pieces_send(&self, number: u64, lists: &mut Vec<ID3D12CommandList>) {
+    fn pieces_send(&self, number: u64) {
         let copies = crate::pieces::take();
         if copies.is_empty() {
             return;
@@ -109,13 +118,15 @@ impl Host {
             let refs: Vec<crate::copy_queue::Copy<'_>> =
                 copies.iter().map(|c| crate::copy_queue::Copy { to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len }).collect();
             crate::copy_queue::send(&self.device, number, &refs);
-        } else if let Some(list) = record(&self.device, number, "the pieces' copies", |list| {
-            for c in &copies {
-                // SAFETY: both buffers live (kept until `number` has finished, below).
-                unsafe { list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len) };
-            }
-        }) {
-            lists.push(list);
+        } else {
+            // No copy queue (`LEONIDA_EVENT_COPY_QUEUE=0`, or none could be made): the bytes go up in a send of their
+            // own on the host queue, ahead of the lists, never in them.
+            self.send_now(record(&self.device, number, "the pieces' copies", |list| {
+                for c in &copies {
+                    // SAFETY: both buffers live (kept until `number` has finished, below).
+                    unsafe { list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len) };
+                }
+            }));
         }
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started): the upload memory and the buffer written.
@@ -290,9 +301,9 @@ impl Host {
     /// the drain to the shader-read state, where they stay; then the slots the events wrote are made, but those held
     /// on what they showed (`crate::texevents::hold`); then the held slots whose texture's copy now runs before
     /// every list that may read them, or whose texture left the registry.
-    fn texture_send(&self, number: u64, lists: &mut Vec<ID3D12CommandList>) {
+    fn texture_send(&self, number: u64) {
         if let Some(drained) = crate::texevents::take() {
-            lists.extend(self.texture_drain(number, drained));
+            self.send_now(self.texture_drain(number, drained));
         }
         let due = crate::texevents::due();
         if !due.is_empty() {

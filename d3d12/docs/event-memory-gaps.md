@@ -386,13 +386,20 @@ objects the title creates are told to `texevents` (the host copy of one it fills
   of its resting state is told to `host::texsend::rest_texture` (in `prepare_prelude`), and the next submission takes it
   back to rest in a list of its own ahead of the drains, so `mips`' and `texevents`' drains find it resting as in the
   model. It is in no table of textures the host fills (`textures()`, `copied()`): no sweep or idle release takes it.
-- `host/texsend.rs` is the model's `pieces_send`, `texture_send`, `texture_drain` and `mips_send`. The model sends each
-  as submissions on its graphics queue; ours records each in a list that goes first among the submission's lists (as the
-  fed heap's and the buffer objects' copies do), called before the lists' states are prepared. The pieces' bytes go on
-  the copy queue when there is one (behind the tile mappings, `copy_queue::behind_tiles`), else in a list. Left out: the
-  model's `graphics_send` (nothing to order against a send queue), `cardzones`/`submitzones` markers, `card_sent`,
-  `keep_small` (the recorders are reused once the submission has finished), `object_send` (the video planes'
-  uploads: `texevents::take_objects` is not drained yet, no video hook exists here).
+- `host/texsend.rs` is the model's `pieces_send`, `texture_send`, `texture_drain` and `mips_send`, on the model's path:
+  the pieces' bytes go to the copy queue (`copy_queue::send`, after `copy_queue::behind_tiles` and the tile mappings'
+  send; the host queue goes behind them by the submission's own `copy_queue::signal`/`behind`, as the model's
+  `behind_copies`); the mip handles' copies and the texture events' uploads are each a submission of its own, an
+  `ExecuteCommandLists` call made at once on the host queue (the model's graphics queue), in the model's order (mips,
+  then the drain, then the slots' flips), ahead of the submission's lists and not among them. An earlier version put them
+  in lists at the head of the submission's own call: that is the difference that cost 45 % of the frame rate, and it is
+  gone. The model sends the textures' uploads on its graphics queue, not on the copy queue (their copies move
+  textures between states, which a copy queue cannot do); only the pieces' buffer bytes use the copy queue.
+  Differences: with the copy queue off (`LEONIDA_EVENT_COPY_QUEUE=0`, which the model has no equivalent of) the pieces' bytes
+  are a send of their own on the host queue, never a head list. The model's `graphics_send` (an order behind its
+  compute flights: ours has no compute queue), `sends_signal`, `cardzones`/`submitzones` markers, `keep_small` (the
+  recorders are reused once the submission has finished) and `object_send` (the video planes' uploads: no video hook
+  here) are left out; `card_sent` is called after each send as the model does.
 - `slotfree` against ours `view_slot_return`: with the switch on, the loader's detour of the title's view slot free is
   placed whatever `LEONIDA_VIEW_SLOT_RETURN` says, tells `view_slot_return::freed`, which calls
   `texevents::slot_freed` and `slotfree::defer`, and does **not** run the title's function (the layer calls it, `slotfree::placed`,
