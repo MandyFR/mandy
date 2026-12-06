@@ -96,6 +96,29 @@ fn listed(text: &str) -> Vec<Sampler> {
         .collect()
 }
 
+/// The compute probes of the check keep the library names that runs before
+/// the drawn probes stored them under, so the first run after the change
+/// still holds the places against them; the drawn ones have names of their
+/// own. (The code before the drawn probes: the entry written out.)
+#[test]
+fn the_compute_probes_keep_their_names() {
+    let upto = b"a list up to a sampler";
+    for (compares, source) in [(false, PLAIN), (true, COMPARING)] {
+        let before = source.replace("ENTRY {", "[numthreads(1, 1, 1)]\nvoid main() {");
+        let before = crate::host::compile(
+            &format!("#define NUMBER 0.0\n{before}"),
+            s!("main"),
+            s!("cs_5_1"),
+        )
+        .expect("compiled");
+        let before = library::name("static sampler place", upto, &[&before[..]], "");
+        let compute = Stage::new(compares, false).expect("compiled");
+        assert_eq!(compute.name(upto), before, "compares: {compares}");
+        let drawn = Stage::new(compares, true).expect("compiled");
+        assert_ne!(drawn.name(upto), before, "compares: {compares}");
+    }
+}
+
 #[test]
 fn a_line_is_a_sampler_only_when_whole() {
     let s = Sampler::of(&sampler("5p", 2, true));
@@ -255,18 +278,6 @@ fn source(samplers: usize, number: u32, pixel: bool) -> String {
     text
 }
 
-const VERTEX: &str = "float4 main(uint n : SV_VertexID) : SV_Position {
-    float2 p = float2((n << 1) & 2, n & 2);
-    return float4(p * 2.0 - 1.0, 0.5, 1.0);
-}";
-
-fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
-    D3D12_SHADER_BYTECODE {
-        pShaderBytecode: bytes.as_ptr().cast(),
-        BytecodeLength: bytes.len(),
-    }
-}
-
 /// A test pipeline: `kind` is `c` (compute, by its description), `s`
 /// (compute, by a stream) or `g` (graphics); `name` its library name, or
 /// none to have the driver make it. With the milliseconds the library or
@@ -301,8 +312,8 @@ fn pipeline(
             "g" => {
                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(root),
-                    VS: code(&vs),
-                    PS: code(&ps),
+                    VS: bytecode(&vs),
+                    PS: bytecode(&ps),
                     SampleMask: u32::MAX,
                     RasterizerState: D3D12_RASTERIZER_DESC {
                         FillMode: D3D12_FILL_MODE_SOLID,
@@ -337,14 +348,14 @@ fn pipeline(
                         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
                         root.as_raw(),
                     ),
-                    cs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, code(&cs)),
+                    cs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, bytecode(&cs)),
                 };
                 stream_pipeline(device, &mut stream, name)
             }
             _ => {
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(root),
-                    CS: code(&cs),
+                    CS: bytecode(&cs),
                     ..Default::default()
                 };
                 library::pipeline(
@@ -673,6 +684,7 @@ fn a_run() {
                                     root: root.clone(),
                                     pso,
                                     constants: [0; 4],
+                                    drawn: false,
                                 }],
                                 1,
                             )
@@ -1292,7 +1304,10 @@ fn pipelines_with_static_samplers_come_from_the_library() {
         );
     }
     // Loaded with no care for the places (`=1`) such a run reads wrong
-    // (the plain names are not in this library: stored now, loaded next).
+    // (the plain names are not in this library: stored now, loaded next):
+    // on 616.64 every pipeline; on 621.01, 621.24 and 621.40 the graphics
+    // one in every run, and on 621.40 (RTX 5090) the compute ones only at
+    // times.
     let plain = format!("host;{three};save");
     run(dir.path(), Some("1"), &plain).unwrap();
     let careless = run(dir.path(), Some("1"), &format!("make=50,51;{plain}")).unwrap();
@@ -1301,7 +1316,16 @@ fn pipelines_with_static_samplers_come_from_the_library() {
         careless
             .pipes
             .iter()
-            .all(|p| p.usage == "plain" && p.loaded && p.wrong > 0)
+            .all(|p| p.usage == "plain" && p.loaded),
+        "{careless:?}"
+    );
+    assert!(
+        careless
+            .pipes
+            .iter()
+            .filter(|p| p.kind == "g")
+            .all(|p| p.wrong > 0),
+        "with no care for the places a graphics pipeline read right: {careless:?}"
     );
     // And a run like the others afterwards is as it was: all loaded, right.
     let last = run(dir.path(), None, &all).unwrap();
