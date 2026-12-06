@@ -8,6 +8,11 @@
 //! fetched or landed, as for write-combined memory (`LEONIDA_WC_NO_BACK`) and memory the GPU reads
 //! only (`LEONIDA_GPU_READ_ONLY_NO_BACK`). Nothing brings those bytes back later: the runtime does not
 //! see the title drop its cache lines, so there is no moment to land them at, and none is made up.
+//! Only whole 64 KiB pieces are left out, so no piece the card still compares holds a change that
+//! was not landed. `LEONIDA_AB` can turn the switch while the title runs: when it goes off, the first
+//! declaration after declares whole the non-coherent parts of every copy that left bytes on the card
+//! ([`resync`]); their pieces were not compared meanwhile, so the card's changes differ from their
+//! stored hashes and are fetched and landed then.
 //! Hypothesis, not measured: about 100 MB of the title's 32-bit graphics heap are of this class
 //! (protection 0x2004) and are compared four times a frame.
 //!
@@ -16,16 +21,23 @@
 //! page of this memory where a landing put bytes the card changed is guarded (`PAGE_GUARD` over its
 //! protection). The first access to a guarded page drops its guard: a read by a thread of the title
 //! is a read the switch would have made stale, and is counted; a write is the title rewriting the
-//! page (nothing stale is read after it); an access by our own copies is not counted. The count is
-//! by page, so its bytes are an upper bound. It must stay 0. What it misses: a page whose protection
-//! the write watch changes (views of physical pages) loses its guard silently; a read by our own
-//! threads outside the safe copies counts as the title's (too many, never too few).
+//! page, and the page is no longer watched: the write may cover only part of it, and a read of the
+//! rest after it is not seen, so such pages are counted apart as not verified; an access by our own
+//! copies is not counted. The count is by page, so its bytes are an upper bound of what was read.
+//! It must stay 0, with the pages not verified said beside it. It can be wrong both ways: too few, a
+//! read after a partial write of the title (above), or on a page whose protection the write watch
+//! changed (views of physical pages: the guard goes silently); too many, a read by our own threads
+//! outside the safe copies, counted as the title's.
+//! A guarded page is also guarded against the kernel: a system call that reads or writes it for the
+//! title (a file read into it, a driver) fails with a guard page violation instead of being counted,
+//! which can change what the title does while the control is on. Our changes of protection are made
+//! with the write watch's guards held ([`crate::watch::with_guards_held`]), never beside one of its own.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use super::{SmallRanges, merge_clipped_parts};
+use super::{Shadow, SmallRanges, merge_clipped_parts};
 
 /// Title memory of the class, as `[start, end)` ([`title_memory_noncoherent`]).
 static NONCOHERENT: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
@@ -45,12 +57,31 @@ pub fn title_memory_noncoherent(at: usize, len: usize) {
     ANY.store(true, Relaxed);
 }
 
-/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`).
+/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`, its extent unknown).
+/// Guarded pages in it are forgotten: memory given out there again is not ours.
 pub(super) fn freed(at: usize, len: usize) {
-    let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    let (start, end) = (at as u64, (at as u64).saturating_add(len as u64));
     let mut all = NONCOHERENT.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+    // (A region the release meets is forgotten whole, as write-combined ones are, and so are the
+    // guarded pages in it and in the released range.)
+    let keep = |&(from, to): &(u64, u64)| if len == 0 { from != start } else { to <= start || from >= end };
+    let mut gone: Vec<(u64, u64)> = all.iter().copied().filter(|r| !keep(r)).collect();
+    all.retain(keep);
     ANY.store(!all.is_empty(), Relaxed);
+    drop(all);
+    if len != 0 {
+        gone.push((start, end));
+    }
+    if ANY_PAGES.load(Relaxed) && !gone.is_empty() {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for (from, to) in gone {
+            let inside: Vec<usize> = pages.range(from as usize..to as usize).copied().collect();
+            for page in inside {
+                pages.remove(&page);
+            }
+        }
+        ANY_PAGES.store(!pages.is_empty(), Relaxed);
+    }
 }
 
 /// Whether any memory of the class is registered.
@@ -66,6 +97,19 @@ pub(super) fn parts(start: u64, end: u64) -> SmallRanges {
     }
     let all = NONCOHERENT.read().unwrap_or_else(|e| e.into_inner());
     merge_clipped_parts(&all, start, end, 0)
+}
+
+/// The parts of `parts` that are whole pieces of `piece` bytes of title memory (aligned on its
+/// addresses), cut inward; parts that hold no whole piece are dropped.
+pub(super) fn whole_pieces(parts: &SmallRanges, piece: u64) -> SmallRanges {
+    let mut out = SmallRanges::new();
+    for &(from, to) in parts.as_slice() {
+        let (lo, hi) = (from.div_ceil(piece).saturating_mul(piece), to / piece * piece);
+        if lo < hi {
+            out.push((lo, hi));
+        }
+    }
+    out
 }
 
 /// What is done with shader writes declared in memory of the class.
@@ -88,7 +132,9 @@ pub(super) fn mode_of(skip: bool, check: bool) -> Mode {
     }
 }
 
-/// The mode of this run (`LEONIDA_AB` can name `LEONIDA_NONCOHERENT_NO_BACK` in diagnostics builds).
+/// The mode now. `LEONIDA_AB` can name `LEONIDA_NONCOHERENT_NO_BACK` in diagnostics builds and turn it
+/// while the title runs; when it goes off, the copies that left bytes on the card are declared whole
+/// ([`resync`]).
 #[inline]
 pub(super) fn mode() -> Mode {
     mode_of(crate::asked!("LEONIDA_NONCOHERENT_NO_BACK"), check())
@@ -104,14 +150,17 @@ fn check() -> bool {
 /// Counted since the last line: bytes left on the card, declared ranges dropped whole (each a range
 /// fewer to keep, compare, fetch and land), bytes the control saw declared (and kept), bytes the
 /// control saw landed.
-pub(super) static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The fifth: bytes declared again when the switch went off ([`resync`]).
+pub(super) static LEFT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const BYTES_LEFT: usize = 0;
 const DROPPED: usize = 1;
 const SEEN: usize = 2;
 const LANDED: usize = 3;
+const RESYNCED: usize = 4;
 
 /// Since the start: reads of the title on guarded pages, their bytes (4 KiB a page), the title's
-/// writes on guarded pages, accesses of our copies on them, pages guarded, pages that could not be.
+/// writes on guarded pages (each page then not verified any more), accesses of our copies on them,
+/// pages guarded, pages that could not be.
 static GUARD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const READS: usize = 0;
 const READ_BYTES: usize = 1;
@@ -127,6 +176,41 @@ pub(super) fn left(left: u64, dropped: bool) {
     }
     if dropped {
         LEFT[DROPPED].fetch_add(1, Relaxed);
+    }
+}
+
+/// Copies that left bytes on the card since the switch was last seen off.
+static SKIPPED: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Whether [`SKIPPED`] may hold anything (looked at before its lock).
+static ANY_SKIPPED: AtomicBool = AtomicBool::new(false);
+
+/// `copy` left bytes on the card (`Mode::Skip`).
+pub(super) fn skipped(copy: &Arc<Shadow>) {
+    let mut all = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(copy))) {
+        all.push(Arc::downgrade(copy));
+    }
+    ANY_SKIPPED.store(true, Relaxed);
+}
+
+/// With the switch off (or the control on), the first declaration of a submission after it was on:
+/// every copy that left bytes on the card has its parts in memory of the class declared written to
+/// `put` (copy, address, length), so that they are compared, fetched and landed with it; then the
+/// copies are forgotten. Nothing under `Mode::Skip`. Bytes so declared are counted.
+pub(super) fn resync(mode: Mode, mut put: impl FnMut(&Arc<Shadow>, usize, usize)) {
+    if mode == Mode::Skip || !ANY_SKIPPED.load(Relaxed) {
+        return;
+    }
+    let copies = {
+        let mut all = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+        ANY_SKIPPED.store(false, Relaxed);
+        std::mem::take(&mut *all)
+    };
+    for copy in copies.iter().filter_map(Weak::upgrade) {
+        for &(from, to) in parts(copy.start, copy.start.saturating_add(copy.len)).as_slice() {
+            LEFT[RESYNCED].fetch_add(to - from, Relaxed);
+            put(&copy, from as usize, (to - from) as usize);
+        }
     }
 }
 
@@ -161,12 +245,14 @@ pub(super) fn landing(at: usize, len: usize) {
         return;
     }
     let range = pages_of(at, len);
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    let ours: Vec<usize> = pages.range(range.start * PAGE..range.end * PAGE).copied().collect();
-    for page in ours {
-        pages.remove(&page);
-        protect(page, PAGE, false);
-    }
+    crate::watch::with_guards_held(|| {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let ours: Vec<usize> = pages.range(range.start * PAGE..range.end * PAGE).copied().collect();
+        for page in ours {
+            pages.remove(&page);
+            protect(page, PAGE, false);
+        }
+    });
 }
 
 /// The control: a landing put `put` bytes the card changed into `[at, at + len)`. Its pages in memory
@@ -183,26 +269,30 @@ pub(super) fn landed(at: usize, len: usize, put: u64) {
     let inside: u64 = parts.as_slice().iter().map(|&(a, b)| b - a).sum();
     LEFT[LANDED].fetch_add((u128::from(put) * u128::from(inside) / u128::from(end - start).max(1)) as u64, Relaxed);
     install();
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    for &(from, to) in parts.as_slice() {
-        for page in pages_of(from as usize, (to - from) as usize) {
-            let page = page * PAGE;
-            if pages.contains(&page) {
-                continue;
-            }
-            if protect(page, PAGE, true) {
-                pages.insert(page);
-                GUARD[GUARDED].fetch_add(1, Relaxed);
-            } else {
-                GUARD[UNGUARDABLE].fetch_add(1, Relaxed);
+    // (The write watch's guards first, then ours: its handler never holds ours while asking for its.)
+    crate::watch::with_guards_held(|| {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for &(from, to) in parts.as_slice() {
+            for page in pages_of(from as usize, (to - from) as usize) {
+                let page = page * PAGE;
+                if pages.contains(&page) {
+                    continue;
+                }
+                if protect(page, PAGE, true) {
+                    pages.insert(page);
+                    GUARD[GUARDED].fetch_add(1, Relaxed);
+                } else {
+                    GUARD[UNGUARDABLE].fetch_add(1, Relaxed);
+                }
             }
         }
-    }
-    ANY_PAGES.store(!pages.is_empty(), Relaxed);
+        ANY_PAGES.store(!pages.is_empty(), Relaxed);
+    });
 }
 
 /// Sets (`guard`) or clears the guard of the committed page at `page`, keeping the rest of its
 /// protection; whether the page now is as asked. A page guarded by someone else is left alone.
+/// Called with the write watch's guards held, so that the protection read is the one changed.
 fn protect(page: usize, len: usize, guard: bool) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualProtect, VirtualQuery,
@@ -231,7 +321,8 @@ fn protect(page: usize, len: usize, guard: bool) -> bool {
 enum Taken {
     /// The title read the page: what the switch would have left on the card was read.
     Read,
-    /// The title wrote the page: what it reads after is its own.
+    /// The title wrote the page, perhaps only part of it: the page is not watched any more, and is
+    /// counted as not verified.
     Rewrite,
     /// One of our copies.
     Ours,
@@ -291,16 +382,16 @@ fn install() {
 /// The line, per frame over `frames`, if anything was counted or the switch or control is on.
 pub(crate) fn line(frames: f64) -> Option<String> {
     let mode = mode();
-    let [left, dropped, seen, landed] = [0, 1, 2, 3].map(|i| LEFT[i].swap(0, Relaxed));
+    let [left, dropped, seen, landed, resynced] = [0, 1, 2, 3, 4].map(|i| LEFT[i].swap(0, Relaxed));
     let guard = GUARD.each_ref().map(|c| c.load(Relaxed));
-    if mode == Mode::Off && left + dropped + seen + landed == 0 {
+    if mode == Mode::Off && left + dropped + seen + landed + resynced == 0 {
         return None;
     }
-    Some(format_line(mode, frames, [left, dropped, seen, landed], guard))
+    Some(format_line(mode, frames, [left, dropped, seen, landed, resynced], guard))
 }
 
 /// [`line`] of counted values.
-fn format_line(mode: Mode, frames: f64, [left, dropped, seen, landed]: [u64; 4], guard: [u64; 6]) -> String {
+fn format_line(mode: Mode, frames: f64, [left, dropped, seen, landed, resynced]: [u64; 5], guard: [u64; 6]) -> String {
     let frames = frames.max(1.0);
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let mut text = format!(
@@ -309,11 +400,14 @@ fn format_line(mode: Mode, frames: f64, [left, dropped, seen, landed]: [u64; 4],
         mb(left),
         dropped as f64 / frames
     );
+    if resynced != 0 {
+        text.push_str(&format!(", {:.1} MB declared whole again when the switch went off", mb(resynced)));
+    }
     if mode == Mode::Check {
         text.push_str(&format!(
             "; check: {:.1} MB declared there and kept, {:.1} MB landed there; since the start stale={} bytes \
-             ({} reads of the title on landed pages before a rewrite; {} rewrites, {} of our copies, {} pages guarded, \
-             {} not guardable)",
+             ({} reads of the title on landed pages before a rewrite); not verified: {} pages the title wrote, \
+             perhaps in part, and no longer watched; {} accesses of our copies, {} pages guarded, {} not guardable)",
             mb(seen),
             mb(landed),
             guard[READ_BYTES],
@@ -394,6 +488,94 @@ mod tests {
         assert_eq!((keep, stats.nc_left), (vec![], mib));
     }
 
+    /// A release forgets the guarded pages in it, with a length or (its extent from the region it
+    /// starts) without one; a page outside stays.
+    #[test]
+    fn a_release_forgets_its_guarded_pages() {
+        let base = 0x7c30_0000_0000usize;
+        let _a = Cleanup(base);
+        title_memory_noncoherent(base, 0x10_0000);
+        let (inside, later, outside) = (base + 0x2000, base + 0x8_0000, base + 0x20_0000);
+        {
+            let mut pages = PAGES.lock().unwrap();
+            pages.extend([inside, later, outside]);
+            ANY_PAGES.store(true, Relaxed);
+        }
+        // A decommit of part of the region forgets the region whole, and its pages.
+        freed(base, 0x4000);
+        assert!(!PAGES.lock().unwrap().contains(&inside), "inside the length");
+        assert!(!PAGES.lock().unwrap().contains(&later), "in the region forgotten");
+        assert!(PAGES.lock().unwrap().contains(&outside), "outside: kept");
+        // A release of no length forgets the region it starts, to its end.
+        title_memory_noncoherent(base, 0x10_0000);
+        PAGES.lock().unwrap().insert(later);
+        freed(base, 0);
+        let pages = PAGES.lock().unwrap();
+        assert!(!pages.contains(&later), "inside the region a release of no length starts");
+        assert!(pages.contains(&outside), "outside: kept");
+        drop(pages);
+        PAGES.lock().unwrap().remove(&outside);
+    }
+
+    /// Non-coherent memory alone has a release of no length looked up (`has_memory_classes`), so that
+    /// the whole allocation, not only a region that starts at its address, is forgotten.
+    #[test]
+    fn non_coherent_memory_has_a_release_looked_up() {
+        let base = 0x7c40_0000_0000usize;
+        let _a = Cleanup(base);
+        title_memory_noncoherent(base, 0x1000);
+        assert!(super::super::has_memory_classes());
+    }
+
+    /// A copy that left bytes on the card, once the switch is off, has its non-coherent parts declared
+    /// whole at the next declaration, once; not while the switch is still on.
+    #[test]
+    fn a_copy_that_skipped_is_declared_whole_once_the_switch_goes_off() {
+        let base = 0x7c50_0000_0000u64;
+        let _a = Cleanup(base as usize + 0x1000);
+        title_memory_noncoherent(base as usize + 0x1000, 0x2000);
+        let copy = Shadow::unbacked(base, std::ptr::null_mut(), 0x10_000, true);
+        skipped(&copy);
+        skipped(&copy);
+        // (Other tests may have registered copies of their own: only this one's ranges are looked at.)
+        let ours = |mode| {
+            let mut got = Vec::new();
+            resync(mode, |c, at, len| {
+                if Arc::ptr_eq(c, &copy) {
+                    got.push((at, len));
+                }
+            });
+            got
+        };
+        assert_eq!(ours(Mode::Skip), vec![], "still on: nothing");
+        assert_eq!(ours(Mode::Off), vec![(base as usize + 0x1000, 0x2000)], "off: its part, once");
+        assert_eq!(ours(Mode::Off), vec![], "then forgotten");
+        skipped(&copy);
+        assert_eq!(ours(Mode::Check), vec![(base as usize + 0x1000, 0x2000)], "the control as off");
+    }
+
+    /// Only whole 64 KiB pieces of a non-coherent part are left out; a piece it shares with kept bytes
+    /// stays declared whole.
+    #[test]
+    fn only_whole_pieces_are_left_on_the_card() {
+        use super::super::{GpuWritePolicy, for_each_gpu_write_range};
+        const P: u64 = 64 << 10;
+        let mut parts = SmallRanges::new();
+        parts.push((P + 0x8000, 5 * P));
+        parts.push((7 * P + 1, 8 * P - 1));
+        assert_eq!(whole_pieces(&parts, P).as_slice(), [(2 * P, 5 * P)]);
+        let base = 0x7c60_0000_0000usize;
+        let _a = Cleanup(base + P as usize + 0x8000);
+        title_memory_noncoherent(base + P as usize + 0x8000, (4 * P - 0x8000) as usize);
+        let b = base as u64;
+        let mut keep = Vec::new();
+        let policy =
+            GpuWritePolicy { copy_len: 8 * P, has_card: true, ro_on: true, wc_subrange_on: true, wc_min: 1 << 20, nc: Mode::Skip };
+        let stats = for_each_gpu_write_range(b, 8 * P, policy, |from, to| keep.push((from, to)));
+        assert_eq!(keep, vec![(b, b + 2 * P), (b + 5 * P, b + 8 * P)]);
+        assert_eq!(stats.nc_left, 3 * P);
+    }
+
     #[test]
     fn pages_a_range_touches() {
         assert_eq!(pages_of(0x1000, 0), 0..0);
@@ -413,12 +595,13 @@ mod tests {
 
     #[test]
     fn the_line_says_the_stale_count_only_under_the_control() {
-        let skip = format_line(Mode::Skip, 2.0, [200_000_000, 10, 0, 0], [0; 6]);
+        let skip = format_line(Mode::Skip, 2.0, [200_000_000, 10, 0, 0, 0], [0; 6]);
         assert!(skip.contains("100.0 MB declared written in non-coherent memory left on the card"), "{skip}");
         assert!(skip.contains("5.0 declared ranges dropped"), "{skip}");
         assert!(!skip.contains("stale="), "{skip}");
-        let check = format_line(Mode::Check, 1.0, [0, 0, 1_000_000, 500_000], [2, 8192, 3, 4, 9, 1]);
+        let check = format_line(Mode::Check, 1.0, [0, 0, 1_000_000, 500_000, 0], [2, 8192, 3, 4, 9, 1]);
         assert!(check.contains("stale=8192 bytes (2 reads"), "{check}");
+        assert!(check.contains("not verified: 3 pages the title wrote"), "{check}");
         assert!(check.contains("1.0 MB declared there and kept, 0.5 MB landed"), "{check}");
     }
 
