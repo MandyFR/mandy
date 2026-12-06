@@ -1111,7 +1111,12 @@ if (-not $NoPrecompile) {
 # compiles while it runs however much was precompiled. `leonida nv-profile --cache` reads the panel's Shader
 # Cache Size from the driver (no rights needed): a start says so when it is not Unlimited.
 if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
-    $nvCacheSaid = @(& $leonida nv-profile --cache 2>$null)
+    # Its error stream thrown away under ErrorActionPreference 'Continue': Windows PowerShell 5.1 turns each line a
+    # native program writes there (the Agility SDK line, `D3D12Core.dll is the D3D12 Agility SDK ...`) into an error
+    # once it is redirected, and under play-d3d12.ps1's 'Stop' that ended the start with exit code 1 right after the
+    # precompile (an RTX 5080's beta start, 2026-12-05). The exit code stays in $LASTEXITCODE.
+    $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $nvCacheSaid = @(& $leonida nv-profile --cache 2>$null) } finally { $ErrorActionPreference = $stopWas }
     if ($LASTEXITCODE -eq 1) {
         Write-Warning ("NVIDIA's shader cache is not Unlimited ($(($nvCacheSaid -join ' ') -replace '^NVIDIA shader cache size: ', '')): " +
             "precompiled shaders may not be kept and the game compiles while it runs. NVIDIA Control Panel > Manage 3D " +
@@ -1141,7 +1146,9 @@ if ($null -eq $nvElevate) {
 }
 if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
     if ("$($settings['LEONIDA_BVH_BUILDER'])" -eq '1') {
-        $null = & $leonida nv-profile --check 2>$null
+        # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
+        $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $null = & $leonida nv-profile --check 2>$null } finally { $ErrorActionPreference = $stopWas }
         if ($LASTEXITCODE -eq 1) {
             $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
             Write-Host "Ray tracing: NVIDIA's shader heap is 512 MiB, and ray tracing fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
