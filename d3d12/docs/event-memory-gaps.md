@@ -143,9 +143,8 @@ without the switch nothing is placed). Where ours differs from the model followe
     ours uploads at the close of any lock that is not a read lock on a taken buffer. Reason: ours does not follow
     the opens of locks on taken buffers (the table of open locks is the final ranges', not ported); an upload more
     is a copy of bytes title memory still holds.
-  - The model's `registering` also takes the readback objects (`copyback::readbacks`); ours leaves them out as the
-    model's rule does for a readback ring that is not a readback object (`Left::Readback`): they stay mirrored with
-    their page watching, so the CPU's reads of them are unchanged. They need `copyback`, below.
+  - The model's `registering` also takes the readback objects, and ours does (`wcheap::registering`, `copyback::readbacks`):
+    see "Readback objects" below.
   - The model's `Registered::Uploaded` (a buffer object registered inside the creation) does not exist here (see
     the object registered at the return of the creation, above).
   - The model's diagnostics (the registry of the heap's buffers with `Buf`, `check::now` hashes of taken ring
@@ -154,11 +153,9 @@ without the switch nothing is placed). Where ours differs from the model followe
   - The four taken rings' creations are detoured by `wcheap_events` from its own table (`TAKEN_RINGS`), as the
     other buffer events are, not from `heap_layout`; each is optional as the object rings' is (without it, its
     rings' members are mirrored).
-  - Not ported and needed by the model's other consumers: `copyback` (readback objects: about 90 KB over four
-    files, and the CPU-write found at a lock's close), `cardzones` (profiler zones, 41 KB: nothing in `take`
+  - Not ported and needed by the model's other consumers: `cardzones` (profiler zones, 41 KB: nothing in `take`
     depends on it), `writers` (the write-fault chains, 20 KB, diagnostics), `bufobj::rings` and `bufobj::seen`
-    (the ring watch and the per-creation table, diagnostics). They are the next steps; until they are, a readback
-    object stays mirrored.
+    (the ring watch and the per-creation table, diagnostics).
 - No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame lines (`event_bufobj::line`,
   `wcheap::line`) count creations, uploads and leaves, and the buffers taken.
 - The per-thread state is plain `Cell`s (no destructor), which is why the creation's object is not kept in a
@@ -166,6 +163,34 @@ without the switch nothing is placed). Where ours differs from the model followe
 - A class leave lets the copies placed over the object go (`shadow::in_place_let_go`); what shaders of a list that
   declared writes then write stays in the card side that list holds, and does not come back (the class's rule says
   none does).
+
+### Readback objects (`leonida-gpu` `copyback::readbacks`, `copyback`; `wcheap`, `shadow`, `objfeed`, `host`)
+
+The model's `copyback::readbacks` (readback objects: taken at their creation, copied back behind the submissions that
+write them, landed at the title's address once those have run; a read lock finds the newest copy landed; a lock's
+close compares title memory with what the layer left and sends a CPU write up whole) is ported as it is, and the
+objects are taken as the GPU's (`wcheap::registering`, in either heap) instead of staying mirrored with page
+watching. Where ours differs:
+
+- The list behind a submission (`copyback::behind`, `HostList::record_behind`) is recorded in a list of the host
+  list's own (`HostList::behind`, an allocator and a closed list as the prelude's, made by `Host::make_prelude`) and
+  pushed after the last list of the runs in `Host::submit_for`; the model's `open_side` lease and `layouts_submitted`
+  (the textures' layouts after the runs, which only the textures' copies need) do not exist here.
+- The model sends a readback object's CPU write on the graphics queue (`small_send`, partitioned out by
+  `readback()`); ours goes through the buffer objects' feed (`objfeed::owned_up`) with the entry flagged `graphics`:
+  `objfeed::send` records those in a list on the host's queue, first among the submission's lists, and sends the
+  others on the copy queue as before. The feed's one list is now up to two (`send` returns them in order).
+- The bytes of an upload are read into memory of ours first and hashed beside the upload (`Feed::queue_readback`), as
+  the model does for the write-combined upload memory.
+- `watch::our_write` does not exist here: `host::write_mapped` opens the guards itself (`watch::writing`).
+- `Out::Readback` (the class's reason) stands for the model's `Out::ReadbackObject`.
+- Not ported: the model's hardware test of the object (`readbacks/tests.rs`, needs `barriers` and a device); three
+  tests of the registry and the close's hash stand in. The textures' readback buffers (`copyback::buffers`,
+  `copyback::mapped`, `copyback::writes`) are the next step of this page.
+- Frame line (info, once a second at most, `LEONIDA_EVENT_MEMORY`): `readback objects (LEONIDA_EVENT_MEMORY), per
+  frame`: copies sent and landed, frames from send to landing, read locks by what they found, CPU writes found at a
+  close, objects alive. Diagnostics builds add the model's check lines (hash of title memory at a read lock, compare
+  copies).
 
 ### The detours of the buffer objects' events (`leonida-loader` `wcheap_events`)
 

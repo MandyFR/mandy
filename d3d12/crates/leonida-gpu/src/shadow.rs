@@ -413,6 +413,9 @@ pub(crate) struct Shadow {
     owned: bool,
     /// Of an owned copy: its buffer is a taken buffer of the write-combined heap (`crate::regions::in_taken`).
     taken: bool,
+    /// Of a taken buffer's copy: a readback object (`crate::copyback`), copied back behind the submissions that
+    /// write it.
+    readback: Option<Arc<crate::copyback::readbacks::Readback>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1494,7 +1497,7 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one, joined in the
 /// allocation they came in (ported from TaynanGT/Vice-Tay 876a02f, GPL-3.0).
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if ranges.len() < 2 {
         return ranges;
     }
@@ -5541,6 +5544,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -5549,6 +5553,11 @@ impl Shadow {
             "host copy: of memory the GPU owns, made in the card's memory"
         );
         Some(shadow)
+    }
+
+    /// The readback object this is the copy of (`crate::copyback`).
+    pub(crate) fn readback(&self) -> Option<&Arc<crate::copyback::readbacks::Readback>> {
+        self.readback.as_ref()
     }
 
     /// The first title address the copy answers for.
@@ -5626,6 +5635,7 @@ impl Shadow {
             finals_held: Default::default(),
             owned: false,
             taken: false,
+            readback: None,
         }
     }
 
@@ -5667,7 +5677,11 @@ impl Shadow {
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        // Memory the GPU owns: what shaders write stays in the card's buffer, the only holder.
+        // Memory the GPU owns: what shaders write stays in the card's buffer, the only holder; of a readback object
+        // it is copied back behind the submission.
+        if self.owned && self.readback.is_some() {
+            list.note_readback(self, address as usize, len as usize);
+        }
         if self.place.is_some() || self.owned {
             return;
         }
@@ -7977,6 +7991,26 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
     Some(crate::objfeed::owned_up(&shadow))
 }
 
+/// The readback object at `start` (`crate::copyback`) holds a CPU write found at a lock's close: the whole object
+/// goes up from title memory to its copy ahead of the next submission, or when the copy is made if it is not yet.
+/// True if it went up now.
+pub(crate) fn readback_written(start: u64) -> bool {
+    let shadow = {
+        let mut map = buffers();
+        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
+            return false;
+        };
+        match &entry.shadow {
+            Some(shadow) if shadow.readback.is_some() => shadow.clone(),
+            _ => {
+                entry.upload = true;
+                return false;
+            }
+        }
+    };
+    crate::objfeed::owned_up(&shadow)
+}
+
 /// The taken buffer at `start` is released (`crate::wcheap`): out of the table with its copy, which the lists that
 /// hold it keep alive. Returns whether one was there.
 pub(crate) fn let_go_taken(start: u64) -> bool {
@@ -8157,6 +8191,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             && let Some(owned) = Shadow::owned_copy(key.0, len, false)
         {
             let owned = Arc::new(owned);
+            if let Some(rb) = owned.readback() {
+                rb.copy_made(&owned);
+            }
             // A taken buffer's bytes the CPU wrote before its copy was made go up now, with the table held: no
             // other thread finds the copy before they are queued.
             if std::mem::take(&mut entry.upload) && owned.taken {

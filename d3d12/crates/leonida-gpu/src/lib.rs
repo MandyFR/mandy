@@ -134,6 +134,7 @@ mod objfeed;
 mod staging;
 #[cfg(windows)]
 mod copy_queue;
+mod copyback;
 #[cfg(windows)]
 mod heapfeed;
 mod askwhy;

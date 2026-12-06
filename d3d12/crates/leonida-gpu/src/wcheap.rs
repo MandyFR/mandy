@@ -53,6 +53,8 @@ struct Creating {
     object_ring: bool,
     /// The resource the layer registered inside it: (start, bytes), and whether it was taken.
     registered: Option<(usize, usize, bool)>,
+    /// Taken as a readback object (`crate::copyback::readbacks`).
+    readback: bool,
     /// The class's rule for it, once its memory is known (the heap, or why it is left out).
     decided: Option<Result<crate::event_bufobj::Heap, crate::event_bufobj::Out>>,
 }
@@ -103,7 +105,7 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
     let taken_ring = ring && TAKEN_RING_DEPTH.with(Cell::get) > 0;
     let object_ring = ring && OBJECT_RING_DEPTH.with(Cell::get) > 0;
     CREATING.with(|c| {
-        c.set(Some(Creating { bind, mem_flags, allocates, initial_data, ring, taken_ring, object_ring, registered: None, decided: None }))
+        c.set(Some(Creating { bind, mem_flags, allocates, initial_data, ring, taken_ring, object_ring, registered: None, readback: false, decided: None }))
     });
 }
 
@@ -159,6 +161,20 @@ fn take_rule(start: usize, len: usize) -> crate::shadow::Registered {
     if c.registered.is_some() {
         return Registered::Mirrored;
     }
+    // A readback object (`crate::copyback::readbacks`), in either heap: the readback mark and a GPU-write bind, memory
+    // the creation allocated. The GPU's from now on; title memory gets what the lists declare written, copied back
+    // behind their submissions. Its title bytes go up once when its copy is made.
+    if c.allocates && c.bind & 0x80 != 0 && (c.mem_flags >> 3) & 2 != 0 && c.mem_flags & 0x1F80 != 0x980 && len > 0 {
+        let coherent = crate::regions::in_coherent(start, len);
+        if (coherent || crate::regions::in_wc_heap(start, len)) && crate::regions::take(start, len) {
+            c.registered = Some((start, len, true));
+            c.readback = true;
+            c.decided = Some(Err(crate::event_bufobj::Out::Readback));
+            CREATING.with(|cell| cell.set(Some(c)));
+            crate::copyback::readbacks::created(start, len, coherent);
+            return Registered::Taken(true);
+        }
+    }
     let candidate = c.allocates
         && take_bind(class_bind(&c))
         && c.mem_flags & 3 <= 1
@@ -202,6 +218,8 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         if Some(start) == mine {
             continue;
         }
+        // A readback object's entry goes with its take, as at its release.
+        crate::copyback::readbacks::released(start);
         crate::regions::untake(start);
         crate::shadow::let_go_taken(start as u64);
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
@@ -272,7 +290,15 @@ pub fn create_ended(ok: bool) {
     }
     // A take inside a creation that failed is given back.
     if let Some((start, len, true)) = c.registered {
-        if ok {
+        if c.readback {
+            // Counted as readback objects, not as taken buffers.
+            if !ok {
+                crate::copyback::readbacks::released(start);
+                crate::regions::untake(start);
+                crate::shadow::let_go_taken(start as u64);
+            }
+            let _ = len;
+        } else if ok {
             let class = usize::from(c.bind & 0x80 == 0) * 2 + usize::from(c.initial_data);
             COUNTS[TAKEN + class].fetch_add(1, Relaxed);
             COUNTS[TAKEN_BYTES + class].fetch_add(len as u64, Relaxed);
@@ -407,6 +433,12 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if let Some(object) = crate::event_bufobj::released(memory) {
         crate::objfeed::let_go(&object);
     }
+    // A readback object (either heap): no longer the GPU's.
+    if crate::copyback::readbacks::released(memory) {
+        crate::regions::untake(memory);
+        crate::shadow::let_go_taken(memory as u64);
+        return;
+    }
     // A buffer the GPU owns, in the write-combined heap: no longer the GPU's.
     if cpu_kind <= 1 && crate::regions::untake(memory) {
         crate::shadow::let_go_taken(memory as u64);
@@ -424,6 +456,12 @@ fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::event_bufobj::Object
 /// reads GPU output there) and any other lock is noted open on it.
 pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 || !crate::event_memory::on() {
+        return;
+    }
+    // A readback object: a read lock finds the newest copy landed, counted by what that is
+    // (`crate::copyback::readbacks`).
+    if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
+        crate::copyback::readbacks::locked(&rb, lock.mode == 1);
         return;
     }
     if let Some(object) = lock_object(&lock) {
@@ -454,6 +492,11 @@ pub fn locked(lock: Lock) {
 /// goes up from title memory, whether the lock's opening was seen or not; before its first use nothing does.
 pub fn unlocking(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 || !crate::event_memory::on() {
+        return;
+    }
+    // A readback object: a CPU write found at the close goes up whole.
+    if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
+        crate::copyback::readbacks::closing(&rb);
         return;
     }
     if lock.mode != 1
@@ -488,6 +531,7 @@ mod tests {
             taken_ring: false,
             object_ring: true,
             registered: None,
+            readback: false,
             decided: None,
         };
         assert_eq!(class_bind(&c), 0x8);

@@ -2458,6 +2458,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<ListPrelude>>,
+    /// The list that runs behind the submission this list ends, made when
+    /// the first copy back is recorded in it ([`HostList::record_behind`]).
+    behind: OnceLock<Option<ListPrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -4967,6 +4970,11 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// The ranges of readback objects the list declared written
+    /// ([`HostList::note_readback`]), copied back behind its submission.
+    readbacks: Vec<crate::copyback::readbacks::Writes>,
+    /// Those copies, recorded behind the submission, landed once the list has run.
+    readback_backs: Vec<crate::copyback::readbacks::Back>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -7347,6 +7355,9 @@ fn late_line(frames: f64) {
     crate::copy_queue::line(frames);
     crate::event_bufobj::line(frames);
     crate::wcheap::line(frames);
+    crate::copyback::readbacks::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::copyback::report(frames);
     if crate::event_memory::on() {
         crate::hostmem::second();
         crate::pager::line(frames);
@@ -7617,6 +7628,12 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     use crate::land::{count, spent, stat};
     let started = std::time::Instant::now();
+    // Readback objects the title reads on the CPU (`crate::copyback::readbacks`): the ranges copied behind the
+    // submission land at their addresses.
+    let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
+    if !readback_backs.is_empty() {
+        crate::copyback::readbacks::land(readback_backs);
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     {
@@ -7882,6 +7899,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                behind: OnceLock::new(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -10390,6 +10408,11 @@ impl Host {
             // a null entry in `ExecuteCommandLists`, so it is not expected to happen.
             lists.push(list.list.cast().ok());
         }
+        // The readback objects' ranges the lists wrote (`crate::copyback`), copied into their read-back buffers
+        // behind the lists.
+        if let Some(behind) = crate::copyback::behind(self, runs, this_submission) {
+            lists.push(Some(behind));
+        }
         let ticket = (!prelude_jobs.is_empty()).then(|| prelude_worker().start(std::mem::take(&mut prelude_jobs)));
         let overlapped_count = prelude_slots.len();
         batch.fill();
@@ -10477,9 +10500,10 @@ impl Host {
         let copies = crate::copy_queue::signal();
         // And the buffer objects' copies (`crate::objfeed`), ahead of everything.
         // (Both feeds on the copy queue take the same aliasing barrier list: one is enough.)
-        if let Some(sent) = crate::objfeed::send(&self.device, this_submission)
-            && !(fed_listed && crate::copy_queue::is_after_list(&sent))
-        {
+        for sent in crate::objfeed::send(&self.device, this_submission).into_iter().rev() {
+            if fed_listed && crate::copy_queue::is_after_list(&sent) {
+                continue;
+            }
             lists.insert(0, Some(sent));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
@@ -11857,6 +11881,56 @@ impl HostList {
             return None;
         }
         Some(PreludePlan { syncs, aliasing, discards, to_copy, barriers, uploads })
+    }
+
+    /// For `crate::copyback`: records the list that runs behind the submission this list ends (`record` fills it) and
+    /// returns it closed. As for the prelude, the list is not executing: a host list is submitted again only once
+    /// its last submission has run.
+    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
+        let (allocator, list) = self.behind.get_or_init(|| host().and_then(|h| h.make_prelude()).map(list_prelude)).as_ref()?;
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        let fresh = allocator_refresh(allocator, made, 1);
+        let allocator = &*allocator;
+        // SAFETY: the list is not executing (a host list is submitted again once its last submission has run); the
+        // caller records commands on live objects; a fresh allocator is new and empty.
+        let recorded = unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                list.Reset(allocator, None)?;
+                record(list);
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host list of copies back did not record ({e})"));
+        }
+        list.cast().ok()
+    }
+
+    /// For `crate::copyback`: the list declares `[address, address + len)` of the readback object whose copy is
+    /// `shadow` written (shader writes, a copy into it): copied back behind its submission.
+    pub(crate) fn note_readback(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let end = address.saturating_add(len);
+        if address == end {
+            return;
+        }
+        let mut d = self.deferred();
+        match d.readbacks.iter_mut().find(|writes| std::sync::Arc::ptr_eq(&writes.shadow, shadow)) {
+            Some(writes) => writes.insert(address, end),
+            None => d.readbacks.push(crate::copyback::readbacks::Writes { shadow: shadow.clone(), ranges: vec![(address, end)] }),
+        }
+    }
+
+    /// For `crate::copyback`: the readback objects' ranges the list declared written since its reset
+    /// ([`HostList::note_readback`]).
+    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
+        self.deferred().readbacks.clone()
+    }
+
+    /// For `crate::copyback`: copies of readback objects recorded behind this submission of the list, landed once
+    /// it has run (`read_backs`).
+    pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
+        self.deferred().readback_backs.extend(backs);
     }
 
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.
