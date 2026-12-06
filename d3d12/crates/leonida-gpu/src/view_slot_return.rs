@@ -1,7 +1,6 @@
 //! A view slot the title frees is given back by the host too (`LEONIDA_VIEW_SLOT_RETURN=1`, off by default).
 //!
-//! Ported from CNF-Larp (GPL-3.0-or-later), `crates/larp-gpu/src/descriptor.rs` (`view_slot_freeing`,
-//! `view_slot_returning`) and `crates/larp-gpu/src/slotfree.rs` (the wait), reduced to its first step.
+//! The first step only.
 //!
 //! The title gives a slot of its pool of single views back with `desc_view_pool_free(slot)`: it stores the free
 //! list's link in the first dword of the 32-byte record and makes no device call. The host slot of a view heap
@@ -28,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// `LEONIDA_VIEW_SLOT_RETURN=1`: the host lets go of what a freed view slot showed.
 pub const VIEW_SLOT_RETURN_ENV: &str = "LEONIDA_VIEW_SLOT_RETURN";
 
-/// Frames the title's submit thread must have begun since a free before the slot is looked at again (CNF-Larp's
+/// Frames the title's submit thread must have begun since a free before the slot is looked at again (the
 /// count: the render thread waits for the present before the last, and the update thread builds the next frame).
 const FRAMES: u64 = 3;
 

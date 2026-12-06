@@ -4921,10 +4921,10 @@ fn relay_copy() -> bool {
 /// off by default; on only with flights sent ahead, [`late`], and not with `LEONIDA_RELAY_COPY=1`). Read once:
 /// not A/B-able inside a run, the slots are made when the first card copy is.
 ///
-/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/host.rs (`inflight_fetch`). With the relay the
+/// With the relay the
 /// thread that lands flights fetched the flagged pieces with a list of its own on the queue the submitting
 /// thread keeps filling, behind every flight sent meanwhile (the 48 ms of a 120 ms frame
-/// `LEONIDA_RELAY_COPY`'s comment measured; CNF's own: 78.8 ms a frame of waiting for fetches on an RTX 5090,
+/// `LEONIDA_RELAY_COPY`'s comment measured; another port's: 78.8 ms a frame of waiting for fetches on an RTX 5090,
 /// to 0 with this, one series). Here [`cardfetch::CARD_FETCH`] copies each flagged piece into a slot of a buffer
 /// in the PC's memory right behind the compare, in the flight's own list, so the landing merges the bytes with
 /// no list, signal or wait of its own ([`Host::relay_card_inflight`]); a landing that cannot (the slots are

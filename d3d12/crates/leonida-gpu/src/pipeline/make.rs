@@ -80,7 +80,7 @@ pub(crate) struct Pending {
     /// draws are waiting for it this moment ([`boost`]).
     maker: AtomicU64,
     waiters: AtomicU32,
-    /// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs (`warmed`, `RELEASED`): made ahead of any ask
+    /// Made ahead of any ask
     /// and let go ([`Pending::lets_go`]); its blob is in the library, a first draw makes it again from there.
     warmed: AtomicBool,
     /// Started by the precompilation of the whole book ([`precompile`]); counted once when it is made.
@@ -296,7 +296,7 @@ impl Pending {
     /// ([`let_go_warmed`]): nothing has asked for it, it is not on the early list, not a sibling made ahead for
     /// the draws about to come, and no thread waits for it. Decided under the queue's lock, where a first ask
     /// queues it ([`start`]); when it is, the pipeline stands as not queued again, and a later ask makes it from
-    /// the library. Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:139-175 (`warmed`), GPL-3.0-or-later.
+    /// the library.
     fn lets_go(&self) -> bool {
         if self.used.load(Ordering::Relaxed)
             || self.needed.load(Ordering::Relaxed)
@@ -762,10 +762,9 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// the early list, not a sibling) is let go once it is in the pipeline library, and one a draw asks for later is
 /// made again from the library (a load, milliseconds), instead of every such pipeline staying in memory for the
 /// run. The precompilation switch turns it on too: the whole book of 84,000 pipelines kept would not fit a
-/// player's memory (CNF-Larp measured 95,000 kept at 11.7 GB, make.rs:14-24). Compute pipelines are kept.
+/// player's memory (another port measured 95,000 kept at 11.7 GB). Compute pipelines are kept.
 ///
-/// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:116-175 (`warmed`, `RELEASED`), GPL-3.0-or-later.
-/// Not ported: `blobs::unless_on_disk` (blobs.rs:314), which skips creating a pipeline whose blob file exists. The
+/// Not done here: a skip of creating a pipeline whose blob file exists. The
 /// library has no test of presence but its load, which is the creation (under a millisecond from the library,
 /// `library::COMPILE_MS`), so there is nothing cheaper to skip.
 fn let_go_warmed() -> bool {
@@ -805,9 +804,7 @@ fn private_mb() -> u64 {
 /// size. The world's first frames then find nearly all the pipelines made (Mandy noted 1,200 new ones at the first
 /// world frame, top of this file).
 ///
-/// Ported from CNF-Larp crates/larp-gpu/src/pipeline/make.rs:835-1015 (`listed`, `holding_input`, `progress`) and
-/// pipeline/created.rs, GPL-3.0-or-later; the book, the workers and the guard against the driver's compiler
-/// crashing are ours.
+/// The book, the workers and the guard against the driver's compiler crashing are ours.
 fn precompile_all() -> bool {
     crate::asked!("LEONIDA_PRECOMPILE_ALL")
 }
@@ -845,8 +842,7 @@ pub(crate) fn precompiling() -> bool {
 /// end (the driver's compiler in a loop) then costs those seconds, not the whole bound
 /// (`LEONIDA_PRECOMPILE_ALL_MAX_S`). Taken as at the bound: the book's pipelines still waiting leave the queue.
 ///
-/// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-gpu/src/pipeline/make.rs (`STUCK_LEFT`, `STUCK_AFTER`),
-/// itself based on CNF-Larp; there the release is on by default, here it is a switch.
+/// Elsewhere the release is on by default, here it is a switch.
 fn precompile_stuck_release() -> bool {
     crate::asked!("LEONIDA_PRECOMPILE_STUCK")
 }
@@ -2226,9 +2222,6 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
 /// and the workers run at normal priority instead of below it. After the hold they go back. A worker the compiler's crash
 /// replaces ([`worker_lost`]) is an extra one too (the flag is kept by slot, [`guard::is_extra`]). With
 /// `LEONIDA_PIPELINE_BOOST=1` the priority is set at every pipeline: the hold's normal priority is given there too.
-///
-/// Ported from GIMZZY larp (GPL-3.0-or-later), crates/larp-gpu/src/pipeline/make.rs (`workers`, `holding_input`),
-/// itself based on CNF-Larp.
 fn precompile_all_cores() -> bool {
     precompile_all() && crate::asked!("LEONIDA_PRECOMPILE_ALL_CORES")
 }

@@ -1,9 +1,8 @@
 //! Final ranges of title memory: bytes the title said, through one of its own calls, it will not write again
 //! until a later call of its own says otherwise (`LEONIDA_STREAMED_FINALS=1`, off by default).
 //!
-//! Ported from CNF-Larp (GPL-3.0-or-later), `crates/larp-gpu/src/finals.rs`, with Moon's leave, cut to the one class
-//! this step has, the streamed chunks ([`crate::streamed`]); CNF's write-combined heap class, its frame counts and
-//! its diagnostics-only reader classes are not here.
+//! One class only, the streamed chunks ([`crate::streamed`]); a write-combined heap class, frame counts and
+//! diagnostics-only reader classes are not here.
 //!
 //! A final range has a generation no other range has had. A new placement over a final range replaces it; a release
 //! of the title's ends it; and so does a write of our own into the range ([`written`]: a file or storage read, a title

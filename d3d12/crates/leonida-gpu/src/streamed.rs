@@ -2,14 +2,13 @@
 //! (`LEONIDA_STREAMED_FINALS=1`, off by default). The mechanism is [`crate::finals`]; this module holds what the
 //! pager says.
 //!
-//! Ported from CNF-Larp (GPL-3.0-or-later), `crates/larp-gpu/src/streamed.rs`, with Moon's leave: the placement and
-//! release events and the pager's two windows. CNF's `pieces`, `texevents` and the giving up of loaded textures'
-//! pages (`give_up`, `mips::placed_pages`) are not part of this step; nor is its vertex-copy `filled`.
+//! The placement and release events and the pager's two windows. Pieces, texture events, the giving up of
+//! loaded textures' pages and a vertex-copy fill are not part of this step.
 //!
 //! **What the title says.** Every streamed resource is placed by its store's place function on the streaming thread,
 //! and every place function ends with `xmem_pager_writeback_ranges_if_unaliased_q(map)`: the walk of the map's
-//! physical chunks that writes their cache lines back on the console when the pager's two windows are one. CNF found
-//! no place function that writes a physical chunk and no code that writes one afterwards. A chunk goes back to the
+//! physical chunks that writes their cache lines back on the console when the pager's two windows are one. No place
+//! function was found that writes a physical chunk and no code that writes one afterwards. A chunk goes back to the
 //! pager through `xmem_stream_free_single_chunk_q(address, size, is_physical)`, or, below 0x801 bytes (a chunk of the
 //! tiny slab) and for a map with a page count, through `xmem_resource_map_release_q`. A freed range can be handed
 //! out again at once, also to owners that write it and are never placed. (`leonida-loader`'s `streamed` hooks the

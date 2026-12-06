@@ -1,7 +1,6 @@
 //! The card's memory as one budget (`LEONIDA_CARD_BUDGET=1`, off by default).
 //!
-//! Ported from CNF-Larp `crates/larp-gpu/src/cardmem.rs` (GPL-3.0-or-later; `Store::trim` of its
-//! `mips.rs` is what [`keep`] does here through the host copies' sweep), adapted to this layer.
+//! What a store's trim does elsewhere, [`keep`] does here through the host copies' sweep, adapted to this layer.
 //!
 //! The system does not refuse what goes past the card's budget: it moves the excess to the PC's memory,
 //! the card reads it from there, and frames take seconds until the device is removed. Mandy's bounds

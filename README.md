@@ -253,6 +253,13 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
   [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), the cool_fox renderer, and more;
   [d3d12/README.md](d3d12/README.md#credits) lists them, and every commit taken from elsewhere names the commit and
   its author.
+- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): the mouse look hook, FSR
+  upscaling and frame generation work and the Series S output sizes, among others (with their Darner commits in [d3d12/README.md](d3d12/README.md)).
+- [larp](https://github.com/gamingwithhomie/larp), the CNF build (GPL-3.0-or-later), and its GIMZZY fork: the
+  title's detours (alias pool, write-combined heap on demand, streamed chunks, texture detail, freed view slots),
+  the card budget and pool sharing, the card fetches behind the compare, pipeline warming and the input hold at the
+  menu, the counted-loop and ray-guard shader rules, the BCPack cache, the entry hooks, the mouse look and the DSP
+  ramp.
 - Aki-Developer: `aki-gta6/aki-runtime` (GPL-3.0), a sister port shared with the project; what was taken from it is
   listed in [d3d12/README.md](d3d12/README.md) and each commit names the `aki-runtime` commit it is from.
 - [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) by breadbbbb: the RPF9 model, texture-pool and AWC

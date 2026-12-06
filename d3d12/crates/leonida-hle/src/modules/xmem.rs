@@ -319,7 +319,7 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
-    // Leonida (`LEONIDA_WC_ON_DEMAND=1`, after CNF-Larp): the write-combined heap is only reserved here and
+    // Leonida (`LEONIDA_WC_ON_DEMAND=1`): the write-combined heap is only reserved here and
     // committed as the title allocates from it (`leonida_loader::wcdemand`, where its allocator's entries are hooked).
     let wc_on_demand = base.is_null() && leonida_loader::wcdemand::on_demand(asked_kind, flags, asked);
     if wc_on_demand {
@@ -1042,7 +1042,7 @@ impl Section {
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
         // The alias pool's pages are addresses and no memory until something touches them
-        // (`super::xmem_alias`, ported from CNF-Larp `xmem.rs:358-445`); the committed bits are left
+        // (`super::xmem_alias`); the committed bits are left
         // alone, so no later `window` trusts a page that is not committed.
         if self.pool {
             return true;
@@ -1335,7 +1335,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // at most), their pages committed when first mapped or written
     // (`commit`): the title asks for 6.1 GiB at once, which a busy host
     // often cannot commit (error 1450).
-    // Leonida (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the allocation of the alias pool's size, which the loader
+    // Leonida (`LEONIDA_ALIAS_POOL=1`): the allocation of the alias pool's size, which the loader
     // gave the title (`leonida_loader::alias_pool`), is the pool: its views are not committed at the mapping.
     // Under Wine a section is committed whole and free until touched, so nothing changes there.
     // One pool at a time (an explicit claim, [`PoolClaim`]): a second allocation of the same size while the first

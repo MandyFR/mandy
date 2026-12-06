@@ -118,38 +118,38 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if stepped > 0 {
         tracing::info!(places = stepped, "game step ({})", crate::hooks::MAX_STEP_ENV);
     }
-    // Leonida: the texture detail (`LEONIDA_TEXTURE_DETAIL=1|2`, after CNF-Larp): a detour of the title's band
+    // Leonida: the texture detail (`LEONIDA_TEXTURE_DETAIL=1|2`): a detour of the title's band
     // choice for streamed textures. Nothing is placed at 0.
     // SAFETY: just mapped, and no title code has run.
     let detail = unsafe { crate::texture_detail::place(loaded.base(), &prepared.original_hash) };
     if detail {
         tracing::info!(levels = crate::texture_detail::current(), "texture detail ({})", crate::texture_detail::TEXTURE_DETAIL_ENV);
     }
-    // Leonida: the write-combined heap committed as the title allocates from it (`LEONIDA_WC_ON_DEMAND=1`, after
-    // CNF-Larp): two detours of the title's allocator class, placed only for the 1.0.2.1 hash and the entries' bytes.
+    // Leonida: the write-combined heap committed as the title allocates from it (`LEONIDA_WC_ON_DEMAND=1`):
+    // two detours of the title's allocator class, placed only for the 1.0.2.1 hash and the entries' bytes.
     // SAFETY: just mapped, and no title code has run.
     if unsafe { crate::wcdemand::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("write-combined heap on demand ({})", crate::wcdemand::WC_ON_DEMAND_ENV);
     }
-    // Leonida: the title's streaming pager heard (`LEONIDA_STREAMED_FINALS=1`, after CNF-Larp): three detours that run
+    // Leonida: the title's streaming pager heard (`LEONIDA_STREAMED_FINALS=1`): three detours that run
     // the title's functions as they were, placed only for the 1.0.2.1 hash and the functions' first bytes.
     // SAFETY: just mapped, and no title code has run.
     if !loaded.info.is_dll() && unsafe { crate::streamed::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("streamed chunks heard as final ranges ({})", crate::streamed::STREAMED_FINALS_ENV);
     }
-    // Leonida: the alias pool enlarged (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the page count of its allocation and
+    // Leonida: the alias pool enlarged (`LEONIDA_ALIAS_POOL=1`): the page count of its allocation and
     // its table of page numbers, placed only for the 1.0.2.1 hash and the bytes they replace.
     // SAFETY: just mapped, and no title code has run.
     if unsafe { crate::alias_pool::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("alias pool enlarged ({})", crate::alias_pool::ALIAS_POOL_ENV);
     }
-    // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`, after CNF-Larp): a
+    // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`): a
     // detour of `desc_view_pool_free`, placed only for the 1.0.2.1 hash and the function's first bytes.
     // SAFETY: just mapped, and no title code has run.
     if unsafe { crate::view_slot_return::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("freed view slots told to the GPU layer ({})", crate::view_slot_return::VIEW_SLOT_RETURN_ENV);
     }
-    // Leonida: the mouse turning the camera 1:1 (`LEONIDA_KEYBOARD=1`, after GIMZZY larp): an entry hook of the title's
+    // Leonida: the mouse turning the camera 1:1 (`LEONIDA_KEYBOARD=1`): an entry hook of the title's
     // look input, placed only for the 1.0.2.1 hash and the function's first bytes.
     // SAFETY: just mapped, and no title code has run.
     if !loaded.info.is_dll() && unsafe { crate::keyboard_look::place(loaded.base(), &prepared.original_hash) } {

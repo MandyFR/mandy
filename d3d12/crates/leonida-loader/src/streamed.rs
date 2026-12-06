@@ -2,21 +2,19 @@
 //! physical chunks are placed and where they go back, so that the runtime knows which title memory the title will not
 //! write again.
 //!
-//! Ported from CNF-Larp `apps/larp/src/hooks.rs` (`chunks_placed`, `chunk_released`, `map_released`,
-//! `streamed_final`) and `crates/larp-game/src/hooks.rs` (the build's table; GPL-3.0-or-later, ported with Moon's
-//! leave: only RVAs and the first bytes of three functions, for the 1.0.2.1 executable, as the other detours here).
+//! Only RVAs and the first bytes of three functions, for the 1.0.2.1 executable, as the other detours here.
 //!
 //! Three functions of the title are hooked, each by a detour that runs the function as it was after saying what it
 //! does (`detour.rs`: the build's hash and the entry's bytes are compared before anything is written):
 //! - `xmem_pager_writeback_ranges_if_unaliased_q(map)`, the end of every store's place function: the map's physical
-//!   chunks are placed. (CNF replaces it whole; here the title's own function still runs, so a console's cache-line
+//!   chunks are placed. (It is not replaced whole; the title's own function still runs, so a console's cache-line
 //!   write-back, if the pager's two windows are one, is done as before.)
 //! - `xmem_stream_free_single_chunk_q(address, size, is_physical)`: a physical chunk goes back to the pager.
 //! - `xmem_resource_map_release_q(manager, map)`: a map's chunks go back, those under 0x801 bytes to the tiny slab
 //!   one by one and all of a map with a page count at +2 (neither through the function above).
 //!
 //! The events go to a sink the runtime sets ([`set_sink`]: `leonida-gpu` is not a dependency of this crate), which
-//! keeps the registry of final ranges. The map is read as CNF found it: byte +0 the count of virtual chunks, byte +1
+//! keeps the registry of final ranges. The map is read as it was found: byte +0 the count of virtual chunks, byte +1
 //! the count of physical ones, chunks of 24 bytes `{source, destination, size}` from +16, the physical ones after
 //! the virtual ones. The releases are hooked first: a placement hooked without them would leave ranges final after
 //! they went back, so the placement is only hooked once both releases are.

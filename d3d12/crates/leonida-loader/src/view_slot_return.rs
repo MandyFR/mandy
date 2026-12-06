@@ -1,8 +1,7 @@
 //! The title's `desc_view_pool_free` told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`, off by default).
 //!
-//! Ported from CNF-Larp (GPL-3.0-or-later) `apps/larp/src/hooks.rs` (`view_pool_free`, `view_pool_freed`) and
-//! `crates/larp-game/src/hooks.rs` (the build's entry), with Moon's leave; reduced to a detour that tells the
-//! layer and then runs the title's function as it was, at once (CNF's also holds the slot back from the pool).
+//! A detour that tells the layer and then runs the title's function as it was, at once (the slot is not held
+//! back from the pool).
 //!
 //! `desc_view_pool_free(slot)` gives a slot of the view heap's pool of single views back by storing the free
 //! list's link into the first dword of the slot's 32-byte record; no device call. Its callers reach it through

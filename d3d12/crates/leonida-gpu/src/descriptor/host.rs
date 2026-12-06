@@ -6014,8 +6014,6 @@ fn view_range_check() -> bool {
 /// submission that never ends). A view that starts inside the texture but counts more mips
 /// or slices than it has reads only the ones it has (as D3D12 does for a count of -1): its
 /// counts are cut, and it is made. Only a first mip or slice outside the texture refuses it.
-///
-/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/descriptor/host.rs
 fn in_texture<T>(texture: &ID3D12Resource, desc: &mut T, at: usize, unordered: bool) -> bool {
     if !view_range_check() {
         return true;
@@ -6171,8 +6169,6 @@ fn typed_store(format: u32) -> bool {
 /// typed stores to that format removes the device for one. Such a view is null instead: its
 /// writes are dropped. (A format the console lets a shader store untyped, unknown, is let
 /// through: the host takes it without a type.)
-///
-/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/descriptor/host.rs
 fn stores(format: u32, unordered: bool) -> bool {
     if !unordered || format == 0 || !typed_store_check() || typed_store(format) {
         return true;

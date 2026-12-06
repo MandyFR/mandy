@@ -115,8 +115,6 @@ pub(crate) struct Inputs<'a> {
 /// ([`HostList::hold`](crate::host::HostList::hold), kept until the list's reset after its last
 /// execution), not when a new key replaces it (the SDK's guide: the GPU must be done with a
 /// feature before `ReleaseFeature`).
-///
-/// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/dlss.rs
 struct Feature {
     handle: *mut c_void,
     /// render width and height the feature was made for, output size, flags
