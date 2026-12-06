@@ -114,14 +114,20 @@ def open_claims(comments):
     state, ever = {}, set()
     for when, _, login, body in events:
         text = strip_code_and_quotes(body)
-        for match in CLAIM.finditer(text):
-            for claim_id in ids_in(match.group(1)):
-                ever.add(claim_id)
-                if claim_id not in state:
-                    state[claim_id] = {"date": when.date(), "by": login, "at": when}
-        for match in CLOSE.finditer(text):
-            for claim_id in ids_in(match.group(1)):
-                state.pop(claim_id, None)
+        # One comment can close an ID on one line and claim it again on a
+        # later line (or the other way round). Apply the lines in the order
+        # they were written, not all claims before all closes.
+        actions = ([(m.start(), "claim", m.group(1)) for m in CLAIM.finditer(text)]
+                   + [(m.start(), "close", m.group(1)) for m in CLOSE.finditer(text)])
+        actions.sort(key=lambda action: action[0])
+        for _at, kind, rest in actions:
+            for claim_id in ids_in(rest):
+                if kind == "claim":
+                    ever.add(claim_id)
+                    if claim_id not in state:
+                        state[claim_id] = {"date": when.date(), "by": login, "at": when}
+                else:
+                    state.pop(claim_id, None)
     return state, len(ever)
 
 
