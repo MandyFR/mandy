@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 
 //! Final ranges of title memory: bytes the title said, through one of its own calls, it will not write again
 //! until a later call of its own says otherwise (`LEONIDA_STREAMED_FINALS=1`, off by default).

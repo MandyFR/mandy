@@ -95,6 +95,15 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+// Leonida: LEONIDA_SUBRENDER_WORKERS, more recording threads than the title's build has: its per-thread
+// static arrays moved out of the image with room behind them (`relocate`), the setters that change every
+// thread's state run again for the added threads (`replay`), and work done right after a call (`after`).
+#[cfg(windows)]
+mod after;
+#[cfg(windows)]
+mod relocate;
+#[cfg(windows)]
+mod replay;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
@@ -119,8 +128,17 @@ pub use threads::disable_thread_calls;
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
+pub use after::call_after;
+#[cfg(windows)]
+pub use relocate::{MoveError, Moved, function_ends, move_data};
+#[cfg(windows)]
+pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
+#[cfg(windows)]
+pub use tls::title_tls_index;
+#[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, WithTitleDlls, before_hooks, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

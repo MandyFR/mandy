@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 
 //! Streamed resources' physical chunks: written once by the loader, final from their placement to their release
 //! (`LEONIDA_STREAMED_FINALS=1`, off by default). The mechanism is [`crate::finals`]; this module holds what the

@@ -181,6 +181,60 @@ pub fn game() -> Option<&'static GameHook> {
     GAME.get()
 }
 
+/// What a mod's script can ask of the title beyond the menu's items (`leonida.game`, `leonida.natives`,
+/// `leonida.look`, `leonida.exit`), through the same code on the title's own thread
+/// (`apps/leonida/src/game_actions.rs`, `LEONIDA_GAME_ACTIONS=1`).
+pub struct ScriptHook {
+    /// One of the game actions' commands (`time 12 0`, `pause 1`, `god 1`...), queued for the title's thread.
+    pub command: fn(text: &str) -> Result<(), String>,
+    /// The title's natives by their hashes, each with its argument slots, called in this order on the
+    /// title's next update. The arguments are the asker's: a wrong one can end the title.
+    /// `owner` is the asking mod's own number ([`script_owner`]): its results go to it alone. The answer is
+    /// the batch's ticket, which its results carry.
+    pub natives: fn(owner: u64, calls: Vec<(u64, Vec<u64>)>) -> Result<u64, String>,
+    /// The results of `owner`'s batches done since its last call, oldest first, each with its ticket: the first
+    /// four result slots of each native (`None` for one the title does not have or that failed), and what the
+    /// batch left in the scratch.
+    pub results: fn(owner: u64) -> Vec<(u64, Vec<Option<[u64; 4]>>, Vec<u64>)>,
+    /// Where the scratch is: 32 slots of 8 bytes, zeroed before each batch, for the natives that write what
+    /// they find through a pointer. `None` when there is none.
+    pub scratch: fn() -> Option<u64>,
+    /// The reference (two slots, as the natives take a vehicle) of the vehicle the title's spawn made last, while
+    /// it is there; `None` before it is, and once the next spawn is asked.
+    pub spawned: fn() -> Option<[u64; 2]>,
+    /// The right stick pushed this far (each axis -1..1) until told otherwise; (0, 0) lets it go.
+    pub look: fn(x: f32, y: f32),
+    /// Ends the run, in so many seconds.
+    pub exit: fn(seconds: f32),
+}
+
+static SCRIPT: OnceLock<ScriptHook> = OnceLock::new();
+
+/// The most natives one batch may hold, and the most argument slots one native.
+pub const MAX_NATIVES: usize = 64;
+pub const MAX_NATIVE_SLOTS: usize = 32;
+
+static OWNERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number of its own for a mod's script each time one is loaded: a reloaded mod is a new owner, so the
+/// batches its earlier self asked for are never taken as its own.
+pub fn script_owner() -> u64 {
+    OWNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The runtime can do what scripts ask (once; later calls change nothing).
+pub fn provide_script(hook: ScriptHook) {
+    let _ = SCRIPT.set(hook);
+}
+
+/// The script hook, when the runtime provided one.
+pub fn script() -> Option<&'static ScriptHook> {
+    SCRIPT.get()
+}
+
+/// Why a script cannot act in the title.
+pub const NO_SCRIPT: &str = "Not available: the game actions are off (LEONIDA_GAME_ACTIONS=1 turns them on).";
+
 /// Why nothing can be done with the player.
 pub const NO_PLAYER: &str = "Not available: this run has no way to find the player in the title's memory.";
 
