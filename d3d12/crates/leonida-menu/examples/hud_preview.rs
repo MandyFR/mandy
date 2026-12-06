@@ -124,6 +124,7 @@ fn main() {
             shown: t(values[chosen]),
             mark,
             changed: false,
+            disabled: Vec::new(),
         })
     };
     let pad = std::env::args().nth(3).is_some_and(|a| a == "pad");
@@ -158,6 +159,7 @@ fn main() {
             text: t("How a 16:9 picture fills a wider window."),
             choices: ["Auto", "Black bars", "Stretch to fill"].iter().map(|v| t(v)).collect(),
             chosen: Some(1),
+            disabled: Vec::new(),
             status: vec![(t("Changes the picture now"), Tone::Ok)],
         }),
         hover: None,

@@ -38,7 +38,20 @@ pub struct Setting {
     pub mark: Mark,
     /// Changed since the start (or the last save).
     pub changed: bool,
+    /// The choices this card cannot run (as long as `values`; empty: all can): drawn dimmed, stepped over by the
+    /// arrows and not taken by a click (`host/menu.rs`). A value chosen earlier that is one of them stays chosen.
+    pub disabled: Vec<bool>,
 }
+
+impl Setting {
+    /// Whether choice `i` cannot be taken on this card.
+    pub fn is_disabled(&self, i: usize) -> bool {
+        self.disabled.get(i).copied().unwrap_or(false)
+    }
+}
+
+/// The ink of a choice the card cannot run, and of the hints' quieter words.
+const DIM: crate::style::Rgba = colour::with_alpha(colour::MUTED, 150);
 
 /// A line of a page.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +98,8 @@ pub struct Detail {
     pub text: String,
     pub choices: Vec<String>,
     pub chosen: Option<usize>,
+    /// The choices the card cannot run (as [`Setting::disabled`]), drawn dimmed.
+    pub disabled: Vec<bool>,
     /// How it stands this run (waits for a restart, set elsewhere, what runs now).
     pub status: Vec<(String, Tone)>,
 }
@@ -437,7 +452,7 @@ fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, top: f32, h: f32, device
             vec![Hint::Dim("RB +"), Hint::Dpad(true), Hint::Dim(f.tr("opens"))],
         ],
     };
-    let dim = colour::with_alpha(colour::MUTED, 150);
+    let dim = DIM;
     // Short of room, the groups are kept by how much they are needed (move, page, close, change, confirm, the
     // opening combination) and shown in their order. The page key comes second: players did not find how to reach
     // the other pages when it was the first to go (OreoFR, 2026-12-05). The key that closes the menu stays third.
@@ -749,7 +764,8 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
                 c.outline(seg_box, 6.0 * s, 1.0, colour::VIOLET);
             }
             let atlas = if on { f.seg_on } else { f.seg };
-            c.text(atlas, left, baseline(atlas, y, row - 2.0 * s), &fit(atlas, choice, width), if on { colour::TEXT } else { colour::MUTED });
+            let ink = if detail.disabled.get(k).copied().unwrap_or(false) { DIM } else if on { colour::TEXT } else { colour::MUTED };
+            c.text(atlas, left, baseline(atlas, y, row - 2.0 * s), &fit(atlas, choice, width), ink);
             y += row;
         }
     }
@@ -814,7 +830,8 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
             }
             let atlas = if on { f.seg_on } else { f.seg };
             let tx = x + (sw - atlas.measure(v) as f32) / 2.0;
-            c.text(atlas, tx, baseline(atlas, seg_box.y0, seg_box.h()), v, if on { colour::TEXT } else { colour::MUTED });
+            let ink = if setting.is_disabled(i) { DIM } else if on { colour::TEXT } else { colour::MUTED };
+            c.text(atlas, tx, baseline(atlas, seg_box.y0, seg_box.h()), v, ink);
             layout.choices.push((entry, i, seg_box));
             x += sw + 2.0 * s;
         }
@@ -825,7 +842,8 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
         let base = baseline(f.label, mid - 10.0 * s, 20.0 * s);
         let arrows = if picked { colour::VIOLET } else { colour::MUTED };
         let after = c.text_right(f.label, controls_right, base, "\u{203a}", arrows);
-        let x = c.text_right(f.label, after - 8.0 * s, base, &value, colour::TEXT);
+        let ink = if setting.chosen.is_some_and(|k| setting.is_disabled(k)) { DIM } else { colour::TEXT };
+        let x = c.text_right(f.label, after - 8.0 * s, base, &value, ink);
         let before = c.text_right(f.label, x - 8.0 * s, base, "\u{2039}", arrows);
         // The arrows' boxes, wider than their marks for the mouse.
         let half = SEG_HEIGHT * s / 2.0;
@@ -860,6 +878,7 @@ mod tests {
             shown: values[chosen].into(),
             mark,
             changed: false,
+            disabled: Vec::new(),
         }
     }
 
@@ -884,6 +903,7 @@ mod tests {
                 text: "The shape of the game's window.".into(),
                 choices: vec!["16:9".into(), "21:9".into()],
                 chosen: Some(0),
+                disabled: Vec::new(),
                 status: vec![("Applies at the next start".into(), Tone::Warn)],
             }),
             hover: None,
@@ -1063,6 +1083,7 @@ mod tests {
                         shown: t(values[0]),
                         mark,
                         changed: true,
+                        disabled: Vec::new(),
                     })
                 };
                 let view = MenuView {
@@ -1093,6 +1114,7 @@ mod tests {
                         text: t("3x and more: RTX 50. With ray tracing, only if asked for."),
                         choices: ["Off", "2x", "3x", "4x", "5x", "6x"].iter().map(|v| t(v)).collect(),
                         chosen: Some(0),
+                        disabled: Vec::new(),
                         status: vec![(t("Applied at the next start"), Tone::Warn)],
                     }),
                     hover: None,
@@ -1111,5 +1133,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn disabled_choices_are_painted_dimmed_without_a_panic() {
+        let mut v = view();
+        // A segmented control with its chosen value and another one disabled, and a `‹ value ›` with its chosen
+        // one disabled.
+        if let Entry::Setting(card) = &mut v.entries[1] {
+            card.disabled = vec![true, false, true, false];
+        }
+        if let Entry::Setting(card) = &mut v.entries[2] {
+            card.disabled = vec![false, true, false, false, false, false, false];
+        }
+        // Shorter and longer than the values: read as enabled past the end.
+        v.detail.as_mut().unwrap().disabled = vec![false, true, true];
+        let mut fonts = Type::new(Box::new(Dots));
+        for s in [0.72, 1.0, 2.16] {
+            let (c, _, layout) = paint_scaled(&v, s, &mut fonts);
+            assert_eq!(c.w as f32, (size::WIDTH * s).round());
+            // The disabled choices still have their boxes (a click on one is the menu's to ignore).
+            assert_eq!(layout.choices.iter().filter(|(e, ..)| *e == 1).count(), 4);
+        }
+        let Entry::Setting(card) = &v.entries[1] else { unreachable!() };
+        assert!(card.is_disabled(0) && !card.is_disabled(1) && !card.is_disabled(9));
     }
 }

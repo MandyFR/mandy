@@ -125,7 +125,8 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "Change only to compare looks; K is the default.", values: &[("", "Model K (default)"), ("K", "Model K"), ("J", "Model J"), ("M", "Model M"), ("L", "Model L")], live: false, page: Page::Picture, group: "DLSS" },
     // Frame generation, one at a time: DLSS's (2x to 6x; on Series X the launcher turns DLSS on with it), AMD's FSR
     // (`4`: FSR 4 where the card is offered it, RDNA 4; auto: FSR 4 on AMD cards) or NVIDIA's driver Smooth Motion.
-    Item { var: FRAMEGEN, label: "Frame generation", help: "One at a time. DLSS: RTX 40 and 50 (3x and more: RTX 50). FSR: other cards. Smooth Motion: NVIDIA's driver.", values: &[("", "Off"), ("dlss2", "DLSS 2x"), ("dlss3", "DLSS 3x"), ("dlss4", "DLSS 4x"), ("dlss5", "DLSS 5x"), ("dlss6", "DLSS 6x"), ("fsr3", "FSR 3"), ("fsr4", "FSR 4 (AMD)"), ("fsrauto", "FSR (auto)"), ("smooth", "Smooth Motion (NVIDIA)")], live: false, page: Page::Picture, group: "Frame generation" },
+    // Grouped by maker (NVIDIA's, then AMD's); what this card cannot run is greyed (`framegen_avail`).
+    Item { var: FRAMEGEN, label: "Frame generation", help: "One at a time, NVIDIA's or AMD's. Greyed choices do not run on this card.", values: &[("", "Off"), ("dlss2", "NVIDIA \u{b7} DLSS 2x"), ("dlss3", "NVIDIA \u{b7} DLSS 3x"), ("dlss4", "NVIDIA \u{b7} DLSS 4x"), ("dlss5", "NVIDIA \u{b7} DLSS 5x"), ("dlss6", "NVIDIA \u{b7} DLSS 6x"), ("smooth", "NVIDIA \u{b7} Smooth Motion"), ("fsr3", "AMD \u{b7} FSR 3"), ("fsr4", "AMD \u{b7} FSR 4"), ("fsrauto", "AMD \u{b7} FSR auto")], live: false, page: Page::Picture, group: "Frame generation" },
     Item { var: CONSOLE, label: "Console profile", help: "Series S: lighter, for 8 GB cards. Series X: sharper, more memory.", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
     // Series X only, hidden on Series S (`hidden`): the shape the title draws its output in at 1440 lines, read by
     // the loader (`leonida_loader::output_aspect`); unset, the game's own 16:9 output. After Darner (TrustNo1/Darner,
@@ -337,6 +338,115 @@ fn dlss_possible() -> bool {
 /// DLSS upscale (`crate::fg`), so a DLSS choice takes the DLSS upscale with it where DLSS can run (`possible`).
 fn upscale_for(choice: &str, possible: bool) -> Option<&'static str> {
     (choice.starts_with("dlss") && possible).then_some("dlss")
+}
+
+/// Whether a frame generation choice can run on this card, and why not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Avail {
+    Yes,
+    /// Greyed: why (English: `tr` it).
+    No(&'static str),
+}
+
+const WHY_RTX40: &str = "DLSS 2x and Smooth Motion: RTX 40 and 50 cards";
+const WHY_RTX50: &str = "DLSS 3x-6x: RTX 50 cards only";
+const WHY_RDNA4: &str = "FSR 4: AMD RX 9000 cards; elsewhere FSR 3.1 runs";
+const WHY_MASK_DLSS: &str = "DLSS frame generation: turned off by the launcher for this card";
+const WHY_MASK_SMOOTH: &str = "Smooth Motion: turned off by the launcher for this card";
+
+/// The names `-CardMask` gives in the play script's arguments `args` (`LEONIDA_MENU_ARGS`): what the launcher found
+/// this card cannot run (`NoDlss`, `NoFrameGen`, `SmoothMotion`), written `-CardMask 'NoDlss','NoFrameGen'`.
+fn card_mask(args: &str) -> Vec<String> {
+    let mut words = args.split_whitespace();
+    let mut out = Vec::new();
+    while let Some(w) = words.next() {
+        if !w.eq_ignore_ascii_case("-CardMask") {
+            continue;
+        }
+        for w in words.by_ref() {
+            if w.starts_with('-') {
+                break;
+            }
+            out.extend(w.split(',').map(|n| n.trim_matches(|c: char| c == '\'' || c == '"' || c.is_whitespace()).to_owned()).filter(|n| !n.is_empty()));
+        }
+        break;
+    }
+    out
+}
+
+/// The RTX generation of an adapter `name` (40 for "NVIDIA GeForce RTX 4070 Laptop GPU", 50 for "RTX 5090"), from
+/// the four digits after "RTX"; an Ada or Blackwell workstation card by its name. `None`: no RTX of a known number.
+fn rtx_series(name: &str) -> Option<u32> {
+    let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { ' ' }).collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    if !words.contains(&"RTX") {
+        return None;
+    }
+    if words.contains(&"BLACKWELL") {
+        return Some(50);
+    }
+    if words.contains(&"ADA") {
+        return Some(40);
+    }
+    words.windows(2).find_map(|p| (p[0] == "RTX" && p[1].len() == 4 && p[1].bytes().all(|b| b.is_ascii_digit())).then(|| p[1][..2].parse().ok()).flatten())
+}
+
+/// Whether an adapter `name` is an AMD RDNA 4 card ("AMD Radeon RX 9070 XT", "RX 9060"): "RX" and four digits from 9.
+fn rdna4(name: &str) -> bool {
+    let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { ' ' }).collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    words.windows(2).any(|p| p[0] == "RX" && p[1].len() == 4 && p[1].starts_with('9') && p[1].bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether frame generation `choice` runs on the card named `card` (`None`: not known) with the launcher's
+/// `-CardMask` names `mask`. DLSS 2x and Smooth Motion: an RTX 40 or 50; DLSS 3x to 6x: an RTX 50; FSR 4: an AMD
+/// RDNA 4 card (the runtime runs FSR 4's generator where the card is offered it, RDNA 4, and FSR 3.1's elsewhere);
+/// FSR 3 and FSR auto: every card. A card not known greys nothing by its name.
+fn framegen_avail(choice: &str, card: Option<&str>, mask: &[String]) -> Avail {
+    let masked = |n: &str| mask.iter().any(|m| m.eq_ignore_ascii_case(n));
+    let series = card.map(rtx_series);
+    match choice {
+        "dlss2" | "dlss3" | "dlss4" | "dlss5" | "dlss6" => {
+            let rtx50 = choice != "dlss2";
+            match series {
+                Some(s) if !rtx50 && !matches!(s, Some(40 | 50)) => Avail::No(WHY_RTX40),
+                Some(s) if rtx50 && s != Some(50) => Avail::No(WHY_RTX50),
+                _ if masked("NoFrameGen") || masked("NoDlss") => Avail::No(WHY_MASK_DLSS),
+                _ => Avail::Yes,
+            }
+        }
+        "smooth" => match series {
+            Some(s) if !matches!(s, Some(40 | 50)) => Avail::No(WHY_RTX40),
+            _ if masked("SmoothMotion") => Avail::No(WHY_MASK_SMOOTH),
+            _ => Avail::Yes,
+        },
+        "fsr4" => match card {
+            Some(name) if !rdna4(name) => Avail::No(WHY_RDNA4),
+            _ => Avail::Yes,
+        },
+        _ => Avail::Yes,
+    }
+}
+
+/// The detail panel's lines on what this card can run of a row whose choices are `avail`, `chosen` the one made:
+/// the chosen one greyed (Warn), then why each greyed group is greyed (Info), each once. The reasons
+/// show whenever the row is picked, since the arrows step over the greyed choices.
+fn avail_lines(avail: &[Avail], chosen: Option<usize>) -> Vec<(String, Tone)> {
+    let mut lines = Vec::new();
+    let mut told: Vec<&str> = Vec::new();
+    if let Some(Avail::No(why)) = chosen.and_then(|k| avail.get(k)) {
+        lines.push((trf("Not on this card: {reason}", &[("reason", tr(why))]), Tone::Warn));
+        told.push(why);
+    }
+    for a in avail {
+        if let Avail::No(why) = a
+            && !told.contains(why)
+        {
+            told.push(why);
+            lines.push((tr(why).to_owned(), Tone::Info));
+        }
+    }
+    lines
 }
 
 /// Whether a change of `item` shows at once.
@@ -658,6 +768,8 @@ pub(super) struct Menu {
     origin: (i32, i32),
     /// Leonida: the game's picture blurred and darkened behind the open menu (`super::menu_blur`).
     backdrop: super::menu_blur::Backdrop,
+    /// The card's name and the play script's arguments as the tests give them (none: this run's, [`Menu::card`]).
+    card: Option<(Option<String>, String)>,
 }
 
 // SAFETY: as `trainer::Overlay`: free-threaded objects, used under the presenter's lock.
@@ -692,7 +804,29 @@ impl Menu {
             layout: Arc::new(Mutex::new(Layout::default())),
             origin: (0, 0),
             backdrop: super::menu_blur::Backdrop::default(),
+            card: None,
         }
+    }
+
+    /// The card's adapter name (none: not known yet) and the play script's arguments (`LEONIDA_MENU_ARGS`).
+    fn card(&self) -> (Option<String>, String) {
+        self.card.clone().unwrap_or_else(|| (crate::host::host().and_then(|h| h.adapter_name()).map(|(n, _)| n), get("LEONIDA_MENU_ARGS")))
+    }
+
+    /// What this card can run of item `i`'s choices (empty: a row that greys nothing).
+    fn avail(&self, i: usize) -> Vec<Avail> {
+        let item = &ITEMS[i];
+        if item.var != FRAMEGEN {
+            return Vec::new();
+        }
+        let (name, args) = self.card();
+        let mask = card_mask(&args);
+        item.values.iter().map(|(v, _)| framegen_avail(v, name.as_deref(), &mask)).collect()
+    }
+
+    /// Which of item `i`'s choices are greyed (empty: none).
+    fn disabled(&self, i: usize) -> Vec<bool> {
+        self.avail(i).iter().map(|a| matches!(a, Avail::No(_))).collect()
     }
 
     /// Whether the launcher's look is drawn (not asked off, and it can be).
@@ -777,7 +911,9 @@ impl Menu {
                 selected = Some(entries.len());
                 detail = Some(self.detail(i));
             }
-            entries.push(Entry::Setting(setting_card(&ITEMS[i], &self.values[i], &self.started[i])));
+            let mut card = setting_card(&ITEMS[i], &self.values[i], &self.started[i]);
+            card.disabled = self.disabled(i);
+            entries.push(Entry::Setting(card));
         }
         if page == Page::Controls {
             entries.push(Entry::Group(tr("Keys and buttons").to_owned()));
@@ -790,6 +926,7 @@ impl Menu {
                     shown: tr(keys).to_owned(),
                     mark: Mark::Info,
                     changed: false,
+                    disabled: Vec::new(),
                 }));
             }
         }
@@ -822,8 +959,11 @@ impl Menu {
         let item = &ITEMS[i];
         let card = setting_card(item, &self.values[i], &self.started[i]);
         let shown_now = setting_card(item, &self.started[i], &self.started[i]).shown;
-        let lines = status_lines(item, &self.values[i], &self.started[i], &shown_now, &get("LEONIDA_MENU_ARGS"), live(item));
-        Detail { title: card.label, text: card.help, choices: card.values, chosen: card.chosen, status: lines }
+        let avail = self.avail(i);
+        let mut lines = avail_lines(&avail, card.chosen);
+        lines.extend(status_lines(item, &self.values[i], &self.started[i], &shown_now, &self.card().1, live(item)));
+        let disabled = avail.iter().map(|a| matches!(a, Avail::No(_))).collect();
+        Detail { title: card.label, text: card.help, choices: card.values, chosen: card.chosen, disabled, status: lines }
     }
     /// A key of the launcher's look while the menu is open.
     fn styled_key(&mut self, vk: u16) {
@@ -973,6 +1113,10 @@ impl Menu {
     fn choose(&mut self, i: usize, value: usize) {
         let item = &ITEMS[i];
         let Some((v, _)) = item.values.get(value) else { return };
+        // A choice this card cannot run is not taken.
+        if self.disabled(i).get(value).copied().unwrap_or(false) {
+            return;
+        }
         self.values[i] = (*v).to_owned();
         self.follow(i);
         if live(item) {
@@ -986,7 +1130,19 @@ impl Menu {
         let item = &ITEMS[i];
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
-        let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        // The choices this card cannot run are stepped over (a greyed value kept from before stays until moved).
+        let off = self.disabled(i);
+        let greyed = |k: isize| off.get(k as usize).copied().unwrap_or(false);
+        let mut next = now;
+        for _ in 0..n {
+            next = if next < 0 { if step > 0 { 0 } else { n - 1 } } else { (next + step).rem_euclid(n) };
+            if !greyed(next) {
+                break;
+            }
+        }
+        if next < 0 || greyed(next) || next == now {
+            return;
+        }
         self.values[i] = item.values[next as usize].0.to_owned();
         self.follow(i);
         if live(item) {
@@ -1362,6 +1518,8 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
         ),
         mark: if live(item) { Mark::Live } else { Mark::Restart },
         changed: value != started,
+        // What this card cannot run is the menu's to say (`Menu::disabled`).
+        disabled: Vec::new(),
     }
 }
 
@@ -1578,6 +1736,13 @@ mod tests {
             "the launcher's advanced options (-More)",
             "the launcher's {switch} option",
             "Variable for support: {name}",
+            // What this card cannot run (`framegen_avail`, `avail_lines`).
+            "Not on this card: {reason}",
+            WHY_RTX40,
+            WHY_RTX50,
+            WHY_RDNA4,
+            WHY_MASK_DLSS,
+            WHY_MASK_SMOOTH,
         ]);
         // The HDR10 row's help line in each state (`hdr_help`).
         use super::super::hdr::{Status, status_line};
@@ -1847,5 +2012,136 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         );
         let ran = std::fs::read_to_string(result).expect("the launcher recorded its own path");
         assert_eq!(std::fs::canonicalize(ran).unwrap(), std::fs::canonicalize(script).unwrap());
+    }
+
+    /// A menu with every row at its first value, on the card `name` with the play script's arguments `args`.
+    fn menu_on(name: Option<&str>, args: &str) -> Menu {
+        let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
+        menu.card = Some((name.map(str::to_owned), args.to_owned()));
+        menu
+    }
+
+    fn framegen_row() -> usize {
+        ITEMS.iter().position(|i| i.var == FRAMEGEN).unwrap()
+    }
+
+    /// The frame generation choices greyed on the card `name` with the play script's arguments `args`.
+    fn greyed(name: Option<&str>, args: &str) -> Vec<&'static str> {
+        let menu = menu_on(name, args);
+        let row = framegen_row();
+        ITEMS[row].values.iter().zip(menu.disabled(row)).filter(|(_, off)| *off).map(|((v, _), _)| *v).collect()
+    }
+
+    #[test]
+    fn frame_generation_is_grouped_by_maker_with_the_stored_values_kept() {
+        let row = &ITEMS[framegen_row()];
+        let values: Vec<&str> = row.values.iter().map(|(v, _)| *v).collect();
+        assert_eq!(values, ["", "dlss2", "dlss3", "dlss4", "dlss5", "dlss6", "smooth", "fsr3", "fsr4", "fsrauto"]);
+        for (v, label) in &row.values[1..] {
+            let maker = if v.starts_with("dlss") || *v == "smooth" { "NVIDIA \u{b7} " } else { "AMD \u{b7} " };
+            assert!(label.starts_with(maker), "{v}: {label}");
+        }
+    }
+
+    #[test]
+    fn what_each_card_can_run_of_frame_generation() {
+        let mask = "-Exe 'x.exe' -CardMask 'NoDlss','NoFrameGen','SmoothMotion' -MenuRestart";
+        assert_eq!(card_mask(mask), ["NoDlss", "NoFrameGen", "SmoothMotion"]);
+        assert_eq!(card_mask("-CardMask NoFrameGen"), ["NoFrameGen"]);
+        assert!(card_mask("-NoDlss -Exe 'x'").is_empty());
+        let all_dlss = ["dlss2", "dlss3", "dlss4", "dlss5", "dlss6"];
+        // RTX 40: DLSS 2x and Smooth Motion; not 3x and more, not FSR 4.
+        assert_eq!(greyed(Some("NVIDIA GeForce RTX 4070 Laptop GPU"), ""), ["dlss3", "dlss4", "dlss5", "dlss6", "fsr4"]);
+        // RTX 50: every NVIDIA choice.
+        assert_eq!(greyed(Some("NVIDIA GeForce RTX 5090"), ""), ["fsr4"]);
+        // RTX 30, GTX: no DLSS frame generation, no Smooth Motion.
+        let older = [&all_dlss[..], &["smooth", "fsr4"]].concat();
+        assert_eq!(greyed(Some("NVIDIA GeForce RTX 3080"), ""), older);
+        assert_eq!(greyed(Some("NVIDIA GeForce GTX 1660 SUPER"), ""), older);
+        // AMD: FSR 4 only on RX 9000 (RDNA 4); FSR 3 and auto everywhere.
+        assert_eq!(greyed(Some("AMD Radeon RX 6750 XT"), mask), older);
+        assert_eq!(greyed(Some("AMD Radeon RX 9070 XT"), mask), [&all_dlss[..], &["smooth"]].concat());
+        assert_eq!(greyed(Some("Intel(R) Arc(TM) A770 Graphics"), mask), older);
+        // Not known: nothing greyed; with the launcher's mask, what it names.
+        assert!(greyed(None, "").is_empty());
+        assert_eq!(greyed(None, mask), [&all_dlss[..], &["smooth"]].concat());
+        assert_eq!(greyed(None, "-CardMask 'SmoothMotion'"), ["smooth"]);
+        assert_eq!(greyed(Some("NVIDIA GeForce RTX 4090"), "-CardMask 'NoFrameGen'"), ["dlss2", "dlss3", "dlss4", "dlss5", "dlss6", "fsr4"]);
+        // The names: generations from the number, workstation cards by their architecture.
+        assert_eq!(rtx_series("NVIDIA RTX 2000 Ada Generation Laptop GPU"), Some(40));
+        assert_eq!(rtx_series("NVIDIA RTX PRO 6000 Blackwell"), Some(50));
+        assert_eq!(rtx_series("NVIDIA GeForce GTX 1660"), None);
+        assert!(rdna4("AMD Radeon RX 9060 XT") && !rdna4("AMD Radeon RX 7900 XTX") && !rdna4("AMD Radeon 890M"));
+        // Only the frame generation row greys anything.
+        assert!(menu_on(Some("NVIDIA GeForce GTX 1660"), "").disabled(0).is_empty());
+    }
+
+    #[test]
+    fn the_arrows_step_over_greyed_choices_and_a_click_on_one_does_nothing() {
+        let row = framegen_row();
+        let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070"), "");
+        let at = |m: &Menu| m.values[row].clone();
+        menu.change(row, 1);
+        assert_eq!(at(&menu), "dlss2");
+        menu.change(row, 1);
+        assert_eq!(at(&menu), "smooth", "3x to 6x stepped over");
+        menu.change(row, 1);
+        menu.change(row, 1);
+        assert_eq!(at(&menu), "fsrauto", "FSR 4 stepped over");
+        menu.change(row, 1);
+        assert_eq!(at(&menu), "", "round to Off");
+        menu.change(row, -1);
+        assert_eq!(at(&menu), "fsrauto");
+        menu.change(row, -1);
+        assert_eq!(at(&menu), "fsr3", "back over FSR 4");
+        // A click on a greyed choice: nothing taken, nothing noted.
+        menu.note = "Saved. Applies at the next start".into();
+        let dlss4 = ITEMS[row].values.iter().position(|(v, _)| *v == "dlss4").unwrap();
+        menu.choose(row, dlss4);
+        assert_eq!((at(&menu).as_str(), menu.note.as_str()), ("fsr3", "Saved. Applies at the next start"));
+        // An enabled one is taken.
+        menu.choose(row, 1);
+        assert_eq!(at(&menu), "dlss2");
+        // A greyed value saved before stays as it is until moved, and shows greyed.
+        menu.values[row] = "dlss4".into();
+        let view_card = {
+            let page = Page::Picture;
+            menu.page = PAGES.iter().position(|(p, ..)| *p == page).unwrap();
+            menu.view().entries.into_iter().find_map(|e| match e {
+                Entry::Setting(s) if s.label == tr("Frame generation") => Some(s),
+                _ => None,
+            })
+        }
+        .unwrap();
+        assert_eq!(at(&menu), "dlss4");
+        assert!(view_card.chosen.is_some_and(|k| view_card.is_disabled(k)));
+        menu.change(row, 1);
+        assert_eq!(at(&menu), "smooth", "moved: onto the next it can run");
+    }
+
+    #[test]
+    fn the_detail_panel_says_why_choices_are_greyed_whatever_is_chosen() {
+        let row = framegen_row();
+        // RTX 4070, Off chosen: why 3x-6x and FSR 4 are greyed, as Info lines, each once.
+        let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070"), "");
+        menu.page = PAGES.iter().position(|(p, ..)| *p == Page::Picture).unwrap();
+        menu.row = menu.page_items(Page::Picture).iter().position(|&i| i == row).unwrap();
+        let detail = menu.view().detail.unwrap();
+        let info = |t: &str| (tr(t).to_owned(), Tone::Info);
+        assert_eq!(detail.status[..2], [info(WHY_RTX50), info(WHY_RDNA4)]);
+        assert_eq!(detail.disabled.iter().filter(|d| **d).count(), 5);
+        // A greyed value chosen: a Warn line first, its reason not told twice.
+        menu.values[row] = "dlss3".into();
+        let status = menu.view().detail.unwrap().status;
+        assert_eq!(status[0], (trf("Not on this card: {reason}", &[("reason", tr(WHY_RTX50))]), Tone::Warn));
+        assert_eq!(status[1], info(WHY_RDNA4));
+        // A GTX card under the launcher's mask: the card's reasons (the mask adds none for what it already greys).
+        let gtx = menu_on(Some("NVIDIA GeForce GTX 1660"), "-CardMask 'NoFrameGen','SmoothMotion'");
+        let lines = avail_lines(&gtx.avail(row), Some(0));
+        assert_eq!(lines, [info(WHY_RTX40), info(WHY_RTX50), info(WHY_RDNA4)]);
+        // Nothing greyed: no such line.
+        let free = menu_on(None, "");
+        assert!(avail_lines(&free.avail(row), Some(0)).is_empty());
+        assert!(avail_lines(&[], None).is_empty());
     }
 }
