@@ -3,7 +3,7 @@
 //! On the console every reservation says who may touch the memory: `XMemVirtualAlloc`'s flags name the
 //! processors that reach it (CPU, GPU or both) and its protection carries, above the host's bits, the GPU's access
 //! (none, read-only, read-write), write-combining and coherence. The host has no such bits and the runtime drops
-//! them when it makes the reservation; this table keeps the two classes the buffer objects of `crate::bufobj` lie
+//! them when it makes the reservation; this table keeps the two classes the buffer objects of `crate::event_bufobj` lie
 //! in, by address (`LEONIDA_EVENT_MEMORY`): the write-combined heap and the reservations labelled GPU coherent.
 //!
 //! What this table does not keep (the per-reservation counts, the alias pool's ownership, the buffers the GPU

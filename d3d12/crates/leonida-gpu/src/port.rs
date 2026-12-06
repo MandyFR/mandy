@@ -126,7 +126,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if let Some(placed) = crate::heapfeed::place_for(start, len, window) {
         return Some(placed);
     }
-    // A buffer object of the class (`crate::bufobj`, `LEONIDA_EVENT_MEMORY`): placed in its own card side.
+    // A buffer object of the class (`crate::event_bufobj`, `LEONIDA_EVENT_MEMORY`): placed in its own card side.
     if let Some(placed) = crate::objfeed::place_for(start, len, window) {
         return Some(placed);
     }

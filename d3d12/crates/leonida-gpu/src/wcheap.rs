@@ -1,5 +1,5 @@
 //! The title's write-combined and coherent heaps: what its creations, locks and releases of buffers say, heard
-//! for the buffer objects of `crate::bufobj` (`LEONIDA_EVENT_MEMORY`). The title's own functions are detoured by the
+//! for the buffer objects of `crate::event_bufobj` (`LEONIDA_EVENT_MEMORY`). The title's own functions are detoured by the
 //! loader and tell these entries.
 //!
 //! **What the title says.** A buffer lies in the write-combined heap when its creator's cpu_kind (mem_flags & 3)
@@ -10,7 +10,7 @@
 //! that names it.
 //!
 //! **What is done with it.** A creation ([`creating`] at its entry, [`created`] at its return) registers the
-//! buffer as an object of the class if the rule of `crate::bufobj::decide` holds. A write lock on an object is
+//! buffer as an object of the class if the rule of `crate::event_bufobj::decide` holds. A write lock on an object is
 //! noted open ([`locked`]); its unlock ([`unlocking`]) sends the whole object up (`crate::objfeed`), whether the
 //! opening was seen or not; a read lock takes it out of the class. A release ([`released`], [`buffer_releasing`])
 //! takes it out of the registry.
@@ -29,7 +29,7 @@ struct Creating {
     /// Inside the creation of rings whose members are buffer objects ([`object_rings_making`]).
     object_ring: bool,
     /// The class's rule for it, once its memory is known (the heap, or why it is left out).
-    decided: Option<Result<crate::bufobj::Heap, crate::bufobj::Out>>,
+    decided: Option<Result<crate::event_bufobj::Heap, crate::event_bufobj::Out>>,
 }
 
 thread_local! {
@@ -45,16 +45,16 @@ pub fn ring_filling(entering: bool) {
     RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
 }
 
-/// A function that makes rings whose members are buffer objects of `crate::bufobj`'s class despite their
+/// A function that makes rings whose members are buffer objects of `crate::event_bufobj`'s class despite their
 /// copy-destination bind (the ring of 64-byte records) begins (`entering`) or ends on this thread: the ring members
 /// made between are in the class if its other rules hold. The title's code gives no member of such a ring to a copy
 /// or an unordered view; were one to write it, the object leaves the class as any other does
-/// (`crate::bufobj::Leave`).
+/// (`crate::event_bufobj::Leave`).
 pub fn object_rings_making(entering: bool) {
     OBJECT_RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
 }
 
-/// The bind the class's rule (`crate::bufobj::decide`) is asked with for the creation `c`: a member of a ring made
+/// The bind the class's rule (`crate::event_bufobj::decide`) is asked with for the creation `c`: a member of a ring made
 /// inside [`object_rings_making`]'s functions is asked without its copy-destination bit (0x100), which no GPU
 /// write of the title's uses on it.
 fn class_bind(c: &Creating) -> u16 {
@@ -75,7 +75,7 @@ pub fn creating(bind: u16, mem_flags: u16, _allocates: bool, _initial_data: bool
 pub fn create_ended(ok: bool) {
     let Some(c) = CREATING.with(Cell::take) else { return };
     if ok && let Some(Err(why)) = c.decided {
-        crate::bufobj::left_out(why);
+        crate::event_bufobj::left_out(why);
     }
 }
 
@@ -110,7 +110,7 @@ pub struct Lock {
 }
 
 /// The title's creation returned true for `resource`, having allocated its memory: the object of
-/// `crate::bufobj`'s class, if the rule holds, goes into the registry, and objects still registered over its memory
+/// `crate::event_bufobj`'s class, if the rule holds, goes into the registry, and objects still registered over its memory
 /// whose release was not seen are let go.
 pub fn created(resource: Resource, _initial_data: bool) {
     if !crate::event_memory::on() || resource.memory == 0 || resource.len == 0 {
@@ -120,14 +120,14 @@ pub fn created(resource: Resource, _initial_data: bool) {
     let object = if resource.texture() {
         None
     } else {
-        let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, resource.memory, resource.len);
+        let decided = crate::event_bufobj::decide(class_bind(&c), c.mem_flags, resource.memory, resource.len);
         c.decided = Some(decided);
         CREATING.with(|cell| cell.set(Some(c)));
-        decided.ok().map(|heap| crate::bufobj::Object::new(resource.memory, resource.len, c.bind, c.mem_flags, heap, false))
+        decided.ok().map(|heap| crate::event_bufobj::Object::new(resource.memory, resource.len, c.bind, c.mem_flags, heap, false))
     };
     let stale = match &object {
-        Some(object) => crate::bufobj::created(object),
-        None => crate::bufobj::allocated_over(resource.memory, resource.len),
+        Some(object) => crate::event_bufobj::created(object),
+        None => crate::event_bufobj::allocated_over(resource.memory, resource.len),
     };
     for gone in stale {
         crate::objfeed::let_go(&gone);
@@ -140,7 +140,7 @@ pub fn created(resource: Resource, _initial_data: bool) {
 /// bytes change; nothing is let go). In the class it is registered at the return, and its release is seen at the
 /// buffer's own release ([`buffer_releasing`]).
 pub fn created_borrowed(resource: Resource) {
-    use crate::bufobj::Out;
+    use crate::event_bufobj::Out;
     if !crate::event_memory::on()
         || !BORROWED_RELEASES.load(std::sync::atomic::Ordering::Relaxed)
         || resource.memory == 0
@@ -154,17 +154,17 @@ pub fn created_borrowed(resource: Resource) {
         return;
     }
     let Some(c) = CREATING.with(Cell::get) else { return };
-    let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len).and_then(|heap| {
-        if crate::shadow::meets_registered(start, len) || crate::bufobj::meets(start, len) { Err(Out::Over) } else { Ok(heap) }
+    let decided = crate::event_bufobj::decide(class_bind(&c), c.mem_flags, start, len).and_then(|heap| {
+        if crate::shadow::meets_registered(start, len) || crate::event_bufobj::meets(start, len) { Err(Out::Over) } else { Ok(heap) }
     });
-    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true));
+    let object = decided.ok().map(|heap| crate::event_bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true));
     let decided = match &object {
-        Some(object) if crate::bufobj::created_borrowed(object) => decided,
+        Some(object) if crate::event_bufobj::created_borrowed(object) => decided,
         Some(_) => Err(Out::Over),
         None => decided,
     };
     if let Err(why) = decided {
-        crate::bufobj::borrowed_out(why);
+        crate::event_bufobj::borrowed_out(why);
     }
 }
 
@@ -178,31 +178,31 @@ pub fn borrowed_releases_seen() {
 }
 
 /// The title's buffer release is about to run for `resource`: if its memory is borrowed (the creation did not
-/// allocate it, so the memory's release is not told), the object of `crate::bufobj` on it, if any, goes.
+/// allocate it, so the memory's release is not told), the object of `crate::event_bufobj` on it, if any, goes.
 pub fn buffer_releasing(resource: Resource) {
     if resource.memory == 0 || resource.mem_flags & 4 != 0 {
         return;
     }
-    if let Some(object) = crate::bufobj::released_borrowed(resource.memory) {
+    if let Some(object) = crate::event_bufobj::released_borrowed(resource.memory) {
         crate::objfeed::let_go(&object);
     }
 }
 
 /// The buffer memory at `memory` (cpu_kind `cpu_kind`) is about to go back to its heap: the object of
-/// `crate::bufobj` there (either heap, in the class or not) goes, however it was registered.
+/// `crate::event_bufobj` there (either heap, in the class or not) goes, however it was registered.
 pub fn released(memory: usize, _cpu_kind: u8) {
     if memory == 0 || !crate::event_memory::on() {
         return;
     }
-    if let Some(object) = crate::bufobj::released(memory) {
+    if let Some(object) = crate::event_bufobj::released(memory) {
         crate::objfeed::let_go(&object);
     }
 }
 
 /// The buffer object of the class that `lock` is on: the object at the lock's resource's memory, else the one
 /// holding its pointer.
-fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
-    let object = lock.resource.and_then(|resource| crate::bufobj::at(resource.memory)).or_else(|| crate::bufobj::holding(lock.ptr))?;
+fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::event_bufobj::Object>> {
+    let object = lock.resource.and_then(|resource| crate::event_bufobj::at(resource.memory)).or_else(|| crate::event_bufobj::holding(lock.ptr))?;
     object.in_class().then_some(object)
 }
 
@@ -214,9 +214,9 @@ pub fn locked(lock: Lock) {
     }
     if let Some(object) = lock_object(&lock) {
         if lock.mode == 1 {
-            object.leave(crate::bufobj::Leave::ReadLock);
+            object.leave(crate::event_bufobj::Leave::ReadLock);
         } else {
-            crate::bufobj::lock_opened(&object);
+            crate::event_bufobj::lock_opened(&object);
         }
     }
 }
@@ -230,9 +230,9 @@ pub fn unlocking(lock: Lock) {
     if lock.mode != 1
         && let Some(object) = lock_object(&lock)
     {
-        crate::bufobj::lock_closing(&object);
+        crate::event_bufobj::lock_closing(&object);
         let (how, bytes) = crate::objfeed::written(&object);
-        crate::bufobj::closed(how, bytes);
+        crate::event_bufobj::closed(how, bytes);
     }
 }
 

@@ -99,7 +99,7 @@ mod port;
 mod heap_twin;
 pub mod event_memory;
 pub(crate) mod regions;
-pub(crate) mod bufobj;
+pub(crate) mod event_bufobj;
 pub mod wcheap;
 #[cfg(windows)]
 mod objfeed;

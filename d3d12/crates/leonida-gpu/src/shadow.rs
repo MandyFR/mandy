@@ -5511,8 +5511,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        // Shaders writing a buffer object of the class is a fault of the class's rule: it leaves (`crate::bufobj`).
-        crate::bufobj::shader_writes(address as usize, len as usize);
+        // Shaders writing a buffer object of the class is a fault of the class's rule: it leaves (`crate::event_bufobj`).
+        crate::event_bufobj::shader_writes(address as usize, len as usize);
         // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
         crate::finals::written(address as usize, len as usize);
         // `LEONIDA_NONCOHERENT_NO_BACK` just turned off (`LEONIDA_AB`): the copies that left bytes on the card

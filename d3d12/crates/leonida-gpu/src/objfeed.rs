@@ -1,4 +1,4 @@
-//! The card side of the buffer objects of `crate::bufobj` (`LEONIDA_EVENT_MEMORY`): each object, at its first use,
+//! The card side of the buffer objects of `crate::event_bufobj` (`LEONIDA_EVENT_MEMORY`): each object, at its first use,
 //! gets a buffer of its own in the card's memory over a default heap, which stands for its title range
 //! ([`place_for`], `crate::port::place_for`); the object's bytes go up from title memory then, and again whole at
 //! each close of a write lock on it ([`written`]), through upload memory (`crate::staging`) and a copy queued for
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use crate::bufobj::{Closed, Object};
+use crate::event_bufobj::{Closed, Object};
 use crate::staging::{Made, Piece, Staging, Want};
 
 /// An object's card side: a default heap and one buffer over all of it.
@@ -133,10 +133,10 @@ fn make_card(device: &ID3D12Device, object: &Object) -> Result<Card, String> {
 /// it, made (and filled whole from title memory) at the first ask; `None` leaves the caller to do what it did
 /// before (`crate::port::place_for`).
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inplace::Placed> {
-    if !crate::event_memory::on() || !crate::bufobj::any() {
+    if !crate::event_memory::on() || !crate::event_bufobj::any() {
         return None;
     }
-    let object = crate::bufobj::class_holding(start as usize, len as usize)?;
+    let object = crate::event_bufobj::class_holding(start as usize, len as usize)?;
     let host = crate::host::host()?;
     let card = card_of(&host.device, &object)?;
     let bias = start - object.start as u64;
@@ -179,7 +179,7 @@ fn card_of(device: &ID3D12Device, object: &Arc<Object>) -> Option<Arc<Card>> {
                 feed.cards.insert(object.start, (object.clone(), card.clone()));
                 drop(feed);
                 drop(made);
-                crate::bufobj::first_use(object.len);
+                crate::event_bufobj::first_use(object.len);
                 return Some(card);
             }
             Err(want) => {
@@ -188,7 +188,7 @@ fn card_of(device: &ID3D12Device, object: &Arc<Object>) -> Option<Arc<Card>> {
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
-                        crate::bufobj::no_upload();
+                        crate::event_bufobj::no_upload();
                         return None;
                     }
                 }
@@ -217,7 +217,7 @@ pub(crate) fn written(object: &Arc<Object>) -> (Closed, usize) {
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
-                        crate::bufobj::no_upload();
+                        crate::event_bufobj::no_upload();
                         return (Closed::BeforeUse, 0);
                     }
                 }
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn an_object_without_a_card_side_has_nothing_to_send_up() {
-        let o = Object::new(0x5000_0000_0000, 0x100, 0x8, 0x4, crate::bufobj::Heap::WcHeap, false);
+        let o = Object::new(0x5000_0000_0000, 0x100, 0x8, 0x4, crate::event_bufobj::Heap::WcHeap, false);
         assert_eq!(written(&o), (Closed::BeforeUse, 0));
         // Letting go what has no card side does nothing.
         let_go(&o);

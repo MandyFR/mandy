@@ -21,7 +21,7 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   called).
 - The diagnostics hook on the ray-tracing hit record is not ported.
 
-## Buffer objects (`leonida-gpu` `regions`, `bufobj`, `wcheap`, `objfeed`)
+## Buffer objects (`leonida-gpu` `regions`, `event_bufobj`, `wcheap`, `objfeed`)
 
 Buffers of the write-combined and coherent heaps that the CPU writes and the GPU only reads are objects of a class
 kept from the title's creations, locks and releases. The entries `wcheap::{creating, created, create_ended,
@@ -43,7 +43,7 @@ the class stays empty with the switch on and nothing changes). Where ours differ
 - Buffers the GPU owns (a GPU-write bind), the readback objects, the final ranges of the heap (`finals` class), the
   alias pool's ownership and the committed-heap table are not ported: such buffers stay mirrored as before and keep
   their page watching. `regions` keeps only the two classes the objects lie in.
-- No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame line (`bufobj::line`)
+- No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame line (`event_bufobj::line`)
   counts creations, uploads and leaves.
 - The per-thread state is plain `Cell`s (no destructor), which is why the creation's object is not kept in a
   `RefCell<Option<Arc>>`; it is not needed without the registration inside the creation.

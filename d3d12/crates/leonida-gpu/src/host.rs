@@ -7061,7 +7061,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::heap_twin::log(frames);
     crate::heapfeed::line(frames);
-    crate::bufobj::line(frames);
+    crate::event_bufobj::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);
     crate::port_cbv::log(frames);
@@ -12365,8 +12365,8 @@ impl HostList {
                     crate::heap_twin::wrote_through(dst, len);
                     // And into the fed graphics heap's card buffer (`crate::heapfeed`).
                     crate::heapfeed::layer_wrote(dst, len);
-                    // A buffer object of the class there is mirrored from now on (`crate::bufobj`).
-                    crate::bufobj::layer_writes(dst, len);
+                    // A buffer object of the class there is mirrored from now on (`crate::event_bufobj`).
+                    crate::event_bufobj::layer_writes(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
