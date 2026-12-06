@@ -6005,27 +6005,37 @@ fn view_range_check() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_VIEW_RANGE_CHECK").is_none_or(|v| v != "0"))
 }
 
-/// Whether the mips and slices a view names are ones `texture` has. `words` is the view's
-/// description in the host's layout, `at` the dword its union starts on (4 for a shader
-/// view, 2 for an unordered access view), `unordered` which of the two it is. The console
-/// takes a view of a mip its texture does not have; the host makes a view of memory that
-/// is not the texture's, and a shader that reads or writes through it stops the card (an
-/// MMU fault and a submission that never ends).
+/// Whether the mips and slices a view names are ones `texture` has, and the view's counts
+/// cut to what it has. `desc` is the view's description (a shader or unordered access view
+/// description), `at` the dword its union starts on (4 for a shader view, 2 for an
+/// unordered access view), `unordered` which of the two it is. The console takes a view of a
+/// mip its texture does not have; the host makes a view of memory that is not the texture's,
+/// and a shader that reads or writes through it stops the card (an MMU fault and a
+/// submission that never ends). A view that starts inside the texture but counts more mips
+/// or slices than it has reads only the ones it has (as D3D12 does for a count of -1): its
+/// counts are cut, and it is made. Only a first mip or slice outside the texture refuses it.
 ///
 /// Ported from CNF-Larp (GPL-3.0-or-later), crates/larp-gpu/src/descriptor/host.rs
-fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+fn in_texture<T>(texture: &ID3D12Resource, desc: &mut T, at: usize, unordered: bool) -> bool {
     if !view_range_check() {
         return true;
     }
+    let mut words = view_words(desc);
+    let before = words;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let ok = view_in_range(
         u32::from(d.MipLevels),
         u32::from(d.DepthOrArraySize),
-        words,
+        &mut words,
         at,
         unordered,
     );
+    if ok && words != before {
+        let n = std::mem::size_of::<T>().min(40);
+        // SAFETY: plain data of at most 40 bytes, as `view_words` read it.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), std::ptr::from_mut(desc).cast::<u8>(), n) };
+    }
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
@@ -6045,28 +6055,64 @@ fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered:
 }
 
 /// [`in_texture`] on the numbers: a texture of `mips` levels and `depth` slices (or depth).
-fn view_in_range(mips: u32, depth: u32, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+/// False if the view's first mip or slice is outside it; else true, with the counts cut to
+/// what the texture has (-1 is left); a count of 0 is refused, as D3D12 does for these views.
+fn view_in_range(mips: u32, depth: u32, words: &mut [u32; 10], at: usize, unordered: bool) -> bool {
     let mips = mips.max(1);
     let depth = depth.max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
+    // The first inside `of`; the count cut to what is left.
+    let cut = |first: u32, count: &mut u32, of: u32| {
+        // D3D12 refuses a count of 0 (levels, slices) in these views.
+        if first >= of || *count == 0 {
+            return false;
+        }
+        if *count != u32::MAX && *count > of - first {
+            *count = of - first;
+        }
+        true
+    };
     let dimension = words[1];
     if unordered {
         let mip = words[at];
+        if mip >= mips {
+            return !matches!(dimension, 2..=5 | 8);
+        }
         match dimension {
-            // Texture1D, Texture2D.
-            2 | 4 => mip < mips,
+            // Texture1D, Texture2D: a mip.
+            2 | 4 => true,
             // Their arrays.
-            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
+            3 | 5 => {
+                let (first, mut count) = (words[at + 1], words[at + 2]);
+                let ok = cut(first, &mut count, depth);
+                words[at + 2] = count;
+                ok
+            }
             // Texture3D: slices of the mip.
-            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
+            8 => {
+                let (first, mut count) = (words[at + 1], words[at + 2]);
+                let ok = cut(first, &mut count, (depth >> mip.min(31)).max(1));
+                words[at + 2] = count;
+                ok
+            }
             _ => true,
         }
     } else {
         match dimension {
             // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
+            2 | 4 | 8 | 9 => {
+                let mut count = words[at + 1];
+                let ok = cut(words[at], &mut count, mips);
+                words[at + 1] = count;
+                ok
+            }
             // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            3 | 5 => {
+                let (mut levels, mut slices) = (words[at + 1], words[at + 3]);
+                let ok = cut(words[at], &mut levels, mips) && cut(words[at + 2], &mut slices, depth);
+                words[at + 1] = levels;
+                words[at + 3] = slices;
+                ok
+            }
             _ => true,
         }
     }
@@ -6416,8 +6462,8 @@ fn make_twinned_info(
                 if !fits(texture, true, srv.as_mut().map(|d| &mut d.Format), false) {
                     return (None, Some(copy.serial));
                 }
-                if let Some(d) = &srv
-                    && !in_texture(texture, &view_words(d), 4, false)
+                if let Some(d) = &mut srv
+                    && !in_texture(texture, d, 4, false)
                 {
                     return (None, Some(copy.serial));
                 }
@@ -6496,8 +6542,8 @@ fn make_twinned_info(
                     let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, own_mips);
                 }
-                if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
+                if let Some(d) = &mut desc
+                    && !in_texture(texture, d, 4, false)
                 {
                     return (None, cast_candidate);
                 }
@@ -6563,8 +6609,8 @@ fn make_twinned_info(
             if !fits(texture, false, desc.as_mut().map(|d| &mut d.Format), true) {
                 return (None, None);
             }
-            if let Some(d) = &desc
-                && !in_texture(texture, &view_words(d), 2, true)
+            if let Some(d) = &mut desc
+                && !in_texture(texture, d, 2, true)
             {
                 return (None, None);
             }
@@ -9470,26 +9516,42 @@ mod bake_flip_tests {
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
     }
 
-    /// A view of a mip or slice the host texture lacks is refused ([`view_in_range`]); the
-    /// views the texture does have, and "all the rest" counts, are not.
+    /// A view whose first mip or slice is outside the host texture is refused; one that only counts
+    /// too many is cut to what exists ([`view_in_range`]).
     #[test]
-    fn view_range_refuses_absent_mips_and_slices() {
+    fn view_range_cuts_counts_and_refuses_absent_firsts() {
         // Shader views: dimension 4 (2D) has first mip and count at 4, 5; 5 (2D array) adds slices.
         let srv = |dim: u32, rest: [u32; 4]| [0, dim, 0, 0, rest[0], rest[1], rest[2], rest[3], 0, 0];
-        assert!(view_in_range(3, 1, &srv(4, [0, 3, 0, 0]), 4, false));
-        assert!(view_in_range(3, 1, &srv(4, [1, u32::MAX, 0, 0]), 4, false));
-        assert!(!view_in_range(3, 1, &srv(4, [0, 4, 0, 0]), 4, false), "more levels than it has");
-        assert!(!view_in_range(3, 1, &srv(4, [3, 1, 0, 0]), 4, false), "first level past the last");
-        assert!(!view_in_range(3, 1, &srv(4, [0, 0, 0, 0]), 4, false), "no levels");
-        assert!(view_in_range(3, 6, &srv(5, [0, 3, 2, 4]), 4, false));
-        assert!(!view_in_range(3, 6, &srv(5, [0, 3, 2, 5]), 4, false), "slices past the sixth");
+        let mut v = srv(4, [0, 3, 0, 0]);
+        assert!(view_in_range(3, 1, &mut v, 4, false) && v == srv(4, [0, 3, 0, 0]));
+        let mut v = srv(4, [1, u32::MAX, 0, 0]);
+        assert!(view_in_range(3, 1, &mut v, 4, false) && v[5] == u32::MAX);
+        let mut v = srv(4, [1, 4, 0, 0]);
+        assert!(view_in_range(3, 1, &mut v, 4, false) && v[5] == 2, "more levels than it has: cut");
+        let mut v = srv(4, [3, 1, 0, 0]);
+        assert!(!view_in_range(3, 1, &mut v, 4, false), "first level past the last");
+        let mut v = srv(4, [0, 0, 0, 0]);
+        assert!(!view_in_range(3, 1, &mut v, 4, false), "no levels");
+        let mut v = srv(5, [0, 3, 2, 4]);
+        assert!(view_in_range(3, 6, &mut v, 4, false) && v == srv(5, [0, 3, 2, 4]));
+        let mut v = srv(5, [1, 9, 2, 5]);
+        assert!(view_in_range(3, 6, &mut v, 4, false) && v == srv(5, [1, 2, 2, 4]), "levels and slices cut");
+        let mut v = srv(5, [0, 3, 6, 1]);
+        assert!(!view_in_range(3, 6, &mut v, 4, false), "first slice past the last");
         // Unordered views: mip at 2; a 3D view's slices are those of the mip.
         let uav = |dim: u32, rest: [u32; 3]| [0, dim, rest[0], rest[1], rest[2], 0, 0, 0, 0, 0];
-        assert!(view_in_range(2, 1, &uav(4, [1, 0, 0]), 2, true));
-        assert!(!view_in_range(2, 1, &uav(4, [2, 0, 0]), 2, true), "a third mip of two");
-        assert!(view_in_range(3, 8, &uav(8, [1, 0, 4]), 2, true));
-        assert!(!view_in_range(3, 8, &uav(8, [1, 0, 5]), 2, true), "more slices than mip 1 of an 8-deep volume");
+        let mut v = uav(4, [1, 0, 0]);
+        assert!(view_in_range(2, 1, &mut v, 2, true));
+        let mut v = uav(4, [2, 0, 0]);
+        assert!(!view_in_range(2, 1, &mut v, 2, true), "a third mip of two");
+        let mut v = uav(8, [1, 0, 4]);
+        assert!(view_in_range(3, 8, &mut v, 2, true) && v[4] == 4);
+        let mut v = uav(8, [1, 0, 5]);
+        assert!(view_in_range(3, 8, &mut v, 2, true) && v[4] == 4, "more slices than mip 1 of an 8-deep volume: cut");
+        let mut v = uav(5, [0, 2, 9]);
+        assert!(view_in_range(3, 6, &mut v, 2, true) && v[4] == 4, "array size cut");
         // A buffer view (dimension 1) is not a texture's.
-        assert!(view_in_range(1, 1, &srv(1, [9, 9, 9, 9]), 4, false));
+        let mut v = srv(1, [9, 9, 9, 9]);
+        assert!(view_in_range(1, 1, &mut v, 4, false) && v == srv(1, [9, 9, 9, 9]));
     }
 }
