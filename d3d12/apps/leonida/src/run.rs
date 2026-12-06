@@ -181,9 +181,9 @@ pub fn run(
         place_mips: |base| unsafe { crate::event_mips::place(base) },
     });
     let image = leonida_loader::load(&prepared, &images)?;
-    // `LEONIDA_EVENT_MEMORY`: the write-combined heap's allocator entries for the GPU layer's books of that heap, and
-    // (diagnostics builds) mip streaming's decisions for the mip counts; the loader's detours of those entries are not
-    // placed under the switch.
+    // `LEONIDA_EVENT_MEMORY`: the write-combined heap's allocator entries for the GPU layer's books of that heap, the
+    // heap's size and the alias pool's size and page table, and (diagnostics builds) mip streaming's decisions for the
+    // mip counts; the loader's detours of those entries and its enlarging of the pool are not placed under the switch.
     #[cfg(windows)]
     crate::event_detours::capacities(&hash, image.base());
     #[cfg(all(windows, feature = "diagnostics"))]
