@@ -48,6 +48,10 @@ pub mod bufobj;
 // Leonida: the title's graphics heap write-backs heard and counted (`LEONIDA_HEAP_EVENTS=1`).
 #[cfg(windows)]
 pub mod heapevents;
+// Leonida: the fed graphics heap's announcements heard (`LEONIDA_HEAP_FEED=1`): flips, enqueues, kicks, material and
+// record writers, draw records, instance lists.
+#[cfg(windows)]
+pub mod heapfeed;
 // Leonida: small hooks (an entry turned into a jump to a thunk of ours).
 #[cfg(windows)]
 pub mod callhook;

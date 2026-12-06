@@ -3640,6 +3640,11 @@ pub(crate) fn module() -> HleModule {
     if leonida_loader::heapevents::asked() {
         leonida_loader::heapevents::set_sink(leonida_gpu::heapevents::announced);
     }
+    // The loader's detours of the graphics heap's announcements tell the fed heap each call (`LEONIDA_HEAP_FEED=1`).
+    #[cfg(windows)]
+    if leonida_loader::heapfeed::asked() {
+        leonida_loader::heapfeed::set_sink(leonida_gpu::heap_feed::heard, leonida_gpu::heap_feed::hooked);
+    }
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

@@ -131,6 +131,8 @@ pub mod rootsize;
 pub mod bufobj;
 pub mod heapevents;
 #[cfg(windows)]
+pub mod heap_feed;
+#[cfg(windows)]
 mod stretch;
 #[cfg(all(windows, feature = "dlss"))]
 mod dlss;

@@ -45,18 +45,20 @@ extern "system" fn written_back(address: u64, len: u64) -> u64 {
         let sink: fn(u64, u64) = unsafe { std::mem::transmute(sink) };
         sink(address, len);
     }
+    // The fed heap's (`crate::heapfeed`, `LEONIDA_HEAP_FEED=1`; nothing without its sink).
+    crate::heapfeed::heard(crate::heapfeed::Hook::WriteBack);
     // SAFETY: the function as it was, stored before the detour was written; two arguments.
     let original: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(AS_WAS.load(Ordering::Acquire)) };
     original(address, len)
 }
 
-/// Places the detour for the image mapped at `base` whose original BLAKE3 is `hash`, when the switch asks and the
-/// build is 1.0.2.1. Returns whether it was placed.
+/// Places the detour for the image mapped at `base` whose original BLAKE3 is `hash`, when this switch or the fed
+/// heap's (`crate::heapfeed`) asks and the build is 1.0.2.1. Returns whether it was placed.
 ///
 /// # Safety
 /// `base` is the mapped image whose original BLAKE3 is `hash`, and no title code is running yet.
 pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
-    if !asked() {
+    if !asked() && !crate::heapfeed::asked() {
         return false;
     }
     if !crate::hooks::is_build_1_0_2_1(hash) {

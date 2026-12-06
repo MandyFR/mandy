@@ -152,8 +152,15 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     // Leonida: the graphics heap's write-back announcements heard and counted (`LEONIDA_HEAP_EVENTS=1`): a detour of
     // `xmem_cache_writeback_range` that runs it as it was, placed only for the 1.0.2.1 hash and the entry's bytes.
     // SAFETY: just mapped, and no title code has run.
-    if !loaded.info.is_dll() && unsafe { crate::heapevents::place(loaded.base(), &prepared.original_hash) } {
-        tracing::info!("heap write-backs heard, counted only ({})", crate::heapevents::HEAP_EVENTS_ENV);
+    let write_back_heard = !loaded.info.is_dll() && unsafe { crate::heapevents::place(loaded.base(), &prepared.original_hash) };
+    if write_back_heard {
+        tracing::info!("heap write-backs heard ({} or {})", crate::heapevents::HEAP_EVENTS_ENV, crate::heapfeed::HEAP_FEED_ENV);
+    }
+    // Leonida: the fed graphics heap's other announcements heard (`LEONIDA_HEAP_FEED=1`): detours that run the title's
+    // functions as they were, placed only for the 1.0.2.1 hash and every entry's bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::heapfeed::place(loaded.base(), &prepared.original_hash, write_back_heard) } {
+        tracing::info!("the graphics heap's announcements heard, all {} hooks in ({})", crate::heapfeed::HOOKS_HEARD, crate::heapfeed::HEAP_FEED_ENV);
     }
     // Leonida: the alias pool enlarged (`LEONIDA_ALIAS_POOL=1`): the page count of its allocation and
     // its table of page numbers, placed only for the 1.0.2.1 hash and the bytes they replace.
