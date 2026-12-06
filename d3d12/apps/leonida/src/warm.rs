@@ -1039,8 +1039,26 @@ fn pipe_bytes_available(pipe: &impl AsRawHandle) -> io::Result<usize> {
     Ok(available as usize)
 }
 
+/// Stack of the thread a warm process does its work on: the shader compiler
+/// below the driver (dxil-spirv under vkd3d-proton) recurses deeper than the
+/// 1 MiB default of the main thread on a few thousand pipelines, even with
+/// a larger `/STACK` (#2621). Only address space is reserved, not memory.
+const MAKE_STACK: usize = 1 << 30;
+
 /// What such a process does.
 fn make(dir: &Path, these: &str) -> Result<()> {
+    let dir = dir.to_path_buf();
+    let these = these.to_owned();
+    let worker = std::thread::Builder::new()
+        .name("warm-make".into())
+        .stack_size(MAKE_STACK)
+        .spawn(move || make_here(&dir, &these))
+        .context("the warm worker thread")?;
+    worker.join().map_err(|_| anyhow::anyhow!("the warm worker thread panicked"))?
+}
+
+/// [`make`], on the thread with the larger stack.
+fn make_here(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = leonida_core::Config::load()?;
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);

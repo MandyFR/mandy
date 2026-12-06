@@ -1747,11 +1747,13 @@ fn create() -> windows::core::Result<Host> {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
-        } else if let Some(adapter) = chosen_adapter() {
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            crate::tdr::log();
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            // The card chosen (named, or the high-performance one) may not take a
+            // 12_0 device while Windows' default card does: that one is then used.
+            with_default_card_after_refusal(chosen_adapter(), |adapter| {
+                let unknown = adapter.and_then(|a| a.cast::<windows::core::IUnknown>().ok());
+                D3D12CreateDevice(unknown.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)
+            })?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1775,6 +1777,9 @@ fn create() -> windows::core::Result<Host> {
         // First seen as a frame-time experiment: while those threads ran, the same shot took 1,000-1,200 ms a
         // frame, and 830-950 ms from the moment they stopped (run 54, 08:32:01 to 08:32:06).
         let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|desc| desc.VendorId);
+        // What [`host_card_vendor`] answers from now on: the card the device is really on, which is not the
+        // chosen one when that refused the device and Windows' default card took it.
+        let _ = DEVICE_VENDOR.set(vendor);
         let work = background_work(std::env::var_os("LEONIDA_D3D12_BACKGROUND").as_deref(), vendor, developer_mode);
         apply_background_processing(work, || {
             device.cast::<ID3D12Device6>()?.SetBackgroundProcessingMode(
@@ -1877,37 +1882,111 @@ impl Host {
 /// Reject it before creating a device in diagnostics' software-only mode.
 /// LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one.
 /// The value is part of the card's name, any case (`5060`, `RTX 5070`), or
-/// its index in DXGI's order (`#1`). Unset: Windows' default card. A value
-/// that matches no hardware card is logged with the list and ignored.
+/// its index in DXGI's order (`#1`). Unset: the high-performance card. A value
+/// that matches no hardware card is logged with the list, and the high-performance card is used.
 fn chosen_adapter() -> Option<IDXGIAdapter1> {
     chosen_adapter_logged(true)
 }
 
 /// The vendor (`VendorId`) of the card the host device is made on, as
 /// `Host::new` chooses it (the software adapter when diagnostics ask for it,
-/// the card `LEONIDA_ADAPTER` names, else DXGI's first),
-/// asked before any device is made and without a log line. `None`: not known.
+/// the card `LEONIDA_ADAPTER` names, else the high-performance card),
+/// and, once the device is made, the card it is really on. Without a log line. `None`: not known.
 pub(crate) fn host_card_vendor() -> Option<u32> {
     if cfg!(feature = "diagnostics") && crate::switch::on("LEONIDA_D3D12_WARP") {
         return None;
     }
-    if let Some(adapter) = chosen_adapter_logged(false) {
-        // SAFETY: a plain query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| d.VendorId);
+    vendor_in_effect(DEVICE_VENDOR.get().copied(), predicted_card_vendor)
+}
+
+/// The vendor of the card the host device was made on, once it is made.
+static DEVICE_VENDOR: OnceLock<Option<u32>> = OnceLock::new();
+
+/// The vendor of the card the device is on if it is made, else the one it will be asked of.
+fn vendor_in_effect(made: Option<Option<u32>>, predicted: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    made.unwrap_or_else(predicted)
+}
+
+/// The vendor of the card the device will be on, before it is made: the chosen card's, unless that
+/// refuses a 12_0 device (asked with no device made: a null result pointer only checks support),
+/// then the default card's, as `Host::new` falls back to it. No device is made here, so this can
+/// be asked from anywhere without a re-entry into `host()`.
+fn predicted_card_vendor() -> Option<u32> {
+    let chosen = chosen_adapter_logged(false).and_then(|adapter| {
+        // SAFETY: plain queries; no result pointer, so no device is made.
+        unsafe {
+            let vendor = adapter.GetDesc1().ok()?.VendorId;
+            let accepts = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>())
+                .is_ok();
+            Some((vendor, accepts))
+        }
+    });
+    vendor_after_refusal(chosen, || {
+        // SAFETY: plain DXGI adapter queries.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()).ok().map(|d| d.VendorId)
+        }
+    })
+}
+
+/// The vendor of the chosen card (`(vendor, takes the device)`) if it takes the device, else that of
+/// the default card.
+fn vendor_after_refusal(chosen: Option<(u32, bool)>, default: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    match chosen {
+        Some((vendor, true)) => Some(vendor),
+        _ => default(),
     }
+}
+
+/// Makes with the chosen card; if it refuses (a card that does not take the
+/// feature level while Windows' default card does), says so and makes with
+/// `None`, the default card, as before the choice was made here.
+fn with_default_card_after_refusal<A, T>(
+    chosen: Option<A>,
+    mut make: impl FnMut(Option<&A>) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    match chosen {
+        Some(adapter) => make(Some(&adapter)).or_else(|e| {
+            tracing::warn!(error = %e, "the chosen card refused the host device; Windows' default card is used");
+            make(None)
+        }),
+        None => make(None),
+    }
+}
+
+/// With no `LEONIDA_ADAPTER`: the card Windows ranks as high performance
+/// (the discrete card of a hybrid laptop, not the small integrated one that
+/// is adapter 0), as long as it is a hardware card. `None` (Windows' default
+/// card) when DXGI cannot rank, as under some Wine builds (#3034).
+fn high_performance_adapter(log: bool) -> Option<IDXGIAdapter1> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()).ok().map(|d| d.VendorId)
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return None;
+        }
+        if log {
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            tracing::info!(
+                adapter = %String::from_utf16_lossy(&desc.Description[..len]),
+                memory_mb = desc.DedicatedVideoMemory / (1024 * 1024),
+                "host device on the high-performance card"
+            );
+        }
+        Some(adapter)
     }
 }
 
 /// [`chosen_adapter`], which says what it found only with `log`.
 fn chosen_adapter_logged(log: bool) -> Option<IDXGIAdapter1> {
-    let want = std::env::var("LEONIDA_ADAPTER").ok()?;
+    let want = std::env::var("LEONIDA_ADAPTER").unwrap_or_default();
     let want = want.trim();
     if want.is_empty() {
-        return None;
+        return high_performance_adapter(log);
     }
     // SAFETY: plain DXGI adapter queries.
     unsafe {
@@ -1939,14 +2018,14 @@ fn chosen_adapter_logged(log: bool) -> Option<IDXGIAdapter1> {
             seen.push(format!("#{i} {name}"));
         }
         if !log {
-            return None;
+            return high_performance_adapter(false);
         }
         tracing::warn!(
             want,
             cards = %seen.join(", "),
-            "LEONIDA_ADAPTER names no hardware card; Windows' default card is used"
+            "LEONIDA_ADAPTER names no hardware card; the high-performance card is used"
         );
-        None
+        high_performance_adapter(log)
     }
 }
 
@@ -4957,6 +5036,58 @@ mod relay_tests {
         assert_eq!(super::planes_format(false, true, false), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(super::planes_format(true, false, false), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(super::planes_format(true, true, true), DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    /// The vendor asked after the device is made is that of the card it is on,
+    /// even when the card chosen first (another vendor) refused it.
+    #[test]
+    fn the_vendor_is_that_of_the_card_the_device_is_on() {
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        // Before the device: the prediction (the chosen card).
+        assert_eq!(super::vendor_in_effect(None, || Some(NVIDIA)), Some(NVIDIA));
+        // After a fallback to the default card: the card really used, and no prediction asked.
+        assert_eq!(super::vendor_in_effect(Some(Some(AMD)), || panic!("not asked")), Some(AMD));
+        // A device whose card is not known stays unknown.
+        assert_eq!(super::vendor_in_effect(Some(None), || Some(NVIDIA)), None);
+    }
+
+    /// The vendor predicted before the device is made follows the same fallback as the device.
+    #[test]
+    fn the_predicted_vendor_follows_the_fallback() {
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        assert_eq!(super::vendor_after_refusal(Some((NVIDIA, true)), || panic!("not asked")), Some(NVIDIA));
+        assert_eq!(super::vendor_after_refusal(Some((NVIDIA, false)), || Some(AMD)), Some(AMD));
+        assert_eq!(super::vendor_after_refusal(None, || Some(AMD)), Some(AMD));
+    }
+
+    /// A card that refuses the device is replaced by the default card; one that
+    /// works, or no choice, is not.
+    #[test]
+    fn a_refusing_chosen_card_gives_way_to_the_default_card() {
+        use windows::Win32::Foundation::E_FAIL;
+        let mut asked = Vec::new();
+        let made = super::with_default_card_after_refusal(Some(7), |a| {
+            asked.push(a.copied());
+            if a.is_some() { Err(E_FAIL.into()) } else { Ok("default") }
+        });
+        assert_eq!(made.unwrap(), "default");
+        assert_eq!(asked, [Some(7), None]);
+        asked.clear();
+        let made = super::with_default_card_after_refusal(Some(7), |a| {
+            asked.push(a.copied());
+            Ok("chosen")
+        });
+        assert_eq!(made.unwrap(), "chosen");
+        assert_eq!(asked, [Some(7)]);
+        asked.clear();
+        let made: windows::core::Result<()> = super::with_default_card_after_refusal(None::<u8>, |a| {
+            asked.push(a.copied().map(i32::from));
+            Err(E_FAIL.into())
+        });
+        assert!(made.is_err());
+        assert_eq!(asked, [None]);
     }
 
     /// A removed device's fence value is not a value reached.
