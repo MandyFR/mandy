@@ -897,8 +897,8 @@ impl Game {
             // SAFETY: the function the title's spawn calls with this id, taken from its code.
             unsafe { std::mem::transmute(at.entity_of) };
         // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
-        // 0 is the place before any spawn, 0x1FFFF its "none".
-        let entity = if id == 0 || id & 0x1FFFF == 0x1FFFF { 0 } else { unsafe { entity_of(id) } };
+        // 0x1FFFF is the spawn's "none"; 0 can be a vehicle's id (the first of the pool), it is checked below.
+        let entity = if id & 0x1FFFF == 0x1FFFF { 0 } else { unsafe { entity_of(id) } };
         // The entity must be the one with this id, or it is not what the reference is made of.
         let entity = match entity.checked_add(places::ENTITY_ID_AT) {
             Some(id_at) if entity >= 0x10000 && read_u32(id_at) == Some(id) => entity,
@@ -926,6 +926,9 @@ impl Game {
         };
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         if spawned.pending == 0 {
+            if (spawned.id, spawned.reference.is_some()) != (id, reference.is_some()) {
+                log(&format!("the spawned vehicle: id {id:#x}, {}", if reference.is_some() { "read" } else { "none" }));
+            }
             (spawned.id, spawned.reference) = (id, reference);
         }
     }

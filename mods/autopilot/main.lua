@@ -459,6 +459,27 @@ local function bench_start()
   spawn_vehicle(circuit.start)
 end
 
+-- Whether the vehicle stood still for STALL_SECONDS while driven: the title drops a drive task now and then
+-- (its intro scene right after the world loads does), and it is then asked again.
+local STALL_SECONDS = 8
+local still = nil
+local function stalled()
+  local x, y = leonida.player_position()
+  if not (x and driving) then
+    still = nil
+    return false
+  end
+  local now = leonida.time()
+  if not still or math.abs(x - still.x) + math.abs(y - still.y) > 3 then
+    still = { x = x, y = y, at = now }
+    return false
+  end
+  if now - still.at < STALL_SECONDS then return false end
+  still = { x = x, y = y, at = now }
+  say(string.format("Still for %d s at %.0f %.0f: the drive is asked again", STALL_SECONDS, x, y))
+  return true
+end
+
 local function bench_think()
   if bench.stage == "spawn" then
     if spawn then return "Benchmark: getting the vehicle ready" end
@@ -483,6 +504,7 @@ local function bench_think()
   local x, y = leonida.player_position()
   local far = x and math.sqrt((x - to[1]) ^ 2 + (y - to[2]) ^ 2) or nil
   if far and far < PASSED then
+    say(string.format("Benchmark: lap %d, point %d of %d passed", bench.lap, bench.next, #circuit.points))
     bench.next = bench.next + 1
     if bench.next > #circuit.points then
       bench.next = 1
@@ -498,7 +520,7 @@ local function bench_think()
       end
     end
     drive()
-  elseif not driving or driving.mode ~= "circuit" or driving.vehicle ~= vehicle[2] then
+  elseif not driving or driving.mode ~= "circuit" or driving.vehicle ~= vehicle[2] or stalled() then
     drive()
   end
   return string.format("Benchmark lap %d/%d, checkpoint %d/%d", bench.lap, config.benchmark_laps, bench.next, #circuit.points)
@@ -559,7 +581,7 @@ local function think()
   end
   local to, mode = target()
   if mode == "roam" then
-    if not driving or driving.mode ~= "roam" or driving.vehicle ~= vehicle[2] then drive() end
+    if not driving or driving.mode ~= "roam" or driving.vehicle ~= vehicle[2] or stalled() then drive() end
     status = "Free roam"
     return
   end
@@ -583,7 +605,7 @@ local function think()
     return
   end
   local moved = driving and driving.mode == mode and math.abs(driving.x - to[1]) + math.abs(driving.y - to[2]) > 5
-  if not driving or driving.mode ~= mode or driving.vehicle ~= vehicle[2] or moved then drive() end
+  if not driving or driving.mode ~= mode or driving.vehicle ~= vehicle[2] or moved or stalled() then drive() end
   status = far and string.format("To %s, %.0f m", name, far) or ("To " .. name)
 end
 
