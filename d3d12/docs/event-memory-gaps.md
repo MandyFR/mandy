@@ -281,3 +281,5 @@ Where ours differs:
 Our clippy runs with `-D warnings`: `hostmem::Pool` carries `#[allow(clippy::enum_variant_names)]` (the variant
 `AliasPool`), the pager's two remainders are `is_multiple_of`, `Destinations`' none, and `address_destination`
 uses `then_some`. Nothing else changes in the code for them.
+
+Until pieces and mips (the textures block) are ported, the pager is not placed (`LEONIDA_EVENT_PAGER=1` is off by default); afterwards they are placed together, in the order pieces -> pager -> mips. The pager alone crashes the title at start (a read at address 0).
