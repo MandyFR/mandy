@@ -200,7 +200,31 @@ piece rests on the next:
 So the pager, the handles and the pieces move together: the pager alone leaves the title's streamed buffers with no
 GPU address, the handles alone leave the pages shared, and the discard without the handles reads zeros at the first
 draw of every texture the title loaded. About 17,000 lines of the model remain, with edits in `descriptor`,
-`resource`, `list`, `shadow` and `host`. They are not started.
+`resource`, `list`, `shadow` and `host`. They are not started. Measured for the third pass (the model's `origin/main`, read-only, by `crate::` references):
+
+- **The block is one cycle with no green leaf.** `mips` (gpu 2,775 lines) and `texevents` (4,910) call each other
+  (`handle_shows`, `handle_shape`, `handle_released`, `Hosted`, `hold`, `linger`; `texevents` takes `mips::is_handle`
+  18 times), and both reach `texlevels` (332), `slotfree` (301), `cardmem` (354), `writers` (469) and `texheap` (191),
+  which reach back (`cardmem` -> `texheap`, `mips`, `shadow`, `poolheap`; `texheap` -> `texevents`, `mips`; `slotfree`
+  and `texlevels` -> `texevents`). None of the five can be compiled and tested without the others, so a partial port
+  would be dead code, not a green step.
+- **Missing here, beyond those seven:** `crates/leonida-gpu` has none of `texheap`, `cardmem`, `slotfree`, `texlevels`,
+  `writers`, `pieces` (1,552), `shows` (312), `titleviews`, `nullviews`, `formatviews`, `planes`, `wcdemand`.
+  The model's `texture.rs` is 549 lines and ours 6,071: `texevents` uses its `mapped_bytes`, `host_wrote`, `used`,
+  `detile_into` and `Part`, which must be matched to ours before the copy (the one place where the adaptation is
+  large, and each must be listed here with its reason).
+- **`texheap` is a native dependency.** It binds a vendored D3D12 memory allocator (`d3d12ma/D3D12MemAlloc.cpp`,
+  `shim.cpp`, a `build.rs`; four `d3d12ma_*` entry points). Ours has no such crate or build script. Vendoring a third
+  party allocator is a decision for the maintainer before the copy, not an adaptation.
+- **Edits in existing modules** (count of references to the block): `host` 35, `descriptor` 19, `resource` 18,
+  `shadow` 6, `list` 3, `draw` 3. `frame` and `object` none.
+- **Front end:** the model's `apps/larp` `mips.rs` (2,756 lines) and `crates/larp-game` `mips.rs` (454) replace the
+  title's mip functions; here that is `leonida-loader` (a hook table like `event_pager.rs`) with a sink set by
+  `leonida-hle`, as the pager's.
+- **Order to resume:** (1) decide `texheap`; (2) match ours `texture` to the model's seven calls; (3) copy `mips`,
+  `texevents`, `texlevels`, `slotfree`, `cardmem`, `writers` and `texheap` together with the `descriptor`/`resource`/
+  `host`/`list` edits, compile with the block still unused; (4) the front end behind `LEONIDA_EVENT_MEMORY=1`;
+  (5) the in-game gate (300 s without device loss) before any merge.
 
 ## The streaming pager replaced by an arena (`leonida-gpu` `pager`, `event_bilan`; `leonida-loader` `event_pager`; `leonida-hle` `dstorage`, `xmem`)
 
