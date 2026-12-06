@@ -10,6 +10,23 @@
 
 use std::hash::Hasher;
 
+/// The root SRV `t<SLOT_TABLES>` in the translator's root constant-buffer space (`leonida_shader::emit::ROOT_CBV_SPACE`):
+/// a raw buffer of host view slots the host binds for a stage that reads a view table's descriptors, the lists of
+/// the draw's tables (`crate::draw`, step 3 of the views' port).
+///
+/// The model numbers it 252, which is `SLOT_TABLE_STRIDES` here and is read by the translator already; changing that
+/// would change the translator's output for everyone. These two are the first free numbers below our top block
+/// (`SLOT_MESH_IN` 250 to `SLOT_STRIDES` 255; 242..=247 stay free): `docs/event-memory-gaps.md`. The translator's own
+/// constants of them come with its change (`crates/leonida-shader/src/emit/shader.rs`), which takes these values.
+#[allow(dead_code)] // read by the translator's change and the draw's binds, which come after this one
+pub(crate) const SLOT_TABLES: u8 = 249;
+/// The root SRV `t<SLOT_SHIFTS>` of a stage that reads a buffer through a descriptor from a table or the view heap: a
+/// raw buffer of `SLOT_STRIDES_COUNT` dwords, dword `i` the bytes (0, 4, 8 or 12) by which the raw view at host view
+/// heap slot `i` begins before the console's view it was made from. The model numbers it 253, which is our `SLOT_FAULTS`
+/// (a root UAV, but the translator keeps one number space for both).
+#[allow(dead_code)] // as `SLOT_TABLES`
+pub(crate) const SLOT_SHIFTS: u8 = 248;
+
 /// The host copy that answers for addresses in `[start, end)` may be another from now on, or the texture object
 /// there is another: the slots that show a placed texture at `start` are made again at the next texture pass.
 pub(crate) fn changed(start: u64, end: u64) {
@@ -57,6 +74,21 @@ impl Hasher for KeyHasher {
 mod tests {
     use super::*;
     use std::hash::{BuildHasher, BuildHasherDefault};
+
+    #[test]
+    fn the_two_slots_collide_with_no_root_view_of_the_translator() {
+        use leonida_shader::emit::{
+            SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_IN, SLOT_MESH_OUT, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+        };
+        // (`SLOT_TABLE_STRIDES` of `emit/shader.rs`, which the translator does not export.)
+        const SLOT_TABLE_STRIDES: u8 = 252;
+        let taken = [SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_IN, SLOT_MESH_OUT, SLOT_STRIDES, SLOT_TABLE_STRIDES];
+        for ours in [SLOT_TABLES, SLOT_SHIFTS] {
+            assert!(!taken.contains(&ours), "slot {ours} is another root view's");
+            assert!(!(SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&ours), "slot {ours} is in the acceleration structures' range");
+        }
+        assert_ne!(SLOT_TABLES, SLOT_SHIFTS);
+    }
 
     #[test]
     fn keys_a_few_bytes_apart_hash_apart_and_the_same_key_the_same() {
