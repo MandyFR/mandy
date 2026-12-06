@@ -103,8 +103,9 @@ relevant full suite once before the pull request:
 
 ### Pick the suite and the Python
 
-- **Python 3.12+** is required by `make_game.py` and the repository tests that import it. Only
-  `scripts/run_gpu_tests.py` is documented to run on 3.10+. On 3.10 or 3.11 the tools stop with
+- **Python 3.12+** is required by `make_game.py` and the repository tests that import it. Some standalone
+  tools accept 3.10+ (for example `scripts/run_gpu_tests.py`, `scripts/dev.py`'s `smoke` suite, and
+  `tools/conformance/compare.py`). On 3.10 or 3.11 the repository tests stop with
   `Python 3.12 or newer is needed`; treat that and the failures that follow it as an environment problem, not a
   regression. Check with `python --version` before a batch.
 - **Targeted while iterating, one full suite before the PR**: one test file or `-p <crate>` first, then the suite
