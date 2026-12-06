@@ -121,6 +121,11 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if let Some(placed) = crate::heap_twin::place_for(start, len, window) {
         return Some(placed);
     }
+    // In the fed part of the graphics heap (`crate::heapfeed`, `LEONIDA_EVENT_MEMORY`): placed in its card
+    // buffer, whether or not this port is on.
+    if let Some(placed) = crate::heapfeed::place_for(start, len, window) {
+        return Some(placed);
+    }
     if !wanted(start, len) {
         return None;
     }

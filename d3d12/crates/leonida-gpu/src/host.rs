@@ -7060,6 +7060,9 @@ fn late_line(frames: f64) {
     crate::port_journal::line(frames);
     crate::port::log(frames);
     crate::heap_twin::log(frames);
+    crate::heapfeed::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::heapfeed::report(frames);
     crate::port_cbv::log(frames);
     crate::fresh_stats::log(frames);
     crate::picked::log(frames);
@@ -10150,6 +10153,12 @@ impl Host {
         // decay to COMMON between ExecuteCommandLists calls, so submit
         // the compare separately before signalling this submission's fence.
         // Keep it in the list array so the timing end markers follow it.
+        // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
+        // `LEONIDA_EVENT_MEMORY`; nothing without).
+        if let Some(fed) = crate::heapfeed::send(&self.device, this_submission) {
+            lists.insert(0, Some(fed));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
         let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
             let at = lists.len();
             lists.push(Some(list));
@@ -12348,6 +12357,8 @@ impl HostList {
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // Into the graphics heap's twin too, if it holds the bytes (`crate::heap_twin`).
                     crate::heap_twin::wrote_through(dst, len);
+                    // And into the fed graphics heap's card buffer (`crate::heapfeed`).
+                    crate::heapfeed::layer_wrote(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
