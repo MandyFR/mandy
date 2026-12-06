@@ -7706,7 +7706,18 @@ impl Host {
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
+        // A software adapter answers that it supports the test and then does not gate the draw:
+        // `OMSetDepthBounds` is accepted and every fragment passes (measured on WARP, which is
+        // what a CI runner without a card gets, and the same frame reads back 255 instead of 0).
+        // The query is right about the API surface and wrong about the driver, so the answer is
+        // no for a software adapter.
+        // Asked once: every `OMSetDepthBounds` and every replayed list comes here.
         *BOUNDS.get_or_init(|| {
+            let flags = crate::indirect::adapter_of(&self.device).map(|d| d.Flags);
+            if is_software_adapter(flags) {
+                tracing::info!(supported = false, "host depth bounds support (a software adapter)");
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
             // SAFETY: writes `options` of the given size.
             let ok = unsafe {
@@ -7720,7 +7731,7 @@ impl Host {
             };
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
             tracing::info!(supported, "host depth bounds support");
-            supported
+            depth_bounds_answer(flags, supported)
         })
     }
 
@@ -18764,5 +18775,41 @@ mod alias_order_tests {
         // Unknown to the list: left as it was queued.
         settle_alias_work(&mut work, |_| None);
         assert_eq!(work[0].wanted, SRV);
+    }
+}
+
+/// Whether the adapter whose flags these are is a software one (WARP, the basic render driver).
+fn is_software_adapter(flags: Option<u32>) -> bool {
+    flags.is_some_and(|f| f & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+}
+
+/// The answer [`Host::depth_bounds`] gives, from the adapter's flags and the query's answer. A
+/// software adapter answers yes and does not gate the draw (measured on WARP, which is what a CI
+/// runner without a card gets: the same frame reads back 255 instead of 0), so its answer is no.
+fn depth_bounds_answer(flags: Option<u32>, queried: bool) -> bool {
+    queried && !is_software_adapter(flags)
+}
+
+#[cfg(test)]
+mod depth_bounds_tests {
+    use super::{depth_bounds_answer, is_software_adapter};
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+
+    const SOFTWARE: u32 = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+
+    /// A WARP answers that it supports the test and then does not gate the draw, so its yes is not
+    /// believed; a hardware adapter keeps its own answer, and with no adapter description the query
+    /// is all there is.
+    #[test]
+    fn a_software_adapter_never_supports_the_depth_bounds_test() {
+        assert!(is_software_adapter(Some(SOFTWARE)));
+        assert!(!depth_bounds_answer(Some(SOFTWARE), true), "a software adapter's yes is not believed");
+        assert!(!depth_bounds_answer(Some(SOFTWARE), false), "and its no is still no");
+        assert!(!is_software_adapter(Some(0)));
+        assert!(depth_bounds_answer(Some(0), true), "a hardware adapter's yes stands");
+        assert!(!depth_bounds_answer(Some(0), false), "and its no stands");
+        assert!(!is_software_adapter(None));
+        assert!(depth_bounds_answer(None, true), "with no description the query decides");
+        assert!(!depth_bounds_answer(None, false));
     }
 }
