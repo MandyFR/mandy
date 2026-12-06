@@ -10951,19 +10951,23 @@ impl<'a> Lower<'a> {
             "v_mad_u64_u32" => {
                 // a * b + c, c and the result 64 bits wide; the carry out
                 // of the sum is this lane's bit of the mask it names.
+                //
+                // The sum is taken on 32-bit halves, as two chained 32-bit
+                // adds, not as one 64-bit add and a 64-bit unsigned compare:
+                // a 64-bit `icmp ult` on the sum was reported wrong on AMD's
+                // shader compiler for some operands. The product is at most
+                // (2^32 - 1)^2, so its high dword is at most 2^32 - 2 and the
+                // carry out of the high add is the whole carry of the sum.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let x = self.src64(inst, 2)?;
-                let i64t = self.s.m.int(64);
-                self.s.flags |= flags::INT64;
-                let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
-                let product = self.s.m.bin(c, Bin::Mul, a, b);
-                let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                let p_lo = self.s.m.bin(c, Bin::Mul, a, b);
+                let p_hi = self.mul_hi(a, b, false);
+                let (x_lo, x_hi) = self.split64(x);
+                let (lo, c_lo) = self.add_sub_carry(c, true, p_lo, x_lo, None);
+                let (hi, carry) = self.add_sub_carry(c, true, p_hi, x_hi, Some(c_lo));
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
-                let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
