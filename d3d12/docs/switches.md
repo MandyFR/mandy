@@ -22,7 +22,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
-| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +48 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
+| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +49 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +5 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
@@ -290,7 +290,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_EARLY_DEPTH` | see the code |  | yes | yes | `leonida-gpu/queue.rs` +3 | `LEONIDA_EARLY_DEPTH=1` (off unless asked for): a pixel program whose console code tests depth and stencil before it runs ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early depth-stencil test too (the DXIL shader flag ForceEar... |
 | `LEONIDA_EARLY_TEXTURES_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` | The milliseconds of every frame the pass that uploads textures picked by index takes before a shader that picks by index has asked for it (`LEONIDA_EARLY_TEXTURES_MS`, 12; 0: never, as before), and the milliseconds it ma... |
 | `LEONIDA_ENTRY_ONCE` | on, `0` turns it off | yes |  | yes | `leonida-gpu/draw.rs` | `LEONIDA_ENTRY_ONCE=0`: every entry is brought up to date at every draw, as before; by turns under A/B. |
-| `LEONIDA_EVENT_MEMORY` | see the code |  |  |  | `leonida-gpu/event_bufobj.rs` +20 | Title memory kept by the title's own announcements instead of by watching its pages (`LEONIDA_EVENT_MEMORY`, read once at the start; off by default). |
+| `LEONIDA_EVENT_COPY_QUEUE` | on, `0` turns it off | yes |  |  | `leonida-gpu/copy_queue.rs` +1 | Whether the heap's copies go to the copy queue (on unless `LEONIDA_EVENT_COPY_QUEUE=0`: they are recorded in a list at the head of the submission, as before; `LEONIDA_AB` can name it). |
+| `LEONIDA_EVENT_MEMORY` | see the code |  |  |  | `leonida-gpu/copy_queue.rs` +21 | Title memory kept by the title's own announcements instead of by watching its pages (`LEONIDA_EVENT_MEMORY`, read once at the start; off by default). |
 | `LEONIDA_EXACT_BACK` | see the code |  |  |  | `leonida-gpu/shadow.rs` | Whether what shaders wrote goes into title memory run by run ([`put_changed`]; on by default, `LEONIDA_EXACT_BACK=0` writes the whole stretch from the first changed byte to the last, as before). |
 | `LEONIDA_EXCHANGE_SITES` | see the code |  |  | yes | `leonida-gpu/shader_cache.rs` +1 | How many exchanges of a console wave64 program in two host waves get dwords of their own (`LEONIDA_EXCHANGE_SITES`, 24 unless set; 0: all share one pair, as before). |
 | `LEONIDA_EXPOSURE` | see the code |  |  | yes | `leonida-gpu/compose.rs` +1 | Leonida: the scene's exposure offset in EV (`LEONIDA_EXPOSURE`, -2 to +2; unset or 0: off), its linear light multiplied by 2^EV under the interface, in SDR and HDR10 alike. |
@@ -983,7 +984,6 @@ Read by test code alone, or made up by it, one per line:
 Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 
 - `LEONIDA_BVH_SIZE_ANSWER`
-- `LEONIDA_EVENT_COPY_QUEUE`
 - `LEONIDA_PLAYER_PROBE_MAX`
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`
