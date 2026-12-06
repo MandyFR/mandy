@@ -203,15 +203,23 @@ fn wanted(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// Whether this build honours `value`: only the diagnostics build, the one
+/// whose present (`frame_ends` in leonida-gpu) takes the counters every frame.
+/// Elsewhere nobody would empty them and the packed words would overflow.
+fn wanted_in_this_build(value: Option<&str>) -> bool {
+    cfg!(feature = "diagnostics") && wanted(value)
+}
+
 /// Reads `LEONIDA_TITLE_THREAD_STATS` once (`=1`: one line of what our code
-/// did on the title's threads per presented frame; off by default). Called
-/// before title code runs and at every frame; cheap after the first time.
+/// did on the title's threads per presented frame; off by default; without
+/// effect outside the diagnostics build). Called before title code runs and at
+/// every frame; cheap after the first time.
 pub fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // `LEONIDA_TITLE_THREAD_STATS=1` logs one line per presented frame: entries and ms of our faults,
         // emulated instructions, hooks and HLE calls on the title's threads, by category (off by default).
-        if wanted(std::env::var("LEONIDA_TITLE_THREAD_STATS").ok().as_deref()) {
+        if wanted_in_this_build(std::env::var("LEONIDA_TITLE_THREAD_STATS").ok().as_deref()) {
             ACTIVE.fetch_or(STATS, Relaxed);
         }
     });
@@ -420,6 +428,15 @@ mod tests {
         assert!(!wanted(Some("0")));
         assert!(!wanted(Some("")));
         assert!(!wanted(None));
+    }
+
+    /// Only the diagnostics build, whose present empties the counters, turns
+    /// the switch on; a release build ignores it.
+    #[test]
+    fn the_switch_is_diagnostics_only() {
+        assert_eq!(wanted_in_this_build(Some("1")), cfg!(feature = "diagnostics"));
+        assert!(!wanted_in_this_build(Some("0")));
+        assert!(!wanted_in_this_build(None));
     }
 
     #[test]
