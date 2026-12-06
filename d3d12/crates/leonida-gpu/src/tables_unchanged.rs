@@ -1,0 +1,240 @@
+//! A descriptor table that did not change since a root slot last bound it is not read and hashed again
+//! (`LEONIDA_TABLES_UNCHANGED=1`, off by default).
+//!
+//! `State::tables` makes the key of each fresh table by reading and hashing all its records at every bind. Here the
+//! slots of the title's marked view heap (`crate::port_descriptors`) have versions: the write counters of
+//! `crate::tablewrites`, one for each 16 slots and one for the whole heap, which every write into a record moves.
+//! The version of a table is what the counters over its slots add up to ([`version`]). A root slot keeps the table
+//! it last hashed ([`LastSeen`]): the same heap range of the same size at the same version reuses the hash of its
+//! records; anything else reads and hashes them as before.
+//!
+//! (A single counter for the whole heap would never stay still: the title's frame allocator writes the tables of
+//! every draw into the same heap. The counters of 16 slots move only for the tables written over them.)
+//!
+//! Every path that writes a record of the marked heap moves the counters over it, and the lever is taken only for
+//! that heap and only with renderer port #2 on (`LEONIDA_PORT_DESCRIPTORS=1`), whose marks tell the title's own
+//! stores:
+//!
+//! - `Create*View`, `CreateSampler*`: `descriptor::record` (`tablewrites::written`, 12 bytes);
+//! - `CopyDescriptorsSimple` and `CopyDescriptors` (each range through `copy_simple`): `tablewrites::written`;
+//! - the title's six patched record stores (32-byte records as two 16-byte halves, a constant as two 8-byte words):
+//!   their marks; a table with a mark not yet taken over it is hashed ([`port_descriptors::quiet`]), and `take`
+//!   moves the counters of a chunk before it clears its mark (`tablewrites::title_marked`), then of the slots
+//!   (`tablewrites::title_slots`);
+//! - the title's `memcpy` and `memmove` into the heap: every byte copied, whatever record it falls in
+//!   (`tablewrites::title_bytes`), and the views it marks (`tablewrites::title_moved`);
+//! - a record `sync_heaps` found changed with no mark (the write watch's fallback): `tablewrites::synced`;
+//! - the marked heap coming or going: every counter (`tablewrites::everything`).
+//!
+//! What no path tells: a title store into the heap other than the six patched ones, before the fallback finds it
+//! (`port_descriptors`' missed records). `LEONIDA_TABLES_UNCHANGED_CHECK=1` hashes every table anyway and counts
+//! those judged unchanged whose records hash otherwise ([`line`]): the lever is only right while that count is 0.
+//! The key is then made from the records read, so the check run draws right either way.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Whether the lever is on. Read once: counters left unfed while it was off would make a later "on" stale, so it
+/// does not turn while the title runs.
+#[cfg(windows)]
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_TABLES_UNCHANGED"))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn on() -> bool {
+    false
+}
+
+/// Whether tables judged unchanged are hashed anyway, to count the stale ones (`LEONIDA_TABLES_UNCHANGED_CHECK=1`,
+/// with the lever on).
+pub(crate) fn check() -> bool {
+    static CHECK: OnceLock<bool> = OnceLock::new();
+    on() && *CHECK.get_or_init(|| crate::switch::on("LEONIDA_TABLES_UNCHANGED_CHECK"))
+}
+
+/// The version of the table `[table, table + len)`, if the lever may judge it: wholly in the marked heap, with no
+/// mark over it not yet taken. The marks are read before the counters ([`crate::port_descriptors::quiet`]).
+pub(crate) fn version(table: u64, len: u64) -> Option<u64> {
+    #[cfg(windows)]
+    let quiet = crate::port_descriptors::quiet(table, len);
+    #[cfg(not(windows))]
+    let quiet: Option<bool> = None;
+    if quiet != Some(true) {
+        UNJUDGED.fetch_add(1, Relaxed);
+        return None;
+    }
+    Some(crate::tablewrites::stamp(table, len))
+}
+
+/// What a root slot last hashed.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    table: u64,
+    n: u32,
+    version: u64,
+    records: u64,
+    valid: bool,
+}
+
+/// The table each root slot (graphics and compute apart) last hashed, and the hash of its records.
+#[derive(Default)]
+pub(crate) struct LastSeen {
+    by_slot: Vec<Seen>,
+}
+
+impl LastSeen {
+    fn at(compute: bool, slot: u8) -> usize {
+        usize::from(compute) * 256 + usize::from(slot)
+    }
+
+    /// The hash of the records of the table of `n` slots at `table`, if root slot `slot` hashed that same table at
+    /// this same version last.
+    pub(crate) fn get(&self, compute: bool, slot: u8, table: u64, n: u32, version: u64) -> Option<u64> {
+        self.by_slot
+            .get(Self::at(compute, slot))
+            .filter(|s| s.valid && s.table == table && s.n == n && s.version == version)
+            .map(|s| s.records)
+    }
+
+    /// Root slot `slot` hashed the table of `n` slots at `table`, at `version`, to `records`.
+    pub(crate) fn put(&mut self, compute: bool, slot: u8, table: u64, n: u32, version: u64, records: u64) {
+        if self.by_slot.is_empty() {
+            self.by_slot.resize(512, Seen::default());
+        }
+        self.by_slot[Self::at(compute, slot)] = Seen { table, n, version, records, valid: true };
+    }
+}
+
+/// Since the last line: tables judged unchanged (not read), tables read and hashed, tables the lever could not
+/// judge (outside the marked heap, or a mark over them), and with the check, the unchanged ones checked and those
+/// whose records hashed otherwise.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static HASHED: AtomicU64 = AtomicU64::new(0);
+static UNJUDGED: AtomicU64 = AtomicU64::new(0);
+static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A table was judged unchanged and not read.
+pub(crate) fn skipped() {
+    SKIPPED.fetch_add(1, Relaxed);
+}
+
+/// A table was read and hashed.
+pub(crate) fn hashed() {
+    HASHED.fetch_add(1, Relaxed);
+}
+
+/// With the check, a table judged unchanged: `same` is whether its records still hash as they did.
+pub(crate) fn checked(same: bool) {
+    CHECKED[0].fetch_add(1, Relaxed);
+    if !same {
+        CHECKED[1].fetch_add(1, Relaxed);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "LEONIDA_TABLES_UNCHANGED_CHECK: a table judged unchanged had other records (a write that moved no \
+                 version; said once, counted)"
+            );
+        });
+    }
+}
+
+/// With the frame line: tables skipped and hashed per frame, and the check's count.
+pub(crate) fn line(frames: f64) {
+    if !on() {
+        return;
+    }
+    let (skipped, hashed, unjudged) = (SKIPPED.swap(0, Relaxed), HASHED.swap(0, Relaxed), UNJUDGED.swap(0, Relaxed));
+    let [looked, stale] = [0, 1].map(|i| CHECKED[i].swap(0, Relaxed));
+    let f = frames.max(1.0);
+    tracing::info!(
+        "tables unchanged (LEONIDA_TABLES_UNCHANGED), per frame: {:.1} tables skipped, {:.1} hashed ({:.1} of them not \
+         judged: outside the marked heap or marked); check: {:.1} checked, {} stale",
+        skipped as f64 / f,
+        hashed as f64 / f,
+        unjudged as f64 / f,
+        looked as f64 / f,
+        stale
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LastSeen;
+    use crate::tablewrites::{Counters, counters_for_tests, synced_into};
+
+    const BASE: u64 = 0x7000_0000_0000;
+
+    /// A table of 16 slots at slot 32 of a heap at `BASE`.
+    const TABLE: u64 = BASE + 32 * 32;
+    const LEN: u64 = 16 * 32;
+
+    fn moved(c: &Counters, write: impl FnOnce(&Counters)) -> bool {
+        let before = c.stamp(TABLE, LEN);
+        write(c);
+        c.stamp(TABLE, LEN) != before
+    }
+
+    /// Each kind of write into a record of the table moves its version, and a write beside it does not.
+    #[test]
+    fn every_kind_of_write_moves_the_version() {
+        let c = counters_for_tests();
+        let record = TABLE + 5 * 32;
+        // A view made by a call: 12 bytes of the record.
+        assert!(moved(&c, |c| c.written(record, 12)));
+        // A record copied by the title as two 16-byte halves: each half moves it.
+        assert!(moved(&c, |c| c.written(record, 16)));
+        assert!(moved(&c, |c| c.written(record + 16, 16)));
+        // A constant written as two 8-byte words: each word moves it.
+        assert!(moved(&c, |c| c.written(record, 8)));
+        assert!(moved(&c, |c| c.written(record + 8, 8)));
+        // `CopyDescriptors` with several ranges: each range that reaches the table moves it.
+        assert!(moved(&c, |c| c.written(TABLE - 32, 64)));
+        assert!(moved(&c, |c| c.written(TABLE + LEN - 32, 96)));
+        // A range ending just before, and one starting just after a whole counter's span away: not.
+        assert!(!moved(&c, |c| c.written(TABLE - 64, 32)));
+        assert!(!moved(&c, |c| c.written(TABLE + LEN + 16 * 32, 32)));
+        // A record the sync found changed (the write watch's fallback).
+        assert!(moved(&c, |c| synced_into(c, BASE, 32, &[32 + 3])));
+        // The patched stores' marks taken: a chunk of 128 slots moves before its mark is cleared.
+        assert!(moved(&c, |c| c.written(BASE, 128 * 32)));
+    }
+
+    /// A table whose version did not move is judged unchanged and skipped; once a record of it is written it is
+    /// read again; another table, another size or the other side of the root is not taken for it.
+    #[test]
+    fn an_unchanged_table_is_skipped() {
+        let c = counters_for_tests();
+        let mut seen = LastSeen::default();
+        let n = (LEN / 32) as u32;
+        let v = c.stamp(TABLE, LEN);
+        assert_eq!(seen.get(false, 3, TABLE, n, v), None, "nothing seen yet: hashed");
+        seen.put(false, 3, TABLE, n, v, 0xabcd);
+        // Bound again with no write: skipped, the hash of before reused.
+        assert_eq!(seen.get(false, 3, TABLE, n, c.stamp(TABLE, LEN)), Some(0xabcd));
+        // A write elsewhere in the heap: still skipped.
+        c.written(TABLE + LEN + 64 * 32, 32);
+        assert_eq!(seen.get(false, 3, TABLE, n, c.stamp(TABLE, LEN)), Some(0xabcd));
+        // Not for another slot, side, table or size.
+        assert_eq!(seen.get(false, 4, TABLE, n, v), None);
+        assert_eq!(seen.get(true, 3, TABLE, n, v), None);
+        assert_eq!(seen.get(false, 3, TABLE + 32, n, v), None);
+        assert_eq!(seen.get(false, 3, TABLE, n + 1, v), None);
+        // A write into the table's last record: hashed again.
+        c.written(TABLE + LEN - 8, 8);
+        assert_eq!(seen.get(false, 3, TABLE, n, c.stamp(TABLE, LEN)), None);
+    }
+
+    /// The lever off (the tests' environment): nothing is judged, and the counters are not fed by the hooks.
+    #[test]
+    fn off_judges_nothing() {
+        assert!(!super::on());
+        assert!(!super::check());
+        let before = crate::tablewrites::stamp(TABLE, LEN);
+        crate::tablewrites::title_bytes(TABLE, 32);
+        crate::tablewrites::title_marked(BASE, 32, 16);
+        assert_eq!(crate::tablewrites::stamp(TABLE, LEN), before);
+        assert_eq!(super::version(TABLE, LEN), None);
+    }
+}
