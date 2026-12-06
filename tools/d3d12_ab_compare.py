@@ -326,7 +326,9 @@ def check_run(path, exe=None, more=""):
         got = shown.get(name)
         if got is None:
             return f"{name} is not in the settings line", run_exe
-        if not got.startswith("<hidden") and got != value:
+        # A hidden answer can only stand for a value the settings line cannot
+        # show as itself. A plain value must be there verbatim.
+        if (shows_as_it_is(value) or not got.startswith("<hidden")) and got != value:
             return f"{name} shows another value", run_exe
     return None, run_exe
 
