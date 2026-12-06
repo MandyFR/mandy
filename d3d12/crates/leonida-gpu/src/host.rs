@@ -5067,6 +5067,12 @@ struct Deferred {
     readbacks: Vec<crate::copyback::readbacks::Writes>,
     /// Those copies, recorded behind the submission, landed once the list has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    /// The textures the list moved into a write state since its reset, by title resource, with their host copies
+    /// ([`HostList::wrote`]; `LEONIDA_EVENT_MEMORY`).
+    wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
+    /// The copies into textures' readback buffers recorded behind this submission of the list, counted once it has
+    /// run ([`HostList::defer_texture_backs`]).
+    texture_buffer_backs: Vec<crate::copyback::Back>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -7729,6 +7735,11 @@ fn read_backs(list: &HostList) {
     let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
+    }
+    // Copies into textures' readback buffers (`crate::copyback::buffers`): counted, nothing else is done.
+    let texture_buffer_backs = std::mem::take(&mut list.deferred().texture_buffer_backs);
+    if !texture_buffer_backs.is_empty() {
+        crate::copyback::ran(texture_buffer_backs);
     }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
@@ -11532,6 +11543,9 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        if crate::event_memory::on() && crate::copyback::writes(wanted) {
+            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+        }
         let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The shared copies this list used before, for the first use of one (`alias_in_list`).
@@ -12012,6 +12026,18 @@ impl HostList {
             fail(format_args!("a host list of copies back did not record ({e})"));
         }
         list.cast().ok()
+    }
+
+    /// For `crate::copyback`: the textures the list moved into a write state since its reset, by resource, with
+    /// their host copies.
+    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
+        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    }
+
+    /// For `crate::copyback`: copies into textures' readback buffers recorded behind this submission of the list,
+    /// counted once it has run (`read_backs`).
+    pub(crate) fn defer_texture_backs(&self, backs: Vec<crate::copyback::Back>) {
+        self.deferred().texture_buffer_backs.extend(backs);
     }
 
     /// For `crate::copyback`: the list declares `[address, address + len)` of the readback object whose copy is

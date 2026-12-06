@@ -115,6 +115,16 @@ impl ResourceDesc {
 
 #[cfg(windows)]
 impl ResourceDesc {
+    /// The title's resource flags.
+    pub(crate) fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// The sample count.
+    pub(crate) fn samples(&self) -> u32 {
+        self.sample_count
+    }
+
     /// The texture of this one's levels from `base` on.
     fn at_level(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
@@ -4138,6 +4148,7 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
+            crate::copyback::buffers::forget(address);
             {
                 let mut all = textures();
                 all.remove(&address);
@@ -4861,7 +4872,7 @@ pub(crate) extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
     // An object at a loaded handle has no memory: the title's use of the pointer faults at the instruction that names
     // the reader (said here first, counted).
     #[cfg(windows)]
@@ -4871,6 +4882,19 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
             // SAFETY: checked non-null; the title passes room for a pointer.
             unsafe { out.write(handle as *mut u8) };
         }
+        return S_OK;
+    }
+    // A read Map of a texture the card writes is answered with the readback buffer its copies fill
+    // (`crate::copyback::mapped`).
+    #[cfg(windows)]
+    if crate::event_memory::on()
+        && !out.is_null()
+        && resource(this).desc.dimension != BUFFER
+        && let Some(buffer) = crate::copyback::mapped(this, read, out)
+    {
+        // SAFETY: checked non-null; the title passes room for a pointer.
+        unsafe { out.write(buffer) };
+        crate::texevents::object_mapped(this);
         return S_OK;
     }
     if !out.is_null() {
