@@ -113,21 +113,10 @@ impl Host {
             return;
         }
         crate::sparse::send(self);
-        if crate::copy_queue::available(&self.device) {
-            crate::copy_queue::behind_tiles(&self.device);
-            let refs: Vec<crate::copy_queue::Copy<'_>> =
-                copies.iter().map(|c| crate::copy_queue::Copy { to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len }).collect();
-            crate::copy_queue::send(&self.device, number, &refs);
-        } else {
-            // No copy queue (`LEONIDA_EVENT_COPY_QUEUE=0`, or none could be made): the bytes go up in a send of their
-            // own on the host queue, ahead of the lists, never in them.
-            self.send_now(record(&self.device, number, "the pieces' copies", |list| {
-                for c in &copies {
-                    // SAFETY: both buffers live (kept until `number` has finished, below).
-                    unsafe { list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len) };
-                }
-            }));
-        }
+        crate::copy_queue::behind_tiles(&self.device);
+        let refs: Vec<crate::copy_queue::Copy<'_>> =
+            copies.iter().map(|c| crate::copy_queue::Copy { to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len }).collect();
+        crate::copy_queue::send(&self.device, number, &refs);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started): the upload memory and the buffer written.
         for c in copies {
