@@ -5603,11 +5603,7 @@ impl Shadow {
         let len = len.min(self.start + self.len - address);
         // A buffer object's copy (`crate::objfeed`, placed): a list that uses it while a write lock on it is open is
         // noted, and the object's bytes go up again at the list's submission (`HostList::note_open_use`).
-        if self.place.is_some()
-            && crate::event_bufobj::any()
-            && let Some(object) = crate::event_bufobj::class_holding(address as usize, len as usize)
-            && object.lock_open()
-        {
+        if let Some(object) = open_use(crate::event_bufobj::any(), || self.place.is_some(), address as usize, len as usize) {
             list.note_open_use(&object);
         }
         list.defer_refresh(self, address as usize, len as usize, ask);
@@ -10042,5 +10038,31 @@ mod taken_tests {
             many.insert((i * 0x10, 0), entry(i * 0x10 + 8));
         }
         assert_eq!(holding(&many, 0x1000, 0x1004), None);
+    }
+}
+
+/// The buffer object a refresh of `len` bytes at `address` uses under an open write lock (`Shadow::refresh`): with
+/// objects of the class (`any`) and a placed copy (`placed`, a buffer object's), the object of the class holding the
+/// range, if a write lock on it is open now. The gate first: without the switch, nothing of the copy is read.
+fn open_use(any: bool, placed: impl FnOnce() -> bool, address: usize, len: usize) -> Option<Arc<crate::event_bufobj::Object>> {
+    if any
+        && placed()
+        && let Some(object) = crate::event_bufobj::class_holding(address, len)
+        && object.lock_open()
+    {
+        return Some(object);
+    }
+    None
+}
+
+#[cfg(test)]
+mod open_use_tests {
+    /// With no object of the class (`LEONIDA_EVENT_MEMORY` unset), a refresh asks nothing of the copy: the gate comes
+    /// before the copy's placement is read (the refresh is the hot path of every list's binds).
+    #[test]
+    fn without_objects_a_refresh_does_not_read_the_placement() {
+        let mut read = false;
+        assert!(super::open_use(false, || { read = true; true }, 0x7200_0000_0000, 0x100).is_none());
+        assert!(!read, "the placement was read with the gate shut");
     }
 }
