@@ -350,9 +350,12 @@ def build_report(version: str, system: str, console: str, args: list[str], varia
     driver = driver or gpu["driver"]
     options = describe_options(args, nvidia)
     shown = [f"{name}={_shown_value(value)}" for name, value in sorted(variables.items())]
+    # The newline is not part of the version: a matched value is shown as it
+    # is, so it must be stripped first or it would end the line early.
+    ver = str(version).strip()
     head = [
         "Leonida bug report info",
-        f"Version: {version if VERSION.fullmatch(str(version).strip()) else safe_text(version)}",
+        f"Version: {ver if VERSION.fullmatch(ver) else safe_text(version)}",
         *([f"Branch: {branch if BRANCH.fullmatch(branch) else safe_text(branch)}"] if branch else []),
         *((["Channel: beta"] + ([f"Beta: {beta if BUILT.fullmatch(beta) else safe_text(beta)}"] if beta else []))
           if beta is not None else []),
@@ -374,4 +377,6 @@ def build_report(version: str, system: str, console: str, args: list[str], varia
         errors = error_lines(log_tail or log_head or "", min(MAX_ERROR_LINES, MAX_LINES - len(head) - 1))
         tail = ["Last errors of the newest play log:" if errors else "Last errors of the newest play log: none"]
         tail += errors
-    return "\n".join((head + tail)[:MAX_LINES]) + "\n"
+    # Both bounds in one place: a field cut to MAX_LINE still leaves its
+    # prefix (Options:, Variables:, Last start:) over the limit.
+    return "\n".join(line[:MAX_LINE] for line in (head + tail)[:MAX_LINES]) + "\n"
