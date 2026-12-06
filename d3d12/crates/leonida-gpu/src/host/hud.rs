@@ -1,6 +1,6 @@
 //! Leonida: F3 in the launcher's look (`leonida_menu::hud`, in every
 //! build): F3 cycles off, a one-line fps pill in the top left corner (level
-//! 1), the full stats panel (level 2, `super::panel`, diagnostics builds),
+//! 1), the full stats panel (level 2, `super::panel`, every build),
 //! and off again. The pill takes the place of the frame-rate line
 //! (`LEONIDA_FPS_LINE`, on unless `0`: the pill is shown at start); with
 //! `LEONIDA_PANEL=1` the panel is.
@@ -40,8 +40,9 @@ fn classic_value(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("classic"))
 }
 
-/// The full panel is in diagnostics builds only.
-const PANEL_AVAILABLE: bool = cfg!(feature = "diagnostics");
+/// The full panel is in every build (its lines that need the diagnostics only in those): F3 reaches it in the
+/// release build PLAY runs too.
+const PANEL_AVAILABLE: bool = true;
 
 fn level_cell() -> &'static AtomicU8 {
     static LEVEL: OnceLock<AtomicU8> = OnceLock::new();
