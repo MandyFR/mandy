@@ -217,7 +217,7 @@ pub use inplace::{title_memory_aliases, title_memory_freeing, title_memory_secti
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_read_only, title_memory_is_gpu_read_only, title_memory_is_write_combined,
-    title_memory_write_combined,
+    title_memory_noncoherent, title_memory_write_combined,
 };
 /// With `LEONIDA_HEAP_TWIN=1`: whether the reservation of `size` bytes with allocation type `kind` is the
 /// title's graphics heap of the known build, which `xmem` then makes private memory (`heap_twin`; after

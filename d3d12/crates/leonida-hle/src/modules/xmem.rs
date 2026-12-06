@@ -73,6 +73,14 @@ const GRAPHICS: u64 = 3;
 const GPU_ACCESS: u32 = 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
 const GPU_WRITES: u32 = 0x2000 | 0x1_0000;
 
+/// Tells `leonida-gpu` of title memory asked for with the GPU reading and writing it, not coherent
+/// with the CPU's cache (the memory class `noncoherent_rw`; `LEONIDA_NONCOHERENT_NO_BACK`).
+fn note_noncoherent(flags: u64, protect: u32, at: usize, size: usize) {
+    if super::memclass::classify(flags, protect) == super::memclass::Class::NonCoherentRw {
+        leonida_gpu::title_memory_noncoherent(at, size);
+    }
+}
+
 /// Whether the console's protection `protect` has the GPU reach the memory without writing it.
 fn gpu_read_only(protect: u32) -> bool {
     protect & GPU_ACCESS != 0 && protect & GPU_WRITES == 0
@@ -276,6 +284,7 @@ pub extern "system" fn XMemVirtualAlloc(
         if gpu_read_only(protect) {
             leonida_gpu::title_memory_gpu_read_only(base as usize, size);
         }
+        note_noncoherent(flags, protect, base as usize, size);
         return base;
     }
     let (lowest, highest) = address_range(flags);
@@ -313,6 +322,9 @@ pub extern "system" fn XMemVirtualAlloc(
             }
             if !base.is_null() && gpu_read_only(asked) {
                 leonida_gpu::title_memory_gpu_read_only(base as usize, size);
+            }
+            if !base.is_null() {
+                note_noncoherent(flags, asked, base as usize, size);
             }
             return base;
         }
@@ -414,6 +426,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // (`LEONIDA_GPU_READ_ONLY_NO_BACK`).
     if !at.is_null() && gpu_read_only(asked) {
         leonida_gpu::title_memory_gpu_read_only(at as usize, size);
+    }
+    // Leonida: memory the GPU reads and writes without coherence with the CPU's cache
+    // (`LEONIDA_NONCOHERENT_NO_BACK`).
+    if !at.is_null() {
+        note_noncoherent(flags, asked, at as usize, size);
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
