@@ -557,6 +557,9 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Held from taking the due markers (under `lanes`) to having played them: two threads never play
+    /// markers out of their queue order, so a fence set by the host never goes back to an older value.
+    playing: Mutex<()>,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -733,6 +736,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                playing: Mutex::new(()),
             })
         })
         .as_ref()?;
@@ -776,8 +780,11 @@ impl Scheduler {
         if due.is_empty() {
             return lanes;
         }
+        // Lock order: `lanes`, then `playing` (taken before `lanes` is let go, so the order of `take_due` holds).
+        let playing = self.playing.lock().unwrap_or_else(|e| e.into_inner());
         drop(lanes);
         due.into_iter().for_each(Marker::play);
+        drop(playing);
         self.finished.notify_all();
         self.lock()
     }
