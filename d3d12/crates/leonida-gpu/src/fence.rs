@@ -87,6 +87,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+/// Drops a reference taken with `object::add_ref` (a queue's, for a wait or
+/// a signal it holds).
+pub(crate) fn release_ref(this: This) {
+    release(this);
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }

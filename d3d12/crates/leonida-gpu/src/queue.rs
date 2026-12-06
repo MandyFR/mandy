@@ -49,15 +49,39 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(FenceRef, u64),
+}
+
+/// A fence a queue holds a wait or a signal for: a reference of its own, as
+/// a D3D12 queue keeps one, so a title that releases the fence right after
+/// its `Wait` or `Signal` does not leave the queue a freed one.
+#[cfg(windows)]
+struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    fn new(fence: This) -> Self {
+        object::add_ref(fence);
+        FenceRef(fence as usize)
+    }
+    fn this(&self) -> This {
+        self.0 as This
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        crate::fence::release_ref(self.this());
+    }
 }
 
 /// The queues that hold something (their addresses).
@@ -345,8 +369,8 @@ pub(crate) fn release_held(all: bool) {
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::completed(fence.this()) < *value =>
                     {
                         break;
                     }
@@ -429,8 +453,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.0, value) {
+                            crate::fence::set(fence.this(), value);
                         }
                     }
                 }
@@ -1121,7 +1145,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(FenceRef::new(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -1165,7 +1189,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(FenceRef::new(fence), value));
             }
             behind
         };
@@ -2034,6 +2058,39 @@ mod tests {
         drop(pass);
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(0));
         last.join().expect("joined");
+    }
+
+    /// A wait the queue holds keeps a reference on its fence: the title may
+    /// release the fence right after its `Wait`, as D3D12 allows.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_wait_keeps_its_fence_alive() {
+        if behind::on() || !waits() {
+            return;
+        }
+        let null = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut fence = null;
+        assert_eq!(
+            crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            S_OK
+        );
+        assert_eq!(object::refs(fence), 1);
+        assert_eq!(wait(q, fence, 5), S_OK);
+        assert_eq!(object::refs(fence), 2, "the queue holds a reference");
+        crate::fence::release_ref(fence);
+        assert_eq!(object::refs(fence), 1, "alive while the wait is held");
+        assert_eq!(crate::fence::signal(fence, 5), S_OK);
+        release_held(false);
+        assert!(lock(&queue(q).held).is_empty());
+        assert_eq!(release(q), 0);
     }
 
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
