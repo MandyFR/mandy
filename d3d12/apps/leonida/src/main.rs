@@ -209,7 +209,45 @@ enum Console {
     SeriesS,
 }
 
+/// Hides the console Windows made for this process alone: started from Explorer, a shortcut, or a
+/// parent without a console, leonida.exe (a console program) gets an empty black window beside the
+/// game. Its lines still go to the run's .log file. Left as it is when the console is shared (a
+/// terminal, a script's console: more than one process attached) or when stdout is a pipe or a
+/// file (play-nvidia.ps1, the launcher), so the command line works as before.
+/// `LEONIDA_SHOW_CONSOLE=1` keeps the console window shown.
+#[cfg(windows)]
+fn hide_own_console() {
+    if std::env::var_os("LEONIDA_SHOW_CONSOLE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> isize;
+        fn GetStdHandle(which: u32) -> isize;
+        fn GetConsoleMode(handle: isize, mode: *mut u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(window: isize, show: i32) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const SW_HIDE: i32 = 0;
+    let mut list = [0u32; 2];
+    let mut mode = 0u32;
+    // SAFETY: plain queries on this process's own console; a null window is skipped.
+    unsafe {
+        let window = GetConsoleWindow();
+        let alone = GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) == 1;
+        let console_out = GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mut mode) != 0;
+        if window != 0 && alone && console_out {
+            ShowWindow(window, SW_HIDE);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    hide_own_console();
     // Which Direct3D 12 runtime Windows loads (the Agility SDK beside the exe, or its own),
     // before anything uses Direct3D 12: it reads the version then.
     #[cfg(windows)]

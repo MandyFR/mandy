@@ -801,7 +801,9 @@ impl Menu {
         }
     }
 
-    /// Starts play.ps1 again in a new console, a few seconds on, and ends this run.
+    /// Starts play.ps1 again, a few seconds on, and ends this run: in a new console when this run
+    /// shows one (started from a terminal), else in a console without a window, as the launcher
+    /// started this one (a new console there opened a black window beside the game).
     fn restart(&mut self) {
         use std::os::windows::process::CommandExt;
         let Some(play) = std::env::var_os("LEONIDA_MENU_PLAY") else {
@@ -810,8 +812,10 @@ impl Menu {
         };
         let args = get("LEONIDA_MENU_ARGS");
         const CREATE_NEW_CONSOLE: u32 = 0x10;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let flags = if console_shown() { CREATE_NEW_CONSOLE } else { CREATE_NO_WINDOW };
         let mut restart = restart_process(&play, &args);
-        match restart.creation_flags(CREATE_NEW_CONSOLE).spawn() {
+        match restart.creation_flags(flags).spawn() {
             Ok(_) => {
                 tracing::info!(?restart, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, and with Streamline
@@ -1037,6 +1041,23 @@ fn hdr_help(status: super::hdr::Status) -> String {
     match super::hdr::status_line(status) {
         (line, Some(n)) => trf(line, &[("n", &n.to_string())]),
         (line, None) => tr(line).to_owned(),
+    }
+}
+
+/// Whether this process has a console window on screen (none under the launcher, which starts
+/// the play script with CREATE_NO_WINDOW; hidden when leonida.exe hid the one made for it).
+fn console_shown() -> bool {
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(window: isize) -> i32;
+    }
+    // SAFETY: plain queries; a null window is not asked about.
+    unsafe {
+        let window = GetConsoleWindow();
+        window != 0 && IsWindowVisible(window) != 0
     }
 }
 
