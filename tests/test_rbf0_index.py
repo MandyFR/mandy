@@ -492,6 +492,19 @@ class ScanDirCollisionAndTrailingTest(unittest.TestCase):
         self.assertEqual(len(blob), 131072)
         self.assertEqual(parsed["status"], "trailing")
 
+    def test_join_resource_stops_when_the_first_chunk_is_already_trailing(self):
+        c1 = wide_blob().ljust(65536, b"\x00")
+        c2 = b"UNRELATED_NON_RBF0_CHUNK" + b"\x00" * 100
+        rows = [
+            {"offset": 0, "stored": len(c1), "size": len(c1), "head": c1[:8]},
+            {"offset": len(c1), "stored": len(c2), "size": len(c2), "head": c2[:8]},
+        ]
+        blobs = {0: c1, len(c1): c2}
+        blob, chunks, parsed = rbf0_index.join_resource(rows, 0, lambda r: blobs[r["offset"]], check_gap=False)
+        self.assertEqual(chunks, 1)
+        self.assertEqual(len(blob), 65536)
+        self.assertEqual(parsed["status"], "trailing")
+
     def test_publish_cleans_up_staged_file_when_replace_fails_even_if_readonly(self):
         with tempfile.TemporaryDirectory() as folder:
             report = os.path.join(folder, "report.json")
