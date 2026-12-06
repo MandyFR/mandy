@@ -21,11 +21,13 @@ PWSH = shutil.which("pwsh")
 # another value) or nofps (a PASS without a frame rate); any other run passes.
 STUB_GATE = r"""param([Parameter(Position = 0)][string]$Verb, [string]$Game, [string]$Data, [string]$DataTemplate,
     [string]$Name, [string]$RunRoot, [string]$RunDir, [int]$WorldSeconds, [int]$MaxMinutes, [string]$More,
-    [string]$PlayArgs, [string]$Python)
+    [string]$PlayArgs, [string]$Python, [int]$StopPrivateMB, [int]$StopCommitLeftMB, [int]$StopOverBudgetSeconds)
 $ErrorActionPreference = 'Stop'
 $stub = Get-Content (Join-Path $PSScriptRoot 'stub.json') -Raw | ConvertFrom-Json -AsHashtable
 $bound = ($PSBoundParameters.Keys | Sort-Object) -join ','
-Add-Content (Join-Path $PSScriptRoot 'calls.txt') "$Name|$More|$PlayArgs|$bound"
+$stops = (@('StopPrivateMB', 'StopCommitLeftMB', 'StopOverBudgetSeconds') | Where-Object { $PSBoundParameters.ContainsKey($_) } |
+    ForEach-Object { "$_=$($PSBoundParameters[$_])" }) -join ','
+Add-Content (Join-Path $PSScriptRoot 'calls.txt') "$Name|$More|$PlayArgs|$bound|$stops"
 New-Item -ItemType Directory -Force (Join-Path $RunDir 'data') | Out-Null
 Set-Content (Join-Path $RunDir 'data' "$($stub.tag).txt") 'saves'
 $how = if ($stub.runs.ContainsKey($Name)) { $stub.runs[$Name] } else { 'PASS' }
@@ -146,6 +148,18 @@ class DryRun(unittest.TestCase):
         then = [line for line in out.splitlines() if line.startswith("then: ")]
         self.assertEqual(len(then), 1)
         self.assertEqual(re.findall(r" ([AB]):", then[0]), list("ABBAABBA"))
+
+    def test_the_plan_shows_the_memory_stops_given(self):
+        code, out, err = self.run_script("-Data", os.path.join(self.dir, "data"), "-MoreA", "LEONIDA_X=0",
+                                         "-MoreB", "LEONIDA_X=1", "-StopPrivateMB", "25000",
+                                         "-StopOverBudgetSeconds", "0")
+        self.assertEqual(code, 0, err)
+        for _, _, _, command in self.slots(out):
+            self.assertTrue(command.endswith(" -StopPrivateMB 25000 -StopOverBudgetSeconds 0"), command)
+        code, out, err = self.run_script("-Data", os.path.join(self.dir, "data"), "-MoreA", "LEONIDA_X=0",
+                                         "-MoreB", "LEONIDA_X=1")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("-Stop", out)
 
     def test_two_builds_run_their_own_gate_and_data(self):
         a, b = os.path.join(self.dir, "a"), os.path.join(self.dir, "b")
@@ -295,8 +309,9 @@ class StubGate(unittest.TestCase):
         if os.path.exists(calls):
             with open(calls, encoding="utf-8") as f:
                 for line in f.read().splitlines():
-                    name, more, play, bound = line.split("|")
-                    made.append({"name": name, "more": more, "play": play, "bound": bound.split(",")})
+                    name, more, play, bound, stops = line.split("|")
+                    made.append({"name": name, "more": more, "play": play, "bound": bound.split(","),
+                                 "stops": dict(s.split("=") for s in stops.split(",") if s)})
         return r, made
 
     def read_json(self, name):
@@ -348,6 +363,33 @@ class StubGate(unittest.TestCase):
         # Each was written beside itself and moved over: no part is left.
         parts = [os.path.join(base, n) for base, _dirs, names in os.walk(self.out) for n in names if n.endswith(".part")]
         self.assertEqual(parts, [])
+
+    def test_the_memory_stops_given_go_to_every_gate_run(self):
+        # On a 16 GB PC the gate's default private-bytes cap is under what the title holds: without these the measured
+        # runs fail their gate and there is never a comparison. Given here, each gate run of both arms gets them, a
+        # negative -StopCommitLeftMB too (the gate's "work it out"), and the record keeps them as given.
+        stops = {"-StopPrivateMB": "25000", "-StopCommitLeftMB": "-1", "-StopOverBudgetSeconds": "0"}
+        r, made = self.run_abba("first", opts=stops)
+        self.assert_compared(r)
+        self.assertEqual(len(made), 9)
+        for call in made:
+            self.assertEqual(call["stops"], {"StopPrivateMB": "25000", "StopCommitLeftMB": "-1",
+                                             "StopOverBudgetSeconds": "0"}, call["name"])
+        self.assertEqual(self.read_json("abba.json")["memory_stops"],
+                         {"StopPrivateMB": 25000, "StopCommitLeftMB": -1, "StopOverBudgetSeconds": 0})
+        # Only those given: one alone goes alone, and the gate keeps its own default for the other two.
+        r, made = self.run_abba("second", opts={"-StopPrivateMB": "25000"})
+        self.assert_compared(r)
+        self.assertEqual({tuple(call["stops"].items()) for call in made}, {(("StopPrivateMB", "25000"),)})
+        self.assertEqual(self.read_json("abba.json")["memory_stops"], {"StopPrivateMB": 25000})
+
+    def test_without_memory_stops_the_gate_keeps_its_defaults(self):
+        r, made = self.run_abba("first")
+        self.assert_compared(r)
+        for call in made:
+            self.assertEqual(call["stops"], {}, call["name"])
+            self.assertFalse({"StopPrivateMB", "StopCommitLeftMB", "StopOverBudgetSeconds"} & set(call["bound"]))
+        self.assertEqual(self.read_json("abba.json")["memory_stops"], {})
 
     def test_a_run_into_the_same_out_starts_clean(self):
         # The first run leaves 06-measured-B out; in the second it passes and must count, with nothing kept from the
@@ -415,6 +457,30 @@ class StubGate(unittest.TestCase):
             self.assertEqual(made, [], message)
             self.assertEqual(sorted(os.listdir(os.path.join(self.out, "runs"))), before, message)
             self.assertEqual(self.read_json("comparison.json")["verdict"], "B slower", message)
+
+    def test_a_gate_without_the_memory_stops_given_is_refused_before_any_run(self):
+        # A checkout older than the gate's memory stops: refused up front, not at its arm's first run.
+        r, _made = self.run_abba("first")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        before = sorted(os.listdir(os.path.join(self.out, "runs")))
+        with open(self.gate, encoding="utf-8") as f:
+            gate = f.read()
+        with open(os.path.join(self.out, "comparison.json"), encoding="utf-8") as f:
+            comparison = f.read()
+        # The name in a comment or a variable is not a parameter: only the param block counts.
+        write(self.gate, gate.replace(", [int]$StopOverBudgetSeconds", "") +
+              "\n# $StopOverBudgetSeconds is not a parameter here\n$StopOverBudgetSeconds = 1\n")
+        r, made = self.run_abba("refused", opts={"-StopPrivateMB": "25000", "-StopOverBudgetSeconds": "0"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("has no -StopOverBudgetSeconds", unwrapped(r.stderr))
+        self.assertEqual(made, [])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.out, "runs"))), before)
+        with open(os.path.join(self.out, "comparison.json"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), comparison)
+        write(self.gate, gate)
+        # Stops it has are fine.
+        r, made = self.run_abba("first", opts={"-StopPrivateMB": "25000"})
+        self.assert_compared(r)
 
     def test_a_cut_summary_is_left_out_and_its_slot_runs_again(self):
         # A gate stopped while writing summary.json: the comparator cannot read it, so the run is left out and retried.
