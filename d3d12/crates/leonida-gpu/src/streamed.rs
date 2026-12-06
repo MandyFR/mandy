@@ -111,6 +111,9 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         let Some(end) = start.checked_add(size) else {
             continue;
         };
+        // The placement replaces what was final under any of its bytes, edges and sub-page chunks included: the
+        // tiny slab hands a range to another resource with no release the hooks hear.
+        crate::finals::replaced(start, end);
         let (from, to) = whole_pages(start, end);
         if from >= to {
             crate::finals::left_to_guards(size, true);
@@ -291,5 +294,25 @@ mod tests {
         let held = crate::finals::Held::default();
         assert!(crate::finals::plan(&held, B, B + crate::watch::PAGE).is_none());
         assert!(!crate::finals::all_held(&held, B + 0x300, B + 0x700));
+    }
+
+    #[test]
+    fn a_sub_page_placement_over_a_final_range_ends_it() {
+        let _t = crate::finals::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::finals::clear_for_tests();
+        let page = crate::watch::PAGE;
+        placed(WINDOWS, &[(A + page, 2 * page)]);
+        assert!(crate::finals::covers(B + page, B + 3 * page));
+        // The tiny slab places 1 KiB inside it, with no release: nothing of the old range stays final.
+        placed(WINDOWS, &[(A + page + 0x300, 1024)]);
+        assert!(!crate::finals::covers(B + page, B + page + 1));
+        assert!(!crate::finals::covers(B + 2 * page, B + 2 * page + 1));
+        assert_eq!(crate::finals::stats().ranges, 0);
+        // A chunk that overlaps an edge only (no whole page of its own over the range) ends it too.
+        placed(WINDOWS, &[(A + 4 * page, page)]);
+        placed(WINDOWS, &[(A + 5 * page - 0x100, 0x200)]);
+        assert_eq!(crate::finals::stats().ranges, 0);
     }
 }

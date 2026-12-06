@@ -186,7 +186,7 @@ pub(crate) fn make(start: usize, end: usize, _origin: usize) -> u64 {
     make_chunk(start, end, (end - start, start % crate::watch::PAGE))
 }
 
-/// [`make`] of the whole pages of a placed chunk: `chunk` is the chunk's bytes and its first byte's offset in its
+/// `make` of the whole pages of a placed chunk: `chunk` is the chunk's bytes and its first byte's offset in its
 /// page, for the check to say.
 pub(crate) fn make_chunk(start: usize, end: usize, chunk: (usize, usize)) -> u64 {
     let generation = GENERATION.fetch_add(1, Relaxed);
@@ -213,6 +213,15 @@ pub(crate) fn make_chunk(start: usize, end: usize, chunk: (usize, usize)) -> u64
         tracing::info!("{line}");
     }
     generation
+}
+
+/// A placement over `[from, to)`: the final ranges sharing a byte with it end, counted as neither a release nor a
+/// write of ours (as [`make_chunk`] does for the range it makes); the write lock only if there are any.
+pub(crate) fn replaced(from: usize, to: usize) {
+    if !touches(from, to) || overlapping(&finals(), from, to).is_empty() {
+        return;
+    }
+    end_in(&mut finals_mut(), from, to, None);
 }
 
 /// A write of ours into title memory `[at, at + len)` is about to be made (`crate::watch::writing` and
