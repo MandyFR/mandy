@@ -99,6 +99,9 @@ const PAGES: [(Page, &str, &str); 5] = [
 
 /// The console the game believes it runs on (`series-s`, `series-x`; play.ps1 sets it at every start).
 const CONSOLE: &str = "LEONIDA_MENU_CONSOLE";
+/// One choice for frame generation (`FRAMEGEN_CHOICES`): the menu shows it as one row and writes the three settings
+/// it stands for (`framegen_vars`), since DLSS's, FSR's and the driver's Smooth Motion never run together.
+const FRAMEGEN: &str = "LEONIDA_MENU_FRAMEGEN";
 /// The Series X output's shape (`leonida_loader::output_aspect::ENV`): a Series X row, hidden on Series S.
 const OUTPUT_ASPECT: &str = "LEONIDA_OUTPUT_ASPECT";
 
@@ -120,14 +123,9 @@ const ITEMS: &[Item] = &[
     // this pass is what sharpens, for every upscaler. Read at the start (the pass is built with it), hence not live.
     Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Upscaling" },
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "Change only to compare looks; K is the default.", values: &[("", "Model K (default)"), ("K", "Model K"), ("J", "Model J"), ("M", "Model M"), ("L", "Model L")], live: false, page: Page::Picture, group: "DLSS" },
-    // On Series X the launcher turns DLSS on with it: the generator's depth and motion vectors come from that upscale.
-    // Live between 2x and 6x once it runs; turning it on needs a restart (`live`).
-    Item { var: "LEONIDA_FRAME_GEN", label: "DLSS frame generation", help: "3x and more: RTX 50. With ray tracing, only if asked for.", values: &[("", "Off"), ("2", "2x"), ("3", "3x"), ("4", "4x"), ("5", "5x"), ("6", "6x")], live: false, page: Page::Picture, group: "Frame generation" },
-    // Leonida: AMD's FSR 3 frame generation (crate::fsr), 2X, for cards without DLSS frame generation (RTX 20 and 30).
-    // Turned on, it applies at the next start (the swap chain is FidelityFX's); off and on again while it runs.
-    // `4`: FSR 4's generator where the card is offered it (RDNA 4), FSR 3.1's elsewhere; AUTO: FSR 4 on AMD cards.
-    Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR frame generation", help: "For cards without DLSS frame generation. FSR 4 not tested yet.", values: &[("", "Off"), ("1", "FSR 3"), ("4", "FSR 4 (AMD)"), ("auto", "Auto (FSR 4 on AMD)")], live: false, page: Page::Picture, group: "Frame generation" },
-    Item { var: "LEONIDA_MENU_SMOOTH_MOTION", label: "Smooth Motion (NVIDIA)", help: "NVIDIA's driver doubles the frames shown. RTX 40 and 50.", values: &[("1", "On"), ("0", "Off")], live: false, page: Page::Picture, group: "Frame generation" },
+    // Frame generation, one at a time: DLSS's (2x to 6x; on Series X the launcher turns DLSS on with it), AMD's FSR
+    // (`4`: FSR 4 where the card is offered it, RDNA 4; auto: FSR 4 on AMD cards) or NVIDIA's driver Smooth Motion.
+    Item { var: FRAMEGEN, label: "Frame generation", help: "One at a time. DLSS: RTX 40 and 50 (3x and more: RTX 50). FSR: other cards. Smooth Motion: NVIDIA's driver.", values: &[("", "Off"), ("dlss2", "DLSS 2x"), ("dlss3", "DLSS 3x"), ("dlss4", "DLSS 4x"), ("dlss5", "DLSS 5x"), ("dlss6", "DLSS 6x"), ("fsr3", "FSR 3"), ("fsr4", "FSR 4 (AMD)"), ("fsrauto", "FSR (auto)"), ("smooth", "Smooth Motion (NVIDIA)")], live: false, page: Page::Picture, group: "Frame generation" },
     Item { var: CONSOLE, label: "Console profile", help: "Series S: lighter, for 8 GB cards. Series X: sharper, more memory.", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
     // Series X only, hidden on Series S (`hidden`): the shape the title draws its output in at 1440 lines, read by
     // the loader (`leonida_loader::output_aspect`); unset, the game's own 16:9 output. After Darner (TrustNo1/Darner,
@@ -206,14 +204,14 @@ const CONTROLS: [(&str, &str, &str); 7] = [
 /// that is not the menu's own restart, and the menu's choice for it is not used there.
 const SWITCH_SETTINGS: &[(&str, &[&str])] = &[
     ("SeriesX", &[CONSOLE]),
-    ("NoSmoothMotion", &["LEONIDA_MENU_SMOOTH_MOTION"]),
+    ("NoSmoothMotion", &[FRAMEGEN]),
     ("Resolution", &["LEONIDA_RENDER_SCALE", "LEONIDA_RENDER_SCALE_MIN", "LEONIDA_OWN_UPSCALER", "LEONIDA_UPSCALE"]),
     ("Lowest", &["LEONIDA_RENDER_SCALE", "LEONIDA_RENDER_SCALE_MIN", "LEONIDA_OWN_UPSCALER", "LEONIDA_UPSCALE"]),
     ("Dlss", &["LEONIDA_RENDER_SCALE", "LEONIDA_RENDER_SCALE_MIN", "LEONIDA_UPSCALE", "LEONIDA_OWN_UPSCALER"]),
     ("NoDlss", &["LEONIDA_UPSCALE"]),
-    ("FrameGen", &["LEONIDA_FRAME_GEN", "LEONIDA_FSR_FRAMEGEN"]),
-    ("NoFrameGen", &["LEONIDA_FRAME_GEN"]),
-    ("FsrFrameGen", &["LEONIDA_FSR_FRAMEGEN", "LEONIDA_FRAME_GEN"]),
+    ("FrameGen", &[FRAMEGEN]),
+    ("NoFrameGen", &[FRAMEGEN]),
+    ("FsrFrameGen", &[FRAMEGEN]),
     ("Fullscreen", &["LEONIDA_FULLSCREEN"]),
     ("Aspect", &["LEONIDA_ASPECT"]),
     ("PresentScale", &["LEONIDA_PRESENT_SCALE"]),
@@ -300,11 +298,38 @@ fn fps_line() -> Option<String> {
     })
 }
 
+/// The frame generation choice the three settings make now: DLSS's first, then FSR's, then the driver's Smooth Motion.
+fn framegen_choice(get: impl Fn(&str) -> String) -> String {
+    let dlss = get("LEONIDA_FRAME_GEN").trim().parse::<u32>().unwrap_or(0);
+    if (2..=6).contains(&dlss) {
+        return format!("dlss{dlss}");
+    }
+    match get("LEONIDA_FSR_FRAMEGEN").trim() {
+        "1" => return "fsr3".to_owned(),
+        "4" => return "fsr4".to_owned(),
+        "auto" => return "fsrauto".to_owned(),
+        _ => {}
+    }
+    if get("LEONIDA_MENU_SMOOTH_MOTION").trim() == "1" { "smooth".to_owned() } else { String::new() }
+}
+
+/// The three settings a frame generation `choice` writes: the chosen one on, the two others off.
+fn framegen_vars(choice: &str) -> [(&'static str, String); 3] {
+    let dlss = choice.strip_prefix("dlss").unwrap_or("").to_owned();
+    let fsr = match choice {
+        "fsr3" => "1",
+        "fsr4" => "4",
+        "fsrauto" => "auto",
+        _ => "",
+    };
+    let smooth = if choice == "smooth" { "1" } else { "0" };
+    [("LEONIDA_FRAME_GEN", dlss), ("LEONIDA_FSR_FRAMEGEN", fsr.to_owned()), ("LEONIDA_MENU_SMOOTH_MOTION", smooth.to_owned())]
+}
+
 /// Whether a change of `item` shows at once.
 fn live(item: &Item) -> bool {
     item.live
-        || (item.var == "LEONIDA_FRAME_GEN" && crate::fg::active())
-        || (item.var == "LEONIDA_FSR_FRAMEGEN" && crate::fsr::live_swap_chain())
+        || (item.var == FRAMEGEN && (crate::fg::active() || crate::fsr::live_swap_chain()))
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -629,7 +654,7 @@ impl Menu {
     pub(super) fn new() -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
         let _ = keys();
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let values: Vec<String> = ITEMS.iter().map(|i| if i.var == FRAMEGEN { framegen_choice(get) } else { get(i.var) }).collect();
         Menu::with_values(values)
     }
 
@@ -1011,6 +1036,14 @@ impl Menu {
             .collect();
         for (i, item) in ITEMS.iter().enumerate() {
             if self.values[i] == self.started[i] {
+                continue;
+            }
+            if item.var == FRAMEGEN {
+                // One row, three settings: the chosen generator on, the others off.
+                for (k, v) in framegen_vars(&self.values[i]) {
+                    kept.retain(|(kk, _)| kk != k);
+                    kept.push((k.to_owned(), v));
+                }
                 continue;
             }
             kept.retain(|(k, _)| k != item.var);
@@ -1426,6 +1459,28 @@ mod tests {
         // The variables are told apart: no setting twice.
         for (i, a) in ITEMS.iter().enumerate() {
             assert!(ITEMS[i + 1..].iter().all(|b| b.var != a.var), "{}", a.var);
+        }
+    }
+
+    #[test]
+    fn frame_generation_is_one_choice_written_as_three_settings() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(kk, _)| *kk == k).map_or(String::new(), |(_, v)| (*v).to_owned())
+        };
+        assert_eq!(framegen_choice(env(&[])), "");
+        assert_eq!(framegen_choice(env(&[("LEONIDA_FRAME_GEN", "3"), ("LEONIDA_MENU_SMOOTH_MOTION", "1")])), "dlss3");
+        assert_eq!(framegen_choice(env(&[("LEONIDA_FSR_FRAMEGEN", "auto")])), "fsrauto");
+        assert_eq!(framegen_choice(env(&[("LEONIDA_MENU_SMOOTH_MOTION", "1")])), "smooth");
+        let written = |c: &str| framegen_vars(c).map(|(k, v)| format!("{k}={v}")).join(" ");
+        assert_eq!(written("dlss2"), "LEONIDA_FRAME_GEN=2 LEONIDA_FSR_FRAMEGEN= LEONIDA_MENU_SMOOTH_MOTION=0");
+        assert_eq!(written("fsr4"), "LEONIDA_FRAME_GEN= LEONIDA_FSR_FRAMEGEN=4 LEONIDA_MENU_SMOOTH_MOTION=0");
+        assert_eq!(written("smooth"), "LEONIDA_FRAME_GEN= LEONIDA_FSR_FRAMEGEN= LEONIDA_MENU_SMOOTH_MOTION=1");
+        assert_eq!(written(""), "LEONIDA_FRAME_GEN= LEONIDA_FSR_FRAMEGEN= LEONIDA_MENU_SMOOTH_MOTION=0");
+        // Every value of the row reads back as itself.
+        let row = ITEMS.iter().find(|i| i.var == FRAMEGEN).unwrap();
+        for (v, _) in row.values {
+            let vars = framegen_vars(v);
+            assert_eq!(framegen_choice(|k: &str| vars.iter().find(|(kk, _)| *kk == k).map_or(String::new(), |(_, x)| x.clone())), *v);
         }
     }
 
