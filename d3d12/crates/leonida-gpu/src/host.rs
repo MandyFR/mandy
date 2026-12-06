@@ -4036,7 +4036,7 @@ cbuffer Span : register(b0) {
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint compare;  // 0: the hashes are stored; 3: an invalid hash is stored; else compared with those stored (2: and then stored)
     uint stride;   // bytes a piece takes in `hashes`: 16, or 144 with sub-block hashes
 };
 ByteAddressBuffer now : register(t0);
@@ -4055,6 +4055,14 @@ groupshared uint sub_mask;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint piece = first + id.x;
+    if (compare == 3u) {
+        // An invalid hash (no hash of bytes is all zero but by chance), sub-block hashes included:
+        // the next compare of the piece finds it differing (LEONIDA_NONCOHERENT_NO_BACK).
+        if (thread < stride / 16u) {
+            hashes.Store4(piece * stride + thread * 16u, uint4(0u, 0u, 0u, 0u));
+        }
+        return;
+    }
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
@@ -7820,8 +7828,15 @@ impl Host {
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        let stale = crate::shadow::noncoherent::stale_pieces(shadow, &runs);
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
+                        }
+                        // Non-coherent pieces a copy left on the card: their hashes, just taken over
+                        // what shaders wrote and title memory does not hold, are made invalid
+                        // (`LEONIDA_NONCOHERENT_NO_BACK`; empty unless it ever left bytes there).
+                        for run in stale {
+                            card_pass(list, &run, size as u32, 0, 3);
                         }
                     }
                     // The bytes the list sends are all there before it can
