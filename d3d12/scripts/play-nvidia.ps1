@@ -993,8 +993,15 @@ if (-not $NoPrecompile) {
     $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
-        & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
-            ForEach-Object { Write-Host "  $_" }
+        try {
+            & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
+                ForEach-Object { Write-Host "  $_" }
+        } catch {
+            # A runtime that cannot be run at all (a file that is not an executable) throws PowerShell's own
+            # ApplicationFailedException here, whatever the ErrorActionPreference: said and stepped over, so the
+            # start below reports it in this script's words instead of ending on that error.
+            Write-Host '  The runtime could not be started: nothing was precompiled.'
+        }
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
         # frame every few seconds and with draws missing (2026-11-27, twice in a day of translator changes).
@@ -1072,8 +1079,13 @@ if (-not $NoPrecompile) {
                 $warmArgs += '--again'
             }
         }
-        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
-            ForEach-Object { Write-Host "  $_" }
+        try {
+            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
+                ForEach-Object { Write-Host "  $_" }
+        } catch {
+            # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.
+            Write-Host '  The runtime could not be started: no pipeline was warmed.'
+        }
         if ($dxNoted -and (Test-Path $pipelineDir)) {
             # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
             # alone. A precompile with nothing to make writes few of them: with the note replaced by those, a
@@ -1114,10 +1126,18 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
     # Its error stream thrown away under ErrorActionPreference 'Continue': Windows PowerShell 5.1 turns each line a
     # native program writes there (the Agility SDK line, `D3D12Core.dll is the D3D12 Agility SDK ...`) into an error
     # once it is redirected, and under play-d3d12.ps1's 'Stop' that ended the start with exit code 1 right after the
-    # precompile (an RTX 5080's beta start, 2026-12-05). The exit code stays in $LASTEXITCODE.
+    # precompile (an RTX 5080's beta start, 2026-12-05). The exit code is read into $nvCacheCode below, because a
+    # runtime that cannot be run at all throws here and leaves $LASTEXITCODE as it was.
     $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    try { $nvCacheSaid = @(& $leonida nv-profile --cache 2>$null) } finally { $ErrorActionPreference = $stopWas }
-    if ($LASTEXITCODE -eq 1) {
+    $nvCacheSaid = @()
+    $nvCacheCode = 0
+    try {
+        $nvCacheSaid = @(& $leonida nv-profile --cache 2>$null)
+        $nvCacheCode = $LASTEXITCODE
+    } catch {
+        # As for the precompile above: a runtime that cannot be run is reported by the start, not here.
+    } finally { $ErrorActionPreference = $stopWas }
+    if ($nvCacheCode -eq 1) {
         Write-Warning ("NVIDIA's shader cache is not Unlimited ($(($nvCacheSaid -join ' ') -replace '^NVIDIA shader cache size: ', '')): " +
             "precompiled shaders may not be kept and the game compiles while it runs. NVIDIA Control Panel > Manage 3D " +
             "settings > Shader Cache Size: Unlimited.")
@@ -1148,8 +1168,11 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
     if ("$($settings['LEONIDA_BVH_BUILDER'])" -eq '1') {
         # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
         $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        try { $null = & $leonida nv-profile --check 2>$null } finally { $ErrorActionPreference = $stopWas }
-        if ($LASTEXITCODE -eq 1) {
+        $nvCheckCode = 0
+        try { $null = & $leonida nv-profile --check 2>$null; $nvCheckCode = $LASTEXITCODE } catch {
+            # As above: the start below says that the runtime could not be started.
+        } finally { $ErrorActionPreference = $stopWas }
+        if ($nvCheckCode -eq 1) {
             $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
             Write-Host "Ray tracing: NVIDIA's shader heap is 512 MiB, and ray tracing fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
             $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
