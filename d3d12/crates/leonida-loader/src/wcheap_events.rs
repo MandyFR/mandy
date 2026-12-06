@@ -48,6 +48,7 @@ pub struct Sink {
     pub buffer_releasing: fn(Resource),
     pub ring_filling: fn(bool),
     pub object_rings_making: fn(bool),
+    pub taken_rings_making: fn(bool),
     pub borrowed_releases_seen: fn(),
 }
 
@@ -87,7 +88,7 @@ where
 ///
 /// # Safety
 /// `resource` is a buffer object the title passed to one of its functions, alive for the call.
-unsafe fn resource_at(resource: *const u8) -> Resource {
+pub unsafe fn resource_at(resource: *const u8) -> Resource {
     // SAFETY: by the contract, the object's header.
     unsafe {
         let count = resource.add(8).cast::<u32>().read_unaligned() as usize;
@@ -106,7 +107,7 @@ unsafe fn resource_at(resource: *const u8) -> Resource {
 /// # Safety
 /// `lock` is a lock the title passed to one of its functions, alive for the call; its resource, if not null, is
 /// alive too.
-unsafe fn lock_at(lock: *const u8) -> Lock {
+pub unsafe fn lock_at(lock: *const u8) -> Lock {
     // SAFETY: by the contract, the lock's 64 bytes and its resource.
     unsafe {
         let resource = lock.add(0x30).cast::<u64>().read_unaligned() as *const u8;
@@ -221,6 +222,33 @@ extern "system" fn object_ring(a: u64, b: u64, c: u64, d: u64) -> u64 {
     result
 }
 
+/// The creations of rings whose members the GPU owns, as they were, by their index in [`TAKEN_RINGS`].
+static TAKEN_ORIGINALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// In place of function `N` of those that make rings whose members the GPU owns (at most three arguments; the four
+/// argument registers are passed as found): the ring members with a GPU-write bind made while it runs on this
+/// thread are taken.
+extern "system" fn taken_ring<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was, stored before its detour was written; a function pointer.
+    let f: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(TAKEN_ORIGINALS[N].load(Ordering::Acquire)) };
+    let Some(s) = sink() else { return f(a, b, c, d) };
+    (s.taken_rings_making)(true);
+    let result = f(a, b, c, d);
+    (s.taken_rings_making)(false);
+    result
+}
+
+/// The build 1.0.2.1 creations of rings whose members the GPU owns (the shallow-water simulation's rings, the
+/// ray-tracing instance rings, two rings of the unordered-access ring creator and one more): RVA and first bytes.
+/// Not needed to be correct, only to be complete: without one, its rings' members stay mirrored.
+const TAKEN_RINGS: [Function; 4] = [
+    Function { rva: 0x5D1_58A0, entry: &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00], rip_relative: &[] },
+    Function { rva: 0x22_C990, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+    Function { rva: 0x15E_1170, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60], rip_relative: &[] },
+    Function { rva: 0xCB_C970, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+];
+
 /// The build 1.0.2.1 functions: RVA and first bytes, as the table of the heap events (`heap_layout`) keeps its own.
 const TABLE: [(&str, Function, usize); 7] = [
     (
@@ -282,6 +310,13 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     let mut placed = 0;
     let mut missing: Vec<&'static str> = Vec::new();
     for (i, ((name, f, row), hook)) in TABLE.iter().zip(hooks).enumerate() {
+        // The creation and the lock are replaced whole by the pieces' front end, which tells these events itself
+        // ([`told_creating`] and the others below): no detour of the same entries.
+        if matches!(*row, LOCK | CREATE) && crate::event_textures::placed() {
+            tracing::debug!("hook: {name} is the pieces' replacement, which tells its events (buffer objects)");
+            placed += 1;
+            continue;
+        }
         // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
         match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[*row]) } {
             Ok(()) => {
@@ -304,12 +339,65 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
             }
         }
     }
+    let taken_hooks = [
+        taken_ring::<0> as *const () as usize,
+        taken_ring::<1> as *const () as usize,
+        taken_ring::<2> as *const () as usize,
+        taken_ring::<3> as *const () as usize,
+    ];
+    for ((f, hook), original) in TAKEN_RINGS.iter().zip(taken_hooks).zip(&TAKEN_ORIGINALS) {
+        // SAFETY: as above.
+        match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => {
+                tracing::debug!("hook: a creation of taken rings at title+{:#x} (buffer objects)", f.rva);
+                placed += 1;
+            }
+            Err(e) => {
+                tracing::warn!("hook: a creation of taken rings at title+{:#x} not placed: {e}; its rings' members are mirrored", f.rva);
+                missing.push("a creation of taken rings");
+            }
+        }
+    }
     crate::event_hooks::record(crate::event_hooks::Group::BufferObjects, placed, missing);
     READY.store(true, Ordering::Release);
     tracing::info!("LEONIDA_EVENT_MEMORY: the title's creations, locks and releases of buffers are heard (buffer objects)");
     // The sink is given when the runtime's modules are made, after the image is loaded: told then if not yet.
     told_borrowed();
     true
+}
+
+/// What the pieces' replacement of the buffer's creation tells (it is not detoured with the texture block placed): the
+/// entry of the creation, before the function's own lines.
+pub fn told_creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) {
+    if let Some(s) = sink() {
+        (s.creating)(bind, mem_flags, allocates, initial_data);
+    }
+}
+
+/// What the replacement tells at the end of a creation that succeeded: the buffer made over memory of its own
+/// (`own_memory`, with `initial_data`) or over memory it was given.
+pub fn told_created(resource: Resource, own_memory: bool, initial_data: bool) {
+    if let Some(s) = sink() {
+        if own_memory {
+            (s.created)(resource, initial_data);
+        } else {
+            (s.created_borrowed)(resource);
+        }
+    }
+}
+
+/// What the replacement tells at the end of every creation, whether it succeeded or not.
+pub fn told_create_ended(ok: bool) {
+    if let Some(s) = sink() {
+        (s.create_ended)(ok);
+    }
+}
+
+/// What the replacement of the lock tells when the lock succeeded.
+pub fn told_locked(lock: Lock) {
+    if let Some(s) = sink() {
+        (s.locked)(lock);
+    }
 }
 
 /// Whether the release of a buffer on borrowed memory was detoured.

@@ -408,6 +408,16 @@ pub(crate) struct Shadow {
     /// What the copy holds of the title's final ranges (`crate::finals`, `LEONIDA_STREAMED_FINALS`): the parts it
     /// took at their range's generation, which a refresh then passes over. Empty with the switch off.
     finals_held: crate::finals::Held,
+    /// Memory the GPU owns (`crate::regions::owned`): `buffer` is in the card's memory and the only holder of the
+    /// bytes. Nothing is copied to it, put back from it or compared: a list needs of it only that it is held.
+    owned: bool,
+    /// Of an owned copy: its buffer is a taken buffer of the write-combined heap (`crate::regions::in_taken`).
+    taken: bool,
+    /// Of a taken buffer's copy: a readback object (`crate::copyback`), copied back behind the submissions that
+    /// write it.
+    readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// A buffer of pieces (`crate::pieces`): memory the GPU owns, no page of it noted, not counted with the copies.
+    pieces: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1489,7 +1499,7 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one, joined in the
 /// allocation they came in (ported from TaynanGT/Vice-Tay 876a02f, GPL-3.0).
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if ranges.len() < 2 {
         return ranges;
     }
@@ -4685,6 +4695,23 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Copies of memory the GPU owns alive now ([`Shadow::owned`]), and their buffers' bytes in the card's memory.
+static OWNED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Of them, copies of taken buffers of the write-combined heap, and their buffers' bytes.
+static TAKEN_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Copies of memory the GPU owns alive now: how many, and their buffers' bytes in the card's memory.
+#[allow(dead_code)] // told by the frame line of the taken buffers, a later step
+pub(crate) fn owned_copies() -> [u64; 2] {
+    std::array::from_fn(|i| OWNED_LIVE[i].load(Ordering::Relaxed))
+}
+
+/// Of them, copies of taken buffers of the write-combined heap ([`Shadow::taken`]): how many, and their buffers' bytes.
+#[allow(dead_code)] // told by the frame line of the taken buffers, a later step
+pub(crate) fn taken_copies() -> [u64; 2] {
+    std::array::from_fn(|i| TAKEN_LIVE[i].load(Ordering::Relaxed))
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -4694,6 +4721,14 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.owned {
+            OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            if self.taken {
+                TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            }
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -5491,9 +5526,80 @@ impl Shadow {
         shadow
     }
 
+    /// The fed graphics heap's one copy (`crate::heapfeed`): the card buffer placed over all of the fed part
+    /// `[start, start + len)`, which every title buffer in it shares. Shaped as [`Shadow::placed`], which it is: what
+    /// copies does nothing, the feed's copies put the bytes there.
+    pub(crate) fn fed_heap(placed: crate::inplace::Placed, start: u64, len: u64) -> Shadow {
+        Shadow::placed(placed, start, len, false)
+    }
+
+    /// The host copy of `[start, start + len)`, memory the GPU owns (`crate::regions::owned`): a buffer in the card's
+    /// memory of the copy's size on 64 KiB, made zeroed, that no CPU maps. Shaped as a copy so that everything that
+    /// binds, views or keeps one works on it unchanged; what copies does nothing ([`Shadow::refresh`],
+    /// [`Shadow::writing`], [`Shadow::update`]).
+    fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+        let size = len.next_multiple_of(1 << 16);
+        let buffer = host()?.uav_buffer(size)?;
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = window;
+        shadow.owned = true;
+        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        if shadow.taken {
+            TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+        }
+        tracing::trace!(
+            start = format_args!("{start:#x}"),
+            len,
+            window,
+            "host copy: of memory the GPU owns, made in the card's memory"
+        );
+        Some(shadow)
+    }
+
+    /// The readback object this is the copy of (`crate::copyback`).
+    pub(crate) fn readback(&self) -> Option<&Arc<crate::copyback::readbacks::Readback>> {
+        self.readback.as_ref()
+    }
+
+    /// The first title address the copy answers for.
+    pub(crate) fn start_at(&self) -> u64 {
+        self.start
+    }
+
+    /// The bytes of title memory the copy answers for.
+    pub(crate) fn len_of(&self) -> u64 {
+        self.len
+    }
+
+    /// The card's buffer of the copy.
+    pub(crate) fn card_buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+
+    /// Whether the memory is the GPU's (`crate::regions::owned`): the copy is the only holder of its bytes, in the
+    /// card's memory.
+    #[allow(dead_code)] // asked by the readers of title memory of the taken buffers, a later step
+    pub(crate) fn owned(&self) -> bool {
+        self.owned
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        // A buffer of pieces (`crate::pieces`): the layer's own card buffer, with nothing of title memory to bring up
+        // to date; only held.
+        if self.pieces {
+            list.keep_once(&self.buffer);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
@@ -5542,7 +5648,25 @@ impl Shadow {
             mapped: false,
             place: None,
             finals_held: Default::default(),
+            owned: false,
+            taken: false,
+            readback: None,
+            pieces: false,
         }
+    }
+
+    /// The host copy object of a buffer of pieces (`crate::pieces`): `buffer` holds the pieces at addresses
+    /// `[start, start + len)` (`start` on 64 KiB), and the copy is memory the GPU owns, with no page of it noted
+    /// and not counted with the copies. (Named `of_pieces`: `pieces` is a method of the compare's here.)
+    pub(crate) fn of_pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        shadow.len = len;
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.pieces = true;
+        shadow
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -5564,6 +5688,13 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // Shaders writing a buffer object of the class is a fault of the class's rule: it leaves (`crate::event_bufobj`).
         crate::event_bufobj::shader_writes(address as usize, len as usize);
+        // Shaders write a buffer of pieces (`crate::pieces`): what they write stays in the card's buffer, which the
+        // list holds; nothing goes back (the system copy is the title's, not the card's).
+        if self.pieces {
+            crate::pieces::gpu_written(address, len);
+            list.keep_once(&self.buffer);
+            return;
+        }
         // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
         crate::finals::written(address as usize, len as usize);
         // `LEONIDA_NONCOHERENT_NO_BACK` just turned off (`LEONIDA_AB`): the copies that left bytes on the card
@@ -5583,7 +5714,12 @@ impl Shadow {
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        // Memory the GPU owns: what shaders write stays in the card's buffer, the only holder; of a readback object
+        // it is copied back behind the submission.
+        if self.owned && self.readback.is_some() {
+            list.note_readback(self, address as usize, len as usize);
+        }
+        if self.place.is_some() || self.owned {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -5696,7 +5832,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return;
         }
         let range = (address, address + len);
@@ -5816,7 +5952,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -6021,7 +6157,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -6379,7 +6515,7 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6448,7 +6584,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.owned {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6992,7 +7128,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.place.is_some() || self.owned {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -7637,6 +7773,11 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// The layer registered it as a buffer the GPU owns ([`Registered::Taken`]).
+    taken: bool,
+    /// A taken buffer whose bytes go up from title memory when its copy is made (its initial data, or a write lock
+    /// closed before it).
+    upload: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -7654,6 +7795,15 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// The table of title buffers.
+type Buffers = BTreeMap<(u64, usize), Entry>;
+
+/// The innermost title buffer holding `[address, end)`: among the 64 that start at or below `address`, the first
+/// going down that ends at or past `end`.
+fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
+    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+}
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
@@ -7820,15 +7970,107 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title buffer exists at `start` (`len` bytes).
+/// How the layer registers a title buffer (`crate::wcheap::registering`).
+pub(crate) enum Registered {
+    /// Mirrored, as any title memory.
+    Mirrored,
+    /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`): with whether it has bytes the CPU wrote
+    /// (initial data).
+    Taken(bool),
+}
+
+/// A title buffer exists at `start` (`len` bytes). Inside the title's creation of a buffer the write-combined heap
+/// gives to the GPU (`crate::wcheap::registering`), it is taken here, before anything can ask for its copy: a copy
+/// of another title buffer still registered over its bytes (the buffer that had the address before, kept past its
+/// release) is let go first.
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    let class = crate::wcheap::registering(start as usize, len as usize);
+    insert(resource, start, len, class);
+}
+
+fn insert(resource: usize, start: u64, len: u64, class: Registered) {
+    let end = start + len;
+    let (taken, upload) = match class {
+        Registered::Mirrored => (false, false),
+        Registered::Taken(data) => (true, data),
+    };
+    let mut stale: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers();
+        if taken {
+            let over: Vec<(u64, usize)> = map
+                .range(..(end, 0))
+                .rev()
+                .take(256)
+                .filter(|(k, e)| e.end > start && k.1 != resource)
+                .map(|(k, _)| *k)
+                .collect();
+            for key in over {
+                if let Some(gone) = map.remove(&key) {
+                    crate::wcheap::stale_entry(gone.shadow.is_some());
+                    stale.extend(gone.shadow);
+                }
+            }
+        }
+        map.insert((start, resource), Entry { end, shadow: None, taken, upload });
+    }
+    for shadow in stale {
+        crate::host::retire(shadow);
+    }
+}
+
+/// The bytes of the taken buffer at `start` go up from title memory to its copy ahead of the next submission (a
+/// write lock on it closed), or when the copy is made if it is not yet. `None` if no taken buffer is registered
+/// there, `Some(true)` if the bytes were queued now.
+pub(crate) fn taken_written(start: u64) -> Option<bool> {
+    let shadow = {
+        let mut map = buffers();
+        let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
+        match &entry.shadow {
+            Some(shadow) if shadow.taken => shadow.clone(),
+            _ => {
+                entry.upload = true;
+                return Some(false);
+            }
+        }
+    };
+    Some(crate::objfeed::owned_up(&shadow))
+}
+
+/// The readback object at `start` (`crate::copyback`) holds a CPU write found at a lock's close: the whole object
+/// goes up from title memory to its copy ahead of the next submission, or when the copy is made if it is not yet.
+/// True if it went up now.
+pub(crate) fn readback_written(start: u64) -> bool {
+    let shadow = {
+        let mut map = buffers();
+        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
+            return false;
+        };
+        match &entry.shadow {
+            Some(shadow) if shadow.readback.is_some() => shadow.clone(),
+            _ => {
+                entry.upload = true;
+                return false;
+            }
+        }
+    };
+    crate::objfeed::owned_up(&shadow)
+}
+
+/// The taken buffer at `start` is released (`crate::wcheap`): out of the table with its copy, which the lists that
+/// hold it keep alive. Returns whether one was there.
+pub(crate) fn let_go_taken(start: u64) -> bool {
+    let gone: Vec<Option<Arc<Shadow>>> = {
+        let mut map = buffers();
+        let keys: Vec<(u64, usize)> =
+            map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).map(|e| e.shadow).collect()
+    };
+    let any = !gone.is_empty();
+    for shadow in gone.into_iter().flatten() {
+        crate::host::retire(shadow);
+    }
+    any
 }
 
 /// Whether a registered title buffer shares a byte with `[start, start + len)`.
@@ -7932,10 +8174,23 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let map = buffers_read();
+    holding(&map, address, end).and_then(|key| map[&key].shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    if crate::event_memory::on() {
+        // A piece's address (`crate::pieces`): its buffer's host copy object.
+        if crate::pieces::holds(address, len) {
+            return crate::pieces::answer(address);
+        }
+        // An address of the streaming allocator's arena reaching the card with no piece: answered as any title memory,
+        // and counted with its asker.
+        #[cfg(feature = "diagnostics")]
+        if crate::pager::in_arena(address as usize, 1) {
+            crate::pieces::arena_asked(address, std::panic::Location::caller());
+        }
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -7950,9 +8205,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match holding(&map, address, end).map(|key| &map[&key]) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some(Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -7967,13 +8222,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
+    let Some(key) = holding(&map, address, end) else {
         drop(map);
         return loose_remembered(address, len, end, any, counts);
     };
@@ -7990,6 +8239,28 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `LEONIDA_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
+        // Memory the GPU owns (a taken buffer): its copy is a buffer of the card's own, nothing is copied to it.
+        if crate::regions::owned(key.0 as usize, len as usize)
+            && let Some(owned) = Shadow::owned_copy(key.0, len, false)
+        {
+            let owned = Arc::new(owned);
+            if let Some(rb) = owned.readback() {
+                rb.copy_made(&owned);
+            }
+            // A taken buffer's bytes the CPU wrote before its copy was made go up now, with the table held: no
+            // other thread finds the copy before they are queued.
+            if std::mem::take(&mut entry.upload) && owned.taken {
+                crate::objfeed::owned_up(&owned);
+            }
+            entry.shadow = Some(owned);
+            return entry.shadow.clone();
+        }
+        // The title's graphics heap while it is fed (`crate::heapfeed`): its one copy, shared by every title buffer in
+        // it ([`heapfeed::fed_for`](crate::heapfeed::fed_for)).
+        if let Some(fed) = crate::heapfeed::fed_for(key.0, len) {
+            entry.shadow = Some(fed);
+            return entry.shadow.clone();
+        }
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -8193,8 +8464,7 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    holding(&map, address, end).map(|key| (key.0, map[&key].end - key.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
@@ -9501,5 +9771,61 @@ mod finals_tests {
         assert_eq!(first(data), 7);
         assert_eq!(crate::finals::stats().held, held);
         assert_eq!(crate::finals::stats().skipped, skipped);
+    }
+}
+
+#[cfg(test)]
+mod taken_tests {
+    use super::*;
+
+    #[test]
+    fn a_taken_entry_keeps_its_upload_for_the_copy_and_goes_when_let_go() {
+        // Addresses no other test uses.
+        let (a, b) = (0x7800_0000_0000u64, 0x7800_0001_0000u64);
+        insert(1, a, 0x1000, Registered::Taken(true));
+        insert(2, b, 0x1000, Registered::Mirrored);
+        // No copy yet: the close is noted for the copy's making.
+        assert_eq!(taken_written(a), Some(false));
+        assert!(buffers().get(&(a, 1)).is_some_and(|e| e.taken && e.upload));
+        // A mirrored buffer is no taken buffer.
+        assert_eq!(taken_written(b), None);
+        assert!(let_go_taken(a));
+        assert!(!let_go_taken(a));
+        assert_eq!(taken_written(a), None);
+        unregister(2, b);
+    }
+
+    #[test]
+    fn a_taken_registration_takes_out_the_entries_it_lies_over() {
+        let at = 0x7810_0000_0000u64;
+        insert(3, at, 0x2000, Registered::Mirrored);
+        insert(4, at + 0x800, 0x1000, Registered::Taken(false));
+        assert!(buffers().get(&(at, 3)).is_none(), "the old buffer's entry is out");
+        assert!(buffers().get(&(at + 0x800, 4)).is_some_and(|e| e.taken && !e.upload));
+        assert!(let_go_taken(at + 0x800));
+    }
+
+    #[test]
+    fn the_holder_is_the_first_buffer_going_down_that_reaches_the_ask() {
+        let entry = |end| Entry { end, shadow: None, taken: false, upload: false };
+        let mut map = Buffers::new();
+        map.insert((0x1000, 1), entry(0x9000));
+        map.insert((0x2000, 2), entry(0x3000));
+        map.insert((0x2800, 3), entry(0x2c00));
+        // The innermost that ends at or past the ask's end.
+        assert_eq!(holding(&map, 0x2900, 0x2a00), Some((0x2800, 3)));
+        // The inner one ends too soon: the one below it holds the ask.
+        assert_eq!(holding(&map, 0x2900, 0x2d00), Some((0x2000, 2)));
+        assert_eq!(holding(&map, 0x2900, 0x4000), Some((0x1000, 1)));
+        // Nothing starts at or below, or nothing reaches.
+        assert_eq!(holding(&map, 0x800, 0x900), None);
+        assert_eq!(holding(&map, 0x2900, 0xa000), None);
+        // Only the 64 that start at or below are looked at.
+        let mut many = Buffers::new();
+        many.insert((0, 0), entry(1 << 40));
+        for i in 1..=64u64 {
+            many.insert((i * 0x10, 0), entry(i * 0x10 + 8));
+        }
+        assert_eq!(holding(&many, 0x1000, 0x1004), None);
     }
 }

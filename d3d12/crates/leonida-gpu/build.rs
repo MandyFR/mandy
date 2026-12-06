@@ -16,6 +16,28 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    // D3D12 Memory Allocator (`d3d12ma/`) and the layer's C functions over it, for `src/texheap.rs`. Only a Windows
+    // target has D3D12. Without a C++ compiler (MSVC's `cl.exe`) the build does not fail: `cfg(d3d12ma)` is left
+    // unset, the texture heap is off, and the rest compiles.
+    println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rustc-check-cfg=cfg(d3d12ma)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let built = cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .include("d3d12ma")
+            .file("d3d12ma/D3D12MemAlloc.cpp")
+            .file("d3d12ma/shim.cpp")
+            .warnings(false)
+            .try_compile("leonida_d3d12ma");
+        match built {
+            Ok(()) => println!("cargo:rustc-cfg=d3d12ma"),
+            Err(e) => println!(
+                "cargo:warning=no C++ compiler for the texture heap's allocator ({e}): the texture heap is off, the rest is built"
+            ),
+        }
+    }
+
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");

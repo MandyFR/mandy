@@ -40,6 +40,7 @@ pub mod wcdemand;
 #[cfg(windows)]
 pub mod streamed;
 pub mod event_pager;
+pub mod event_textures;
 // Leonida: the engine's root view setters heard (`LEONIDA_ROOT_SIZES=1`): the sizes of root shader resource views.
 #[cfg(windows)]
 pub mod rootsize;

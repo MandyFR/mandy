@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::{AcqRel, Acq
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// The texture events' and the pieces' word to the descriptor layer, and the per-list maps' hasher.
+#[cfg(windows)]
+#[allow(dead_code)] // used by the texture block, not wired yet
+pub(crate) mod stage;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -2116,6 +2120,19 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Diagnostics, since the start: what the title's statements made (`crate::texevents`): host copies made at a
+/// statement because slots waited for them are the fifth.
+#[cfg(feature = "diagnostics")]
+pub(crate) static MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "diagnostics")]
+pub(crate) const COPY_AT_STATEMENT: usize = 4;
+
+/// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
+#[cfg(windows)]
+pub(crate) fn waits(resource: usize) -> bool {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get(&resource).is_some_and(|slots| !slots.is_empty())
+}
+
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
@@ -2206,6 +2223,102 @@ fn record(handle: u64, view: View) {
     crate::tablewrites::written(handle, 12);
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// Makes the host slot for the record at `handle` now, inside a submission's drain (`crate::texevents`: after the
+/// copy of what it shows is submitted, or once a slot held on what it showed may show it), or, on the thread that
+/// does it, as `crate::slotfree` gives a freed slot back to the title's pool. Ours has one way of making a slot
+/// ([`mirror`]); the model's "by a drain" differs only in what it counts.
+#[cfg(windows)]
+pub(crate) fn mirror_now(handle: u64) {
+    mirror(handle);
+}
+
+/// Makes the host slot behind `handle` null if it shows `texture`, a texture whose memory the title released, at the end
+/// of the slot's linger (`crate::texevents::lingered`), and the linger is still over (`HostHeap::unmake_shown`). True
+/// if it did.
+#[cfg(windows)]
+pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    with_view_slot(handle, |host, index| host.unmake_shown(index, handle, texture)).unwrap_or(false)
+}
+
+/// Makes the host slot for the record at `handle` again, whatever it was made from (a submission's drain: a slot that
+/// shows a loaded handle whose levels it sent).
+#[cfg(windows)]
+pub(crate) fn remake(handle: u64) {
+    let _ = with_view_slot(handle, |host, index| host.remake(index, handle));
+}
+
+/// `crate::slotfree` is about to give the view slot at `handle` back to the title's pool: a host slot that still
+/// holds a host resource is made from its record, which names no view (null), and lets the resource go
+/// ([`view_slot_return`] does it; its answer is not needed here).
+#[cfg(windows)]
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn view_slot_returning(handle: u64) {
+    let _ = view_slot_return(handle);
+}
+
+/// The record of `view`, a view of a mip handle (`crate::mips`), written at the title slot `handle`, as a texture
+/// event's ([`event_record`]).
+pub(crate) fn write_mip_view(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
+    event_record(handle, view);
+}
+
+/// The record of a texture event's `view` (a placed texture of `crate::texevents`, [`create_placed_srv`], or a view of a
+/// mip handle, [`write_mip_view`]) written at the title slot `handle`, its slot made at the next drain after the texture's
+/// copies (`mirror_now`).
+///
+/// The record is the slot's own (`crate::texevents::slot_writing`): a making judges a record of the registry by whether it
+/// is the slot's own or copied into it (`crate::texevents::hold`), so the record it reads and the slot's own record it
+/// compares with must be of one time. Every making holds the slot's lock from its read of the record to the end of its
+/// judgement ([`host::HostHeap::mirror`]); the record and its note are written under that lock
+/// ([`apart_from_makings`]).
+///
+/// Differs from the model: its record kind for a mip handle's view is a table entry here (`words_for`: the handle's
+/// address does not fit a placed view's record).
+fn event_record(handle: u64, view: View) {
+    let [i, generation] = words_for(view);
+    apart_from_makings(handle, || {
+        crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        #[cfg(windows)]
+        crate::tablewrites::written(handle, 12);
+    });
+    crate::texevents::slot_written(handle);
+}
+
+/// Runs `f`, a write at `handle`, while no making of the slot's host slot runs: under its host heap's lock over the slot
+/// ([`host::HostHeap::apart`]), or at once where there is no host heap yet. `f` may take the texture registry's lock
+/// (after the slot's, as every making does).
+fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
+    let mut f = Some(f);
+    #[cfg(windows)]
+    if let Some(r) = with_view_slot(handle, |host, index| host.apart(index, f.take().expect("once"))) {
+        return r;
+    }
+    (f.take().expect("not run yet"))()
+}
+
+/// The layer is about to write the record at `handle`: told to the table writes when the guard goes.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) struct Writing(u64);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        crate::tablewrites::written(self.0, 4);
+    }
+}
+
+/// The layer writes the first word of the record at `handle` (`crate::slotfree`: the slot is freed, its record
+/// names no view). Holds no lock.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn writing(handle: u64) -> Writing {
+    Writing(handle)
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -2419,6 +2532,26 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = if placed_normal() { normal_placed(false, resource, desc) } else { (resource, desc) };
+        if crate::event_memory::on() {
+            // A mip handle where the address was: the view of the handle's texture (`crate::mips`).
+            if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+                crate::mips::view_of(&resource, &desc, handle, true);
+                return;
+            }
+            let view = View::Placed(false, resource, desc);
+            // A texture of `crate::texevents`: its levels go up now, and the slot is made after their copy, at the next
+            // submission.
+            if crate::texevents::takes(&view) {
+                crate::texevents::placed(&view);
+                if handle != 0 {
+                    event_record(handle, view);
+                }
+                return;
+            }
+            crate::texevents::left(&view);
+            record(handle, view);
+            return;
+        }
         record(handle, View::Placed(false, resource, desc));
     }
 }

@@ -172,6 +172,14 @@ pub fn run(
     // the title's per-thread arrays, which must be done before any hook copies or compares the code that
     // addresses them, so the loader runs it right after the image is mapped.
     leonida_loader::before_hooks(crate::subrender::recording_threads);
+    // The texture block's two front ends, which the loader places with the streaming pager at the image's load, together or
+    // not at all (`LEONIDA_EVENT_MEMORY`).
+    #[cfg(windows)]
+    leonida_loader::event_textures::set_front(leonida_loader::event_textures::Front {
+        check: |base, hash| crate::event_pieces::check(base).and_then(|()| crate::event_mips::check(base, &hash.to_hex())),
+        place_pieces: |base| unsafe { crate::event_pieces::place(base) },
+        place_mips: |base| unsafe { crate::event_mips::place(base) },
+    });
     let image = leonida_loader::load(&prepared, &images)?;
     // Leonida: texture events, phase 0 (`LEONIDA_TEX_EVENTS=check`): the title's counts beside the layer's reads.
     if leonida_loader::mip_counts::on() {

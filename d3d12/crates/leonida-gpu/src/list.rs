@@ -3701,6 +3701,11 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
+    // At a piece's address (`crate::pieces`): not memory; refused (counted).
+    if crate::event_memory::on() && crate::pieces::holds(address, bytes as u64) {
+        crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);
+        return;
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
         list.defer_write(address as *mut u8, what, bytes);

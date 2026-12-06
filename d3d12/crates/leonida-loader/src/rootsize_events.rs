@@ -98,6 +98,14 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     if !crate::heap_events::asked() || !crate::hooks::is_build_1_0_2_1(hash) {
         return false;
     }
+    // The pieces' front end replaces both setters whole (`crate::event_textures`) and tells the sizes itself.
+    if crate::event_textures::placed() {
+        tracing::debug!("hook: the root view setters are the pieces' replacements, which tell their sizes (root view sizes)");
+        crate::event_hooks::record(crate::event_hooks::Group::RootSizes, 2, Vec::new());
+        IN.store(true, Ordering::Release);
+        told_hooked();
+        return true;
+    }
     for (placed, (name, s, hook, row)) in
         [("the graphics root view setter", &GRAPHICS, graphics as *const () as usize, 0), ("the compute root view setter", &COMPUTE, compute as *const () as usize, 1)]
     .into_iter()

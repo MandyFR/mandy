@@ -32,6 +32,19 @@ pub fn asked() -> bool {
     std::env::var_os(VIEW_SLOT_RETURN_ENV).is_some_and(|v| v != "0")
 }
 
+/// Whether the title's free is held back from its pool until no list in flight can name the slot
+/// (`LEONIDA_EVENT_MEMORY`, `leonida_gpu::slotfree`): the detour then does not run the title's function itself, the
+/// layer runs it later, at [`original`]. With the switch off the title's function runs at once, as before.
+pub fn held() -> bool {
+    crate::heap_events::asked()
+}
+
+/// `desc_view_pool_free` as it was, as an address (0 until the detour is placed): what the layer calls when the slot goes
+/// back to the pool ([`held`]).
+pub fn original() -> usize {
+    AS_WAS.load(Ordering::Acquire)
+}
+
 /// Gives the entry the detour tells a freed slot to: the address of the title's record, before the title's
 /// function runs. Called on any thread of the title.
 pub fn set_sink(sink: fn(u64)) {
@@ -47,6 +60,10 @@ extern "system" fn freed(slot: u64) -> u64 {
         // SAFETY: stored by `set_sink` from a `fn(u64)`.
         let sink: fn(u64) = unsafe { std::mem::transmute(sink) };
         sink(slot);
+        if held() {
+            // The layer pushes the slot onto the title's pool when it is time; nothing a caller reads is in `rax`.
+            return 0;
+        }
     }
     // SAFETY: the function as it was, stored before the detour was written.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(AS_WAS.load(Ordering::Acquire)) };
@@ -68,7 +85,7 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
 /// # Safety
 /// As [`place`].
 unsafe fn place_if(asked: bool, base: usize, hash: &blake3::Hash) -> bool {
-    if !asked {
+    if !asked && !held() {
         return false;
     }
     if !crate::hooks::is_build_1_0_2_1(hash) {

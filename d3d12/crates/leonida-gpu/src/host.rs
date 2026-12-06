@@ -255,6 +255,98 @@ fn retire_waits_line(frames: f64) {
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[allow(dead_code)] // the texture block's, not wired yet
+/// The number of the last submission finished (waited for, or landed).
+pub(crate) fn finished() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
+/// The number of the last submission started.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn started() -> u64 {
+    STARTED.load(Ordering::Acquire)
+}
+
+/// What runs first on each of the layer's frame threads ([`frame_thread`]), set once by whoever hosts the layer.
+#[allow(dead_code)] // the texture block's, not wired yet
+static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what [`frame_thread`] runs.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub fn on_frame_thread(start: fn()) {
+    let _ = ON_FRAME_THREAD.set(start);
+}
+
+/// Called first by each of the layer's frame threads: the texture thread among them. The layer's other threads
+/// (pipeline compiles, writers, watchers, the window) do not call it.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn frame_thread() {
+    if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// What a copy on the copy queue carries (for the counts only).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) enum CopyClass {
+    /// The fed graphics heap (`crate::heapfeed`).
+    Heap = 0,
+    /// A buffer object's bytes (`crate::event_bufobj`).
+    Object = 1,
+    /// Pieces' bytes (`crate::pieces`).
+    Pieces = 2,
+}
+
+/// A copy the copy queue makes: `len` bytes from `offset` of upload buffer `from` to offset `at` of buffer `to` in
+/// the card's memory.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) struct CopyUp {
+    pub(crate) class: CopyClass,
+    pub(crate) to: ID3D12Resource,
+    pub(crate) from: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+/// The per-list maps' and sets' hasher: their keys are pointers, addresses and small numbers the layer makes, each
+/// mixed once (`crate::descriptor::stage::KeyHasher`) in place of SipHash.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>;
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+
+/// Lets go of an object whose release has settled: here, at once. (The model hands it to a reaper thread within a
+/// byte budget; ours has none for single objects, `docs/event-memory-gaps.md`.) `bytes` is what it holds.
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn reap_now<T: Send + 'static>(_bytes: usize, object: T) {
+    drop(object);
+}
+
+/// `LEONIDA_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are logged as they are made.
+#[allow(dead_code)] // the texture block's, not wired yet
+fn notes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// `LEONIDA_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or more as it is made (what it is for, its
+/// size, its address on the card). (The model also notes the object's end, to name what a fault report's address
+/// lay in; ours has no such report.)
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64) {
+    if size < (1 << 20) || !notes_on() {
+        return;
+    }
+    // SAFETY: a plain query of a buffer.
+    let at = unsafe { buffer.GetGPUVirtualAddress() };
+    tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
 enum Retired {
@@ -2458,6 +2550,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<ListPrelude>>,
+    /// The list that runs behind the submission this list ends, made when
+    /// the first copy back is recorded in it ([`HostList::record_behind`]).
+    behind: OnceLock<Option<ListPrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -4967,6 +5062,11 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// The ranges of readback objects the list declared written
+    /// ([`HostList::note_readback`]), copied back behind its submission.
+    readbacks: Vec<crate::copyback::readbacks::Writes>,
+    /// Those copies, recorded behind the submission, landed once the list has run.
+    readback_backs: Vec<crate::copyback::readbacks::Back>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -7346,9 +7446,15 @@ fn late_line(frames: f64) {
     crate::heapfeed::line(frames);
     crate::copy_queue::line(frames);
     crate::event_bufobj::line(frames);
+    crate::wcheap::line(frames);
+    crate::copyback::readbacks::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::copyback::report(frames);
     if crate::event_memory::on() {
         crate::hostmem::second();
         crate::pager::line(frames);
+        crate::mips::line(frames);
+        crate::slotfree::line(frames);
         crate::event_bilan::line();
         crate::made::log(frames);
     }
@@ -7401,6 +7507,8 @@ mod trainer;
 mod ui_layer;
 mod place;
 mod send;
+// Leonida: what the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`).
+mod texsend;
 mod preludes;
 pub(crate) use send::{goes_as_words, words_under};
 // For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check` (`crate::copystat`).
@@ -7616,6 +7724,12 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     use crate::land::{count, spent, stat};
     let started = std::time::Instant::now();
+    // Readback objects the title reads on the CPU (`crate::copyback::readbacks`): the ranges copied behind the
+    // submission land at their addresses.
+    let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
+    if !readback_backs.is_empty() {
+        crate::copyback::readbacks::land(readback_backs);
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     {
@@ -7881,6 +7995,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                behind: OnceLock::new(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -10182,6 +10297,10 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        // The title's freed view slots whose lists have finished go back to its pool (`LEONIDA_EVENT_MEMORY`).
+        if crate::event_memory::on() {
+            crate::slotfree::send();
+        }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -10192,6 +10311,12 @@ impl Host {
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
+        // The texture block's sends, ahead of everything of the submission, before the lists' states are prepared (their
+        // textures are in the states the submissions before left them in): the pieces' bytes on the copy queue, the rest
+        // each a send of its own on the host queue, as the model's; nothing without `LEONIDA_EVENT_MEMORY`.
+        if crate::event_memory::on() {
+            self.event_sends(this_submission);
+        }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
@@ -10389,6 +10514,11 @@ impl Host {
             // a null entry in `ExecuteCommandLists`, so it is not expected to happen.
             lists.push(list.list.cast().ok());
         }
+        // The readback objects' ranges the lists wrote (`crate::copyback`), copied into their read-back buffers
+        // behind the lists.
+        if let Some(behind) = crate::copyback::behind(self, runs, this_submission) {
+            lists.push(Some(behind));
+        }
         let ticket = (!prelude_jobs.is_empty()).then(|| prelude_worker().start(std::mem::take(&mut prelude_jobs)));
         let overlapped_count = prelude_slots.len();
         batch.fill();
@@ -10465,9 +10595,7 @@ impl Host {
         crate::sparse::send(self);
         // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
         // `LEONIDA_EVENT_MEMORY`; nothing without).
-        let mut fed_listed = false;
         if let Some(fed) = crate::heapfeed::send(&self.device, this_submission) {
-            fed_listed = crate::copy_queue::is_after_list(&fed);
             lists.insert(0, Some(fed));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
@@ -10475,10 +10603,7 @@ impl Host {
         // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
         let copies = crate::copy_queue::signal();
         // And the buffer objects' copies (`crate::objfeed`), ahead of everything.
-        // (Both feeds on the copy queue take the same aliasing barrier list: one is enough.)
-        if let Some(sent) = crate::objfeed::send(&self.device, this_submission)
-            && !(fed_listed && crate::copy_queue::is_after_list(&sent))
-        {
+        for sent in crate::objfeed::send(&self.device, this_submission).into_iter().rev() {
             lists.insert(0, Some(sent));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
@@ -11846,6 +11971,13 @@ impl HostList {
                 }
             }
         }
+        // A texture of the layer's own (an object at a loaded handle) a list leaves out of its resting state is taken
+        // back to it at the head of the next submission (`texsend`).
+        for (_, last, copy) in states.values() {
+            if copy.rest().is_some_and(|rest| rest != *last) {
+                texsend::rest_texture(copy);
+            }
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
@@ -11856,6 +11988,56 @@ impl HostList {
             return None;
         }
         Some(PreludePlan { syncs, aliasing, discards, to_copy, barriers, uploads })
+    }
+
+    /// For `crate::copyback`: records the list that runs behind the submission this list ends (`record` fills it) and
+    /// returns it closed. As for the prelude, the list is not executing: a host list is submitted again only once
+    /// its last submission has run.
+    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
+        let (allocator, list) = self.behind.get_or_init(|| host().and_then(|h| h.make_prelude()).map(list_prelude)).as_ref()?;
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        let fresh = allocator_refresh(allocator, made, 1);
+        let allocator = &*allocator;
+        // SAFETY: the list is not executing (a host list is submitted again once its last submission has run); the
+        // caller records commands on live objects; a fresh allocator is new and empty.
+        let recorded = unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                list.Reset(allocator, None)?;
+                record(list);
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host list of copies back did not record ({e})"));
+        }
+        list.cast().ok()
+    }
+
+    /// For `crate::copyback`: the list declares `[address, address + len)` of the readback object whose copy is
+    /// `shadow` written (shader writes, a copy into it): copied back behind its submission.
+    pub(crate) fn note_readback(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let end = address.saturating_add(len);
+        if address == end {
+            return;
+        }
+        let mut d = self.deferred();
+        match d.readbacks.iter_mut().find(|writes| std::sync::Arc::ptr_eq(&writes.shadow, shadow)) {
+            Some(writes) => writes.insert(address, end),
+            None => d.readbacks.push(crate::copyback::readbacks::Writes { shadow: shadow.clone(), ranges: vec![(address, end)] }),
+        }
+    }
+
+    /// For `crate::copyback`: the readback objects' ranges the list declared written since its reset
+    /// ([`HostList::note_readback`]).
+    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
+        self.deferred().readbacks.clone()
+    }
+
+    /// For `crate::copyback`: copies of readback objects recorded behind this submission of the list, landed once
+    /// it has run (`read_backs`).
+    pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
+        self.deferred().readback_backs.extend(backs);
     }
 
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.
@@ -12055,6 +12237,12 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        // A piece's address is not memory: its system copy is read (`crate::pieces`, `LEONIDA_EVENT_MEMORY`).
+        let src = if crate::event_memory::on() {
+            crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8
+        } else {
+            src
+        };
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, None));
@@ -14987,6 +15175,20 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    // A title copy to or from a piece's address (`crate::pieces`) is made on the card; here it is refused
+    // (`LEONIDA_EVENT_MEMORY`).
+    if title_dst
+        && crate::event_memory::on()
+        && (crate::pieces::holds(dst as u64, len as u64) || crate::pieces::holds(src as u64, len as u64))
+    {
+        crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
+        return;
+    }
+    // Into a live piece's system copy: the piece does not see it (counted).
+    #[cfg(feature = "diagnostics")]
+    if title_dst && crate::event_memory::on() {
+        crate::pieces::ours(dst as usize, len, crate::pieces::Ours::TitleCopy);
+    }
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -15240,6 +15442,146 @@ fn zero(to: *mut u8, n: usize) {
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
+
+/// [`read_into`] with no count of reads inside buffers the GPU owns: for the one reader that is meant to read
+/// them, the upload of a taken buffer's bytes to its copy on the card (`crate::shadow`). Here nothing counts
+/// such reads, so it is [`read_into`].
+pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
+    read_into(src, dst)
+}
+
+/// The texture block's buffer factories (`crate::texevents`, `crate::pieces`), which name what the memory is for
+/// ([`crate::hostmem::Pool`]). Ours do not count a pool apart, so the pool is not used: the buffers are those of
+/// [`Host::upload_buffer`], [`Host::read_back_buffer`] and [`Host::uav_buffer`].
+impl Host {
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn upload_buffer_in(&self, _pool: crate::hostmem::Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer(size)
+    }
+
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn read_back_buffer_in(&self, _pool: crate::hostmem::Pool, size: u64) -> Option<ID3D12Resource> {
+        self.read_back_buffer(size)
+    }
+
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn uav_buffer_in(&self, _pool: crate::hostmem::Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer(size)
+    }
+
+    /// Whether the device casts a texture to formats outside its family (`D3D12_OPTIONS12.
+    /// RelaxedFormatCastingSupported`, what `crate::formatviews` needs); with the answer and whether the device
+    /// has that interface. Asked once.
+    pub(crate) fn format_casting(&self) -> (Option<&'static ID3D12Device10>, bool, bool) {
+        static CASTING: OnceLock<(Option<ID3D12Device10>, bool, bool)> = OnceLock::new();
+        let (device, relaxed, device10) = CASTING.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS12,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let relaxed = ok && options.RelaxedFormatCastingSupported.as_bool();
+            let device = self.device.cast::<ID3D12Device10>().ok();
+            let device10 = device.is_some();
+            (device.filter(|_| relaxed), relaxed, device10)
+        });
+        (device.as_ref(), *relaxed, *device10)
+    }
+
+    /// Copies subresources `parts` of `texture` (a resting texture, in a state a copy reads) into a read-back
+    /// buffer of `total` bytes by a list of the layer's own on the host queue, waits for it on this thread (one
+    /// such read at a time), and returns the buffer's bytes. The layer's fences and submission numbers are not
+    /// touched. For `crate::mips::level_image`.
+    pub(crate) fn read_now(
+        &self,
+        texture: &ID3D12Resource,
+        parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+        total: u64,
+    ) -> Option<Vec<u8>> {
+        struct Own {
+            list: Prelude,
+            fence: ID3D12Fence,
+            event: HANDLE,
+            sent: u64,
+        }
+        // SAFETY: D3D12 objects and an event handle, used under the lock.
+        unsafe impl Send for Own {}
+        static OWN: Mutex<Option<Own>> = Mutex::new(None);
+        let _zone = leonida_tracy::zone!("mips: a level read back");
+        let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+        if own.is_none() {
+            // SAFETY: plain object creation.
+            *own = unsafe {
+                let allocator: ID3D12CommandAllocator =
+                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+                list.Close().ok()?;
+                let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                let event = CreateEventW(None, false, false, None).ok()?;
+                Some(Own { list: (allocator, list), fence, event, sent: 0 })
+            };
+        }
+        let o = own.as_mut()?;
+        let buffer = self.read_back_buffer_in(crate::hostmem::Pool::ReadBack, total)?;
+        o.sent += 1;
+        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
+        // SAFETY: the list's last run was waited for under this lock; a live texture and buffer, footprints
+        // inside the buffer, subresources of the texture; the fence and the event are ours.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                for (sub, footprint) in parts {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&buffer),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+                list.Close()?;
+                self.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                self.queue.Signal(fence, sent)?;
+                self.card_sent();
+                fence.SetEventOnCompletion(sent, event)?;
+                WaitForSingleObject(event, INFINITE);
+                Ok(())
+            })()
+        };
+        if let Err(e) = ran {
+            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+            return None;
+        }
+        let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE { Begin: 0, End: total as usize };
+        let written = D3D12_RANGE::default();
+        // SAFETY: a read-back buffer of `total` bytes the card has written and finished with; mapped for
+        // reading, copied, unmapped with nothing written.
+        unsafe {
+            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
+            buffer.Unmap(0, Some(&raw const written));
+            Some(bytes)
+        }
+    }
+}
+
+/// Diagnostics (`crate::shows`): `object`, written into a descriptor for the first time, would tell that record
+/// its end. Ours has no private data on the host's objects (no `Gone`), so nothing is attached.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_shown(_object: &ID3D12Resource, _shape: String) {}
 
 /// The Lua mods' read of title memory (`leonida-lua`): false where a page of
 /// it is not readable, as [`read_into`].

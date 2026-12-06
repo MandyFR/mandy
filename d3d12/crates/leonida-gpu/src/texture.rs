@@ -2790,6 +2790,38 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     Some((s.read as u64, !ask || committed(s.memory, s.read)))
 }
 
+/// One subresource to detile into upload memory: the title's level and
+/// array slice, and where its rows go (the footprint's offset is from
+/// `data`) with their count.
+#[allow(dead_code)] // until the title's texture events (`texevents`) take them
+pub(crate) struct Part {
+    pub(crate) mip: u32,
+    pub(crate) slice: u32,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) rows: u32,
+}
+
+/// Detiles the subresources `parts` of a texture laid out as `layout` from
+/// `tiled` (its memory from the start, at least as far as the levels named
+/// reach) into upload memory at `data`. False if one could not be detiled
+/// (said once).
+#[allow(dead_code)] // until the title's texture events (`texevents`) take it
+pub(crate) fn detile_into(layout: &leonida_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+    let _zone = leonida_tracy::zone!("texture: detile");
+    for p in parts {
+        let f = p.footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * p.rows as usize * f.Depth as usize;
+        // SAFETY: the caller's upload memory holds every part's footprint.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+            once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {

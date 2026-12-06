@@ -124,6 +124,46 @@ pub mod pager;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod event_bilan;
+// Leonida: the texture block of the title's own announcements (`LEONIDA_EVENT_MEMORY`).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod mips;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod texevents;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod cardmem;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod texheap;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod pieces;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod slotfree;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod shows;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod titleviews;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod formatviews;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod wcdemand;
+#[cfg(all(windows, feature = "diagnostics"))]
+#[allow(dead_code)]
+mod texlevels;
+#[cfg(all(windows, feature = "diagnostics"))]
+#[allow(dead_code)]
+mod nullviews;
+#[cfg(all(windows, feature = "diagnostics"))]
+#[allow(dead_code)]
+mod writers;
 pub(crate) mod regions;
 pub(crate) mod event_bufobj;
 pub mod wcheap;
@@ -134,6 +174,7 @@ mod objfeed;
 mod staging;
 #[cfg(windows)]
 mod copy_queue;
+mod copyback;
 #[cfg(windows)]
 mod heapfeed;
 mod askwhy;

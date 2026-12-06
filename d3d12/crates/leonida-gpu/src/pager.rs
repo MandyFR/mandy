@@ -198,7 +198,7 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            "streamed memory: the budget asked for (LEONIDA_EVENT_STREAM_BUDGET_MB) is not below the title's, which stays"
         );
         return;
     }
@@ -218,7 +218,7 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB (LEONIDA_EVENT_STREAM_BUDGET_MB), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         mb(0),

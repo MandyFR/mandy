@@ -411,54 +411,6 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     count(NOT_REACHED, 1);
 }
 
-struct Kept(Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>);
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Sync for Kept {}
-// SAFETY: as above.
-unsafe impl Send for Kept {}
-static AFTER: OnceLock<Kept> = OnceLock::new();
-
-/// A list of the one barrier the lists' queue takes after the copies, made once and sent with each submission
-/// that carries copies: the buffers the title placed over the heap's memory are used where the copies went in
-/// through the heap's one buffer (an aliasing barrier of every resource to every other).
-pub(crate) fn after_list(device: &ID3D12Device) -> Option<ID3D12CommandList> {
-    let kept = AFTER.get_or_init(|| {
-        // SAFETY: plain creation of a list that is recorded once and closed.
-        let made = unsafe {
-            (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                crate::host::name(&list, || "the fed graphics heap's aliasing barrier".to_string());
-                let barrier = D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            pResourceAfter: std::mem::ManuallyDrop::new(None),
-                        }),
-                    },
-                };
-                list.ResourceBarrier(&[barrier]);
-                list.Close()?;
-                Ok((allocator, list))
-            })()
-        };
-        Kept(made.ok())
-    });
-    kept.0.as_ref().and_then(|(_, list)| list.cast().ok())
-}
-
-/// Whether `list` is the one [`after_list`] gives.
-pub(crate) fn is_after_list(list: &ID3D12CommandList) -> bool {
-    after_list_raw() == Some(list.as_raw() as usize)
-}
-
-fn after_list_raw() -> Option<usize> {
-    AFTER.get().and_then(|k| k.0.as_ref()).map(|(_, l)| l.as_raw() as usize)
-}
-
 /// The frame line of the copy queue: at most one a second, at the info level, when the heap's copies went to it
 /// ([`wanted`]): per frame, the copies queued by the title's announcements, those sent (after the covered ones
 /// are left out and neighbours joined) and their megabytes, the lists and `ExecuteCommandLists` calls, the
@@ -544,7 +496,6 @@ pub(crate) fn tiles_sent(device: &ID3D12Device, host_queue: &ID3D12CommandQueue)
 /// The copy queue runs nothing sent to it from here on before the host's queue has mapped every chunk of the pieces'
 /// buffers whose mapping was sent so far: a wait on the copy queue for the mappings' fence, unless it waits for that
 /// much already or the fence has reached it. Under the submission lock, as the sends are.
-#[allow(dead_code)] // called by the pieces' copies, a later step
 pub(crate) fn behind_tiles(device: &ID3D12Device) {
     let (Some(t), Some(Some(q))) = (tiles(device), QUEUE.get()) else { return };
     let value = t.sent.load(Ordering::Relaxed);
@@ -560,6 +511,7 @@ pub(crate) fn behind_tiles(device: &ID3D12Device) {
     if let Err(e) = unsafe { q.queue.Wait(&t.fence, value) } {
         crate::host::fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
     }
+    crate::pieces::copies_waited();
 }
 
 

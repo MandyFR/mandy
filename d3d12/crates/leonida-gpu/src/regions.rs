@@ -9,8 +9,126 @@
 //! What this table does not keep (the per-reservation counts, the alias pool's ownership, the buffers the GPU
 //! owns, the committed heaps) is listed in `docs/event-memory-gaps.md`.
 
+use std::collections::BTreeMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+/// Who made a range of [`OWNED`] the GPU's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Owner {
+    /// A buffer of the write-combined heap taken from its creation to its release (`crate::wcheap`).
+    Taken,
+}
+
+/// The ranges the GPU owns, by start: (end, who made it the GPU's). They do not overlap, so the range an address lies
+/// in is the last one starting at or below it: a lookup by address, however many buffers are taken. Taken buffers come
+/// and go with the title's creation and release ([`take`], [`untake`]).
+static OWNED: RwLock<BTreeMap<usize, (usize, Owner)>> = RwLock::new(BTreeMap::new());
+/// Whether [`OWNED`] holds any range (asked first by [`owned`] and [`touches_owned`], which draws and copies call).
+static ANY_OWNED: AtomicBool = AtomicBool::new(false);
+/// Whether [`OWNED`] holds a taken buffer (asked first by [`touches_taken`], which every read of title memory calls):
+/// never set without the heap's hooks.
+static ANY_TAKEN: AtomicBool = AtomicBool::new(false);
+/// Taken buffers now, and their bytes.
+static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The frame each taken buffer was taken in, by start. Locked after [`OWNED`], never before it.
+static TAKEN_FRAME: std::sync::Mutex<BTreeMap<usize, u64>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn owned_map() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, (usize, Owner)>> {
+    OWNED.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The ranges of `map` sharing a byte with `[at, end)`, highest first.
+fn meeting(
+    map: &BTreeMap<usize, (usize, Owner)>,
+    at: usize,
+    end: usize,
+) -> impl Iterator<Item = (usize, usize, Owner)> + '_ {
+    map.range(..end).rev().take_while(move |(_, v)| v.0 > at).map(|(&s, &(e, o))| (s, e, o))
+}
+
+/// Whether all of `[at, at + len)` is memory the GPU owns; a `len` of 0 asks about the byte at `at`.
+pub(crate) fn owned(at: usize, len: usize) -> bool {
+    if !ANY_OWNED.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
+}
+
+/// Whether any of `[at, at + len)` is memory the GPU owns.
+#[allow(dead_code)] // asked by the readers of title memory the readback objects need (`crate::copyback`), a later step
+pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
+    if !ANY_OWNED.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    meeting(&owned_map(), at, end).next().is_some()
+}
+
+/// Whether any of `[at, at + len)` lies in a taken buffer (`crate::wcheap`): a read of title memory there reads bytes
+/// the GPU no longer keeps in it. One relaxed load while no buffer is taken.
+#[inline]
+pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
+    if !ANY_TAKEN.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    meeting(&owned_map(), at, end).any(|r| r.2 == Owner::Taken)
+}
+
+/// Whether all of `[at, at + len)` lies in one taken buffer.
+pub(crate) fn in_taken(at: usize, len: usize) -> bool {
+    if !ANY_TAKEN.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
+}
+
+/// The starts of the taken buffers sharing a byte with `[at, at + len)`.
+pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
+    if !ANY_TAKEN.load(Relaxed) {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len.max(1));
+    meeting(&owned_map(), at, end).filter(|r| r.2 == Owner::Taken).map(|r| r.0).collect()
+}
+
+/// The buffer at `[start, start + len)` of the write-combined heap is the GPU's from now on (`crate::wcheap`). False,
+/// and nothing changes, if any of it is the GPU's already.
+pub(crate) fn take(start: usize, len: usize) -> bool {
+    let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
+    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    if meeting(&owned, start, end).next().is_some() {
+        return false;
+    }
+    owned.insert(start, (end, Owner::Taken));
+    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
+    ANY_OWNED.store(true, Relaxed);
+    ANY_TAKEN.store(true, Relaxed);
+    TAKEN_NOW[0].fetch_add(1, Relaxed);
+    TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+    true
+}
+
+/// The taken buffer at `start` is no longer the GPU's (its release, or a creation that failed). False if none was
+/// taken there.
+pub(crate) fn untake(start: usize) -> bool {
+    let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
+    let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
+    owned.remove(&start);
+    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
+    TAKEN_NOW[0].fetch_sub(1, Relaxed);
+    TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
+    ANY_OWNED.store(!owned.is_empty(), Relaxed);
+    true
+}
+
+/// Taken buffers now and their bytes.
+pub(crate) fn taken_now() -> [u64; 2] {
+    std::array::from_fn(|i| TAKEN_NOW[i].load(Relaxed))
+}
 
 /// The write-combined heap: allocation type, XMem flags and protection of its reservation: CPU write-combined, GPU
 /// read-write memory that the title's buffers with cpu_kind 0/1 are allocated from (`crate::wcheap`).
@@ -29,6 +147,11 @@ pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
     }
     let end = at.saturating_add(len.max(1));
     WC_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(base, n)| base <= at && end <= base + n)
+}
+
+/// Whether these arguments of `XMemVirtualAlloc` are the write-combined heap's ([`WC_HEAP`]).
+pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
+    (kind, flags, protect) == WC_HEAP
 }
 
 /// A reservation of `[base, base + len)` with these arguments: noted if it is the write-combined heap's.
@@ -91,9 +214,31 @@ pub(crate) fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: 
     coherent(base, len, protect);
 }
 
+/// A write-combined heap reservation of `[base, base + len)`, for the tests of the modules that ask for it.
+#[cfg(test)]
+pub(crate) fn test_wc_heap(base: usize, len: usize) {
+    wc_heap(base, len, WC_HEAP.0, WC_HEAP.1, WC_HEAP.2);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_buffer_is_the_gpus_until_it_is_untaken() {
+        // Addresses no other test uses.
+        let at = 0x7200_0000_0000usize;
+        assert!(take(at, 0x1000));
+        assert!(!take(at + 0x800, 0x1000), "overlapping a taken buffer");
+        assert!(take(at + 0x1000, 0x1000));
+        assert!(owned(at, 0x1000) && in_taken(at + 8, 0x10));
+        assert!(!in_taken(at, 0x1001), "spans two");
+        assert!(touches_taken(at + 0xfff, 2) && touches_owned(at + 0xfff, 2));
+        assert_eq!(taken_meeting(at + 0xfff, 2), vec![at + 0x1000, at]);
+        assert!(untake(at) && !untake(at));
+        assert!(!owned(at, 1) && owned(at + 0x1000, 1));
+        assert!(untake(at + 0x1000));
+    }
 
     #[test]
     fn the_two_classes_are_told_by_their_labels() {

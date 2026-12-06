@@ -550,6 +550,12 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
+    // Textures of the title's events (`crate::texevents`) there: what the card wrote through a view of the memory is in
+    // title memory only now, so they are counted and uploaded again (the model tells this at its one point of our writes,
+    // `watch::our_write`; ours has this one for all of them).
+    if crate::event_memory::on() {
+        crate::texevents::ours(at, len);
+    }
     let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
@@ -1615,16 +1621,64 @@ fn card(host: &crate::host::Host) -> Result<&'static Card, &'static str> {
     Ok(card)
 }
 
-/// Title memory `[start, start + len)` placed in the card buffer, if it lies in the fed part and the feed takes it
-/// ([`feeding`]); `None` leaves the caller to do what it did before (`crate::port::place_for`).
-pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inplace::Placed> {
+/// Where title memory `[start, start + len)` lies in the card buffer: its offset from the buffer's first byte, if the
+/// whole of it lies in the fed part `[part_start, part_end)` (rounded out to 64 KiB, as the heap is placed).
+fn offset_in(start: u64, len: u64, part_start: u64, part_end: u64) -> Option<u64> {
     const K64: u64 = 64 << 10;
+    let (at, end) = (start & !(K64 - 1), (start + len.max(1)).next_multiple_of(K64));
+    (at >= part_start && end <= part_end).then(|| start - part_start)
+}
+
+/// Title memory `[start, start + len)` placed in the card buffer, if it lies in the fed part and the feed takes it
+/// ([`feeding`]); `None` leaves the caller to do what it did before (`crate::port::place_for`). Every title buffer
+/// and window in the heap is the one card buffer, as the buffer objects' are (`crate::objfeed::place_for`), at its
+/// offset: no buffer of its own placed over the same memory, so no aliasing between the buffers of one heap and no
+/// barrier for it after the copies.
+pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inplace::Placed> {
     if !crate::event_memory::on() || !taking() {
         return None;
     }
-    let (at, end) = (start & !(K64 - 1), (start + len.max(1)).next_multiple_of(K64));
     let (part_start, part_end) = (PART[0].load(Ordering::Acquire), PART[1].load(Ordering::Acquire));
-    if at < part_start || end > part_end {
+    let Some(bias) = offset_in(start, len, part_start, part_end) else {
+        if start < part_end && start + len > part_start {
+            beside(start, len);
+        }
+        return None;
+    };
+    if !feeding(start, len) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    match card(host) {
+        Ok(c) => {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { c.buffer.GetGPUVirtualAddress() } + bias;
+            crate::inplace::counted(window, len);
+            Some(crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias })
+        }
+        Err(why) => {
+            refused(start, len, why);
+            None
+        }
+    }
+}
+
+/// The heap's one copy ([`fed_for`]).
+static FED_COPY: Mutex<Option<std::sync::Arc<crate::shadow::Shadow>>> = Mutex::new(None);
+
+/// The copy of the fed part of the heap for the title buffer `[start, start + len)` in it: one [`crate::shadow::Shadow`]
+/// over all of the card buffer, made at the first ask and the answer of every title buffer in the part, as the model's
+/// one copy of the heap. `None` where the heap is not fed or the buffer does not lie in the fed part: the caller does
+/// what it did before ([`place_for`]).
+///
+/// Made under a lock of its own, once: two threads would each make the shadow. The lock is taken inside the table of
+/// title buffers' and before the feed's, nothing takes them the other way round.
+pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    if !crate::event_memory::on() || !taking() {
+        return None;
+    }
+    let (part_start, part_end) = (PART[0].load(Ordering::Acquire), PART[1].load(Ordering::Acquire));
+    if offset_in(start, len, part_start, part_end).is_none() {
         if start < part_end && start + len > part_start {
             beside(start, len);
         }
@@ -1633,20 +1687,25 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     if !feeding(start, len) {
         return None;
     }
+    let mut slot = FED_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(fed) = &*slot {
+        return Some(fed.clone());
+    }
     let host = crate::host::host()?;
-    let made = card(host).map_err(str::to_string).and_then(|c| {
-        let buffer = host.uav_buffer_from(&c.heap, at - part_start, end - at).ok_or_else(|| "no buffer placed in the card heap".to_string())?;
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-        Ok(crate::inplace::Placed { buffer, heap: c.heap.clone(), gpu, bias: start - at })
-    });
-    match made {
-        Ok(placed) => {
-            crate::inplace::counted(window, len);
-            Some(placed)
+    match card(host) {
+        Ok(c) => {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { c.buffer.GetGPUVirtualAddress() };
+            let whole = (c.end - c.start) as u64;
+            crate::inplace::counted(false, whole);
+            let placed = crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias: 0 };
+            let fed = std::sync::Arc::new(crate::shadow::Shadow::fed_heap(placed, c.start as u64, whole));
+            *slot = Some(fed.clone());
+            Some(fed)
         }
         Err(why) => {
-            refused(start, len, &why);
+            drop(slot);
+            refused(start, len, why);
             None
         }
     }
@@ -1666,10 +1725,9 @@ static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
 
 /// Ahead of host submission `number`'s lists: every copy queued so far, in the order queued, goes to the copy
 /// queue (`crate::copy_queue`, the staging pieces taken by `number`); the submission's queue goes behind them
-/// where its lists are sent (`crate::copy_queue::behind`). What comes back is the one aliasing barrier the lists'
-/// queue takes first among the submission's lists after copies went. With `LEONIDA_EVENT_COPY_QUEUE=0`, or where
-/// there is no copy queue, the copies are recorded in one list that goes first among the submission's lists
-/// instead. `None` when nothing is queued (always, with the switch off).
+/// where its lists are sent (`crate::copy_queue::behind`); nothing comes back for the lists' queue to take first.
+/// With `LEONIDA_EVENT_COPY_QUEUE=0`, or where there is no copy queue, the copies are recorded in one list that
+/// goes first among the submission's lists instead. `None` when nothing is queued (always, with the switch off).
 pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandList> {
     if !queued() {
         return None;
@@ -1695,7 +1753,10 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Option<ID3D12CommandLi
             .iter()
             .map(|q| crate::copy_queue::Copy { to: &buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
             .collect();
-        Ok(crate::copy_queue::send(device, number, &copies).then(|| crate::copy_queue::after_list(device)).flatten())
+        // The copies go in through the heap's one buffer, the only one the title's buffers there are: no aliasing
+        // barrier list for the lists' queue to take first.
+        crate::copy_queue::send(device, number, &copies);
+        Ok(None)
     } else {
         record(device, &buffer, &queued, number).map(Some)
     };
@@ -1744,19 +1805,8 @@ fn record(device: &ID3D12Device, card: &ID3D12Resource, queued: &[Queued], numbe
         // SAFETY: both buffers live; the card buffer is promoted to COPY_DEST by its first copy (a buffer).
         unsafe { list.CopyBufferRegion(card, q.at, &q.buffer, q.offset, q.len) };
     }
-    let barriers = [
-        crate::host::transition(card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
-        D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                    pResourceBefore: std::mem::ManuallyDrop::new(None),
-                    pResourceAfter: std::mem::ManuallyDrop::new(None),
-                }),
-            },
-        },
-    ];
+    // The card buffer is the one buffer of the heap's title buffers (`place_for`): its state is all that is left to restore.
+    let barriers = [crate::host::transition(card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)];
     // SAFETY: the barriers borrow the card buffer, which outlives the call.
     unsafe {
         list.ResourceBarrier(&barriers);
@@ -1764,6 +1814,22 @@ fn record(device: &ID3D12Device, card: &ID3D12Resource, queued: &[Queued], numbe
     }
     recorders[at].sent_in = number;
     list.cast()
+}
+
+#[cfg(test)]
+mod placing_tests {
+    use super::offset_in;
+
+    #[test]
+    fn a_title_buffer_in_the_fed_part_is_at_its_offset_in_the_one_card_buffer() {
+        let (a, b) = (0x1_0000, 0x9_0000);
+        assert_eq!(offset_in(0x1_0000, 0x100, a, b), Some(0));
+        assert_eq!(offset_in(0x2_0123, 0x100, a, b), Some(0x1_0123));
+        // Its 64 KiB line must lie in the part: the last line is, the one past it is not.
+        assert_eq!(offset_in(0x8_ff00, 0x100, a, b), Some(0x7_ff00));
+        assert_eq!(offset_in(0x8_ff00, 0x200, a, b), None);
+        assert_eq!(offset_in(0xf000, 0x100, a, b), None);
+    }
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
