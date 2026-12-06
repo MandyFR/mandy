@@ -86,6 +86,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        // Leonida: what must change the title's code before any hook of ours copies or compares it
+        // (`before_hooks`: the recording threads' arrays, which move the operands that address them).
+        if let Some(early) = BEFORE_HOOKS.get() {
+            early(loaded.base(), &prepared.original_hash.to_hex());
+        }
     }
     // LOCAL (leonida-perf, via our wt5): title patches, each checked against the 1.0.2.1 hash and its bytes. The
     // watchdog's is on unless LEONIDA_NO_WATCHDOG=0 (see `hooks::watchdog_disarmed`).
@@ -195,6 +200,16 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     );
     crate::threads::mapped(&loaded);
     Ok(loaded)
+}
+
+/// Run by [`load`] for the title's executable right after its TLS is redirected and before the loader's own
+/// hooks, with the image's base and its original BLAKE3 hash in hex.
+static BEFORE_HOOKS: std::sync::OnceLock<fn(usize, &str)> = std::sync::OnceLock::new();
+
+/// Asks [`load`] to run `early` on the title's executable before any hook is placed in it (once; a later call
+/// is ignored). For changes that rewrite operands other hooks compare or copy.
+pub fn before_hooks(early: fn(usize, &str)) {
+    let _ = BEFORE_HOOKS.set(early);
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,
