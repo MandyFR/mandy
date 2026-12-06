@@ -1222,14 +1222,20 @@ impl Lane {
 
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// destination, memory sources need no copy of their input (as on the
+/// console). zlib before BCPack also holds the inflated stream
+/// (`intermediate_size`) beside the input while BCPack decodes it, whatever
+/// the source.
 fn staging_bytes(request: &Request) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let input = if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
-    }
+    };
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    let inflated = if two_stages { u64::from(request.intermediate_size) } else { 0 };
+    input + inflated
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1273,7 +1279,8 @@ struct Request {
     source: *const c_void,
     offset: u64,
     source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
+    /// Compressed size between two decompression stages: the inflated
+    /// stream zlib hands BCPack.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
     tag: u64,
@@ -2377,6 +2384,39 @@ mod alias_refresh_tests {
         assert!(!alias_refresh_from(Some(" 0 ")));
         assert!(alias_refresh_from(Some("1")));
         assert!(alias_refresh_from(Some(" 1")));
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn zlib_before_bcpack_charges_the_inflated_stream_too() {
+        let base = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: 64 << 20,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 8 << 20,
+            intermediate_size: 24 << 20,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let size = |options| staging_bytes(&Request { options, ..base });
+        // A raw file read goes straight to its destination.
+        assert_eq!(size(0), 0);
+        assert_eq!(size(MEMORY_SOURCE), 0);
+        // One stage: only the compressed input is buffered.
+        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(2), 8 << 20);
+        // zlib then BCPack: input and inflated stream are both held.
+        assert_eq!(size(ZLIB | 2), 32 << 20);
+        assert_eq!(size(ZLIB | 2), STAGING);
+        // A memory source still inflates into a buffer of ours.
+        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
     }
 }
 
