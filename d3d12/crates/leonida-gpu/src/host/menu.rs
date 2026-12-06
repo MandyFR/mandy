@@ -286,11 +286,9 @@ fn fps_line() -> Option<String> {
     if !super::hud::classic() || !fps_line_on().load(Ordering::Relaxed) {
         return None;
     }
-    // The stats panel has that corner (diagnostics builds, F3), and so has the trainer menu.
+    // The stats panel has that corner (diagnostics builds, F3); the trainer menu stands against the right side
+    // (`super::trainer`), so the line stays with it open.
     if super::hud::panel_shown() {
-        return None;
-    }
-    if leonida_menu::work() & leonida_menu::DRAW != 0 {
         return None;
     }
     let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;

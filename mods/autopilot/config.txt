@@ -1,0 +1,16 @@
+# Autopilot: settings read when the mod loads. Everything is off as shipped.
+# With the first three on, a run needs no person at the keys.
+
+skip_menus = false       # press Enter every 10 s until the player is in the world
+spawn_vehicle = false    # at the start: spawn the vehicle below on the nearest road, the player at its wheel, engine on
+start_on = false         # turn the autopilot on by itself once the player is in the world
+
+vehicle = sultan         # sultan | buffalo | dominator | sanchez (only these: a model the title does not have ends it)
+destination = roam       # roam | waypoint | saved | the name of a place of places.txt
+style = normal           # cautious | normal | aggressive
+
+# The benchmark: the player is moved to the start of circuit.txt in a spawned vehicle and the autopilot
+# drives laps of it, the same run every time. The frame rate of each lap goes to benchmark-report.txt.
+autopilot_benchmark = false   # start the benchmark by itself once the player is in the world
+benchmark_laps = 2            # how many laps
+benchmark_exit = false        # end the title once the report is written

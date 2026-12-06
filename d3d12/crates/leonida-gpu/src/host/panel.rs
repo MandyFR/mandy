@@ -50,12 +50,12 @@ fn scale(height: u32) -> u32 {
     (height / 540).max(1)
 }
 
-/// Leonida: how many lines of a picture `height` lines high the box takes
-/// while it is shown (0 while hidden), for what stands below it (the
-/// trainer menu, `super::trainer`).
-pub(super) fn lines_taken(height: u32) -> u32 {
+/// Leonida: the right edge and the bottom of the box in a picture `height`
+/// lines high while it is shown ((0, 0) while hidden), for what stands
+/// beside or below it (the trainer menu, `super::trainer`).
+pub(super) fn taken(height: u32) -> (u32, u32) {
     if hud::classic() {
-        if hud::panel_shown() { size(scale(height)).1 } else { 0 }
+        if hud::panel_shown() { size(scale(height)) } else { (0, 0) }
     } else {
         hud::taken()
     }
@@ -630,7 +630,7 @@ impl Panel {
             let began = Instant::now();
             if let Some((version, layers)) = self.painter.latest() {
                 let m = (look::panel::MARGIN * look::scale(height)).round() as i32;
-                hud::set_taken(m as u32 + layers.height);
+                hud::set_taken(m as u32 + layers.width, m as u32 + layers.height);
                 self.overlay.draw_picture(host, list, back, (width, height), format, version, layers, (m, m));
             }
             self.cost += began.elapsed();

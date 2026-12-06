@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use leonida_menu::model::Value as MenuValue;
-use leonida_menu::mods::{MAX_ITEMS, MAX_PAGES, ModKind};
+use leonida_menu::mods::{MAX_ITEMS, MAX_OPTIONS, MAX_PAGES, ModKind};
 use leonida_menu::overlay::{Cmd, DEFAULT_SIZE, MAX_COMMANDS};
 use mlua::prelude::LuaChunkMode as ChunkMode;
 use mlua::{Function, IntoLua, Lua, LuaString, MultiValue, Result, Table, Value, Variadic};
@@ -468,6 +468,156 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
         lua.create_function(move |_, ()| Ok(start.elapsed().as_secs_f64()))?,
     )?;
 
+    // The title itself, through the game actions (`LEONIDA_GAME_ACTIONS=1`).
+    // game(command) -> true, or nil and why: a game-actions command ("time 12 0", "pause 1", "god 1").
+    t.set(
+        "game",
+        lua.create_function(move |lua, text: String| {
+            let Some(hook) = leonida_menu::knobs::script() else {
+                return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
+            };
+            match (hook.command)(&text) {
+                Ok(()) => one(lua, true),
+                Err(why) => refused(lua, Value::Nil, why),
+            }
+        })?,
+    )?;
+    // natives({ {hash, slot, ...}, ... }) -> the batch's ticket (an integer), or nil and why: the title's
+    // natives, called in this order on its next update. Slots are integers (a float is its bits: f32_bits; a
+    // vector two slots: vector_slots). This mod's batches are its own: no other mod takes their results.
+    let owner = leonida_menu::knobs::script_owner();
+    t.set(
+        "natives",
+        lua.create_function(move |lua, list: Table| {
+            use leonida_menu::knobs::{MAX_NATIVE_SLOTS, MAX_NATIVES};
+            let Some(hook) = leonida_menu::knobs::script() else {
+                return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
+            };
+            let too_many = || format!("natives: at most {MAX_NATIVES} a batch, of {MAX_NATIVE_SLOTS} argument slots each");
+            let mut calls = Vec::new();
+            for call in list.sequence_values::<Table>() {
+                if calls.len() == MAX_NATIVES {
+                    return refused(lua, Value::Nil, too_many());
+                }
+                let mut slots = Vec::new();
+                for slot in call?.sequence_values::<i64>() {
+                    // The hash and its arguments.
+                    if slots.len() == MAX_NATIVE_SLOTS + 1 {
+                        return refused(lua, Value::Nil, too_many());
+                    }
+                    slots.push(slot? as u64);
+                }
+                if slots.is_empty() {
+                    return refused(lua, Value::Nil, "natives: each call is { hash, slots... }");
+                }
+                let hash = slots.remove(0);
+                calls.push((hash, slots));
+            }
+            match (hook.natives)(owner, calls) {
+                Ok(ticket) => one(lua, ticket as i64),
+                Err(why) => refused(lua, Value::Nil, why),
+            }
+        })?,
+    )?;
+    // native_results() -> this mod's batches done since its last call, oldest first: for each native its first
+    // four result slots as integers, or false when the title does not have it; `id` is the batch's ticket and
+    // `scratch` what the batch left in the scratch.
+    t.set(
+        "native_results",
+        lua.create_function(move |lua, ()| {
+            let batches = lua.create_table()?;
+            let Some(hook) = leonida_menu::knobs::script() else { return Ok(batches) };
+            for (ticket, batch, scratch) in (hook.results)(owner) {
+                let out = lua.create_table()?;
+                out.set("id", ticket as i64)?;
+                out.set("scratch", lua.create_sequence_from(scratch.into_iter().map(|s| s as i64))?)?;
+                for result in batch {
+                    match result {
+                        Some(slots) => out.push(lua.create_sequence_from(slots.map(|s| s as i64))?)?,
+                        None => out.push(false)?,
+                    }
+                }
+                batches.push(out)?;
+            }
+            Ok(batches)
+        })?,
+    )?;
+    // native_scratch([i]) -> the address of slot i (0 to 31) of the scratch, to give a native that writes what
+    // it finds through a pointer; nil and why without the game actions. The scratch is zeroed before each
+    // batch, and what the batch left there is `batch.scratch` (32 integers) in native_results().
+    t.set(
+        "native_scratch",
+        lua.create_function(move |lua, slot: Option<i64>| {
+            let slot = slot.unwrap_or(0);
+            if !(0..32).contains(&slot) {
+                return refused(lua, Value::Nil, "native_scratch(i): i is 0 to 31");
+            }
+            match leonida_menu::knobs::script().and_then(|hook| (hook.scratch)()) {
+                Some(at) => one(lua, (at + 8 * slot as u64) as i64),
+                None => refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT),
+            }
+        })?,
+    )?;
+    // spawned_vehicle() -> the two slots of the vehicle `game("spawn ...")` made last, as the natives take a
+    // vehicle; nil until the title has made it (and from the moment the next spawn is asked).
+    t.set(
+        "spawned_vehicle",
+        lua.create_function(move |lua, ()| match leonida_menu::knobs::script() {
+            None => refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT),
+            Some(hook) => Ok(match (hook.spawned)() {
+                Some([first, second]) => {
+                    MultiValue::from_iter([Value::Integer(first as i64), Value::Integer(second as i64)])
+                }
+                None => MultiValue::from_iter([Value::Nil]),
+            }),
+        })?,
+    )?;
+    // f32_bits(x) -> the slot for a float; bits_f32(slot [, high]) -> the float in a slot's low (or high) half;
+    // vector_slots(x, y, z) -> the two slots of a vector.
+    t.set("f32_bits", lua.create_function(move |_, x: f64| Ok(i64::from((x as f32).to_bits())))?)?;
+    t.set(
+        "bits_f32",
+        lua.create_function(move |_, (slot, high): (i64, Option<bool>)| {
+            let bits = if high.unwrap_or(false) { (slot as u64 >> 32) as u32 } else { slot as u32 };
+            Ok(f64::from(f32::from_bits(bits)))
+        })?,
+    )?;
+    t.set(
+        "vector_slots",
+        lua.create_function(move |_, (x, y, z): (f64, f64, f64)| {
+            let [x, y, z] = [x, y, z].map(|v| u64::from((v as f32).to_bits()));
+            Ok(((x | y << 32) as i64, z as i64))
+        })?,
+    )?;
+    // look(x, y): the right stick pushed this far (-1..1 each) until told otherwise; look(0, 0) lets it go.
+    // It is let go too when the mod stops (an error, disabled, the mods reloaded).
+    let s = shared.clone();
+    t.set(
+        "look",
+        lua.create_function(move |lua, (x, y): (f64, f64)| {
+            let Some(hook) = leonida_menu::knobs::script() else {
+                return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
+            };
+            let axis = |v: f64| if v.is_finite() { v.clamp(-1.0, 1.0) as f32 } else { 0.0 };
+            let (x, y) = (axis(x), axis(y));
+            (hook.look)(x, y);
+            s.borrow_mut().looking = (x != 0.0 || y != 0.0).then_some(idx);
+            one(lua, true)
+        })?,
+    )?;
+    // exit([seconds]): ends the run, two seconds on by default.
+    t.set(
+        "exit",
+        lua.create_function(move |lua, seconds: Option<f64>| {
+            let Some(hook) = leonida_menu::knobs::script() else {
+                return refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT);
+            };
+            let seconds = seconds.unwrap_or(2.0);
+            (hook.exit)(if seconds.is_finite() { seconds.clamp(0.0, 60.0) as f32 } else { 2.0 });
+            one(lua, true)
+        })?,
+    )?;
+
     // Files, in the mod's own folder.
     let root = folder.to_path_buf();
     t.set(
@@ -741,6 +891,35 @@ fn menu(lua: &Lua, shared: &Rc_<Shared>, idx: usize) -> Result<Table> {
                     },
                 )?,
             )?;
+            // page:choice(label, options, index, callback [, help]): one of a list of names, stepped
+            // through; the index is Lua's (the first name is 1), for the callback and get/set too.
+            let (a, make) = (add.clone(), item_handle(lua, &s, uid));
+            page.set(
+                "choice",
+                lua.create_function(
+                    move |lua,
+                          (_this, label, options, index, callback, help): (
+                        Value,
+                        String,
+                        Vec<String>,
+                        Option<f64>,
+                        Option<Function>,
+                        Option<String>,
+                    )| {
+                        if options.is_empty() {
+                            return Err(mlua::Error::runtime("page:choice: no options"));
+                        }
+                        if options.len() > MAX_OPTIONS {
+                            return Err(mlua::Error::runtime(format!("page:choice: at most {MAX_OPTIONS} options")));
+                        }
+                        // Any number: the nearest name there is (as page:number takes its value).
+                        let index = index.filter(|i| i.is_finite()).unwrap_or(1.0).round();
+                        let index = index.clamp(1.0, options.len() as f64) as usize - 1;
+                        let at = a(ModKind::Choice { options, index }, label, help, callback)?;
+                        make(lua, at)
+                    },
+                )?,
+            )?;
             // page:action(label, callback [, help])
             let (a, make) = (add, item_handle(lua, &s, uid));
             page.set(
@@ -787,6 +966,7 @@ fn item_handle(
                         ModKind::Toggle(on) => Value::Boolean(*on),
                         ModKind::Number { value, .. } => Value::Number(*value),
                         ModKind::Action => Value::Nil,
+                        ModKind::Choice { index, .. } => Value::Integer(*index as i64 + 1),
                     })
                     .unwrap_or(Value::Nil))
             })?,
@@ -806,6 +986,19 @@ fn item_handle(
                     (ModKind::Toggle(on), Value::Boolean(v)) => {
                         *on = *v;
                         MenuValue::Bool(*v)
+                    }
+                    (ModKind::Choice { options, index }, Value::Integer(_) | Value::Number(_)) => {
+                        // A whole number of the list, as an integer or a float (2.0 as 2).
+                        let v = match value {
+                            Value::Integer(v) => v as f64,
+                            Value::Number(v) => v,
+                            _ => unreachable!(),
+                        };
+                        if v.fract() != 0.0 || v < 1.0 || v > options.len() as f64 {
+                            return Ok(false);
+                        }
+                        *index = v as usize - 1;
+                        MenuValue::Index(*index)
                     }
                     (
                         ModKind::Number {

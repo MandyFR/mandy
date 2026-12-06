@@ -83,6 +83,8 @@ pub enum Request {
     /// A native by its hash with these argument slots, its first four result slots into the log (for tests: the
     /// arguments are the caller's to get right).
     Native { hash: u64, args: Vec<u64> },
+    /// Natives a mod's script asks for (`leonida.natives`): each with its argument slots, their results kept for it.
+    Natives { owner: u64, ticket: u64, calls: Vec<(u64, Vec<u64>)> },
     /// What the runtime sees of the title, into the log.
     Info,
 }
@@ -196,6 +198,9 @@ fn murmur3_x64_128_low(data: &[u8]) -> u64 {
 /// nothing and gives the player's ped as a script reference of two slots; SET_ENTITY_INVINCIBLE takes an entity's
 /// reference (two slots) and on or off.
 const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
+/// Not called here (asked for any model it reads through a null for some vehicles): its handler is read for the
+/// function that gives an entity's reference ([`reference_of_entity`]).
+const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 /// SET_ENTITY_COORDS: an entity's reference (two slots), a place as four packed floats (two slots), three axis
 /// flags, a flag to clear the area, and a float; the database has it go to the title's teleport. CLEAR_PLAYER_WANTED_LEVEL:
@@ -244,6 +249,76 @@ unsafe fn call_native(entry: usize, args: &[u64]) -> [u64; 4] {
     unsafe { handler(&mut context) };
     [ret.0[0], ret.0[1], ret.0[2], ret.0[3]]
 }
+
+/// Where `pattern` is in `code` (`None`: any byte), when it is there once only.
+fn find_once(code: &[u8], pattern: &[Option<u8>]) -> Option<usize> {
+    let fits = |window: &[u8]| window.iter().zip(pattern).all(|(byte, want)| want.is_none_or(|w| w == *byte));
+    let mut places = code.windows(pattern.len()).enumerate().filter(|(_, window)| fits(window)).map(|(at, _)| at);
+    let first = places.next()?;
+    places.next().is_none().then_some(first)
+}
+
+/// What a `rel32` at `code[field..]` of an instruction that ends at `code[end]` reaches, `code` being at `at`.
+fn rel32_target(code: &[u8], at: usize, field: usize, end: usize) -> Option<usize> {
+    let rel = i32::from_le_bytes(code.get(field..field + 4)?.try_into().ok()?);
+    (at + end).checked_add_signed(rel as isize)
+}
+
+const ANY4: [Option<u8>; 4] = [None; 4];
+
+fn bytes(pattern: &[u8]) -> Vec<Option<u8>> {
+    pattern.iter().map(|b| Some(*b)).collect()
+}
+
+/// In the title's vehicle spawn (`code` at `at`): where it keeps the id of the vehicle it made last, and the
+/// function that gives an entity for an id. The spawn begins by taking that vehicle away: `mov ecx, [rip+id];
+/// call entity_of; test rax, rax`, then `or dword [rip+id], 1FFFFh` (no entity). Both must name the same place.
+fn spawned_id_and_entity_of(code: &[u8], at: usize) -> Option<(usize, usize)> {
+    let take = [&bytes(&[0x8B, 0x0D])[..], &ANY4, &bytes(&[0xE8]), &ANY4, &bytes(&[0x48, 0x85, 0xC0])].concat();
+    let t = find_once(code, &take)?;
+    let id = rel32_target(code, at, t + 2, t + 6)?;
+    let entity_of = rel32_target(code, at, t + 7, t + 11)?;
+    let forget = [&bytes(&[0x81, 0x0D])[..], &ANY4, &bytes(&[0xFF, 0xFF, 0x01, 0x00])].concat();
+    let f = find_once(code, &forget)?;
+    (rel32_target(code, at, f + 2, f + 10)? == id).then_some((id, entity_of))
+}
+
+/// In GET_CLOSEST_VEHICLE's handler (`code` at `at`): the search it calls, `mov rcx, rbx; call search;
+/// vmovups xmm0, [rbx]` (the reference found, two slots, goes to the result).
+fn closest_vehicle_search(code: &[u8], at: usize) -> Option<usize> {
+    let call = [&bytes(&[0x48, 0x89, 0xD9, 0xE8])[..], &ANY4, &bytes(&[0xC5, 0xF8, 0x10, 0x03])].concat();
+    let c = find_once(code, &call)?;
+    rel32_target(code, at, c + 4, c + 8)
+}
+
+/// In that search (`code` at `at`): the function that gives a script its reference for an entity, `mov rcx, r14;
+/// mov rdx, rbx; mov r8d, 2; call reference_of` (entity, where the two slots go, 2: made when there is none).
+fn reference_of_entity(code: &[u8], at: usize) -> Option<usize> {
+    let call = [&bytes(&[0x4C, 0x89, 0xF1, 0x48, 0x89, 0xDA, 0x41, 0xB8, 0x02, 0x00, 0x00, 0x00, 0xE8])[..], &ANY4].concat();
+    let c = find_once(code, &call)?;
+    rel32_target(code, at, c + 13, c + 17)
+}
+
+/// What the spawned vehicle's reference is read through ([`Game::spawned_places`]).
+#[derive(Clone, Copy)]
+struct SpawnedPlaces {
+    id: usize,
+    entity_of: usize,
+    reference_of: usize,
+}
+
+/// The spawned vehicle as a script sees it: the id it was read for and its reference, while the title has it.
+/// `pending`: spawns a script asked that the title's thread has not taken yet; while there are any, the vehicle
+/// before them is not given any more. Each one taken counts down, done or not.
+struct Spawned {
+    wanted: bool,
+    pending: u32,
+    id: u32,
+    reference: Option<[u64; 2]>,
+}
+
+static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned { wanted: false, pending: 0, id: 0, reference: None });
+static SPAWNED_PLACES: OnceLock<Result<SpawnedPlaces, String>> = OnceLock::new();
 
 /// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp, 28h; mov rcx, imm64` (the model's key),
 /// then `call rel32` (`code` from `at` on, 19 bytes or more).
@@ -665,6 +740,11 @@ impl Game {
                 Ok(format!("ped at {here:?}: its position is written as {to:?} for {frames} frames"))
             }
             Request::Spawn(key) => {
+                // Taken now, done or not: the next vehicle read is this spawn's, or the one there was.
+                {
+                    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                    spawned.pending = spawned.pending.saturating_sub(1);
+                }
                 self.ped().ok_or("no player")?;
                 let spawn = self.spawn_function()?;
                 let call: unsafe extern "win64" fn(u64) =
@@ -672,6 +752,9 @@ impl Game {
                     unsafe { std::mem::transmute(spawn) };
                 // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
                 unsafe { call(key) };
+                // The vehicle before is gone or going: the next one read is this spawn's.
+                let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                (spawned.id, spawned.reference) = (0, None);
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
             Request::God(on) => {
@@ -714,6 +797,7 @@ impl Game {
                 // SAFETY: as above.
                 unsafe { self.perform(&Request::Teleport { to: [x, y, z + by] }, frame) }
             }
+            Request::Natives { .. } => Err("a script's natives are done by the update itself".into()),
             Request::Native { hash, ref args } => {
                 // SAFETY: forwarded from this function's contract; the arguments are the asker's.
                 let out = unsafe { self.native(hash, args) }?;
@@ -751,6 +835,102 @@ impl Game {
         }
         // SAFETY: a handler the scan found in the image; the rest is the caller's contract.
         Ok(unsafe { call_native(self.base + rva as usize, args) })
+    }
+
+    /// Where the spawned vehicle is read: the id the title's spawn keeps and its function from an id to an entity
+    /// (from the spawn's own code), and the function from an entity to a script's reference (from the code of
+    /// GET_CLOSEST_VEHICLE). All inside the image, or nothing is read.
+    fn spawned_places(&self) -> Result<SpawnedPlaces, String> {
+        let inside = |at: usize| (self.base..self.base + self.size).contains(&at);
+        let spawn = self.spawn_function()?;
+        let (id, entity_of) = mem::read_vec(spawn, 0x80)
+            .and_then(|code| spawned_id_and_entity_of(&code, spawn))
+            .filter(|(id, entity_of)| inside(*id) && inside(*entity_of))
+            .ok_or("the title's spawn does not keep its vehicle as it did")?;
+        let handler = self.base
+            + self.natives.find(GET_CLOSEST_VEHICLE).ok_or("GET_CLOSEST_VEHICLE: not found in this executable")? as usize;
+        let search = mem::read_vec(handler, 0x60)
+            .and_then(|code| closest_vehicle_search(&code, handler))
+            .filter(|at| inside(*at))
+            .ok_or("GET_CLOSEST_VEHICLE's handler is not as it was")?;
+        let reference_of = mem::read_vec(search, 0x180)
+            .and_then(|code| reference_of_entity(&code, search))
+            .filter(|at| inside(*at))
+            .ok_or("the title's vehicle search does not give its reference as it did")?;
+        Ok(SpawnedPlaces { id, entity_of, reference_of })
+    }
+
+    /// Keeps [`SPAWNED`] as the title has it, once a script asked for it: the reference is made when the id the
+    /// spawn keeps changes, and dropped when the title has no entity for it any more.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn keep_spawned(&self) {
+        {
+            let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+            if !spawned.wanted || spawned.pending > 0 {
+                return;
+            }
+        }
+        // Out of the world (title screen, loading) the spawn's id is not looked at.
+        if self.ped().is_none() {
+            return;
+        }
+        let at = match SPAWNED_PLACES.get_or_init(|| {
+            let places = self.spawned_places();
+            match &places {
+                Ok(p) => log(&format!(
+                    "the spawned vehicle: its id at +{:#x}, entity of an id +{:#x}, reference of an entity +{:#x}",
+                    p.id - self.base,
+                    p.entity_of - self.base,
+                    p.reference_of - self.base
+                )),
+                Err(why) => log(&format!("the spawned vehicle is not read: {why}")),
+            }
+            places
+        }) {
+            Ok(places) => *places,
+            Err(_) => return,
+        };
+        let id = read_u32(at.id).unwrap_or(0x1FFFF);
+        let entity_of: unsafe extern "win64" fn(u32) -> usize =
+            // SAFETY: the function the title's spawn calls with this id, taken from its code.
+            unsafe { std::mem::transmute(at.entity_of) };
+        // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
+        // 0x1FFFF is the spawn's "none"; 0 can be a vehicle's id (the first of the pool), it is checked below.
+        let entity = if id & 0x1FFFF == 0x1FFFF { 0 } else { unsafe { entity_of(id) } };
+        // The entity must be the one with this id, or it is not what the reference is made of.
+        let entity = match entity.checked_add(places::ENTITY_ID_AT) {
+            Some(id_at) if entity >= 0x10000 && read_u32(id_at) == Some(id) => entity,
+            _ => 0,
+        };
+        let known = {
+            let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+            spawned.id == id && spawned.reference.is_some()
+        };
+        let reference = if entity == 0 {
+            None
+        } else if known {
+            return;
+        } else {
+            let reference_of: unsafe extern "win64" fn(usize, *mut [u64; 2], u32) =
+                // SAFETY: the function the title's vehicle search calls with an entity, taken from its code.
+                unsafe { std::mem::transmute(at.reference_of) };
+            // Aligned as the natives' slots are, should the title store the two at once.
+            #[repr(C, align(16))]
+            struct Two([u64; 2]);
+            let mut slots = Two([0; 2]);
+            // SAFETY: as that search calls it on this thread: the entity, where its two slots go, and 2.
+            unsafe { reference_of(entity, &mut slots.0, 2) };
+            (slots.0 != [0, 0]).then_some(slots.0)
+        };
+        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        if spawned.pending == 0 {
+            if (spawned.id, spawned.reference.is_some()) != (id, reference.is_some()) {
+                log(&format!("the spawned vehicle: id {id:#x}, {}", if reference.is_some() { "read" } else { "none" }));
+            }
+            (spawned.id, spawned.reference) = (id, reference);
+        }
     }
 
     /// The title's vehicle spawn: the function its vehicle cheats call with their model's key, read from their
@@ -852,12 +1032,28 @@ impl Game {
         let frame = FRAMES.load(Ordering::Relaxed);
         let asked: Vec<Request> = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
         for request in asked {
+            // A script's natives: done here, with no line a batch in the log (a script asks every update).
+            if let Request::Natives { owner, ticket, calls } = &request {
+                // SAFETY: forwarded from this function's contract; the arguments are the script's.
+                // The scratch is this batch's: zeroed before it, copied out after it (only this thread writes it).
+                let scratch = script_scratch();
+                // SAFETY: 32 slots of ours, leaked once and never freed; the title writes there only inside the
+                // natives below, on this thread.
+                unsafe { std::ptr::write_bytes(scratch, 0, SCRATCH_SLOTS) };
+                let out: Vec<Option<[u64; 4]>> = calls.iter().map(|(hash, args)| unsafe { self.native(*hash, args) }.ok()).collect();
+                // SAFETY: as above.
+                let left = unsafe { std::slice::from_raw_parts(scratch, SCRATCH_SLOTS) }.to_vec();
+                keep_result(*owner, *ticket, out, left);
+                continue;
+            }
             // SAFETY: forwarded from this function's contract.
             match unsafe { self.perform(&request, frame) } {
                 Ok(line) => log(&format!("update {frame}: {line}")),
                 Err(why) => log(&format!("update {frame}: {request:?} not done: {why}")),
             }
         }
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.keep_spawned() };
         let never = NEVER_WANTED.load(Ordering::Relaxed);
         if (SAMPLE.swap(false, Ordering::Relaxed) || never)
             && self.sites.has(WANTED_SITES)
@@ -922,6 +1118,8 @@ fn work_waits(frame: u64) -> bool {
     asked
         || SAMPLE.load(Ordering::Relaxed)
         || WARP.try_lock().is_ok_and(|w| w.is_some())
+        // A script reads the spawned vehicle: kept up as the rest.
+        || (frame.is_multiple_of(30) && SPAWNED.try_lock().is_ok_and(|s| s.wanted))
         // What is kept up is looked at twice a second or so.
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
@@ -980,6 +1178,136 @@ unsafe extern "win64" fn copy_ticket(to: *mut u32, from: *const u32) {
 }
 
 unsafe extern "win64" fn drop_ticket(_ticket: *mut u32) {}
+
+/// What the natives a script asked for gave, a list a batch with its owner, its ticket and what it left in the
+/// scratch, until that owner takes them.
+type ScriptResult = (u64, u64, Vec<Option<[u64; 4]>>, Vec<u64>);
+static SCRIPT_RESULTS: Mutex<VecDeque<ScriptResult>> = Mutex::new(VecDeque::new());
+/// The most results kept for all scripts: one that never reads its own, or a mod reloaded with batches still
+/// to come, does not fill the memory (the oldest go).
+const RESULTS_KEPT: usize = 64;
+/// The most requests of scripts waiting for the title's thread (while it loads or stands still).
+const QUEUE_MAX: usize = 256;
+static TICKETS: AtomicU64 = AtomicU64::new(1);
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// How many 8-byte slots the scratch of a script's natives has.
+const SCRATCH_SLOTS: usize = 32;
+
+/// The scratch: memory of ours the natives of a batch may write through the pointers a script gives them
+/// (`leonida.native_scratch`), made once and kept for the run; on 16 bytes, as the natives' own slots
+/// ([`Slots`]), for the handlers that store a vector there whole.
+fn script_scratch() -> *mut u64 {
+    #[repr(C, align(16))]
+    struct Scratch([u64; SCRATCH_SLOTS]);
+    static AT: OnceLock<usize> = OnceLock::new();
+    *AT.get_or_init(|| Box::leak(Box::new(Scratch([0; SCRATCH_SLOTS]))).0.as_mut_ptr() as usize) as *mut u64
+}
+
+fn script_scratch_address() -> Option<u64> {
+    Some(script_scratch() as u64)
+}
+
+fn keep_result(owner: u64, ticket: u64, out: Vec<Option<[u64; 4]>>, scratch: Vec<u64>) {
+    let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    while kept.len() >= RESULTS_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back((owner, ticket, out, scratch));
+}
+
+/// A script's request, queued unless the work in the title failed or too many wait already.
+fn ask_for_script(request: Request) -> Result<(), String> {
+    if BROKEN.load(Ordering::Relaxed) {
+        return Err("the runtime's work in the title failed earlier: nothing more is done there".into());
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= QUEUE_MAX {
+        return Err(format!("{QUEUE_MAX} requests wait for the title already: asked again later"));
+    }
+    queue.push_back(request);
+    Ok(())
+}
+
+/// `leonida.game(text)`: one of the commands of `LEONIDA_GAME_ACTIONS_RUN`, queued.
+fn script_command(text: &str) -> Result<(), String> {
+    let request = match parse_command(text)? {
+        Command::Do(request) => request,
+        Command::WeatherNamed(name) => {
+            let found = GAME.get().and_then(Game::weather).and_then(|w| index_of(&w.hashes, joaat(&name)));
+            Request::Weather(found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32)
+        }
+    };
+    let spawn = matches!(request, Request::Spawn(_));
+    if spawn {
+        // Counted before it is queued, so the title's thread cannot take it first: from now the vehicle before is
+        // not the script's answer.
+        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
+    }
+    if let Err(why) = ask_for_script(request.clone()) {
+        if spawn {
+            let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+            spawned.pending = spawned.pending.saturating_sub(1);
+        }
+        return Err(why);
+    }
+    log(&format!("a script asks {request:?}"));
+    Ok(())
+}
+
+/// `leonida.natives(list)`: at most 64 natives of 32 slots each a batch.
+fn script_natives(owner: u64, calls: Vec<(u64, Vec<u64>)>) -> Result<u64, String> {
+    use leonida_menu::knobs::{MAX_NATIVE_SLOTS, MAX_NATIVES};
+    if calls.len() > MAX_NATIVES || calls.iter().any(|(_, args)| args.len() > MAX_NATIVE_SLOTS) {
+        return Err(format!("at most {MAX_NATIVES} natives a batch, of {MAX_NATIVE_SLOTS} argument slots each"));
+    }
+    let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
+    ask_for_script(Request::Natives { owner, ticket, calls })?;
+    Ok(ticket)
+}
+
+/// `owner`'s results, oldest first; the other scripts' stay.
+fn script_results(owner: u64) -> Vec<(u64, Vec<Option<[u64; 4]>>, Vec<u64>)> {
+    let mut kept = SCRIPT_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mine = Vec::new();
+    kept.retain_mut(|(of, ticket, out, scratch)| {
+        if *of != owner {
+            return true;
+        }
+        mine.push((*ticket, std::mem::take(out), std::mem::take(scratch)));
+        false
+    });
+    mine
+}
+
+/// `leonida.spawned_vehicle()`: what the title's thread last read ([`Game::keep_spawned`]); the first call asks
+/// for it to be read.
+fn script_spawned() -> Option<[u64; 2]> {
+    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+    spawned.wanted = true;
+    if spawned.pending > 0 { None } else { spawned.reference }
+}
+
+fn script_look(x: f32, y: f32) {
+    let axis = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+    leonida_hle::modules::gameinput::set_scripted_look(axis(x), axis(y));
+}
+
+/// `leonida.exit(seconds)`: from a thread of ours, so that what the script wrote is on disk by then.
+fn script_exit(seconds: f32) {
+    let seconds = if seconds.is_finite() { seconds.clamp(0.0, 60.0) } else { 2.0 };
+    // Once: the run ends at the first time asked; a script that asks again starts nothing more.
+    if EXITING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    log(&format!("a script ends the run in {seconds} s"));
+    let wait = Duration::from_secs_f32(seconds);
+    let _ = std::thread::Builder::new().name("leonida-script-exit".into()).spawn(move || {
+        std::thread::sleep(wait);
+        std::process::exit(0);
+    });
+}
 
 fn ask(request: Request) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(request);
@@ -1238,6 +1566,15 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         return;
     }
     leonida_menu::knobs::provide_game(leonida_menu::knobs::GameHook { available, value, apply });
+    leonida_menu::knobs::provide_script(leonida_menu::knobs::ScriptHook {
+        command: script_command,
+        natives: script_natives,
+        results: script_results,
+        scratch: script_scratch_address,
+        spawned: script_spawned,
+        look: script_look,
+        exit: script_exit,
+    });
     if let Ok(text) = std::env::var("LEONIDA_GAME_ACTIONS_RUN") {
         match parse_script(&text) {
             Ok(script) => run_script(script),
@@ -1248,7 +1585,10 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
 
 #[cfg(test)]
 mod spawn_tests {
-    use super::{CallContext, call_native, model_key, murmur3_x64_128_low, spawn_call_target};
+    use super::{
+        CallContext, call_native, closest_vehicle_search, model_key, murmur3_x64_128_low, reference_of_entity,
+        spawn_call_target, spawned_id_and_entity_of,
+    };
 
     /// Writes the sum of its arguments, their count and whether both slot arrays are 16-byte aligned (0) into
     /// its first three result slots, as a native handler writes its results.
@@ -1286,6 +1626,33 @@ mod spawn_tests {
     }
 
     #[test]
+    fn the_spawned_vehicle_is_read_through_the_titles_own_code() {
+        // The title's bytes (build 1.0.2.1), each with the place it was at.
+        let spawn = [
+            0xE8, 0x35, 0xFC, 0xFF, 0xFF, 0x8B, 0x0D, 0xBF, 0x14, 0xA8, 0x03, 0xE8, 0x5A, 0xEE, 0xDB, 0x01, 0x48, 0x85,
+            0xC0, 0x74, 0x14, 0x48, 0x89, 0xC1, 0x31, 0xD2, 0xE8, 0x5B, 0x8A, 0x9D, 0xFD, 0x81, 0x0D, 0xA1, 0x14, 0xA8,
+            0x03, 0xFF, 0xFF, 0x01, 0x00,
+        ];
+        assert_eq!(spawned_id_and_entity_of(&spawn, 0x1_4301_1D66), Some((0x1_46A9_3230, 0x1_44DD_0BD0)));
+        // The two must name the same place.
+        let mut other = spawn;
+        other[33] ^= 1;
+        assert_eq!(spawned_id_and_entity_of(&other, 0x1_4301_1D66), None);
+        let handler = [
+            0xC5, 0xF8, 0x29, 0x02, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0xD9, 0xE8, 0x74, 0x12, 0x03, 0x00, 0xC5, 0xF8,
+            0x10, 0x03, 0x48, 0x8B, 0x46, 0x08,
+        ];
+        assert_eq!(closest_vehicle_search(&handler, 0x1_44A8_24FC), Some(0x1_44AB_3780));
+        let search = [
+            0x84, 0xC0, 0x74, 0x15, 0x4C, 0x89, 0xF1, 0x48, 0x89, 0xDA, 0x41, 0xB8, 0x02, 0x00, 0x00, 0x00, 0xE8, 0x43,
+            0x82, 0x50, 0xFD, 0xC5, 0xF8, 0x28, 0xF7,
+        ];
+        assert_eq!(reference_of_entity(&search, 0x1_44AB_3868), Some(0x1_41FB_BAC0));
+        // Twice in the code is not the one place it was taken for.
+        assert_eq!(reference_of_entity(&[search, search].concat(), 0x1_44AB_3868), None);
+    }
+
+    #[test]
     fn a_vehicle_cheat_gives_the_spawn_it_calls() {
         // sub rsp, 28h; mov rcx, imm64; call rel32 (+0x40), from a handler at 0x1000.
         let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0xB9, 1, 2, 3, 4, 5, 6, 7, 8, 0xE8];
@@ -1308,6 +1675,27 @@ mod spawn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scripts_results_go_to_it_alone_and_the_oldest_go_past_the_cap() {
+        // Owners of this test only (the counter of the knobs never gives these).
+        let (a, b) = (u64::MAX - 1, u64::MAX - 2);
+        keep_result(a, 1, vec![Some([1, 0, 0, 0])], Vec::new());
+        keep_result(b, 2, vec![None], vec![7]);
+        keep_result(a, 3, vec![Some([3, 0, 0, 0])], Vec::new());
+        assert_eq!(
+            script_results(a),
+            vec![(1, vec![Some([1, 0, 0, 0])], vec![]), (3, vec![Some([3, 0, 0, 0])], vec![])]
+        );
+        assert_eq!(script_results(a), vec![]);
+        for ticket in 10..10 + RESULTS_KEPT as u64 {
+            keep_result(a, ticket, Vec::new(), Vec::new());
+        }
+        // b's went with the oldest; a keeps the newest RESULTS_KEPT at most.
+        assert_eq!(script_results(b), vec![]);
+        let mine = script_results(a);
+        assert!(mine.len() <= RESULTS_KEPT && mine.last().map(|m| m.0) == Some(9 + RESULTS_KEPT as u64));
+    }
 
     #[test]
     fn names_hash_as_the_title_hashes_them() {

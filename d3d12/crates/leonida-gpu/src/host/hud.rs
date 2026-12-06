@@ -15,7 +15,7 @@
 //! pays for gathering the numbers and, when a new picture is ready, its
 //! upload.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -112,16 +112,22 @@ pub(super) fn cycle() {
     set_level(level().next(PANEL_AVAILABLE));
 }
 
-/// Lines from the top the overlay of F3 takes (for the trainer menu below it).
-static TAKEN: AtomicU32 = AtomicU32::new(0);
+/// What the overlay of F3 takes from the top left corner (for the trainer menu beside or below it): its right
+/// edge in the high half, its bottom in the low one.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
 
+/// The right edge and the bottom of the overlay of F3, (0, 0) while it is off.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(super) fn taken() -> u32 {
-    if level() == Level::Off { 0 } else { TAKEN.load(Ordering::Relaxed) }
+pub(super) fn taken() -> (u32, u32) {
+    if level() == Level::Off {
+        return (0, 0);
+    }
+    let both = TAKEN.load(Ordering::Relaxed);
+    ((both >> 32) as u32, both as u32)
 }
 
-pub(super) fn set_taken(lines: u32) {
-    TAKEN.store(lines, Ordering::Relaxed);
+pub(super) fn set_taken(right: u32, bottom: u32) {
+    TAKEN.store(u64::from(right) << 32 | u64::from(bottom), Ordering::Relaxed);
 }
 
 type Job = Box<dyn FnOnce(&mut Type) -> Layers + Send>;
@@ -342,13 +348,14 @@ impl Hud {
             let origin = hud::diag_banner_origin(size, layers.width);
             self.banner_overlay.draw_picture(host, list, back, size, format, version, layers, origin);
         }
-        if classic() || level() != Level::Pill || leonida_menu::work() & leonida_menu::DRAW != 0 {
+        // (The trainer menu stands against the right side (`super::trainer`): the pill stays with it open.)
+        if classic() || level() != Level::Pill {
             return;
         }
         let began = Instant::now();
         let Some((version, layers)) = self.painter.latest() else { return };
         let origin = hud::pill_origin(size.1);
-        set_taken(origin.1 as u32 + layers.height);
+        set_taken(origin.0.max(0) as u32 + layers.width, origin.1 as u32 + layers.height);
         self.overlay.draw_picture(host, list, back, size, format, version, layers, origin);
         self.cost += began.elapsed();
     }
