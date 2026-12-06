@@ -3603,6 +3603,12 @@ pub(crate) fn module() -> HleModule {
     #[cfg(windows)]
     leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
     set_streamed_sink();
+    // The loader's detours of the engine's root view setters tell the GPU layer the views' sizes
+    // (`LEONIDA_ROOT_SIZES=1`).
+    #[cfg(windows)]
+    if leonida_loader::rootsize::asked() {
+        leonida_loader::rootsize::set_sink(leonida_gpu::rootsize::learned, leonida_gpu::rootsize::hooked);
+    }
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

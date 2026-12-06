@@ -128,6 +128,7 @@ mod residency;
 mod low_commit;
 pub mod resource;
 pub mod root;
+pub mod rootsize;
 #[cfg(windows)]
 mod stretch;
 #[cfg(all(windows, feature = "dlss"))]

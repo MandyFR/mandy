@@ -137,6 +137,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() && unsafe { crate::streamed::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("streamed chunks heard as final ranges ({})", crate::streamed::STREAMED_FINALS_ENV);
     }
+    // Leonida: the engine's root shader resource view setters heard (`LEONIDA_ROOT_SIZES=1`): two detours that run the
+    // title's functions as they were, placed only for the 1.0.2.1 hash and both entries' bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::rootsize::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("root view sizes heard from the engine's setters ({})", crate::rootsize::ROOT_SIZES_ENV);
+    }
     // Leonida: the alias pool enlarged (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the page count of its allocation and
     // its table of page numbers, placed only for the 1.0.2.1 hash and the bytes they replace.
     // SAFETY: just mapped, and no title code has run.
