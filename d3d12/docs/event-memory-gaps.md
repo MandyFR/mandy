@@ -780,9 +780,30 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
       placed at the image's load); under the switch the loader's detours are not placed (`wcdemand::place` returns
       first), so each entry has one detour and the heap one book. `xmem` asks the loader's book, then the layer's:
       at most one is armed.
-    - The table keeps the allocator object and the two entries only. The model's same hook also patches the heap's
-      size in the title's memory-type table and moves the alias pool's page table; neither is done here (the heap
-      keeps the title's size, the alias pool is our `alias_pool` under its own switch).
+    - The same hook's two other parts are ported as the model's (`event_tables::Capacities` `wc_heap`, `alias_pages`,
+      `alias_page_table`, `alias_page_table_uses`; `event_detours::capacities`): the heap's size in the two rows of the
+      title's memory-type table patched to 0xF000_0000, each row whose bytes are the console's; then the alias pool's
+      page table moved to memory of ours near the image (`detour::near_data`, 0x8000 pages of 8 bytes) and its four
+      `lea` aimed there, all four or none (rolled back), and only then the two console models' page counts patched
+      to 0x8000. The heap size and the pool are patched whether or not the allocator's detours went in, as the
+      model's. Differences, imposed:
+      - Placed only under `LEONIDA_EVENT_MEMORY`, like the rest of the hook.
+      - The pool's owner: ours already enlarges the same pool from the loader (`leonida_loader::alias_pool`,
+        `LEONIDA_ALIAS_POOL`, same table, same four uses, same counts, placed at the image's load). Under the switch
+        the loader's is not placed (`alias_pool::place` returns first, with an info line), so the application's hook
+        is the pool's one owner. Without the switch, ours as before.
+      - The model tells its HLE the pool's page count (`alias_pool_pages`), which arms the handler of touched pages
+        at once. Ours keys the pool's allocation on the loader's count (`alias_pool::is_pool_allocation`, read by
+        `leonida-hle`'s `xmem`), so the hook stores it there (`alias_pool::given`); `xmem` then claims that
+        allocation as the pool, leaves its views uncommitted and arms its handler (`xmem_alias::enable`) at the
+        allocation, not before. Under Wine `xmem` makes no pool (sections are committed whole there), as before.
+      - The pool's host copies are not shared by this hook: sharing stays `LEONIDA_ALIAS_SHARE=1` with
+        `LEONIDA_ALIAS_POOL=1` (`leonida_gpu::poolshare`), which reads only its switches.
+      - Interplay to watch, not a change: the loader's levers patch some of the same bytes at the image's load,
+        before the hook (`hooks.rs`: Series S' render-target pool row 0x6186268 and its page count 0x1d488ac when the
+        render scale passes 2/3; the Series X render-target heap row 0x61862b8 under `LEONIDA_OUTPUT_ASPECT` wider
+        than 2560x1440). A row or count a lever already wrote is not the console's, so the hook's compare refuses
+        it, says so in a warn line and leaves the lever's value. Not measured in game.
     - The commit registry's `wc_on_demand` counts the loader's book only; the layer's figures are in the host
       account's line.
     - Risk to watch, not a change: the layer's book gives a freed allocation's pages back at the free (the model's),
