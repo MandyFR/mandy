@@ -510,6 +510,11 @@ extern "system" fn window_proc(
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
         return 1;
     }
+    // Leonida: while the F1 menu is open the mouse is the menu's: the wheel scrolls it (`leonida_gpu::MENU_WHEEL`) and
+    // no mouse message reaches the title (its GameInput mouse is held still too: gameinput).
+    if leonida_gpu::menu_takes_mouse(message, wparam) {
+        return 0;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);

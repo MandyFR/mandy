@@ -1607,6 +1607,9 @@ mod host {
         free: bool,
         f2_was: bool,
         retake: bool,
+        /// Leonida: a menu (F1, the trainer's) opened while the window held the mouse: it is taken back without a
+        /// click when the menus close.
+        menu_freed: bool,
         wheel_at: (f32, f32),
         look: MouseLook,
         stick: (f32, f32),
@@ -1723,6 +1726,11 @@ mod host {
                     tracing::info!("mouse look: F2 freed the pointer");
                 }
             }
+            if menus && self.captured {
+                self.menu_freed = true;
+            }
+            // Back from a menu that freed the mouse: taken again as a click would (in the window, not by F2's choice).
+            let back_from_menu = !menus && std::mem::take(&mut self.menu_freed) && !self.free;
             let Some(window) = window.filter(|_| look_enabled() && !menus && !self.free) else {
                 self.release();
                 return None;
@@ -1740,7 +1748,7 @@ mod host {
             if just_taken {
                 let inside = (client.left..client.right).contains(&point.x)
                     && (client.top..client.bottom).contains(&point.y);
-                if !((clicked || self.retake) && inside) {
+                if !((clicked || self.retake || back_from_menu) && inside) {
                     return None;
                 }
                 self.captured = true;
@@ -1988,6 +1996,13 @@ mod host {
             }
             if !*ENABLED {
                 return None;
+            }
+            // Leonida: while the F1 menu is open its cursor is the menu's: the title's mouse is held still, no button
+            // down (the menu's window procedures keep the wheel and the mouse messages from it too).
+            if leonida_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                self.previous_cursor = None;
+                self.mouse.buttons = 0;
+                return Some(self.mouse);
             }
             if let Some((dx, dy)) = held {
                 // Held: the cursor stays at the centre, so the motion is the sample's distance from it.

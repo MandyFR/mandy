@@ -11,18 +11,27 @@
 //! with `LEONIDA_MENU_ARGS`) and ends this run. Lines marked Live change at
 //! once.
 //!
-//! Leonida: in the launcher's look (`leonida_menu::settings`) by default:
-//! pages in a rail (Tab and Shift+Tab, or LB and RB, turn them), the
-//! settings as cards with their choices side by side, the keys or the pad's
+//! Leonida: in the launcher's look (`leonida_menu::settings`) by default, a
+//! window in the middle of the picture (70 % of its width, 75 % of its
+//! height at most) over the game blurred and darkened (`super::menu_blur`,
+//! `LEONIDA_MENU_BLUR`): pages as tabs along its top (Q and E, Tab and
+//! Shift+Tab, LB and RB, or a click turn them), the settings as cards with
+//! their choices side by side, a panel on the right that says what the
+//! picked one does and how it stands this run (applies at the next start,
+//! set by the launcher's switches, what runs now), the keys or the pad's
 //! buttons along the bottom. The pad: RB with d-pad Right opens and closes
-//! it, the d-pad picks and changes, A confirms, B closes. Painted on a
-//! thread of its own (`super::hud::Painter`) and laid over the picture as
-//! the trainer menu is. With `LEONIDA_PANEL_STYLE=classic` (or when it
+//! it, the d-pad picks and changes, A confirms, B closes. The mouse: while
+//! it is open the cursor is free (leonida-hle's gameinput gives the mouse
+//! back and takes it again when it closes) and the title gets none of it;
+//! a pointed card or tab is lit, a click picks, takes a choice, steps an
+//! arrow, turns a page or runs a button, the wheel scrolls the list.
+//! Painted on a thread of its own (`super::hud::Painter`) and laid over the
+//! picture as the trainer menu is. With `LEONIDA_PANEL_STYLE=classic` (or when it
 //! cannot be drawn) as before: white dot letters on a black box, copied onto
 //! the swap chain's buffer in the middle of the picture, the keyboard alone.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -30,12 +39,15 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 
 use leonida_menu::input::settings_pad::{self, PREVIOUS_PAGE};
 use leonida_menu::input::{PAD_RB, PAD_RIGHT};
 use leonida_menu::i18n::{tr, trf};
-use leonida_menu::settings::{Device, Entry, Mark, MenuView, Setting};
+use leonida_menu::settings::{Detail, Device, Entry, Hit, Layout, Mark, MenuView, Setting, Spot, Tone};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, hud, trainer, transition};
@@ -78,16 +90,19 @@ enum Page {
     Advanced,
 }
 
+// The pages, the settings' names, help lines and choices in players' words (leonida-notes PROPOSITION_LIBELLES, 06/12):
+// no internal name in a label (the variable is in the detail panel for support), one word per idea in F1 and the
+// launcher.
 const PAGES: [(Page, &str, &str); 9] = [
-    (Page::Picture, "Picture", "Upscaling, DLSS and the console the game believes it runs on."),
-    (Page::Lighting, "Lighting", "Ray tracing and the stand-ins for what the card cannot do."),
-    (Page::Memory, "Memory", "What the card and the textures are given."),
+    (Page::Picture, "Picture", "Resolution, upscaling, DLSS and console profile."),
+    (Page::Lighting, "Lighting", "Ray tracing, and the fill light used when it is off."),
+    (Page::Memory, "Memory", "Video memory and texture loading. Change only if asked."),
     (Page::FrameGeneration, "Frame generation", "Frames made between the rendered ones."),
     (Page::Display, "Display", "Rows marked Live change the picture now. The others apply at the next start."),
-    (Page::StatsPanel, "Stats panel", "F3: off, the fps pill, the full panel."),
+    (Page::StatsPanel, "Stats", "F3 cycles: nothing, fps counter, full panel."),
     (Page::Controls, "Controls", "The keys and buttons of the game's own windows."),
     (Page::Tools, "Tools", "For finding out what went wrong."),
-    (Page::Advanced, "Advanced", "Switches of the renderer. Leave them as they are unless asked."),
+    (Page::Advanced, "Advanced", "Renderer internals, for testing. Leave them as they are unless asked."),
 ];
 
 /// The console the game believes it runs on (`series-s`, `series-x`; play.ps1 sets it at every start).
@@ -97,51 +112,54 @@ const OUTPUT_ASPECT: &str = "LEONIDA_OUTPUT_ASPECT";
 
 const OFF_ON: &[(&str, &str)] = &[("0", "Off"), ("1", "On")];
 const UNSET_ON: &[(&str, &str)] = &[("", "Off"), ("1", "On")];
+const INDIRECT: &str = "How indirect draws are clamped. For testing.";
 
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // Series S: the game's own is FSR, slow here. Series X: its own temporal upscaler; with DLSS (or the stretch) the
     // launcher makes the title upscale through FidelityFX there (LEONIDA_FSR_UPSCALER), where DLSS takes over.
-    Item { var: "LEONIDA_UPSCALE", label: "Upscaler", help: "DLSS needs an RTX card; the stretch is the cheapest", values: &[("dlss", "DLSS"), ("stretch", "Stretch"), ("", "Game own (S: FSR, slow)")], live: false, page: Page::Picture, group: "Upscaling" },
+    Item { var: "LEONIDA_UPSCALE", label: "Upscaling method", help: "DLSS needs an RTX card. Simple resize is the fastest.", values: &[("dlss", "DLSS"), ("stretch", "Simple resize"), ("", "Game's own (slow on Series S)")], live: false, page: Page::Picture, group: "Upscaling" },
     // DLSS's mode is its render height: of the output's lines 2/3 (quality), 0.6 (balanced), 1/2 (performance), 1/3
     // (ultra performance). Unset: Series S renders its own 2/3; the launcher gives Series X 2/3 with DLSS.
     // 1 is what -Resolution makes at the output's own height (1440 on Series X). On Series S it ended the title at
     // its own breakpoint on the loading screen (2026-12-01, RTX 3060), hence the note.
-    Item { var: "LEONIDA_RENDER_SCALE", label: "Render scale (DLSS mode)", help: "The share of the output's lines the game renders", values: &[("", "Game"), ("0.6667", "0.667 Quality"), ("0.6", "0.6 Balanced"), ("0.5", "0.5 Performance"), ("0.3333", "0.333 Ultra perf."), ("0.75", "0.75"), ("1", "1 Native (Series X)")], live: false, page: Page::Picture, group: "Upscaling" },
+    Item { var: "LEONIDA_RENDER_SCALE", label: "Render resolution", help: "Share of the screen's lines the game draws; lower is faster.", values: &[("", "Game's choice"), ("0.6667", "Quality (67 %)"), ("0.6", "Balanced (60 %)"), ("0.5", "Performance (50 %)"), ("0.3333", "Ultra performance (33 %)"), ("0.75", "75 %"), ("1", "Native (100 %, Series X)")], live: false, page: Page::Picture, group: "Upscaling" },
     // The lowest scale of the title's own dynamic resolution (-Lowest; the loader's hooks.rs): it picks the scale
-    // above it by itself. The render scale above wins over it when both are set.
-    Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Lowest scale (dynamic res.)", help: "The game picks its scale above this one", values: &[("", "Game"), ("0.75", "0.75 (1080 of 1440)"), ("0.6667", "0.667"), ("0.5", "0.5")], live: false, page: Page::Picture, group: "Upscaling" },
-    Item { var: "LEONIDA_OWN_UPSCALER", label: "Built-in game upscaler", help: "The game built-in upscaler instead of FSR on Series S; DLSS is not used", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
-    Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "The transformer model DLSS uses", values: &[("", "Default (K)"), ("K", "K transformer"), ("J", "J transformer"), ("M", "M transformer"), ("L", "L transformer")], live: false, page: Page::Picture, group: "DLSS" },
-    Item { var: "LEONIDA_DLSS_SHARPNESS", label: "DLSS sharpness", help: "0 is DLSS's own look", values: &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], live: true, page: Page::Picture, group: "DLSS" },
-    Item { var: CONSOLE, label: "Console", help: "The game sizes its picture and memory by it", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
+    // above it by itself. The render resolution above wins over it when both are set.
+    Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Dynamic resolution floor", help: "The game lowers its resolution down to this when frames run long.", values: &[("", "Game's choice"), ("0.75", "75 % (1080 of 1440)"), ("0.6667", "67 %"), ("0.5", "50 %")], live: false, page: Page::Picture, group: "Upscaling" },
+    Item { var: "LEONIDA_OWN_UPSCALER", label: "Game's upscaling (no DLSS)", help: "The game's own upscaling instead of FSR on Series S; DLSS is off.", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
+    Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "Change only to compare looks; K is the default.", values: &[("", "Model K (default)"), ("K", "Model K"), ("J", "Model J"), ("M", "Model M"), ("L", "Model L")], live: false, page: Page::Picture, group: "DLSS" },
+    Item { var: "LEONIDA_DLSS_SHARPNESS", label: "DLSS sharpness", help: "0 leaves DLSS as it is; higher looks sharper but can shimmer.", values: &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], live: true, page: Page::Picture, group: "DLSS" },
+    Item { var: CONSOLE, label: "Console profile", help: "Series S: lighter, for 8 GB cards. Series X: sharper, more memory.", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
     // Series X only, hidden on Series S (`hidden`): the shape the title draws its output in at 1440 lines, read by
     // the loader (`leonida_loader::output_aspect`); unset, the game's own 16:9 output. After Darner (TrustNo1/Darner,
     // GPL-3.0-or-later) #143's ASPECT RATIO row.
-    Item { var: OUTPUT_ASPECT, label: "Aspect ratio", help: "Series X: the game draws its picture in this shape", values: &[("", "16:9"), ("16:10", "16:10 (2304x1440)"), ("21:9", "21:9 (3440x1440)"), ("32:9", "32:9 (5120x1440)"), ("4:3", "4:3 (1920x1440)")], live: false, page: Page::Picture, group: "Console" },
-    Item { var: "LEONIDA_ADAPTER", label: "Graphics card", help: "For a PC with more than one", values: &[("", "Windows default"), ("#0", "Card 0"), ("#1", "Card 1"), ("#2", "Card 2")], live: false, page: Page::Picture, group: "Console" },
+    Item { var: OUTPUT_ASPECT, label: "Game picture shape", help: "Series X only: the game really draws wider. No bars, no stretch.", values: &[("", "16:9"), ("16:10", "16:10 (2304x1440)"), ("21:9", "21:9 (3440x1440)"), ("32:9", "32:9 (5120x1440)"), ("4:3", "4:3 (1920x1440)")], live: false, page: Page::Picture, group: "Console" },
+    Item { var: "LEONIDA_ADAPTER", label: "Graphics card", help: "For a PC with several cards. Default: Windows' choice.", values: &[("", "Windows default"), ("#0", "Card 0"), ("#1", "Card 1"), ("#2", "Card 2")], live: false, page: Page::Picture, group: "Console" },
     // The game patches after VI-Patch that have a switch (docs/vi_patch.md); the loader reads them when it maps the title.
-    Item { var: "LEONIDA_VIPATCH_NO_VIGNETTE", label: "No vignette (VI-Patch)", help: "Takes the dark edges off the picture", values: UNSET_ON, live: false, page: Page::Picture, group: "Look" },
-    Item { var: "LEONIDA_BVH_BUILDER", label: "Ray tracing (real lighting)", help: "Not together with frame generation", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Lighting, group: "Ray tracing" },
+    Item { var: "LEONIDA_VIPATCH_NO_VIGNETTE", label: "Remove dark corners", help: "Removes the darkening at the edges of the picture.", values: UNSET_ON, live: false, page: Page::Picture, group: "Look" },
+    // Frame generation runs with it when asked for (play-nvidia.ps1, `settings_rules`), not on Series X under 20 GB.
+    Item { var: "LEONIDA_BVH_BUILDER", label: "Ray tracing (game)", help: "The game's own rays. Frame generation only if asked for.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Lighting, group: "Ray tracing" },
     // A trial, off by default (`crate::hwrt`): the rays on the card's ray tracing cores, in place of the line above.
-    Item { var: "LEONIDA_HW_RT", label: "Hardware ray tracing (trial)", help: "The rays on the card's ray tracing cores", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Lighting, group: "Ray tracing" },
-    Item { var: "LEONIDA_AMBIENT", label: "Ambient stand-in", help: "Light where the game's own is missing", values: OFF_ON, live: false, page: Page::Lighting, group: "Stand-ins" },
-    Item { var: "LEONIDA_AMBIENT_AIR", label: "Fog cap", help: "How thick the stand-in's air may get", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "None")], live: false, page: Page::Lighting, group: "Stand-ins" },
-    Item { var: "LEONIDA_NULL_SAMPLER_LINEAR", label: "Linear stand-in sampler", help: "", values: UNSET_ON, live: false, page: Page::Lighting, group: "Stand-ins" },
-    Item { var: "LEONIDA_CARD_BUFFERS_MB", label: "Card buffers MB", help: "Memory on the card for the game's buffers", values: &[("1536", "1536"), ("1024", "1024"), ("2048", "2048"), ("512", "512"), ("0", "0 off")], live: false, page: Page::Memory, group: "Card" },
-    Item { var: "LEONIDA_DYNAMIC_SLOTS", label: "Descriptor slots", help: "", values: &[("524288", "524288"), ("262144", "262144"), ("1000000", "1000000")], live: false, page: Page::Memory, group: "Card" },
-    Item { var: "LEONIDA_TEXTURE_NO_WAIT", label: "Texture no wait", help: "", values: OFF_ON, live: false, page: Page::Memory, group: "Textures" },
-    Item { var: "LEONIDA_HEAP_RECHECK_EVERY", label: "Texture recheck (oil test)", help: "", values: &[("", "Off"), ("60", "Every 60 frames"), ("15", "Every 15 frames")], live: false, page: Page::Memory, group: "Textures" },
+    Item { var: "LEONIDA_HW_RT", label: "RT on RT cores (trial)", help: "The rays on the card's RT cores, instead of the line above. A trial.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Lighting, group: "Ray tracing" },
+    Item { var: "LEONIDA_AMBIENT", label: "Fill light (no RT)", help: "Lights dark interiors when ray tracing is off.", values: OFF_ON, live: false, page: Page::Lighting, group: "Fill light" },
+    Item { var: "LEONIDA_AMBIENT_AIR", label: "Fill light haze limit", help: "How hazy the fill light may make the air.", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "None")], live: false, page: Page::Lighting, group: "Fill light" },
+    Item { var: "LEONIDA_NULL_SAMPLER_LINEAR", label: "Smooth fallback filter", help: "Smooth filter for textures the game gave none. For testing.", values: UNSET_ON, live: false, page: Page::Lighting, group: "Fill light" },
+    Item { var: "LEONIDA_CARD_BUFFERS_MB", label: "Video memory for game data", help: "Video memory kept for the game's data, in MB. 0 turns it off.", values: &[("1536", "1536"), ("1024", "1024"), ("2048", "2048"), ("512", "512"), ("0", "0 off")], live: false, page: Page::Memory, group: "Card" },
+    Item { var: "LEONIDA_DYNAMIC_SLOTS", label: "Resource slots", help: "Room for textures in view at once. Raise if textures go missing.", values: &[("524288", "524288"), ("262144", "262144"), ("1000000", "1000000")], live: false, page: Page::Memory, group: "Card" },
+    Item { var: "LEONIDA_TEXTURE_NO_WAIT", label: "Don't wait for textures", help: "Fewer hitches; a texture may show late.", values: OFF_ON, live: false, page: Page::Memory, group: "Textures" },
+    Item { var: "LEONIDA_HEAP_RECHECK_EVERY", label: "Texture recheck", help: "Looks again at loaded textures. Fixes some stale ones, costs time.", values: &[("", "Off"), ("60", "Every 60 frames"), ("15", "Every 15 frames")], live: false, page: Page::Memory, group: "Textures" },
     // On Series X the launcher turns DLSS on with it: the generator's depth and motion vectors come from that upscale.
-    Item { var: "LEONIDA_FRAME_GEN", label: "Frame gen (not with ray tr.)", help: "Live between 2x and 6x once it runs; turning it on needs a restart", values: &[("", "Off"), ("2", "2x"), ("3", "3x"), ("4", "4x"), ("5", "5x"), ("6", "6x")], live: false, page: Page::FrameGeneration, group: "DLSS frame generation" },
+    // Live between 2x and 6x once it runs; turning it on needs a restart (`live`).
+    Item { var: "LEONIDA_FRAME_GEN", label: "DLSS frame generation", help: "3x and more: RTX 50. With ray tracing, only if asked for.", values: &[("", "Off"), ("2", "2x"), ("3", "3x"), ("4", "4x"), ("5", "5x"), ("6", "6x")], live: false, page: Page::FrameGeneration, group: "DLSS frame generation" },
     // Leonida: AMD's FSR 3 frame generation (crate::fsr), 2X, for cards without DLSS frame generation (RTX 20 and 30).
     // Turned on, it applies at the next start (the swap chain is FidelityFX's); off and on again while it runs.
     // `4`: FSR 4's generator where the card is offered it (RDNA 4), FSR 3.1's elsewhere; AUTO: FSR 4 on AMD cards.
-    Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR frame gen 2x (FSR 3, FSR 4 on AMD)", help: "Cards without DLSS frame gen; FSR 4 not tested yet", values: &[("", "Off"), ("1", "FSR 3"), ("4", "FSR 4 (AMD)"), ("auto", "Auto (FSR 4 on AMD)")], live: false, page: Page::FrameGeneration, group: "FSR frame generation" },
-    Item { var: "LEONIDA_MENU_SMOOTH_MOTION", label: "Smooth motion", help: "The driver's own frame generation", values: &[("1", "On"), ("0", "Off")], live: false, page: Page::FrameGeneration, group: "Driver" },
+    Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR frame generation", help: "For cards without DLSS frame generation. FSR 4 not tested yet.", values: &[("", "Off"), ("1", "FSR 3"), ("4", "FSR 4 (AMD)"), ("auto", "Auto (FSR 4 on AMD)")], live: false, page: Page::FrameGeneration, group: "FSR frame generation" },
+    Item { var: "LEONIDA_MENU_SMOOTH_MOTION", label: "Smooth Motion (NVIDIA)", help: "NVIDIA's driver doubles the frames shown. RTX 40 and 50.", values: &[("1", "On"), ("0", "Off")], live: false, page: Page::FrameGeneration, group: "Driver" },
     // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
-    Item { var: "LEONIDA_ASPECT", label: "Window shape", help: "The game draws 16:9; wider windows get bars or a stretch", values: &[("", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "Screen")], live: false, page: Page::Display, group: "Window" },
-    Item { var: "LEONIDA_PRESENT_SCALE", label: "Picture in another shape", help: "How the 16:9 picture fills a wider window", values: &[("", "Auto"), ("fit", "Bars"), ("stretch", "Stretch")], live: true, page: Page::Display, group: "Window" },
+    Item { var: "LEONIDA_ASPECT", label: "Window shape", help: "Wider windows get bars or stretch, unless the game picture is wide.", values: &[("", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "Your screen's")], live: false, page: Page::Display, group: "Window" },
+    Item { var: "LEONIDA_PRESENT_SCALE", label: "Fill the window", help: "How a 16:9 picture fills a wider window.", values: &[("", "Auto"), ("fit", "Black bars"), ("stretch", "Stretch to fill")], live: true, page: Page::Display, group: "Window" },
     // Leonida: the title's window borderless over its monitor from the start (leonida-hle's lifecycle.rs); Alt+Enter
     // switches while it runs either way.
     Item { var: "LEONIDA_FULLSCREEN", label: "Fullscreen (no border)", help: "Alt+Enter switches while the game runs", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
@@ -150,45 +168,87 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_HDR", label: "HDR10", help: "Needs Windows HDR on; applies at the next start", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
     // Leonida: the scene's exposure and shadow lift (`crate::compose`'s `Look`), the interface left as it is; live.
     // After TrustNo1/Darner's EXPOSURE and GRAY SHADOW LIFT rows (GPL-3.0-or-later).
-    Item { var: "LEONIDA_EXPOSURE", label: "Exposure (EV)", help: "Brighter or darker picture, in SDR and HDR; the interface stays as it is", values: &[("-1", "-1"), ("-0.5", "-0.5"), ("", "Off"), ("0.5", "+0.5"), ("1", "+1")], live: true, page: Page::Display, group: "Brightness" },
-    Item { var: "LEONIDA_SHADOW_LIFT", label: "Shadow lift", help: "Lifts dark areas, SDR only; highlights and the interface stay", values: &[("", "Off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3")], live: true, page: Page::Display, group: "Brightness" },
+    Item { var: "LEONIDA_EXPOSURE", label: "Brightness", help: "Brighter or darker picture, SDR and HDR. Menus stay the same.", values: &[("-1", "-1"), ("-0.5", "-0.5"), ("", "0 (normal)"), ("0.5", "+0.5"), ("1", "+1")], live: true, page: Page::Display, group: "Brightness" },
+    Item { var: "LEONIDA_SHADOW_LIFT", label: "Brighter shadows", help: "Lifts dark areas, SDR only. Highlights and menus stay.", values: &[("", "Off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3")], live: true, page: Page::Display, group: "Brightness" },
     // The title's own pace is 60 with the loader's frame-rate patch (`leonida-loader`'s `vipatch.rs`), which is always on.
-    Item { var: "LEONIDA_FPS_CAP", label: "Frame rate cap", help: "The game's own pace is 60", values: &[("", "Game"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "None")], live: true, page: Page::Display, group: "Frame rate" },
-    Item { var: "LEONIDA_FPS_LINE", label: "Fps at the top (F3 pill)", help: "A small frame-rate pill in the top left corner", values: &[("1", "On"), ("0", "Off")], live: true, page: Page::StatsPanel, group: "On screen" },
-    Item { var: "LEONIDA_PANEL", label: "Stats panel (F3)", help: "Every number of the run, for screenshots and support", values: UNSET_ON, live: true, page: Page::StatsPanel, group: "On screen" },
+    Item { var: "LEONIDA_FPS_CAP", label: "Game fps limit", help: "Frames the game draws per second. Frame generation multiplies them.", values: &[("", "60 (game)"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "None")], live: true, page: Page::Display, group: "Frame rate" },
+    Item { var: "LEONIDA_FPS_LINE", label: "Fps counter", help: "A small fps counter, top left. F3 shows or hides it.", values: &[("1", "On"), ("0", "Off")], live: true, page: Page::StatsPanel, group: "On screen" },
+    Item { var: "LEONIDA_PANEL", label: "Full stats panel", help: "Every measure of this session, for screenshots and support.", values: UNSET_ON, live: true, page: Page::StatsPanel, group: "On screen" },
     // `LEONIDA_PANEL_STYLE=classic`: the old dot letters for the panel, the frame-rate line and this menu (`super::hud`).
-    Item { var: "LEONIDA_PANEL_STYLE", label: "Look", help: "Classic: the old dot letters, this menu too", values: &[("", "Launcher"), ("classic", "Classic")], live: false, page: Page::StatsPanel, group: "Look" },
-    Item { var: "LEONIDA_D3D12_DRED", label: "Crash breadcrumbs", help: "Says where the card stopped when it hangs", values: &[("light", "On"), ("", "Off")], live: false, page: Page::Tools, group: "When it crashes" },
-    Item { var: "LEONIDA_NAN_SCRUB", label: "NaN scrub (shaders rebuild)", help: "", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
-    Item { var: "LEONIDA_FETCH_CHECK", label: "Fetch check", help: "", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
-    Item { var: "LEONIDA_RELAY", label: "Relay (speed, triangles)", help: "", values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_RELAY_COPY", label: "Relay copy queue", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_WIDE_BACK", label: "Wide copy back", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_CARD_STEPS", label: "Card steps", help: "", values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_THIN", label: "Thin", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_JOIN_PARTS", label: "Join parts", help: "", values: &[("8", "8"), ("4", "4"), ("16", "16"), ("1", "1")], live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_JOIN_COPIES", label: "Join copies", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_UPLOAD_AHEAD", label: "Upload ahead", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_INDIRECT_WINDOW", label: "Indirect window", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Indirect draws" },
-    Item { var: "LEONIDA_INDIRECT_BATCH", label: "Indirect batch", help: "", values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Indirect draws" },
-    Item { var: "LEONIDA_CARD_REHASH_RUNS", label: "Card rehash runs", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_MAP_THREADS", label: "Map threads", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_TITLE_PRIORITIES", label: "Title thread priorities", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_CARD_AWAKE", label: "Keep card awake", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_SHOW_AFTER", label: "Show after", help: "", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_PIPELINE_WAIT_MS", label: "Shader wait ms", help: "How long a frame waits for a shader being made", values: &[("10000", "10000"), ("30000", "30000"), ("1000", "1000"), ("0", "0 skip")], live: false, page: Page::Advanced, group: "Threads and waits" },
+    Item { var: "LEONIDA_PANEL_STYLE", label: "Panel style", help: "Classic: the old dot letters, this menu too.", values: &[("", "Modern"), ("classic", "Classic (dots)")], live: false, page: Page::StatsPanel, group: "Look" },
+    Item { var: "LEONIDA_D3D12_DRED", label: "Diagnostic mode", help: "For crash reports: logs what the card did. Much slower.", values: &[("light", "On"), ("", "Off")], live: false, page: Page::Tools, group: "When it crashes" },
+    Item { var: "LEONIDA_NAN_SCRUB", label: "Fix black blotches", help: "Removes black blotches on faces and sky. Shaders rebuild (slow).", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
+    Item { var: "LEONIDA_FETCH_CHECK", label: "Copy-back check", help: "Developer check of data read back from the card.", values: OFF_ON, live: false, page: Page::Tools, group: "Checks" },
+    Item { var: "LEONIDA_RELAY", label: "Send mode", help: "1 is the launcher's steady mode: fewer glitches, slower.", values: &[("2", "2 fast"), ("1", "1 steady"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },
+    Item { var: "LEONIDA_RELAY_COPY", label: "Read back on copy queue", help: "Reads card data on the copy queue, not the drawing one.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
+    Item { var: "LEONIDA_WIDE_BACK", label: "Parallel compare", help: "Compares what shaders wrote on several threads.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
+    Item { var: "LEONIDA_CARD_STEPS", label: "Steps on the card", help: "Does some steps on the card instead of waiting on the CPU.", values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },
+    Item { var: "LEONIDA_THIN", label: "Light recording", help: "The game's draw calls are worked out on helper threads.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
+    Item { var: "LEONIDA_JOIN_PARTS", label: "Group submissions", help: "How many pieces of work are sent together.", values: &[("8", "8"), ("4", "4"), ("16", "16"), ("1", "1")], live: false, page: Page::Advanced, group: "Submitting" },
+    Item { var: "LEONIDA_JOIN_COPIES", label: "Merge copies", help: "Joins buffer copies that follow each other.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
+    Item { var: "LEONIDA_UPLOAD_AHEAD", label: "Textures sent early", help: "Sends new textures early on their own queue.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
+    Item { var: "LEONIDA_INDIRECT_WINDOW", label: "Indirect draws: window", help: INDIRECT, values: OFF_ON, live: false, page: Page::Advanced, group: "Indirect draws" },
+    Item { var: "LEONIDA_INDIRECT_BATCH", label: "Indirect draws: by batch", help: INDIRECT, values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Indirect draws" },
+    Item { var: "LEONIDA_CARD_REHASH_RUNS", label: "Check data in blocks", help: "Hashes changed data in runs, not range by range.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
+    Item { var: "LEONIDA_MAP_THREADS", label: "Memory mapping threads", help: "How the card's memory pages are mapped.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
+    Item { var: "LEONIDA_TITLE_PRIORITIES", label: "Game thread priorities", help: "Off: the game's own priorities.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
+    Item { var: "LEONIDA_CARD_AWAKE", label: "Keep GPU clocks up", help: "Keeps the card's clocks up between frames. Uses more power.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
+    Item { var: "LEONIDA_SHOW_AFTER", label: "Show textures when loaded", help: "A new texture shows only once its upload is done.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
+    Item { var: "LEONIDA_PIPELINE_WAIT_MS", label: "Shader wait (ms)", help: "0: objects without a ready shader are skipped for a moment.", values: &[("10000", "10000"), ("30000", "30000"), ("1000", "1000"), ("0", "0 (don't wait)")], live: false, page: Page::Advanced, group: "Threads and waits" },
 ];
 
 /// The Controls page: what each key and button does (nothing to change).
-const CONTROLS: [(&str, &str, &str); 6] = [
+const CONTROLS: [(&str, &str, &str); 7] = [
     ("Settings (this menu)", "Keyboard, or the pad", "F1 / RB + d-pad right"),
     ("Stats", "Off, the fps pill, the full panel", "F3"),
     ("Trainer menu", "Keyboard, or the pad", "F4 / RB + d-pad left"),
     ("Fullscreen", "Borderless over the screen, or a window", "Alt+Enter"),
     ("Mouse look", "Click the window; Esc gives the mouse back", "Click"),
-    ("Pages of this menu", "Next and previous", "Tab / LB, RB"),
+    ("Pages of this menu", "Next and previous", "Q, E / Tab / LB, RB"),
+    ("Mouse in this menu", "Point and click; the wheel scrolls", "Mouse"),
 ];
 
+/// Leonida: the settings each switch of the play script makes (play-nvidia.ps1's `$switchSettings`, the switches
+/// `LEONIDA_MENU_ARGS` replays): a setting one of them makes is the launcher's (or the command line's) at a start
+/// that is not the menu's own restart, and the menu's choice for it is not used there.
+const SWITCH_SETTINGS: &[(&str, &[&str])] = &[
+    ("SeriesX", &[CONSOLE]),
+    ("NoSmoothMotion", &["LEONIDA_MENU_SMOOTH_MOTION"]),
+    ("Resolution", &["LEONIDA_RENDER_SCALE", "LEONIDA_RENDER_SCALE_MIN", "LEONIDA_OWN_UPSCALER", "LEONIDA_UPSCALE"]),
+    ("Lowest", &["LEONIDA_RENDER_SCALE", "LEONIDA_RENDER_SCALE_MIN", "LEONIDA_OWN_UPSCALER", "LEONIDA_UPSCALE"]),
+    ("Dlss", &["LEONIDA_RENDER_SCALE", "LEONIDA_RENDER_SCALE_MIN", "LEONIDA_UPSCALE", "LEONIDA_OWN_UPSCALER"]),
+    ("NoDlss", &["LEONIDA_UPSCALE"]),
+    ("FrameGen", &["LEONIDA_FRAME_GEN", "LEONIDA_FSR_FRAMEGEN"]),
+    ("NoFrameGen", &["LEONIDA_FRAME_GEN"]),
+    ("FsrFrameGen", &["LEONIDA_FSR_FRAMEGEN", "LEONIDA_FRAME_GEN"]),
+    ("Fullscreen", &["LEONIDA_FULLSCREEN"]),
+    ("Aspect", &["LEONIDA_ASPECT"]),
+    ("PresentScale", &["LEONIDA_PRESENT_SCALE"]),
+    ("Adapter", &["LEONIDA_ADAPTER"]),
+    ("RayTracing", &["LEONIDA_BVH_BUILDER", "LEONIDA_HW_RT", "LEONIDA_AMBIENT"]),
+    ("HardwareRT", &["LEONIDA_HW_RT", "LEONIDA_BVH_BUILDER", "LEONIDA_AMBIENT"]),
+    ("Quality", &["LEONIDA_RELAY", "LEONIDA_CARD_STEPS"]),
+];
+
+/// Where `var` is set at a start by the play script's arguments `args` (`LEONIDA_MENU_ARGS`), over the menu's file:
+/// `-More`'s table (the launcher's advanced options), or a switch that makes it. `None`: the menu's choice is used.
+fn set_by(var: &str, args: &str) -> Option<String> {
+    if let Some(at) = args.find("-More @{") {
+        let table = &args[at..];
+        let table = &table[..table.find('}').map_or(table.len(), |e| e + 1)];
+        let quoted = format!("'{var}'=");
+        if table.contains(&quoted) {
+            return Some(tr("the launcher's advanced options (-More)").to_owned());
+        }
+    }
+    let words = args.split_whitespace().filter_map(|w| w.strip_prefix('-'));
+    for word in words {
+        if let Some((name, _)) = SWITCH_SETTINGS.iter().find(|(name, vars)| name.eq_ignore_ascii_case(word) && vars.contains(&var)) {
+            return Some(trf("the launcher's {switch} option", &[("switch", &format!("-{name}"))]));
+        }
+    }
+    None
+}
 /// The buttons along the bottom of the menu in the launcher's look, after the settings in the picking order.
 const BUTTONS: [(&str, leonida_menu::settings::ButtonKind); 3] = [
     ("Reset", leonida_menu::settings::ButtonKind::Warn),
@@ -318,7 +378,8 @@ fn keys() -> &'static Mutex<Vec<Press>> {
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             // (F3 for `super::hud`, in the launcher's look; the classic panel asks for it itself.)
-            const WATCHED: [u16; 9] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_F3];
+            const WATCHED: [u16; 11] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_F3, KEY_Q, KEY_E];
+            let mut left_was = false;
             let (mut board, mut pad) = (Presses::default(), Presses::default());
             let mut pads = leonida_menu::poll::Pads::default();
             let mut bumper = settings_pad::Bumper::default();
@@ -366,15 +427,75 @@ fn keys() -> &'static Mutex<Vec<Press>> {
                 if !out.is_empty() {
                     keys().lock().unwrap_or_else(|e| e.into_inner()).extend(out);
                 }
+                // Leonida: the mouse over the open menu, where it points in the window (from 0 to 1 across its
+                // client area) and the left button's clicks.
+                if ours && crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                    let at = pointer();
+                    // SAFETY: a plain query.
+                    let left = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
+                    let mut m = mouse().lock().unwrap_or_else(|e| e.into_inner());
+                    m.at = at;
+                    if left && !left_was
+                        && let Some(at) = at
+                    {
+                        m.clicks.push(at);
+                    }
+                    left_was = left;
+                } else {
+                    left_was = true;
+                }
             }
         });
         Mutex::new(Vec::new())
     })
 }
 
+/// Q and E turn the pages (as Shift+Tab and Tab do).
+const KEY_Q: u16 = 0x51;
+const KEY_E: u16 = 0x45;
+
+/// Leonida: the mouse over the open menu, sampled by the key thread: where it points in the window (0 to 1 across
+/// its client area) and the clicks of the left button since the last frame.
+#[derive(Default)]
+struct Pointer {
+    at: Option<(f32, f32)>,
+    clicks: Vec<(f32, f32)>,
+}
+
+fn mouse() -> &'static Mutex<Pointer> {
+    static MOUSE: OnceLock<Mutex<Pointer>> = OnceLock::new();
+    MOUSE.get_or_init(|| Mutex::new(Pointer::default()))
+}
+
+/// Where the cursor is in the window in front (ours), from 0 to 1 across its client area; `None` outside it.
+fn pointer() -> Option<(f32, f32)> {
+    let (mut point, mut rect) = (POINT::default(), RECT::default());
+    // SAFETY: plain queries; the outputs are local.
+    let ok = unsafe {
+        let window = GetForegroundWindow();
+        GetCursorPos(&mut point) != 0 && ScreenToClient(window, &mut point) != 0 && GetClientRect(window, &mut rect) != 0
+    };
+    if !ok || rect.right <= 0 || rect.bottom <= 0 {
+        return None;
+    }
+    let (x, y) = (point.x as f32 / rect.right as f32, point.y as f32 / rect.bottom as f32);
+    ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then_some((x, y))
+}
+
+/// The point of the menu (its own pixels) under the window's point `at` (0 to 1 across it), the menu standing at
+/// `origin` on a picture of `size`.
+fn menu_point(at: (f32, f32), origin: (i32, i32), size: (u32, u32)) -> (f32, f32) {
+    (at.0 * size.0 as f32 - origin.0 as f32, at.1 * size.1 as f32 - origin.1 as f32)
+}
+
 /// The box's size in pixels.
 const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+}
+
+/// Whether the classic look's dot letters have a picture for `c` (`#` stands for the missing ones).
+fn drawn(c: char) -> bool {
+    c == '#' || (c.is_ascii() && glyph((c as u8).to_ascii_uppercase()) != glyph(b'#'))
 }
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
@@ -500,6 +621,14 @@ pub(super) struct Menu {
     painter: hud::Painter,
     overlay: trainer::Overlay,
     size: (u32, u32),
+    /// Leonida: the mouse: what it is over, the first entry shown when the wheel moved the list, where the parts of
+    /// the newest picture stand (the painter's thread writes it), and where that picture stands on the picture.
+    hover: Option<Spot>,
+    first: Option<usize>,
+    layout: Arc<Mutex<Layout>>,
+    origin: (i32, i32),
+    /// Leonida: the game's picture blurred and darkened behind the open menu (`super::menu_blur`).
+    backdrop: super::menu_blur::Backdrop,
 }
 
 // SAFETY: as `trainer::Overlay`: free-threaded objects, used under the presenter's lock.
@@ -529,6 +658,11 @@ impl Menu {
             painter: hud::Painter::new("F1 menu painter"),
             overlay: trainer::Overlay::idle(),
             size: (1920, 1080),
+            hover: None,
+            first: None,
+            layout: Arc::new(Mutex::new(Layout::default())),
+            origin: (0, 0),
+            backdrop: super::menu_blur::Backdrop::default(),
         }
     }
 
@@ -574,23 +708,47 @@ impl Menu {
             .count()
     }
 
+    /// The entries of page `page` as the launcher's look shows them: a group's heading before its first setting,
+    /// each setting with its index in [`ITEMS`].
+    fn page_entries(&self, page: Page) -> Vec<(Option<usize>, &'static str)> {
+        let mut out = Vec::new();
+        let mut group = "";
+        for i in self.page_items(page) {
+            let item = &ITEMS[i];
+            if item.group != group {
+                group = item.group;
+                out.push((None, group));
+            }
+            out.push((Some(i), ""));
+        }
+        out
+    }
+
+    /// The row of the page shown (its settings, then [`BUTTONS`]) that entry `entry` of the view is.
+    fn row_of_entry(&self, entry: usize) -> Option<usize> {
+        let page = PAGES[self.page.min(PAGES.len() - 1)].0;
+        let entries = self.page_entries(page);
+        let item = entries.get(entry)?.0?;
+        self.page_items(page).iter().position(|&i| i == item)
+    }
+
     /// The menu in the launcher's look, as `leonida_menu::settings` paints it.
     fn view(&self) -> MenuView {
         let page = PAGES[self.page.min(PAGES.len() - 1)].0;
         let items = self.page_items(page);
         let mut entries = Vec::new();
         let mut selected = None;
-        let mut group = "";
-        for (n, &i) in items.iter().enumerate() {
-            let item = &ITEMS[i];
-            if item.group != group {
-                group = item.group;
+        let mut detail = None;
+        for (item, group) in self.page_entries(page) {
+            let Some(i) = item else {
                 entries.push(Entry::Group(tr(group).to_owned()));
-            }
-            if n == self.row {
+                continue;
+            };
+            if items.get(self.row) == Some(&i) {
                 selected = Some(entries.len());
+                detail = Some(self.detail(i));
             }
-            entries.push(Entry::Setting(setting_card(item, &self.values[i], &self.started[i])));
+            entries.push(Entry::Setting(setting_card(&ITEMS[i], &self.values[i], &self.started[i])));
         }
         if page == Page::Controls {
             entries.push(Entry::Group(tr("Keys and buttons").to_owned()));
@@ -624,9 +782,20 @@ impl Menu {
             button: self.row.checked_sub(items.len()),
             device: self.device,
             lang: leonida_menu::i18n::current(),
+            detail,
+            hover: self.hover,
+            first: self.first,
         }
     }
 
+    /// The panel on the right for setting `i`: what it does, its choices, and how it stands this run.
+    fn detail(&self, i: usize) -> Detail {
+        let item = &ITEMS[i];
+        let card = setting_card(item, &self.values[i], &self.started[i]);
+        let shown_now = setting_card(item, &self.started[i], &self.started[i]).shown;
+        let lines = status_lines(item, &self.values[i], &self.started[i], &shown_now, &get("LEONIDA_MENU_ARGS"), live(item));
+        Detail { title: card.label, text: card.help, choices: card.values, chosen: card.chosen, status: lines }
+    }
     /// A key of the launcher's look while the menu is open.
     fn styled_key(&mut self, vk: u16) {
         let items = self.page_items(PAGES[self.page].0);
@@ -640,10 +809,72 @@ impl Menu {
             VK_LEFT => self.row = items.len() + (self.row - items.len() + BUTTONS.len() - 1) % BUTTONS.len(),
             VK_RIGHT => self.row = items.len() + (self.row - items.len() + 1) % BUTTONS.len(),
             VK_RETURN => self.run(BUTTON_ACTIONS[self.row - items.len()]),
-            VK_TAB => (self.page, self.row) = ((self.page + 1) % PAGES.len(), 0),
-            PREVIOUS_PAGE => (self.page, self.row) = ((self.page + PAGES.len() - 1) % PAGES.len(), 0),
+            VK_TAB | KEY_E => self.turn_to((self.page + 1) % PAGES.len()),
+            PREVIOUS_PAGE | KEY_Q => self.turn_to((self.page + PAGES.len() - 1) % PAGES.len()),
             _ => {}
         }
+        // The keys move the picked one: the list follows it again.
+        self.first = None;
+    }
+
+    /// Shows page `page`, its first line picked.
+    fn turn_to(&mut self, page: usize) {
+        (self.page, self.row, self.first, self.hover) = (page.min(PAGES.len() - 1), 0, None, None);
+    }
+
+    /// Leonida: the mouse at the menu's point (`x`, `y`): what it is over lit, and on a click what is there done:
+    /// a tab shows its page, a choice is taken, an arrow steps, a card is picked, a button runs. Whether the menu
+    /// changed.
+    fn pointed(&mut self, (x, y): (f32, f32), click: bool) -> bool {
+        let layout = self.layout.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let hover = leonida_menu::settings::spot(&layout, x, y);
+        let mut changed = std::mem::replace(&mut self.hover, hover) != hover;
+        if !click {
+            return changed;
+        }
+        let Some(hit) = leonida_menu::settings::hit(&layout, x, y) else { return changed };
+        let items = self.page_items(PAGES[self.page].0);
+        changed = true;
+        match hit {
+            Hit::Tab(page) => self.turn_to(page),
+            Hit::Button(b) if b < BUTTONS.len() => {
+                self.row = items.len() + b;
+                self.run(BUTTON_ACTIONS[b]);
+            }
+            Hit::Button(_) => {}
+            Hit::Choice { entry, value } => {
+                if let Some(row) = self.row_of_entry(entry) {
+                    self.row = row;
+                    self.choose(items[row], value);
+                }
+            }
+            Hit::Step { entry, step } => {
+                if let Some(row) = self.row_of_entry(entry) {
+                    self.row = row;
+                    self.change(items[row], step);
+                }
+            }
+            Hit::Entry(entry) => {
+                if let Some(row) = self.row_of_entry(entry) {
+                    self.row = row;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Leonida: the wheel turned `notches` (up: more than 0): the list moves by an entry a notch.
+    fn wheel(&mut self, notches: i32) {
+        let (first, last, total) = {
+            let layout = self.layout.lock().unwrap_or_else(|e| e.into_inner());
+            (layout.first, layout.last, self.view().entries.len())
+        };
+        let first = (first as i64 - i64::from(notches)).clamp(0, total.saturating_sub(1) as i64) as usize;
+        // (Past the end: `leonida_menu::settings::window_from` keeps the last card at the bottom.)
+        if last >= total && notches < 0 {
+            return;
+        }
+        self.first = Some(first);
     }
 
     /// Runs a button or an action line.
@@ -686,7 +917,8 @@ impl Menu {
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            // (The dot letters have no apostrophe or percent sign: a character without a picture is left out.)
+            out.push(line.chars().filter(|&c| drawn(c)).take(COLUMNS as usize).collect());
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
@@ -694,6 +926,17 @@ impl Menu {
         out.push(String::new());
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out
+    }
+
+    /// Sets item `i` to its value number `value` (a click on a segmented control).
+    fn choose(&mut self, i: usize, value: usize) {
+        let item = &ITEMS[i];
+        let Some((v, _)) = item.values.get(value) else { return };
+        self.values[i] = (*v).to_owned();
+        if live(item) {
+            self.apply_live(i);
+        }
+        self.note.clear();
     }
 
     /// Changes item `i` by `step` (+1 / -1) through its values.
@@ -845,6 +1088,7 @@ impl Menu {
 
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
+        self.mouse_frame();
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {
             return;
@@ -893,6 +1137,52 @@ impl Menu {
         }
     }
 
+    /// Leonida: the mouse since the last frame, while the menu is open in the launcher's look: where it points, its
+    /// clicks and the wheel (`crate::MENU_WHEEL`, from the window procedures).
+    fn mouse_frame(&mut self) {
+        let wheel = crate::MENU_WHEEL.swap(0, Ordering::Relaxed);
+        let (at, clicks) = {
+            let mut m = mouse().lock().unwrap_or_else(|e| e.into_inner());
+            (m.at, std::mem::take(&mut m.clicks))
+        };
+        if !Self::open() || !self.styled() || self.painted.is_none() {
+            self.hover = None;
+            return;
+        }
+        let (origin, size) = (self.origin, self.size);
+        for click in clicks {
+            if self.pointed(menu_point(click, origin, size), true) {
+                self.changed = true;
+            }
+        }
+        let point = at.map(|at| menu_point(at, origin, size));
+        let moved = match point {
+            Some(p) => self.pointed(p, false),
+            None => std::mem::take(&mut self.hover).is_some(),
+        };
+        // A notch is 120.
+        let notches = wheel / 120;
+        if notches != 0 {
+            self.wheel(notches);
+        }
+        if moved || notches != 0 {
+            self.changed = true;
+        }
+    }
+
+    /// Leonida: before the overlays, the game's picture in `back` (a swap chain buffer of `size` and `format` in the
+    /// copy-destination state, left in it) blurred and darkened while the menu is open in the launcher's look
+    /// (`LEONIDA_MENU_BLUR`, on; `0`: darkened only). Under frame generation this is the real frame: the menu itself
+    /// goes on the overlays' layer after it.
+    pub(super) fn backdrop(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, size: (u32, u32), format: DXGI_FORMAT) {
+        if !Self::open() || !self.styled() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        self.backdrop.draw(host, list, back, size, format);
+    }
+
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
         if self.failed {
@@ -912,13 +1202,18 @@ impl Menu {
             if std::mem::take(&mut self.changed) || self.painted.is_none() {
                 self.painted = Some(String::new());
                 let view = self.view();
+                let laid_out = Arc::clone(&self.layout);
                 self.painter.submit(Box::new(move |fonts| {
-                    let s = leonida_menu::settings::scale(height);
-                    leonida_menu::hud::layers(leonida_menu::settings::paint(&view, height, fonts), s)
+                    // A window over the game, at most 70 % of its width and 75 % of its height.
+                    let s = leonida_menu::settings::scale_for(width, height);
+                    let (canvas, _, layout) = leonida_menu::settings::paint_scaled(&view, s, fonts);
+                    *laid_out.lock().unwrap_or_else(|e| e.into_inner()) = layout;
+                    leonida_menu::hud::layers(canvas, s)
                 }));
             }
             if let Some((version, layers)) = self.painter.latest() {
                 let at = leonida_menu::settings::origin(width, height, (layers.width, layers.height));
+                self.origin = at;
                 #[cfg(feature = "diagnostics")]
                 let _ours = crate::replay::record::unrecorded();
                 self.overlay.draw_picture(host, list, back, (width, height), format, version, layers, at);
@@ -997,17 +1292,12 @@ impl Menu {
     }
 }
 
-/// Whether `item`'s name is translated: the Advanced page's are the
-/// renderer's switches, named as the code and the support know them.
-fn label_translated(item: &Item) -> bool {
-    item.page != Page::Advanced
-}
 
 /// The card of `item` set to `value` (`started`: at the start), in this run's language (`leonida_menu::i18n`).
 fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
     let chosen = index_of(item, value);
     Setting {
-        label: if label_translated(item) { tr(item.label) } else { item.label }.to_owned(),
+        label: tr(item.label).to_owned(),
         help: if item.var == "LEONIDA_HDR" && super::hdr::state_shown() {
             hdr_help(super::hdr::status())
         } else {
@@ -1022,6 +1312,30 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
         mark: if live(item) { Mark::Live } else { Mark::Restart },
         changed: value != started,
     }
+}
+
+/// Leonida: the status lines of the detail panel for `item` chosen `value` in the menu, `started` at this start
+/// (shown as `shown_now`), the play script's arguments `args` (`LEONIDA_MENU_ARGS`) and whether a change shows at
+/// once (`live`): set elsewhere (the menu's choice is not used), changes the picture now or applies at the next
+/// start, what runs this run when the menu's choice differs, and for the Advanced page the variable support asks for.
+fn status_lines(item: &Item, value: &str, started: &str, shown_now: &str, args: &str, live: bool) -> Vec<(String, Tone)> {
+    let mut lines = Vec::new();
+    if let Some(source) = set_by(item.var, args) {
+        lines.push((trf("Set by {source}: the menu's choice is not used", &[("source", &source)]), Tone::Warn));
+    }
+    if live {
+        lines.push((tr("Changes the picture now").to_owned(), Tone::Ok));
+    } else {
+        let waiting = value != started;
+        lines.push((tr("Applied at the next start").to_owned(), if waiting { Tone::Warn } else { Tone::Info }));
+        if waiting {
+            lines.push((trf("This run: {value}", &[("value", shown_now)]), Tone::Info));
+        }
+    }
+    if item.page == Page::Advanced {
+        lines.push((trf("Variable for support: {name}", &[("name", item.var)]), Tone::Info));
+    }
+    lines
 }
 
 /// Leonida: the rows of the Brightness group (`crate::compose`'s exposure and shadow lift).
@@ -1154,13 +1468,11 @@ mod tests {
     #[test]
     fn every_text_of_the_menu_is_translated() {
         use leonida_menu::i18n::known;
-        // What has letters to translate (not `2x`, `0.25`, `16:9`); the Advanced page's names are the switches'.
+        // What has letters to translate (not `2x`, `0.25`, `16:9`).
         let words = |s: &str| s.chars().filter(|c| c.is_alphabetic()).count() > 1;
         let mut texts: Vec<&str> = Vec::new();
         for item in ITEMS {
-            if label_translated(item) {
-                texts.push(item.label);
-            }
+            texts.push(item.label);
             texts.push(item.help);
             texts.push(item.group);
             texts.extend(item.values.iter().map(|(_, name)| *name));
@@ -1173,6 +1485,17 @@ mod tests {
         }
         texts.extend(BUTTONS.iter().map(|(t, _)| *t));
         texts.extend(["Keys and buttons", "Default", "1 change waiting", "{n} changes waiting"]);
+        // The detail panel's own words (`leonida_menu::settings`, `status_lines`, `set_by`).
+        texts.extend([
+            "Choices",
+            "Changes the picture now",
+            "Applied at the next start",
+            "This run: {value}",
+            "Set by {source}: the menu's choice is not used",
+            "the launcher's advanced options (-More)",
+            "the launcher's {switch} option",
+            "Variable for support: {name}",
+        ]);
         // The HDR10 row's help line in each state (`hdr_help`).
         use super::super::hdr::{Status, status_line};
         for status in [
@@ -1199,6 +1522,84 @@ mod tests {
         const TOKENS: [&str; 4] = ["DLSS", "Series S", "Series X", "Alt+Enter"];
         let missing: Vec<&&str> = texts.iter().filter(|t| words(t) && !TOKENS.contains(t) && !known(t)).collect();
         assert!(missing.is_empty(), "not in leonida_menu's i18n table: {missing:?}");
+    }
+
+    #[test]
+    fn the_detail_panel_says_when_a_setting_applies_and_who_sets_it() {
+        let by_var = |var: &str| ITEMS.iter().find(|i| i.var == var).unwrap();
+        let texts = |lines: &[(String, Tone)]| lines.iter().map(|(t, tone)| (t.clone(), *tone)).collect::<Vec<_>>();
+        // A restart setting left as it is: applies at the next start, nothing else.
+        let upscale = by_var("LEONIDA_UPSCALE");
+        assert_eq!(texts(&status_lines(upscale, "dlss", "dlss", "DLSS", "", false)), [(tr("Applied at the next start").to_owned(), Tone::Info)]);
+        // Changed: it waits, and this run still has the start's value.
+        let lines = status_lines(upscale, "stretch", "dlss", "DLSS", "", false);
+        assert_eq!(lines[0], (tr("Applied at the next start").to_owned(), Tone::Warn));
+        assert_eq!(lines[1], (trf("This run: {value}", &[("value", "DLSS")]), Tone::Info));
+        // Live: changes now, no "this run".
+        let cap = by_var("LEONIDA_FPS_CAP");
+        assert_eq!(texts(&status_lines(cap, "30", "", "60", "", true)), [(tr("Changes the picture now").to_owned(), Tone::Ok)]);
+        // Set by the launcher: -More's table, or a switch that makes it.
+        let args = "-Exe 'x.exe' -Build release -Dlss 'quality' -More @{'LEONIDA_FPS_CAP'='30'; 'LEONIDA_THIN'='1'} -MenuRestart";
+        assert_eq!(set_by("LEONIDA_FPS_CAP", args).as_deref(), Some(tr("the launcher's advanced options (-More)")));
+        assert_eq!(set_by("LEONIDA_RENDER_SCALE", args), Some(trf("the launcher's {switch} option", &[("switch", "-Dlss")])));
+        assert_eq!(set_by("LEONIDA_PANEL", args), None, "not in the arguments: the menu's");
+        assert_eq!(set_by("LEONIDA_FPS_CAP", ""), None);
+        let lines = status_lines(cap, "60", "30", "30", args, true);
+        assert_eq!(lines[0].1, Tone::Warn);
+        assert!(lines[0].0.contains("-More"), "{lines:?}");
+        // The Advanced page names its variable for support.
+        let thin = by_var("LEONIDA_THIN");
+        let lines = status_lines(thin, "1", "1", "On", "", false);
+        assert_eq!(lines.last().unwrap(), &(trf("Variable for support: {name}", &[("name", "LEONIDA_THIN")]), Tone::Info));
+        // In the view: the picked setting's panel.
+        let menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
+        let detail = menu.view().detail.expect("a setting is picked");
+        assert_eq!(detail.title, tr(ITEMS[menu.page_items(Page::Picture)[0]].label));
+        assert_eq!(detail.chosen, Some(0));
+    }
+
+    #[test]
+    fn a_click_picks_and_changes_what_it_is_on() {
+        use leonida_menu::style::Rect;
+        let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
+        // A layout as the painter would leave it: two tabs, the first setting's card with two choices, one button.
+        let first = menu.page_items(Page::Picture)[0];
+        let layout = Layout {
+            size: (100, 100),
+            tabs: vec![Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(10.0, 0.0, 10.0, 10.0)],
+            cards: vec![(1, Rect::new(0.0, 20.0, 100.0, 20.0))],
+            choices: vec![(1, 1, Rect::new(60.0, 25.0, 10.0, 10.0))],
+            steps: vec![(1, -1, Rect::new(40.0, 25.0, 10.0, 10.0))],
+            buttons: vec![Rect::new(0.0, 0.0, 0.0, 0.0), Rect::new(0.0, 0.0, 0.0, 0.0), Rect::new(0.0, 0.0, 0.0, 0.0)],
+            ..Default::default()
+        };
+        *menu.layout.lock().unwrap() = layout;
+        // Hovering lights, a click on a choice takes it.
+        assert!(menu.pointed((5.0, 30.0), false));
+        assert_eq!(menu.hover, Some(Spot::Entry(1)));
+        menu.pointed((65.0, 30.0), true);
+        assert_eq!(menu.values[first], ITEMS[first].values[1].0);
+        assert_eq!(menu.row, 0);
+        // The arrow back steps.
+        menu.pointed((45.0, 30.0), true);
+        assert_eq!(menu.values[first], ITEMS[first].values[0].0);
+        // A tab shows its page.
+        menu.pointed((15.0, 5.0), true);
+        assert_eq!((menu.page, menu.row), (1, 0));
+        // Nothing there: nothing done.
+        assert!(!menu.pointed((99.0, 99.0), true));
+        // The window's point to the menu's: the menu at (10, 20) on a 200 by 100 picture.
+        assert_eq!(menu_point((0.5, 0.5), (10, 20), (200, 100)), (90.0, 30.0));
+    }
+
+    #[test]
+    fn q_and_e_turn_the_pages() {
+        let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
+        menu.styled_key(KEY_E);
+        assert_eq!(menu.page, 1);
+        menu.styled_key(KEY_Q);
+        menu.styled_key(KEY_Q);
+        assert_eq!(menu.page, PAGES.len() - 1);
     }
 
     #[test]
@@ -1278,9 +1679,10 @@ mod tests {
             let item = ITEMS.iter().find(|i| i.var == var).unwrap();
             assert!(item.live, "{var}");
             assert_eq!((item.page, item.group), (Page::Display, "Brightness"), "{var}");
-            assert_eq!(item.values[index_of(item, "").expect("off is a value")].1, "Off", "{var}");
+            let neutral = item.values[index_of(item, "").expect("unset is a value")].1;
+            assert!(["Off", "0 (normal)"].contains(&neutral), "{var}");
             let card = setting_card(item, "", "");
-            assert_eq!((card.mark, card.shown.as_str()), (Mark::Live, tr("Off")), "{var}");
+            assert_eq!((card.mark, card.shown.as_str()), (Mark::Live, tr(neutral)), "{var}");
         }
         use super::super::hdr::Status;
         assert_eq!(hdr_help(Status::On(1000)), trf("HDR on: peak {n} nits", &[("n", "1000")]));

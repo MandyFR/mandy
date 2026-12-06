@@ -7105,6 +7105,7 @@ mod hud;
 mod trainer;
 // Leonida: our overlays on a layer of their own under frame generation (`LEONIDA_HUD_AFTER_FG`).
 mod ui_layer;
+mod menu_blur;
 mod place;
 mod send;
 mod preludes;
@@ -16254,6 +16255,9 @@ impl Host {
                 ui_layer::Path::Buffer => None,
                 _ => p.ui_layer.begin(self, copy, shown, format),
             };
+            // Leonida: while the F1 menu is open the game's picture behind it is blurred and darkened, in the buffer
+            // itself (the real frame under frame generation), before the overlays (`menu_blur`).
+            p.menu.backdrop(self, copy, &back, shown, format);
             let target = layer.as_ref().unwrap_or(&back);
             p.panel.draw(self, copy, target, shown, format);
             p.hud.draw(self, copy, target, shown, format);
@@ -17210,6 +17214,10 @@ extern "system" fn window_proc(
         // SAFETY: a null cursor hides it while it is over this window.
         unsafe { SetCursor(None) };
         return LRESULT(1);
+    }
+    // Leonida: while the F1 menu is open, the wheel scrolls it (`crate::MENU_WHEEL`).
+    if crate::menu_takes_mouse(message, wparam.0) {
+        return LRESULT(0);
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
