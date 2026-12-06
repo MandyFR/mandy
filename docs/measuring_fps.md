@@ -73,6 +73,41 @@ diagnostic row fails the report because it can change which boundaries or phases
 
 Census totals count clamp passes. Use GPU timestamps to measure how long those passes took.
 
+## Measure named Present windows offline
+
+Use the timing file from a single run with the diagnostics switch `LEONIDA_FRAME_TIMES`.
+Give each window a name and its timestamped start and end from that same run, in Unix
+microseconds. The tool measures intervals between the runtime's recorded Present markers.
+
+Save this generated timing file as `frames.txt` to try the command below.
+
+~~~text
+10 1000000
+11 1050000
+12 1300000
+13 1550001
+14 1600001
+15 1680001
+~~~
+
+~~~powershell
+python -I scripts/present_windows.py frames.txt --window phase-a 1000000 1550001 --window phase-b 1550001 1680001
+~~~
+
+The JSON report lists the number of whole intervals, median, nearest-rank P99 and number
+longer than 250 ms for each complete window. An interval needs both timestamps inside
+the window. A timestamp on either boundary is included, so adjacent windows can share
+a boundary without counting the same interval. `over250` counts intervals strictly longer
+than 250 ms.
+
+Use a timing file with at least two complete rows. It must bracket both boundaries with a
+continuous sequence of frame numbers.
+An unbounded window, a missing frame or a window with no whole intervals gets a status
+with no metrics. An unfinished final row is ignored. Exit code 0 means every window is
+complete, 1 means at least one window has no metrics and 2 means invalid input. The report
+contains the supplied window names and aggregate timings. Use generated data and neutral
+names in public examples.
+
 ## 3. When only separate runs will do
 
 A change of code, or a switch that cannot be turned in play, needs separate runs:

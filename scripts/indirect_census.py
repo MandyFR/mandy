@@ -9,13 +9,13 @@ import json
 import math
 from pathlib import Path
 import re
-import statistics
 import sys
 import tempfile
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ab_cpu
+from present_windows import interval_stats, parse_frames
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from report_paths import same_report_path
@@ -24,7 +24,6 @@ from report_paths import same_report_path
 BLOCK = 300
 WARM_UP_US = 1_000_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
-FRAME_ROW = re.compile(r"(\d+) (\d+)")
 LOG_ROW = re.compile(r"(\S+)\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+([\w:]+):\s*(.*)")
 LOG_TARGET = re.compile(r"(?:^|\s)(leonida_gpu::(?:frame|indirect::census|ab)):\s*")
 PRESENT = re.compile(r"present token=(\d+)")
@@ -71,22 +70,6 @@ def utc_us(stamp):
         raise ValueError("timestamp needs a UTC offset")
     delta = at - EPOCH
     return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
-
-
-def parse_frames(lines):
-    ids, times = [], []
-    for line in lines:
-        match = FRAME_ROW.fullmatch(line.strip())
-        if not match:
-            raise ValueError("malformed frames.txt row")
-        frame, time = map(int, match.groups())
-        if frame < 1 or time < 1 or (ids and (frame <= ids[-1] or time <= times[-1])):
-            raise ValueError("frames.txt frame numbers and UTC timestamps must strictly increase")
-        ids.append(frame)
-        times.append(time)
-    if len(ids) < 2:
-        raise ValueError("frames.txt needs at least two timestamps to bound a Present")
-    return ids, times
 
 
 def counters(text, names):
@@ -239,11 +222,8 @@ class PresentTrace:
     def summary(self, first, last, *, include_previous=False):
         # CPU phases count the interval ending at the first included Present.
         start = first if include_previous else first + 1
-        samples = sorted(self.times[i] - self.times[i - 1] for i in range(start, last + 1))
-        return {"first_frame": self.ids[first], "last_frame": self.ids[last], "intervals": len(samples),
-                "median_ms": statistics.median(samples) / 1000 if samples else None,
-                "p99_ms": samples[math.ceil(0.99 * len(samples)) - 1] / 1000 if samples else None,
-                "over250": sum(sample > 250_000 for sample in samples)}
+        samples = (self.times[i] - self.times[i - 1] for i in range(start, last + 1))
+        return {"first_frame": self.ids[first], "last_frame": self.ids[last], **interval_stats(samples)}
 
 
 def align_census(rows, trace):
