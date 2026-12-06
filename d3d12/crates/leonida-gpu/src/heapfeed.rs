@@ -1427,49 +1427,23 @@ fn taking() -> bool {
     PART[1].load(Ordering::Acquire) != 0 && HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
 }
 
-fn make_card(device: &ID3D12Device) -> Result<Card, String> {
+fn make_card(host: &crate::host::Host) -> Result<Card, String> {
     let (start, end) = (PART[0].load(Ordering::Acquire), PART[1].load(Ordering::Acquire));
     if end <= start {
         return Err("no heap".into());
     }
     let len = end - start;
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: len,
-        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no default heap of {} MB: {e}", len >> 20))?;
-    let heap = heap.ok_or("no heap")?;
-    let buffer = placed(device, &heap, 0, len).map_err(|e| format!("no buffer: {e}"))?;
+    // One default heap in its own pool of the memory account (`crate::hostmem::Pool::FedHeap`), the buffer over all of it.
+    let (buffer, heap) = host
+        .uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, len, 0)
+        .ok_or_else(|| format!("no default heap of {} MB with a buffer over it", len >> 20))?;
     crate::host::name(&buffer, || format!("fed graphics heap {start:#x}+{len:#x}"));
     Ok(Card { heap, buffer, start: start as usize, end: end as usize })
 }
 
-/// A buffer over `size` bytes of `heap` from `offset`, which shaders may read and write.
-fn placed(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
-    };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation in a live heap.
-    unsafe { device.CreatePlacedResource(heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)? };
-    made.ok_or_else(windows::core::Error::empty)
-}
-
 /// The card buffer, made (and filled whole from title memory, [`fill`]) at the first ask.
-fn card(device: &ID3D12Device) -> Result<&'static Card, &'static str> {
-    let card = CARD.get_or_init(|| make_card(device)).as_ref().map_err(String::as_str)?;
+fn card(host: &crate::host::Host) -> Result<&'static Card, &'static str> {
+    let card = CARD.get_or_init(|| make_card(host)).as_ref().map_err(String::as_str)?;
     if !made() && !fill(card) && !made() {
         return Err("no upload memory for its first fill");
     }
@@ -1495,8 +1469,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
         return None;
     }
     let host = crate::host::host()?;
-    let made = card(&host.device).map_err(str::to_string).and_then(|c| {
-        let buffer = placed(&host.device, &c.heap, at - part_start, end - at).map_err(|e| e.to_string())?;
+    let made = card(host).map_err(str::to_string).and_then(|c| {
+        let buffer = host.uav_buffer_from(&c.heap, at - part_start, end - at).ok_or_else(|| "no buffer placed in the card heap".to_string())?;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
         Ok(crate::inplace::Placed { buffer, heap: c.heap.clone(), gpu, bias: start - at })

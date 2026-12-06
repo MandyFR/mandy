@@ -17544,6 +17544,70 @@ impl Host {
             }
         }
     }
+
+    /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of 64 KiB) placed at byte `lead` (a multiple
+    /// of 64 KiB) of a heap of its own in the card's memory, `lead + size` bytes, running to its end, with the
+    /// heap: the buffer's bytes are the heap's, so a further buffer placed in the heap shows the same bytes from
+    /// another first byte ([`Host::uav_buffer_from`]), also one from below the buffer's. Zeroed, as a committed
+    /// buffer is: the heap is new and made zeroed. The heap is counted in `pool` (`crate::hostmem`).
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn uav_buffer_in_heap(
+        &self,
+        pool: crate::hostmem::Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: no heap in the card's memory for an unordered-access buffer");
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        Some((buffer, heap))
+    }
+
+    /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte `from` (a multiple of 64 KiB) of `heap`,
+    /// a heap of [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and shows the heap's bytes from
+    /// `from` on.
+    pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation in a live heap.
+        let made =
+            unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
+        match made {
+            Ok(()) => buffer,
+            Err(e) => {
+                tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
+                None
+            }
+        }
+    }
 }
 
 /// For adapters without device-removed data (the software one): the last
