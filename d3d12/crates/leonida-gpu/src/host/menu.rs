@@ -128,8 +128,10 @@ const ITEMS: &[Item] = &[
     // above it by itself. The render resolution above wins over it when both are set.
     Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Dynamic resolution floor", help: "The game lowers its resolution down to this when frames run long.", values: &[("", "Game's choice"), ("0.75", "75 % (1080 of 1440)"), ("0.6667", "67 %"), ("0.5", "50 %")], live: false, page: Page::Picture, group: "Upscaling" },
     Item { var: "LEONIDA_OWN_UPSCALER", label: "Game's upscaling (no DLSS)", help: "The game's own upscaling instead of FSR on Series S; DLSS is off.", values: UNSET_ON, live: false, page: Page::Picture, group: "Upscaling" },
+    // The picture's sharpening (`crate::compose`, LEONIDA_SHARPEN): DLSS 2.5.1 and later ignore their own sharpness, so
+    // this pass is what sharpens, for every upscaler. Read at the start (the pass is built with it), hence not live.
+    Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "How sharp the picture looks, with any upscaler. 0 is off; higher can shimmer.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Upscaling" },
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS model", help: "Change only to compare looks; K is the default.", values: &[("", "Model K (default)"), ("K", "Model K"), ("J", "Model J"), ("M", "Model M"), ("L", "Model L")], live: false, page: Page::Picture, group: "DLSS" },
-    Item { var: "LEONIDA_DLSS_SHARPNESS", label: "DLSS sharpness", help: "0 leaves DLSS as it is; higher looks sharper but can shimmer.", values: &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], live: true, page: Page::Picture, group: "DLSS" },
     Item { var: CONSOLE, label: "Console profile", help: "Series S: lighter, for 8 GB cards. Series X: sharper, more memory.", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
     // Series X only, hidden on Series S (`hidden`): the shape the title draws its output in at 1440 lines, read by
     // the loader (`leonida_loader::output_aspect`); unset, the game's own 16:9 output. After Darner (TrustNo1/Darner,
