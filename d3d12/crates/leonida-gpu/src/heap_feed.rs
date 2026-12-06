@@ -675,9 +675,36 @@ fn around(start: u64, len: u64) -> (u64, u64) {
     (start & !(K64 - 1), (start + len.max(1)).next_multiple_of(K64))
 }
 
+/// The heap is not fed, for good: said once, why ([`refused`]).
+static NOT_FED: AtomicBool = AtomicBool::new(false);
+
+/// The heap is not fed from now on, for `why`: its buffers are copied and refreshed as before (said once).
+fn refused(why: &str) {
+    if !NOT_FED.swap(true, SeqCst) {
+        tracing::warn!("{HEAP_FEED_ENV}: the title's graphics heap is not fed, its buffers are copied and refreshed as before: {why}");
+    }
+}
+
+/// Whether the heap may be fed: every hook in, the twin not asked for (said once when not).
+fn allowed() -> bool {
+    if NOT_FED.load(Relaxed) {
+        return false;
+    }
+    if !all_hooked() {
+        refused("not every hook of the title's announcements is in (another build, or an entry not as expected: the loader said which)");
+        return false;
+    }
+    if crate::heap_twin::asked() {
+        refused("LEONIDA_HEAP_TWIN is on, and the twin keeps the same part of the heap");
+        return false;
+    }
+    true
+}
+
 /// Title memory `[start, start + len)` placed in the card buffer, if it lies in the fed part (the buffer made and
-/// filled first if it is not); `None` leaves the caller to do what it did before (`crate::port::place_for`).
-#[allow(dead_code)] // (wired by the next step)
+/// filled first if it is not): a placed buffer is not a copy, nothing watches or refreshes it. `None` leaves the
+/// caller to do what it did before (`crate::port::place_for`): with the switch off, outside the fed part, or when the
+/// heap is not fed ([`allowed`], or the buffer could not be made: today's path for all of it, said once).
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inplace::Placed> {
     if !asked() {
         return None;
@@ -686,7 +713,11 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     if !inside(PART[0].load(Relaxed), PART[1].load(Relaxed), at, end - at) {
         return None;
     }
+    if !allowed() {
+        return None;
+    }
     if !ensure() || !FILLED.load(SeqCst) {
+        refused("its buffer in the card's memory could not be made or filled (said above)");
         return None;
     }
     let f = FEED.get()?;

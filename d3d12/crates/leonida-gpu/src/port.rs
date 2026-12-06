@@ -116,6 +116,11 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    // In the fed part of the graphics heap (`crate::heap_feed`, `LEONIDA_HEAP_FEED=1`, every hook in): placed in the
+    // fed buffer in the card's memory, whether or not this port is on.
+    if let Some(placed) = crate::heap_feed::place_for(start, len, window) {
+        return Some(placed);
+    }
     // In the twinned part of the graphics heap (`crate::heap_twin`, `LEONIDA_HEAP_TWIN=1`): placed in the
     // twin in the card's memory, whether or not this port is on.
     if let Some(placed) = crate::heap_twin::place_for(start, len, window) {
