@@ -132,6 +132,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 |---|---|---|---|---|---|---|
 | `LEONIDA_ACTIVATE_RAYS` | see the code |  | yes |  | `leonida-gpu/pipeline/make.rs` +1 |  |
 | `LEONIDA_ADAPTER` | see the code |  | yes | yes | `leonida-gpu/dlss.rs` +4 | LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one. |
+| `LEONIDA_AFTERMATH` | see the code |  |  |  | `leonida-gpu/aftermath.rs` +1 | GPU crash dumps from NVIDIA's driver (`aftermath` feature, `LEONIDA_AFTERMATH=&lt;folder&gt;`; off by default). |
+| `LEONIDA_AFTERMATH_PATH` | see the code |  |  |  | `leonida-gpu/aftermath.rs` | That needs NVIDIA's Aftermath library, `GFSDK_Aftermath_Lib.x64.dll` from the Aftermath SDK, which the user puts beside the program or names the folder of in `LEONIDA_AFTERMATH_PATH`: it is never part of this repository. |
 | `LEONIDA_AHEAD_INDEX` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether the page ranges asked ahead ([`Journal::ahead`]) are kept in order, so that the one that holds a range is found in a few steps (`LEONIDA_AHEAD_INDEX=0`: a list looked through from its start, as before). |
 | `LEONIDA_AHEAD_KEPT_THREAD` | on, `0` turns it off | yes |  |  | `leonida-gpu/queue.rs` | `LEONIDA_AHEAD_KEPT_THREAD` (on; `0`: off, `LEONIDA_AB` can switch it): the textures' half of a split list ahead ([`crate::draw::ahead_split`]) is recorded by one thread kept for the run ([`AHEAD_BESIDE`]), instead of by... |
 | `LEONIDA_AHEAD_SPLIT` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 | `LEONIDA_AHEAD_SPLIT=1`: the list ahead of a frame is recorded as two lists by two threads at once, the buffer views' pass and the textures' pass (sent in that order), instead of one after the other into one list. |
@@ -316,6 +318,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_FG_TURNS` | see the code | yes |  | yes | `leonida-gpu/fg.rs` | Leonida: by turns, for what generation costs a rendered frame (`LEONIDA_AB=&lt;s&gt;,LEONIDA_FG_TURNS`, diagnostics builds): off in the phases the switch is off, as the F1 menu turns it off (its resources kept). |
 | `LEONIDA_FG_WITH_RT` | see the code |  | yes |  | `leonida-gpu/fg.rs` +2 | `LEONIDA_FG_WITH_RT=1` starts it anyway. |
 | `LEONIDA_FIDELITYFX_DIR` | see the code |  | yes |  | `leonida-gpu/fsr.rs` +2 | From TrustNo1/Darner 5b835457d, 1fda65f3b, b314ddb48 and a48bcd47a (trustno1-coder), GPL-3.0-or-later. - `LEONIDA_FIDELITYFX_DIR`: the folder of AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegene... |
+| `LEONIDA_FILL_AT_CLOSE` | see the code |  |  |  | `leonida-gpu/fillclose.rs` +2 | Table constant buffers filled when their list is closed (`LEONIDA_FILL_AT_CLOSE=1`, or `check`; off by default). [`crate::host::HostList::constants`] records a fill step per table constant buffer: at submission, the subm... |
 | `LEONIDA_FILL_TITLE` | see the code | yes | yes |  | `leonida-gpu/host.rs` +2 | Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for flights when the title itself wrote the memory since they were given it (`LEONIDA_FILL_TITLE=1`; off by default). |
 | `LEONIDA_FIRSTLANE_OWN` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | `LEONIDA_FIRSTLANE_OWN=1` takes the host wave's own first lane, exact when the value is the same in every lane of the console wave (the ray-tracing builder's scans read a sum of scalars this way, inside a loop whose exit... |
 | `LEONIDA_FIRST_HALF` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | Runs `translate` with first halves of interpolations evaluated as the pair they start: the translation of a program refused with [`FIRST_HALF`] (`LEONIDA_FIRST_HALF=0`: refused again, as before). |
@@ -469,6 +472,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_NONCOHERENT_NO_BACK` | off unless set and not `0` | yes |  |  | `leonida-gpu/host.rs` +3 | Title memory the GPU reads and writes without coherence with the CPU's cache (`noncoherent_rw` of `leonida-hle`'s memory classes), and what shaders write there (`LEONIDA_NONCOHERENT_NO_BACK=1`, off by default). |
 | `LEONIDA_NONCOHERENT_NO_BACK_CHECK` | off unless set and not `0` |  |  |  | `leonida-gpu/shadow/noncoherent.rs` | The control (`LEONIDA_NONCOHERENT_NO_BACK_CHECK=1`, diagnostics): nothing is left on the card (whatever `LEONIDA_NONCOHERENT_NO_BACK` says), what would have been is counted, and every 4 KiB page of this memory where a la... |
 | `LEONIDA_NULL_SAMPLER_LINEAR` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` +1 | LOCAL (11/26, `LEONIDA_NULL_SAMPLER_LINEAR=1`): a linear one instead. |
+| `LEONIDA_OCCLUSION` | see the code |  |  |  | `leonida-gpu/host.rs` +4 | Query heaps, and the title's occlusion queries counted by the host card (`LEONIDA_OCCLUSION=1`; off by default). |
 | `LEONIDA_OPEN_ONE_VIEW` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether a write fault opens the view that was written and leaves the page's other views read-only, not clean any more (`LEONIDA_OPEN_ONE_VIEW=0`: opens them all, as before). |
 | `LEONIDA_OUTPUT` | see the code |  | yes |  | `leonida-gpu/aspect.rs` +2 | Neither makes the title draw a wider view: that is the title's output size (`LEONIDA_OUTPUT`, leonida-loader's `hooks.rs`, and `docs/ultrawide.md` for what is known of it). |
 | `LEONIDA_OUTPUT_ASPECT_SIZE` | see the code |  |  |  | `leonida-gpu/compose.rs` +1 | `LEONIDA_OUTPUT_ASPECT_SIZE=&lt;width&gt;x&lt;height&gt;`, the output size `LEONIDA_OUTPUT_ASPECT` wrote into the title. |
@@ -503,6 +507,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PIPELINE_WAIT_ONCE` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_ONCE=0` waits as before. |
 | `LEONIDA_PIPELINE_WAIT_SHARED` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_SHARED=0` counts the frame's budget as before (a pipeline's own budget is counted in real time in every mode, [`wait_once`]). |
 | `LEONIDA_PIPELINE_WORKERS` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `asked` (`LEONIDA_PIPELINE_WORKERS`, 1 to 64), else two thirds of the logical processors, 2 to 16. |
+| `LEONIDA_PIX` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | Microsoft PIX attaching to a running Leonida (`aftermath` feature, `LEONIDA_PIX=1`; off by default). |
 | `LEONIDA_PLACED_FILLER` | see the code |  |  |  | `leonida-gpu/resource.rs` | `LEONIDA_PLACED_FILLER=1`: kept in the key, as before. |
 | `LEONIDA_PLACED_LEFT_READERS` | see the code | yes |  |  | `leonida-gpu/host/card_steps.rs` | ...ne of its lists waits for them and the CPU still needs it (`LEONIDA_PLACED_LEFT_READERS=1`; off by default; `LEONIDA_AB` can name it). [`Host::card_steps`] is asked when something keeps a submission from being prepared.... |
 | `LEONIDA_PLACED_NORMAL` | see the code |  |  |  | `leonida-gpu/descriptor.rs` | `LEONIDA_PLACED_NORMAL=0` keeps them as the title gave them, as before. |
@@ -886,6 +891,12 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_WARP` | see the code |  |  |  | `leonida-shader/emit/diff_tests.rs` +1 | Set `LEONIDA_WARP=1` to draw on WARP. |
 | `LEONIDA_WAVE_WHY` | see the code |  |  | yes | `leonida-shader/emit/lds_flags.rs` +2 | `LEONIDA_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason) |
 | `LEONIDA_WAVE_WIDE_LAST` | see the code |  |  | yes | `leonida-shader/emit/mod.rs` | `LEONIDA_WAVE_WIDE_LAST=all` takes every group [`widen`] does, `0` none; `LEONIDA_WAVE_WIDE=0` turns the form off everywhere. |
+
+## leonida-tracy
+
+| Name | Kind | A/B | L | F | Named in | In the code's words |
+|---|---|---|---|---|---|---|
+| `LEONIDA_TRACY_FINE` | see the code |  |  |  | `leonida-tracy/lib.rs` | ...hs that run thousands of times a frame, recorded only with `LEONIDA_TRACY_FINE=1` (read once). - [`frame_mark`], [`frame_mark_named!`]: the end of a frame (the present) and of other periodic work. - [`thread_name`]: name... |
 
 ## scripts and others
 

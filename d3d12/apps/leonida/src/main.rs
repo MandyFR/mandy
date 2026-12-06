@@ -256,6 +256,9 @@ fn main() -> Result<()> {
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     let renamed = leonida::apply_settings_names();
     leonida_core::logging::init("info");
+    // With the `tracy` feature, the profiler client (nothing without it).
+    leonida_tracy::start();
+    leonida_tracy::thread_name("leonida: main");
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if leonida_hle::modules::audio::capture::child() {

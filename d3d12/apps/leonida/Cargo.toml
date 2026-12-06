@@ -17,6 +17,7 @@ leonida-lua.workspace = true
 leonida-menu.workspace = true
 leonida-shader = { workspace = true, features = ["host"] }
 leonida-game.workspace = true
+leonida-tracy.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
@@ -37,6 +38,13 @@ diagnostics = [
 
 # mimalloc as the process allocator (off by default: the system allocator).
 mimalloc = ["leonida-hle/mimalloc"]
+# A Tracy profiler client (`leonida-tracy`): frame marks, zones and thread
+# names for `tracy-profiler` or `tracy-capture` to read. Off by default; a
+# build without it has no profiler code at all.
+tracy = ["leonida-tracy/tracy"]
+# NVIDIA Aftermath crash dumps and PIX's capture libraries (`leonida-gpu`'s
+# `aftermath`; LEONIDA_AFTERMATH=<folder>, LEONIDA_PIX=1).
+aftermath = ["leonida-gpu/aftermath"]
 
 [lints]
 workspace = true
