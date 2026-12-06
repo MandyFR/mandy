@@ -35,6 +35,10 @@ pub mod detour;
 pub mod texture_detail;
 #[cfg(windows)]
 pub mod wcdemand;
+// Leonida: LEONIDA_STREAMED_FINALS, after CNF-Larp's streamed chunks: the title's pager events (placements and releases
+// of streamed chunks) heard, for the runtime's registry of title memory the title will not write again.
+#[cfg(windows)]
+pub mod streamed;
 // Leonida: small hooks (an entry turned into a jump to a thunk of ours), from GIMZZY larp's `callhook.rs`.
 #[cfg(windows)]
 pub mod callhook;

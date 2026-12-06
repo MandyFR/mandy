@@ -3614,6 +3614,8 @@ pub(crate) static UNGUARD_RUNS: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // What the title said it would not write again is written, by us: it is not final any more.
+    crate::finals::written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3641,6 +3643,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::finals::written(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3731,6 +3734,8 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    // What the title said it would not write again is remapped, freed or written: not final any more.
+    crate::finals::written(at, len);
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
@@ -4331,6 +4336,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // What the title said it would not write again is remapped, freed or written: not final any more.
+    crate::finals::written(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4454,6 +4461,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // What the title said it would not write again is remapped, freed or written: not final any more. A length
+    // of 0 is the whole allocation at `at` (a release): found only if a final range may lie there.
+    if len != 0 {
+        crate::finals::written(at, len);
+    } else if at != 0 && crate::finals::touches(at, usize::MAX) {
+        crate::finals::written(at, allocation_end(at, at).saturating_sub(at));
+    }
     let mut alloc_end = None;
     let resolve_end = |cached: &mut Option<usize>| -> usize {
         if at == 0 {

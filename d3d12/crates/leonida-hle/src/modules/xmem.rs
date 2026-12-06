@@ -3578,11 +3578,31 @@ fn register_commit_posts() {
     register("wc_on_demand", Class::Commit, leonida_loader::wcdemand::committed_bytes);
 }
 
+/// `LEONIDA_STREAMED_FINALS=1`: the title's pager events, which `leonida_loader::streamed` hears (its hooks of the
+/// pager's placement and releases, for the 1.0.2.1 executable), go to the runtime's registry of title memory the title
+/// will not write again (`leonida_gpu::streamed`). Nothing is set with the switch off.
+fn set_streamed_sink() {
+    use leonida_gpu::streamed::{Release, Windows, placed, released};
+    if !leonida_loader::streamed::asked() {
+        return;
+    }
+    fn windows([cpu, size, gpu]: [usize; 3]) -> Windows {
+        Windows { cpu, size, gpu }
+    }
+    leonida_loader::streamed::set_sink(leonida_loader::streamed::Sink {
+        placed: |w, chunks| placed(windows(w), chunks),
+        released: |w, address, size, in_map| {
+            released(windows(w), address, size, if in_map { Release::InMap } else { Release::Chunk });
+        },
+    });
+}
+
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]
     leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
+    set_streamed_sink();
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],

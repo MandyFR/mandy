@@ -148,6 +148,11 @@ mod memory;
 mod byteviews;
 #[cfg(windows)]
 mod shadow;
+// Leonida: title memory the title's own pager says it will not write again (`LEONIDA_STREAMED_FINALS`), after CNF-Larp.
+#[cfg(windows)]
+mod finals;
+#[cfg(windows)]
+pub mod streamed;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

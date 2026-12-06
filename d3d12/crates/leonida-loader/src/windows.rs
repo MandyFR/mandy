@@ -131,6 +131,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if unsafe { crate::wcdemand::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("write-combined heap on demand ({})", crate::wcdemand::WC_ON_DEMAND_ENV);
     }
+    // Leonida: the title's streaming pager heard (`LEONIDA_STREAMED_FINALS=1`, after CNF-Larp): three detours that run
+    // the title's functions as they were, placed only for the 1.0.2.1 hash and the functions' first bytes.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::streamed::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("streamed chunks heard as final ranges ({})", crate::streamed::STREAMED_FINALS_ENV);
+    }
     // Leonida: the alias pool enlarged (`LEONIDA_ALIAS_POOL=1`, after CNF-Larp): the page count of its allocation and
     // its table of page numbers, placed only for the 1.0.2.1 hash and the bytes they replace.
     // SAFETY: just mapped, and no title code has run.
