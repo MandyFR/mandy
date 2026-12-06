@@ -1125,6 +1125,9 @@ static EVENT: Mutex<()> = Mutex::new(());
 /// would be one too many.
 static READ: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
+/// The most buffers [`READ`] keeps.
+const READ_MOST: usize = 64;
+
 /// Who reads title memory through [`with_runs`] (counted apart where pages
 /// are not there): an entry's read by the texture thread, by a drain (one
 /// it reached first, over the upload bound, or again after a write of
@@ -1173,7 +1176,16 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
         }
         (f(bytes), missing)
     };
-    READ.lock().unwrap_or_else(|e| e.into_inner()).insert(thread, read);
+    {
+        let mut table = READ.lock().unwrap_or_else(|e| e.into_inner());
+        // A thread that ended leaves its buffer here: the table holds at most [`READ_MOST`] of them (the oldest ids, those
+        // of the threads that came first, go; a thread of theirs that is still reading makes a new one).
+        while table.len() >= READ_MOST {
+            let Some(first) = table.keys().next().copied() else { break };
+            table.remove(&first);
+        }
+        table.insert(thread, read);
+    }
     result
 }
 

@@ -127,6 +127,13 @@ mod tests {
             .env(crate::heap_events::EVENT_MEMORY_ENV, "1")
             .output()
             .expect("the child process runs");
+        // The child ran the one check: a filter that matched nothing also exits with success.
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the child process did not run exactly 1 test:
+{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
         assert!(
             out.status.success(),
             "the checks failed:
