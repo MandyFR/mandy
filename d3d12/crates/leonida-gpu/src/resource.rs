@@ -3069,11 +3069,13 @@ pub(crate) fn let_go_shared(objects: &[usize]) {
             }
         }
     }
-    for ((host, twin), at) in gone {
-        crate::host::retire(host);
-        if let Some(twin) = twin {
-            crate::host::retire(twin);
-        }
+    // Kept a second and a few frames, as a copy replaced by one with more levels ([`REPLACED`]): a
+    // list thread handed the copy by `host_resource` just before (a reference, not held) may still be
+    // about to record its use, and a copy retired now could be gone under it.
+    let now = crate::host::moment();
+    let ats: Vec<u64> = gone.iter().map(|(_, at)| *at).collect();
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).extend(gone.into_iter().map(|(made, _)| (now, made)));
+    for at in ats {
         crate::descriptor::host::levels_changed(at);
     }
 }
