@@ -1052,9 +1052,7 @@ void main() {
         fn on_with(software: bool, strict: Option<bool>) -> Option<Self> {
             // `begin`'s `None` also means "no WARP turn", so it cannot carry
             // the class gate: check here, before opening any device.
-            if tests_adapter_class(software, strict).is_none() {
-                return None;
-            }
+            tests_adapter_class(software, strict)?;
             let turn = Self::begin(software, strict);
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
