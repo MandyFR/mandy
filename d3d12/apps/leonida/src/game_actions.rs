@@ -307,19 +307,17 @@ struct SpawnedPlaces {
     reference_of: usize,
 }
 
-/// An entity keeps its id here (the title's spawn reads it there when the vehicle is made).
-const ENTITY_ID: usize = 0x9C;
-
 /// The spawned vehicle as a script sees it: the id it was read for and its reference, while the title has it.
-/// `hold`: a spawn is asked and not done yet, the vehicle before it is not given any more.
+/// `pending`: spawns a script asked that the title's thread has not taken yet; while there are any, the vehicle
+/// before them is not given any more. Each one taken counts down, done or not.
 struct Spawned {
     wanted: bool,
-    hold: bool,
+    pending: u32,
     id: u32,
     reference: Option<[u64; 2]>,
 }
 
-static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned { wanted: false, hold: false, id: 0, reference: None });
+static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned { wanted: false, pending: 0, id: 0, reference: None });
 static SPAWNED_PLACES: OnceLock<Result<SpawnedPlaces, String>> = OnceLock::new();
 
 /// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp, 28h; mov rcx, imm64` (the model's key),
@@ -742,6 +740,11 @@ impl Game {
                 Ok(format!("ped at {here:?}: its position is written as {to:?} for {frames} frames"))
             }
             Request::Spawn(key) => {
+                // Taken now, done or not: the next vehicle read is this spawn's, or the one there was.
+                {
+                    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                    spawned.pending = spawned.pending.saturating_sub(1);
+                }
                 self.ped().ok_or("no player")?;
                 let spawn = self.spawn_function()?;
                 let call: unsafe extern "win64" fn(u64) =
@@ -751,7 +754,7 @@ impl Game {
                 unsafe { call(key) };
                 // The vehicle before is gone or going: the next one read is this spawn's.
                 let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-                (spawned.hold, spawned.id, spawned.reference) = (false, 0, None);
+                (spawned.id, spawned.reference) = (0, None);
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
             Request::God(on) => {
@@ -865,11 +868,15 @@ impl Game {
     unsafe fn keep_spawned(&self) {
         {
             let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-            if !spawned.wanted || spawned.hold {
+            if !spawned.wanted || spawned.pending > 0 {
                 return;
             }
         }
-        let places = match SPAWNED_PLACES.get_or_init(|| {
+        // Out of the world (title screen, loading) the spawn's id is not looked at.
+        if self.ped().is_none() {
+            return;
+        }
+        let at = match SPAWNED_PLACES.get_or_init(|| {
             let places = self.spawned_places();
             match &places {
                 Ok(p) => log(&format!(
@@ -885,14 +892,18 @@ impl Game {
             Ok(places) => *places,
             Err(_) => return,
         };
-        let id = read_u32(places.id).unwrap_or(0x1FFFF);
+        let id = read_u32(at.id).unwrap_or(0x1FFFF);
         let entity_of: unsafe extern "win64" fn(u32) -> usize =
             // SAFETY: the function the title's spawn calls with this id, taken from its code.
-            unsafe { std::mem::transmute(places.entity_of) };
+            unsafe { std::mem::transmute(at.entity_of) };
         // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
-        let entity = if id & 0x1FFFF == 0x1FFFF { 0 } else { unsafe { entity_of(id) } };
+        // 0 is the place before any spawn, 0x1FFFF its "none".
+        let entity = if id == 0 || id & 0x1FFFF == 0x1FFFF { 0 } else { unsafe { entity_of(id) } };
         // The entity must be the one with this id, or it is not what the reference is made of.
-        let entity = if entity != 0 && read_u32(entity + ENTITY_ID) == Some(id) { entity } else { 0 };
+        let entity = match entity.checked_add(places::ENTITY_ID_AT) {
+            Some(id_at) if entity >= 0x10000 && read_u32(id_at) == Some(id) => entity,
+            _ => 0,
+        };
         let known = {
             let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
             spawned.id == id && spawned.reference.is_some()
@@ -904,14 +915,17 @@ impl Game {
         } else {
             let reference_of: unsafe extern "win64" fn(usize, *mut [u64; 2], u32) =
                 // SAFETY: the function the title's vehicle search calls with an entity, taken from its code.
-                unsafe { std::mem::transmute(places.reference_of) };
-            let mut slots = [0u64; 2];
+                unsafe { std::mem::transmute(at.reference_of) };
+            // Aligned as the natives' slots are, should the title store the two at once.
+            #[repr(C, align(16))]
+            struct Two([u64; 2]);
+            let mut slots = Two([0; 2]);
             // SAFETY: as that search calls it on this thread: the entity, where its two slots go, and 2.
-            unsafe { reference_of(entity, &mut slots, 2) };
-            (slots != [0, 0]).then_some(slots)
+            unsafe { reference_of(entity, &mut slots.0, 2) };
+            (slots.0 != [0, 0]).then_some(slots.0)
         };
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-        if !spawned.hold {
+        if spawned.pending == 0 {
             (spawned.id, spawned.reference) = (id, reference);
         }
     }
@@ -1101,6 +1115,8 @@ fn work_waits(frame: u64) -> bool {
     asked
         || SAMPLE.load(Ordering::Relaxed)
         || WARP.try_lock().is_ok_and(|w| w.is_some())
+        // A script reads the spawned vehicle: kept up as the rest.
+        || (frame.is_multiple_of(30) && SPAWNED.try_lock().is_ok_and(|s| s.wanted))
         // What is kept up is looked at twice a second or so.
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
@@ -1219,13 +1235,21 @@ fn script_command(text: &str) -> Result<(), String> {
             Request::Weather(found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32)
         }
     };
-    ask_for_script(request.clone())?;
-    log(&format!("a script asks {request:?}"));
-    if matches!(request, Request::Spawn(_)) {
-        // From now the vehicle before is not the script's answer: the title's thread gives the new one.
+    let spawn = matches!(request, Request::Spawn(_));
+    if spawn {
+        // Counted before it is queued, so the title's thread cannot take it first: from now the vehicle before is
+        // not the script's answer.
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-        (spawned.hold, spawned.reference) = (true, None);
+        (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
     }
+    if let Err(why) = ask_for_script(request.clone()) {
+        if spawn {
+            let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+            spawned.pending = spawned.pending.saturating_sub(1);
+        }
+        return Err(why);
+    }
+    log(&format!("a script asks {request:?}"));
     Ok(())
 }
 
@@ -1259,7 +1283,7 @@ fn script_results(owner: u64) -> Vec<(u64, Vec<Option<[u64; 4]>>, Vec<u64>)> {
 fn script_spawned() -> Option<[u64; 2]> {
     let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
     spawned.wanted = true;
-    if spawned.hold { None } else { spawned.reference }
+    if spawned.pending > 0 { None } else { spawned.reference }
 }
 
 fn script_look(x: f32, y: f32) {
