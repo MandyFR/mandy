@@ -280,6 +280,22 @@ fn sync_early() -> Option<std::time::Duration> {
     })
 }
 
+/// Whether a round of [`begin_sync_heaps`]'s thread does every round asked for before it began
+/// (`LEONIDA_HEAP_SYNC_COALESCE=1`, off by default): asked for twice while one ran (the title's
+/// submit, `round_after_now`, and the preparing of a submission), the thread ran two whole rounds one
+/// after the other where one begun after both asks was enough, and the second asker waited for both.
+#[cfg(windows)]
+fn sync_coalesce() -> bool {
+    crate::asked!("LEONIDA_HEAP_SYNC_COALESCE")
+}
+
+/// The rounds done once a round asked for ends: one more than `done`, or with `coalesce` every
+/// round asked for (`asked_then`) when it began, which all begin before it.
+#[cfg(any(windows, test))]
+fn rounds_done(done: u64, asked_then: u64, coalesce: bool) -> u64 {
+    if coalesce { asked_then.max(done + 1) } else { done + 1 }
+}
+
 /// The thread's work: rounds asked for, rounds done.
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
@@ -303,11 +319,14 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             // (The submitting thread waits for its rounds: `LEONIDA_HELPER_PRIORITY`.)
             let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-            /// A round is over, however it ends.
-            struct Over;
+            /// A round is over, however it ends: the rounds asked for when it began (`.0`) are done
+            /// with it, under [`sync_coalesce`].
+            struct Over(u64);
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    r.1 = rounds_done(r.1, self.0, sync_coalesce());
+                    drop(r);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -329,11 +348,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         break;
                     }
                 }
+                let asked_then = r.0;
                 drop(r);
                 priority.keep();
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
-                    Over
+                    Over(asked_then)
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
@@ -2671,6 +2691,17 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// A round asked for ends one round, or with the switch every round asked for when it began.
+    #[test]
+    fn a_round_does_the_rounds_asked_before_it_began() {
+        // Round 5 runs; 6 and 7 were asked for meanwhile: the next round begins after both asks.
+        assert_eq!(rounds_done(5, 7, false), 6);
+        assert_eq!(rounds_done(5, 7, true), 7);
+        // Nothing more asked for than the round itself.
+        assert_eq!(rounds_done(5, 6, true), 6);
+        assert_eq!(rounds_done(5, 5, true), 6);
+    }
 
     /// A slot written many times before its heap's host heap is made is replayed once, and the
     /// set of waiting slots is let go once taken.
