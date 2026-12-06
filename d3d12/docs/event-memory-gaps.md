@@ -641,10 +641,16 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
   output for every shader. `SLOT_TABLES` is 249 and `SLOT_SHIFTS` 248 here (`descriptor::stage`; the first free numbers
   below the top block of root views, 242..=247 stay free; a test checks them against the translator's). The
   translator's change takes these two values.
-- Left to do in this step, and what it rests on that ours does not have (measured against the tree, not guessed):
-  - `Record` and its five carried words: ours writes a view's record as three words (`descriptor::record`,
-    `event_record`) and reads it as three (`record_at`, `record_copied`, the lock-free reads of `PUBLISHED`); the model's
-    is eight, with `stage::carry` at the title's write.
+- **Taken whole from the model when the event memory is on (imposed fork).** The view's port follows the model's
+  mechanism as is when `crate::event_memory::on()`, and ours stays as it was when off (same behaviour as beta2, same
+  translator output). Each place that keeps both paths is listed here:
+  - `Record` and its five carried words (done): `descriptor::write_words` writes the model's eight words
+    (`[tag, i, generation, carried..]`, `tablewrites::written(handle, 32)`) for a view's record when on, and the three
+    words as before (`written(handle, 12)`) when off; `record` writes zero carried words, `event_record` and
+    `placed_record` the words `stage::carry` gives (zero until the staged views come). The readers of the first three
+    words (`record_at`, `record_copied`, the reads of `PUBLISHED`, `view`) read what both write and are unchanged; the
+    model's `staged_record` (all eight) is added. The copies of slots (`copy_simple`, `titlewrite::put`) already move a
+    slot's 32 bytes whole, so the carried words go with them with no second path.
   - A staged region in `HostHeap` (`use_region`): ours has the title's slots, the dynamic slots and, with raw views,
     the twins at `slot + raw`. The region has to come out of the dynamic slots and have its twins.
   - `host::make` that returns the view's resource and the bytes its raw view begins early by: ours is

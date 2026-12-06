@@ -27,6 +27,12 @@ pub(crate) const SLOT_TABLES: u8 = 249;
 #[allow(dead_code)] // as `SLOT_TABLES`
 pub(crate) const SLOT_SHIFTS: u8 = 248;
 
+/// The five words a view's record carries after its first three ([`super::Record::carried`]), made when the title makes
+/// the view. Zero for now: the staged views (the next steps of the port) fill them.
+pub(crate) fn carry(_view: &super::View, _i: u32, _generation: u32) -> [u32; 5] {
+    [0; 5]
+}
+
 /// The host copy that answers for addresses in `[start, end)` may be another from now on, or the texture object
 /// there is another: the slots that show a placed texture at `start` are made again at the next texture pass.
 pub(crate) fn changed(start: u64, end: u64) {
