@@ -690,10 +690,13 @@ a raw view begins early (`t<SLOT_SHIFTS>`). Ours makes a draw's table views itse
 steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `draw.rs`); the first is not done yet.
 
 - **Slot numbers (imposed).** The model's `SLOT_TABLES` is 252 and its `SLOT_SHIFTS` 253. Here 252 is
-  `SLOT_TABLE_STRIDES` and 253 `SLOT_FAULTS`, both read by the translator already, so changing them would change its
-  output for every shader. `SLOT_TABLES` is 249 and `SLOT_SHIFTS` 248 here (`descriptor::stage`; the first free numbers
-  below the top block of root views, 242..=247 stay free; a test checks them against the translator's). The
-  translator's change takes these two values.
+  `SLOT_TABLE_STRIDES`, read by the translator already, so changing it would change its output for every shader: only
+  moving `SLOT_TABLES` off 252 is forced. 253 is our `SLOT_FAULTS` (a root UAV); a root SRV of the same number would
+  not clash in D3D12 (SRVs and UAVs are numbered apart), so 248 for `SLOT_SHIFTS` is a choice, the next free number
+  below `SLOT_TABLES` (249), not a constraint. For now both are defined in `descriptor::stage`; the model defines them
+  once, in the translator. The translator's change adds them to `leonida-shader` `emit/shader.rs`, and the GPU side
+  imports them from there when that change is merged (one definition then). A test checks they meet no other root view
+  of the translator.
 - **Taken whole from the model when the event memory is on (imposed fork).** The view's port follows the model's
   mechanism as is when `crate::event_memory::on()`, and ours stays as it was when off (same behaviour as beta2, same
   translator output). Each place that keeps both paths is listed here:
@@ -704,6 +707,19 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     words (`record_at`, `record_copied`, the reads of `PUBLISHED`, `view`) read what both write and are unchanged; the
     model's `staged_record` (all eight) is added. The copies of slots (`copy_simple`, `titlewrite::put`) already move a
     slot's 32 bytes whole, so the carried words go with them with no second path.
+  - Torn reads of a record (review fixes of step 1): with the event memory on, every write of a record by the layer
+    (`write_words`, `copy_simple` slot by slot, `slotfree`'s clear of the tag) is counted in one of 64 guard words
+    (`descriptor::writing`), and `staged_record` and the three-word readers (`record_words`: `view`, `record_at`, the
+    host heap's `record_key`, `texture_slot_made_from` and the making) read through `read_record`, which retries while
+    a write in the record's guard word is in progress or finished meanwhile; the first 16 bytes are one aligned 16-byte
+    load against the title's own single stores. Off, the reads and writes are as before (imposed fork). Our `Writing`
+    told the table writes 4 bytes when it dropped; that telling moved into `slotfree::defer`, its only caller, since
+    `write_words` tells the table writes its own sizes. `staged_record` has no `handle == 0` check, as the model's.
+  - `placed_record` makes the slot with `mirror` (the model's `mirror(handle, By::Write)`, a making that compares the
+    record's key, `make_from(.., again = false)`), not `remake`: checked against the model's current tree
+    (`descriptor.rs` `placed_record`, `host.rs` `mirror_by`), which does not remake there. A texture placed where one of the
+    same shape was keeps the slot's key in both; if that shows black squares, the fix is not the model's and needs its own
+    decision.
   - A staged region in `HostHeap` (`use_region`): ours has the title's slots, the dynamic slots and, with raw views,
     the twins at `slot + raw`. The region has to come out of the dynamic slots and have its twins.
   - `host::make` that returns the view's resource and the bytes its raw view begins early by: ours is

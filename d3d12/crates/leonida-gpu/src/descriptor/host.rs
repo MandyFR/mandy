@@ -1009,8 +1009,8 @@ pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::syn
 
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
-    // SAFETY: the handle is a descriptor slot in title memory.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    // (The handle is a descriptor slot in title memory; read through the record guard with the event memory on.)
+    let [tag, i, generation] = super::record_words(handle);
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
 
@@ -3319,8 +3319,8 @@ impl HostHeap {
         if index >= self.count {
             return false;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        // (The handle is a descriptor slot in title memory; read through the record guard with the event memory on.)
+        let [tag, i, generation] = super::record_words(handle);
         let key = u64::from(generation) << 32 | u64::from(i);
         if tag != VIEW_TAG {
             return false;
@@ -5000,8 +5000,8 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        // (The handle is a descriptor slot in title memory; read through the record guard with the event memory on.)
+        let [tag, i, generation] = super::record_words(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         // Made from this record, and nothing has changed it: most of the

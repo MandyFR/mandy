@@ -2230,6 +2230,9 @@ fn record(handle: u64, view: View) {
 /// after them ([`Record::carried`]). Differs from the model, which writes the eight words always (imposed: with the
 /// switch off the record stays three words, as before it).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    // Counted in the record's guard word with the event memory on ([`writing`], read by [`read_record`]); without
+    // it nothing reads a record while it is written that a torn read could mislead (imposed fork, as the eight words).
+    let _writing = crate::event_memory::on().then(|| writing(handle));
     match carried {
         Some([a, b, c, d, e]) => {
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
@@ -2264,11 +2267,8 @@ pub(crate) struct Record {
 /// memory of the draw's own): what a staged view is found by (`stage`).
 #[allow(dead_code)] // as [`Record`]
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: the handle is a view's descriptor slot the title passes back, 32 bytes.
-    let [tag, i, generation, a, b, c, d, e] = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+    // (The handle is a view's descriptor slot the title passes back, 32 bytes.)
+    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
@@ -2363,22 +2363,90 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
     (f.take().expect("not run yet"))()
 }
 
-/// The layer is about to write the record at `handle`: told to the table writes when the guard goes.
-#[allow(dead_code)] // the texture block's, not wired yet
-pub(crate) struct Writing(u64);
+/// Guards against a torn read of a record (event memory on). A record is written by the title's threads (view
+/// creation, slot copies, the layer's own writes) while recording threads and the submitting thread read it to make
+/// host slots ([`staged_record`]); a reader that caught a write half done could pair one record's index with
+/// another's generation, and name the wrong view.
+///
+/// Each record address falls in one of [`GUARDS`] guard words, one cache line each (neighbouring 32-byte slots fall
+/// in neighbouring words). A writer adds 1 to the word before its stores ([`writing`]) and, when its guard drops,
+/// turns that 1 into one [`GUARD_DONE`]: the low bits count writes in progress, the high bits writes finished. A
+/// reader ([`read_record`]) takes a value with no write in progress, reads the words, and keeps them only if the
+/// guard word has not moved meanwhile; otherwise it reads again. Neither side takes a lock.
+///
+/// The title's own stores into a record are not counted: `crate::slotfree`'s pool writes one word over the tag, and
+/// the table fill moves a slot's 32 bytes in one store. Against those a reader is safe by reading the first 16 bytes
+/// (tag, index, generation) in one aligned 16-byte load ([`load_words`]).
+#[repr(align(128))]
+struct Guard(std::sync::atomic::AtomicU64);
+const GUARDS: usize = 64;
+static GUARD: [Guard; GUARDS] = [const { Guard(std::sync::atomic::AtomicU64::new(0)) }; GUARDS];
+/// One finished write in a guard word; the writes in progress count below it.
+const GUARD_DONE: u64 = 1 << 16;
+
+/// The guard word of the record at `handle`, by its 32-byte slot.
+fn guard_of(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
+    &GUARD[(handle >> 5) as usize % GUARDS].0
+}
+
+/// A write of a record in progress ([`writing`]); finished when dropped.
+pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        crate::tablewrites::written(self.0, 4);
+        // Release: the record's stores are visible before the write counts as finished.
+        self.0.fetch_add(GUARD_DONE - 1, std::sync::atomic::Ordering::Release);
     }
 }
 
-/// The layer writes the first word of the record at `handle` (`crate::slotfree`: the slot is freed, its record
-/// names no view). Holds no lock.
-#[allow(dead_code)] // the texture block's, not wired yet
+/// The layer is about to store into the record at `handle` until the returned guard drops; readers of its guard
+/// word retry meanwhile ([`Guard`]). Takes no lock: nothing may be waited on while the guard is held.
 pub(crate) fn writing(handle: u64) -> Writing {
-    Writing(handle)
+    use std::sync::atomic::{Ordering, fence};
+    let word = guard_of(handle);
+    word.fetch_add(1, Ordering::Relaxed);
+    // The count is visible before any store into the record.
+    fence(Ordering::Release);
+    Writing(word)
+}
+
+/// The first `N` words of the record at `handle` (3: tag, index and generation; 8: a view's whole record), all
+/// from one write of the layer's ([`Guard`]).
+pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    use std::sync::atomic::{Ordering, fence};
+    let word = guard_of(handle);
+    loop {
+        let seen = word.load(Ordering::Acquire);
+        if seen.is_multiple_of(GUARD_DONE) {
+            let words = load_words::<N>(handle);
+            // The record's loads complete before the guard word is checked again.
+            fence(Ordering::Acquire);
+            if word.load(Ordering::Relaxed) == seen {
+                return words;
+            }
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// The first `N` words at `handle`; where it is 16-byte aligned (the title's heap slots), in 16-byte loads, each
+/// a single access.
+fn load_words<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(target_arch = "x86_64")]
+    if handle.is_multiple_of(16) {
+        let mut words = [0u32; N];
+        for (k, chunk) in words.chunks_mut(4).enumerate() {
+            // SAFETY: within the slot (16 bytes at least, 32 for a whole view record) and aligned; a volatile
+            // 16-byte load is one access.
+            let four: [u32; 4] = unsafe {
+                std::mem::transmute(((handle + 16 * k as u64) as *const core::arch::x86_64::__m128i).read_volatile())
+            };
+            chunk.copy_from_slice(&four[..chunk.len()]);
+        }
+        return words;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u32; N]).read_unaligned() }
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -2457,8 +2525,7 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let words = record_words(handle);
     (words[0] == VIEW_TAG).then_some(words)
 }
 
@@ -2530,12 +2597,21 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = record_words(handle);
     if tag != VIEW_TAG {
         return None;
     }
     view_at(i, generation)
+}
+
+/// The first three words of the record at `handle` (a descriptor slot the title passes back): through the record
+/// guard with the event memory on ([`read_record`]), as before without it (imposed fork: ours unchanged when off).
+pub(crate) fn record_words(handle: u64) -> [u32; 3] {
+    if crate::event_memory::on() {
+        return read_record::<3>(handle);
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u32; 3]).read_unaligned() }
 }
 
 /// A description of `N` words, if the title passes one.
@@ -2725,11 +2801,21 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
-        // SAFETY: both ranges are descriptor slots the title owns.
+        // With the event memory on, slot by slot, each write counted in the record guard ([`writing`]); from the
+        // last slot back where the destination overlaps the source past its start, as one copy of the range would.
         #[cfg(windows)]
-        unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
-        };
+        if crate::event_memory::on() {
+            let back = dst > src && dst < src + len;
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { crate::titlewrite::put((dst + at) as *mut u8, (src + at) as *const u8, step as usize) };
+            }
+        } else {
+            // SAFETY: both ranges are descriptor slots the title owns.
+            unsafe { crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize) };
+        }
         // SAFETY: as above.
         #[cfg(not(windows))]
         unsafe {
@@ -2937,6 +3023,34 @@ mod tests {
         assert_eq!(slot, [VIEW_TAG, 5, 7, 1, 2, 3, 4, 5]);
         let r = staged_record(slot.as_ptr() as u64).expect("a view's record");
         assert_eq!((r.i, r.generation, r.carried), (5, 7, [1, 2, 3, 4, 5]));
+    }
+
+    /// A record read through its guard word is one write's, never parts of two, while another thread rewrites it.
+    #[test]
+    fn a_guarded_read_never_mixes_two_writes() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+        let slot = Box::leak(Box::new(Slot([0; 8])));
+        let at = slot.0.as_mut_ptr() as u64;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n = n.wrapping_add(1);
+                    let _writing = writing(at);
+                    // SAFETY: the leaked slot, written by this thread alone.
+                    unsafe { (at as *mut [u32; 8]).write_volatile([n; 8]) };
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            let words = read_record::<8>(at);
+            assert!(words.iter().all(|&w| w == words[0]), "a torn read: {words:?}");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
     }
 
     /// A round asked for ends one round, or with the switch every round asked for when it began.
