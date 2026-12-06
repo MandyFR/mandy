@@ -346,7 +346,8 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
+/// Device methods 0x1c8 and 0x218 (`SLOT`), as they fail without `LEONIDA_DESERIALIZED_PIPELINES`
+/// (1 or 2 for 0x218, 3 for both). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
 /// object `out` names and draws with it; on failure it goes without that
@@ -356,7 +357,7 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// methods can be written.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
+pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
     _iid: *const Iid,
@@ -449,10 +450,12 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    // Fails as `unknown_pipeline::<0x1c8>` unless LEONIDA_DESERIALIZED_PIPELINES=3.
+    f[57] = pipeline::deserialize_graphics as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    // Fails as `unknown_pipeline::<0x218>` unless LEONIDA_DESERIALIZED_PIPELINES is set.
+    f[67] = pipeline::deserialize_compute as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238

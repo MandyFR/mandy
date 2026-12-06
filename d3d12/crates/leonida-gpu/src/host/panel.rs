@@ -1,24 +1,28 @@
 //! Diagnostics: the run's numbers on the picture (`LEONIDA_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): white
-//! text on a black box in the upper left corner of what is shown, so that a
-//! screenshot carries them, with what it costs itself on the submitting
-//! thread. Made again twice a second from the counters of
+//! default; F3 shows and hides it while our window has the focus): in the
+//! upper left corner of what is shown, so that a screenshot carries them,
+//! with what it costs itself on the submitting thread. Leonida: in the
+//! launcher's look, F3's level 2 (`super::hud`, `leonida_menu::hud`), its
+//! sections over a "Details" part with every number of the old panel; with
+//! `LEONIDA_PANEL_STYLE=classic` (or when the look cannot be drawn) white
+//! text on a black box. Made again twice a second from the counters of
 //! the frame-rate line, memory and textures; a frame itself only copies the
 //! box out of a buffer in the card's memory. Copied onto the swap chain's
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use leonida_menu::hud::{self as look, Graph, Line, PanelData, Section, Tile};
+use leonida_menu::i18n::{tr, trf};
+use leonida_menu::style::colour;
 
 use super::font::{colours, glyph};
-use super::{Host, HostList, transition};
+use super::{Host, HostList, facts, hud, transition, trainer};
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
@@ -35,31 +39,6 @@ const RIM: u32 = 3;
 /// at most half a second old.
 const UPLOADS: usize = 4;
 
-fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("LEONIDA_PANEL"))
-}
-
-/// Whether it is shown now.
-pub(super) fn shown() -> &'static AtomicBool {
-    static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
-    SHOWN.get_or_init(|| AtomicBool::new(asked()))
-}
-
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
-}
-
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
@@ -75,7 +54,11 @@ fn scale(height: u32) -> u32 {
 /// while it is shown (0 while hidden), for what stands below it (the
 /// trainer menu, `super::trainer`).
 pub(super) fn lines_taken(height: u32) -> u32 {
-    if shown().load(Ordering::Relaxed) { size(scale(height)).1 } else { 0 }
+    if hud::classic() {
+        if hud::panel_shown() { size(scale(height)).1 } else { 0 }
+    } else {
+        hud::taken()
+    }
 }
 
 /// Whether a dot of the picture of `lines` is white.
@@ -113,6 +96,45 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
     out
 }
 
+/// Leonida: whether this build has the diagnostics, whose counters (the recorder's time, the pipeline waits) only
+/// it measures; a release build shows the panel without those lines.
+const DIAGNOSTICS: bool = cfg!(feature = "diagnostics");
+
+/// The panel's counters that only a diagnostics build keeps.
+#[derive(Clone, Copy)]
+enum DiagCounter {
+    Recording,
+    PipelineWait,
+}
+
+/// A diagnostics-only counter (`copystat`), 0 in a release build: its line is left out there.
+fn diag_counter(which: DiagCounter) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, peek};
+        match which {
+            DiagCounter::Recording => peek(C::RecordNs),
+            DiagCounter::PipelineWait => peek(C::PipelineWaitUs),
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = which;
+        0
+    }
+}
+
+/// The process's memory in bytes: in physical memory (working set), and committed (private bytes). Read from
+/// Windows in every build (the diagnostics' `copystat` reads it the same way).
+fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
 /// The counters read for it. They grow, and go back to 0 with the frame-rate
 /// line (right behind a look of ours).
 #[derive(Clone, Copy, Default)]
@@ -123,7 +145,6 @@ const COUNTERS: usize = 12;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
             super::worked(),
@@ -136,9 +157,9 @@ impl Counters {
             get(&crate::shadow::CARD_STATS[0]),
             // (Those not meant: what is left out on purpose is no fault.)
             crate::drops::totals().1,
-            peek(C::RecordNs),
+            diag_counter(DiagCounter::Recording),
             crate::draw::drawn(),
-            peek(C::PipelineWaitUs),
+            diag_counter(DiagCounter::PipelineWait),
         ])
     }
 
@@ -157,7 +178,7 @@ impl Counters {
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = crate::copystat::process_memory();
+    let (working, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     // The frame-time line's last numbers (every five seconds), once there is one.
@@ -171,16 +192,269 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("DRAWS {:.0}  DROPPED {:.0}  LONGEST {worst:.0}", c[10], c[8]),
         format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
         format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3),
+        if DIAGNOSTICS {
+            format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
+        } else {
+            format!("COPY BACK {:.1}", c[5] / 1e3)
+        },
         format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
         format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         format!("THIS PANEL {:.0} US A FRAME", cost),
     ];
+    // FidelityFX frame generation: AMD's version of the generator in use (4.0.2: FSR 4; 3.1.x: FSR 3.1).
+    if crate::fsr::live_swap_chain() {
+        let on = if crate::fsr::shown_per_frame().is_some() { "ON" } else { "OFF" };
+        lines.push(match crate::fsr::generator_version() {
+            Some(v) => format!("FSR FRAME GEN {on}  PROVIDER {v}"),
+            None => format!("FSR FRAME GEN {on}"),
+        });
+    }
     if let Some(s) = stalls {
-        lines.extend(super::frametime::panel_lines(&s, c[11] / 1e3));
+        lines.extend(super::frametime::panel_lines(&s, DIAGNOSTICS.then(|| c[11] / 1e3)));
     }
     lines
+}
+
+/// Samples kept for the history graphs (half a minute at two a second).
+const HISTORY: usize = 60;
+
+/// The graphs' samples: frame rate, the game's CPU share, its RAM and the card's memory in use.
+#[derive(Default)]
+struct History([VecDeque<f32>; 4]);
+
+impl History {
+    fn push(&mut self, values: [f32; 4]) {
+        for (line, v) in self.0.iter_mut().zip(values) {
+            if line.len() == HISTORY {
+                line.pop_front();
+            }
+            line.push_back(v);
+        }
+    }
+}
+
+/// DLSS's mode for an upscale from `render` lines to `output` (`crate::list::dlss_mode`'s ratios).
+fn dlss_mode_name(render: u32, output: u32) -> &'static str {
+    match crate::list::dlss_mode(render, output) {
+        2 if render >= output => "DLAA",
+        2 => tr("Quality"),
+        1 => tr("Balanced"),
+        0 => tr("Performance"),
+        _ => tr("Ultra performance"),
+    }
+}
+
+/// `n` with thousands separated by commas.
+fn thousands(n: f64) -> String {
+    let digits = format!("{:.0}", n.max(0.0));
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What the panel in the launcher's look shows: `c` [`Counters`] per frame,
+/// `ms` a frame's time, `worst` the longest frame's, `cost` what the panel
+/// takes of a frame (us), `paint` what painting it took on its own thread
+/// (ms), `cpu` this process's and the PC's CPU shares, `output` the picture's size.
+#[allow(clippy::too_many_arguments)]
+fn styled(
+    c: &[f64; COUNTERS],
+    ms: f64,
+    worst: f64,
+    (cost, paint): (f64, f64),
+    cpu: Option<(f64, f64)>,
+    output: (u32, u32),
+    history: &mut History,
+    host: &Host,
+) -> PanelData {
+    let gb = facts::gb;
+    let (working, private) = process_memory();
+    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    let idle = (c[1] / 1e3).min(ms);
+    let fps = 1e3 / ms.max(0.001);
+    let per = crate::fg::shown_per_frame();
+    let stalls = super::frametime::LAST.lock().ok().and_then(|last| *last);
+    let row = |label: &str, value: String, ink| Line::Row(tr(label).to_owned(), vec![(value, ink)]);
+    let (t, m) = (colour::TEXT, colour::MUTED);
+
+    let mut tiles = vec![Tile {
+        value: format!("{fps:.1}"),
+        unit: "fps".into(),
+        label: if per > 1 {
+            trf("{n} shown \u{b7} worst {worst} ms", &[("n", &format!("{:.0}", fps * f64::from(per))), ("worst", &format!("{worst:.0}"))])
+        } else {
+            trf("{ms} ms \u{b7} worst {worst} ms", &[("ms", &format!("{ms:.1}")), ("worst", &format!("{worst:.0}"))])
+        },
+        colour: look::fps_colour(fps),
+    }];
+    tiles.push(Tile { value: format!("{:.1}", ms - idle), unit: "ms".into(), label: tr("GPU busy").into(), colour: t });
+    tiles.push(Tile { value: format!("{:.1}", c[3] / 1e3), unit: "ms".into(), label: tr("waits for GPU").into(), colour: t });
+
+    // Picture.
+    let console = match crate::console::current() {
+        crate::console::Console::SeriesX => "Series X",
+        crate::console::Console::SeriesS => "Series S",
+    };
+    let mut picture = vec![row("Console", console.into(), t)];
+    let size = |s: [u32; 2]| format!("{}\u{d7}{}", s[0], s[1]);
+    let upscale = facts::upscale();
+    // Leonida: while the swap chain shows HDR, the peak the title was told (`super::hdr`), after TrustNo1/Darner's
+    // "HDR N NITS" (GPL-3.0-or-later).
+    let hdr = super::hdr::shown_peak()
+        .map(|n| format!(" \u{b7} {}", trf("HDR {n} nits", &[("n", &n.to_string())])))
+        .unwrap_or_default();
+    picture.push(match upscale {
+        Some((_, scene, out)) => row("Scene \u{2192} output", format!("{} \u{2192} {}{hdr}", size(scene), size(out)), t),
+        None => row("Output", format!("{}{hdr}", size([output.0, output.1])), t),
+    });
+    let fg = hud::frame_generation();
+    let badges = look::badges(hud::upscaler().as_ref(), &fg, leonida_menu::i18n::current());
+    let upscaler = match upscale {
+        Some((true, scene, out)) => {
+            let preset = std::env::var("LEONIDA_DLSS_PRESET").ok().filter(|p| !p.trim().is_empty());
+            let preset = preset.map_or_else(|| tr("default model").to_owned(), |p| trf("preset {p}", &[("p", p.trim())]));
+            row(
+                "Upscaler",
+                format!("{} \u{b7} {} \u{b7} {preset}", facts::dlss().badge(), dlss_mode_name(scene[1], out[1])),
+                colour::PINK,
+            )
+        }
+        Some((false, ..)) => row("Upscaler", tr("stretch").into(), t),
+        None => row("Upscaler", tr("the game's own").into(), m),
+    };
+    picture.push(upscaler);
+    let fg_text = match &fg.running {
+        look::FgRun::Dlss(per, tech) => (format!("{} {per}x", tech.badge()), colour::TEXT),
+        look::FgRun::Fsr(tech) => (format!("{} 2x", tech.badge()), colour::TEXT),
+        look::FgRun::Off => match &fg.off_reason {
+            Some(r) => (trf("off: {reason}", &[("reason", tr(r))]), colour::WARN),
+            None => (tr("off").to_owned(), colour::TEXT),
+        },
+    };
+    let on = |var: &str| std::env::var_os(var).is_some_and(|v| v == "1");
+    let rt = if on("LEONIDA_HW_RT") {
+        tr("hardware")
+    } else if on("LEONIDA_BVH_BUILDER") {
+        tr("on")
+    } else {
+        tr("off")
+    };
+    picture.push(Line::Row("Frame gen \u{b7} ray tracing".into(), vec![fg_text, (format!(" \u{b7} {rt}"), t)]));
+    if !badges.is_empty() {
+        let warn = badges.iter().any(|(_, k)| *k == look::Chip::Warn);
+        picture.push(row("Badge", hud::badge_text(&badges), if warn { colour::WARN } else { t }));
+    }
+    picture.push(row("Draws \u{b7} dropped", format!("{} \u{b7} {:.0}", thousands(c[10]), c[8]), t));
+
+    // Memory.
+    let (vram, vram_budget) = (gb(used), gb(budget));
+    let vram_ink = look::budget_colour(vram, vram_budget);
+    let mut memory = vec![row("VRAM", format!("{vram:.1} / {vram_budget:.1} GB"), vram_ink)];
+    if budget > 0 {
+        let bar = if vram_ink == colour::TEXT { colour::VIOLET } else { vram_ink };
+        memory.push(Line::Bar((vram / vram_budget) as f32, bar));
+    }
+    memory.push(row("Game RAM \u{b7} shared", format!("{:.1} GB \u{b7} {:.1} GB", gb(private), gb(shared)), t));
+    if let Some([total, free, commit]) = facts::memory() {
+        memory.push(row(
+            "Free RAM \u{b7} RAM + page file left",
+            format!("{:.1} / {:.0} GB \u{b7} {:.1} GB", gb(free), gb(total), gb(commit)),
+            if gb(commit) < 2.0 { colour::WARN } else { t },
+        ));
+    }
+
+    // CPU and shaders.
+    let mut cpu_lines = Vec::new();
+    if let Some((ours, all)) = cpu {
+        cpu_lines.push(row("CPU game \u{b7} PC", format!("{:.0}% \u{b7} {:.0}%", ours * 100.0, all * 100.0), t));
+    }
+    cpu_lines.push(match crate::pipeline::compiling() {
+        _ if crate::pipeline::precompile_progress().is_some() => {
+            let (made, of) = crate::pipeline::precompile_progress().unwrap_or_default();
+            row("Shaders", trf("{made} / {of} precompiled", &[("made", &made.to_string()), ("of", &of.to_string())]), colour::WARN)
+        }
+        0 => row("Shaders", tr("ready").into(), colour::OK),
+        n => row("Shaders", trf("{n} compiling", &[("n", &n.to_string())]), colour::WARN),
+    });
+
+    history.push([fps as f32, cpu.map_or(0.0, |c| c.0 as f32 * 100.0), gb(private) as f32, vram as f32]);
+    let graph = |i: usize, label: &str, ink, range| Graph {
+        label: label.into(),
+        values: history.0[i].iter().copied().collect(),
+        colour: ink,
+        range,
+    };
+    let graphs = vec![
+        graph(0, "FPS", colour::OK, None),
+        graph(1, "CPU", colour::GRAPH, Some((0.0, 100.0))),
+        graph(2, "RAM", colour::GRAPH, None),
+        graph(3, "VRAM", colour::GRAPH, (budget > 0).then_some((0.0, vram_budget as f32))),
+    ];
+
+    let mut hardware = Vec::new();
+    if let Some((name, threads)) = facts::processor() {
+        hardware.push(format!("{name} \u{b7} {}", trf("{n} threads", &[("n", &threads.to_string())])));
+    }
+    let ram = facts::memory().map(|[total, ..]| format!("{:.0} GB RAM", gb(total)));
+    let card = host.adapter_name().map(|(name, mem)| format!("{name} {:.0} GB", gb(mem)));
+    let line: Vec<String> = [ram, card].into_iter().flatten().collect();
+    if !line.is_empty() {
+        hardware.push(line.join(" \u{b7} "));
+    }
+
+    // Every number of the classic panel not shown above.
+    let mut details = vec![
+        ("Frame".to_owned(), format!("{ms:.1} ms")),
+        ("Longest".to_owned(), format!("{worst:.0} ms")),
+        ("Submit busy".to_owned(), format!("{:.1} ms", c[0] / 1e3)),
+        ("Idle behind us".to_owned(), format!("{:.1} ms", c[2] / 1e3)),
+        ("Copy back".to_owned(), format!("{:.1} ms", c[5] / 1e3)),
+        ("MB up".to_owned(), format!("{:.0}", c[7] / 1e6)),
+        ("Textures \u{b7} back MB".to_owned(), format!("{:.0} \u{b7} {:.0}", c[4] / 1e6, c[6] / 1e6)),
+        ("In memory".to_owned(), format!("{:.1} GB", gb(working))),
+    ];
+    if DIAGNOSTICS {
+        // Diagnostics builds only: the recorder's time and the pipeline waits are measured there alone.
+        details.insert(4, ("Recording".to_owned(), format!("{:.0} ms", c[9] / 1e6)));
+        details.push(("Waits pipes".to_owned(), format!("{:.1} ms", c[11] / 1e3)));
+    }
+    if per > 1 {
+        details.push(("FG fps".to_owned(), format!("{:.1}", fps * f64::from(per))));
+    }
+    if let Some(s) = stalls {
+        let tm = &s.times;
+        details.extend([
+            ("P50 \u{b7} P95".to_owned(), format!("{:.0} \u{b7} {:.0} ms", tm.p50, tm.p95)),
+            ("P99 \u{b7} max".to_owned(), format!("{:.0} \u{b7} {:.0} ms", tm.p99, tm.longest)),
+            ("Over 100 ms \u{b7} 1 s".to_owned(), format!("{} \u{b7} {}", tm.over_100, tm.over_1s)),
+            ("Pipes pending \u{b7} made/s".to_owned(), format!("{} \u{b7} {:.1}", s.queued, s.made_per_s)),
+            ("Resident waits".to_owned(), format!("{:.1} ms", s.resident_ms)),
+            ("Commit left".to_owned(), format!("{:.1} GB", s.commit_left_gb)),
+        ]);
+    }
+    details.push(("This panel".to_owned(), format!("{cost:.0} us a frame")));
+    details.push(("Painting it".to_owned(), format!("{paint:.1} ms, own thread")));
+
+    PanelData {
+        title: "Mandy".into(),
+        build: format!("F3 \u{b7} {}", facts::build()),
+        tiles,
+        sections: vec![
+            Section { title: tr("Picture").into(), lines: picture },
+            Section { title: tr("Memory").into(), lines: memory },
+            Section { title: tr("CPU and shaders").into(), lines: cpu_lines },
+        ],
+        graphs,
+        hardware,
+        details,
+        lang: leonida_menu::i18n::current(),
+    }
 }
 
 /// The buffers of a box that size and format.
@@ -252,7 +526,17 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// Leonida: the launcher's look (`super::hud`): its painter, overlay,
+    /// CPU sampler, graphs and the picture's size last drawn on.
+    painter: hud::Painter,
+    overlay: trainer::Overlay,
+    cpu: facts::Cpu,
+    history: History,
+    output: (u32, u32),
 }
+
+// SAFETY: as `trainer::Overlay`: free-threaded objects, used under the presenter's lock.
+unsafe impl Send for Panel {}
 
 impl Panel {
     pub(super) fn new() -> Panel {
@@ -268,16 +552,30 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            painter: hud::Painter::new("F3 panel painter"),
+            overlay: trainer::Overlay::idle(),
+            cpu: facts::Cpu::default(),
+            history: History::default(),
+            output: (1920, 1080),
         }
+    }
+
+    /// Whether the launcher's look is drawn (not asked off, and it can be).
+    fn styled(&self) -> bool {
+        !hud::classic() && !self.overlay.failed()
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
+        // (In the launcher's look F3 is `super::hud`'s.)
+        if hud::classic() && hud::f3_pressed() {
+            hud::show_panel(!hud::panel_shown());
         }
-        if !shown().load(Ordering::Relaxed) {
+        if !hud::panel_shown() {
+            if self.frames != 0 {
+                self.painter.clear();
+            }
             self.frames = 0;
             return;
         }
@@ -300,8 +598,16 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        self.lines = text(&c, ms, self.worst, cost, host);
         self.changed = true;
+        if self.styled() {
+            let paint = self.painter.paint_time().as_secs_f64() * 1e3;
+            let cpu = self.cpu.sample();
+            let data = styled(&c, ms, self.worst, (cost, paint), cpu, self.output, &mut self.history, host);
+            let height = self.output.1;
+            self.painter.submit(Box::new(move |fonts| look::layers(look::paint_panel(&data, height, fonts), look::scale(height))));
+        }
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
     }
@@ -316,11 +622,30 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if !hud::panel_shown() || self.lines.is_empty() || self.failed {
+            return;
+        }
+        self.output = (width, height);
+        if self.styled() {
+            let began = Instant::now();
+            if let Some((version, layers)) = self.painter.latest() {
+                let m = (look::panel::MARGIN * look::scale(height)).round() as i32;
+                hud::set_taken(m as u32 + layers.height);
+                self.overlay.draw_picture(host, list, back, (width, height), format, version, layers, (m, m));
+            }
+            self.cost += began.elapsed();
+            if !self.overlay.failed() {
+                return;
+            }
+        }
+        // (The classic box is copied in the buffer's own format: not onto our overlays' layer, `super::ui_layer`.)
+        // SAFETY: a live resource.
+        if unsafe { back.GetDesc() }.Format != format {
             return;
         }
         let began = Instant::now();
-        // Not the title's: the frame recorder leaves it out.
+        // Not the title's: the frame recorder (diagnostics builds) leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {

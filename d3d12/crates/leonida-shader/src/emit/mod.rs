@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod counted;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -117,6 +118,8 @@ mod paired_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
+#[cfg(all(test, windows))]
+mod counted_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
@@ -374,6 +377,61 @@ pub fn hw_rt_lift() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("LEONIDA_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_guards`], for its thread only.
+    pub(crate) static TEST_RAY_GUARDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_RAY_GUARDS=1` (off by default; unset or any other value: the lifted ray queries are
+/// emitted as before, byte for byte): with [`hw_rt`], a lifted `TraceRayInline` runs only for a ray
+/// DXR defines, else the lane misses (no hit, barycentrics 0, t left at TMax) as a lane `Proceed` never
+/// reaches. A ray is undefined when its origin or direction is NaN or infinite, its direction is
+/// all zero, `TMin` is negative or NaN, `TMax` is NaN or -inf, or `TMin > TMax` (`TMax` +inf is allowed). NVIDIA's
+/// driver tolerates them; nothing says AMD's does (the floor's bugs on a RX 9070 XT, hypothesis 1).
+///
+/// The ray is traced only if every input is ordered and `tmin <= tmax`, else the query ends in a
+/// miss with t 0. The infinity, zero-direction and negative `TMin` tests are
+/// Leonida's.
+///
+/// Part of the translation: the shader cache keys on it (every `LEONIDA_*` name the translator
+/// reads joins the key, [`translation_fingerprint`]).
+pub fn ray_guards() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_GUARDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_RAY_GUARDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`counted_loops`], for its thread only.
+    pub(crate) static TEST_COUNTED_LOOPS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_COUNTED_LOOPS=1` (off by default; unset or any other value: every loop keeps its
+/// iteration counter and limit, byte for byte as before): a loop that counts to a literal
+/// (`counted`: one back edge on `s_cmp` of a counter that starts at a constant and steps by a
+/// constant) ends after the passes the code states, so its limit is those passes where they are
+/// more than the stage's ([`lower::LOOP_LIMIT`]: pixel 2^7, vertex and mesh 2^8, compute 2^12), up to 8
+/// times the stage's (pixel 1,024, vertex and mesh 2,048, compute 32,768). Another port found three pixel
+/// programs of 1,024 samples a pixel cut at 128. The counter stays, so a count the code does not
+/// bound (nested counted loops) cannot hang the card. A loop the module does not recognise keeps
+/// the stage's limit.
+///
+/// Part of the translation: the shader cache keys on it (every `LEONIDA_*` name the translator
+/// reads joins the key, [`translation_fingerprint`]).
+pub fn counted_loops() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COUNTED_LOOPS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_COUNTED_LOOPS").is_some_and(|v| v == "1"))
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
@@ -965,10 +1023,29 @@ pub fn emit(
             ("without skips", form("without skips", ir::without_skips(p, false))),
         ];
         for (name, f) in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+            if let Some((p2, st2, io2, res2)) = f {
+                let again = emit_program(c, native, p2, st2, io2, res2);
                 report(name, &again);
                 if done(&again) {
+                    // `without skips` puts a group barrier before every LDS access its skips no longer
+                    // cut off, and runs every thread through regions that one thread runs on the
+                    // console. Where the forms before it translate whole with those regions taken as
+                    // one thread's (`lds_exact::with_exact_first`), they are kept instead: no barrier
+                    // inside such a region, the edges as before (`LEONIDA_LDS_EXACT_FIRST`).
+                    if *name == "without skips" && lds_exact::first() && lds_exact::switch() {
+                        let mut earlier = Vec::new();
+                        if let Some((p0, st0, io0, res0)) = &forms[0].1 {
+                            earlier.push((forms[0].0, p0, st0, io0, res0));
+                        }
+                        earlier.push(("as it is", p, st, io, res));
+                        for (base, p0, st0, io0, res0) in earlier {
+                            let whole = lds_exact::with_exact_first(|| emit_program(c, native, p0, st0, io0, res0));
+                            report(&format!("exact LDS regions before {name}, {base}"), &whole);
+                            if done(&whole) {
+                                return whole.map(|(shader, _)| shader);
+                            }
+                        }
+                    }
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -1168,7 +1245,8 @@ pub fn emit(
         // And after that: the lane-branch regions of LDS that need no order between the halves
         // ([`lds_exact`]), in the forms above that translated them whole, each also as the
         // allocation idiom's local waves. Only here, so that a program that translates without
-        // them keeps its form.
+        // them keeps its form (but for the regions one thread runs in a program the split form
+        // takes without its skips: `LEONIDA_LDS_EXACT_FIRST`, above).
         if lds_exact::switch() {
             let mut bases: Vec<(&str, &ir::Program, &structure::Structured, &io::Io, &resource::Resources)> = Vec::new();
             for (name, f) in &forms {

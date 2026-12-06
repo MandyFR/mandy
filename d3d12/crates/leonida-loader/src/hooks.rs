@@ -102,7 +102,8 @@ pub(crate) const OUTPUT_1440_ENV: &str = "LEONIDA_OUTPUT_1440";
 /// it). Alone, the mode row made the title stop at its own check at rva 0x247af2d a second after its window came
 /// up (2026-11-27 runs, render scale 0.75 and 1.0 alike): what is left of the memory reserved for its scanout
 /// buffers has to be under 2 MiB once they are made (`int3` when over), and the reservation was still the one for
-/// 3840x2160.
+/// 3840x2160. The output aspect (`crate::output_aspect`, Darner's full recipe) wins over it and over
+/// [`OUTPUT_1440_ENV`] when both are set.
 pub(crate) const OUTPUT_ENV: &str = "LEONIDA_OUTPUT";
 
 /// The title's table of output modes in `.rdata` (width, height, refresh, 1 per row: 720p, 936p, 1080p, 1440p,
@@ -225,6 +226,240 @@ unsafe fn series_s_budgets(base: usize, scale: f32) -> usize {
         .collect();
     // SAFETY: forwarded from this function's contract.
     unsafe { apply_all(base, &pair) }
+}
+
+// Leonida: the Series S profile's output at 2560x1440 or 3840x2160 (`LEONIDA_SERIES_S_OUTPUT`,
+// `crate::series_s_output`), after Darner (TrustNo1/Darner, GPL-3.0-or-later) commits f3080a5, d55c9fd, cb07682 by
+// Jesper-Andersson (`apps/darner/src/native_1440p.rs`: `UI_POOL_S`, `SETTINGS_COPY`, `SETTINGS_CAVE`,
+// `settings_cave_bytes`, `ui_pool_s_bytes`). Offsets and Darner's hash of the stock bytes only: the store is read from
+// the player's image at load time and checked against that hash before anything is written.
+
+/// `mov eax, 0x5200000`: Series S' size of the pool [`SCANOUT_RESERVATION`] sizes for the other consoles (the
+/// `cmovne` after it takes this one on Series S). Darner: two 3840x2160 legacy UI surfaces and two UI targets of the
+/// output's size, which Series S' 82 MiB holds at 1920x1080 only.
+const UI_POOL_S: usize = 0x247ad45;
+/// The settings collection's copy (the function at 0x1d70750), which every store of the title's settings goes
+/// through: its last store of the video block and the `vzeroupper` after it. The video settings start at the
+/// collection's +0x450: the legacy UI flag at +0x638 (byte), the legacy UI size at +0x63c/+0x640 and the output size
+/// at +0x654/+0x658 (Darner's reading).
+const SETTINGS_STORE: usize = 0x1d70b98;
+const SETTINGS_STORE_LEN: usize = 11;
+/// BLAKE3 (hex) of the [`SETTINGS_STORE_LEN`] stock bytes at [`SETTINGS_STORE`], Darner's `STOCK_SETTINGS_COPY`.
+const SETTINGS_STORE_STOCK: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+/// `int3` padding between two functions, inside the mapped code (60 bytes from 0x55ff284): the code the store jumps
+/// to.
+const SETTINGS_CAVE: usize = 0x55ff285;
+const SETTINGS_CAVE_LEN: usize = 59;
+
+/// Bytes of one RGBA8 surface of `width` x `height` in the console's 64 KiB tiling (128x128 texels a tile).
+fn tiled_surface_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65536
+}
+
+/// The UI pool for a `width` x `height` output with the legacy UI flag set: two 3840x2160 legacy surfaces and two
+/// targets of the output, together rounded up to 2 MiB, so that less than the 0x1FFFFF the title's check allows is
+/// left over (`int3` at 0x247af2d). 0x5200000 at 1920x1080 (Series S' own), 0x5E00000 at 2560x1440, 0x6A00000 at
+/// 3440x1440, 0x7C00000 at 5120x1440, 0x8000000 at 3840x2160 (Darner's `ui_pool_bytes` and `ui_pool_s_bytes`). The
+/// Series S output and the Series X output aspect both size their pool by it.
+fn ui_pool(width: u32, height: u32) -> u32 {
+    const TWO_MIB: u64 = 2 << 20;
+    let bytes = 2 * tiled_surface_bytes(3840, 2160) + 2 * tiled_surface_bytes(width, height);
+    (bytes.div_ceil(TWO_MIB) * TWO_MIB) as u32
+}
+
+/// The code at [`SETTINGS_CAVE`]: the store the jump replaced (as `vmovdqu`, the same store), then the three settings
+/// as Series S' preset has them with a `width` x `height` output (legacy UI flag 1, legacy UI size 3840x2160), the
+/// `vzeroupper`, and the jump back after the store. Darner's `settings_cave_bytes`.
+fn settings_cave_code(width: u32, height: u32) -> Vec<u8> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xC6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    cave.extend_from_slice(&[0x48, 0xB8]); // mov rax, legacy UI size
+    cave.extend_from_slice(&pair(3840, 2160));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3C, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xB8]); // mov rax, output size
+    cave.extend_from_slice(&pair(width, height));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
+    let back = (SETTINGS_STORE + SETTINGS_STORE_LEN) as i64 - (SETTINGS_CAVE + cave.len() + 5) as i64;
+    cave.push(0xE9); // jmp back
+    cave.extend_from_slice(&(back as i32).to_le_bytes());
+    cave
+}
+
+/// `jmp` [`SETTINGS_CAVE`] and NOPs over the store.
+fn settings_store_jump() -> Vec<u8> {
+    let mut site = vec![0x90; SETTINGS_STORE_LEN];
+    site[0] = 0xE9;
+    let to = SETTINGS_CAVE as i64 - (SETTINGS_STORE + 5) as i64;
+    site[1..5].copy_from_slice(&(to as i32).to_le_bytes());
+    site
+}
+
+/// The patches for a Series S output of `width` x `height`, given the bytes `store` now at [`SETTINGS_STORE`]: `None`
+/// when they are not the stock ones (Darner's hash). The UI pool, the code in the padding (which must be all `int3`)
+/// and the jump to it; all or none ([`apply_all`]).
+fn series_s_output_patches(store: &[u8], width: u32, height: u32) -> Option<Vec<OwnedPatch>> {
+    let [cave, jump] = settings_patches(
+        store,
+        width,
+        height,
+        ["Series S output: the settings code in the padding", "Series S output: the settings store jumps to it"],
+    )?;
+    let pool = |bytes: u32| [&[0xB8][..], &bytes.to_le_bytes()].concat();
+    Some(vec![
+        OwnedPatch {
+            what: "Series S output: the UI pool for two targets of the output's size",
+            rva: UI_POOL_S,
+            expect: pool(ui_pool(1920, 1080)),
+            new: pool(ui_pool(width, height)),
+        },
+        cave,
+        jump,
+    ])
+}
+
+/// The settings code in the padding (which must be all `int3`) and the store's jump to it, for a `width` x `height`
+/// output, given the bytes `store` now at [`SETTINGS_STORE`]: `None` when they are not the stock ones (Darner's
+/// hash). `what` names the two places in the log. Shared by the Series S output and the Series X output aspect.
+fn settings_patches(store: &[u8], width: u32, height: u32, what: [&'static str; 2]) -> Option<[OwnedPatch; 2]> {
+    if blake3::hash(store).to_hex().as_str() != SETTINGS_STORE_STOCK {
+        return None;
+    }
+    let mut code = settings_cave_code(width, height);
+    code.resize(SETTINGS_CAVE_LEN, 0xCC);
+    Some([
+        OwnedPatch { what: what[0], rva: SETTINGS_CAVE, expect: vec![0xCC; SETTINGS_CAVE_LEN], new: code },
+        OwnedPatch { what: what[1], rva: SETTINGS_STORE, expect: store.to_vec(), new: settings_store_jump() },
+    ])
+}
+
+// Leonida: the Series X output at 1440 lines in the shape `LEONIDA_OUTPUT_ASPECT` asks for (`crate::output_aspect`).
+// After Darner (TrustNo1/Darner, GPL-3.0-or-later) #143 (`apps/darner/src/native_1440p.rs` `prepare_for`,
+// `heap_budget.rs` `wide_scene` and `prepare_rt_heap`). Offsets and the short stock values each place is checked
+// against only.
+
+/// The title's temporal scene scale: the own upscaler's minimum, a float (2/3 as shipped), which the render-scale
+/// lever writes ([`render_scale_patches`]).
+const TEMPORAL_SCALE: usize = 0x28f1e7e;
+
+/// The Series X row of the title's heap table, 0x50 after Series S' (0x6186250, [`SERIES_S_TARGET_POOL`]): its total
+/// at +0, then nine sizes from +8, the render-target heap (heap 2) at +0x18. 13,312 MiB and 2,199 MiB as shipped
+/// (Darner's `SERIES_X` `HeapTable`).
+const SERIES_X_HEAP_TOTAL: usize = 0x61862a0;
+const SERIES_X_RT_HEAP: usize = SERIES_X_HEAP_TOTAL + 0x18;
+const SERIES_X_HEAP_TOTAL_MB: u64 = 13_312;
+const SERIES_X_RT_HEAP_MB: u64 = 2_199;
+
+/// The patches for the Series X output aspect at `output`, given the bytes `store` now at [`SETTINGS_STORE`]: `None`
+/// when they are not the stock ones. All or none ([`apply_all`]):
+/// - the SDR mode row (3840x2160), replaced by the output only when the title does not list it
+///   (`output_aspect::display_mode`), else checked and left;
+/// - the UI pool (`mov ecx` at [`SCANOUT_RESERVATION`]) for two 3840x2160 legacy surfaces and two targets of the
+///   output ([`ui_pool`]);
+/// - the temporal scene scale, checked to be the stock 2/3 (the render-scale lever writes it, `apply_levers`);
+/// - the settings code in the padding and the store's jump to it: legacy UI flag 1, legacy UI size 3840x2160 and the
+///   output size, as Series S' preset has them ([`settings_cave_code`]).
+fn output_aspect_patches(store: &[u8], output: (u32, u32)) -> Option<Vec<OwnedPatch>> {
+    let (width, height) = output;
+    let [cave, jump] = settings_patches(
+        store,
+        width,
+        height,
+        ["output aspect: the settings code in the padding", "output aspect: the settings store jumps to it"],
+    )?;
+    let pair = |w: u32, h: u32| [w.to_le_bytes(), h.to_le_bytes()].concat();
+    let reservation = |bytes: u32| [&[0xB9][..], &bytes.to_le_bytes()].concat();
+    let row = pair(3840, 2160);
+    let stock_scale = (2.0f32 / 3.0).to_le_bytes().to_vec();
+    Some(vec![
+        OwnedPatch {
+            what: "output aspect: the SDR mode row, the output's size when the title does not list it",
+            rva: OUTPUT_ROW,
+            expect: row.clone(),
+            new: crate::output_aspect::display_mode(output).map_or(row, |(w, h)| pair(w, h)),
+        },
+        OwnedPatch {
+            what: "output aspect: the UI pool for two 3840x2160 legacy surfaces and two targets of the output",
+            rva: SCANOUT_RESERVATION,
+            expect: reservation(scanout_pool_bytes(3840, 2160)),
+            new: reservation(ui_pool(width, height)),
+        },
+        OwnedPatch {
+            what: "output aspect: the temporal scene scale is the stock 2/3",
+            rva: TEMPORAL_SCALE,
+            expect: stock_scale.clone(),
+            new: stock_scale,
+        },
+        cave,
+        jump,
+    ])
+}
+
+/// The Series X render-target heap at `mb` MiB, the heap table's total grown by as much (Darner's `prepare_rt_heap`).
+/// Both or neither ([`apply_all`]).
+fn series_x_rt_heap_patches(mb: u32) -> Vec<OwnedPatch> {
+    let bytes = |mb: u64| (mb << 20).to_le_bytes().to_vec();
+    let more = u64::from(mb).saturating_sub(SERIES_X_RT_HEAP_MB);
+    vec![
+        OwnedPatch {
+            what: "output aspect: the Series X render-target heap for a scene wider than 2560x1440",
+            rva: SERIES_X_RT_HEAP,
+            expect: bytes(SERIES_X_RT_HEAP_MB),
+            new: bytes(SERIES_X_RT_HEAP_MB + more),
+        },
+        OwnedPatch {
+            what: "output aspect: the Series X heap total grown by as much",
+            rva: SERIES_X_HEAP_TOTAL,
+            expect: bytes(SERIES_X_HEAP_TOTAL_MB),
+            new: bytes(SERIES_X_HEAP_TOTAL_MB + more),
+        },
+    ]
+}
+
+/// Writes the Series X `output` of `LEONIDA_OUTPUT_ASPECT` into the image at `base`. Returns how many places were
+/// written; 0 when they could not all be (then nothing is).
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn output_aspect(base: usize, output: (u32, u32)) -> usize {
+    // SAFETY: the store is inside the mapped image of this build; only read here.
+    let store = unsafe { std::slice::from_raw_parts((base + SETTINGS_STORE) as *const u8, SETTINGS_STORE_LEN) }.to_vec();
+    let Some(patches) = output_aspect_patches(&store, output) else {
+        tracing::warn!(
+            "{}: the settings store is not the stock one; the game's own output stays",
+            crate::output_aspect::ENV
+        );
+        return 0;
+    };
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &patches) }
+}
+
+/// Writes the Series S `output` into the image at `base`: its patches, and at 3840x2160 the other consoles' budgets
+/// ([`SERIES_S_LARGER`]), which Darner's 4K run needed past the title screen. Returns how many places were written;
+/// 0 when the output's own patches could not all be written (then nothing is).
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn series_s_output(base: usize, output: crate::series_s_output::Output) -> usize {
+    // SAFETY: the store is inside the mapped image of this build; only read here.
+    let store = unsafe { std::slice::from_raw_parts((base + SETTINGS_STORE) as *const u8, SETTINGS_STORE_LEN) }.to_vec();
+    let Some(mut patches) = series_s_output_patches(&store, output.width, output.height) else {
+        tracing::warn!("{}: the settings store is not the stock one; the game's 1920x1080 stays", crate::series_s_output::ENV);
+        return 0;
+    };
+    // At 3840x2160 the budgets go with the output: both or neither.
+    if output.height > 1440 {
+        patches.extend(
+            SERIES_S_LARGER
+                .iter()
+                .map(|p| OwnedPatch { what: p.what, rva: p.rva, expect: p.expect.to_vec(), new: p.new.to_vec() }),
+        );
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &patches) }
 }
 
 /// The upscaler choice: `mov eax, 6` (own upscaler) then `cmovne eax, ecx`
@@ -523,6 +758,10 @@ struct Levers {
     own: bool,
     fsr: bool,
     output: Option<String>,
+    /// Leonida: the Series S output `crate::series_s_output` decided on (`LEONIDA_SERIES_S_OUTPUT`).
+    series_s: Option<crate::series_s_output::Output>,
+    /// Leonida: the Series X output `crate::output_aspect` decided on (`LEONIDA_OUTPUT_ASPECT`).
+    aspect: Option<(u32, u32)>,
 }
 
 impl Levers {
@@ -536,11 +775,19 @@ impl Levers {
             output: set(OUTPUT_ENV).or_else(|| {
                 std::env::var_os(OUTPUT_1440_ENV).is_some_and(|v| v == "1").then(|| "2560x1440".to_owned())
             }),
+            series_s: crate::series_s_output::asked(),
+            aspect: crate::output_aspect::asked(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.scale.is_none() && self.min.is_none() && !self.own && !self.fsr && self.output.is_none()
+        self.scale.is_none()
+            && self.min.is_none()
+            && !self.own
+            && !self.fsr
+            && self.output.is_none()
+            && self.series_s.is_none()
+            && self.aspect.is_none()
     }
 }
 
@@ -549,12 +796,108 @@ impl Levers {
 /// # Safety
 /// As `disarm_watchdog`.
 unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
-    let Levers { scale, min, own, fsr, output } = levers;
+    let Levers { scale, min, own, fsr, output, series_s, aspect } = levers;
     let (own, fsr) = (*own, *fsr);
+    let mut applied = 0;
+    // Leonida: the Series S output first. Written, its scene scale (at most 1280x720) is the pinned scale, in place of
+    // any asked for; not written, nothing of it is and the scale asked for stays.
+    let mut scale = scale.clone();
+    if let Some(out) = series_s {
+        // SAFETY: forwarded from this function's contract.
+        let done = unsafe { series_s_output(base, *out) };
+        if done > 0 {
+            let (w, h) = out.scene();
+            tracing::warn!(
+                width = out.width,
+                height = out.height,
+                scale = out.scale,
+                "Series S output: experimental, the title outputs this size from a scene of {w}x{h} ({})",
+                crate::series_s_output::ENV
+            );
+            scale = Some(out.scale.to_string());
+        }
+        applied += done;
+    }
+    // Leonida: the Series X output aspect (`crate::output_aspect`, after Darner #143). It wins over [`OUTPUT_ENV`] and
+    // [`OUTPUT_1440_ENV`], which patch the same mode row and UI pool for another recipe: those are left out whenever
+    // an aspect is asked for, written or not. Its scene scale is the pinned one unless the player asked for a render
+    // scale ([`RENDER_SCALE_ENV`] or [`RENDER_SCALE_MIN_ENV`]), which then decides the scene.
+    let mut output = output.clone();
+    let mut aspect_written = None;
+    if let Some(asked) = *aspect {
+        if output.is_some() {
+            tracing::warn!(
+                "{} wins over {OUTPUT_ENV} / {OUTPUT_1440_ENV}: those are left out",
+                crate::output_aspect::ENV
+            );
+            output = None;
+        }
+        if series_s.is_some() {
+            tracing::warn!("{} is a Series X choice: left out with the Series S output", crate::output_aspect::ENV);
+        } else {
+            // SAFETY: forwarded from this function's contract.
+            let done = unsafe { output_aspect(base, asked) };
+            if done > 0 {
+                crate::output_aspect::set_applied(asked);
+                aspect_written = Some(asked);
+                let (width, height) = asked;
+                let scene = crate::output_aspect::scene(asked);
+                if scale.is_none() && min.is_none() {
+                    scale = Some(crate::output_aspect::temporal_scale(asked, scene).to_string());
+                    tracing::warn!(
+                        width,
+                        height,
+                        scene_width = scene.0,
+                        scene_height = scene.1,
+                        "{}: experimental, the title outputs this size, from a scene the stock budgets hold",
+                        crate::output_aspect::ENV
+                    );
+                } else {
+                    tracing::warn!(
+                        width,
+                        height,
+                        "{}: experimental, the title outputs this size; the scene follows the render scale asked for",
+                        crate::output_aspect::ENV
+                    );
+                }
+            }
+            applied += done;
+        }
+    }
     let pinned_scale = scale.as_deref().and_then(parse_scale);
     let pinned = pinned_scale.is_some();
-    let mut applied = 0;
-    if let Some(text) = output {
+    // Leonida: the budgets of the aspect's scene at the highest scale the title can render it (Darner's `wide_scene`).
+    if let Some(out) = aspect_written {
+        let top = crate::output_aspect::highest_scale(pinned_scale, min.as_deref().and_then(parse_scale), fsr && !own);
+        let scene = crate::output_aspect::scene_at(out, top);
+        match crate::output_aspect::budgets(scene) {
+            crate::output_aspect::Budgets::Stock => {}
+            crate::output_aspect::Budgets::Heap { heap_mb, pool_mb } => {
+                // SAFETY: forwarded from this function's contract.
+                let done = unsafe { apply_all(base, &series_x_rt_heap_patches(heap_mb)) };
+                applied += done;
+                tracing::warn!(
+                    scene_width = scene.0,
+                    scene_height = scene.1,
+                    heap_mb,
+                    written = done,
+                    "{}: a scene wider than 2560x1440, render-target heap grown; its scene pool stays 710 MB (it \
+                     needs {pool_mb} MB, which needs Darner's unit-array relocation, not ported), so the title may \
+                     stop at its pool check (0x2473e88): a lower render scale avoids it",
+                    crate::output_aspect::ENV
+                );
+            }
+            crate::output_aspect::Budgets::Kept { heap_mb, pool_mb } => tracing::warn!(
+                scene_width = scene.0,
+                scene_height = scene.1,
+                "{}: a 32:9-class scene keeps the 16:9 budgets (it needs {heap_mb} MB / {pool_mb} MB, whose scene \
+                 pool needs Darner's unit-array relocation, not ported); the title may run out at its pool check: \
+                 a lower render scale avoids it",
+                crate::output_aspect::ENV
+            ),
+        }
+    }
+    if let Some(text) = &output {
         match parse_output(text) {
             // The title's own output.
             Some((3840, 2160)) => {}
@@ -576,7 +919,7 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
         // SAFETY: forwarded from this function's contract.
         applied += usize::from(unsafe { apply(base, &FSR_UPSCALER) });
     }
-    if let Some(text) = scale {
+    if let Some(text) = &scale {
         match parse_scale(text) {
             Some(scale) => {
                 // With the own upscaler forced, FSR is left as it is.
@@ -693,24 +1036,30 @@ pub(crate) unsafe fn game_patches(base: usize, info: &leonida_pe::ImageInfo) -> 
             .collect();
         for patch in vipatch::PATCHES.iter().filter(|p| p.wanted()) {
             match vipatch::plan(patch, &code) {
-                Ok(places) => writes.extend(places),
+                Ok(places) => writes.push(places),
                 Err(miss) => tracing::warn!(patch = patch.name, "game patch not applied: {miss}"),
             }
         }
     }
     writes
         .iter()
-        .filter(|w| {
-            let p = Patch {
-                what: w.what,
-                rva: w.rva,
-                expect: &w.expect,
-                new: w.new,
-            };
-            // SAFETY: forwarded from this function's contract; the place is in the image's code.
-            unsafe { apply(base, &p) }
-        })
-        .count()
+        // SAFETY: forwarded from this function's contract; the places are in the image's code.
+        .map(|places| unsafe { apply_places(base, places) })
+        .sum()
+}
+
+/// Writes all the places of one game patch or none of them (`apply_all`): a place whose bytes an earlier patch
+/// changed, or that cannot be made writable, leaves the whole patch out rather than half of it written.
+///
+/// # Safety
+/// See `disarm_watchdog`.
+unsafe fn apply_places(base: usize, places: &[crate::vipatch::Write]) -> usize {
+    let owned: Vec<OwnedPatch> = places
+        .iter()
+        .map(|w| OwnedPatch { what: w.what, rva: w.rva, expect: w.expect.clone(), new: w.new.to_vec() })
+        .collect();
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &owned) }
 }
 
 /// # Safety
@@ -741,6 +1090,23 @@ pub(crate) unsafe fn apply(base: usize, p: &Patch<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_game_patch_is_written_whole_or_not_at_all() {
+        use crate::vipatch::Write;
+        let mut code = vec![0x90u8; 64];
+        let base = code.as_mut_ptr() as usize;
+        let place = |rva: usize, expect: &[u8], new: &'static [u8]| Write { what: "test", rva, expect: expect.to_vec(), new };
+        // The second place's bytes are not the ones planned (an earlier patch wrote them): nothing is written.
+        let places = [place(0, &[0x90, 0x90], &[0xCC, 0xCC]), place(8, &[0x11], &[0xCC])];
+        // SAFETY: both places are inside `code`, which is ours.
+        assert_eq!(unsafe { apply_places(base, &places) }, 0);
+        assert!(code.iter().all(|&b| b == 0x90));
+        let places = [place(0, &[0x90, 0x90], &[0xCC, 0xCC]), place(8, &[0x90], &[0xCC])];
+        // SAFETY: as above.
+        assert_eq!(unsafe { apply_places(base, &places) }, 2);
+        assert_eq!((code[0], code[1], code[2], code[8]), (0xCC, 0xCC, 0x90, 0xCC));
+    }
 
     #[test]
     fn the_watchdog_is_quieted_unless_told_not_to() {
@@ -871,6 +1237,82 @@ mod tests {
         }
         // The engine initializes the floor's destination before using it as a step.
         assert_eq!(at(0x2226196, 4), (1.0f32 / 3000.0).to_le_bytes());
+
+        // The Series S output's places (Darner's): the stock settings store by its hash, free padding, Series S' pool.
+        assert_eq!(blake3::hash(at(SETTINGS_STORE, SETTINGS_STORE_LEN)).to_hex().as_str(), SETTINGS_STORE_STOCK);
+        assert!(at(SETTINGS_CAVE, SETTINGS_CAVE_LEN).iter().all(|b| *b == 0xCC), "the padding is int3");
+        assert_eq!(at(UI_POOL_S, 5), [&[0xB8][..], &ui_pool(1920, 1080).to_le_bytes()].concat());
+        // Through the levers, on the image laid out as mapped: the output, its scene scale, and at 2160 the budgets.
+        let mapped = || {
+            let mut image = vec![0u8; info.size_of_image as usize];
+            for s in &info.sections {
+                let n = (s.file_size as usize).min(s.virtual_size as usize);
+                image[s.rva as usize..s.rva as usize + n].copy_from_slice(&data[s.file_offset as usize..s.file_offset as usize + n]);
+            }
+            image
+        };
+        for (w, h, scale, budgets) in [(2560, 1440, 0.5f32, false), (3840, 2160, 1.0 / 3.0, true)] {
+            let mut image = mapped();
+            let out = crate::series_s_output::Output { width: w, height: h, scale };
+            let levers = Levers { series_s: Some(out), ..Default::default() };
+            // SAFETY: a buffer of the image's size; only its bytes change.
+            let applied = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers) };
+            assert!(applied >= 3 + 2 * usize::from(budgets), "{h}: {applied}");
+            let size = u64::from_le_bytes(image[SETTINGS_CAVE + 34..SETTINGS_CAVE + 42].try_into().unwrap());
+            assert_eq!((size as u32, (size >> 32) as u32), (w, h));
+            assert_eq!(image[SETTINGS_STORE..SETTINGS_STORE + SETTINGS_STORE_LEN], settings_store_jump()[..]);
+            assert_eq!(image[UI_POOL_S + 1..UI_POOL_S + 5], ui_pool(w, h).to_le_bytes());
+            assert_eq!(image[0x28f1e7e..0x28f1e82], scale.to_le_bytes(), "the scene scale");
+            let disp = i32::from_le_bytes(image[FSR_LOAD_S + 4..FSR_LOAD_S + 8].try_into().unwrap());
+            let loaded = (FSR_LOAD_S + 8).wrapping_add_signed(disp as isize);
+            assert!((f32::from_le_bytes(image[loaded..loaded + 4].try_into().unwrap()) - scale).abs() < 1e-3);
+            for p in SERIES_S_LARGER {
+                let now = &image[p.rva..p.rva + p.new.len()];
+                assert_eq!(now, if budgets { p.new } else { p.expect }, "{h}: {}", p.what);
+            }
+        }
+
+        // The Series X output aspect's places (Darner #143): the heap table's Series X row as shipped, then each shape
+        // through the levers on the image laid out as mapped.
+        for p in series_x_rt_heap_patches(3200) {
+            assert_eq!(at(p.rva, p.expect.len()), p.expect, "{}", p.what);
+        }
+        let read_f32 = |image: &[u8], at: usize| f32::from_le_bytes(image[at..at + 4].try_into().unwrap());
+        for value in ["16:9", "16:10", "21:9", "32:9", "4:3"] {
+            let output = crate::output_aspect::for_aspect(value).unwrap();
+            let mut image = mapped();
+            let stock = image.clone();
+            let levers = Levers { aspect: Some(output), ..Default::default() };
+            // SAFETY: a buffer of the image's size; only its bytes change.
+            let applied = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers) };
+            assert!(applied >= 5, "{value}: {applied}");
+            let row = &image[OUTPUT_ROW..OUTPUT_ROW + 8];
+            let listed = crate::output_aspect::display_mode(output).unwrap_or((3840, 2160));
+            assert_eq!(row, [listed.0.to_le_bytes(), listed.1.to_le_bytes()].concat(), "{value}");
+            // The row's refresh rate stays.
+            assert_eq!(image[OUTPUT_ROW + 8..OUTPUT_ROW + 16], stock[OUTPUT_ROW + 8..OUTPUT_ROW + 16]);
+            assert_eq!(image[SCANOUT_RESERVATION + 1..SCANOUT_RESERVATION + 5], ui_pool(output.0, output.1).to_le_bytes());
+            let size = u64::from_le_bytes(image[SETTINGS_CAVE + 34..SETTINGS_CAVE + 42].try_into().unwrap());
+            assert_eq!((size as u32, (size >> 32) as u32), output, "{value}");
+            assert_eq!(image[SETTINGS_STORE..SETTINGS_STORE + SETTINGS_STORE_LEN], settings_store_jump()[..]);
+            let scene = crate::output_aspect::scene(output);
+            assert_eq!(read_f32(&image, TEMPORAL_SCALE), crate::output_aspect::temporal_scale(output, scene), "{value}");
+            // Without a render scale asked for, every shape's scene fits the stock budgets: the heap table stays.
+            for p in series_x_rt_heap_patches(3200) {
+                assert_eq!(image[p.rva..p.rva + p.expect.len()], p.expect[..], "{value}: {}", p.what);
+            }
+            // The Settings viewport is left stock: with the legacy flag set it reads the legacy UI size (Darner).
+            assert_eq!(image[SETTINGS_VIEWPORT..SETTINGS_VIEWPORT + 8], stock[SETTINGS_VIEWPORT..SETTINGS_VIEWPORT + 8]);
+        }
+        // 21:9 with the scene pinned at the output's size: the render-target heap is grown, its total with it.
+        let mut image = mapped();
+        let levers = Levers { aspect: Some((3440, 1440)), scale: Some("1".to_owned()), ..Default::default() };
+        // SAFETY: as above.
+        unsafe { apply_levers(image.as_mut_ptr() as usize, &levers) };
+        assert_eq!(read_f32(&image, TEMPORAL_SCALE), 1.0);
+        for p in series_x_rt_heap_patches(3200) {
+            assert_eq!(image[p.rva..p.rva + p.new.len()], p.new[..], "{}", p.what);
+        }
 
         // The optional ceiling is still applied independently of the measured step.
         for (_, value, constant) in MAX_STEPS {
@@ -1154,6 +1596,117 @@ mod tests {
         // SAFETY: as above.
         let again = unsafe { game_patches(image.as_mut_ptr() as usize, &info) };
         assert_eq!(again, 0);
+    }
+
+    /// The Series S UI pool by the formula: Series S' own at 1920x1080 and Darner's two sizes.
+    #[test]
+    fn the_series_s_ui_pool_fits_two_targets_of_the_output() {
+        assert_eq!(ui_pool(1920, 1080), 0x520_0000);
+        assert_eq!(ui_pool(2560, 1440), 0x5E0_0000);
+        assert_eq!(ui_pool(3840, 2160), 0x800_0000);
+        // The address of the immediate Series S takes, right before the other consoles' one.
+        assert_eq!(UI_POOL_S + 5, SCANOUT_RESERVATION);
+    }
+
+    /// Darner #143's `the_ui_pool_holds_targets_of_the_output`: two legacy surfaces and two targets of the output, and
+    /// less than the 0x1FFFFF the title's check allows left over, at every shape.
+    #[test]
+    fn the_ui_pool_holds_targets_of_the_output() {
+        let legacy = tiled_surface_bytes(3840, 2160) * 2;
+        // 16:9 1440p: Darner's pool as before; 21:9 and 32:9 as Darner sized them.
+        assert_eq!(ui_pool(2560, 1440), 0x5e0_0000);
+        assert_eq!(ui_pool(3440, 1440), 106 << 20);
+        assert_eq!(ui_pool(5120, 1440), 124 << 20);
+        let shapes = ["16:9", "16:10", "21:9", "32:9", "4:3"].map(|v| crate::output_aspect::for_aspect(v).unwrap());
+        for output in shapes.into_iter().chain([(3408, 1440), (3456, 1440), (2560, 1080), (1920, 1080), (7680, 4320)]) {
+            let used = legacy + tiled_surface_bytes(output.0, output.1) * 2;
+            let pool = u64::from(ui_pool(output.0, output.1));
+            assert!(pool >= used && pool - used <= 0x1f_ffff, "{output:?}: pool {pool:#x}, used {used:#x}");
+        }
+        // With the stock mode list the title's targets were not the output's: a pool for 2560x1440 targets is short of
+        // the 3840x2160 ones it made at 5120x1440 (`int3` at 0x56a2afd), and one for 3440x1440 targets left 12.25 MiB
+        // over with the 2560x1440 ones it made there (`int3` at 0x247af2d).
+        let with = |size: (u32, u32)| legacy + tiled_surface_bytes(size.0, size.1) * 2;
+        assert!(u64::from(ui_pool(2560, 1440)) < with((3840, 2160)));
+        assert_eq!(u64::from(ui_pool(3440, 1440)) - with((2560, 1440)), 0xc4_0000);
+        // The title's own Series X reservation is two 3840x2160 surfaces, without the legacy ones.
+        assert_eq!(scanout_pool_bytes(3840, 2160), 0x400_0000);
+    }
+
+    /// The Series X heap table's render-target heap and total, grown by the same amount (Darner's `prepare_rt_heap`).
+    #[test]
+    fn the_series_x_heap_grows_with_its_total() {
+        let mib = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap()) >> 20;
+        let p = series_x_rt_heap_patches(3200);
+        assert_eq!((p[0].rva, mib(&p[0].expect), mib(&p[0].new)), (0x61862b8, 2199, 3200));
+        assert_eq!((p[1].rva, mib(&p[1].expect), mib(&p[1].new)), (0x61862a0, 13_312, 13_312 + 1001));
+        // The Series X row is the Series S one 0x50 on: heap 2 of each.
+        assert_eq!(SERIES_X_RT_HEAP, SERIES_S_TARGET_POOL.rva + 0x50);
+        assert_eq!(p[0].expect, SERIES_S_TARGET_POOL.new);
+        assert!(p.iter().all(|p| p.new.len() == p.expect.len() && p.new != p.expect));
+    }
+
+    /// Bytes at the store that are not the stock ones (here zeros) give no aspect patch at all; through the levers
+    /// nothing is written, and [`OUTPUT_ENV`] is left out all the same: the aspect wins over it.
+    #[test]
+    fn the_output_aspect_needs_the_stock_settings_store_and_wins_over_the_output() {
+        assert!(output_aspect_patches(&[0; SETTINGS_STORE_LEN], (3440, 1440)).is_none());
+        let image = || {
+            let mut bytes = vec![0u8; 0x640_0000];
+            for p in output_patches(2560, 1440) {
+                bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(&p.expect);
+            }
+            bytes
+        };
+        let output = Some("2560x1440".to_owned());
+        // [`OUTPUT_ENV`] alone: its three places.
+        let mut bytes = image();
+        let levers = Levers { output: output.clone(), ..Default::default() };
+        // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
+        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) }, 3);
+        // With an aspect asked for: neither is written.
+        let mut bytes = image();
+        let stock = bytes.clone();
+        let levers = Levers { output, aspect: Some((3440, 1440)), ..Default::default() };
+        // SAFETY: as above.
+        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) }, 0);
+        assert!(bytes == stock, "nothing written");
+    }
+
+    /// The store jumps into the padding, and the code there comes back right after the store, within the padding.
+    #[test]
+    fn the_settings_code_fits_its_padding_and_comes_back_after_the_store() {
+        for (w, h) in [(2560, 1440), (3840, 2160)] {
+            let code = settings_cave_code(w, h);
+            assert!(code.len() <= SETTINGS_CAVE_LEN, "{}", code.len());
+            let back = i32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
+            assert_eq!((SETTINGS_CAVE + code.len()).wrapping_add_signed(back as isize), SETTINGS_STORE + SETTINGS_STORE_LEN);
+            // The output size is the second 64-bit immediate: width low, height high.
+            let size = u64::from_le_bytes(code[34..42].try_into().unwrap());
+            assert_eq!((size as u32, (size >> 32) as u32), (w, h));
+        }
+        let jump = settings_store_jump();
+        assert_eq!((jump.len(), jump[0]), (SETTINGS_STORE_LEN, 0xE9));
+        let to = i32::from_le_bytes(jump[1..5].try_into().unwrap());
+        assert_eq!((SETTINGS_STORE + 5).wrapping_add_signed(to as isize), SETTINGS_CAVE);
+        assert!(jump[5..].iter().all(|b| *b == 0x90));
+    }
+
+    /// Bytes at the store that are not the stock ones (here zeros) give no patch at all, and through the levers
+    /// nothing is written and the scale asked for stays.
+    #[test]
+    fn the_series_s_output_needs_the_stock_settings_store() {
+        assert!(series_s_output_patches(&[0; SETTINGS_STORE_LEN], 2560, 1440).is_none());
+        let mut bytes = vec![0u8; 0x640_0000];
+        for p in SERIES_S_LARGER {
+            bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
+        }
+        let stock = bytes.clone();
+        let out = crate::series_s_output::Output { width: 3840, height: 2160, scale: 1.0 / 3.0 };
+        let levers = Levers { series_s: Some(out), ..Default::default() };
+        // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
+        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) }, 0);
+        assert!(bytes == stock, "nothing written");
     }
 
     #[test]

@@ -79,7 +79,7 @@ heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`
 
 ### Installing it
 
-1. Download **`Mandy-Setup`** from the [Releases page](https://git.leonida.now/leonida/mandy/releases/latest) and run
+1. Download **`Mandy-Setup`** from the [Releases page](https://clearfieldswimming.com/leonida/mandy/releases/latest) and run
    it. It is not signed, so Windows may say "Windows protected your PC": **More info**, then **Run anyway**.
 2. Click **Install**. It installs Git, Rust and the C++ Build Tools when they are missing, then the Mandy launcher
    with a shortcut on the desktop and in the Start menu.
@@ -88,7 +88,7 @@ heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`
    launcher fetches the files DLSS needs when they are missing.
 
 The launcher keeps itself and the repository up to date from
-[git.leonida.now/leonida/mandy](https://git.leonida.now/leonida/mandy) (branch `main`; its Settings page can point
+[clearfieldswimming.com/leonida/mandy](https://clearfieldswimming.com/leonida/mandy) (branch `main`; its Settings page can point
 it at another repository or branch). Uninstall it from Windows' installed apps.
 
 ### Starting it from the repository
@@ -96,7 +96,7 @@ it at another repository or branch). Uninstall it from Windows' installed apps.
 Without the installer, with Git, Rust, the C++ Build Tools and [Python 3.12+](https://www.python.org/downloads/)
 already installed:
 
-1. Download this repository: `git clone https://git.leonida.now/leonida/mandy.git` (or the ZIP from its page).
+1. Download this repository: `git clone https://clearfieldswimming.com/leonida/mandy.git` (or the ZIP from its page).
 2. **NVIDIA cards:** double-click `d3d12\Get-NVIDIA-DLSS.cmd` once. It fetches the few NVIDIA files DLSS and frame
    generation need (about 70 MB, from NVIDIA's own GitHub) into `d3d12\nvidia-sdk\`. Without them the game runs
    all the same, without DLSS and frame generation.
@@ -132,6 +132,7 @@ Useful switches of `scripts\play-d3d12.ps1` (the launcher's Settings page has th
 | `-MotionBlur` | the game's own motion blur (off by default: at this frame rate it smears in blocks on camera turns) |
 | `-FrameGen 2`…`6` with `-Dlss quality\|balanced\|performance\|ultra` | DLSS makes the output and frame generation shows 2 to 6 times the frames |
 | `-SeriesS` | the lighter Series S profile (720p rendered, DLSS to 1080p) |
+| `-SeriesS -SeriesSOutput 1440\|2160` | experimental, off by default: the Series S profile outputs 2560x1440 or 3840x2160 instead of 1920x1080 (`LEONIDA_SERIES_S_OUTPUT`), DLSS from a scene of 1280x720 at most. DLSS only: refused without it (the game stops at boot otherwise). 2160 needs more video memory (5.6 GB peak in Darner's one run). After Darner (Jesper-Andersson) |
 | `-RayTracing` | the game's real ray tracing: slower, shaders build for minutes the first time, not with frame generation |
 | `-HardwareRT` | a trial, in place of `-RayTracing`: the game's rays on the card's ray-tracing hardware (DXR 1.1). Not with frame generation ([details](d3d12/docs/fork-ray-tracing.md)) |
 | `-NoPrecompile` | skip shader translation and pipeline warming before starting |
@@ -190,7 +191,7 @@ builds into `Documents\Leonida`; `python -I make_game.py --help` lists every opt
 of work space (the asset export alone about 370 GB, or about 340 GB with `--no-audio`), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
 AMDGPU target for `llvm-mc` (`scripts\build_llvm_mc.ps1` builds one on Windows) and, for the runtime stage, Visual
 Studio 2022 with the Windows SDK 10.0.26100 or newer; `--stages check,shaders,runtime` needs about 30 GB. Clone with
-`git clone --recursive https://git.leonida.now/leonida/mandy.git` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
+`git clone --recursive https://clearfieldswimming.com/leonida/mandy.git` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
 translator's contract, [docs/linux.md](docs/linux.md) the Linux steps.
 
 | Piece | Where it stands |
@@ -252,6 +253,13 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
   [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), the cool_fox renderer, and more;
   [d3d12/README.md](d3d12/README.md#credits) lists them, and every commit taken from elsewhere names the commit and
   its author.
+- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later): the mouse look hook, FSR
+  upscaling and frame generation work and the Series S output sizes, among others (with their Darner commits in [d3d12/README.md](d3d12/README.md)).
+- [larp](https://github.com/gamingwithhomie/larp), the CNF build (GPL-3.0-or-later), and its GIMZZY fork: the
+  title's detours (alias pool, write-combined heap on demand, streamed chunks, texture detail, freed view slots),
+  the card budget and pool sharing, the card fetches behind the compare, pipeline warming and the input hold at the
+  menu, the counted-loop and ray-guard shader rules, the BCPack cache, the entry hooks, the mouse look and the DSP
+  ramp.
 - Aki-Developer: `aki-gta6/aki-runtime` (GPL-3.0), a sister port shared with the project; what was taken from it is
   listed in [d3d12/README.md](d3d12/README.md) and each commit names the `aki-runtime` commit it is from.
 - [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) by breadbbbb: the RPF9 model, texture-pool and AWC

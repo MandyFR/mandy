@@ -27,6 +27,98 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// Leonida: `LEONIDA_SERIES_S_OUTPUT=1440|2160` (`leonida_loader::series_s_output`): on the Series S profile with
+/// DLSS, the output the loader writes into the title; said either way, and refused without DLSS. After Darner
+/// (TrustNo1/Darner, GPL-3.0-or-later) commits f3080a5, d55c9fd, cb07682 by Jesper-Andersson.
+#[cfg(windows)]
+fn series_s_output(console: Console) {
+    use leonida_loader::series_s_output::{ENV, Plan, ask, plan};
+    let var = |name: &str| std::env::var(name).ok();
+    let dlss = cfg!(feature = "dlss") && var("LEONIDA_UPSCALE").as_deref() == Some("dlss");
+    let own = var("LEONIDA_OWN_UPSCALER").is_some_and(|v| v != "0");
+    match plan(var(ENV).as_deref(), matches!(console, Console::SeriesS), dlss, own, var("LEONIDA_RENDER_SCALE").as_deref()) {
+        Plan::Off => {}
+        Plan::Refused(why) => println!("display        {why}"),
+        Plan::On(output) => {
+            let (w, h) = output.scene();
+            println!(
+                "display        Series S output {}x{} from a {w}x{h} scene through DLSS ({ENV}, experimental)",
+                output.width, output.height
+            );
+            if output.height > 1440 {
+                println!(
+                    "display        3840x2160 on Series S: the title gets the Series X render-target pool and heap; one \
+                     run elsewhere peaked at 5.6 GB of video memory, so a card under 10 GB may run short"
+                );
+            }
+            ask(output);
+        }
+    }
+}
+
+/// Leonida: `LEONIDA_OUTPUT_ASPECT=16:9|16:10|21:9|32:9|4:3` (`leonida_loader::output_aspect`): on the Series X
+/// profile, the output at 1440 lines in that shape, which the loader writes into the title; refused on Series S. After
+/// Darner (TrustNo1/Darner, GPL-3.0-or-later) #143.
+#[cfg(windows)]
+fn output_aspect(console: Console) {
+    use leonida_loader::output_aspect::{ENV, Plan, ask, plan, scene};
+    match plan(std::env::var(ENV).ok().as_deref(), matches!(console, Console::SeriesS)) {
+        Plan::Off => {}
+        Plan::Refused(why) => println!("display        {why}"),
+        Plan::On(output) => {
+            let (w, h) = scene(output);
+            // The loader logs what wins over what (the older output switches, a render scale asked for).
+            println!(
+                "display        Series X output {}x{} from a {w}x{h} scene unless a render scale is asked for ({ENV}, \
+                 experimental; it wins over the older LEONIDA_OUTPUT switches)",
+                output.0, output.1
+            );
+            ask(output);
+        }
+    }
+}
+
+/// Leonida: with `LEONIDA_OUTPUT_ASPECT` written into the title, an output the title does not list (any shape but
+/// 16:9) is the display mode the console reports (`DISPLAY_MODE_ENV`, read when the title first asks), so its
+/// window, UI targets and upscaler are the output's size (Darner #143's `display_mode`). Before the title runs.
+#[cfg(windows)]
+fn output_aspect_display_mode() {
+    use leonida_loader::output_aspect::{DISPLAY_MODE_ENV, applied, display_mode};
+    let Some((w, h)) = applied().and_then(display_mode) else {
+        return;
+    };
+    let mode = format!("{w}x{h}");
+    if let Some(was) = std::env::var(DISPLAY_MODE_ENV).ok().filter(|v| !v.trim().eq_ignore_ascii_case(&mode)) {
+        println!("display        {DISPLAY_MODE_ENV}={was} left out: the output aspect reports its output");
+    }
+    // SAFETY: the title's code has not run yet, and nothing else reads the environment meanwhile.
+    unsafe { std::env::set_var(DISPLAY_MODE_ENV, &mode) };
+    println!("display        mode {mode} listed for the title in place of 3840x2160 and reported as the display mode");
+}
+
+/// Leonida: the output size `LEONIDA_OUTPUT_ASPECT` wrote into the title, for leonida-gpu's composer, which centres
+/// the title's 16:9 interface in an output of another shape (`OUTPUT_SIZE_ENV`; after Darner (TrustNo1/Darner,
+/// GPL-3.0-or-later) #143, its `DARNER_NATIVE_OUTPUT`). Taken away when the aspect was not written, so a value left
+/// in the environment centres nothing. Before the title runs.
+#[cfg(windows)]
+fn output_aspect_size() {
+    use leonida_loader::output_aspect::{OUTPUT_SIZE_ENV, applied};
+    match applied() {
+        Some((w, h)) => {
+            // SAFETY: the title's code has not run yet, and nothing else reads the environment meanwhile.
+            unsafe { std::env::set_var(OUTPUT_SIZE_ENV, format!("{w}x{h}")) };
+        }
+        None if std::env::var_os(OUTPUT_SIZE_ENV).is_some() => {
+            println!(
+                "display        {OUTPUT_SIZE_ENV} left out: it is set here only when LEONIDA_OUTPUT_ASPECT is written"
+            );
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(OUTPUT_SIZE_ENV) };
+        }
+        None => {}
+    }
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -67,7 +159,15 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Leonida: the Series S profile's output at 1440p or 4K (`LEONIDA_SERIES_S_OUTPUT`, after Darner), decided here
+    // where the console and the DLSS build are known, before the loader patches the image. Refused without DLSS.
+    series_s_output(console);
+    // Leonida: the Series X output's shape (`LEONIDA_OUTPUT_ASPECT`, after Darner #143), decided the same way; the
+    // display mode follows it once the loader has written it, and so does the interface's place in the picture.
+    output_aspect(console);
     let image = leonida_loader::load(&prepared, &images)?;
+    output_aspect_display_mode();
+    output_aspect_size();
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -196,8 +296,8 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    // `LEONIDA_UPSCALE=stretch|dlss`: the upscale dispatch is ours
-    // (`leonida_hle::modules::ffx`: DLSS, or a plain stretch) instead of the title's
+    // `LEONIDA_UPSCALE=stretch|dlss|fsr4`: the upscale dispatch is ours
+    // (`leonida_hle::modules::ffx`: DLSS, AMD's PC FSR 4 on AMD cards, or a plain stretch) instead of the title's
     // own FidelityFX passes, which are slow translated on 32-lane hosts; the
     // rest of that DLL stays the title's. Unset: the title's own, as before.
     // The title upscales with FidelityFX on Series S, and on the other consoles
@@ -246,9 +346,9 @@ pub fn run(
     let fsr_asked = std::env::var_os("LEONIDA_FSR_UPSCALER").is_some_and(|v| v == "1")
         && std::env::var_os("LEONIDA_OWN_UPSCALER").is_none_or(|v| v == "0");
     let take = (leonida_hle::console::current() == leonida_hle::console::Console::SeriesS || fsr_asked)
-        && std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "stretch" || v == "dlss");
+        && std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "stretch" || v == "dlss" || v == "fsr4");
     if take {
-        say!("upscale        the title's ffxDispatch is ours (LEONIDA_UPSCALE=stretch|dlss)");
+        say!("upscale        the title's ffxDispatch is ours (LEONIDA_UPSCALE=stretch|dlss|fsr4)");
     }
     let has_create = dlls.iter().any(|(name, dll)| {
         name.eq_ignore_ascii_case(leonida_hle::modules::ffx::LOADER) && dll.export("ffxCreateContext").is_some()

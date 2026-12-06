@@ -44,6 +44,19 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 
+/// `LEONIDA_SUSPEND_DEADLINE_MS=n`: the time the suspend routines get before the title is ended anyway (default
+/// 1000, kept between 100 and 60000). A title still starting up can take longer than a second to answer a
+/// suspend; a longer time shows whether it ever does, as the log line "did not finish suspending in time" does not.
+fn suspend_deadline() -> Duration {
+    parse_deadline(std::env::var("LEONIDA_SUSPEND_DEADLINE_MS").ok().as_deref())
+}
+
+fn parse_deadline(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(SUSPEND_DEADLINE, |ms| Duration::from_millis(ms.clamp(100, 60_000)))
+}
+
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Adds `routine` to `list` and writes its registration id.
@@ -445,6 +458,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         end();
     };
     let late = finish.clone();
+    let deadline = suspend_deadline();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
@@ -452,7 +466,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         finish("title suspended");
     });
     std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
+        std::thread::sleep(deadline);
         late("title did not finish suspending in time");
     });
 }
@@ -461,9 +475,19 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 /// routines (quiesced), as the console does when it suspends a title.
 /// Grand Theft Auto VI's suspend routine waits for a state that only its
 /// constrained routine brings about; called alone it never returns.
+///
+/// The lists are copies taken when the suspend began; each registration is read again under its lock just before
+/// its call (the lock is let go for the call) and skipped once unregistered, as a routine that tears a subsystem
+/// down may unregister another and free its context.
 fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
-    for &(_, routine, context) in constrain.iter().chain(suspend) {
-        routine(1, context as *mut c_void);
+    let lists = [(constrain, &CONSTRAINED), (suspend, &ROUTINES)];
+    for (copied, list) in lists {
+        for &(id, ..) in copied {
+            let current = list.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| r.0 == id).copied();
+            if let Some((_, routine, context)) = current {
+                routine(1, context as *mut c_void);
+            }
+        }
     }
 }
 
@@ -559,6 +583,15 @@ mod tests {
     extern "system" fn noop(_: u8, _: *mut c_void) {}
 
     #[test]
+    fn the_suspend_deadline_is_one_second_unless_asked_and_kept_in_bounds() {
+        assert_eq!(parse_deadline(None), Duration::from_secs(1));
+        assert_eq!(parse_deadline(Some("soon")), Duration::from_secs(1));
+        assert_eq!(parse_deadline(Some(" 5000 ")), Duration::from_secs(5));
+        assert_eq!(parse_deadline(Some("0")), Duration::from_millis(100));
+        assert_eq!(parse_deadline(Some("999999")), Duration::from_secs(60));
+    }
+
+    #[test]
     fn registrations_come_and_go() {
         let (mut a, mut b) = (0, 0);
         assert_eq!(
@@ -601,11 +634,43 @@ mod tests {
         CALLS.lock().unwrap().push((context as usize, flag));
     }
 
+    fn registered(list: &Mutex<Vec<Registration>>, routine: Routine, context: usize) -> Registration {
+        static NEXT: AtomicUsize = AtomicUsize::new(1 << 40);
+        let r = (NEXT.fetch_add(1, Ordering::Relaxed), routine, context);
+        list.lock().unwrap().push(r);
+        r
+    }
+
     #[test]
     fn constrained_routines_run_before_suspend_routines() {
         let r: Routine = recording_routine;
-        constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
-        assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+        let constrain = [registered(&CONSTRAINED, r, 10), registered(&CONSTRAINED, r, 11)];
+        let suspend = [registered(&ROUTINES, r, 20), registered(&ROUTINES, r, 21)];
+        constrain_then_suspend(&constrain, &suspend);
+        let calls: Vec<_> = CALLS.lock().unwrap().iter().copied().filter(|c| (10..30).contains(&c.0)).collect();
+        assert_eq!(calls, [(10, 1), (11, 1), (20, 1), (21, 1)]);
+        constrain.iter().for_each(|c| UnregisterAppConstrainedChangeNotification(c.0));
+        suspend.iter().for_each(|s| UnregisterAppStateChangeNotification(s.0));
+    }
+
+    /// The registration `unregistering_routine` takes away.
+    static VICTIM: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn unregistering_routine(flag: u8, context: *mut c_void) {
+        recording_routine(flag, context);
+        UnregisterAppStateChangeNotification(VICTIM.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_routine_unregistered_by_an_earlier_one_is_not_called() {
+        let r: Routine = recording_routine;
+        let first = registered(&ROUTINES, unregistering_routine, 30);
+        let second = registered(&ROUTINES, r, 31);
+        VICTIM.store(second.0, Ordering::Relaxed);
+        constrain_then_suspend(&[], &[first, second]);
+        let calls: Vec<_> = CALLS.lock().unwrap().iter().copied().filter(|c| (30..40).contains(&c.0)).collect();
+        assert_eq!(calls, [(30, 1)]);
+        UnregisterAppStateChangeNotification(first.0);
     }
 
     #[test]

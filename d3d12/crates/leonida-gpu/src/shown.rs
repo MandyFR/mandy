@@ -409,7 +409,7 @@ fn saver(jobs: std::sync::mpsc::Receiver<Job>, _device: ID3D12Device) {
         let taken = {
             let mut slots = hook.slots.lock().unwrap_or_else(|e| e.into_inner());
             let slot = &mut slots[job.slot];
-            let taken = slot.readback.as_ref().and_then(|r| take_bytes(r));
+            let taken = slot.readback.as_ref().and_then(take_bytes);
             slot.busy = false;
             taken
         };

@@ -73,6 +73,20 @@ pub(super) fn folder() -> Option<PathBuf> {
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Leonida: pipelines whose making took [`COMPILE_MS`] or more: compiled by the driver, not found in its cache
+/// nor loaded from the library. What the panel and the fps pill call "compiling" (the queue also holds pipelines
+/// that load in a fraction of a millisecond).
+pub(crate) static COMPILED: AtomicU64 = AtomicU64::new(0);
+/// A making at least this long is taken for a compile: a pipeline the driver's cache has, or the library's, is
+/// made in well under a millisecond.
+const COMPILE_MS: u128 = 20;
+
+/// Leonida: [`COMPILED`] counts `began`'s making when it took long enough to be a compile.
+fn note_made(began: std::time::Instant) {
+    if began.elapsed().as_millis() >= COMPILE_MS {
+        COMPILED.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 std::thread_local! {
     /// Leonida: whether the last pipeline this thread asked [`pipeline`] for by name is in the library now
@@ -84,6 +98,45 @@ std::thread_local! {
 /// Leonida: [`LAST_KEPT`], which goes back to false.
 pub(crate) fn take_last_kept() -> bool {
     LAST_KEPT.with(|kept| kept.replace(false))
+}
+
+std::thread_local! {
+    /// Leonida: whether this thread only names pipelines ([`name_only`]): [`pipeline`] makes and loads nothing.
+    /// Plain data, no destructor (a `thread_local` with one breaks the title's own thread-exit callback).
+    static NAMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leonida: the first name [`name`] gave on each thread inside [`name_only`].
+static NAMED: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
+
+/// Puts the thread back to making pipelines, also when the naming panics.
+struct Naming;
+
+impl Drop for Naming {
+    fn drop(&mut self) {
+        NAMING.with(|n| n.set(false));
+        let me = std::thread::current().id();
+        NAMED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(of, _)| *of != me);
+    }
+}
+
+/// Leonida: runs `f` with [`pipeline`] making and loading nothing on this thread, and gives the first library
+/// name `f` computed: the hash of the pipeline's translated code, root signature and state ([`name`]).
+/// `leonida warm` marks what it made by that name, so a change of the translator remakes only the pipelines
+/// whose translated code, root signature or state it changed: the driver keeps the others by what is in them.
+/// After Darner's `name_only` (TrustNo1/Darner, GPL-3.0).
+pub(crate) fn name_only(f: impl FnOnce()) -> Option<String> {
+    NAMING.with(|n| n.set(true));
+    let _back = Naming;
+    f();
+    let me = std::thread::current().id();
+    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    named.iter().find(|(of, _)| *of == me).map(|(_, name)| name.clone())
+}
+
+/// Leonida: whether this thread is inside [`name_only`] (a pipeline refused there is not reported).
+pub(crate) fn naming() -> bool {
+    NAMING.with(std::cell::Cell::get)
 }
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
@@ -266,14 +319,31 @@ static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// serialise), the pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
 
+/// The longest [`label`] kept, in bytes (cut at a character).
+const LABEL_MOST: usize = 240;
+
 thread_local! {
-    /// The pipeline this thread is making (its shaders), for [`CALLS`].
-    static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The pipeline this thread is making (its shaders), for [`CALLS`]: its bytes and their length. Plain
+    /// data, no destructor (a `thread_local` with one breaks the title's own thread-exit callback, and the
+    /// title's threads make pipelines too); a `String` here had one.
+    static LABEL: std::cell::Cell<([u8; LABEL_MOST], usize)> = const { std::cell::Cell::new(([0; LABEL_MOST], 0)) };
 }
 
 /// Names the pipeline this thread makes next.
 pub(crate) fn label(text: String) {
-    LABEL.with(|l| *l.borrow_mut() = text);
+    let mut end = text.len().min(LABEL_MOST);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bytes = [0; LABEL_MOST];
+    bytes[..end].copy_from_slice(&text.as_bytes()[..end]);
+    LABEL.with(|l| l.set((bytes, end)));
+}
+
+/// What [`label`] last named on this thread.
+fn label_text() -> String {
+    let (bytes, len) = LABEL.with(std::cell::Cell::get);
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
 /// A library call of this thread, listed in [`CALLS`] until dropped.
@@ -281,7 +351,7 @@ struct Call(u32, u64);
 
 fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
-    let label = LABEL.with(|l| l.borrow().clone());
+    let label = label_text();
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -565,7 +635,15 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().to_hex()[..32].to_owned()
+    let name = h.finalize().to_hex()[..32].to_owned();
+    if naming() {
+        let me = std::thread::current().id();
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        if !named.iter().any(|(of, _)| *of == me) {
+            named.push((me, name.clone()));
+        }
+    }
+    name
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
@@ -576,9 +654,16 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if naming() {
+        // Named only ([`name_only`]): nothing is asked of the driver.
+        return Err(windows::Win32::Foundation::E_ABORT.into());
+    }
     let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        let began = std::time::Instant::now();
+        let made = create();
+        note_made(began);
+        return made;
     };
     let wide = HSTRING::from(name);
     let began = std::time::Instant::now();
@@ -596,7 +681,7 @@ pub(crate) fn pipeline(
             LOADED.fetch_add(1, Ordering::Relaxed);
             LAST_KEPT.with(|kept| kept.set(true));
             crate::host::trail(|| {
-                let label = LABEL.with(|l| l.borrow().clone());
+                let label = label_text();
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
             return Ok(pso);
@@ -606,11 +691,14 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        let compiling = std::time::Instant::now();
+        let made = create();
+        note_made(compiling);
+        made?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
+        let label = label_text();
         format!(
             "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
             began.elapsed().as_secs_f64() * 1e3
@@ -662,13 +750,38 @@ fn in_play_most() -> u64 {
 /// added, or the library is left to the end of the run), 1 the library was written, 2 a write failed.
 pub(crate) static SAVE_OUTCOME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// [`save`] now, whatever the time since the last.
+pub(crate) fn save_now() {
+    save(true);
+}
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    // One save at a time, from the serialisation to the rename: two share the staging file, and a second one
+    // truncated it while the first renamed it over the library (a save cut off by its time bound at the menu,
+    // then the end of the run's). A save that is not asked for `now` (a worker's, after a pipeline) does not wait
+    // for one under way: the next one writes what it would have.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = if now {
+        SAVING.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match SAVING.try_lock() {
+            Ok(one) => one,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    };
+    // A write that failed or had no room while the book was made is not tried again until the end of the run.
+    if super::make::precompiling() && HOLD_WRITE_FAILED.load(Ordering::Relaxed) {
+        return;
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        // (While the book is made at the menu the whole library is written, but not every 20 s.)
+        let every = if super::make::precompiling() { SAVE_EVERY * 6 } else { SAVE_EVERY };
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -696,7 +809,7 @@ pub(crate) fn save(now: bool) {
         let size = if added == 0 { 0 } else { unsafe { library.library.GetSerializedSize() } };
         if added == 0 {
             0
-        } else if !now && size as u64 > in_play_most() {
+        } else if !now && size as u64 > in_play_most() && !super::make::precompiling() {
             // Leonida: not while the title runs. The whole library is written each time, and a pipeline made
             // while playing (a place first seen) asked for that every 20 s: with 1.2 GB of it, a frame of 8.9 s
             // as it was written, and the game ended 8 s later at the next one (run rs2-r1440, 2026-11-28). What
@@ -712,10 +825,18 @@ pub(crate) fn save(now: bool) {
                 )
             });
             0
+        } else if super::make::precompiling() && !room_for(dir, size as u64) {
+            HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
+            tracing::warn!(bytes = size, "host pipeline library not written while the book is made: no room on its disk for it (not tried again before the end of the run)");
+            SAVE_OUTCOME.store(2, Ordering::Relaxed);
+            return;
         } else {
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
+                if super::make::precompiling() {
+                    HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
+                }
                 let _ = std::fs::remove_file(&tmp);
                 SAVE_OUTCOME.store(2, Ordering::Relaxed);
                 return;
@@ -729,6 +850,9 @@ pub(crate) fn save(now: bool) {
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if library_written.is_err() && super::make::precompiling() {
+        HOLD_WRITE_FAILED.store(true, Ordering::Relaxed);
+    }
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
@@ -788,6 +912,22 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+}
+
+/// A write of the library failed, or had no room, while the book was made at the menu.
+static HOLD_WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the disk of `dir` has room for the library's `size` bytes written beside the old one (a temporary file
+/// of that size, then renamed) and a quarter more. True where the disk cannot be asked.
+fn room_for(dir: &std::path::Path, size: u64) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a nul-ended path and a place for the answer; the other two answers are not asked for.
+    let asked = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    asked == 0 || free >= size.saturating_add(size / 4)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -882,18 +1022,51 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
-/// A draw or dispatch requested the title pipeline with `key`.
-pub(crate) fn note_used(key: &str) {
+/// A draw or dispatch requested the title pipeline with `key`: whether it was
+/// new to the early list (no earlier run, nor this one, drew with it).
+pub(crate) fn note_used(key: &str) -> bool {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+    // One hash of the key, under the lock: the insert tells whether it was there. A list at its
+    // most takes no more keys and answers "not new" without hashing, as before the prefetch: only
+    // the siblings (off by default) ask, and they need no answer once the list is full.
+    if set.len() >= EARLY_MAX {
+        return false;
+    }
+    let new = set.insert(key.to_owned());
+    if new {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
+    new
+}
+
+/// Whether the early list holds `key` (not counting `LEONIDA_EARLY_ALL`).
+pub(crate) fn listed(key: &str) -> bool {
+    used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// The early list's keys, as of now.
+pub(crate) fn early_keys() -> HashSet<String> {
+    used().clone().unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The label lives in a `thread_local` with no destructor, and is cut at
+    /// a character past `LABEL_MOST` bytes.
+    #[test]
+    fn the_label_has_no_destructor_and_is_cut_at_a_character() {
+        assert!(!std::mem::needs_drop::<([u8; LABEL_MOST], usize)>());
+        label("[vertex 0123abcd, pixel 4567ef01]".to_owned());
+        assert_eq!(label_text(), "[vertex 0123abcd, pixel 4567ef01]");
+        let long = format!("{}é", "x".repeat(LABEL_MOST - 1));
+        label(long);
+        assert_eq!(label_text(), "x".repeat(LABEL_MOST - 1));
+        label(String::new());
+        assert_eq!(label_text(), "");
+    }
 
     #[test]
     fn bypassing_the_library_calls_pipeline_creation() {

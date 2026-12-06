@@ -21,6 +21,7 @@
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+pub mod commit_breakdown;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -29,6 +30,7 @@ mod capture;
 mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod shown;
+pub mod classes;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -56,6 +58,9 @@ mod book;
 #[cfg(windows)]
 mod host;
 
+/// Leonida: the pipelines of the book are being made at the title's menu (the precompilation switch): the title is
+/// handed pads at rest and no keys until they are made (leonida-hle `gameinput`). Off unless that switch is on.
+pub static PIPELINES_HOLD_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// LOCAL (11/26): the F1 settings menu is shown (host/menu.rs): the title gets no keyboard.
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Leonida: the game window holds the mouse for mouse look (leonida-hle `gameinput`): its window procedures hide the
@@ -69,6 +74,9 @@ mod fg;
 /// Leonida: AMD FSR 3 frame generation where DLSS Frame Generation does not run (`LEONIDA_FSR_FRAMEGEN`).
 #[cfg(windows)]
 mod fsr;
+/// AMD's PC FSR 4 upscaler for the title's upscale on AMD cards (`LEONIDA_UPSCALE=fsr4`).
+#[cfg(windows)]
+mod fsr4;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod smooth;
 /// Hardware ray tracing (`LEONIDA_HW_RT=1`): DXR 1.1 structures for the
@@ -80,9 +88,16 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod poolshare;
+#[cfg(windows)]
 mod port_journal;
 #[cfg(windows)]
 mod port;
+#[cfg(windows)]
+mod heap_twin;
+mod fresh_stats;
+#[cfg(windows)]
+pub mod view_slot_return;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
@@ -90,6 +105,8 @@ pub mod port_descriptors;
 #[cfg(windows)]
 mod land;
 pub mod list;
+#[cfg(windows)]
+pub mod nvprofile;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -106,6 +123,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod low_commit;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -115,17 +134,29 @@ mod dlss;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
+mod mip_bias;
+#[cfg(windows)]
 mod sampler;
+#[cfg(windows)]
+mod stall;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod byteviews;
+#[cfg(windows)]
 mod shadow;
+// Leonida: title memory the title's own pager says it will not write again (`LEONIDA_STREAMED_FINALS`).
+#[cfg(windows)]
+mod finals;
+#[cfg(windows)]
+pub mod streamed;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
+mod card_budget;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
@@ -135,6 +166,7 @@ mod texture;
 pub mod timeline;
 #[cfg(windows)]
 pub mod title_range;
+mod tablewrites;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
@@ -147,11 +179,30 @@ mod texback;
 #[cfg(windows)]
 pub use host::on_failure;
 
+/// Leonida: the display's luminance `[min, max, max_full_frame]` in nits when `LEONIDA_HDR=1` and Windows shows
+/// the display in HDR (the title is then told HDR is enabled); `None` otherwise, and with the switch off the
+/// display is not asked at all.
+#[cfg(windows)]
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    host::hdr::display_info()
+}
+#[cfg(not(windows))]
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    None
+}
+
 /// Whether `switch` is on now, if it is one of those `LEONIDA_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
+}
+
+/// `hook` is told each change of a switch that [`switched`] can name, after it changed, with its
+/// new value: for what another crate keeps by such a switch that a look at each use cannot follow.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn ab_on_change(hook: fn(&str, bool)) {
+    ab::on_change(hook);
 }
 
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
@@ -160,15 +211,32 @@ pub fn frame_phase() -> u32 {
     copystat::phase()
 }
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use poolshare::alias_pool_section;
+#[cfg(windows)]
+pub use inplace::{title_memory_aliases, title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_read_only, title_memory_is_gpu_read_only, title_memory_is_write_combined,
     title_memory_write_combined,
 };
+/// With `LEONIDA_HEAP_TWIN=1`: whether the reservation of `size` bytes with allocation type `kind` is the
+/// title's graphics heap of the known build, which `xmem` then makes private memory (`heap_twin`; after
+/// Darner's heap twin, GPL-3.0-or-later). False without the switch.
+#[cfg(windows)]
+pub fn heap_twin_wanted(kind: u32, size: usize) -> bool {
+    heap_twin::wanted(kind, size)
+}
+
+/// The title's graphics heap is private memory the kernel watches at `[at, at + len)` (`xmem`,
+/// [`heap_twin_wanted`]): its part after the first bytes gets a twin in the card's memory.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, remap_boost, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    kernel_writing, remap_boost, title_memory_allocated, title_memory_freed, title_memory_freed_gathered, title_memory_reading, title_memory_scatter_freed_gathered, title_memory_remapped,
     title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };

@@ -52,9 +52,22 @@ The run folder (under `-RunRoot`, by default `<Data>\gate-runs`, refused inside 
 | `summary.json` | The result, below |
 | `memory.csv` | One row per runtime memory line (every 5 s, builds with diagnostics): time, private bytes, of them in physical memory, the PC's memory free and left to commit, the card's video memory budget and in use, the shared memory in use, the objects let go that wait for their submissions, and the reaper thread's queue. Its header is `t_s,private_mb,in_memory_mb,pc_free_mb,pc_commit_left_mb,vram_budget_mb,vram_in_use_mb,shared_in_use_mb,waiting_objects,reaper_queue`. The video memory columns come from the video memory line nearest the memory line, and the last two from the census line nearest it, each within 2 s; a cell is empty when there is none. Only when the run has memory lines: a summary made again from a log without them removes an older `memory.csv` |
 
+## Exporting numeric telemetry
+
+Run `python -I tools/game_gate.py summary <run dir> --archive` to write a verified `run.zip` beside the local
+`summary.json`. The archive contains `frame-samples.csv` (time, FPS, draws, drops and pipelines being made),
+`presents.csv` (one time per present), `memory.csv` (the sidecar's columns, with a header even when empty) and
+`SHA256SUMS`. CSV times are relative to the run start. The ZIP entries are built from parsed numbers and fixed
+column names.
+
+The tool stages the ZIP in the run folder, reads the entries back to verify their SHA-256 checksums, and replaces
+`run.zip` only after successful verification. An archive error returns code 2 and keeps the written summary and
+any previous archive.
+
 ## summary.json (`leonida-gate-summary/1`)
 
-Times are seconds since the run started. The summary holds numbers, switch names and verdicts only. It never holds a path, a user or machine name, or text the title printed. A fault is told by the kind of module it was in, not by its name or address.
+Times are seconds since the run started. The summary is a local report and can include caller-supplied run labels
+and play arguments. Fault records identify the kind of module involved.
 
 | Field | Meaning |
 | --- | --- |
@@ -100,6 +113,43 @@ Times are seconds since the run started. The summary holds numbers, switch names
 - `world_not_reached`, when the game was still in the menus at the time limit.
 
 A crash after the stop request is a warning, except a device loss or a panic, which stay FAIL. A kill, a cache not saved and a late suspend are warnings too.
+
+## Comparing two builds: `scripts/bench_compare.py`
+
+`python -I scripts/bench_compare.py --a <checkout or exe A> --b <checkout or exe B> --runs 4 --world-seconds 420
+--run-root <folder> --game <dir> --data-template <dir> --data-a <dir> --data-b <dir> [--more "NAME=val;..."]
+[--more-a ...] [--more-b ...] [--switch LEONIDA_X] [--play-args=-NoFrameGen] [--dry-run]` runs this gate for each arm from
+the arm's own checkout (an exe given must be `<checkout>\d3d12\target\diag\leonida.exe`, the only one the gate
+starts): one warm-up per arm (`--warmup-seconds`, 120, not measured), then `--runs` runs per arm in ABBA order, all
+with the same `-PlayArgs`, `-More` and `-WorldSeconds`, and each with its own `LEONIDA_FRAME_TIMES` file
+(`frame-times.txt` in the run folder). For the driver mod, give `LEONIDA_MODS` (a folder with an enabled copy and its
+`gate.txt`: `mode = roam`, a `start`) and `LEONIDA_GAME_ACTIONS=1` in `--more`; its `GATE FAIL` and a failed start
+teleport come out as warnings. `scripts/game-abba.ps1` does a similar order over `tools/d3d12_ab_compare.py`; this
+one adds the guards, the long frames and a bootstrap per metric.
+
+- **Refused before any run:** `leonida.exe`, `leonida_sm.exe`, `darner.exe` or `cargo.exe` running (`tasklist`), less
+  than 5 GB free on the run root's disk, an exe or a checkout's `scripts\game-gate.ps1` missing, no `pwsh`, a run root
+  inside a checkout, two checkouts sharing one data folder, both arms the same exe with the same settings, a
+  `--switch` name already in the shell's environment (the gate passes it on to both arms). The running programs and
+  the free space are checked again before each run. A warm-up that does not PASS, or that misses a `--switch`,
+  stops it before the measured runs.
+- **`--switch NAME`:** checked in the runs of the arms that set it (else arm B's). When the runtime's settings line
+  in `leonida.log` names NAME, it decides alone: the arm's value (hidden or cut values count) passes, another value
+  makes the run `INVALID: setting not seen` whatever other lines say. When it does not name it, a run passes if any
+  other line names NAME as a whole name (an `A/B phase ... on [NAME]` line, a counter line, the runtime's own words;
+  their number is reported). The settings line proves the process got the setting, not that the code reads it. A run
+  of the other arm whose settings line names NAME is invalid too (the setting leaked into it). Invalid runs are left
+  out. Log lines are never printed.
+- **The table** (`<run root>\bench-<time>\bench.md` and `bench.json`, written after each run): per arm, median and mean
+  over the counted runs (PASS, summary read, exe unchanged, switch seen) of the fps median, p5, frame p95, frames over
+  100 ms and freezes over 1 s (from the frame-times file, from 60 s in the world to the stop request, like `fps`), the
+  most video memory and private bytes, PASS/FAIL/ERROR; then B - A over the pairs (1, 2), (3, 4), ... with a 95 %
+  percentile bootstrap interval over the pairs (seed 20261205, 10 000 resamples): "out of the noise" when it leaves 0
+  out, "in the noise" otherwise, "too few pairs" (no verdict) under 4 pairs. Warnings: a gap over 2 s with no
+  frame from the world on, a FAIL or ERROR, an invalid run, unbalanced pairs, fewer than 4 pairs.
+- `--play-args` is pasted into the gate's `launch.ps1` and runs as PowerShell code: give only switches you typed.
+- `--dry-run` prints the order and every gate command, and the guards' state, without starting anything;
+  `--reread <session>` makes the table again from the runs already there. Tests: `python -I tests/test_bench_compare.py`.
 
 ## Not in this version
 

@@ -30,6 +30,36 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Where an address stands against the title's images (for the crash report, which must not print the title's bytes).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InTitle {
+    /// Inside a title image, this far from its base.
+    Offset(usize),
+    /// In none of them.
+    No,
+    /// Not known: the list is held (by the thread that faulted, perhaps). Taken as title code by the caller.
+    Unknown,
+}
+
+/// The offset of `address` in the first of `images` (base, size) that holds it.
+fn offset_in(images: impl IntoIterator<Item = (usize, usize)>, address: usize) -> InTitle {
+    images
+        .into_iter()
+        .find(|&(base, size)| address >= base && address - base < size)
+        .map_or(InTitle::No, |(base, _)| InTitle::Offset(address - base))
+}
+
+/// [`InTitle`] for `address`. Never waits for the list: a crash handler may run on a thread that holds it.
+pub(crate) fn in_title(address: usize) -> InTitle {
+    match IMAGES.try_lock() {
+        Ok(images) => offset_in(images.iter().map(|m| (m.image.base(), m.image.info().size_of_image as usize)), address),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            offset_in(e.into_inner().iter().map(|m| (m.image.base(), m.image.info().size_of_image as usize)), address)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => InTitle::Unknown,
+    }
+}
+
 pub(crate) fn mapped(image: &LoadedImage) {
     // SAFETY: reads our own static, so the linker keeps it (and its section).
     unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
@@ -164,8 +194,8 @@ fn end_other_threads(keep: &[u32]) {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_SYNCHRONIZE, THREAD_TERMINATE, TerminateThread,
+        THREAD_QUERY_INFORMATION, WaitForSingleObject,
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
@@ -202,10 +232,12 @@ fn end_other_threads(keep: &[u32]) {
         for id in new {
             // SAFETY: a thread of this process, which is exiting.
             unsafe {
-                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
+                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION | THREAD_SYNCHRONIZE, 0, id);
                 if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
-                        TerminateThread(thread, 0);
+                    // `TerminateThread` only starts the end: waited for (bounded; the watchdog covers a thread
+                    // that never ends), so no title thread still runs while the images detach below.
+                    if !starts_in(thread, c"ntdll.dll") && TerminateThread(thread, 0) != 0 {
+                        WaitForSingleObject(thread, 500);
                     }
                     CloseHandle(thread);
                 }
@@ -369,6 +401,19 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_is_looked_up_in_the_images() {
+        let images = [(0x1000, 0x500), (0x10_0000, 0x2000)];
+        assert_eq!(offset_in(images, 0x1000), InTitle::Offset(0));
+        assert_eq!(offset_in(images, 0x14ff), InTitle::Offset(0x4ff));
+        assert_eq!(offset_in(images, 0x1500), InTitle::No);
+        assert_eq!(offset_in(images, 0xfff), InTitle::No);
+        assert_eq!(offset_in(images, 0x10_1234), InTitle::Offset(0x1234));
+        assert_eq!(offset_in([], 0x1000), InTitle::No);
+    }
+
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::time::Duration;
 

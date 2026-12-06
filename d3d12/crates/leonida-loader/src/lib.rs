@@ -27,6 +27,30 @@ mod crash;
 // LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches.
 #[cfg(windows)]
 mod hooks;
+// Leonida: detours of the title's functions (`replace`, `detour`, `call_site`, `patch`).
+#[cfg(windows)]
+pub mod detour;
+// Leonida: LEONIDA_TEXTURE_DETAIL, the texture detail (streamed textures 1 or 2 levels coarser).
+#[cfg(windows)]
+pub mod texture_detail;
+#[cfg(windows)]
+pub mod wcdemand;
+// Leonida: LEONIDA_STREAMED_FINALS, streamed chunks: the title's pager events (placements and releases
+// of streamed chunks) heard, for the runtime's registry of title memory the title will not write again.
+#[cfg(windows)]
+pub mod streamed;
+// Leonida: small hooks (an entry turned into a jump to a thunk of ours).
+#[cfg(windows)]
+pub mod callhook;
+// Leonida: LEONIDA_KEYBOARD, the mouse turning the camera 1:1.
+#[cfg(windows)]
+pub mod keyboard_look;
+// Leonida: LEONIDA_ALIAS_POOL, the alias pool (the pool's size, uncommitted pages, shared host copies).
+#[cfg(windows)]
+pub mod alias_pool;
+// Leonida: LEONIDA_VIEW_SLOT_RETURN, a `view_pool_free` detour (a freed view slot told to the GPU layer).
+#[cfg(windows)]
+pub mod view_slot_return;
 // Leonida: the game patches after VI-Patch (60 fps always, the others by `LEONIDA_VIPATCH_*`); docs/vi_patch.md.
 mod vipatch;
 // Leonida: where the title's own cheat system is, and the once-a-frame hook the trainer menu's game actions
@@ -36,6 +60,10 @@ pub mod game_actions;
 pub mod natives;
 pub mod prepare;
 pub(crate) mod publish;
+// Leonida: the Series S profile's output at 1440p or 4K with DLSS (`LEONIDA_SERIES_S_OUTPUT`), after Darner.
+pub mod series_s_output;
+// Leonida: the Series X output at 1440 lines in another shape (`LEONIDA_OUTPUT_ASPECT`), after Darner #143.
+pub mod output_aspect;
 pub mod resolve;
 #[cfg(all(windows, any(feature = "diagnostics", test)))]
 mod profile;

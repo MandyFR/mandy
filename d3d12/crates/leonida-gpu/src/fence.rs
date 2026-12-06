@@ -87,6 +87,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+/// Drops a reference taken with `object::add_ref` (a queue's, for a wait or
+/// a signal it holds).
+pub(crate) fn release_ref(this: This) {
+    release(this);
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
@@ -115,7 +120,11 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         drop(waiters);
         return without_event(this, value, crate::toggled!("LEONIDA_FENCE_BLOCK"));
     }
-    waiters.push((value, event as usize));
+    // The same event asked for the same value again (a title that asks at
+    // each try) is one wait, not one more each time.
+    if !waiters.contains(&(value, event as usize)) {
+        waiters.push((value, event as usize));
+    }
     S_OK
 }
 /// A wait for `value` with no event: [`block`] (`blocking`), or what was
@@ -300,6 +309,22 @@ pub(crate) fn set(this: This, value: u64) {
         windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
     }
 }
+/// A fence made by code outside this crate (for its tests of [`signal_from_host`]), holding one reference
+/// of the caller's, whose value is read at the method at 0x40.
+pub fn new_from_host(initial: u64) -> *const c_void {
+    let mut out = std::ptr::null();
+    let made = create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut out);
+    if made == S_OK { out.cast() } else { std::ptr::null() }
+}
+
+/// A fence set to `value` by code outside this crate (the console's DirectStorage queue signals one when
+/// the requests before its signal are done): as a signal of a queue, the events that waited for the value
+/// are set and the queues that held work for it go on. `fence` is one of our fences.
+pub fn signal_from_host(fence: *const c_void, value: u64) {
+    if !fence.is_null() {
+        signal(fence.cast(), value);
+    }
+}
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
     set(this, value);
@@ -340,6 +365,20 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// The same event asked for the same value twice is one wait.
+    #[test]
+    fn the_same_wait_asked_twice_is_kept_once() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let event = 0x1234usize as *mut c_void;
+        assert_eq!(set_event_on_completion(f, 5, event), S_OK);
+        assert_eq!(set_event_on_completion(f, 5, event), S_OK);
+        assert_eq!(set_event_on_completion(f, 6, event), S_OK);
+        assert_eq!(fence(f).waiters.lock().unwrap().len(), 2);
+        fence(f).waiters.lock().unwrap().clear();
+        assert_eq!(release(f), 0);
+    }
 
     #[cfg(windows)]
     #[test]

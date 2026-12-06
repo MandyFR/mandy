@@ -12,6 +12,43 @@ pub enum Face {
     Body,
     /// The caption bar: a heavier body face.
     Bold,
+    /// Leonida: build ids and other fixed-width text (the F3 panel's header).
+    Mono,
+}
+
+/// Characters past ASCII the styled F1 menu and F3 panel use (separators,
+/// arrows, keycaps, quotes), rasterised with the ASCII ones; with them the
+/// Latin-1 letters of the translations (`crate::i18n`).
+pub const EXTRA: [char; 18] = [
+    '\u{b7}', '\u{2192}', '\u{d7}', '\u{2039}', '\u{203a}', '\u{2190}', '\u{2191}', '\u{2193}', '\u{2026}', '\u{2264}',
+    '\u{2715}', '\u{25cf}', '\u{271a}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{201e}',
+];
+
+/// Every character past ASCII an atlas holds: [`EXTRA`] and Latin-1's
+/// printable half (accented letters, guillemets, `ß`).
+pub fn extra_chars() -> impl Iterator<Item = char> {
+    EXTRA.into_iter().chain((0xA1u32..=0xFF).filter_map(char::from_u32))
+}
+
+/// Latin-1's letters without their accents, from U+00C0.
+const PLAIN: &str = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+
+/// The ASCII stand-in of a character past ASCII, for a font that lacks it
+/// (the dot font): the letter without its accent, the nearest sign.
+pub fn stand_in(c: char) -> char {
+    match c {
+        '\u{b7}' | '\u{25cf}' | '\u{2026}' => '.',
+        '\u{2192}' | '\u{203a}' | '\u{bb}' => '>',
+        '\u{2190}' | '\u{2039}' | '\u{2264}' | '\u{ab}' => '<',
+        '\u{d7}' | '\u{2715}' => 'x',
+        '\u{2191}' => '^',
+        '\u{2193}' => 'v',
+        '\u{271a}' => '+',
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' | '\u{201e}' => '"',
+        '\u{c0}'..='\u{ff}' => PLAIN.as_bytes()[c as usize - 0xC0] as char,
+        c => c,
+    }
 }
 
 /// One character's picture: `alpha` is `width * height` coverage bytes
@@ -35,12 +72,20 @@ pub struct Atlas {
     /// Above and below the baseline, in pixels.
     pub ascent: i32,
     pub descent: i32,
+    /// Leonida: the characters past ASCII the font has ([`extra_chars`]), by character.
+    pub extra: Vec<(char, Glyph)>,
 }
 
 impl Atlas {
-    /// The glyph of `c`; `?` for one it does not have.
+    /// The glyph of `c`; its ASCII stand-in, or `?`, for one it does not have.
     pub fn glyph(&self, c: char) -> Option<&Glyph> {
         let at = |c: u32| c.checked_sub(32).and_then(|i| self.glyphs.get(i as usize));
+        if (c as u32) > 126 {
+            if let Ok(i) = self.extra.binary_search_by_key(&c, |(e, _)| *e) {
+                return Some(&self.extra[i].1);
+            }
+            return at(stand_in(c) as u32).or_else(|| at(u32::from(b'?')));
+        }
         at(c as u32).or_else(|| at(u32::from(b'?')))
     }
 
@@ -110,6 +155,7 @@ impl FontSource for Dots {
             glyphs,
             ascent: 8 * dot as i32,
             descent: 2 * dot as i32,
+            extra: Vec::new(),
         }
     }
 }
@@ -189,10 +235,22 @@ mod tests {
         assert_eq!(a.height(), 20);
         // A character it has no glyph for is drawn as `?`.
         assert_eq!(
-            a.glyph('\u{e9}').unwrap().alpha,
+            a.glyph('\u{4e00}').unwrap().alpha,
             a.glyph('?').unwrap().alpha
         );
         // Bold is wider.
         assert!(Dots.atlas(Face::Bold, 20).measure("A") > a.measure("A"));
+    }
+
+    #[test]
+    fn extra_characters_fall_back_to_their_stand_ins() {
+        let a = Dots.atlas(Face::Body, 20);
+        assert_eq!(a.glyph('\u{2192}').unwrap().alpha, a.glyph('>').unwrap().alpha);
+        assert_eq!(a.glyph('\u{b7}').unwrap().alpha, a.glyph('.').unwrap().alpha);
+        for c in extra_chars().filter(|&c| c >= '\u{c0}') {
+            assert!(stand_in(c).is_ascii(), "{c} has a stand-in");
+        }
+        assert_eq!((stand_in('\u{e9}'), stand_in('\u{df}'), stand_in('\u{c7}')), ('e', 's', 'C'));
+        assert_eq!(a.measure("\u{e9}t\u{e9}"), a.measure("ete"));
     }
 }

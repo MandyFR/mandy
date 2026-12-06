@@ -45,6 +45,25 @@ fn main() {
         hash.update(&bytes);
     }
     println!("cargo:rerun-if-changed=build.rs");
+    // Leonida: the branch and commit built, for the F3 panel's header (`src/host/facts.rs`); empty outside a git
+    // checkout. A commit or a checkout writes the git folder's `logs/HEAD`.
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
+        println!("cargo:rerun-if-changed={dir}/HEAD");
+        println!("cargo:rerun-if-changed={dir}/logs/HEAD");
+    }
+    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let build = if branch.is_empty() || branch == "HEAD" { commit } else { format!("{branch} {commit}") };
+    println!("cargo:rustc-env=LEONIDA_BUILD_COMMIT={build}");
     println!("cargo:rustc-env=LEONIDA_TRANSLATOR={}", hash.finalize().to_hex());
     // The `dlss` feature links the DLSS SDK's loader (`nvsdk_ngx_d.lib`, the
     // dynamic-CRT one) from `LEONIDA_DLSS_SDK`.

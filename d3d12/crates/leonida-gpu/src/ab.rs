@@ -39,6 +39,64 @@ pub(crate) fn bit(switch: &str) -> Option<u32> {
     Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
 }
 
+/// Whether `LEONIDA_AB` is on (the CPU counters only add up then).
+pub(crate) fn active() -> bool {
+    asked().is_some()
+}
+
+/// The CPU counters a phase reports, as they are now: list calls (ns), tables asked, searching
+/// (ns), submitting threads' user and kernel time (us). Reuses `copystat`'s counters.
+fn cpu_totals() -> [u64; 5] {
+    use crate::copystat::{C, submit_cpu_us, total};
+    let [user, kernel] = submit_cpu_us();
+    [total(C::RecordNs), total(C::DynamicAsked), total(C::DynamicNs), user, kernel]
+}
+
+/// The phase's CPU block per frame of `frames`: `cpu: list_calls=..ms tables=.. search=..ms
+/// submit_user=..ms submit_kernel=..ms` (`scripts/ab_cpu.py` reads it).
+fn cpu_line(from: &[u64; 5], to: &[u64; 5], frames: usize) -> String {
+    let n = frames.max(1) as f64;
+    let d = |i: usize| to[i].saturating_sub(from[i]) as f64 / n;
+    format!(
+        "cpu: list_calls={:.3}ms tables={:.2} search={:.3}ms submit_user={:.3}ms submit_kernel={:.3}ms",
+        d(0) / 1e6,
+        d(1),
+        d(2) / 1e6,
+        d(3) / 1e3,
+        d(4) / 1e3
+    )
+}
+
+/// The phase's tail, `frames` sorted: `tail: p99=..ms max=..ms over100=N` (the frames over 100 ms),
+/// for the spikes the mean hides (`scripts/ab_cpu.py` reads it).
+fn tail_line(frames: &[f32]) -> String {
+    let Some(&max) = frames.last() else {
+        return "tail: p99=0.0ms max=0.0ms over100=0".to_owned();
+    };
+    let p99 = frames[(frames.len() * 99 / 100).min(frames.len() - 1)];
+    let over = frames.iter().filter(|f| **f > 100.0).count();
+    format!("tail: p99={p99:.1}ms max={max:.1}ms over100={over}")
+}
+
+/// What other crates hung on the switches that change ([`on_change`]).
+static HOOKS: Mutex<Vec<fn(&str, bool)>> = Mutex::new(Vec::new());
+
+/// `hook` is told every change of a switch that changes while the title runs, once it changed,
+/// with the switch and its new value: for what another crate keeps by such a switch and a look
+/// at each use cannot follow (where the title's threads run, `leonida-hle`).
+pub(crate) fn on_change(hook: fn(&str, bool)) {
+    HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push(hook);
+}
+
+/// Tells `hooks` of each of `switches` whose bit differs between `was` and `will`.
+fn tell(hooks: &[fn(&str, bool)], switches: &[String], was: u32, will: u32) {
+    for (n, switch) in switches.iter().enumerate() {
+        if (was ^ will) >> n & 1 != 0 {
+            hooks.iter().for_each(|hook| hook(switch, will >> n & 1 != 0));
+        }
+    }
+}
+
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
@@ -64,6 +122,8 @@ struct Phase {
     worked_from: Option<u64>,
     /// The frame lines' counters ([`snapshot`]) when the phase's frames began to count.
     counters_from: Option<Vec<u64>>,
+    /// [`cpu_totals`] then.
+    cpu_from: Option<[u64; 5]>,
 }
 
 static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
@@ -84,19 +144,27 @@ pub(crate) fn load<const N: usize>(total: &[AtomicU64; N]) -> [u64; N] {
 }
 
 /// The frame lines' counters a phase reports, in the order of [`names`]: asking about title memory
-/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`) and the
-/// submitting thread's preparing (`crate::host::split_totals`).
+/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`), the
+/// submitting thread's preparing (`crate::host::split_totals`) and the texture passes skipped or
+/// cut short (`crate::draw::texture_cut_totals`).
 fn snapshot() -> Vec<u64> {
     let mut all = Vec::new();
     all.extend(crate::watch::ask_totals());
     all.extend(crate::watch::fault_totals());
     all.extend(crate::host::split_totals());
+    all.extend(crate::draw::texture_cut_totals());
     all
 }
 
 /// Their names: those ending in `_ns` are nanoseconds.
 fn names() -> Vec<&'static str> {
-    crate::watch::ASK_NAMES.iter().chain(&crate::watch::FAULT_NAMES).chain(&crate::host::SPLIT_NAMES).copied().collect()
+    crate::watch::ASK_NAMES
+        .iter()
+        .chain(&crate::watch::FAULT_NAMES)
+        .chain(&crate::host::SPLIT_NAMES)
+        .chain(&crate::draw::TEXTURE_CUT_NAMES)
+        .copied()
+        .collect()
 }
 
 /// A phase's counters line: each counter that moved between the snapshots `from` and `to`, per
@@ -164,9 +232,21 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let Some(asked) = asked() else {
         return;
     };
-    let now = std::time::Instant::now();
+    presented_in(asked, std::time::Instant::now(), &PHASE, &BITS, &HOOKS, change);
+}
+
+/// [`presented`] for the switch list `asked` at `now`, with the phase under way `phases`, the
+/// switches' bits `on_now` and the hooks `hung` (in a test, its own).
+fn presented_in(
+    asked: &Asked,
+    now: std::time::Instant,
+    phases: &Mutex<Option<Phase>>,
+    on_now: &AtomicU32,
+    hung: &Mutex<Vec<fn(&str, bool)>>,
+    change: impl Fn(&str, bool, bool),
+) {
     let drawn = crate::draw::drawn();
-    let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut phase = phases.lock().unwrap_or_else(|e| e.into_inner());
     let p = phase.get_or_insert_with(|| Phase {
         started: now,
         number: 0,
@@ -180,6 +260,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         idle_from: None,
         worked_from: None,
         counters_from: None,
+        cpu_from: None,
     });
     if (now - p.began).as_secs_f64() > 1.0 {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
@@ -188,6 +269,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.idle_from.get_or_insert(crate::host::CARD_IDLE_TOTAL_US.load(Relaxed));
         p.worked_from.get_or_insert_with(crate::host::worked);
         p.counters_from.get_or_insert_with(snapshot);
+        p.cpu_from.get_or_insert_with(cpu_totals);
     }
     (p.last, p.drawn) = (now, drawn);
     let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
@@ -207,11 +289,13 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let worked = p.worked_from.map_or(0.0, |from| {
         crate::host::worked().saturating_sub(from) as f32 / 1e3 / p.frames.len().max(1) as f32
     });
+    let cpu = p.cpu_from.take().map_or_else(String::new, |from| format!("; {}", cpu_line(&from, &cpu_totals(), p.frames.len())));
+    let tail = tail_line(&p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
         "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; \
          title presents jitter {title_jitter:.1} ms spread {title_spread:.1}; host presents {} mean {shown_mean:.1} ms jitter {shown_jitter:.1} spread {shown_spread:.1}; \
-         card idle {idle:.1} ms a frame, busy {:.1}; submitting thread worked {worked:.1}",
+         card idle {idle:.1} ms a frame, busy {:.1}; submitting thread worked {worked:.1}; {tail}{cpu}",
         p.number,
         on.join(" "),
         p.frames.len(),
@@ -231,12 +315,16 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
-    BITS.store(will, Relaxed);
+    on_now.store(will, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
     p.shown.clear();
     p.idle_from = None;
     p.worked_from = None;
+    drop(phase);
+    // Once the switches changed, and out of the phase's lock: the other crates' hooks.
+    let hooks = hung.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    tell(&hooks, &asked.switches, was, will);
 }
 
 #[cfg(test)]
@@ -258,6 +346,29 @@ mod tests {
         assert_eq!(jitter(&[70.0]), (0.0, 0.0));
         assert_eq!(jitter(&[60.0, 80.0, 60.0, 80.0]), (20.0, 10.0));
         assert_eq!(pick("LEONIDA_NONE_SUCH"), None);
+    }
+
+    #[test]
+    fn the_cpu_block_has_one_exact_format_per_frame() {
+        let from = [1_000_000, 10, 500_000, 2_000, 100];
+        let to = [9_000_000, 50, 2_500_000, 10_000, 1_700];
+        assert_eq!(
+            cpu_line(&from, &to, 4),
+            "cpu: list_calls=2.000ms tables=10.00 search=0.500ms submit_user=2.000ms submit_kernel=0.400ms"
+        );
+        assert_eq!(
+            cpu_line(&to, &from, 0),
+            "cpu: list_calls=0.000ms tables=0.00 search=0.000ms submit_user=0.000ms submit_kernel=0.000ms"
+        );
+    }
+
+    #[test]
+    fn the_tail_block_has_p99_max_and_the_frames_over_100_ms() {
+        let mut frames: Vec<f32> = (1..=100).map(|n| n as f32).collect();
+        assert_eq!(tail_line(&frames), "tail: p99=100.0ms max=100.0ms over100=0");
+        frames.extend([130.5, 250.0]);
+        assert_eq!(tail_line(&frames), "tail: p99=130.5ms max=250.0ms over100=2");
+        assert_eq!(tail_line(&[]), "tail: p99=0.0ms max=0.0ms over100=0");
     }
 
     #[test]
@@ -301,5 +412,65 @@ mod tests {
         );
         assert_eq!(counters_line(&listed, &[1, 1, 1], &[1, 1, 1], 4), "none moved");
         assert_eq!(names().len(), snapshot().len(), "a name for each counter");
+    }
+
+    /// What [`noted_told`] was told, in order.
+    static TOLD: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+    fn noted_told(switch: &str, on: bool) {
+        TOLD.lock().unwrap().push((switch.to_owned(), on));
+    }
+
+    /// A hook hears of the switches whose bit changed, with their new value, and of no other.
+    #[test]
+    fn hooks_hear_only_the_switches_that_changed() {
+        let switches = ["LEONIDA_A", "LEONIDA_B", "LEONIDA_X"].map(String::from);
+        tell(&[noted_told], &switches, 0b011, 0b110);
+        assert_eq!(*TOLD.lock().unwrap(), [("LEONIDA_A".to_owned(), false), ("LEONIDA_X".to_owned(), true)]);
+    }
+
+    /// The phase under way, the switches' bits and what the hook heard (with those bits and
+    /// whether the phase's lock was free) in [`a_present_that_begins_a_phase_tells_the_hooks_once`].
+    static PHASES: Mutex<Option<Phase>> = Mutex::new(None);
+    static ON_NOW: AtomicU32 = AtomicU32::new(0);
+    static HEARD: Mutex<Vec<(String, bool, u32, bool)>> = Mutex::new(Vec::new());
+
+    fn heard(switch: &str, on: bool) {
+        HEARD.lock().unwrap().push((switch.to_owned(), on, ON_NOW.load(Relaxed), PHASES.try_lock().is_ok()));
+    }
+
+    /// The present that begins another phase tells the hooks of the switch that changed, once,
+    /// with its new value, once it changed and outside the phase's lock; `change` is told
+    /// before it changed. The presents within a phase tell them nothing.
+    #[test]
+    fn a_present_that_begins_a_phase_tells_the_hooks_once() {
+        use std::time::Duration;
+        let asked = parse("2,LEONIDA_A").unwrap();
+        let hung = Mutex::new(vec![heard as fn(&str, bool)]);
+        let changes = Mutex::new(Vec::new());
+        let start = std::time::Instant::now();
+        let present = |ms| {
+            presented_in(&asked, start + Duration::from_millis(ms), &PHASES, &ON_NOW, &hung, |switch, was, will| {
+                changes.lock().unwrap().push((switch.to_owned(), was, will, ON_NOW.load(Relaxed)))
+            })
+        };
+        present(0);
+        present(1000);
+        present(1900);
+        assert!(HEARD.lock().unwrap().is_empty(), "nothing within the first phase");
+        assert!(changes.lock().unwrap().is_empty());
+        present(2100);
+        assert_eq!(
+            *HEARD.lock().unwrap(),
+            [("LEONIDA_A".to_owned(), true, 1, true)],
+            "the change, the switch on already, the phase's lock free"
+        );
+        assert_eq!(*changes.lock().unwrap(), [("LEONIDA_A".to_owned(), false, true, 0)], "change told before");
+        present(2200);
+        present(3900);
+        assert_eq!(HEARD.lock().unwrap().len(), 1, "told once");
+        present(4100);
+        assert_eq!(HEARD.lock().unwrap()[1], ("LEONIDA_A".to_owned(), false, 0, true), "and the change back");
+        assert_eq!(changes.lock().unwrap()[1], ("LEONIDA_A".to_owned(), true, false, 1));
     }
 }

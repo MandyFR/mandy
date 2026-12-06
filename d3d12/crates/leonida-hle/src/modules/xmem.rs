@@ -191,6 +191,64 @@ fn in_title_range(
     }
 }
 
+/// `LEONIDA_HEAP_TWIN=1` with the known build's heap (`leonida_gpu::heap_twin_wanted`): the title's
+/// graphics heap (one 32-bit reservation of 64 KiB pages, split later into five parts, each given physical
+/// pages) is plain private memory below 4 GiB, committed at once and watched by the kernel for writes. The
+/// title's splits and page mappings in it do nothing, and the physical pages it gives for it stay unused
+/// (`leonida-gpu`'s `heap_twin` names the risks). After Darner's private heap (GPL-3.0-or-later). Without
+/// the switch nothing here runs.
+///
+/// The heap's range, `[start, end)` (end 0: none).
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Whether `[at, at + len)` lies in the private heap ([`PRIVATE_HEAP`]).
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// [`PRIVATE_HEAP`] made: `size` bytes below 4 GiB (`None`: refused, the heap is reserved as always).
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation; the parameter points at `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        tracing::warn!(
+            size,
+            error = %std::io::Error::last_os_error(),
+            "the title's graphics heap as private memory refused: reserved as always (LEONIDA_HEAP_TWIN)"
+        );
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    leonida_gpu::title_memory_allocated(at, size);
+    leonida_gpu::title_heap_private(at, size);
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = size >> 20,
+        "the title's graphics heap is private memory the kernel watches for writes (LEONIDA_HEAP_TWIN)"
+    );
+    Some(at)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -198,6 +256,28 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // The title's graphics heap as private memory ([`private_heap`]; only with `LEONIDA_HEAP_TWIN=1` and
+    // the known build's heap).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && leonida_gpu::heap_twin_wanted(kind, size)
+        && let Some(at) = private_heap(size)
+    {
+        note_protection(protect, kind, flags, at, size);
+        return at as *mut c_void;
+    }
+    // One of its parts asked for at its place: the private memory is there already, whatever the kind
+    // (what the title asks of the part is said as for a placeholder's part, nothing is made).
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        note_protection(protect, kind, flags, base as usize, size);
+        if protect & 0x400 != 0 {
+            leonida_gpu::title_memory_write_combined(base as usize, size);
+        }
+        if gpu_read_only(protect) {
+            leonida_gpu::title_memory_gpu_read_only(base as usize, size);
+        }
+        return base;
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -209,6 +289,7 @@ pub extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    let asked_kind = kind;
     let two_mib_commit = kind & MEM_COMMIT != 0 && kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M;
     let mut host_error = 0;
     let mut protect = match protect & HOST_PROTECTION {
@@ -238,6 +319,12 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    // Leonida (`LEONIDA_WC_ON_DEMAND=1`): the write-combined heap is only reserved here and
+    // committed as the title allocates from it (`leonida_loader::wcdemand`, where its allocator's entries are hooked).
+    let wc_on_demand = base.is_null() && leonida_loader::wcdemand::on_demand(asked_kind, flags, asked);
+    if wc_on_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -311,6 +398,9 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    if wc_on_demand && !at.is_null() {
+        leonida_loader::wcdemand::reserved(at as usize, size, protect);
+    }
     if !at.is_null() && !placeholder {
         leonida_gpu::title_memory_allocated(at as usize, size);
     }
@@ -342,10 +432,11 @@ pub extern "system" fn XMemVirtualAlloc(
         // SAFETY: plain thread state, set last so nothing above changes it.
         unsafe { SetLastError(code) };
     }
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
-        if let Some(memory) = counting() {
-            memory.commit(at as usize, size);
-        }
+    if !at.is_null()
+        && kind & MEM_COMMIT != 0
+        && let Some(memory) = counting()
+    {
+        memory.commit(at as usize, size);
     }
     at
 }
@@ -628,6 +719,12 @@ fn log_low_window_once(lowest: usize, highest: usize) {
 /// each, with how much so far. (For placing it: memory the CPU reaches
 /// uncached or write-combined is memory it does not read.)
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
+    if at != 0 {
+        // A reservation or a part replacing a placeholder's sets the class; a commit keeps it.
+        let reserving = kind & (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_RESERVE_PLACEHOLDER) != 0;
+        let ask = if reserving { super::memclass::Ask::Set } else { super::memclass::Ask::Fill };
+        super::memclass::asked(ask, at, size, flags, protect);
+    }
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let (n, bytes) = {
@@ -806,6 +903,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // taken for true of the next memory at the address. (After ZigZagBoi1/ScarlettPort
             // 745d6f3, as voidopcode/vilocity ed024d5 has it; GPL-3.0.)
             leonida_gpu::title_memory_freed(address as usize, 0);
+            if super::memclass::enabled() {
+                super::memclass::freed(address as usize, allocation_extent(address as usize));
+            }
             if let Some(memory) = counting() {
                 memory.remove(address as usize, allocation_extent(address as usize));
             }
@@ -838,6 +938,31 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// Whether an alias pool is claimed (`LEONIDA_ALIAS_POOL=1`): one at a time, taken by [`PoolClaim::take`] with a
+/// compare-and-swap (two allocations at once cannot both take it) and given back when the last section of the
+/// pool is gone.
+static POOL_CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The claim on the pool, held by each of its sections and by the allocation making them (so that a failed
+/// allocation gives it back too).
+struct PoolClaim;
+
+impl PoolClaim {
+    fn take() -> Option<Arc<PoolClaim>> {
+        POOL_CLAIMED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Arc::new(PoolClaim))
+    }
+}
+
+impl Drop for PoolClaim {
+    fn drop(&mut self) {
+        POOL_CLAIMED.store(false, Ordering::Release);
+    }
+}
+
+/// Bytes of the physical-page sections committed now (`LEONIDA_COMMIT_BREAKDOWN`): a page counts once, when its
+/// bit is first set, and goes with its section.
+static SECTION_COMMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Section {
     handle: HANDLE,
     pages: usize,
@@ -846,6 +971,11 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// The alias pool's (`LEONIDA_ALIAS_POOL=1`, [`super::xmem_alias`]): a view of it is not committed when it is
+    /// mapped; a touch of a page of one commits that page.
+    pool: bool,
+    /// The pool's claim, held while any section of the pool lives.
+    _claim: Option<Arc<PoolClaim>>,
 }
 
 impl Section {
@@ -889,7 +1019,7 @@ impl Section {
                 return None;
             }
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                self.mark_committed(p);
             }
             page += run;
         }
@@ -898,10 +1028,25 @@ impl Section {
 }
 
 impl Section {
+    /// Page `p` is committed: its bit is set and, the first time, [`SECTION_COMMITTED`] grows by a page.
+    fn mark_committed(&self, p: usize) {
+        use std::sync::atomic::Ordering;
+        let bit = 1 << (p % 64);
+        if self.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+            SECTION_COMMITTED.fetch_add(PAGE as u64, Ordering::Relaxed);
+        }
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
+        // The alias pool's pages are addresses and no memory until something touches them
+        // (`super::xmem_alias`); the committed bits are left
+        // alone, so no later `window` trusts a page that is not committed.
+        if self.pool {
+            return true;
+        }
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
         let done = || {
@@ -917,8 +1062,7 @@ impl Section {
             return false;
         }
         for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            self.mark_committed(p);
         }
         true
     }
@@ -932,6 +1076,8 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        let pages: u64 = self.committed.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum();
+        SECTION_COMMITTED.fetch_sub(pages * PAGE as u64, Ordering::Relaxed);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -966,6 +1112,15 @@ struct Physical {
 }
 
 impl Physical {
+    /// What the page at `at` shows, as [`slice_key`] tells it apart, without taking a hold of the section.
+    fn key_at(&self, at: usize) -> Option<(usize, usize)> {
+        self.views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, (size, _))| at < *base + size)
+            .map(|(base, (_, s))| (Arc::as_ptr(&s.section) as usize, s.index + (at - base) / PAGE))
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -1180,6 +1335,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // at most), their pages committed when first mapped or written
     // (`commit`): the title asks for 6.1 GiB at once, which a busy host
     // often cannot commit (error 1450).
+    // Leonida (`LEONIDA_ALIAS_POOL=1`): the allocation of the alias pool's size, which the loader
+    // gave the title (`leonida_loader::alias_pool`), is the pool: its views are not committed at the mapping.
+    // Under Wine a section is committed whole and free until touched, so nothing changes there.
+    // One pool at a time (an explicit claim, [`PoolClaim`]): a second allocation of the same size while the first
+    // lives, or at the same moment, is made as any other.
+    let claim = (!on_wine() && leonida_loader::alias_pool::is_pool_allocation(n)).then(PoolClaim::take).flatten();
+    let pool = claim.is_some();
+    if pool {
+        super::xmem_alias::enable();
+    }
     let per = section_pages().clamp(1, n);
     let mut sections: Vec<Arc<Section>> = Vec::with_capacity(n.div_ceil(per));
     for first in (0..n).step_by(per) {
@@ -1213,6 +1378,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             pages: here,
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            pool,
+            _claim: claim.clone(),
         }));
     }
     tracing::debug!(
@@ -1225,6 +1392,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // opened as a host heap.
     for section in &sections {
         leonida_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+        if pool {
+            // The pool's host copies share memory where the title shares its pages (`leonida_gpu` `poolshare`).
+            leonida_gpu::alias_pool_section(section.handle as usize);
+        }
     }
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1749,6 +1920,203 @@ fn arrange(base: usize, pages: &[usize]) {
     }
 }
 
+/// How a call of [`XMemMapPhysicalPages`] compares with what is mapped at its addresses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RemapClass {
+    /// Every page shows the page it is to show already (the protection is always read-write).
+    Identical,
+    /// Some pages do, not all.
+    Partial,
+    /// None does, or a page is unknown.
+    Different,
+    /// No pages: the range is unmapped.
+    Unmap,
+}
+
+/// A slice by what tells it apart: its section and its page index.
+fn slice_key(slice: &Slice) -> (usize, usize) {
+    (Arc::as_ptr(&slice.section) as usize, slice.index)
+}
+
+/// Compares what is `shown` page by page with what is `wanted` (`None`: nothing, or an unknown page,
+/// which equals nothing).
+#[cfg(test)]
+fn classify_remap<T: PartialEq>(shown: &[Option<T>], wanted: &[Option<T>]) -> RemapClass {
+    let same = shown.iter().zip(wanted).filter(|(a, b)| a.is_some() && a == b).count();
+    classify_count(same, shown.len(), wanted.len())
+}
+
+fn classify_count(same: usize, shown_len: usize, wanted_len: usize) -> RemapClass {
+    if wanted_len == 0 || same == 0 {
+        RemapClass::Different
+    } else if same == wanted_len && shown_len == wanted_len {
+        RemapClass::Identical
+    } else {
+        RemapClass::Partial
+    }
+}
+
+/// How the `n` pages at `base` compare with the pages `numbers` ask for: what the lookups give,
+/// page by page, with no allocation and no hold of a section taken (the title's thread does it
+/// under [`PHYSICAL`] for each call that is counted or may be skipped).
+fn classify_call(physical: &Physical, base: usize, numbers: &[usize]) -> RemapClass {
+    let table = page_table();
+    let same = numbers
+        .iter()
+        .enumerate()
+        .filter(|&(k, number)| {
+            let wanted = table.pages.get(number).map(slice_key);
+            wanted.is_some() && wanted == physical.key_at(base + k * PAGE)
+        })
+        .count();
+    classify_count(same, numbers.len(), numbers.len())
+}
+
+/// `LEONIDA_REMAP_SKIP_SAME=1`: a call of [`XMemMapPhysicalPages`] that maps what is mapped already
+/// (every page, same address) unmaps and maps nothing; off unless set (`LEONIDA_AB` can name it).
+///
+/// Why it is asked: the title's remaps cost 0.2 to 4 ms a page waiting for the address-space lock
+/// the guards' protection changes (100,000 a second) hold. [`RemapTally`] says how many calls are
+/// of this kind. What the skipped unmapping did besides is told all the same ([`told_for_same`]):
+/// the notifications the unmapping and the mapping of the range would have sent are sent, in
+/// their order, and the views are noted again for the GPU side's census. The ray tracing's tables
+/// of the range and the copies of its textures leave as they would (`title_memory_unmapping`),
+/// so the skip does not leave stale data where the pages or the views have an entry. Only the
+/// system calls (and the book of views, which would be rebuilt to what it is) are saved.
+fn remap_skip_same() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = leonida_gpu::switched("LEONIDA_REMAP_SKIP_SAME") {
+        return on;
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LEONIDA_REMAP_SKIP_SAME").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// `LEONIDA_REMAP_STATS=1`: [`XMemMapPhysicalPages`] counts its calls by [`RemapClass`] and says the
+/// counts of each 10 seconds; off unless set.
+fn remap_stats() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LEONIDA_REMAP_STATS").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// Whether a call of [`XMemMapPhysicalPages`] has to compare what it maps with what is mapped: the
+/// counts or the skip ask for it. Read once; false (nothing else is done) for a call when neither is on.
+/// `LEONIDA_AB` naming the skip counts as asking: it may turn it on in the run.
+fn remap_looks() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if leonida_gpu::switched("LEONIDA_REMAP_SKIP_SAME").is_some() {
+            return true;
+        }
+        remap_stats() || remap_skip_same()
+    });
+    *ON
+}
+
+/// Calls, pages and nanoseconds of [`XMemMapPhysicalPages`] by [`RemapClass`] (indexed by it), and
+/// the calls and pages skipped, since the last line said (each line starts again at 0).
+static REMAPS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+static REMAP_SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Milliseconds since the first call of the last line said, and the seconds between lines.
+static REMAP_SAID: AtomicU64 = AtomicU64::new(0);
+const REMAP_EVERY_S: u64 = 10;
+
+/// Counts a call of [`XMemMapPhysicalPages`] when dropped, and says the counts every few seconds.
+/// Made only with `LEONIDA_REMAP_STATS=1`.
+struct RemapTally {
+    started: std::time::Instant,
+    pages: usize,
+    class: RemapClass,
+    skipped: bool,
+}
+
+impl RemapTally {
+    fn begin(pages: usize) -> RemapTally {
+        RemapTally { started: std::time::Instant::now(), pages, class: RemapClass::Unmap, skipped: false }
+    }
+}
+
+impl Drop for RemapTally {
+    fn drop(&mut self) {
+        let row = &REMAPS[self.class as usize];
+        row[0].fetch_add(1, Ordering::Relaxed);
+        row[1].fetch_add(self.pages as u64, Ordering::Relaxed);
+        row[2].fetch_add(self.started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if self.skipped {
+            REMAP_SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+            REMAP_SKIPPED[1].fetch_add(self.pages as u64, Ordering::Relaxed);
+        }
+        static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+        let now = EPOCH.elapsed().as_millis() as u64;
+        let last = REMAP_SAID.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= REMAP_EVERY_S * 1000
+            && REMAP_SAID.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            // Taken (and so reset) one by one: a call that counts in between lands in this phase or the next.
+            let get = |c: RemapClass, k: usize| REMAPS[c as usize][k].swap(0, Ordering::Relaxed);
+            tracing::info!(
+                identical = get(RemapClass::Identical, 0),
+                identical_pages = get(RemapClass::Identical, 1),
+                identical_ms = get(RemapClass::Identical, 2) / 1_000_000,
+                partial = get(RemapClass::Partial, 0),
+                partial_pages = get(RemapClass::Partial, 1),
+                partial_ms = get(RemapClass::Partial, 2) / 1_000_000,
+                different = get(RemapClass::Different, 0),
+                different_pages = get(RemapClass::Different, 1),
+                different_ms = get(RemapClass::Different, 2) / 1_000_000,
+                unmaps = get(RemapClass::Unmap, 0),
+                unmap_ms = get(RemapClass::Unmap, 2) / 1_000_000,
+                skipped = REMAP_SKIPPED[0].swap(0, Ordering::Relaxed),
+                skipped_pages = REMAP_SKIPPED[1].swap(0, Ordering::Relaxed),
+                "REMAP_STATS XMemMapPhysicalPages in the last 10 s, by what the call changes (LEONIDA_REMAP_STATS)"
+            );
+        }
+    }
+}
+
+/// What the GPU side is told of a skipped remap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Told {
+    /// `title_memory_unmapping(at, len)`.
+    Unmapping(usize, usize),
+    /// `title_memory_remapped(at, len)`.
+    Remapped(usize, usize),
+    /// `title_memory_view(at, len, section handle, byte offset)`.
+    View(usize, usize, usize, u64),
+}
+
+/// What [`XMemMapPhysicalPages`] tells the GPU side of `[base, base + len)` for a remap it skips (the
+/// range shows what it is to show already): what its unmapping and the mapping that follows would
+/// tell, in their order. The unmapping makes the ray tracing's tables and the texture copies of the
+/// range leave and the guards' book forget it; `remapped` opens it again; and `title_memory_remapped`
+/// forgets the census of the views that touch it, so each of them is told again, whole, as `note_view`
+/// does. `tell` gets each in turn.
+fn told_for_same(physical: &Physical, base: usize, len: usize, mut tell: impl FnMut(Told)) {
+    let end = base + len;
+    tell(Told::Unmapping(base, len));
+    tell(Told::Remapped(base, len));
+    let first = physical
+        .views
+        .range(..=base)
+        .next_back()
+        .filter(|(at, (size, _))| *at + size > base)
+        .map(|(at, _)| *at);
+    for at in first.into_iter().chain(physical.views.range(base + 1..end).map(|(at, _)| *at)) {
+        if let Some((size, slice)) = physical.views.get(&at) {
+            tell(Told::View(at, *size, slice.section.handle as usize, (slice.index * PAGE) as u64));
+        }
+    }
+}
+
+/// [`told_for_same`] to the GPU side.
+fn tell_gpu(told: Told) {
+    match told {
+        Told::Unmapping(at, len) => leonida_gpu::title_memory_unmapping(at, len),
+        Told::Remapped(at, len) => leonida_gpu::title_memory_remapped(at, len),
+        Told::View(at, len, section, offset) => leonida_gpu::title_memory_view(at, len, section, offset),
+    }
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1757,6 +2125,27 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // Ported from Darner (GPL-3.0), PR #411, merge commit 31dd9176fe.
+    // The address and the page count are the title's own, and adding them is
+    // not something it keeps inside the address space: a range at the top of
+    // it wraps, and the views starting inside the range would then be
+    // searched backwards ([`unmap`]), which `BTreeMap` panics on. A range
+    // that ends outside the address space is refused the way an unknown page
+    // is below, before anything is touched. The page count times the page is
+    // bounded with it: the product can wrap first.
+    let Some(len) = n.checked_mul(PAGE).filter(|&len| base.checked_add(len).is_some()) else {
+        tracing::warn!(
+            n,
+            address = format_args!("{base:#x}"),
+            "XMemMapPhysicalPages: range past the top of the address space, nothing changed"
+        );
+        return std::ptr::null_mut();
+    };
+    // In the private graphics heap ([`private_heap`]): its memory stays, the
+    // physical pages the title gives for it stay unused.
+    if in_private_heap(base, len) {
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1767,11 +2156,21 @@ pub extern "system" fn XMemMapPhysicalPages(
         arrange(base, pages);
     }
     let mut costed = Costed::begin(Some(n));
+    // Only with the counts or the skip asked for: otherwise nothing is looked up or counted here.
+    let looks = remap_looks();
+    let mut tally = (looks && remap_stats()).then(|| RemapTally::begin(n));
     let _called = leonida_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    let mut class = RemapClass::Unmap;
+    if looks && let Some(pages) = &pages {
+        class = classify_call(&physical, base, pages);
+        if let Some(tally) = &mut tally {
+            tally.class = class;
+        }
     }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
@@ -1780,7 +2179,16 @@ pub extern "system" fn XMemMapPhysicalPages(
     // said: reads in place of other memory go on beside it.
     let touched = views_of(&physical, (0..n).map(|k| base + k * PAGE));
     let _changing = leonida_gpu::title_memory_remapping_of(&touched);
-    unmap(&mut physical, base, n * PAGE);
+    if class == RemapClass::Identical && remap_skip_same() {
+        // Nothing to unmap or map: the same pages show at the same addresses, always read-write. What
+        // the unmapping and the mapping would have told is told ([`told_for_same`]).
+        told_for_same(&physical, base, len, tell_gpu);
+        if let Some(tally) = &mut tally {
+            tally.skipped = true;
+        }
+        return address;
+    }
+    unmap(&mut physical, base, len);
     let Some(pages) = pages else {
         return address;
     };
@@ -1822,7 +2230,38 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    // All in the private graphics heap ([`private_heap`]): nothing to map.
+    // SAFETY: the title passes `n` addresses.
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0
+        && (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE))
+    {
+        return 1;
+    }
     lift_thread();
+    if scatter_freed_gathered() {
+        // What is unmapped leaves the ray tracing's tables once, at the end.
+        return leonida_gpu::title_memory_scatter_freed_gathered(|| scatter_pages(addresses, n, pages));
+    }
+    scatter_pages(addresses, n, pages)
+}
+
+/// Whether [`XMemMapPhysicalPagesScatter`] runs within
+/// `leonida_gpu::title_memory_freed_gathered`, as [`map_aliases`] does: the
+/// views it unmaps leave the hardware ray tracing's tables in one walk at the
+/// end of the call rather than one walk per page
+/// (`LEONIDA_HWRT_FREED_GATHERED_SCATTER`, off unless set and not `0`; it
+/// also needs `LEONIDA_HWRT_FREED_GATHERED`, on unless `0`). Darner measured
+/// each walk at about 80 us a page after a few minutes of driving, calls of
+/// 400-7,000 pages taking 20-114 ms on the title's thread (RTX 5090). After
+/// TrustNo1/Darner #334 (GPL-3.0-or-later).
+fn scatter_freed_gathered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HWRT_FREED_GATHERED_SCATTER").is_some_and(|v| v != "0"))
+}
+
+/// [`XMemMapPhysicalPagesScatter`] once its addresses are known not to be all
+/// in the private graphics heap.
+fn scatter_pages(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -2041,6 +2480,12 @@ fn views_of(physical: &Physical, pages: impl Iterator<Item = usize>) -> Vec<(usi
 /// ([`alias_chunk`]) under one taking of the locks: the second step of [`map_aliases_later`].
 fn alias_pages(pages: &[(usize, Option<Slice>)]) -> bool {
     let _costed = Costed::begin(None);
+    // What is unmapped leaves the ray tracing's tables once, at the end.
+    leonida_gpu::title_memory_freed_gathered(|| alias_pages_gathered(pages))
+}
+
+/// [`alias_pages`], within `leonida_gpu::title_memory_freed_gathered`.
+fn alias_pages_gathered(pages: &[(usize, Option<Slice>)]) -> bool {
     let chunk = match alias_chunk() {
         0 => pages.len().max(1),
         n => n,
@@ -2089,6 +2534,12 @@ fn alias_pages(pages: &[(usize, Option<Slice>)]) -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
+    // What is unmapped leaves the ray tracing's tables once, at the end.
+    leonida_gpu::title_memory_freed_gathered(|| map_aliases_gathered(ranges))
+}
+
+/// [`map_aliases`], within `leonida_gpu::title_memory_freed_gathered`.
+fn map_aliases_gathered(ranges: &[(u64, u64, u64)]) -> bool {
     if side_by_side() <= 1 {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
@@ -2292,6 +2743,7 @@ impl Op {
             if gone == 0 {
                 return false;
             }
+            super::xmem_alias::unmapped(self.at, PAGE);
         }
         let Some(slice) = &self.slice else {
             return true;
@@ -2595,6 +3047,11 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool, loud: bool) -> bool {
         }
         return false;
     }
+    if slice.section.pool {
+        // Before the title has the address: a touch of it is this module's (`xmem_alias::serve`).
+        super::xmem_alias::mapped(base, len);
+        super::xmem_alias::said();
+    }
     if !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
@@ -2672,7 +3129,14 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let end = base + len;
+    // Ported from Darner (GPL-3.0), PR #411 (31dd9176fe): the range must end
+    // inside the address space, or the views starting inside the wrapped
+    // range would be searched backwards, which `BTreeMap` panics on.
+    // `XMemMapPhysicalPages` refuses such a call before it gets here; this
+    // keeps every other caller from killing the process.
+    let Some(end) = base.checked_add(len) else {
+        return;
+    };
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let first = physical
@@ -2705,6 +3169,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        if gone != 0 && slice.section.pool {
+            super::xmem_alias::unmapped(at, size);
+        }
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
@@ -3010,10 +3477,21 @@ fn virtual_free_in(
     kind: u32,
 ) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // Split or joined in the private graphics heap ([`private_heap`]): private
+    // memory, nothing to split.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        && in_private_heap(address as usize, size)
+    {
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     let freeing = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
     if freeing {
         leonida_gpu::title_memory_freed(address as usize, size);
+        if super::memclass::enabled() && kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 {
+            let bytes = if size == 0 { allocation_extent(address as usize) } else { size };
+            super::memclass::freed(address as usize, bytes);
+        }
         if let Some(memory) = counting().filter(|_| kind & (MEM_RELEASE | MEM_DECOMMIT) != 0) {
             // A size of 0 is the whole allocation, for a release and for a decommit.
             let bytes = if kind & MEM_RELEASE != 0 || size == 0 {
@@ -3069,15 +3547,62 @@ fn virtual_alloc_in(
     }
     // SAFETY: the title's own arguments.
     let at = unsafe { VirtualAlloc(base, size, kind, protect) };
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
-        if let Some(memory) = counting() {
-            memory.commit(at as usize, size);
-        }
+    if !at.is_null()
+        && kind & MEM_COMMIT != 0
+        && let Some(memory) = counting()
+    {
+        memory.commit(at as usize, size);
     }
     at
 }
 
+/// The title's memory as owners of the process's commit (`LEONIDA_COMMIT_BREAKDOWN=1`, `leonida_gpu::commit_breakdown`).
+fn register_commit_posts() {
+    use leonida_gpu::commit_breakdown::{Class, register};
+    if !leonida_gpu::commit_breakdown::enabled() {
+        return;
+    }
+    // Committed by the title's own allocations of virtual memory (a range counts once).
+    register("title_virtual_commit", Class::Commit, || title_memory().committed.load(Ordering::Relaxed) as u64);
+    // The host heap behind `XMemAlloc`.
+    register("title_host_heap", Class::Commit, || title_memory().heap.load(Ordering::Relaxed) as u64);
+    // Pages of physical-page sections committed (views of them are not counted again).
+    register("physical_page_sections", Class::Commit, || SECTION_COMMITTED.load(Ordering::Relaxed));
+    // The graphics heap kept as private memory, committed whole at its making.
+    register("private_graphics_heap", Class::Commit, || {
+        (PRIVATE_HEAP[1].load(Ordering::Relaxed).saturating_sub(PRIVATE_HEAP[0].load(Ordering::Relaxed))) as u64
+    });
+    // The alias pool's pages, 4 KiB each, committed when touched.
+    register("alias_pool_touched", Class::Commit, || super::xmem_alias::touched() * 0x1000);
+    // The write-combined heap committed on demand (`leonida_loader::wcdemand`).
+    register("wc_on_demand", Class::Commit, leonida_loader::wcdemand::committed_bytes);
+}
+
+/// `LEONIDA_STREAMED_FINALS=1`: the title's pager events, which `leonida_loader::streamed` hears (its hooks of the
+/// pager's placement and releases, for the 1.0.2.1 executable), go to the runtime's registry of title memory the title
+/// will not write again (`leonida_gpu::streamed`). Nothing is set with the switch off.
+fn set_streamed_sink() {
+    use leonida_gpu::streamed::{Release, Windows, placed, released};
+    if !leonida_loader::streamed::asked() {
+        return;
+    }
+    fn windows([cpu, size, gpu]: [usize; 3]) -> Windows {
+        Windows { cpu, size, gpu }
+    }
+    leonida_loader::streamed::set_sink(leonida_loader::streamed::Sink {
+        placed: |w, chunks| placed(windows(w), chunks),
+        released: |w, address, size, in_map| {
+            released(windows(w), address, size, if in_map { Release::InMap } else { Release::Chunk });
+        },
+    });
+}
+
 pub(crate) fn module() -> HleModule {
+    register_commit_posts();
+    // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
+    #[cfg(windows)]
+    leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
+    set_streamed_sink();
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
@@ -3103,6 +3628,22 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_allocations_cannot_both_claim_the_alias_pool() {
+        // One claim at a time, taken atomically; given back with the last holder (a section, or the allocation
+        // that failed).
+        let first = PoolClaim::take().expect("free");
+        assert!(PoolClaim::take().is_none());
+        let held = first.clone();
+        drop(first);
+        assert!(PoolClaim::take().is_none(), "a section still holds it");
+        drop(held);
+        let again = PoolClaim::take();
+        assert!(again.is_some());
+        drop(again);
+        assert!(!POOL_CLAIMED.load(Ordering::Acquire));
+    }
+
     use super::*;
 
     /// The 32-bit requests are placed in the window of 2-4 GiB, every other in the title's range;
@@ -3770,6 +4311,22 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
+    /// Ported from Darner (GPL-3.0), PR #411: a range past the top of the
+    /// address space is refused (null), not added: the sum wraps and the
+    /// views searched inside it would run backwards, which panics.
+    #[test]
+    fn a_mapping_past_the_top_of_the_address_space_is_refused() {
+        let pages = allocate(2);
+        let top = (usize::MAX & !(PAGE - 1)) as *mut c_void;
+        assert!(XMemMapPhysicalPages(top, 1, pages.as_ptr()).is_null());
+        // The byte count itself wraps: `n * PAGE`.
+        assert!(XMemMapPhysicalPages(PAGE as *mut c_void, usize::MAX / PAGE + 1, std::ptr::null()).is_null());
+        let mut physical = physical();
+        unmap(&mut physical, usize::MAX - 5, 100);
+        drop(physical);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
     #[test]
     fn arrange_forgets_the_slice_a_page_left_for_an_unowned_one() {
         // A page that moves to a slice no page has leaves its own slice
@@ -3841,6 +4398,82 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(pool, 2, std::ptr::null()), pool);
         assert!(!map_aliases_later(&[(at(heap, 2) as u64, pool as u64, PAGE as u64)])());
         assert_eq!(query(at(heap, 2)).host.State, MEM_RESERVE);
+    }
+
+    #[test]
+    fn remap_classes() {
+        let a = Some((1usize, 0usize));
+        let b = Some((1, 1));
+        let c = Some((2, 0));
+        assert_eq!(classify_remap(&[a, b], &[a, b]), RemapClass::Identical);
+        assert_eq!(classify_remap(&[a, b], &[a, c]), RemapClass::Partial);
+        assert_eq!(classify_remap(&[a, b], &[c, a]), RemapClass::Different);
+        assert_eq!(classify_remap(&[None, b], &[None, b]), RemapClass::Partial);
+        assert_eq!(classify_remap::<u8>(&[None, None], &[None, None]), RemapClass::Different);
+        assert_eq!(classify_remap::<(usize, usize)>(&[], &[]), RemapClass::Different);
+    }
+
+    /// The call's own classification (no allocation: it counts pairs as it goes) is the one of
+    /// [`classify_remap`] on the same pages, and a skipped remap tells what the unmapping and the
+    /// mapping it saves would tell: the range leaves and returns, and each view of it is told again,
+    /// whole, in that order.
+    #[test]
+    fn a_skipped_remap_tells_what_the_remap_would_and_the_call_classifies_without_a_list() {
+        let pages = allocate(4);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null());
+        let b = base as usize;
+        // Not mapped yet: nothing is the same.
+        assert_eq!(classify_call(&physical(), b, &pages), RemapClass::Different);
+        assert_eq!(XMemMapPhysicalPages(base, 4, pages.as_ptr()), base);
+        {
+            let physical = physical();
+            assert_eq!(classify_call(&physical, b, &pages), RemapClass::Identical);
+            // Two pages swapped: some are the same; all in the other order: none.
+            let mut swapped = pages.clone();
+            swapped.swap(0, 1);
+            assert_eq!(classify_call(&physical, b, &swapped), RemapClass::Partial);
+            let reversed: Vec<usize> = pages.iter().rev().copied().collect();
+            assert_eq!(classify_call(&physical, b, &reversed), RemapClass::Different);
+            assert_eq!(classify_call(&physical, b, &pages[..2]), RemapClass::Identical);
+            let mut told = Vec::new();
+            told_for_same(&physical, b, 4 * PAGE, |t| told.push(t));
+            // The views noted: the one that holds the range (or those the GPU made one per page).
+            assert_eq!(told[0], Told::Unmapping(b, 4 * PAGE));
+            assert_eq!(told[1], Told::Remapped(b, 4 * PAGE));
+            let views: Vec<_> = told[2..].iter().collect();
+            assert!(!views.is_empty());
+            let mut covered = 0;
+            for t in views {
+                let Told::View(at, len, _, _) = *t else { panic!("a view comes after the range is told: {t:?}") };
+                assert!(at >= b && at + len <= b + 4 * PAGE);
+                covered += len;
+            }
+            assert_eq!(covered, 4 * PAGE);
+            // A range in the middle of a view tells the whole view, as the unmapping would forget it whole.
+            let mut inner = Vec::new();
+            told_for_same(&physical, b + PAGE, PAGE, |t| inner.push(t));
+            assert_eq!(inner[0], Told::Unmapping(b + PAGE, PAGE));
+            assert!(inner[2..].iter().all(|t| matches!(t, Told::View(..))) && inner.len() > 2);
+        }
+        assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// Off by default: with neither switch the call looks up and counts nothing (one boolean, read once).
+    #[test]
+    fn the_remap_counts_and_the_skip_cost_nothing_unless_asked() {
+        if std::env::var_os("LEONIDA_REMAP_STATS").is_none() && std::env::var_os("LEONIDA_REMAP_SKIP_SAME").is_none() {
+            assert!(!remap_looks());
+            let before: u64 = REMAPS.iter().map(|row| row[0].load(Ordering::Relaxed)).sum();
+            let pages = allocate(1);
+            let base = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+            assert_eq!(XMemMapPhysicalPages(base, 1, pages.as_ptr()), base);
+            assert_eq!(XMemMapPhysicalPages(base, 1, pages.as_ptr()), base);
+            assert_eq!(REMAPS.iter().map(|row| row[0].load(Ordering::Relaxed)).sum::<u64>(), before);
+            assert_eq!(XMemMapPhysicalPages(base, 1, std::ptr::null()), base);
+            assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        }
     }
 
     #[test]

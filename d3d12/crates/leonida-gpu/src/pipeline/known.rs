@@ -60,17 +60,20 @@ fn book() -> Option<&'static Mutex<Book>> {
         std::fs::create_dir_all(&dir).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
+        // Where each file's last whole entry ends; `None` when the file could not be read (held by another
+        // program, a read error): it is then not cut, where an end of 0 cut the whole book away.
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| {
+            walk_shaders_read(&dir, |_, hash, _, _| {
                 let _ = shaders.insert(hash);
             }),
-            walk_pipelines(&dir, |_, bytes| {
+            walk_pipelines_read(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
+            if let Some(end) = end
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
                 && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
             {
                 let _ = f.set_len(end);
@@ -94,6 +97,20 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
+    let book = &mut *book;
+    encode(id, shaders, graphics, &mut book.shaders, &mut book.new);
+    book.added += 1;
+}
+
+/// Appends the pipeline `id` to `new` (shaders' file, then pipelines' file), and the shaders of it
+/// `known` does not hold yet to the first.
+fn encode(
+    id: [u8; 16],
+    shaders: &[Arc<Shader>],
+    graphics: Option<&GraphicsState>,
+    known: &mut HashSet<[u8; 32]>,
+    new: &mut [Vec<u8>; 2],
+) {
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
@@ -101,21 +118,19 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
-        if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+        if known.insert(hash) {
+            new[0].push(stage);
+            new[0].extend(hash);
+            new[0].extend((s.container.len() as u32).to_le_bytes());
+            new[0].extend(&s.container);
         }
     }
     entry.push(u8::from(graphics.is_some()));
     if let Some(g) = graphics {
         g.put(&mut entry);
     }
-    book.new[1].extend((entry.len() as u32).to_le_bytes());
-    book.new[1].extend(entry);
-    book.added += 1;
+    new[1].extend((entry.len() as u32).to_le_bytes());
+    new[1].extend(entry);
 }
 
 /// The thread that writes what was noted, every two seconds or when asked
@@ -246,29 +261,76 @@ fn flush() {
 
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
-fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
-    let len = file.metadata().map_or(0, |m| m.len());
+fn walk_shaders(dir: &Path, f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
+    walk_shaders_read(dir, f).unwrap_or(0)
+}
+
+/// [`walk_shaders`]; `None` when the file could not be opened or read to its
+/// end (an error other than a cut last entry).
+fn walk_shaders_read(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> Option<u64> {
+    let file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+    let len = file.metadata().ok()?.len();
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
     let mut head = [0u8; 37];
-    while file.read_exact(&mut head).is_ok() {
+    loop {
+        match file.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => return None,
+        }
         let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]);
-        if at + 37 + u64::from(size) > len || file.seek_relative(i64::from(size)).is_err() {
+        if at + 37 + u64::from(size) > len {
             break;
         }
+        file.seek_relative(i64::from(size)).ok()?;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..33]);
         f(head[0], hash, at + 37, size);
         at += 37 + u64::from(size);
     }
-    at
+    Some(at)
+}
+
+/// The stage named by its number in the files.
+pub(super) fn stage_name(n: u8) -> Option<&'static str> {
+    STAGES.get(usize::from(n)).copied()
+}
+
+/// Calls `f` with the stage, the place, the length and the bytes of each container of `known-shaders.bin`
+/// in `dir`, in file order; nothing if the file is not there. The whole file is read once, a container
+/// at a time. For the fingerprint index of method 0x1c8 ([`super::deserialized_graphics`]).
+pub(super) fn each_container(dir: &Path, mut f: impl FnMut(u8, u64, u32, &[u8])) {
+    let mut places = Vec::new();
+    walk_shaders(dir, |stage, _, place, size| places.push((stage, place, size)));
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut bytes = Vec::new();
+    for (stage, place, size) in places {
+        bytes.resize(size as usize, 0);
+        if file.seek(SeekFrom::Start(place)).is_ok() && file.read_exact(&mut bytes).is_ok() {
+            f(stage, place, size, &bytes);
+        }
+    }
+}
+
+/// The container of `size` bytes at `place` in `known-shaders.bin` of `dir`.
+pub(super) fn read_container(dir: &Path, place: u64, size: u32) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+    file.seek(SeekFrom::Start(place)).ok()?;
+    let mut bytes = vec![0u8; size as usize];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> u64 {
+    walk_pipelines_read(dir, f).unwrap_or(0)
+}
+
+/// [`walk_pipelines`]; `None` when the file could not be read.
+fn walk_pipelines_read(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> Option<u64> {
+    let bytes = std::fs::read(dir.join(PIPELINES)).ok()?;
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -276,7 +338,7 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
         f(n, entry);
         (at, n) = (at + 4 + size, n + 1);
     }
-    at as u64
+    Some(at as u64)
 }
 
 /// How many pipelines are known in `dir`.
@@ -295,6 +357,35 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// `LEONIDA_WARM_BAD_FP=1` (off by default): `warm-bad.txt` lines carry the fingerprint
+/// ([`fingerprint`]) a pipeline ended a process on, and [`bad_keys`] keeps it out only under that
+/// one; the game's guard reads it the same way. Off: every line is out for good, as before.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; author of that file in
+/// Darner's history: trustno1-coder; Darner at https://git.gtahub.st/TrustNo1/Darner), GPL-3.0.
+pub fn bad_fp_on() -> bool {
+    std::env::var_os("LEONIDA_WARM_BAD_FP").is_some_and(|v| v == "1")
+}
+
+/// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
+/// <why>`, `<fingerprint> <key>`, or `<key> <why>` without one (out whatever the fingerprint).
+/// A pipeline that ended a process stays out until the translator or the driver changes.
+pub fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
+    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let first = words.next()?;
+            let second = words.next();
+            let (key, recorded) = match second {
+                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
+                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
+            };
+            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
+        })
+        .collect()
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -304,6 +395,76 @@ pub fn fingerprint() -> String {
         h.update(&host.driver().to_le_bytes());
     }
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Leonida: what a driver's cached pipelines depend on besides what is in each of them (its name, [`names`]):
+/// the driver, and the list of static samplers in `dir` (`static-samplers.txt`), made in its order at the start
+/// so that the driver finds a pipeline with static samplers again (NVIDIA keeps their places). Not the
+/// translator: a pipeline whose translated code, root signature and state a change of the translator or of its
+/// settings left as they were keeps its name, and the driver keeps it by what is in it.
+pub fn made_for(dir: &Path) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"by content
+");
+    if let Some(host) = crate::host::host() {
+        h.update(&host.driver().to_le_bytes());
+    }
+    h.update(&std::fs::read(dir.join("static-samplers.txt")).unwrap_or_default());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Leonida: the library name of each pipeline of `which` (numbers in the file), in that order, as this process
+/// would make it ([`HostPipeline::name_of`]): the hash of its translated code, root signature and graphics state.
+/// `None` where it has no host pipeline here (a translation that fails, a stage the host lacks). Named on
+/// `threads` threads; nothing is compiled. After Darner's `known::names` (TrustNo1/Darner, GPL-3.0).
+pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>> {
+    if which.is_empty() {
+        return Vec::new();
+    }
+    let mut places = HashMap::new();
+    walk_shaders(dir, |_, hash, at, len| {
+        let _ = places.insert(hash, (at, len));
+    });
+    let wanted: HashMap<usize, usize> = which.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+    let mut entries = vec![Vec::new(); which.len()];
+    walk_pipelines(dir, |n, bytes| {
+        if let Some(&i) = wanted.get(&n) {
+            entries[i] = bytes.to_vec();
+        }
+    });
+    let threads = threads.clamp(1, which.len());
+    let (places, entries) = (&places, &entries);
+    let mut named = vec![None; which.len()];
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+                    let mut read = |hash: &[u8; 32]| {
+                        let &(at, len) = places.get(hash)?;
+                        let mut bytes = vec![0; len as usize];
+                        file.seek(SeekFrom::Start(at)).ok()?;
+                        file.read_exact(&mut bytes).ok()?;
+                        Some(bytes)
+                    };
+                    (t..entries.len())
+                        .step_by(threads)
+                        .map(|i| {
+                            let name = parse(&entries[i], &mut read)
+                                .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
+                            (i, name)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (i, name) in worker.join().unwrap_or_default() {
+                named[i] = name;
+            }
+        }
+    });
+    named
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -435,6 +596,73 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+    }
+}
+
+/// The shaders and graphics states of the pipelines known in `dir` whose keys
+/// `wanted` holds (as the early list writes them), in the file's order.
+///
+/// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner, commit 75441c1,
+/// crates/darner-gpu/src/pipeline/known.rs), GPL-3.0-or-later.
+#[allow(clippy::type_complexity)]
+pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let mut entries = Vec::new();
+    // (A failed read leaves the entries read before it.)
+    walk_pipelines(dir, |_, bytes| {
+        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if wanted.contains(&key) {
+            entries.push(bytes.to_vec());
+        }
+    });
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
+}
+
+/// [`recipes`] for all of `wanted` in batches of `size`, the book read once: each batch is handed to `each`, which
+/// says whether to go on. (The shaders' places and the wanted entries' bytes are read once; a batch's shaders are
+/// read as it is parsed.)
+#[allow(clippy::type_complexity)]
+pub(super) fn recipe_batches(
+    dir: &Path,
+    wanted: &HashSet<String>,
+    size: usize,
+    mut each: impl FnMut(Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)>) -> bool,
+) {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut entries = Vec::new();
+    walk_pipelines(dir, |_, bytes| {
+        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if wanted.contains(&key) {
+            entries.push(bytes.to_vec());
+        }
+    });
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    for chunk in entries.chunks(size.max(1)) {
+        let batch = chunk.iter().filter_map(|entry| parse(entry, &mut read)).collect();
+        if !each(batch) {
+            return;
+        }
     }
 }
 
@@ -610,6 +838,31 @@ impl GraphicsState {
 mod tests {
     use super::*;
 
+    /// The book is cut only at the end of what was read: a file that cannot
+    /// be read gives no end (it cut the whole book to 0), a cut last entry
+    /// gives the end of the last whole one.
+    #[test]
+    fn the_walks_tell_a_file_not_read_from_an_end() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(walk_shaders_read(dir.path(), |_, _, _, _| {}), None);
+        assert_eq!(walk_pipelines_read(dir.path(), |_, _| {}), None);
+        let mut shaders = vec![1u8];
+        shaders.extend([9u8; 32]);
+        shaders.extend(3u32.to_le_bytes());
+        shaders.extend([5u8; 3]);
+        shaders.extend([2u8; 20]);
+        std::fs::write(dir.path().join(SHADERS), &shaders).unwrap();
+        let mut pipelines = 2u32.to_le_bytes().to_vec();
+        pipelines.extend([7u8; 2]);
+        pipelines.extend(9u32.to_le_bytes());
+        std::fs::write(dir.path().join(PIPELINES), &pipelines).unwrap();
+        let mut seen = 0;
+        assert_eq!(walk_shaders_read(dir.path(), |_, _, _, _| seen += 1), Some(40));
+        assert_eq!(seen, 1);
+        assert_eq!(walk_pipelines_read(dir.path(), |_, _| {}), Some(6));
+        assert_eq!(walk_shaders(dir.path(), |_, _, _, _| {}), 40);
+    }
+
     #[test]
     fn a_state_comes_back_as_it_was() {
         let mut g = GraphicsState { sample_mask: 7, depth_bounds: true, ..Default::default() };
@@ -666,6 +919,97 @@ mod tests {
         let mut seen = Vec::new();
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_book_describes_the_pipelines_wanted() {
+        let dir = std::env::temp_dir().join(format!("leonida-known-recipes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (code_a, code_b) = ([1u8, 2, 3, 4], [5u8, 6, 7]);
+        let (hash_a, hash_b) = (*blake3::hash(&code_a).as_bytes(), *blake3::hash(&code_b).as_bytes());
+        let mut shaders = Vec::new();
+        for (hash, code) in [(hash_a, &code_a[..]), (hash_b, &code_b[..])] {
+            shaders.push(0u8);
+            shaders.extend(hash);
+            shaders.extend((code.len() as u32).to_le_bytes());
+            shaders.extend(code);
+        }
+        std::fs::write(dir.join(SHADERS), &shaders).unwrap();
+        // Three pipelines: [vertex a], [vertex a, pixel b] and one naming a shader the file lacks.
+        let entry = |id: u8, parts: &[(u8, [u8; 32])]| {
+            let mut e = vec![id; 16];
+            e.push(parts.len() as u8);
+            for (stage, hash) in parts {
+                e.push(*stage);
+                e.extend(hash);
+            }
+            e.push(0);
+            e
+        };
+        let entries = [
+            entry(1, &[(0, hash_a)]),
+            entry(2, &[(0, hash_a), (1, hash_b)]),
+            entry(3, &[(0, [9; 32])]),
+        ];
+        let mut book = Vec::new();
+        for e in &entries {
+            book.extend((e.len() as u32).to_le_bytes());
+            book.extend(e);
+        }
+        std::fs::write(dir.join(PIPELINES), &book).unwrap();
+        let key = |n: u8| format!("{n:02x}").repeat(16);
+        let wanted: HashSet<String> = [key(2), key(3), key(4)].into_iter().collect();
+        let made = recipes(&dir, &wanted);
+        // The second is described; the third has a shader that is not in the file; the fourth is not known.
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].0.len(), 2);
+        assert_eq!((made[0].0[0].stage, made[0].0[1].stage), ("vertex", "pixel"));
+        assert!(made[0].1.is_none());
+        assert!(recipes(&dir, &HashSet::new()).is_empty());
+        assert!(recipes(&dir.join("nowhere"), &wanted).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the title creates is noted, read back and described again to the same key: the one
+    /// the early list holds, so that the prefetch's pipeline is the title's.
+    #[test]
+    fn a_noted_pipeline_comes_back_with_the_key_the_title_made() {
+        let dir = std::env::temp_dir().join(format!("leonida-known-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shaders = vec![super::super::shader("vertex", &[1, 2, 3, 4, 5]), super::super::shader("pixel", &[6, 7, 8])];
+        let mut g = GraphicsState { sample_mask: 3, ..Default::default() };
+        g.rasterizer.DepthBias = 4;
+        g.blend.RenderTarget[1].RenderTargetWriteMask = 7;
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.names = vec![CString::new("POSITION").unwrap()];
+        g.inputs = vec![D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(g.names[0].as_ptr().cast()),
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            ..Default::default()
+        }];
+        let made = super::super::make::Pending::new(shaders.clone(), Some(Box::new(g.clone())));
+        let compute_shaders = vec![super::super::shader("compute", &[9, 9])];
+        let compute = super::super::make::Pending::new(compute_shaders.clone(), None);
+        let (mut known, mut new) = (HashSet::new(), [Vec::new(), Vec::new()]);
+        for (p, shaders, graphics) in [(&made, &shaders, Some(&g)), (&compute, &compute_shaders, None)] {
+            let mut id = [0u8; 16];
+            for (at, b) in id.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&p.key()[2 * at..2 * at + 2], 16).unwrap();
+            }
+            encode(id, shaders, graphics, &mut known, &mut new);
+        }
+        std::fs::write(dir.join(SHADERS), &new[0]).unwrap();
+        std::fs::write(dir.join(PIPELINES), &new[1]).unwrap();
+        let wanted: HashSet<String> = [made.key().to_owned(), compute.key().to_owned()].into_iter().collect();
+        let back = recipes(&dir, &wanted);
+        assert_eq!(back.len(), 2);
+        let keys: Vec<String> =
+            back.into_iter().map(|(s, g)| super::super::make::Pending::new(s, g).key().to_owned()).collect();
+        assert_eq!(keys, [made.key().to_owned(), compute.key().to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

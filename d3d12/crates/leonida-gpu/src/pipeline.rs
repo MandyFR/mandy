@@ -74,6 +74,10 @@ pub(crate) struct Shader {
     /// This shader's masked twins, one for each form asked for.
     #[cfg(windows)]
     masked_twins: Mutex<Vec<Arc<Shader>>>,
+    /// Whether it is a stage of the structure builder ([`of_builder`]),
+    /// found once: the container is not parsed again at each pipeline.
+    #[cfg(windows)]
+    of_builder: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -130,14 +134,40 @@ pub(crate) fn program_name(container: &[u8]) -> Option<String> {
     None
 }
 
+/// Whether every shader translates, making the translation now if it is not made (it is kept for the
+/// first draw). Methods 0x218 and 0x1c8 answer `E_NOTIMPL` for a pipeline where this is false, so the
+/// title keeps its own fallback. Where there is no translator (not Windows) it is true.
+fn translate_all(shaders: &[Arc<Shader>]) -> bool {
+    #[cfg(windows)]
+    {
+        shaders.iter().all(|s| s.translated().is_some())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shaders;
+        true
+    }
+}
+
+/// `translates` on `shaders`, false if it panics: the methods run on the title's thread in an
+/// `extern "system"` function, where a panic of the translator would end the process.
+fn translates_guarded(translates: &dyn Fn(&[Arc<Shader>]) -> bool, shaders: &[Arc<Shader>]) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translates(shaders))).unwrap_or_else(|_| {
+        tracing::error!("the translator panicked on a deserialized pipeline's shader; answered as not translated");
+        false
+    })
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
+    let mut made = false;
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
+    let shader = shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            made = true;
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -152,9 +182,20 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 mask: None,
                 #[cfg(windows)]
                 masked_twins: Mutex::new(Vec::new()),
+                #[cfg(windows)]
+                of_builder: OnceLock::new(),
             })
         })
-        .clone()
+        .clone();
+    drop(shaders);
+    // Method 0x1c8 finds a stage's container by its fingerprint (only with the switch at 3).
+    #[cfg(windows)]
+    if made && stage != "compute" && deserialized::graphics_enabled() {
+        deserialized_graphics::note_container(&shader);
+    }
+    #[cfg(not(windows))]
+    let _ = made;
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -213,6 +254,7 @@ impl Shader {
             translated: OnceLock::new(),
             mask: None,
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         let ps_dxil = ps.and_then(Shader::translated).map(|t| t.host.dxil.as_slice());
         let dxil = match leonida_shader::emit::mesh_vs(&layout, ps_dxil) {
@@ -257,6 +299,7 @@ impl Shader {
             })),
             mask: None,
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         Some((cs, vs, layout))
     }
@@ -337,6 +380,7 @@ impl Shader {
             translated: OnceLock::new(),
             mask: Some(mask),
             masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
         });
         twins.push(twin.clone());
         twin
@@ -457,12 +501,14 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| leonida_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(leonida_shader::spill::is_spilled))
+    *shader.of_builder.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| leonida_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(leonida_shader::spill::is_spilled))
+    })
 }
 
 /// `LEONIDA_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -825,8 +871,10 @@ struct Pipeline {
     #[cfg(windows)]
     builder: bool,
     /// Whether the skip list leaves this pipeline out ([`is_skipped`]), kept
-    /// from the first time it is asked ([`kept_answer`]).
-    #[cfg(all(windows, feature = "diagnostics"))]
+    /// from the first time it is asked ([`kept_answer`]). Read in release builds too: the launcher's
+    /// switches that leave a program out (motion blur, the water, hair shadow masks) are hashes in
+    /// `LEONIDA_SKIP_PIPELINES`.
+    #[cfg(windows)]
     skip: std::sync::atomic::AtomicU8,
     /// Which of the sets tried in turns name one of its shaders ([`skip_tried`]): a bit each,
     /// and bit 7 once asked.
@@ -941,6 +989,37 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Leonida: pipelines the driver really compiled (a making of 20 ms or more) in about the last two seconds: what
+/// the panel and the fps pill show as compiling. [`making`] counts the queue, which also holds pipelines that load
+/// from the driver's cache or the library at once, so a count of it showed hundreds "compiling" on a warm cache.
+#[cfg(windows)]
+pub(crate) fn compiling() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    static COUNT_AT: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let count = library::COMPILED.load(Relaxed);
+    if now.saturating_sub(AT_MS.load(Relaxed)) >= 2000 {
+        LAST.store(count.saturating_sub(COUNT_AT.swap(count, Relaxed)), Relaxed);
+        AT_MS.store(now, Relaxed);
+    }
+    // Those since the last window too, so that a compile shows at once.
+    LAST.load(Relaxed).max(count.saturating_sub(COUNT_AT.load(Relaxed)))
+}
+
+/// Made and to make of the book's pipelines while the title is held at its menu (the precompilation switch).
+#[cfg(windows)]
+pub(crate) fn precompile_progress() -> Option<(u64, u64)> {
+    make::precompile_progress()
+}
+
+/// Graphics pipelines kept after they were made (`LEONIDA_COMMIT_BREAKDOWN`).
+#[cfg(windows)]
+pub(crate) fn kept_graphics_count() -> u64 {
+    make::kept_graphics()
+}
+
 /// Host pipelines created or loaded from the library since the start.
 #[cfg(windows)]
 pub(crate) fn made() -> u64 {
@@ -954,7 +1033,7 @@ pub(crate) fn made() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -974,10 +1053,10 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     // Leonida: a set, not a list. The launcher skips some 1,034 ray-tracing shaders, and every draw and dispatch
-    // asks here (diagnostics builds, which are the ones played): a scan of the list for each of the pipeline's
+    // asks here (in every build, read once from `LEONIDA_SKIP_PIPELINES`): a scan of the list for each of the pipeline's
     // shaders was ~3,000 string compares a draw, 23% of the list threads' running time in a Series X frame of
     // ~6,000 draws (profile prof2, memmove/memcmp under prepare_for, dispatch and execute_indirect).
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
@@ -985,10 +1064,16 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         let value = std::env::var("LEONIDA_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value).into_iter().collect()
     });
+    first_listed(hashes, &p.shaders)
+}
+
+/// The hash of the first of `shaders` that `hashes` lists.
+#[cfg(windows)]
+fn first_listed<'a>(hashes: &std::collections::HashSet<String>, shaders: &'a [Arc<Shader>]) -> Option<&'a str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
@@ -997,7 +1082,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 /// A yes or no asked once and kept in `cell` (0: not asked yet, 1: no, 2:
 /// yes): `ask` runs the first time only. (Two threads that ask at once both
 /// run it and store the same answer.)
-#[cfg(any(all(windows, feature = "diagnostics"), test))]
+#[cfg(any(windows, test))]
 fn kept_answer(cell: &std::sync::atomic::AtomicU8, ask: impl FnOnce() -> bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     match cell.load(Relaxed) {
@@ -1057,23 +1142,30 @@ fn skip_tried(p: &Pipeline) -> bool {
 /// record lists; each ask looked every shader of the pipeline up in the
 /// list (a string hashed for each). The list is read once and a pipeline's
 /// shaders never change, so the pipeline keeps its answer: one byte read.
-/// `LEONIDA_SKIP_KEPT=0`: looked up each time, as before.
+/// `LEONIDA_SKIP_KEPT=0` (diagnostics builds): looked up each time, as before.
+///
+/// In a release build the list is the only thing that leaves a pipeline out here (the timing
+/// experiments `LEONIDA_SKIP_TRY_*` and `LEONIDA_SKIP_KEPT` are diagnostics switches): a draw costs
+/// a null test and one byte read, and the list is read from the environment once.
 ///
 /// From aki-gta6/aki-runtime f8cdc2d (Aki-Developer), GPL-3.0 (there the
 /// list can change while the title runs, and the answer is kept by the
 /// list's count of changes).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     let p = pipeline(this);
-    if skip_tried(p) {
-        return true;
-    }
-    static KEPT: OnceLock<bool> = OnceLock::new();
-    if !*KEPT.get_or_init(|| std::env::var_os("LEONIDA_SKIP_KEPT").is_none_or(|v| v != "0")) {
-        return skipped_shader(p).is_some();
+    #[cfg(feature = "diagnostics")]
+    {
+        if skip_tried(p) {
+            return true;
+        }
+        static KEPT: OnceLock<bool> = OnceLock::new();
+        if !*KEPT.get_or_init(|| std::env::var_os("LEONIDA_SKIP_KEPT").is_none_or(|v| v != "0")) {
+            return skipped_shader(p).is_some();
+        }
     }
     kept_answer(&p.skip, || skipped_shader(p).is_some())
 }
@@ -1133,15 +1225,17 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::adopt(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
+    // Kept only where the builder can run: with it off nothing reads the
+    // list, and each entry held its host pipeline past the title's release.
     #[cfg(windows)]
-    if builder {
+    if builder && builder_allowed() {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
@@ -1158,7 +1252,7 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         skip: std::sync::atomic::AtomicU8::new(0),
         #[cfg(all(windows, feature = "diagnostics"))]
         skip_try: std::sync::atomic::AtomicU8::new(0),
@@ -1259,6 +1353,32 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// The bytes of a subobject of type `kind` that are read: its type and its
+/// data, without the padding to 8 bytes at its end (a title may leave that
+/// out of the last one). Stages: the bytecode at +8; graphics states: the
+/// description at +4 (+8 for the input layout) that `GraphicsState::read`
+/// takes; others: the type alone.
+fn subobject_read(kind: u32) -> usize {
+    match kind {
+        1..=6 | 23 | 24 => 24,
+        8 => 4 + 328,
+        10 => 4 + 44,
+        11 => 4 + 52,
+        21 => 4 + 56,
+        12 => 8 + 16,
+        15 => 4 + 36,
+        17 => 4 + 8,
+        _ => 8,
+    }
+}
+
+/// Whether the read bytes of a subobject of type `kind` at `at` lie inside a
+/// stream of `stream` bytes: a cut last one is not read past the title's
+/// stream, a whole one without its end padding still is.
+fn subobject_fits(kind: u32, at: usize, stream: usize) -> bool {
+    at.checked_add(subobject_read(kind)).is_some_and(|end| end <= stream)
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -1292,6 +1412,16 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if !subobject_fits(kind, at, desc.size) {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                stream = desc.size,
+                "pipeline subobject past the end of the stream; the rest is ignored"
+            );
+            break;
+        }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8; the title's
             // own stream need not be aligned for a `Bytecode`.
@@ -1299,7 +1429,7 @@ pub(crate) extern "system" fn create_stream(
             shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
+        // SAFETY: a whole subobject of this kind lies at `at` (`subobject_fits`).
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
@@ -1331,6 +1461,23 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+mod deserialized;
+pub(crate) use deserialized::deserialize_compute;
+#[cfg(windows)]
+mod deserialized_graphics;
+#[cfg(windows)]
+pub(crate) use deserialized_graphics::deserialize_graphics;
+/// Device method 0x1c8 where there is no host to build for: it fails as it always did.
+#[cfg(not(windows))]
+pub(crate) extern "system" fn deserialize_graphics(
+    this: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    crate::device::unknown_pipeline::<0x1c8>(this, desc, iid, out)
+}
+mod graphics_registers;
 #[cfg(windows)]
 mod guard;
 #[cfg(windows)]
@@ -1503,7 +1650,7 @@ mod kept_tests {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
@@ -1522,6 +1669,61 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    /// The skip list is read in every build, with or without `diagnostics` (this test runs in both; the
+    /// proof that it compiles without is the release build): a pipeline whose shader the list names is
+    /// left out, the others are not, and the answer is kept in one byte.
+    #[cfg(windows)]
+    #[test]
+    fn skip_list_is_read_in_every_build() {
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering::Relaxed;
+        let make = |code: &[u8]| {
+            let none = || Bytecode {
+                code: std::ptr::null(),
+                size: 0,
+            };
+            let desc = GraphicsHead {
+                root: std::ptr::null(),
+                stages: [
+                    Bytecode {
+                        code: code.as_ptr(),
+                        size: code.len(),
+                    },
+                    none(),
+                    none(),
+                    none(),
+                    none(),
+                ],
+            };
+            let mut p = std::ptr::null();
+            assert_eq!(create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            p
+        };
+        let (listed, other) = (make(&[0xa1, 0xa2, 0xa3, 0xa4]), make(&[0xb1, 0xb2, 0xb3]));
+        let hash = pipeline(listed).shaders[0].hash.clone();
+        assert_ne!(hash, pipeline(other).shaders[0].hash);
+
+        // The set built from a list of hashes names the first pipeline's shader and not the second's.
+        let hashes: HashSet<String> = parse_skip_hashes(&format!(" {}, nothex ", hash.to_ascii_uppercase())).into_iter().collect();
+        assert_eq!(first_listed(&hashes, &pipeline(listed).shaders), Some(hash.as_str()));
+        assert_eq!(first_listed(&hashes, &pipeline(other).shaders), None);
+        assert_eq!(first_listed(&HashSet::new(), &pipeline(listed).shaders), None);
+
+        // `is_skipped` is built in every build and answers no for no pipeline and for one the list does not
+        // name. (Diagnostics builds also read `LEONIDA_SKIP_KEPT` and `LEONIDA_SKIP_TRY_*` there, and keep no byte
+        // when `LEONIDA_SKIP_KEPT=0`; this test runs with them too, so what it asks of the byte below goes
+        // through `kept_answer`, which both builds use, and not through `is_skipped`.) That a build without
+        // diagnostics compiles it is what `cargo build --release -p leonida` shows.
+        assert!(!is_skipped(std::ptr::null()));
+        assert!(!is_skipped(other));
+        // A kept yes is a yes without asking the list; a kept no stays no.
+        let ask_list = || -> bool { panic!("a kept answer is not asked again") };
+        pipeline(listed).skip.store(2, Relaxed);
+        assert!(kept_answer(&pipeline(listed).skip, ask_list));
+        pipeline(other).skip.store(1, Relaxed);
+        assert!(!kept_answer(&pipeline(other).skip, ask_list));
     }
 
     #[test]
@@ -1686,5 +1888,63 @@ mod tests {
             shaders(odd_p),
             [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]
         );
+    }
+
+    /// A last subobject cut by the stream's size is not read past the
+    /// stream: the pixel shader whose bytecode lies past `size` is left out
+    /// (it was read from beyond the title's stream).
+    #[test]
+    fn a_subobject_cut_by_the_stream_size_is_not_read() {
+        let ps = [4u8; 5];
+        let mut stream = [0u8; 24];
+        stream[..4].copy_from_slice(&2u32.to_le_bytes());
+        stream[8..16].copy_from_slice(&(ps.as_ptr() as u64).to_le_bytes());
+        stream[16..24].copy_from_slice(&(ps.len() as u64).to_le_bytes());
+        let ask = |size: usize| {
+            let desc = StreamDesc { size, stream: stream.as_ptr() };
+            let mut p = std::ptr::null();
+            assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            shaders(p)
+        };
+        assert_eq!(ask(24), [("pixel", ps.to_vec())]);
+        assert!(ask(16).is_empty());
+        assert!(subobject_fits(2, 0, 24));
+        assert!(!subobject_fits(2, 8, 24));
+        assert!(!subobject_fits(2, usize::MAX - 4, usize::MAX));
+    }
+
+    /// A last subobject whole but without its padding to 8 bytes at the end
+    /// is still read: a sample description of 4 + 8 bytes (16 with padding).
+    #[cfg(windows)]
+    #[test]
+    fn a_last_subobject_without_its_end_padding_is_read() {
+        let mut stream = [0u8; 12];
+        stream[..4].copy_from_slice(&17u32.to_le_bytes());
+        stream[4..8].copy_from_slice(&4u32.to_le_bytes());
+        let desc = StreamDesc { size: 12, stream: stream.as_ptr() };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(pipeline(p).host.graphics.as_deref().unwrap().samples.Count, 4);
+    }
+
+    /// What `subobject_read` counts is what `GraphicsState::read` reads.
+    #[cfg(windows)]
+    #[test]
+    fn the_read_bytes_are_the_descriptions() {
+        use std::mem::size_of;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        assert_eq!(subobject_read(8), 4 + size_of::<D3D12_BLEND_DESC>());
+        assert_eq!(subobject_read(10), 4 + size_of::<D3D12_RASTERIZER_DESC>());
+        assert_eq!(subobject_read(11), 4 + size_of::<D3D12_DEPTH_STENCIL_DESC>());
+        assert_eq!(subobject_read(21), 4 + size_of::<D3D12_DEPTH_STENCIL_DESC1>());
+        assert_eq!(subobject_read(12), 8 + size_of::<D3D12_INPUT_LAYOUT_DESC>());
+        assert_eq!(subobject_read(15), 4 + size_of::<D3D12_RT_FORMAT_ARRAY>());
+        assert_eq!(subobject_read(17), 4 + size_of::<DXGI_SAMPLE_DESC>());
+        for kind in 0..=24 {
+            if let Some((size, _)) = subobject(kind) {
+                assert!(subobject_read(kind) <= size, "{kind}");
+            }
+        }
     }
 }

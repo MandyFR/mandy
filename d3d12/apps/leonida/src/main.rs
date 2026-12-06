@@ -123,6 +123,27 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
+    /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
+    /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe and leonida_sm.exe.
+        #[arg(long, conflicts_with = "remove")]
+        mb: Option<u32>,
+        /// Delete Mandy's profile: the driver's own settings apply again.
+        #[arg(long)]
+        remove: bool,
+        /// Only say whether the heap is 1 GiB or more (exit code 0), not (1), or no NVIDIA driver (2).
+        #[arg(long, conflicts_with_all = ["mb", "remove"])]
+        check: bool,
+        /// Only say whether NVIDIA's shader cache size is Unlimited (exit code 0), not (1), or no NVIDIA driver (2).
+        #[arg(long, conflicts_with_all = ["mb", "remove", "check"])]
+        cache: bool,
+        /// More exe names to set or show, besides leonida.exe and leonida_sm.exe.
+        #[arg(long = "exe")]
+        exes: Vec<String>,
+    },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `LEONIDA_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
@@ -188,7 +209,45 @@ enum Console {
     SeriesS,
 }
 
+/// Hides the console Windows made for this process alone: started from Explorer, a shortcut, or a
+/// parent without a console, leonida.exe (a console program) gets an empty black window beside the
+/// game. Its lines still go to the run's .log file. Left as it is when the console is shared (a
+/// terminal, a script's console: more than one process attached) or when stdout is a pipe or a
+/// file (play-nvidia.ps1, the launcher), so the command line works as before.
+/// `LEONIDA_SHOW_CONSOLE=1` keeps the console window shown.
+#[cfg(windows)]
+fn hide_own_console() {
+    if std::env::var_os("LEONIDA_SHOW_CONSOLE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn GetConsoleWindow() -> isize;
+        fn GetStdHandle(which: u32) -> isize;
+        fn GetConsoleMode(handle: isize, mode: *mut u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(window: isize, show: i32) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const SW_HIDE: i32 = 0;
+    let mut list = [0u32; 2];
+    let mut mode = 0u32;
+    // SAFETY: plain queries on this process's own console; a null window is skipped.
+    unsafe {
+        let window = GetConsoleWindow();
+        let alone = GetConsoleProcessList(list.as_mut_ptr(), list.len() as u32) == 1;
+        let console_out = GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mut mode) != 0;
+        if window != 0 && alone && console_out {
+            ShowWindow(window, SW_HIDE);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    hide_own_console();
     // Which Direct3D 12 runtime Windows loads (the Agility SDK beside the exe, or its own),
     // before anything uses Direct3D 12: it reads the version then.
     #[cfg(windows)]
@@ -243,6 +302,36 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, check, cache, exes } => {
+            use leonida_gpu::nvprofile;
+            let exes = nvprofile::exe_names(&exes);
+            if cache {
+                std::process::exit(match nvprofile::cache(true) {
+                    Ok(true) => 0,
+                    Ok(false) => 1,
+                    Err(e) => {
+                        println!("no answer: {e:#}");
+                        2
+                    }
+                });
+            }
+            if check {
+                std::process::exit(match nvprofile::check(&exes) {
+                    Ok(true) => 0,
+                    Ok(false) => 1,
+                    Err(e) => {
+                        println!("no answer: {e:#}");
+                        2
+                    }
+                });
+            }
+            match (mb, remove) {
+                (_, true) => nvprofile::remove(),
+                (Some(mb), false) => nvprofile::install(mb, &exes),
+                (None, false) => nvprofile::status(&exes),
+            }
+        }
         Command::Run {
             exe,
             unimplemented,

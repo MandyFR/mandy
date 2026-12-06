@@ -141,10 +141,56 @@ const _: () = assert!(size_of::<AdapterDescription>() == 0x130);
 
 const AMD: u32 = 0x1002;
 
+/// `DXGI_ADAPTER_DESC1`: the description, then the flags (none: not a software adapter).
+#[repr(C)]
+struct AdapterDescription1 {
+    base: AdapterDescription,
+    flags: u32,
+}
+const _: () = assert!(size_of::<AdapterDescription1>() == 0x138);
+
+/// `DXGI_ADAPTER_DESC2`: as the first, then the preemption granularities (0: not reported).
+#[repr(C)]
+struct AdapterDescription2 {
+    base: AdapterDescription,
+    flags: u32,
+    graphics_preemption: u32,
+    compute_preemption: u32,
+}
+const _: () = assert!(size_of::<AdapterDescription2>() == 0x140);
+
 extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    // SAFETY: checked non-null; the title passes room for the description.
+    unsafe { out.write(describe()) };
+    S_OK
+}
+
+/// IDXGIAdapter1 is accepted by the queries above, so its `GetDesc1` has to
+/// answer: the failing stub left the title's description unwritten.
+extern "system" fn adapter_description1(_: This, out: *mut AdapterDescription1) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; the title passes room for the description.
+    unsafe { out.write(AdapterDescription1 { base: describe(), flags: 0 }) };
+    S_OK
+}
+
+/// `GetDesc2`, as [`adapter_description1`].
+extern "system" fn adapter_description2(_: This, out: *mut AdapterDescription2) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let description = AdapterDescription2 { base: describe(), flags: 0, graphics_preemption: 0, compute_preemption: 0 };
+    // SAFETY: checked non-null; the title passes room for the description.
+    unsafe { out.write(description) };
+    S_OK
+}
+
+fn describe() -> AdapterDescription {
     let mut name = [0; 128];
     for (slot, unit) in name.iter_mut().zip("Leonida console GPU".encode_utf16()) {
         *slot = unit;
@@ -152,7 +198,7 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
     // shortcut: memory sizes are the title's split (GPU-optimal, standard),
     // not measured; revisit once memory is emulated.
     let (gpu_optimal, standard) = crate::console::current().title_memory();
-    let description = AdapterDescription {
+    AdapterDescription {
         name,
         vendor: AMD,
         device: 0,
@@ -162,10 +208,7 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
         dedicated_system_memory: 0,
         shared_system_memory: standard,
         luid: [1, 0],
-    };
-    // SAFETY: checked non-null; the title passes room for the description.
-    unsafe { out.write(description) };
-    S_OK
+    }
 }
 
 extern "system" fn factory_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -201,6 +244,8 @@ static ADAPTER_FUNCTIONS: Table<24> = {
     f[6] = adapter_parent as *const (); // 0x30
     f[7] = adapter_outputs as *const (); // 0x38
     f[8] = adapter_description as *const (); // 0x40
+    f[10] = adapter_description1 as *const (); // 0x50
+    f[11] = adapter_description2 as *const (); // 0x58
     Table(f)
 };
 
@@ -345,6 +390,27 @@ mod tests {
         assert_eq!(outputs(adapter, 0, &mut output), S_OK);
         assert!(!output.is_null());
         assert_eq!(outputs(adapter, 1, &mut output), NOT_FOUND);
+    }
+
+    /// IDXGIAdapter1 and 2 are answered to a query, so their descriptions are too.
+    #[test]
+    fn the_newer_adapter_descriptions_are_written() {
+        type Describe1 = extern "system" fn(This, *mut AdapterDescription1) -> HRESULT;
+        type Describe2 = extern "system" fn(This, *mut AdapterDescription2) -> HRESULT;
+        let adapter: This = &ADAPTER_OBJECT;
+        let mut found = std::ptr::null();
+        assert_eq!(slot::<Query>(adapter, 0)(adapter, &ADAPTER_IIDS[1], &mut found), S_OK);
+        let mut one = std::mem::MaybeUninit::<AdapterDescription1>::uninit();
+        assert_eq!(slot::<Describe1>(adapter, 0x50)(adapter, one.as_mut_ptr()), S_OK);
+        // SAFETY: written above.
+        let one = unsafe { one.assume_init() };
+        assert_eq!((one.base.vendor, one.flags), (AMD, 0));
+        let mut two = std::mem::MaybeUninit::<AdapterDescription2>::uninit();
+        assert_eq!(slot::<Describe2>(adapter, 0x58)(adapter, two.as_mut_ptr()), S_OK);
+        // SAFETY: written above.
+        let two = unsafe { two.assume_init() };
+        assert_eq!((two.base.vendor, two.graphics_preemption, two.compute_preemption), (AMD, 0, 0));
+        assert_eq!(slot::<Describe1>(adapter, 0x50)(adapter, std::ptr::null_mut()), E_INVALIDARG);
     }
 
     #[test]

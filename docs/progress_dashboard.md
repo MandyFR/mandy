@@ -46,7 +46,7 @@ are read directly; there is no need to re-save them as UTF-8.
 | D3D12 layer | `--github`: the `D3D-` table of the D3D12 tracking issue, read through `gh` and checked against the merged and open pull requests. The issue is the open one whose title starts with "D3D12 → Vulkan layer", or the one `--d3d-issue N` names; when the repository has neither, the sources list says so and the panel stays empty (the number is not fixed: it was #313 in the original repository) | item |
 | CI | `--github`: the latest observed run per workflow on `--ci-branch` (default `main`) plus repository-wide workflow configuration | workflow |
 
-The default `--repo` is the one README.md clones, `https://git.leonida.now/leonida/mandy.git`; it is not on GitHub, so
+The default `--repo` is the one README.md clones, `https://clearfieldswimming.com/leonida/mandy.git`; it is not on GitHub, so
 `--github` without a GitHub `--repo` says so on one line and in the sources list instead of querying it.
 
 Every run with `--github` reads the pull requests again, so a merge into `main` shows up on the next run as

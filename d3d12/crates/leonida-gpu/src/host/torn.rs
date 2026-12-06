@@ -164,6 +164,32 @@ pub(super) fn folded(result: u32) -> u32 {
     result >> 1
 }
 
+/// The 64-bit hash [`CARD_COMPARE`] stores of sub-block `sub` of a piece
+/// whose sub-block bytes are `bytes` (a multiple of 16 of them), as two
+/// 32-bit folds. A reference for the WARP test, not the running compare.
+#[cfg(test)]
+pub(super) fn part_hash(bytes: &[u8], sub: usize) -> (u32, u32) {
+    let mut lanes = [[0u32; 4]; 4];
+    for (lane, h) in lanes.iter_mut().enumerate() {
+        *h = SEED.map(|s| s.wrapping_add((sub * 4 + lane) as u32));
+        let mut at = lane * 16;
+        while at + 16 <= bytes.len() {
+            let with = std::array::from_fn(|i| {
+                u32::from_le_bytes([bytes[at + i * 4], bytes[at + i * 4 + 1], bytes[at + i * 4 + 2], bytes[at + i * 4 + 3]])
+            });
+            step(h, with);
+            at += 64;
+        }
+    }
+    let mut t = lanes[0];
+    for lane in &lanes[1..] {
+        step(&mut t, *lane);
+    }
+    let h0 = t[0] ^ t[1].wrapping_mul(3) ^ t[2].wrapping_mul(5) ^ t[3].wrapping_mul(7);
+    let h1 = t[0].wrapping_mul(11) ^ t[1].wrapping_mul(13) ^ t[2].wrapping_mul(17) ^ t[3].wrapping_mul(19);
+    (h0, h1)
+}
+
 /// The hash the compare on the card ([`CARD_COMPARE`]) makes of a piece
 /// that holds `bytes` (a multiple of 16 of them), as [`folded`].
 pub(super) fn hash(bytes: &[u8]) -> u32 {

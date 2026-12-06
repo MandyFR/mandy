@@ -644,6 +644,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: BTreeMap<usize, (V, Vec<(V, usize)>)>,
+    /// With `LEONIDA_COUNTED_LOOPS=1`: the passes a loop that counts to a literal makes, by header
+    /// (its limit is [`Self::loop_cap_for`]).
+    loop_passes: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// Mesh loops whose latches jump back unconditionally and that stop at the limit through
@@ -672,6 +675,9 @@ struct Lower<'a> {
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Per IR block whether one thread of the group runs it at most
+    /// ([`super::lds_exact::single_thread_blocks`]), once asked for.
+    one_thread: Option<Vec<bool>>,
 }
 
 /// The paired form: what the lowering keeps per console lane ([`Lower::swap_lanes`]).
@@ -3119,6 +3125,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: BTreeMap::new(),
+            loop_passes: HashMap::new(),
             abort: None,
             exit_caps: HashMap::new(),
             pack,
@@ -3127,6 +3134,7 @@ impl<'a> Lower<'a> {
             lds_last: None,
             lane_scalars: if paired { paired::lane_scalars(p, x.res) } else { HashSet::new() },
             all_blocks: None,
+            one_thread: None,
         };
         if let Some((_, false, all)) = &this.exchange
             && !LOCAL_WAVES.get()
@@ -3881,14 +3889,24 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
         // ray queries (no longer loops) nor blocks inside them (a callback's
         // own loops get their counters in `emit_ray_query`).
+        // With `LEONIDA_COUNTED_LOOPS=1` a loop that counts to a literal (`super::counted`)
+        // keeps its counter but gets the limit its passes ask for
+        // ([`Self::loop_cap_for`]), not the stage's alone.
+        let mut counted = None;
         for &b in &order {
             if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
                 continue;
             }
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+            let header = p.blocks[b].preds.iter().any(|&q| back(q));
+            if header && super::counted_loops() {
+                let passes = counted
+                    .get_or_insert_with(|| super::counted::Counted::new(p))
+                    .passes(b, back);
+                if let Some(n) = passes {
+                    self.loop_passes.insert(b, n);
+                }
+            }
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -6590,6 +6608,34 @@ impl<'a> Lower<'a> {
         self.exchange.as_ref().is_none_or(|(_, _, all)| all.get(b).copied().unwrap_or(false))
     }
 
+    /// Whether one thread of the group runs IR block `b` at most, in the forms `emit` tries before
+    /// it keeps the split form without skips ([`super::lds_exact::with_exact_first`]); cached.
+    /// (Only there: the split form took the program, so the skip around such a region is one the
+    /// code after it cannot see, `ir::without_skips`, and no scalar the region makes, a first lane
+    /// among them, is read past it, where the console wave's other lanes would see it too.)
+    fn one_thread_block(&mut self, b: usize) -> bool {
+        if !super::lds_exact::early() {
+            return false;
+        }
+        let StageIo::Cs(cs) = self.x.native.io else {
+            return false;
+        };
+        let (p, st) = (self.x.p, self.x.st);
+        self.one_thread
+            .get_or_insert_with(|| super::lds_exact::single_thread_blocks(p, st, cs.threads))
+            .get(b)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether the scalars `inst` writes, a first-lane read in a block [`Self::one_thread_block`]
+    /// holds, are read only in the blocks one thread runs ([`super::lds_exact::stays_inside`]): the
+    /// split form's premise, checked for the region the read is in.
+    fn stays_in_one_thread(&self, inst: &Inst) -> bool {
+        let made: Vec<_> = inst.writes.iter().map(|w| w.1).collect();
+        self.one_thread.as_deref().is_some_and(|single| super::lds_exact::stays_inside(self.x.p, single, &made))
+    }
+
     /// Whether IR block `b` lies outside every per-lane branch region (`all_lane_blocks`), cached.
     fn every_lane_block(&mut self, b: usize) -> bool {
         self.all_blocks
@@ -6951,7 +6997,8 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             // Experiment (`LEONIDA_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("LEONIDA_MESH_OUTPUT_STRICT").is_some() {
+            // On only at `1` (`=0` used to turn it on too); after Darner (TrustNo1/Darner, GPL-3.0-or-later) #422.
+            if !fits(mesh) && std::env::var_os("LEONIDA_MESH_OUTPUT_STRICT").is_some_and(|v| v == "1") {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -11739,6 +11786,14 @@ impl<'a> Lower<'a> {
                         if *OWN.get_or_init(|| std::env::var_os("LEONIDA_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
                             return int(self, mine);
                         }
+                        // A block one thread of the group runs (`lds_exact`): the console wave's
+                        // first lane is that thread, the one lane of its host wave, and the other
+                        // host wave has none here. Not under a guard of the instruction's own,
+                        // which may leave no lane (the console then reads lane 0). Nor when what it
+                        // reads is seen past the region, where the console wave's other lanes have it.
+                        if guard.is_none() && self.one_thread_block(self.cur_ir) && self.stays_in_one_thread(inst) {
+                            return int(self, mine);
+                        }
                         need(self.cur_ir);
                         return Err("a first-lane read where not every lane runs");
                     }
@@ -15823,7 +15878,7 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(next, Tag::Counter);
-        let limit = self.loop_cap();
+        let limit = self.loop_cap_for(h);
         let limit = self.s.m.i32(limit);
         let t = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(t, Tag::Counter);
@@ -15845,7 +15900,7 @@ impl<'a> Lower<'a> {
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
         let next = self.count_on(to);
-        let limit = self.loop_cap();
+        let limit = self.loop_cap_for(to);
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
@@ -15886,6 +15941,19 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
+        }
+    }
+
+    /// The limit of loop `h`: the stage's ([`Self::loop_cap`]), or for a loop that counts to a literal
+    /// (`LEONIDA_COUNTED_LOOPS=1`) the passes it makes where they are more, but never past 8 times
+    /// the stage's (pixel 1,024, vertex and mesh 2,048, compute 32,768): the three pixel programs of
+    /// 1,024 samples a pixel found elsewhere fit, and two such loops nested stay bounded. A limit named by
+    /// `LEONIDA_SHADER_LOOP_LIMIT` is kept.
+    fn loop_cap_for(&self, h: usize) -> u32 {
+        let base = self.loop_cap();
+        match self.loop_passes.get(&h) {
+            Some(&n) if super::loop_limit() == LOOP_LIMIT => base.max(n.min(base * 8)),
+            _ => base,
         }
     }
 
@@ -15953,13 +16021,14 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: only with `LEONIDA_STRICT_JOINS` set (the offline pack
+        // shortcut: only with `LEONIDA_STRICT_JOINS=1` (any other value, `0` included, leaves it off; after Darner,
+        // TrustNo1/Darner, GPL-3.0-or-later, #422) (the offline pack
         // listing sets it to count them): 40 programs that translate today
         // stop by name with it (vehicle paint pixel shaders at "the first
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = self.twin.is_some() || *STRICT.get_or_init(|| std::env::var_os("LEONIDA_STRICT_JOINS").is_some());
+        let strict = self.twin.is_some() || *STRICT.get_or_init(|| std::env::var_os("LEONIDA_STRICT_JOINS").is_some_and(|v| v == "1"));
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {
@@ -16381,7 +16450,7 @@ mod tests {
     /// Lowers a one-thread compute program that copies four root constants
     /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
     /// descriptor table, so the vector instructions in `body` have an effect.
-    fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
+    fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -16414,7 +16483,23 @@ mod tests {
             vec![constants, root(RootType::Table, 4, 1)],
             vec![buffer],
         )
-        .map(|_| ())
+    }
+
+    #[test]
+    fn rdna_legacy_mad_uses_distinct_dxil() {
+        // v_mad_legacy_f32 v0, v1, v2, v3. Runtime inputs keep the zero check live.
+        let words = [0xD540_0000, 257 | (258 << 9) | (259 << 18)];
+        let emit = |mask| {
+            let previous = super::TEST_RDNA.replace(Some(mask));
+            let lowered = lower_valu(&words);
+            super::TEST_RDNA.set(previous);
+            let dxil = lowered.unwrap().dxil;
+            crate::Container::parse(&dxil).unwrap().part(crate::FourCC::DXIL).unwrap().data.to_vec()
+        };
+        assert!(
+            emit(0) != emit(super::super::rdna::LEGACY),
+            "v_mad_legacy_f32 must use its RDNA lowering when LEGACY is enabled"
+        );
     }
 
     #[test]
@@ -16423,7 +16508,7 @@ mod tests {
         // dword) and v_mul_hi_i32_i24 and v_mul_hi_u32_u24 (the high one).
         for op in [0x09u32, 0x0A, 0x0B, 0x0C] {
             let word = op << 25 | 2 << 9 | 0x101;
-            lowers_valu(&[word]).unwrap_or_else(|e| panic!("VOP2 {op:#x}: {e}"));
+            lower_valu(&[word]).unwrap_or_else(|e| panic!("VOP2 {op:#x}: {e}"));
         }
     }
 
@@ -16441,7 +16526,7 @@ mod tests {
         // v_sad_u32 and v_msad_u8.
         for op in [0x15Au32, 0x15B, 0x15C, 0x15D, 0x171] {
             let words = [0xD400_0000 | op << 16, 0x101 | 0x102 << 9 | 0x103 << 18];
-            lowers_valu(&words).unwrap_or_else(|e| panic!("VOP3 {op:#x}: {e}"));
+            lower_valu(&words).unwrap_or_else(|e| panic!("VOP3 {op:#x}: {e}"));
         }
     }
 

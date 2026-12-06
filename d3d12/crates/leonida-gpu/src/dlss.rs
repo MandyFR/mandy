@@ -110,15 +110,38 @@ pub(crate) struct Inputs<'a> {
     pub mv_jittered: bool,
 }
 
+/// A DLSS feature. Shared (`Arc`) with every list that evaluated it: the card reads its buffers
+/// and textures until those lists have run, so it is released by the last of them
+/// ([`HostList::hold`](crate::host::HostList::hold), kept until the list's reset after its last
+/// execution), not when a new key replaces it (the SDK's guide: the GPU must be done with a
+/// feature before `ReleaseFeature`).
 struct Feature {
     handle: *mut c_void,
     /// render width and height the feature was made for, output size, flags
     key: [u32; 5],
 }
 
+// SAFETY: the SDK's feature handle is used (made, evaluated, released) under `NGX` only.
+unsafe impl Send for Feature {}
+// SAFETY: as above; nothing is read through a shared reference but the key.
+unsafe impl Sync for Feature {}
+
+impl Drop for Feature {
+    fn drop(&mut self) {
+        // Not under `DLSS`: a list's reset drops it from any thread, and `record` drops the one it replaced
+        // after its locks.
+        let _ngx = NGX.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a handle the SDK made, no longer used by any list that has not run.
+        unsafe { NVSDK_NGX_D3D12_ReleaseFeature(self.handle) };
+    }
+}
+
+/// The SDK's calls on a feature (create, evaluate, release), one at a time. Taken after `DLSS`, never before.
+static NGX: Mutex<()> = Mutex::new(());
+
 struct Dlss {
     params: *mut c_void,
-    feature: Option<Feature>,
+    feature: Option<std::sync::Arc<Feature>>,
 }
 
 // SAFETY: the SDK's objects are used under the mutex only.
@@ -234,12 +257,27 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
 /// Records DLSS over `inputs` into `list`; false if it could not (the caller
 /// stretches instead). The list's descriptor heaps and root state are the
 /// SDK's afterwards: the caller replays the title's.
-pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, inputs: &Inputs<'_>) -> bool {
+///
+/// `hold` keeps what it is given until the list has run for the last time: the feature the
+/// upscale uses is released only after that, a feature replaced by a new one included.
+pub(crate) fn record(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    inputs: &Inputs<'_>,
+    hold: &dyn Fn(Box<dyn Send>),
+) -> bool {
+    // Declared first, so that it drops after both locks: the feature it holds releases itself under `NGX`.
+    let mut _retired: Option<std::sync::Arc<Feature>> = None;
     let mut guard = DLSS.lock().unwrap_or_else(|e| e.into_inner());
     let dlss = match guard.get_or_insert_with(|| init(device)) {
         Some(d) => d,
-        None => return false,
+        None => {
+            // No DLSS after all: `LEONIDA_MIP_BIAS` stops biasing by the ratio it expected from the settings.
+            crate::mip_bias::note_no_dlss();
+            return false;
+        }
     };
+    let _ngx = NGX.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: live resources.
     let (out, colour) = unsafe { (inputs.output.GetDesc(), inputs.colour.GetDesc()) };
     let render = [
@@ -256,10 +294,9 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
     let key = [in_w, in_h, out.Width as u32, out.Height, flags as u32];
     let p = dlss.params;
     if dlss.feature.as_ref().is_none_or(|f| f.key != key) {
-        if let Some(old) = dlss.feature.take() {
-            // SAFETY: a handle the SDK made.
-            unsafe { NVSDK_NGX_D3D12_ReleaseFeature(old.handle) };
-        }
+        // Lists already recorded or submitted evaluate the old feature: it releases itself when the last of them
+        // has run (and, here, after the locks).
+        _retired = dlss.feature.take();
         // The mode: asked for, else the one whose ratio the sizes have (`crate::list::dlss_mode`).
         let quality = std::env::var("LEONIDA_DLSS_QUALITY")
             .ok()
@@ -303,6 +340,7 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         if r != SUCCESS || handle.is_null() {
             tracing::warn!(result = format_args!("{r:#x}"), ?key, "DLSS: no feature for these sizes; the upscale stays a stretch");
             *guard = Some(None);
+            crate::mip_bias::note_no_dlss();
             return false;
         }
         tracing::info!(
@@ -316,9 +354,11 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
             colour_format = colour.Format.0,
             "DLSS: feature made"
         );
-        dlss.feature = Some(Feature { handle, key });
+        dlss.feature = Some(std::sync::Arc::new(Feature { handle, key }));
     }
-    let Some(feature) = dlss.feature.as_ref() else { return false };
+    let Some(feature) = dlss.feature.clone() else { return false };
+    // The list now holds what it creates and evaluates, until it has run.
+    hold(Box::new(feature.clone()));
     let mv = env_f("LEONIDA_DLSS_MV_SIGN", 1.0);
     let jit = env_f("LEONIDA_DLSS_JITTER_SIGN", 1.0);
     let raw = |r: Option<&ID3D12Resource>| r.map_or(std::ptr::null_mut(), |r| r.as_raw());
@@ -347,6 +387,8 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         TOLD.call_once(|| tracing::warn!(result = format_args!("{r:#x}"), "DLSS: an evaluation failed; that upscale is a stretch"));
         return false;
     }
+    // The sampler bias of `LEONIDA_MIP_BIAS` follows the render over the output width.
+    crate::mip_bias::note_upscale(render[0].min(in_w), out.Width as u32);
     // LOCAL (11/26): DLSS Frame Generation's inputs (`LEONIDA_FRAME_GEN`), in the state the
     // upscale read them in.
     if crate::fg::collecting() {

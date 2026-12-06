@@ -53,7 +53,23 @@ fn sample_commit(now: u64) -> u64 {
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
     }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
+    known_commit(AVAILABLE_COMMIT.load(Ordering::Relaxed), || memory_status().map(|s| s.ullAvailPageFile))
+}
+
+/// The commit sampled (`sampled`), or while none is yet (`u64::MAX`: before the first sample is
+/// stored, or every sample so far failed) one asked for now (`ask`), and 0 if that fails too: the
+/// reserves then refuse, where `u64::MAX` let every texture pass and staging growth through.
+fn known_commit(sampled: u64, ask: impl FnOnce() -> Option<u64>) -> u64 {
+    if sampled != u64::MAX {
+        return sampled;
+    }
+    match ask() {
+        Some(commit) => {
+            let _ = AVAILABLE_COMMIT.compare_exchange(u64::MAX, commit, Ordering::Relaxed, Ordering::Relaxed);
+            commit
+        }
+        None => 0,
+    }
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -204,6 +220,8 @@ pub(crate) fn refresh() {
     }
     LEAST[0].fetch_min(physical, Ordering::Relaxed);
     LEAST[1].fetch_min(commit, Ordering::Relaxed);
+    // The player's warning when commit is almost gone, from the same figure.
+    crate::low_commit::look(commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -274,6 +292,15 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn no_commit_sample_yet_is_not_unlimited_commit() {
+        assert_eq!(known_commit(3 * GIB, || panic!("asked again")), 3 * GIB);
+        assert_eq!(known_commit(u64::MAX, || None), 0);
+        assert!(!has_upload_reserve(known_commit(u64::MAX, || None), true));
+        assert!(!has_growth_reserve(known_commit(u64::MAX, || None), false));
+        assert_eq!(known_commit(u64::MAX, || Some(2 * GIB)), 2 * GIB);
     }
 
     #[test]

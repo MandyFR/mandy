@@ -41,6 +41,81 @@ public class FakePython {
 
 class WinLaunchersTests(unittest.TestCase):
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_windows_cap_and_card_line_by_ram(self) -> None:
+        """The launcher's own title memory windows cap: on PCs of under 48 GB, unless the card has under 6 GB, by
+        the PC's RAM and the card's memory (both faked here, in MiB as Windows and drivers report them); on a PC of 20
+        GB or more with the line under which the runtime keeps them off its card (12 GB: the card's memory is the
+        textures'), which only the runtime can judge; a cap typed on the command line wins, with no line."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ BuildNumber = '26100' } }
+    if ($ClassName -eq 'Win32_ComputerSystem') { return [pscustomobject]@{ TotalPhysicalMemory = [uint64]$env:TEST_RAM_MB * 1MB } }
+    throw "Unexpected CIM query: $ClassName"
+}
+function Get-ChildItem {
+    if ("$args" -like '*{4d36e968-e325-11ce-bfc1-08002be10318}*') {
+        return @([pscustomobject]@{ PSPath = 'fake-card' })
+    }
+    Microsoft.PowerShell.Management\Get-ChildItem @args
+}
+function Get-ItemProperty {
+    param($Path, $Name)
+    if ($Path -eq 'fake-card') { return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_VRAM_MB * 1MB } }
+    Microsoft.PowerShell.Management\Get-ItemProperty @PSBoundParameters
+}
+$typed = @{}
+if ($env:TEST_BAR) { $typed.WindowsBarMB = [int]$env:TEST_BAR }
+& $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile @typed
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
+            # (RAM MiB, VRAM MiB, typed cap, the cap set, the runtime's card line): as reported, a little under what
+            # was sold. The largest card's memory feeds only the launcher's small-card rule (every card under 6 GB);
+            # the line is set here and judged by the runtime on the card it takes.
+            cases = [
+                (16_062, 10_240, "", "3072", "6144"),   # a 16 GB PC: its memory runs out first, the 6 GB line only
+                (19_000, 10_240, "", "3072", "6144"),   # under 19 GiB
+                (19_600, 10_240, "", "3072", "11776"),  # a PC sold as 20 GB
+                (32_606, 10_240, "", "3072", "11776"),  # a 32 GB PC: the runtime keeps the windows off a 10 GB card
+                (24_400, 8_188, "", "3072", "11776"),   # 24 GB as reported
+                (32_606, 16_376, "", "3072", "11776"),  # a 16 GB card: the runtime lets them on
+                (32_606, 6_144, "", "3072", "11776"),   # 6 GB exactly: not the small-card rule
+                (32_606, 4_096, "", None, None),        # every card under 6 GB: never
+                (49_151, 16_376, "", "3072", "11776"),  # just under 48 GiB
+                (49_152, 16_376, "", None, None),       # 48 GiB: never
+                (65_200, 16_376, "", None, None),       # 64 GB: never
+                (0, 10_240, "", None, None),            # RAM unknown: as on main, no cap
+                (32_606, 10_240, "3072", "3072", None),  # typed: it wins, no line
+            ]
+            for ram, vram, typed, cap, line in cases:
+                with self.subTest(ram=ram, vram=vram, typed=typed):
+                    result = subprocess.run(
+                        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                        env={**env, "TEST_RAM_MB": str(ram), "TEST_VRAM_MB": str(vram), "TEST_BAR": typed},
+                        check=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                    )
+                    for name, value in (("LEONIDA_WINDOWS_BAR_MB", cap), ("LEONIDA_WINDOWS_BAR_CARD_MIN_MB", line)):
+                        lines = [entry for entry in result.stdout.splitlines() if entry.startswith(f"{name}=")]
+                        self.assertEqual(lines, [f"{name}={value}"] if value else [], result.stdout)
+                    # One line about the windows where the launcher set the cap, none where it did not.
+                    said = result.stdout.count("title memory windows in the card's memory")
+                    self.assertEqual(said, 1 if cap and not typed else 0, result.stdout)
+
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
     def test_nvidia_preflight_failures_return_nonzero_and_keep_the_dry_run_preview(self) -> None:
         command = r"""
 $ErrorActionPreference = 'Stop'
@@ -73,7 +148,8 @@ exit $LASTEXITCODE
             ("fixed_and_dynamic", 1, "-Resolution holds one height"),
             ("dlss_and_no_dlss", 1, "-Dlss and -NoDlss: one or the other"),
             ("no_cargo", 1, "No build and no cargo"),
-            ("missing_runtime", 1, "Build it first"),
+            # No runtime and no cargo (PATH without it below): a start that cannot build says so and stops.
+            ("missing_runtime", 1, "No build and no cargo"),
             ("missing_agility", 1, "Windows 10 (build 19045)"),
             ("preview", 0, "LEONIDA_UPSCALE=stretch"),
         )
@@ -89,6 +165,10 @@ exit $LASTEXITCODE
             runtime.parent.mkdir(parents=True)
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
             env.update(TEST_LAUNCHER_SCRIPT=str(launcher), TEST_LAUNCHER_EXE=str(title))
+            # A start with no runtime builds it when cargo is there: this PC's cargo would start a real build.
+            env["PATH"] = os.pathsep.join(
+                d for d in env.get("PATH", "").split(os.pathsep) if d and not os.path.isfile(os.path.join(d, "cargo.exe"))
+            )
 
             for case, code, message in cases:
                 with self.subTest(case=case):
@@ -538,13 +618,14 @@ $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecom
             files = [line[5:] for line in result.stdout.splitlines() if line.startswith("FILE ")]
             # The menu's saved frame generation wins without the mask ...
             self.assertIn("menu-wins LEONIDA_FRAME_GEN=2", got, result.stdout)
-            # ... with it this start runs without them, the menu's FSR frame generation kept ...
-            for line in ("card LEONIDA_UPSCALE=stretch", "card LEONIDA_FRAME_GEN=", "card LEONIDA_MENU_SMOOTH_MOTION=0",
+            # ... with it this start runs without them, the menu's FSR frame generation kept (beta only, #3404: the
+            # RX 9070's stretch becomes AMD's FSR 4, play-nvidia.ps1's beta FSR 4 block; the masked DLSS is no choice) ...
+            for line in ("card LEONIDA_UPSCALE=fsr4", "card LEONIDA_FRAME_GEN=", "card LEONIDA_MENU_SMOOTH_MOTION=0",
                          "card-fsr LEONIDA_FSR_FRAMEGEN=1", "card-fsr LEONIDA_MENU_SMOOTH_MOTION=0"):
                 self.assertIn(line, got, result.stdout + result.stderr)
             # ... a SAVE AND RESTART keeps the mask (review of #3272) ...
             self.assertIn("REPLAY-MASK True", result.stdout, result.stdout + result.stderr)
-            for line in ("restart LEONIDA_FRAME_GEN=", "restart LEONIDA_UPSCALE=stretch"):
+            for line in ("restart LEONIDA_FRAME_GEN=", "restart LEONIDA_UPSCALE=fsr4"):
                 self.assertIn(line, got, result.stdout + result.stderr)
             # ... and a real start leaves every one of them in the menu file.
             for line in ("LEONIDA_UPSCALE=dlss", "LEONIDA_FRAME_GEN=2", "LEONIDA_MENU_SMOOTH_MOTION=1",
@@ -838,6 +919,73 @@ Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -
         self.assertEqual(skips[0], skips[1])
         self.assertEqual(skips[2], skips[3])
         self.assertNotEqual(skips[0], skips[2])
+
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_fsr_framegen_keeps_its_texture_room_with_the_line_rule_and_honors_override(self) -> None:
+        command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { [pscustomobject]@{ BuildNumber = '26100' } }
+    elseif ($ClassName -eq 'Win32_ComputerSystem') { [pscustomobject]@{ TotalPhysicalMemory = 64GB } }
+    else { throw "Unexpected CIM query: $ClassName" }
+}
+$options = @{
+    Exe = $env:TEST_NVIDIA_EXE
+    DryRun = $true
+    SeriesX = $true
+    Lowest = '1080'
+    NoDlss = $true
+    NoPrecompile = $true
+    FsrFrameGen = $true
+    FidelityFxDir = $env:TEST_FFX_DIR
+}
+'=== DEFAULT ==='
+& $env:TEST_NVIDIA_LAUNCHER @options
+'=== EXPLICIT ==='
+& $env:TEST_NVIDIA_LAUNCHER @options -More @{ LEONIDA_TEXTURE_ROOM_PERCENT = '75' }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            ffx = root / "ffx"
+            scripts.mkdir()
+            ffx.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            for dll in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
+                (ffx / dll).write_bytes(b"MZ")
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_FFX_DIR=str(ffx))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, default_part, explicit_part = result.stdout.split("=== ")
+        default_settings = dict(
+            line.split("=", 1)
+            for line in default_part.splitlines()
+            if line.startswith("LEONIDA_") and "=" in line
+        )
+        explicit_settings = dict(
+            line.split("=", 1)
+            for line in explicit_part.splitlines()
+            if line.startswith("LEONIDA_") and "=" in line
+        )
+        # The frame generation room block: a fifth of the budget left to its buffers (the runtime's
+        # LEONIDA_ROOM_LINE_FG, on by default, lets idle textures go under that line instead of from 88 % only).
+        self.assertEqual(default_settings.get("LEONIDA_FSR_FRAMEGEN"), "1")
+        self.assertEqual(default_settings.get("LEONIDA_TEXTURE_ROOM_PERCENT"), "80")
+        # A share set by hand stays.
+        self.assertEqual(explicit_settings.get("LEONIDA_FSR_FRAMEGEN"), "1")
+        self.assertEqual(explicit_settings.get("LEONIDA_TEXTURE_ROOM_PERCENT"), "75")
 
 
 @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")

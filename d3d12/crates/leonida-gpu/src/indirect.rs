@@ -1215,6 +1215,7 @@ void main() {
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
         let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
         let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_masks, _, masks_gpu) = warp.shared_buffer(64);
         let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
         // SAFETY: the mapping holds `size` bytes.
         unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
@@ -1229,11 +1230,12 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, 16];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, masks_gpu);
                 warp.list.Dispatch(PIECES, 1, 1);
             }
             warp.submit_and_wait();
@@ -1274,6 +1276,241 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// The compare with its sub-block hashes (`LEONIDA_FETCH_PARTS`): a
+    /// 4 KiB step from the piece's first byte, each changed one a bit.
+    #[test]
+    fn warp_card_compare_marks_changed_sub_blocks_when_asked() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const STRIDE: usize = 144;
+        const PIECES: u32 = 1;
+        let size = PIECE;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(STRIDE as u64 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_masks, masks_ptr, masks_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        // What it left in `differs` (7s where it stored nothing and the mask
+        // was not written).
+        let run = |warp: &mut WarpHarness, mode: u32| -> (u32, u32) {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                differs_ptr.cast::<u32>().write_volatile(7);
+                masks_ptr.cast::<u32>().write_volatile(7);
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, STRIDE as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, masks_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            unsafe { (differs_ptr.cast::<u32>().read_volatile(), masks_ptr.cast::<u32>().read_volatile()) }
+        };
+        let set = |at: usize, value: u8| {
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(at).write_volatile(value) };
+        };
+        // 0: the whole and sub-block hashes are stored; nothing is flagged
+        // and no mask is written.
+        assert_eq!(run(&mut warp, 0), (7, 7));
+        // (The dword above the flag is the whole-piece hash; only the flag
+        // is asked here.)
+        let flag = |found: (u32, u32)| (found.0 & 1, found.1);
+        // Mode 1 leaves its hashes, so a change stays flagged and its bit
+        // stays set until it is put back.
+        let (a, b) = (5 * 4096 + 100, 11 * 4096 + 7);
+        set(a, content[a] ^ 0x40);
+        assert_eq!(flag(run(&mut warp, 1)), (1, 1 << 5));
+        set(b, content[b] ^ 1);
+        assert_eq!(flag(run(&mut warp, 1)), (1, (1 << 5) | (1 << 11)));
+        set(a, content[a]);
+        assert_eq!(flag(run(&mut warp, 1)), (1, 1 << 11));
+        set(b, content[b]);
+        assert_eq!(flag(run(&mut warp, 1)), (0, 7));
+        // Mode 2 stores the hash it made: the change is flagged once, its
+        // bit with it, then the piece is what the last flight ended with.
+        set(a, content[a] ^ 0x40);
+        assert_eq!(flag(run(&mut warp, 2)), (1, 1 << 5));
+        assert_eq!(flag(run(&mut warp, 2)), (0, 7));
+        set(a, content[a]);
+        assert_eq!(flag(run(&mut warp, 2)), (1, 1 << 5));
+        assert_eq!(flag(run(&mut warp, 2)), (0, 7));
+    }
+
+    /// Every 512-byte unroll step, sub-block edge, two pieces and a
+    /// shortened last sub-block; the stored 64-bit sub-block hash is also
+    /// checked against a CPU reference.
+    #[test]
+    fn warp_card_compare_marks_every_sub_block_edge() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const STRIDE: usize = 144;
+        const PIECES: u32 = 2;
+        let size = 2 * PIECE - 123;
+        // The compare widens the last hash to 16 bytes; keep the mapping long
+        // enough for it.
+        let buffer = 2 * PIECE;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(buffer as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer(STRIDE as u64 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_masks, masks_ptr, masks_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..buffer).map(|i| (i * 37 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds `buffer` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, buffer) };
+        let run = |warp: &mut WarpHarness, mode: u32| -> ([u32; 2], [u32; 2]) {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                for i in 0..2 {
+                    differs_ptr.cast::<u32>().add(i).write_volatile(7);
+                    masks_ptr.cast::<u32>().add(i).write_volatile(7);
+                }
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, STRIDE as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, masks_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            unsafe {
+                (
+                    [0, 1].map(|i| differs_ptr.cast::<u32>().add(i).read_volatile()),
+                    [0, 1].map(|i| masks_ptr.cast::<u32>().add(i).read_volatile()),
+                )
+            }
+        };
+        let set = |at: usize, value: u8| {
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(at).write_volatile(value) };
+        };
+        // Mode 0 stores the hashes; nothing is flagged and no mask is
+        // written.
+        assert_eq!(run(&mut warp, 0), ([7, 7], [7, 7]));
+        // The CPU reference and the stored 64-bit hashes agree, including the
+        // shortened last sub-block of piece 1.
+        for (piece, sub) in [(0usize, 0usize), (1, 0), (1, 15)] {
+            let slo = piece * PIECE + sub * 4096;
+            let end = if piece == 1 { size } else { (piece + 1) * PIECE };
+            let shi = (slo + 4096).min(end.next_multiple_of(16));
+            let (h0, h1) = crate::host::part_hash(&content[slo..shi], sub);
+            let at = piece * STRIDE + 16 + sub * 8;
+            // SAFETY: inside the mapping, which the card has written.
+            let got = unsafe {
+                [
+                    hashes_ptr.cast::<u32>().add(at / 4).read_volatile(),
+                    hashes_ptr.cast::<u32>().add(at / 4 + 1).read_volatile(),
+                ]
+            };
+            assert_eq!(got, [h0, h1], "piece {piece} sub-block {sub}");
+        }
+        // A change at every unroll step and edge, in each piece's first
+        // sub-block, names that piece's bit 0 only. (An unchanged piece
+        // writes no mask: its dword stays the 7 put there.)
+        let offsets = [0usize, 15, 16, 63, 64, 464, 465, 511, 512, 1023, 4031, 4080, 4095];
+        for off in offsets {
+            for piece in [0usize, 1] {
+                let at = piece * PIECE + off;
+                set(at, content[at] ^ 0x5a);
+                let (d, m) = run(&mut warp, 1);
+                assert_eq!((d[piece] & 1, m[piece]), (1, 1), "piece {piece} offset {off}");
+                assert_eq!((d[1 - piece] & 1, m[1 - piece]), (0, 7), "piece {} offset {off}", 1 - piece);
+                set(at, content[at]);
+                let (d, m) = run(&mut warp, 1);
+                assert_eq!((d[piece] & 1, m[piece]), (0, 7), "restored piece {piece} offset {off}");
+            }
+        }
+        // The shortened last sub-block: its last byte is bit 15; the last
+        // byte before it is bit 14.
+        for (at, bit) in [(size - 1, 15u32), (PIECE + 15 * 4096 - 1, 14)] {
+            set(at, content[at] ^ 0x5a);
+            let (d, m) = run(&mut warp, 1);
+            assert_eq!((d[1] & 1, m[1]), (1, 1 << bit), "offset {at:#x} bit {bit}");
+            set(at, content[at]);
+            let (d, m) = run(&mut warp, 1);
+            assert_eq!((d[1] & 1, m[1]), (0, 7), "restored offset {at:#x}");
+        }
+    }
+
+    /// A change only in the widened tail past 16 sub-blocks (the copy starts
+    /// off a 16-byte boundary) flags the piece but names no sub-block: the
+    /// host reads a stored 0 as "fetch the piece whole".
+    #[test]
+    fn warp_card_compare_flags_a_widened_tail_with_no_mask_bit() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const STRIDE: usize = 144;
+        const PIECES: u32 = 2;
+        const SKEW: u32 = 8;
+        let size = 2 * PIECE;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(STRIDE as u64 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let (_masks, masks_ptr, masks_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 41 + i / 173) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let run = |warp: &mut WarpHarness, mode: u32| -> ([u32; 2], [u32; 2]) {
+            // SAFETY: as above.
+            unsafe {
+                for i in 0..2 {
+                    differs_ptr.cast::<u32>().add(i).write_volatile(7);
+                    masks_ptr.cast::<u32>().add(i).write_volatile(7);
+                }
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, SKEW, size as u32, PIECES, 0, mode, STRIDE as u32];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, masks_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            unsafe {
+                (
+                    [0, 1].map(|i| differs_ptr.cast::<u32>().add(i).read_volatile()),
+                    [0, 1].map(|i| masks_ptr.cast::<u32>().add(i).read_volatile()),
+                )
+            }
+        };
+        // Piece 1: lo = PIECE - SKEW (65528) widened to 65520; its 16
+        // sub-blocks end at 131056, and the hash runs to 131072.
+        assert_eq!(run(&mut warp, 0), ([7, 7], [7, 7]));
+        let at = 2 * PIECE - 16;
+        // SAFETY: inside the mapping.
+        unsafe { now_ptr.add(at).write_volatile(content[at] ^ 0x5a) };
+        let (d, m) = run(&mut warp, 1);
+        assert_eq!((d[1] & 1, m[1]), (1, 0), "a widened-tail change flags the piece, no bit");
+        // SAFETY: inside the mapping.
+        unsafe { now_ptr.add(at).write_volatile(content[at]) };
+        let (d, m) = run(&mut warp, 1);
+        assert_eq!((d[1] & 1, m[1]), (0, 7), "restored");
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `LEONIDA_BENCH_CS=<file>` times another
@@ -1289,8 +1526,13 @@ void main() {
         let walked_alone = source.contains("SV_DispatchThreadID");
         let compare = compile_cs(&gpu.device, source).expect("the compare must compile");
         let now = gpu.default_uav(256 << 20);
-        let hashes = gpu.default_uav(64 << 10);
+        // (The largest run below is 4,000 pieces; with the sub-block hashes
+        // a piece takes `card_hash_stride` bytes. A `LEONIDA_BENCH_CS`
+        // source must use the same stride.)
+        let stride = crate::shadow::card_hash_stride() as u32;
+        let hashes = gpu.default_uav((4000 * u64::from(stride)).max(64 << 10));
         let differs = gpu.default_uav(64 << 10);
+        let masks = gpu.default_uav(64 << 10);
         for (rounds, passes, pieces) in [(80u32, 5u32, 1u32), (80, 5, 5), (80, 5, 64), (80, 5, 500), (1, 1, 4000)] {
             let mut best = f64::MAX;
             for _ in 0..6 {
@@ -1302,11 +1544,12 @@ void main() {
                     gpu.list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(4, masks.GetGPUVirtualAddress());
                     for _ in 0..rounds {
                         for pass in 0..passes {
                             let first = if pieces * passes < 4096 { pass * pieces } else { 0 };
-                            let constants = [first, 0u32, 256 << 20, pieces, 0, 1];
-                            gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            let constants = [first, 0u32, 256 << 20, pieces, 0, 1, stride];
+                            gpu.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                             gpu.list.Dispatch(if walked_alone { pieces.div_ceil(64) } else { pieces }, 1, 1);
                         }
                         gpu.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {

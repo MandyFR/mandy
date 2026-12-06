@@ -539,10 +539,31 @@ const QUADS: i32 = 32;
 /// as root descriptors, which have no size: a mesh shader's vertex fetch
 /// has no record limit, and a read past the copy reaches whatever the host
 /// placed after it (memory it has freed: the device is removed, upstream
-/// PR #493). `LEONIDA_ROOT_SRV_DIRECT=1` goes back to root descriptors.
+/// PR #493). `LEONIDA_ROOT_SRV_DIRECT=1` goes back to root descriptors; `=0`, as unset, keeps the tables
+/// (before, any value set, `0` too, went back to root descriptors: after TrustNo1/Darner #413).
 pub(crate) fn bounded_root_srvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_ROOT_SRV_DIRECT").is_none())
+    *ON.get_or_init(|| bounded_for(std::env::var_os("LEONIDA_ROOT_SRV_DIRECT").as_deref()))
+}
+
+/// [`bounded_root_srvs`] for a value of `LEONIDA_ROOT_SRV_DIRECT`: bounded unless it is set to something
+/// other than `0`.
+fn bounded_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "0")
+}
+
+#[cfg(test)]
+mod root_srv_direct_tests {
+    use super::bounded_for;
+    use std::ffi::OsStr;
+
+    /// Unset and `0` keep the bounded tables; `1` (any other value) goes back to root descriptors.
+    #[test]
+    fn zero_keeps_the_bounded_tables() {
+        assert!(bounded_for(None));
+        assert!(bounded_for(Some(OsStr::new("0"))));
+        assert!(!bounded_for(Some(OsStr::new("1"))));
+    }
 }
 
 /// One stage of a host pipeline and where its bindings go.
@@ -894,6 +915,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming() => return None,
                 Err(e) => {
                     {
                     let names: Vec<_> =
@@ -960,6 +982,7 @@ impl HostPipeline {
                 library.name(&name).as_deref(),
             ) {
                 Ok(pso) => pso,
+                Err(_) if super::library::naming() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
@@ -1089,6 +1112,10 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
+        if super::library::naming() {
+            // Named only ([`super::library::name_only`]): the name is taken, nothing was made.
+            return None;
+        }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -1262,6 +1289,17 @@ impl HostPipeline {
             layout,
         }));
         Some(graphics)
+    }
+}
+
+impl HostPipeline {
+    /// Leonida: the library name [`HostPipeline::new`] would give this pipeline (the hash of its translated
+    /// code, root signature and state), found without asking the driver for anything but the root signature;
+    /// `None` where it would have none. After Darner's `HostPipeline::name_of` (TrustNo1/Darner, GPL-3.0).
+    pub(crate) fn name_of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<String> {
+        super::library::name_only(|| {
+            let _ = HostPipeline::new(shaders, g);
+        })
     }
 }
 

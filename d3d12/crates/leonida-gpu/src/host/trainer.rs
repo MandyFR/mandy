@@ -56,6 +56,26 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
+/// Leonida: the menu on an HDR10 output (`crate::host::hdr`): its premultiplied SDR colour written in PQ at paper
+/// white (`PAPER_WHITE`), after [`SOURCE`] and `hdr::HLSL`; compiled only then.
+const PQ_SOURCE: &str = r#"
+[RootSignature(RS)]
+float4 ps_pq(V v) : SV_Target {
+    float4 c = ps(v);
+    float3 pq = c.a > 0 ? linear_to_pq(sdr_to_linear2020(c.rgb / c.a, PAPER_WHITE)) * c.a : 0;
+    return float4(pq, c.a);
+}
+"#;
+
+/// The menu's shader source: [`SOURCE`], with the HDR10 entry point after it when `pq`.
+fn source(pq: bool) -> std::borrow::Cow<'static, str> {
+    if pq {
+        format!("{SOURCE}\n#define PAPER_WHITE {:.1}\n{}{PQ_SOURCE}", super::hdr::paper_white(), super::hdr::HLSL).into()
+    } else {
+        SOURCE.into()
+    }
+}
+
 /// Uploads written in turn: the card reads one while the next is written
 /// (a present sent ahead runs a frame or two after it was recorded).
 const UPLOADS: usize = 4;
@@ -68,6 +88,7 @@ const UNDER_PANEL: f32 = 8.0;
 const AWAY: f32 = 0.25;
 
 fn compile(
+    source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
 ) -> windows::core::Result<ID3DBlob> {
@@ -76,8 +97,8 @@ fn compile(
     // SAFETY: the source and names live through the call; out pointers are ours.
     let made = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             windows::core::s!("leonida trainer menu"),
             None,
             None,
@@ -117,11 +138,15 @@ struct Pipeline {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     format: DXGI_FORMAT,
+    /// It writes PQ (`crate::compose::pq_for`).
+    pq: bool,
 }
 
-fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Pipeline> {
-    let vs = compile(windows::core::s!("vs"), windows::core::s!("vs_5_1"))?;
-    let ps = compile(windows::core::s!("ps"), windows::core::s!("ps_5_1"))?;
+fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT, pq: bool) -> windows::core::Result<Pipeline> {
+    let source = source(pq);
+    let vs = compile(&source, windows::core::s!("vs"), windows::core::s!("vs_5_1"))?;
+    let entry = if pq { windows::core::s!("ps_pq") } else { windows::core::s!("ps") };
+    let ps = compile(&source, entry, windows::core::s!("ps_5_1"))?;
     // SAFETY: the blobs' own bytes (the root signature is inside them);
     // plain object creation.
     unsafe {
@@ -169,7 +194,7 @@ fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result
             ..Default::default()
         };
         let pso = device.CreateGraphicsPipelineState(&desc)?;
-        Ok(Pipeline { root, pso, format })
+        Ok(Pipeline { root, pso, format, pq })
     }
 }
 
@@ -377,6 +402,36 @@ impl Overlay {
         self.draw_frame(host, list, back, size, format, frame, false);
     }
 
+    /// Leonida: records a picture of the F3 overlay or the F1 menu
+    /// (`super::hud`, `super::panel`, `super::menu`; one layer, no rows)
+    /// onto `back` with its top left corner at `origin`, as the mods'
+    /// drawings are. False once it cannot be drawn (the caller falls back
+    /// to its classic look).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_picture(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+        version: u64,
+        layers: std::sync::Arc<leonida_menu::paint::Layers>,
+        origin: (i32, i32),
+    ) -> bool {
+        if self.failed {
+            return false;
+        }
+        let frame = leonida_menu::Frame { version, layers, origin: Some(origin) };
+        self.draw_frame(host, list, back, size, format, frame, false);
+        !self.failed
+    }
+
+    /// Whether it could not be drawn and stays off.
+    pub(super) fn failed(&self) -> bool {
+        self.failed
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_frame(
         &mut self,
@@ -392,13 +447,7 @@ impl Overlay {
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         // Below the numbers panel while that is shown (the menu only).
-        #[cfg(feature = "diagnostics")]
         let under = if is_menu { super::panel::lines_taken(height) } else { 0 };
-        #[cfg(not(feature = "diagnostics"))]
-        let under = {
-            let _ = is_menu;
-            0
-        };
         let target = host.rtv(Some(back), None);
         let drawn = self.record(
             &host.device,
@@ -432,8 +481,14 @@ impl Overlay {
         frame: &leonida_menu::Frame,
     ) -> windows::core::Result<()> {
         let layers = &frame.layers;
-        if self.pipeline.as_ref().is_none_or(|p| p.format != format) {
-            self.pipeline = Some(pipeline(device, format)?);
+        // (Leonida: in PQ while the swap chain shows HDR10, `crate::host::hdr`.)
+        let pq = crate::compose::pq_for(format);
+        // Leonida: drawn in the format of what it is drawn onto: the swap chain's buffer, or under frame generation
+        // the layer of our overlays (`super::ui_layer`), in the values the swap chain's buffer takes (`pq`).
+        // SAFETY: a live resource.
+        let target_format = unsafe { back.GetDesc() }.Format;
+        if self.pipeline.as_ref().is_none_or(|p| p.format != target_format || p.pq != pq) {
+            self.pipeline = Some(pipeline(device, target_format, pq)?);
         }
         let fits = |p: &Picture| p.width == layers.width && p.height == layers.height;
         if self.picture.as_ref().is_none_or(|p| !fits(p)) {
@@ -592,6 +647,66 @@ impl Overlay {
     }
 }
 
+/// Leonida: lays the layer of our overlays (`super::ui_layer`, premultiplied, the size of the swap chain's buffer)
+/// over that buffer with the menu's pipeline: its one picture at the top left corner, no band.
+#[derive(Default)]
+pub(super) struct Blit {
+    pipeline: Option<Pipeline>,
+}
+
+// SAFETY: free-threaded D3D12 objects, used under the presenter's lock.
+unsafe impl Send for Blit {}
+
+impl Blit {
+    /// Records `layer` (in the pixel-shader-resource state, its view the one of `view`) blended over `back` through
+    /// its view `target`, `back` being in the render-target state; `keep` holds what the list uses until it has run.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        keep: &dyn Fn(&IUnknown),
+        (layer, view): (&ID3D12Resource, &ID3D12DescriptorHeap),
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<()> {
+        // The layer already holds what the buffer takes (PQ on HDR10): copied over as it is.
+        if self.pipeline.as_ref().is_none_or(|p| p.format != format || p.pq) {
+            self.pipeline = Some(pipeline(device, format, false)?);
+        }
+        let Some(pipeline) = self.pipeline.as_ref() else {
+            return Err(windows::core::Error::empty());
+        };
+        keep(&layer.cast()?);
+        keep(&view.cast()?);
+        keep(&pipeline.root.cast()?);
+        keep(&pipeline.pso.cast()?);
+        let constants: [f32; 8] = [width as f32, height as f32, 0.0, 0.0, width as f32, height as f32, -1.0, -1.0];
+        // SAFETY: an open list; live resources in the states said above.
+        unsafe {
+            list.SetGraphicsRootSignature(&pipeline.root);
+            list.SetPipelineState(&pipeline.pso);
+            list.SetDescriptorHeaps(&[Some(view.clone())]);
+            list.SetGraphicsRootDescriptorTable(1, view.GetGPUDescriptorHandleForHeapStart());
+            list.SetGraphicsRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.DrawInstanced(4, 1, 0, 0);
+        }
+        Ok(())
+    }
+}
+
 /// Sets or (empty) unsets a variable this build reads at each use.
 fn set_env(var: &str, value: &str) {
     // SAFETY: as the F1 menu does (`super::menu`): the variables changed
@@ -710,9 +825,9 @@ fn provide() {
         {
             use std::sync::atomic::Ordering::Relaxed;
             knobs::PANEL.provide(
-                || super::panel::shown().load(Relaxed),
+                super::hud::panel_shown,
                 |on| {
-                    super::panel::shown().store(on, Relaxed);
+                    super::hud::show_panel(on);
                     Ok(())
                 },
             );
@@ -1141,5 +1256,21 @@ mod tests {
         assert_eq!(sharpness_of(Some("0.35")), 0.35);
         assert_eq!(sharpness_of(Some("nan")), 0.0);
         assert_eq!(sharpness_of(Some("3")), 1.0);
+    }
+}
+
+/// No card needed: the compiler alone.
+#[cfg(test)]
+mod hdr_source_tests {
+    use super::*;
+
+    /// The menu's HDR10 entry point compiles, and the SDR source is the one it was.
+    #[test]
+    fn the_hdr10_menu_shader_compiles() {
+        let hdr = source(true);
+        assert!(hdr.starts_with(SOURCE));
+        compile(&hdr, windows::core::s!("ps_pq"), windows::core::s!("ps_5_1")).expect("the HDR10 pixel program");
+        compile(&hdr, windows::core::s!("vs"), windows::core::s!("vs_5_1")).expect("the vertex program");
+        assert_eq!(source(false), SOURCE);
     }
 }

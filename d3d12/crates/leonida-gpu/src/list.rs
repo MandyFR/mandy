@@ -918,6 +918,15 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
+    // The last reference: a wait recorded and never submitted goes with the
+    // list, before its address can be a new list's (one made open, with no
+    // Reset to take the wait off, would be held by it).
+    if !this.is_null() && object::refs(this) == 1 {
+        VALUE_WAITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(list, _)| list != this as usize);
+    }
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
@@ -1003,7 +1012,11 @@ pub(crate) struct Barrier {
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    alias: &mut Vec<crate::host::AliasWork<windows::Win32::Graphics::Direct3D12::ID3D12Resource>>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
@@ -1016,7 +1029,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            let (texture, before) = list.transition_queued(b.first, wanted, Some(alias))?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
@@ -1165,9 +1178,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
             // SAFETY: the title passes `count` barriers.
             let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            // (The aliasing work of a shared copy's first use in the list is not in the batch: it is recorded
+            // after it, below, so that a title copy the batch changes the state of (a render target made a
+            // texture, whose decompression writes memory) is done before the copy that takes its memory
+            // starts; and before any use of that copy, which has no transition of its own at its first use.
+            // Nor before the copy's transition, which made undefined a target the title had just drawn.
+            // `crate::poolshare::take_into_use` decides, in the prelude.)
+            let mut alias = Vec::new();
             let mut host: Vec<Barrier> = barriers
                 .iter()
-                .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
+                .flat_map(|b| host_barrier(list, b, &mut alias).into_iter().chain(plane_twin_barrier(b)))
                 .collect();
             // Buffers have host copies, not resources the barrier can name:
             // a barrier on one waits for every shader write before it (unless
@@ -1193,6 +1213,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 };
                 // SAFETY: an open list and live resources.
                 unsafe { list.list.ResourceBarrier(host) };
+            }
+            if !alias.is_empty() {
+                list.record_alias(&mut alias);
             }
         });
     }
@@ -1222,6 +1245,10 @@ pub struct Upscale {
     /// Whether the motion vectors still contain camera jitter
     /// (`FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION`).
     pub mv_jittered: bool,
+    /// AMD's PC FSR 4 upscaler where it can (`crate::fsr4`, `LEONIDA_UPSCALE=fsr4`), else a stretch.
+    pub fsr4: bool,
+    /// The camera's vertical field of view in radians, as the title gives its upscale (FSR 4 takes it).
+    pub fov: f32,
 }
 
 impl Upscale {
@@ -1240,7 +1267,12 @@ impl Upscale {
             pair(self.motion_scale[0], self.motion_scale[1]),
             pair(self.pre_exposure, self.frame_ms),
             pair(self.near, self.far),
-            u64::from(self.reset) | u64::from(self.dlss) << 1 | u64::from(self.mv_jittered) << 2,
+            // Bits 0 reset, 1 DLSS, 2 motion vectors jittered, 3 FSR 4; the field of view in the high half.
+            u64::from(self.reset)
+                | u64::from(self.dlss) << 1
+                | u64::from(self.mv_jittered) << 2
+                | u64::from(self.fsr4) << 3
+                | u64::from(self.fov.to_bits()) << 32,
         ]
     }
 
@@ -1267,8 +1299,26 @@ impl Upscale {
             reset: w[10] & 1 != 0,
             dlss: w[10] & 2 != 0,
             mv_jittered: w[10] & 4 != 0,
+            fsr4: w[10] & 8 != 0,
+            fov: f32::from_bits((w[10] >> 32) as u32),
         })
     }
+}
+
+/// The flags the title made its upscale context with (its `ffxCreateContext`, `leonida_hle`'s `ffx.rs`), with bit
+/// 32 set once one was seen: the PC FSR 4 context is made with them (`crate::fsr4`), as the title asked its own.
+static UPSCALE_CREATE_FLAGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes the flags of the title's upscale context ([`UPSCALE_CREATE_FLAGS`]).
+pub fn note_upscale_create_flags(flags: u32) {
+    UPSCALE_CREATE_FLAGS.store(1 << 32 | u64::from(flags), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The flags of the title's upscale context, if it made one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn upscale_create_flags() -> Option<u32> {
+    let v = UPSCALE_CREATE_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    (v >> 32 != 0).then_some(v as u32)
 }
 
 /// DLSS's quality mode (`PerfQualityValue`: 0 performance, 1 balanced, 2 quality, 3 ultra performance) for an
@@ -1314,6 +1364,8 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
     let t = |a: u64| -> This { a as This };
     let (colour, output) = (t(up.colour), t(up.output));
     let mut done = false;
+    #[cfg_attr(not(feature = "dlss"), allow(unused_mut))]
+    let mut by_dlss = false;
     with_state!(
         this,
         "a long list call: upscale",
@@ -1328,8 +1380,39 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         };
         ensure_state(list, colour, SHADER_READ);
         ensure_state(list, output, UNORDERED);
+        // AMD's PC FSR 4 (`LEONIDA_UPSCALE=fsr4`): only on an AMD adapter, and anything it cannot do (no DLL, a
+        // refused context, a refused dispatch) leaves this upscale to the stretch below.
+        if up.fsr4 {
+            let input = |a: u64| {
+                let r = t(a);
+                crate::resource::host_resource(r).inspect(|_| ensure_state(list, r, SHADER_READ))
+            };
+            let inputs = crate::fsr4::Inputs {
+                colour: from,
+                depth: input(up.depth),
+                motion: input(up.motion),
+                exposure: input(up.exposure),
+                output: to,
+                jitter: up.jitter,
+                motion_scale: up.motion_scale,
+                render: up.render,
+                reset: up.reset,
+                pre_exposure: up.pre_exposure,
+                near: up.near,
+                far: up.far,
+                frame_ms: up.frame_ms,
+                fov: up.fov,
+            };
+            done = crate::fsr4::record(host.adapter_vendor_id(), &host.device, &list.list, &inputs);
+            // Frame generation's inputs, as for a stretched upscale: the title's depth, motion vectors and jitter.
+            if done && crate::fg::collecting() {
+                // SAFETY: a live resource.
+                let colour = unsafe { from.GetDesc() };
+                crate::fg::tag_plain(up, [colour.Width as u32, colour.Height]);
+            }
+        }
         #[cfg(feature = "dlss")]
-        if up.dlss {
+        if !done && up.dlss {
             let input = |a: u64| {
                 let r = t(a);
                 crate::resource::host_resource(r).inspect(|_| ensure_state(list, r, SHADER_READ))
@@ -1350,7 +1433,8 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 frame_ms: up.frame_ms,
                 mv_jittered: up.mv_jittered,
             };
-            done = crate::dlss::record(&host.device, &list.list, &inputs);
+            done = crate::dlss::record(&host.device, &list.list, &inputs, &|held| list.hold(held));
+            by_dlss = done;
             if done {
                 // LOCAL (11/26): frame generation's depth and motion vectors (crate::fg).
                 crate::fg::note_titles(up.depth, up.motion);
@@ -1368,6 +1452,16 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+            // Leonida: the sizes for the F3 panel, while it is shown (one load otherwise).
+            if crate::host::facts::upscale_wanted() {
+                // SAFETY: live resources.
+                let (scene, out) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                let scene = [
+                    if up.render[0] == 0 { scene.Width as u32 } else { up.render[0] },
+                    if up.render[1] == 0 { scene.Height } else { up.render[1] },
+                ];
+                crate::host::facts::note_upscale(by_dlss, scene, [out.Width as u32, out.Height]);
+            }
         }
         // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory
         // and every title texture placed in it, through which later passes may read what the upscale wrote.
@@ -2621,6 +2715,38 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
+    /// `D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`: the most render targets one
+    /// `OMSetRenderTargets` call names. D3D12 refuses more.
+    pub(super) const RENDER_TARGETS: usize = 8;
+
+    /// The render target handles of an `OMSetRenderTargets` call: the first
+    /// [`RENDER_TARGETS`] of the title's array, or with one range (the PC's
+    /// `RTsSingleHandleToDescriptorRange`) that many following the first at
+    /// the render target view size (128 bytes). A count past that is cut as
+    /// D3D12 cuts it: a count of `u32::MAX` used to size a heap vector here
+    /// (32 GB, and a refused allocation aborts the process) and any count past
+    /// eight reached the host list, whose command D3D12 then refused.
+    ///
+    /// After TrustNo1/Darner `678a9d7fbc` (#427, GPL-3.0-or-later).
+    pub(super) fn target_handles(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        range: &mut [u64; RENDER_TARGETS],
+    ) -> &[u64] {
+        let count = (count as usize).min(RENDER_TARGETS);
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            for (i, slot) in range[..count].iter_mut().enumerate() {
+                *slot = first + 128 * i as u64;
+            }
+            &range[..count]
+        } else {
+            items(handles, count as u32)
+        }
+    }
+
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         with_state!(
             this,
@@ -2797,7 +2923,8 @@ mod state {
         );
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
-    /// follow the first at the render target view size (128 bytes).
+    /// follow the first at the render target view size (128 bytes). At most
+    /// [`RENDER_TARGETS`], as D3D12 takes ([`target_handles`]).
     pub(super) extern "system" fn targets(
         this: This,
         count: u32,
@@ -2805,20 +2932,15 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
-        } else {
-            items(handles, count).to_vec()
-        };
+        let mut range = [0u64; RENDER_TARGETS];
+        let handles = target_handles(count, handles, one_range, &mut range);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state!(
             this,
             "a long list call: OMSetRenderTargets",
             [self::targets as *const () as usize, 0],
-            |list, s| s.set_targets(list, &handles, depth)
+            |list, s| s.set_targets(list, handles, depth)
         );
     }
     pub(super) extern "system" fn draw(
@@ -3592,6 +3714,31 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    /// `OMSetRenderTargets` takes at most `D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`
+    /// (8) targets, as D3D12 does: a count past that is cut, not sized into a
+    /// heap vector (32 GB for a count of `u32::MAX`, which aborts on a refused
+    /// allocation) and not bound on the host list.
+    #[cfg(windows)]
+    #[test]
+    fn render_target_counts_past_eight_take_the_first_eight() {
+        let mut range = [0u64; 8];
+        // One range: the eight views that follow the first, not nine.
+        let first = 0x4000u64;
+        let taken = state::target_handles(9, &first, 1, &mut range);
+        let expected: Vec<u64> = (0..8).map(|i| first + 128 * i).collect();
+        assert_eq!(taken, expected.as_slice());
+        // The title's own array: the first eight handles of sixteen.
+        let title: Vec<u64> = (0..16).map(|i| 0x1000 + 128 * i).collect();
+        let taken = state::target_handles(16, title.as_ptr(), 0, &mut range);
+        assert_eq!(taken, &title[..8]);
+        // A count no array could hold: eight handles are read, not 4,294,967,295.
+        let taken = state::target_handles(u32::MAX, title.as_ptr(), 0, &mut range);
+        assert_eq!(taken, &title[..8]);
+        // No handles at all: nothing is bound.
+        assert!(state::target_handles(8, std::ptr::null(), 0, &mut range).is_empty());
+        assert!(state::target_handles(8, std::ptr::null(), 1, &mut range).is_empty());
+    }
+
     /// A copy (DMA) list is type 16 and gets its own table: Close and Reset as the graphics list's, its
     /// copy methods the logged failure, never the graphics list's draw or copy that sits at the same slot.
     /// Red before: type 16 got the graphics table (slot 12 drew, 14 dispatched).
@@ -3784,11 +3931,24 @@ mod tests {
             frame_ms: 91.0,
             dlss: true,
             mv_jittered: true,
+            fsr4: true,
+            fov: 1.047,
         };
         let back = Upscale::from_words(&up.to_words()).expect("eleven words");
         assert_eq!(format!("{back:?}"), format!("{up:?}"));
         let unjittered = Upscale { mv_jittered: false, ..up };
         assert!(!Upscale::from_words(&unjittered.to_words()).expect("eleven words").mv_jittered);
+        // Each switch has its own bit: one off leaves the others as they were (#3378's and #3404's).
+        for (one, check) in [
+            (Upscale { dlss: false, ..up }, [false, true, true]),
+            (Upscale { mv_jittered: false, ..up }, [true, false, true]),
+            (Upscale { fsr4: false, ..up }, [true, true, false]),
+        ] {
+            let back = Upscale::from_words(&one.to_words()).expect("eleven words");
+            assert_eq!([back.dlss, back.mv_jittered, back.fsr4], check);
+            assert_eq!(back.fov, 1.047);
+            assert!(back.reset);
+        }
         assert!(Upscale::from_words(&up.to_words()[..10]).is_none());
     }
 
@@ -3856,6 +4016,18 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// A wait recorded by a list released without a Reset or a submission
+    /// goes with the list: a new list at the same address does not inherit it.
+    #[test]
+    fn a_released_list_takes_its_waits_along() {
+        let list: This = Box::into_raw(boxed(0, std::ptr::null(), false)).cast_const().cast();
+        object::add_ref(list);
+        let wait = ValueWait::new(0x1000, 3, 1, false, u32::MAX, 0);
+        VALUE_WAITS.lock().unwrap().push((list as usize, wait));
+        assert_eq!(list_release(list), 0);
+        assert!(!VALUE_WAITS.lock().unwrap().iter().any(|&(l, _)| l == list as usize));
     }
 
     /// What a list's wait keeps of the call's own arguments, through the two

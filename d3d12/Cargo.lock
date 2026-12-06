@@ -332,6 +332,8 @@ dependencies = [
 name = "leonida-hle"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "leonida-core",
  "leonida-formats",
  "leonida-gpu",
  "leonida-loader",

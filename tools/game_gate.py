@@ -2,20 +2,26 @@
 
     python -I tools/game_gate.py state <run dir>     # JSON on stdout: what the supervisor stops on
     python -I tools/game_gate.py summary <run dir>   # writes <run dir>/summary.json; exit 0 PASS, 1 FAIL, 2 ERROR
+    python -I tools/game_gate.py summary <run dir> --archive  # also writes a verified run.zip beside the summary
 
 Standard library only. It reads run.json and events.jsonl (written by the gate script), launcher.txt (the play
-script's output: the precompile lines), leonida.log (the runtime's log) and data/*/crashes.log. The summary holds
-numbers, switch names and verdicts only: no path, no user or machine name, nothing the title printed.
+script's output: the precompile lines), leonida.log (the runtime's log) and data/*/crashes.log. The local summary
+can include caller-supplied labels and arguments. The archive is generated from numeric telemetry.
 Schema and rules: docs/game_gate.md.
 """
 import csv
 import datetime as dt
 import glob
+import hashlib
+import io
 import json
 import os
 import re
 import statistics
 import sys
+import tempfile
+import zipfile
+import zlib
 
 SCHEMA = "leonida-gate-summary/1"
 # The runtime's first 3D frames draw hundreds of times a frame; its menus and loading screens a few dozen
@@ -46,6 +52,9 @@ KNOWN = re.compile(r"^(\d+) pipelines known, (\d+) made before \([^)]*\), (\d+) 
 MADE = re.compile(r"^(\d+) made in (\d+) s .*ms each: median ([\d.]+)")
 PANIC = re.compile(r"(?:^thread '[^']*'(?: \(\d+\))? panicked at|^Leonida: panic on thread)")
 FAULT = re.compile(r"^Leonida: unhandled exception (0x[0-9a-fA-F]+) at (\S+)(.*)$")
+# The header the runtime writes before each crashes.log entry (d3d12/crates/leonida-loader/src/crash.rs).
+CRASH_HEADER = re.compile(r"^unix time (\d+), process \d+")
+CRASH_SLACK_S = 5.0     # the clock of the run's start and the runtime's are the same; a little margin
 ACCESS = re.compile(r"\((read|write|execute)\w* (0x[0-9a-fA-F]+)")
 # The memory line and the video memory line (diagnostics builds, every 5 s with the frame line).
 MEMORY = re.compile(r"^memory: (\d+) MB private \((\d+) MB of it in memory; the PC has (\d+) MB free and (\d+) MB "
@@ -207,9 +216,18 @@ class Run:
                 })
 
     def read_crashes(self, lines):
-        # crashes.log entries carry no time this parser trusts: they count from the end of the log.
+        # crashes.log entries carry no time this parser trusts: they count from the end of the log. The file is
+        # copied from the template with the rest of the data folder, so an entry of an earlier run ("unix time N,
+        # process P" before it, N before this run started) is not this run's: 8 old faults once failed a run that
+        # was closed 4 s after it started. A line before any header (a hand-written test file) still counts.
+        skipping = False
         for line in lines:
-            self.read_crash_line(line.strip(), self.last_at)
+            m = CRASH_HEADER.match(line)
+            if m:
+                skipping = int(m.group(1)) < self.start - CRASH_SLACK_S
+                continue
+            if not skipping:
+                self.read_crash_line(line.strip(), self.last_at)
 
     def event(self, name):
         return next((e for e in self.events if e.get("event") == name), None)
@@ -574,8 +592,76 @@ def summary(run):
     }
 
 
+def archive_csv(stream, columns, rows, *, dictionaries=False):
+    text = io.TextIOWrapper(stream, encoding="utf-8", newline="")
+    try:
+        if dictionaries:
+            writer = csv.DictWriter(text, fieldnames=columns, lineterminator="\n")
+            writer.writeheader()
+        else:
+            writer = csv.writer(text, lineterminator="\n")
+            writer.writerow(columns)
+        writer.writerows(rows)
+        text.flush()
+    finally:
+        text.detach()
+
+
+def archive_manifest(checksums):
+    return "".join(f"{checksum}  {name}\n" for name, checksum in sorted(checksums.items())).encode("ascii")
+
+
+def archive_digest(stream):
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_run_archive(path, checksums):
+    with zipfile.ZipFile(path) as archive:
+        if sorted(archive.namelist()) != sorted((*checksums, "SHA256SUMS")):
+            raise ValueError("unexpected run archive entries")
+        if archive.read("SHA256SUMS") != archive_manifest(checksums):
+            raise ValueError("run archive checksum manifest differs")
+        for name, expected in checksums.items():
+            with archive.open(name) as entry:
+                if archive_digest(entry) != expected:
+                    raise ValueError(f"run archive checksum differs for {name}")
+
+
+def write_run_archive(run, folder):
+    # Construct every entry from parsed numeric fields. Never walk the run folder or copy raw log text.
+    samples = (
+        ("frame-samples.csv", ("t_s", "fps", "draws", "dropped", "pipelines_making"), run.frames),
+        ("presents.csv", ("t_s",), ((t,) for t in run.presents)),
+        (SERIES, SERIES_COLUMNS, memory_rows(run)),
+    )
+    checksums = {}
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".run-", suffix=".partial", delete=False) as staged:
+        path = staged.name
+    try:
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, columns, rows in samples:
+                with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as stream:
+                    archive_csv(stream, columns, rows, dictionaries=name == SERIES)
+                    stream.seek(0)
+                    checksums[name] = archive_digest(stream)
+                    stream.seek(0)
+                    with archive.open(name, "w", force_zip64=True) as entry:
+                        for block in iter(lambda: stream.read(1024 * 1024), b""):
+                            entry.write(block)
+            archive.writestr(zipfile.ZipInfo("SHA256SUMS"), archive_manifest(checksums))
+        verify_run_archive(path, checksums)
+        os.replace(path, os.path.join(folder, "run.zip"))
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
 def main(argv):
-    if len(argv) != 3 or argv[1] not in ("state", "summary"):
+    archive = len(argv) == 4 and argv[1] == "summary" and argv[3] == "--archive"
+    if not archive and (len(argv) != 3 or argv[1] not in ("state", "summary")):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     run = Run(argv[2])
@@ -592,6 +678,12 @@ def main(argv):
     print(f"{v['result']}: {out['times']['world_s']:.0f} s in the world"
           + (f"; {', '.join(v['reasons'])}" if v["reasons"] else "")
           + (f" (warnings: {', '.join(v['warnings'])})" if v["warnings"] else ""))
+    if archive:
+        try:
+            write_run_archive(run, argv[2])
+        except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error) as error:
+            print(f"run.zip not written ({type(error).__name__})", file=sys.stderr)
+            return 2
     return {"PASS": 0, "FAIL": 1}.get(v["result"], 2)
 
 

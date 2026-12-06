@@ -116,6 +116,9 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
             return;
         }
+        // Where our own instructions are: a fault there is never the compiler's. Known before the handler is
+        // in place, so that no fault of ours is taken for the compiler's in between.
+        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         // SAFETY: a handler that lives as long as the process.
         let registered = unsafe { AddVectoredExceptionHandler(1, Some(crashed)) };
         if registered.is_null() {
@@ -124,10 +127,23 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             );
             return;
         }
-        // Where our own instructions are: a fault there is never the compiler's.
-        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         tracing::info!("the driver's compiler crashing on a worker is caught (LEONIDA_COMPILER_GUARD=0: not)");
     });
+}
+
+/// The workers of a slot made only for the hold on the title (`LEONIDA_PRECOMPILE_ALL_CORES`).
+static EXTRA: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+
+/// Marks the worker at `slot` as an extra one or not; the worker that replaces a lost one is marked as it was.
+pub(super) fn set_extra(slot: usize, extra: bool) {
+    if slot < MAX_SLOTS {
+        EXTRA[slot].store(extra, Ordering::Relaxed);
+    }
+}
+
+/// Whether the worker at `slot` is an extra one.
+pub(super) fn is_extra(slot: usize) -> bool {
+    slot < MAX_SLOTS && EXTRA[slot].load(Ordering::Relaxed)
 }
 
 /// The next worker's slot, for [`attach`].
@@ -279,7 +295,7 @@ pub(super) fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     let keys = keys.get_or_insert_with(|| {
         super::library::folder()
             .and_then(|dir| std::fs::read_to_string(dir.join(BAD_FILE)).ok())
-            .map_or_else(HashSet::new, |listed| parse_bad(&listed))
+            .map_or_else(HashSet::new, |listed| parse_bad_for(&listed, current_fingerprint().as_deref()))
     });
     f(keys)
 }
@@ -324,6 +340,27 @@ fn add_bad(listed: &mut HashSet<String>, dir: &Path, key: &str, note: &str) -> b
     true
 }
 
+/// The fingerprint `LEONIDA_WARM_BAD_FP=1` reads `warm-bad.txt` under: this run's translator and
+/// driver ([`super::known::fingerprint`]); none when the switch is off or the host is not up yet
+/// (then every line counts, the safe side).
+fn current_fingerprint() -> Option<String> {
+    (super::known::bad_fp_on() && crate::host::host().is_some()).then(super::known::fingerprint)
+}
+
+/// [`parse_bad`] for a run under `fingerprint`: a line `<key> fp=<other>` of another translator or
+/// driver does not keep its pipeline out (the precompile tried it again there); lines without a
+/// fingerprint do. `None`: every line, as [`parse_bad`].
+fn parse_bad_for(listed: &str, fingerprint: Option<&str>) -> HashSet<String> {
+    let Some(fingerprint) = fingerprint else { return parse_bad(listed) };
+    let comments_out: String = listed
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(|line| [line, "
+"])
+        .collect();
+    super::known::bad_keys(&comments_out, fingerprint).into_iter().map(str::to_owned).collect()
+}
+
 /// The keys `warm-bad.txt` lists: the first word of each line that is not a
 /// comment.
 fn parse_bad(listed: &str) -> HashSet<String> {
@@ -351,6 +388,25 @@ mod tests {
         // An illegal instruction, or a fault without an accessed address.
         assert!(!handles(0xc000_001d_u32 as i32, 2, 0x8, true));
         assert!(!handles(EXCEPTION_ACCESS_VIOLATION, 1, 0x8, true));
+    }
+
+    /// Under `LEONIDA_WARM_BAD_FP=1` a line of another fingerprint no longer keeps its pipeline out
+    /// of the run; one of this fingerprint, or without one, does.
+    #[test]
+    fn warm_bad_lines_of_another_fingerprint_do_not_keep_a_pipeline_out() {
+        let (a, b, c) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210", "00112233445566778899aabbccddeeff");
+        let (now, then) = ("00000000000000aa", "00000000000000bb");
+        let listed = format!("# {a}
+{a} fp={then} crashed
+{b} fp={now} crashed
+{c} exit code 1
+");
+        let kept = parse_bad_for(&listed, Some(now));
+        assert!(!kept.contains(a) && kept.contains(b) && kept.contains(c));
+        // Without a fingerprint (switch off): the first word of every line, as before.
+        let all = parse_bad_for(&listed, None);
+        assert!(all.contains(a) && all.contains(b) && all.contains(c));
+        assert_eq!(all, parse_bad(&listed));
     }
 
     /// A crashed pipeline is named in `warm-bad.txt` once, and reads back

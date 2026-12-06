@@ -9,16 +9,49 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import leonida_launcher as launcher  # noqa: E402
+
+
+# The launcher saves its settings to %APPDATA%\Leonida\launcher.json (config_path) and writes logs and copies under
+# %LOCALAPPDATA%. Tests that open the real window with load_settings patched used to save their fake settings
+# (data_dir a temp folder, game_dir "") into the real file of whoever ran them; every test of this module now sees a
+# throw-away APPDATA, LOCALAPPDATA and XDG_CONFIG_HOME.
+_HOME = tempfile.mkdtemp(prefix="leonida-test-home-")
+_SAVED_ENV = {}
+# Windows' shell folder API ignores APPDATA, so a test that opens the real window could still write the
+# "Mandy" shortcut to the desktop of whoever ran the suite. Point the module's default desktop at the
+# throw-away home; the shortcut tests that need a desktop already pass their own temporary one.
+_DESKTOP = os.path.join(_HOME, "Desktop")
+_SAVED_DESKTOP_DIR = launcher.deps.desktop_dir
+
+
+def setUpModule():
+    for name in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"):
+        _SAVED_ENV[name] = os.environ.get(name)
+        os.environ[name] = os.path.join(_HOME, name)
+    os.makedirs(_DESKTOP, exist_ok=True)
+    launcher.deps.desktop_dir = lambda: _DESKTOP
+
+
+def tearDownModule():
+    launcher.deps.desktop_dir = _SAVED_DESKTOP_DIR
+    for name, value in _SAVED_ENV.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    shutil.rmtree(_HOME, ignore_errors=True)
 
 
 def settings(**changes):
@@ -28,6 +61,9 @@ def settings(**changes):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_the_settings_file_is_not_the_real_one(self):
+        self.assertTrue(os.path.abspath(launcher.config_path()).startswith(os.path.abspath(_HOME)), launcher.config_path())
+
     def test_round_trip_and_line_endings(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "sub", "launcher.json")
@@ -158,7 +194,11 @@ class CommandTests(unittest.TestCase):
 
     def test_tools(self):
         self.assertEqual(launcher.tool_command("get_dlss", repo="R", windows=True)[:2], ["cmd", "/c"])
-        self.assertTrue(launcher.tool_command("build", repo="R", windows=True)[-1].endswith("build-nvidia.ps1"))
+        # Update Mandy and Rebuild the runtime build the release build PLAY runs (Diagnostic mode's diag one is built
+        # at its first start, by play-d3d12.ps1).
+        build = launcher.tool_command("build", repo="R", windows=True)
+        self.assertTrue(build[-3].endswith("build-nvidia.ps1"))
+        self.assertEqual(build[-2:], ["-Build", "release"])
         fidelityfx = launcher.tool_command("get_fidelityfx", repo="R", windows=True)
         self.assertEqual(fidelityfx[0], "powershell")
         self.assertEqual(fidelityfx[-1], os.path.join("R", "d3d12", "scripts", "get-amd-fidelityfx.ps1"))
@@ -1541,6 +1581,7 @@ class NeededFilesTests(unittest.TestCase):
         self.assertIn("fetches = needed_files(card, settings=settings)", source)
 
     FETCHER = ROOT / "d3d12" / "scripts" / "get-amd-fidelityfx.ps1"
+    UPSCALER = "amd_fidelityfx_upscaler_dx12.dll"
 
     def test_the_fetcher_pins_and_checks(self):
         text = self.FETCHER.read_text(encoding="utf-8")
@@ -1549,13 +1590,19 @@ class NeededFilesTests(unittest.TestCase):
         self.assertIn("[string]$Tag = 'v2.4.0'", text)
         self.assertIn("Get-AuthenticodeSignature", text)
         self.assertIn("Advanced Micro Devices", text)
-        # Only the two DLLs fsr.rs loads, each with a size and a git blob hash.
-        names = set(__import__("re").findall(r"'(amd_fidelityfx_\w+\.dll)' = @\{ Size = \d+; Blob = '[0-9a-f]{40}' \}",
-                                              text))
-        self.assertEqual(names, set(launcher.FIDELITYFX_DLLS))
+        # The two DLLs fsr.rs loads and, with -Upscaler, the one fsr4.rs loads, each with a size and a git blob hash.
+        names = set(__import__("re").findall(
+            r"'(amd_fidelityfx_\w+\.dll)' = @\{ Size = \d+; Blob = '[0-9a-f]{40}'(?:; Sha256 = '[0-9A-F]{64}')? \}", text))
+        self.assertEqual(names, set(launcher.FIDELITYFX_DLLS) | {self.UPSCALER})
         fsr = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "fsr.rs").read_text(encoding="utf-8")
         for name in launcher.FIDELITYFX_DLLS:
             self.assertIn(f'"{name}"', fsr)
+        # FSR 4's upscaler: fetched only when asked (-Upscaler), pinned by SHA-256 too, and the name fsr4.rs loads.
+        self.assertIn("[switch]$Upscaler", text)
+        self.assertIn("Sha256 = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE'", text)
+        self.assertIn("Get-FileHash $Path -Algorithm SHA256", text)
+        fsr4 = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "fsr4.rs").read_text(encoding="utf-8")
+        self.assertIn(f'"{self.UPSCALER}"', fsr4)
         # The structure versions fsr.rs speaks are v2.4.0's (frame generation 4.0.2, its DX12 swap chain 4.0.0).
         self.assertIn("const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;", fsr)
         self.assertIn("const SWAPCHAIN_VERSION: u32 = 4 << 22;", fsr)
@@ -1590,6 +1637,15 @@ class NeededFilesTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=120)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("No sizes and hashes are pinned", done.stdout)
+            # -Upscaler with a fake upscaler as well: nothing kept either.
+            with open(os.path.join(fake, self.UPSCALER), "wb") as f:
+                f.write(b"MZ not AMD's")
+            done = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                   os.path.join(scripts, "get-amd-fidelityfx.ps1"), "-Upscaler", "-From", fake],
+                                  capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("were not kept", done.stdout)
+            self.assertFalse(os.path.exists(os.path.join(kit, "bin")))
 
 
 class NoControlCharactersTests(unittest.TestCase):
@@ -1850,7 +1906,7 @@ class AdvancedOptionTests(unittest.TestCase):
         self.assertEqual(len(command), 6)
         script = os.path.join("R", "scripts", "play-d3d12.ps1")
         self.assertEqual(command[5], "& " + launcher.ps_quote(script) + " -Game 'C:\\it''s here' -Chosen 'Log' "
-                         "-More @{LEONIDA_X='o''k'; LEONIDA_D3D12_DRED='1'; LEONIDA_Y='2'}; exit $LASTEXITCODE")
+                         "-Log -More @{LEONIDA_X='o''k'; LEONIDA_D3D12_DRED='light'; LEONIDA_Y='2'}; exit $LASTEXITCODE")
         # Nothing to pass: the plain -File command, as before.
         self.assertIn("-File", launcher.play_command(settings(advanced="junk"), repo="R", windows=True))
 
@@ -1885,6 +1941,193 @@ class AdvancedOptionTests(unittest.TestCase):
         self.assertEqual((got["language"], got["dred"], got["advanced"], got["no_frame_gen"]), ("", False, "", False))
         kept = launcher.normalise({"language": "fr", "dred": True, "advanced": "LEONIDA_A=1"})
         self.assertEqual((kept["language"], kept["dred"], kept["advanced"]), ("fr", True, "LEONIDA_A=1"))
+
+
+class DredBannerTests(unittest.TestCase):
+    """The Play card's diagnostic banner: which LEONIDA_D3D12_DRED a normal PLAY runs (dred_next_play) and whether it
+    costs frames (dred_is_heavy)."""
+
+    def test_heavy_values(self):
+        for value in ("1", "light", "yes", " light "):
+            self.assertTrue(launcher.dred_is_heavy(value), value)
+        for value in ("faults", "0", "", None, " faults "):
+            self.assertFalse(launcher.dred_is_heavy(value), value)
+
+    def test_a_normal_start_runs_faults(self):
+        self.assertEqual(launcher.dred_next_play(settings(), {}), ("faults", "default"))
+        # The start script's own value: what a normal start runs when nothing else sets it.
+        text = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn("LEONIDA_D3D12_DRED = 'faults'", text)
+
+    def test_the_launcher_wins_over_the_menu_and_the_menu_over_the_script(self):
+        menu = {"LEONIDA_D3D12_DRED": "light"}
+        self.assertEqual(launcher.dred_next_play(settings(), menu), ("light", "menu"))
+        self.assertEqual(launcher.dred_next_play(settings(), {"LEONIDA_D3D12_DRED": ""}), ("", "menu"))
+        self.assertEqual(launcher.dred_next_play(settings(dred=True), menu), ("light", "setting"))
+        self.assertEqual(launcher.dred_next_play(settings(advanced="LEONIDA_D3D12_DRED=faults"), menu),
+                         ("faults", "advanced"))
+        # Settings' Crash tracing goes over the advanced options (extra_variables).
+        self.assertEqual(launcher.dred_next_play(settings(dred=True, advanced="LEONIDA_D3D12_DRED=1"), {}),
+                         ("light", "setting"))
+
+    def test_diagnostic_mode_writes_the_log_too(self):
+        self.assertIn("-Log", launcher.switch_args(settings(dred=True)))
+        self.assertNotIn("-Log", launcher.switch_args(settings()))
+        self.assertEqual(launcher.extra_variables(settings(dred=True))["LEONIDA_D3D12_DRED"], "light")
+
+    def test_the_game_shows_its_own_banner_for_the_same_values(self):
+        # host/hud.rs diag_mode: dred_on or dred_light, the values dred_is_heavy calls heavy.
+        text = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "host" / "hud.rs").read_text(encoding="utf-8")
+        self.assertIn("super::dred_on() || super::dred_light()", text)
+
+    def test_turning_off_the_advanced_value_leaves_the_rest(self):
+        text = "LEONIDA_A=1; LEONIDA_D3D12_DRED=1; LEONIDA_B=2"
+        self.assertEqual(launcher.merge_advanced(text, {launcher.DRED_VARIABLE: None}), "LEONIDA_A=1; LEONIDA_B=2")
+
+    def test_every_menu_value_is_known(self):
+        # The F1 menu's choices for the same variable: each is either heavy (the banner shows) or off.
+        text = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "host" / "menu.rs").read_text(encoding="utf-8")
+        line = next(x for x in text.splitlines() if '"LEONIDA_D3D12_DRED"' in x)
+        values = re.findall(r'\("([^"]*)", "', line)
+        self.assertTrue(values)
+        self.assertEqual([v for v in values if not launcher.dred_is_heavy(v)], [""])
+
+
+class RuntimeBuildTests(unittest.TestCase):
+    """PLAY runs the release build of leonida.exe; what needs the diagnostics feature runs the diag build and shows
+    Diagnostic mode (runtime_build), so no setting stops working on the release build without the player seeing it."""
+
+    def test_a_normal_start_runs_the_release_build(self):
+        self.assertEqual(launcher.runtime_build(settings(), {}), ("release", []))
+        # DRED's own cheap value, the advanced options' or an empty menu value: still a normal start.
+        self.assertEqual(launcher.runtime_build(settings(advanced="LEONIDA_D3D12_DRED=faults"), {})[0], "release")
+        self.assertEqual(launcher.runtime_build(settings(), {"LEONIDA_D3D12_DRED": ""})[0], "release")
+        # -Log alone does not need the diag build: the release build writes the log too (INFO lines).
+        self.assertEqual(launcher.runtime_build(settings(log=True), {})[0], "release")
+
+    def test_what_needs_diagnostics_runs_the_diag_build(self):
+        self.assertEqual(launcher.runtime_build(settings(), {}, diagnostic=True), ("diag", ["diagnostic"]))
+        self.assertEqual(launcher.runtime_build(settings(dred=True), {}), ("diag", ["dred"]))
+        self.assertEqual(launcher.runtime_build(settings(advanced="LEONIDA_D3D12_DRED=light"), {}), ("diag", ["dred"]))
+        self.assertEqual(launcher.runtime_build(settings(), {"LEONIDA_D3D12_DRED": "light"}), ("diag", ["dred"]))
+        self.assertEqual(launcher.runtime_build(settings(capture=True), {}), ("diag", ["capture"]))
+        self.assertEqual(launcher.runtime_build(settings(dred=True, capture=True), {}, diagnostic=True),
+                         ("diag", ["diagnostic", "dred", "capture"]))
+
+    def test_the_runtime_reads_them_with_diagnostics_only(self):
+        """Why each reason needs the diag build: the runtime's reads are behind the diagnostics feature."""
+        gpu = ROOT / "d3d12" / "crates" / "leonida-gpu" / "src"
+        host = (gpu / "host.rs").read_text(encoding="utf-8")
+        self.assertIn('cfg!(feature = "diagnostics")', host[host.index("fn dred_on"):][:600])
+        lib = (gpu / "lib.rs").read_text(encoding="utf-8")
+        self.assertRegex(lib, r'#\[cfg\(all\(windows, feature = "diagnostics"\)\)\]\s*(pub )?mod capture;')
+
+    def test_play_passes_the_build(self):
+        command = launcher.play_command(settings(game_dir="D:/Games/TheGame"), repo="R", windows=True, build="release")
+        self.assertEqual(command[command.index("-Build") + 1], "release")
+        self.assertNotIn("-Build", launcher.play_command(settings(game_dir="D:/Games/TheGame"), repo="R",
+                                                         windows=True))
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        play = source[source.index("        def play(self, diagnostic=False"):source.index("        def start_game(")]
+        self.assertIn("runtime_build(self.settings, read_menu_settings(REPO), diagnostic)", play)
+        self.assertIn("build=build", play)
+
+    def test_the_start_scripts_take_the_build(self):
+        wrapper = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
+        self.assertIn("[ValidateSet('diag', 'release')][string]$Build = 'diag'", wrapper)
+        self.assertIn("$launch = @{ Exe = $title; Build = $Build;", wrapper)
+        self.assertIn('& (Join-Path $runtime "scripts\\build-nvidia.ps1") -Build $Build', wrapper)
+        # Never stuck without a release build: a diag one already here runs, and that is said.
+        self.assertIn("this start runs the diag build already here", wrapper)
+        # A diag build older than the release one (Update Mandy builds the release one only) is made again first.
+        self.assertIn("(Get-Item $releaseExe).LastWriteTime -gt (Get-Item $exe).LastWriteTime", wrapper)
+        nvidia = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn("& (Join-Path $PSScriptRoot 'build-nvidia.ps1') -Build $Build", nvidia)
+        self.assertIn("$sharedD3d12 = Join-Path $root 'target\\diag\\D3D12'", nvidia)
+        build = (ROOT / "d3d12" / "scripts" / "build-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn("cargo build --locked --profile $Build -p leonida", build)
+        self.assertIn("$diagnostics = if ($Build -eq 'diag') { 'diagnostics,' } else { '' }", build)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows PowerShell")
+    def test_play_d3d12_falls_back_and_refreshes(self):
+        """scripts/play-d3d12.ps1 run with stand-ins for build-nvidia.ps1 (records its -Build, exits with
+        TEST_BUILD_STATUS) and play-nvidia.ps1 (prints the build it was handed): a release build that cannot be made
+        falls back to a diag one already here; a diag build older than the release one is built again first."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "scripts").mkdir()
+            shutil.copyfile(ROOT / "scripts" / "play-d3d12.ps1", base / "scripts" / "play-d3d12.ps1")
+            stand_ins = base / "d3d12" / "scripts"
+            stand_ins.mkdir(parents=True)
+            (stand_ins / "build-nvidia.ps1").write_text(
+                "param([string]$Build)\nWrite-Host \"BUILD $Build\"\nexit [int]$env:TEST_BUILD_STATUS\n", encoding="utf-8")
+            (stand_ins / "play-nvidia.ps1").write_text(
+                "param([string]$Exe, [string]$Build, [switch]$NoSmoothMotion, [hashtable]$More, [switch]$SeriesX,\n"
+                "      [string]$Lowest, [string[]]$Typed)\nWrite-Host \"PLAY $Build\"\n", encoding="utf-8")
+            game = base / "game"
+            game.mkdir()
+            (game / "game_scarlett_master.exe").write_bytes(b"")
+            target = base / "d3d12" / "target"
+
+            def start(build, status):
+                env = dict(os.environ, TEST_BUILD_STATUS=str(status), LOCALAPPDATA=str(base / "data"))
+                done = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                     str(base / "scripts" / "play-d3d12.ps1"), "-Game", str(game), "-Data", str(base / "data"),
+                     "-Build", build], env=env, capture_output=True, text=True, timeout=60)
+                return done.returncode, done.stdout + done.stderr
+
+            def exe(build, age):
+                path = target / build / "leonida.exe"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"MZ")
+                os.utime(path, (time.time() - age, time.time() - age))
+
+            exe("diag", 100)
+            code, out = start("release", 1)   # no release build, and it cannot be made: the diag one runs
+            self.assertEqual(code, 0, out)
+            self.assertIn("BUILD release", out)
+            self.assertIn("this start runs the diag build already here", out)
+            self.assertIn("PLAY diag", out)
+            exe("release", 10)                # the release build is newer than the diag one (an update)
+            code, out = start("release", 0)
+            self.assertEqual((code, "BUILD" in out, "PLAY release" in out), (0, False, True), out)
+            code, out = start("diag", 1)      # Diagnostic mode: built again first; when that fails, the old one runs
+            self.assertEqual(code, 0, out)
+            self.assertIn("BUILD diag", out)
+            self.assertIn("this start runs the older one already here", out)
+            self.assertIn("PLAY diag", out)
+            exe("diag", 0)                    # up to date: nothing built
+            code, out = start("diag", 1)
+            self.assertEqual((code, "BUILD" in out, "PLAY diag" in out), (0, False, True), out)
+            shutil.rmtree(target / "diag")    # neither can be made: the start stops and says why
+            (target / "release" / "leonida.exe").unlink()
+            code, out = start("release", 1)
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("building leonida.exe failed", out)
+
+    def test_an_update_rebuilds_the_release_build(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        update = source[source.index("def rebuild_if_changed("):source.index("# ------", source.index(
+            "def rebuild_if_changed("))]
+        self.assertIn('tool_command("build", repo)', update)   # -Build release (test_tools)
+        self.assertIn("rebuilding the runtime's release build", update)
+
+    def test_the_d3d12_folder_of_every_build(self):
+        folders = launcher.d3d12_folders("R")
+        self.assertEqual(folders[0], launcher.d3d12_folder("R"))
+        self.assertIn(os.path.join("R", "d3d12", "target", "release", "D3D12"), folders)
+        dirs = launcher.screenshot_dirs("R")
+        self.assertEqual(dirs[:2], [os.path.join("R", "d3d12", "target", b, "screenshots") for b in ("diag", "release")])
+
+    def test_the_saved_panel_says_what_the_release_build_does(self):
+        values = {"LEONIDA_PANEL": "1", "LEONIDA_FPS_CAP": "60"}
+        plain = launcher.menu_lines(values)
+        self.assertEqual(launcher.menu_lines(values, "diag"), plain)
+        release = launcher.menu_lines(values, "release")
+        self.assertIn("not at start in the normal build", release[0])
+        self.assertEqual(release[1], plain[1])
+        self.assertEqual(launcher.menu_lines({"LEONIDA_PANEL": "0"}, "release"), launcher.menu_lines({"LEONIDA_PANEL": "0"}))
 
 
 class NewControlsTests(unittest.TestCase):
@@ -2556,6 +2799,7 @@ class LanguageTests(unittest.TestCase):
         found |= {ast.literal_eval(named["DEPS_REASON"]), ast.literal_eval(named["GIT_ONLY_NOTE"])}
         found |= set(ast.literal_eval(named["STATE_TEXTS"]))
         found |= set(ast.literal_eval(named["MENU_LABELS"]).values())
+        found |= set(ast.literal_eval(named["MENU_RELEASE_NOTES"]).values())   # beside a value, on the release build
         # The Controls page's actions and groups.
         found |= {m[1] for table in ast.literal_eval(named["KBM_MEANINGS"]).values() for m in table}
         found |= set(ast.literal_eval(named["KBM_GROUP_NAMES"]).values())
@@ -2740,6 +2984,87 @@ class LauncherBatTests(unittest.TestCase):
         self.assertIn('call set "RC=%%errorlevel%%"', run[0])
         self.assertIn("exit /b !RC!", run[0])
         self.assertNotIn("call :", run[0])
+        # The windowed start is one line too: started, then the script ends on that same line.
+        windowed = [line for line in raw.decode("ascii").split("\r\n") if line.startswith("if defined PYW_EXE")]
+        self.assertEqual(len(windowed), 1)
+        self.assertIn('start "" "%PYW_EXE%"', windowed[0])
+        self.assertIn("&& exit /b 0)", windowed[0])
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("py"), "needs cmd.exe and the py launcher")
+    def test_the_window_runs_on_pythonw_and_the_console_stays_only_when_asked(self):
+        # A stub launcher that writes which Python ran it, with what: no window opens.
+        stub = ("import os, sys\n"
+                "with open(os.path.join(os.path.dirname(__file__), 'ran.txt'), 'a') as f:\n"
+                "    f.write(os.path.basename(sys.executable).lower() + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+                "raise SystemExit(3 if sys.argv[1:] else 0)\n")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "tools").mkdir()
+            shutil.copy2(ROOT / "Launcher.bat", Path(td) / "Launcher.bat")
+            (Path(td) / "tools" / "leonida_launcher.py").write_text(stub, encoding="utf-8", newline="\n")
+            ran = Path(td) / "tools" / "ran.txt"
+
+            def start(args="", **env):
+                environ = {k: v for k, v in os.environ.items() if k != "LEONIDA_LAUNCHER_CONSOLE"}
+                environ.update(LEONIDA_NO_PAUSE="1", LEONIDA_PY_INSTALL_DRYRUN="1", **env)
+                code = subprocess.run(f'cmd.exe /d /c call "{Path(td) / "Launcher.bat"}" {args}', env=environ,
+                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=60).returncode
+                for _ in range(100):   # pythonw runs on after the batch ended
+                    if ran.exists():
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.2)
+                line = ran.read_text(encoding="utf-8").strip()
+                ran.unlink()
+                return code, line
+
+            self.assertEqual(start(), (0, "pythonw.exe"))
+            self.assertEqual(start("--update x"), (3, "python.exe --update x"))   # its exit code comes back
+            self.assertEqual(start(LEONIDA_LAUNCHER_CONSOLE="1"), (0, "python.exe"))
+            self.assertEqual(start(LEONIDA_LAUNCHER_CONSOLE="0"), (0, "pythonw.exe"))
+
+
+class WindowlessTests(unittest.TestCase):
+    """Without a console (pythonw from Launcher.bat, the installed app): errors before the window go to a log file and
+    a message box, and the console programs the launcher runs for their output open no window of their own."""
+
+    def test_the_error_log_is_in_the_logs_folder(self):
+        path = launcher.error_log_path({"LOCALAPPDATA": "L", "XDG_DATA_HOME": "L"}, now=0)
+        self.assertEqual(os.path.dirname(path), os.path.join("L", "Leonida", "logs"))
+        self.assertRegex(os.path.basename(path), r"^launcher-error-\d{8}-\d{6}\.log$")
+
+    def test_an_error_without_a_console_is_logged_and_shown(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "logs", "launcher-error-x.log")
+            shown = []
+            with patch.object(sys, "stderr", None):
+                self.assertEqual(launcher.report_startup_error("Traceback: boom", path, box=shown.append), path)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "Traceback: boom\n")
+            self.assertEqual(len(shown), 1)
+            self.assertIn(path, shown[0])
+            self.assertIn("Traceback: boom", shown[0])
+            # With a console the traceback is printed there, no box.
+            err = io.StringIO()
+            with patch.object(sys, "stderr", err):
+                launcher.report_startup_error("again", path, box=shown.append)
+            self.assertEqual(len(shown), 1)
+            self.assertIn("again", err.getvalue())
+
+    def test_the_hook_reports_an_uncaught_error(self):
+        seen = []
+        with patch.object(launcher, "report_startup_error", seen.append):
+            try:
+                raise ValueError("no Tcl")
+            except ValueError:
+                launcher.windowless_excepthook(*sys.exc_info())
+        self.assertIn("ValueError: no Tcl", seen[0])
+
+    def test_console_programs_get_no_window_without_a_console(self):
+        self.assertEqual(launcher.quiet_child(windows=False, shown=lambda: False), {})
+        self.assertEqual(launcher.quiet_child(windows=True, shown=lambda: True), {})   # a terminal: shared
+        if os.name == "nt":
+            self.assertEqual(launcher.quiet_child(windows=True, shown=lambda: False),
+                             {"creationflags": subprocess.CREATE_NO_WINDOW, "stdin": subprocess.DEVNULL})
 
 
 class InstalledAppTests(unittest.TestCase):
@@ -2807,7 +3132,7 @@ class InstalledAppTests(unittest.TestCase):
         self.assertTrue(launcher.is_mandy_repo(str(ROOT)))
         self.assertEqual(launcher.default_repo_dir({"LOCALAPPDATA": "L"}), os.path.join("L", "Mandy", "repo"))
         self.assertEqual(launcher.clone_command("git", "F"),
-                         ["git", "clone", "--branch", "main", "https://git.leonida.now/leonida/mandy.git", "F"])
+                         ["git", "clone", "--branch", "main", "https://clearfieldswimming.com/leonida/mandy.git", "F"])
 
     def test_the_repository_s_zip_is_unpacked_without_its_top_folder(self):
         import zipfile
@@ -2826,7 +3151,7 @@ class InstalledAppTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.unpack_source_zip(evil, os.path.join(tmp, "repo2"))
             self.assertFalse(os.path.exists(os.path.join(tmp, "outside.txt")))
-        self.assertEqual(launcher.MAIN_ZIP, "https://git.leonida.now/leonida/mandy/archive/main.zip")
+        self.assertEqual(launcher.MAIN_ZIP, "https://clearfieldswimming.com/leonida/mandy/archive/main.zip")
 
     def test_the_frozen_app_starts_itself_and_finds_a_python(self):
         exe = os.path.join("C:", os.sep, "Mandy", "Mandy.exe")
@@ -2872,12 +3197,14 @@ class BuildToolsTests(unittest.TestCase):
         self.assertNotIn("build_tools", launcher.DEFAULTS)
         self.assertNotIn("build_tools", launcher.normalise({"build_tools": "no"}))
         self.assertFalse(hasattr(launcher, "tools_plan"))
-        with tempfile.TemporaryDirectory() as repo:
-            self.assertFalse(launcher.runtime_built(repo))
-            exe = os.path.join(repo, "d3d12", "target", "diag", "leonida.exe")
-            os.makedirs(os.path.dirname(exe))
-            Path(exe).write_bytes(b"MZ")
-            self.assertTrue(launcher.runtime_built(repo))
+        for build in ("diag", "release"):   # either build counts: play-d3d12.ps1 falls back to a diag one
+            with tempfile.TemporaryDirectory() as repo:
+                self.assertFalse(launcher.runtime_built(repo))
+                exe = os.path.join(repo, "d3d12", "target", build, "leonida.exe")
+                os.makedirs(os.path.dirname(exe))
+                Path(exe).write_bytes(b"MZ")
+                self.assertTrue(launcher.runtime_built(repo))
+                self.assertEqual(launcher.built_runtime(repo), exe)
 
     def test_cargo_where_build_nvidia_finds_it(self):
         name = "cargo.exe" if launcher.WINDOWS else "cargo"
@@ -3189,6 +3516,15 @@ class DesktopShortcutTests(unittest.TestCase):
     """From source (Launcher.bat), the "Mandy" desktop shortcut: offered once, never over an existing one, never in
     the installed app (Mandy Setup made its own), and Tools can make it later."""
 
+    def test_the_default_desktop_is_temporary(self):
+        self.assertEqual(launcher.deps.desktop_dir(), _DESKTOP)
+
+    def test_the_default_shortcut_uses_the_temporary_desktop(self):
+        made = []
+        lnk = launcher.make_desktop_shortcut(create=lambda *a: made.append(a), icon=lambda _r: "I.ico")
+        self.assertEqual(lnk, os.path.join(_DESKTOP, "Mandy.lnk"))
+        self.assertEqual(made[0][0], lnk)
+
     def test_offered_once_from_source_only(self):
         settings = launcher.normalise({})
         self.assertTrue(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=True))
@@ -3251,6 +3587,17 @@ class DesktopShortcutTests(unittest.TestCase):
             self.assertIn("ProjectLeonida.Mandy".encode("utf-16-le"), data)
             with self.assertRaises(FileExistsError):
                 launcher.deps.create_shortcut(lnk, "x", "", "", "", "x")
+
+
+class NvCacheRefreshTests(unittest.TestCase):
+    """The NVIDIA shader-cache probe runs on a thread; its result is scheduled on the Tk root."""
+
+    def test_the_probe_schedules_its_result_on_the_root(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        start = source.index("def read():\n                value, ink = nv_cache_status")
+        block = source[start:start + 500]
+        self.assertIn("self.root.after(0, lambda: (self.nv_cache_var.set(value)", block)
+        self.assertNotIn("self.after(0, lambda:", block)
 
 
 class GamePathTests(unittest.TestCase):
@@ -3387,7 +3734,7 @@ class RepoSourceTests(unittest.TestCase):
     def test_set_origin_touches_origin_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.mkdir(os.path.join(tmp, ".git"))
-            git = FakeGit({"remote": (0, lambda a: "https://git.leonida.now/leonida/mandy.git\n"
+            git = FakeGit({"remote": (0, lambda a: "https://clearfieldswimming.com/leonida/mandy.git\n"
                                        if a[1] == "get-url" else "")})
             self.assertEqual(launcher.set_origin(tmp, "https://codeberg.org/team/mandy", git), (True, ""))
             self.assertEqual(git.calls[-1], ("remote", "set-url", "origin", "https://codeberg.org/team/mandy"))
@@ -3850,7 +4197,7 @@ class RepoBranchTests(unittest.TestCase):
 
     def test_the_archive_follows_the_branch(self):
         self.assertEqual(launcher.archive_url(launcher.DEFAULT_REPO, "dev"),
-                         "https://git.leonida.now/leonida/mandy/archive/dev.zip")
+                         "https://clearfieldswimming.com/leonida/mandy/archive/dev.zip")
         self.assertEqual(launcher.archive_url("https://github.com/ProjectLeonida/mandy", "dev"),
                          "https://github.com/ProjectLeonida/mandy/archive/refs/heads/dev.zip")
         # An unknown host: its archive address only when it answers Gitea's or Forgejo's API.
@@ -4179,20 +4526,21 @@ class SourceGoneTests(unittest.TestCase):
         self.assertIn("self.check_updates(fetch=True, manual=True)", source)
 
 class NewDefaultSourceTests(unittest.TestCase):
-    """git.leonida.now is the default update source; clones still following the project's earlier GitHub homes move
-    there by themselves, a player's own address never does."""
+    """clearfieldswimming.com is the default update source; clones still following one of the project's earlier homes
+    (the two on GitHub, then git.leonida.now) move there by themselves, a player's own address never does."""
 
     def test_the_default_is_the_new_host(self):
-        self.assertEqual(launcher.DEFAULT_REPO, "https://git.leonida.now/leonida/mandy")
+        self.assertEqual(launcher.DEFAULT_REPO, "https://clearfieldswimming.com/leonida/mandy")
         self.assertEqual(launcher.plain_repo(launcher.REPO_URL), launcher.DEFAULT_REPO)
         self.assertEqual(launcher.source_url({}), launcher.REPO_URL)
         self.assertEqual(launcher.source_branch({}), "main")
-        self.assertIn("git.leonida.now/leonida/mandy", launcher.about_source_line({}) if hasattr(
+        self.assertIn("clearfieldswimming.com/leonida/mandy", launcher.about_source_line({}) if hasattr(
             launcher, "about_source_line") else launcher.DEFAULT_REPO)
 
     def test_old_defaults_count_as_not_set(self):
         for old in ("https://github.com/ProjectLeonida/mandy", "https://github.com/ProjectLeonida/mandy.git",
-                    "https://github.com/OreoFR/leonida", "https://github.com/OreoFR/leonida.git/"):
+                    "https://github.com/OreoFR/leonida", "https://github.com/OreoFR/leonida.git/",
+                    "https://git.leonida.now/leonida/mandy", "https://git.leonida.now/leonida/mandy.git"):
             self.assertTrue(launcher.is_old_default(old), old)
             self.assertTrue(launcher.is_default_repo(old), old)
             self.assertEqual(launcher.source_url({"repo_url": old}), launcher.REPO_URL)
@@ -4210,7 +4558,7 @@ class NewDefaultSourceTests(unittest.TestCase):
 
     def test_migration_from_each_old_github_home(self):
         for old in ("https://github.com/ProjectLeonida/mandy.git", "https://github.com/OreoFR/leonida.git",
-                    "https://github.com/ProjectLeonida/mandy"):
+                    "https://github.com/ProjectLeonida/mandy", "https://git.leonida.now/leonida/mandy.git"):
             with tempfile.TemporaryDirectory() as tmp:
                 os.mkdir(os.path.join(tmp, ".git"))
                 git, calls = self._git(old)
@@ -4231,7 +4579,7 @@ class NewDefaultSourceTests(unittest.TestCase):
             git, calls = self._git("https://codeberg.org/team/mandy.git")   # origin already elsewhere
             self.assertEqual(launcher.migrate_origin(tmp, "", git), "")
             self.assertEqual(calls, [("remote", "get-url", "origin")])
-            git, calls = self._git("https://git.leonida.now/leonida/mandy.git")   # already moved
+            git, calls = self._git("https://clearfieldswimming.com/leonida/mandy.git")   # already moved
             self.assertEqual(launcher.migrate_origin(tmp, "", git), "")
         with tempfile.TemporaryDirectory() as tmp:   # a zip copy: nothing to move
             git, calls = self._git("https://github.com/ProjectLeonida/mandy.git")
@@ -4475,7 +4823,9 @@ class BranchMenuTests(unittest.TestCase):
         from_beta = launcher.branch_menu_plan(custom, "beta", "main", beta_present=True)
         self.assertEqual(from_beta["then"], "restart")
         own = launcher.branch_menu_plan(custom, "beta", "feature/x", beta_present=True)
-        self.assertEqual((own["action"], own["changes"]), ("main", {"channel": "main"}))
+        # The custom branch picked from beta: the restarted main copy is moved to it (start_update_due).
+        self.assertEqual((own["action"], own["changes"]),
+                         ("main", {"channel": "main", "update_on_start": "feature/x"}))
 
     def test_choosing_runs_the_existing_update_path(self):
         calls = []

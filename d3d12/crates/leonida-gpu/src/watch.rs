@@ -798,6 +798,12 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         if failed {
             return None;
         }
+        if crate::classes::on() {
+            use crate::classes::{Kind, note, note_runs};
+            let (at, len) = (first * PAGE, (last - first) * PAGE);
+            note(Kind::Watch, at, len, len);
+            note_runs(Kind::Written, found[..count].iter().copied(), KERNEL_PAGE);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(12, count as u64);
@@ -1362,6 +1368,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                     written = Some(pages);
                 }
             }
+            if crate::classes::on()
+                && let Some(pages) = &written
+            {
+                use crate::classes::{Kind, note, note_runs};
+                note(Kind::Watch, first * PAGE, (last - first) * PAGE, (last - first) * PAGE);
+                note_runs(Kind::Written, pages.iter().map(|p| p.0 * PAGE), PAGE);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1403,7 +1416,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // now on. (The range is still held: no other asking of any of it came
     // between.)
     if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        publish(pages.iter().map(|p| p.0));
     }
     Some(answer)
 }
@@ -2046,12 +2059,12 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
-fn publish(pages: &[usize]) {
+fn publish(pages: impl IntoIterator<Item = usize>) {
     if port_guard() {
         // A block's claim while its bit is set: a fault opening it meanwhile
         // clears the bit after this sets it, never before.
         let g = guards_shared();
-        for &page in pages {
+        for page in pages {
             let _claim = Claims::wait_for(&[page]);
             if g.clean.contains(page) || g.held.contains(page) {
                 PUBLISHED.set(page);
@@ -2063,7 +2076,7 @@ fn publish(pages: &[usize]) {
         return;
     }
     let g = guards();
-    for &page in pages {
+    for page in pages {
         if g.clean.contains(page) || g.held.contains(page) {
             PUBLISHED.set(page);
             // (Put there since: whoever did clears the bit after this is
@@ -3601,6 +3614,8 @@ pub(crate) static UNGUARD_RUNS: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // What the title said it would not write again is written, by us: it is not final any more.
+    crate::finals::written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3628,6 +3643,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::finals::written(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3718,6 +3734,8 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    // What the title said it would not write again is remapped, freed or written: not final any more.
+    crate::finals::written(at, len);
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
@@ -4002,11 +4020,23 @@ pub(crate) fn changes() -> u64 {
 /// said `since`. If the runtime changed a mapping in that time, the pages
 /// may have been away for that moment only ([`MAPPING`]): again, when the
 /// change is done. Whether `f` did it.
-pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> bool {
+pub(crate) fn again_after_change(since: u64, f: impl FnMut() -> bool) -> bool {
+    again_after_change_by(since, bounded_waits(), changes, f)
+}
+
+/// [`again_after_change`] with `changes` and the thread's [`bounded_waits`] given.
+///
+/// Bounded, a change of mapping under way is not waited for: a read or write of a range this thread
+/// holds by name ([`title_memory_reading_range`]) cannot have met a change that touches it (none
+/// began or goes on there while it is held), so what failed is not a gap of such a change, and
+/// waiting for one elsewhere would only make this thread, which may hold the tickets' lock
+/// (`texback`), stand in the way of that change (it takes that lock to tell what it unmaps) for up to
+/// a second a try.
+fn again_after_change_by(since: u64, bounded: bool, changes: impl Fn() -> u64, mut f: impl FnMut() -> bool) -> bool {
     let mut since = since;
     for _ in 0..4 {
-        let now = change_done();
-        if now == since {
+        let now = if bounded { changes() } else { change_done_by(&changes) };
+        if now == since || bounded && !now.is_multiple_of(2) {
             return false;
         }
         since = now;
@@ -4015,6 +4045,34 @@ pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> boo
         }
     }
     false
+}
+
+thread_local! {
+    /// How many named range holds ([`BoundedWaits`]) this thread has taken.
+    static BOUNDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread holds a range by name and so does not wait for changes of mapping elsewhere
+/// ([`again_after_change_by`]).
+pub(crate) fn bounded_waits() -> bool {
+    BOUNDED.get() > 0
+}
+
+/// While it lives, [`again_after_change`] on this thread waits for no change of mapping.
+#[must_use]
+pub(crate) struct BoundedWaits;
+
+impl BoundedWaits {
+    pub(crate) fn begin() -> BoundedWaits {
+        BOUNDED.set(BOUNDED.get() + 1);
+        BoundedWaits
+    }
+}
+
+impl Drop for BoundedWaits {
+    fn drop(&mut self) {
+        BOUNDED.set(BOUNDED.get().saturating_sub(1));
+    }
 }
 
 /// Returns when the change of a mapping that is under way, if one is, is
@@ -4034,7 +4092,7 @@ pub(crate) fn change_over() {
 }
 
 /// [`changes`], when no change is under way (or one has been for a second).
-fn change_done() -> u64 {
+fn change_done_by(changes: &impl Fn() -> u64) -> u64 {
     let mut tries = 0;
     let mut started = None;
     loop {
@@ -4278,8 +4336,90 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // What the title said it would not write again is remapped, freed or written: not final any more.
+    crate::finals::written(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
+}
+
+/// Runs `f`, a page-mapping copy of the runtime's (`xmem::map_aliases`, the
+/// second step of `xmem::map_aliases_later`): the ranges
+/// [`title_memory_unmapping`] is told in it leave the hardware ray tracing's
+/// tables once, at its end, before the call returns to the title, rather
+/// than a walk of every table per view (`LEONIDA_HWRT_FREED_GATHERED`, on
+/// unless `0`: `crate::hwrt::freed_gathered`). After Darner
+/// (TrustNo1/Darner, GPL-3.0-or-later) commit 7a9d3fd by f41.
+pub fn title_memory_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
+    let _freed = FreedGathered::begin(crate::hwrt::FreedBy::Aliases);
+    f()
+}
+
+/// [`title_memory_freed_gathered`] for `XMemMapPhysicalPagesScatter`
+/// (`LEONIDA_HWRT_FREED_GATHERED_SCATTER`): the same, counted apart in the
+/// hardware RT's 5 s lines (`crate::hwrt::report_line`).
+pub fn title_memory_scatter_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
+    let _freed = FreedGathered::begin(crate::hwrt::FreedBy::Scatter);
+    f()
+}
+
+thread_local! {
+    /// While [`title_memory_freed_gathered`] runs on this thread (how deep),
+    /// the ranges [`title_memory_unmapping`] was told, for the ray tracing's
+    /// tables at its end at once.
+    static FREED: std::cell::RefCell<(usize, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// Whether `[at, at + len)` waits for the end of the page-mapping copy this
+/// thread is in (kept in [`FREED`]); false outside one.
+fn freed_later(at: usize, len: usize) -> bool {
+    FREED.with(|f| {
+        let mut f = f.borrow_mut();
+        let inside = f.0 > 0;
+        if inside {
+            f.1.push((at as u64, len as u64));
+        }
+        inside
+    })
+}
+
+/// [`FREED`] for the time it lives; the outermost hands the ranges to the ray
+/// tracing as it goes, after the copy's changes and before its call returns
+/// (counted as the outermost copy's kind).
+struct FreedGathered(bool, crate::hwrt::FreedBy);
+
+impl FreedGathered {
+    fn begin(by: crate::hwrt::FreedBy) -> Self {
+        let on = crate::hwrt::freed_gathered();
+        if on {
+            FREED.with(|f| f.borrow_mut().0 += 1);
+        }
+        Self(on, by)
+    }
+}
+
+impl Drop for FreedGathered {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let freed = FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            f.0 -= 1;
+            if f.0 == 0 { std::mem::take(&mut f.1) } else { Vec::new() }
+        });
+        if !freed.is_empty() {
+            #[cfg(test)]
+            HANDED.with(|h| h.borrow_mut().push(freed.clone()));
+            crate::hwrt::note_freed_scope(self.1);
+            crate::hwrt::title_memory_freed_many(&freed, self.1);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread handed to the ray tracing's tables, a walk at a time.
+    static HANDED: std::cell::RefCell<Vec<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4289,8 +4429,14 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // Inside a page-mapping copy ([`title_memory_freed_gathered`]): at its
+    // end, with the rest of its ranges.
     #[cfg(windows)]
-    crate::hwrt::title_memory_freed(at, len);
+    if len != 0 && !freed_later(at, len) {
+        #[cfg(test)]
+        HANDED.with(|h| h.borrow_mut().push(vec![(at as u64, len as u64)]));
+        crate::hwrt::title_memory_freed(at, len);
+    }
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -4315,6 +4461,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // What the title said it would not write again is remapped, freed or written: not final any more. A length
+    // of 0 is the whole allocation at `at` (a release): found only if a final range may lie there.
+    if len != 0 {
+        crate::finals::written(at, len);
+    } else if at != 0 && crate::finals::touches(at, usize::MAX) {
+        crate::finals::written(at, allocation_end(at, at).saturating_sub(at));
+    }
     let mut alloc_end = None;
     let resolve_end = |cached: &mut Option<usize>| -> usize {
         if at == 0 {
@@ -4410,6 +4563,8 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
+    // The alias pool's shared host copies over pages it no longer shows (`LEONIDA_ALIAS_SHARE=1`).
+    crate::poolshare::remapped(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
@@ -4834,6 +4989,44 @@ mod parts_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A thread that holds a range by name does not stand for a second behind a change of mapping
+    /// elsewhere after a failed copy (the tickets' lock it may hold is one that change asks for); one that
+    /// holds nothing waits for the change to end, as before.
+    #[test]
+    fn a_bounded_retry_does_not_wait_for_a_change_under_way() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // A change is under way (odd) for good, as far as this thread sees.
+        let under_way = AtomicU64::new(7);
+        let tries = AtomicU64::new(0);
+        let began = std::time::Instant::now();
+        let again = again_after_change_by(6, true, || under_way.load(Ordering::SeqCst), || {
+            tries.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        assert!(!again && tries.load(Ordering::SeqCst) == 0, "no retry while a change is under way");
+        assert!(began.elapsed().as_millis() < 500, "and no wait for it");
+        // A change that ended since: one retry, with no wait either.
+        let done = AtomicU64::new(8);
+        assert!(again_after_change_by(6, true, || done.load(Ordering::SeqCst), || true));
+        assert!(!again_after_change_by(8, true, || done.load(Ordering::SeqCst), || true));
+        // Unbounded, the change under way is waited for; it ends after a moment here.
+        let moving = AtomicU64::new(7);
+        let ends = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                moving.store(8, Ordering::SeqCst);
+            });
+            again_after_change_by(6, false, || moving.load(Ordering::SeqCst), || true)
+        });
+        assert!(ends);
+        // The thread's own state.
+        assert!(!bounded_waits());
+        let held = BoundedWaits::begin();
+        assert!(bounded_waits());
+        drop(held);
+        assert!(!bounded_waits());
+    }
+
     use super::*;
 
     /// The frame line takes what came since its last take and leaves the total, which an A/B
@@ -5286,6 +5479,86 @@ mod tests {
         // SAFETY: our allocations.
         unsafe {
             for block in 0..3 {
+                VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// In a page-mapping copy (nested or not) the views unmapped wait for
+    /// its end, and the outermost hands them on and leaves nothing behind;
+    /// outside one each goes at once, as before.
+    #[test]
+    fn a_page_mapping_copys_unmapped_views_wait_for_its_end() {
+        assert!(!freed_later(0x1000, 0x1000), "outside a copy: at once");
+        // `LEONIDA_HWRT_FREED_GATHERED=0`: no copy holds anything back.
+        let on = crate::hwrt::freed_gathered();
+        let held = title_memory_freed_gathered(|| {
+            assert_eq!(freed_later(0x1000, 0x1000), on);
+            title_memory_freed_gathered(|| assert_eq!(freed_later(0x3000, 0x2000), on));
+            FREED.with(|f| f.borrow().clone())
+        });
+        if on {
+            assert_eq!(held, (1, vec![(0x1000, 0x1000), (0x3000, 0x2000)]), "the inner copy's end hands nothing on");
+        }
+        assert_eq!(FREED.with(|f| f.borrow().clone()), (0, Vec::new()), "the outermost took them");
+        assert!(!freed_later(0x1000, 0x1000));
+    }
+
+    /// N views unmapped in a page-mapping copy reach the ray tracing's tables
+    /// in one walk that covers them all (`LEONIDA_HWRT_FREED_GATHERED`, on
+    /// unless `0`); outside one, a walk each, as before.
+    #[test]
+    fn unmapped_views_of_a_copy_leave_the_rt_tables_in_one_walk() {
+        const N: usize = 5;
+        let p = placeholder(N);
+        let each: Vec<(u64, u64)> = (0..N).map(|i| ((p + i * BLOCK) as u64, BLOCK as u64)).collect();
+        let handed = || HANDED.with(|h| std::mem::take(&mut *h.borrow_mut()));
+        handed();
+        title_memory_freed_gathered(|| {
+            for &(at, len) in &each {
+                title_memory_unmapping(at as usize, len as usize);
+            }
+            if crate::hwrt::freed_gathered() {
+                assert!(HANDED.with(|h| h.borrow().is_empty()), "nothing walked before the copy's end");
+            }
+        });
+        if crate::hwrt::freed_gathered() {
+            assert_eq!(handed(), vec![each.clone()], "one walk, every range");
+        } else {
+            assert_eq!(handed(), each.iter().map(|&r| vec![r]).collect::<Vec<_>>(), "switched off: a walk each");
+        }
+        for &(at, len) in &each {
+            title_memory_unmapping(at as usize, len as usize);
+        }
+        assert_eq!(handed(), each.iter().map(|&r| vec![r]).collect::<Vec<_>>(), "outside a copy: a walk each");
+        // The 5 s line's counters (`crate::hwrt::freed_walks`): an
+        // `XMemMapPhysicalPagesScatter` copy over the N counts one copy, N
+        // ranges, one walk. No other test counts scatter copies; the page
+        // walks are shared with tests on other threads (at least N).
+        use crate::hwrt::{FreedBy, freed_walks};
+        let (sc, pg) = (FreedBy::Scatter as usize, FreedBy::Page as usize);
+        let before = freed_walks();
+        title_memory_scatter_freed_gathered(|| {
+            for &(at, len) in &each {
+                title_memory_unmapping(at as usize, len as usize);
+            }
+        });
+        let after = freed_walks();
+        let delta = |what: usize, by: usize| after[what][by] - before[what][by];
+        if crate::hwrt::freed_gathered() {
+            assert_eq!(handed(), vec![each.clone()]);
+            assert_eq!((delta(0, sc), delta(1, sc), delta(2, sc)), (1, N as u64, 1), "one copy, N ranges, one walk");
+        } else {
+            assert_eq!(handed().len(), N);
+            assert_eq!((delta(0, sc), delta(1, sc), delta(2, sc)), (0, 0, 0), "switched off: nothing gathered");
+            assert!(delta(2, pg) >= N as u64, "switched off: a walk each");
+        }
+        title_memory_unmapping(each[0].0 as usize, each[0].1 as usize);
+        assert!(freed_walks()[2][pg] > after[2][pg], "outside a copy: a page walk");
+        handed();
+        // SAFETY: our placeholders, nothing mapped in them.
+        unsafe {
+            for block in 0..N {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }

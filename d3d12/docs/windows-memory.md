@@ -28,6 +28,13 @@ Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize
 Repeat the same load after restarting. Keep the first and second run's commit
 and GPU memory readings so the effect can be checked.
 
+The runtime warns on screen when Windows has less than 2 GB left to commit
+(`LEONIDA_LOW_COMMIT_MB`, in MB; `0` turns it off): a box at the top left for
+30 seconds, again every 5 minutes while commit stays low, and a
+`Windows is almost out of commit` line in the log. It clears once commit is
+512 MB above the floor again. After Darner (TrustNo1/Darner, GPL-3.0-or-later)
+commit 8f19e38.
+
 ## Fixed page file sizing for the Series X profile (48 GB RAM)
 
 On a PC with less physical memory than the game commits (about 59 GB at the
@@ -74,9 +81,12 @@ the command line or pinned in `-More`.
 .\d3d12\scripts\play-nvidia.ps1 -Exe <path of your copy's executable> -Resolution 540 -NoFrameGen -NoSmoothMotion -More @{LEONIDA_FPS_CAP='30'}
 ```
 
-To cap pipeline compilation threads or lower the VRAM reserve kept for future
-render targets (default `3072` MiB), add `LEONIDA_PIPELINE_WORKERS='2'` or
-`LEONIDA_CARD_ROOM_FOR_TARGETS_MB='1536'` in `-More @{...}`. On PCs with under
+To cap pipeline compilation threads, add `LEONIDA_PIPELINE_WORKERS='2'` in
+`-More @{...}`. The VRAM reserve kept for future render targets is sized by the
+most they have held (1.5 times their peak, at least 256 MiB, at most 2,560 MiB
+on 8 GB cards and 3,072 MiB above; `LEONIDA_TARGETS_ROOM_FROM_PEAK='0'` gives
+back the flat 3,072 MiB); `LEONIDA_CARD_ROOM_FOR_TARGETS_MB='1536'` sets a flat
+reserve by hand. On PCs with under
 48 GB of RAM and at least 6 GB of VRAM, the launcher also sets
 `LEONIDA_WINDOWS_BAR_MB=3072` by default (`-WindowsBarMB 0` or
 `LEONIDA_WINDOWS_BAR_MB='0'` in `-More` turns it off).

@@ -330,6 +330,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    crate::poolshare::section_gone(section);
     let whole = {
         let mut v = views_mut();
         v.whole.remove(&section)
@@ -340,6 +341,28 @@ pub fn title_memory_section_gone(section: usize) {
         // (`crate::watch::title_memory_reading`), which came before this.
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
     }
+}
+
+/// The 64 KiB physical pages `(section, offset)` that the views of sections `pool` accepts show at each page of
+/// `[at, end)` (`at` on a page), in address order; pages no such view shows are left out. Asked without waiting:
+/// `None` while the runtime changes its views.
+pub(crate) fn pages_under(at: usize, end: usize, pool: impl Fn(usize) -> bool) -> Option<Vec<(usize, u64)>> {
+    let v = VIEWS.try_read().ok()?;
+    let mut pages = Vec::new();
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+    for (&base, &(len, section, offset)) in first.into_iter().filter_map(|b| v.views.get_key_value(&b)).chain(v.views.range(at.saturating_add(1)..end)) {
+        if !pool(section) {
+            continue;
+        }
+        let from = base.max(at);
+        let to = (base + len).min(end);
+        let mut page = from;
+        while page < to {
+            pages.push((section, offset + (page - base) as u64));
+            page += K64 - page % K64;
+        }
+    }
+    Some(pages)
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -442,6 +465,47 @@ pub(crate) fn shown_anywhere_else(start: usize, end: usize, most: usize) -> Opti
         }
     }
     Some(out)
+}
+
+/// The other title addresses of the bytes `[at, at + len)`: for each 64 KiB
+/// page of the range that a view shows, the same bytes in every other view
+/// of that physical page, as `(address, bytes)` ranges (cut to what was
+/// written in each page, so a texture beside them on the page is not
+/// touched; a range that continues one already found is joined to it).
+/// Empty when no page is shown twice. A write through one address (a
+/// DirectStorage read to a plain address) is a write of all of them: a
+/// placed texture can name any. Adapted from Darner PR #433
+/// (TrustNo1/Darner, GPL-3.0), whose `stream_written` walks `pages_of` the
+/// same way.
+pub fn title_memory_aliases(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let v = views();
+    if at >= end || v.pages_twice == 0 {
+        return out;
+    }
+    let mut page = at & !(K64 - 1);
+    while page < end {
+        let from = at.max(page);
+        let bytes = end.min(page.saturating_add(K64)) - from;
+        let shown = v.views.range(..=page).next_back().and_then(|(&base, &(size, section, offset))| {
+            let within = page - base;
+            if within < size { v.pages.get(&(section, offset + within as u64)) } else { None }
+        });
+        for &other in shown.into_iter().flatten().filter(|&&other| other != page) {
+            let start = other + (from - page);
+            if let Some(last) = out.iter_mut().find(|r| r.0 + r.1 == start) {
+                last.1 += bytes;
+            } else {
+                out.push((start, bytes));
+            }
+        }
+        match page.checked_add(K64) {
+            Some(next) => page = next,
+            None => break,
+        }
+    }
+    out
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
@@ -1360,6 +1424,24 @@ pub(crate) mod tests {
     /// views that continue each other in one section, is one run; over
     /// views from elsewhere it is scattered; over a gap it has holes.
     #[test]
+    fn the_pages_under_a_range_are_those_of_the_pool_views() {
+        const K64: usize = 64 << 10;
+        // Addresses and handles nothing else uses.
+        let at = 0x7ff2_0000_0000_usize;
+        // The pool's section 91 at two places, one of them showing the page the other does; section 92 is not the pool's.
+        super::title_memory_view(at, 2 * K64, 91, 3 * K64 as u64);
+        super::title_memory_view(at + 4 * K64, K64, 91, 4 * K64 as u64);
+        super::title_memory_view(at + 6 * K64, K64, 92, 0);
+        let pool = |s: usize| s == 91;
+        let pages = super::pages_under(at, at + 8 * K64, pool).unwrap();
+        assert_eq!(pages, vec![(91, 3 * K64 as u64), (91, 4 * K64 as u64), (91, 4 * K64 as u64)]);
+        // A range inside a view: its page only.
+        assert_eq!(super::pages_under(at + K64, at + 2 * K64, pool).unwrap(), vec![(91, 4 * K64 as u64)]);
+        // Where nothing is shown: nothing.
+        assert!(super::pages_under(at + 2 * K64, at + 4 * K64, pool).unwrap().is_empty());
+    }
+
+    #[test]
     fn the_views_say_how_much_of_a_range_is_there() {
         const K64: usize = 64 << 10;
         // Addresses nothing has: only the record is asked.
@@ -1385,6 +1467,39 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+
+    /// Darner PR #433, adapted: two title views of one section's pages. A
+    /// write through one is found at the other, at the same offset in the
+    /// page and no wider; a page shown once has no other address.
+    #[test]
+    fn a_write_through_one_view_names_the_same_bytes_in_the_other() {
+        const K64: usize = 64 << 10;
+        // Addresses and a section handle nothing else uses: only the record is asked.
+        let (section, a, b) = (0x433_0001usize, 0x7ff2_4330_0000usize, 0x7ff2_4340_0000usize);
+        // `a` shows pages 0 and 1, `b` shows page 1 then page 0, so a write
+        // over both pages at `a` is two ranges at `b`; page 5 only at `a`.
+        super::title_memory_view(a, 2 * K64, section, 0);
+        super::title_memory_view(b, K64, section, K64 as u64);
+        super::title_memory_view(b + K64, K64, section, 0);
+        super::title_memory_view(a + 4 * K64, K64, section, 5 * K64 as u64);
+        assert_eq!(super::title_memory_aliases(a + 100, 50), vec![(b + K64 + 100, 50)]);
+        assert_eq!(super::title_memory_aliases(b + 100, 50), vec![(a + K64 + 100, 50)]);
+        assert_eq!(super::title_memory_aliases(a + K64 - 10, 20), vec![(b + 2 * K64 - 10, 10), (b, 10)]);
+        assert_eq!(super::title_memory_aliases(b, 2 * K64), vec![(a + K64, K64), (a, K64)]);
+        assert_eq!(super::title_memory_aliases(a + 4 * K64, K64), vec![]);
+        assert_eq!(super::title_memory_aliases(a, 0), vec![]);
+        // Once `b` is gone, nothing else shows `a`'s pages.
+        super::views_gone(b, 2 * K64);
+        assert_eq!(super::title_memory_aliases(a, 2 * K64), vec![]);
+        // A view `c` of both pages in order: the pieces at it continue each
+        // other and are one range.
+        let c = 0x7ff2_4350_0000usize;
+        super::title_memory_view(c, 2 * K64, section, 0);
+        assert_eq!(super::title_memory_aliases(a + K64 - 10, 20), vec![(c + K64 - 10, 20)]);
+        assert_eq!(super::title_memory_aliases(a, 2 * K64), vec![(c, 2 * K64)]);
+        super::views_gone(c, 2 * K64);
+        super::views_gone(a, 5 * K64);
     }
 
     #[test]

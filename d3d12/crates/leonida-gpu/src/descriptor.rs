@@ -55,11 +55,12 @@ pub(crate) struct Heap {
     memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
-    /// 3); slots written before wait in `pending`.
+    /// 3); slots written before wait in `pending`, one bit a slot ([`pending_mark`]): a slot
+    /// written again each frame of a heap no draw binds yet is noted once, not once a write.
     #[cfg(windows)]
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     #[cfg(windows)]
-    pending: std::sync::Mutex<Vec<u32>>,
+    pending: std::sync::Mutex<Vec<u64>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
@@ -92,15 +93,22 @@ impl Heap {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
+        let made = self
+            .host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
+                for i in pending_taken(&mut pending) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
-            })
+            });
+        // No host heap was made: what waited is never replayed, and nothing waits from now on
+        // (`mirror` sees the heap's answer).
+        if made.is_none() {
+            *pending = Vec::new();
+        }
+        made
             .as_ref()
     }
 
@@ -132,6 +140,33 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Notes slot `index` of a heap of `count` slots as written before its host heap was made:
+/// one bit a slot, the set made at the first slot noted. Written again, a slot is noted once.
+#[cfg(windows)]
+fn pending_mark(bits: &mut Vec<u64>, index: u32, count: u32) {
+    if bits.is_empty() {
+        bits.resize((count as usize).div_ceil(64).max(1), 0);
+    }
+    if let Some(word) = bits.get_mut(index as usize / 64) {
+        *word |= 1 << (index % 64);
+    }
+}
+
+/// The slots noted by [`pending_mark`], lowest first; the set is emptied and let go.
+#[cfg(windows)]
+fn pending_taken(bits: &mut Vec<u64>) -> Vec<u32> {
+    let mut slots = Vec::new();
+    for (n, &word) in bits.iter().enumerate() {
+        let mut left = word;
+        while left != 0 {
+            slots.push(n as u32 * 64 + left.trailing_zeros());
+            left &= left - 1;
+        }
+    }
+    *bits = Vec::new();
+    slots
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -154,7 +189,7 @@ fn mirror(handle: u64) {
     crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending_mark(&mut pending, index, heap.desc.count),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -162,6 +197,51 @@ fn mirror(handle: u64) {
             }
         }
     }
+}
+
+/// Runs `f` with the host heap and the slot index of the shader-visible view heap that holds the record at
+/// `handle`, if there is one with a host heap. The heap list stays locked shared meanwhile, as in [`mirror`].
+#[cfg(windows)]
+fn with_view_slot<T>(handle: u64, f: impl FnOnce(&host::HostHeap, u32) -> T) -> Option<T> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let &(_, _, at) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the `SHADER_HEAPS` lock we hold here.
+    let heap = unsafe { &*(at as *const Heap) };
+    if heap.samplers() {
+        return None;
+    }
+    let index = heap.index(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    Some(f(host, index))
+}
+
+/// Whether the host slot behind the title's record at `handle` shows a view or holds a resource for one
+/// (`crate::view_slot_return`, before the title's `desc_view_pool_free` runs).
+#[cfg(windows)]
+pub(crate) fn view_slot_holds(handle: u64) -> bool {
+    with_view_slot(handle, |host, index| host.holds(index)).unwrap_or(false)
+}
+
+/// The title freed the view slot at `handle` some frames ago and every submission begun by then has finished
+/// (`crate::view_slot_return`). If its record still names no view, the host slot is made from it, as for any
+/// such record (a null view; what it held is retired, which drops it after the submissions that may use it).
+/// `Some(true)`: it held something and no longer does; `Some(false)`: it held nothing; `None`: the title has
+/// written a view in the slot since (the ordinary path makes it), or the heap is gone.
+#[cfg(windows)]
+pub(crate) fn view_slot_return(handle: u64) -> Option<bool> {
+    // (Read under the heap list's lock, once the heap is found: the title may have destroyed it meanwhile.)
+    with_view_slot(handle, |host, index| {
+        // SAFETY: the handle lies in a live heap's range, which the lock we hold keeps.
+        if unsafe { (handle as *const u32).read_unaligned() } == VIEW_TAG {
+            return None;
+        }
+        let held = host.holds(index);
+        if held {
+            host.mirror(index, handle, false);
+        }
+        Some(held && !host.holds(index))
+    })
+    .flatten()
 }
 
 /// Whether [`sync_heaps`] is done (`LEONIDA_HEAP_SYNC=0`: not).
@@ -200,6 +280,22 @@ fn sync_early() -> Option<std::time::Duration> {
     })
 }
 
+/// Whether a round of [`begin_sync_heaps`]'s thread does every round asked for before it began
+/// (`LEONIDA_HEAP_SYNC_COALESCE=1`, off by default): asked for twice while one ran (the title's
+/// submit, `round_after_now`, and the preparing of a submission), the thread ran two whole rounds one
+/// after the other where one begun after both asks was enough, and the second asker waited for both.
+#[cfg(windows)]
+fn sync_coalesce() -> bool {
+    crate::asked!("LEONIDA_HEAP_SYNC_COALESCE")
+}
+
+/// The rounds done once a round asked for ends: one more than `done`, or with `coalesce` every
+/// round asked for (`asked_then`) when it began, which all begin before it.
+#[cfg(any(windows, test))]
+fn rounds_done(done: u64, asked_then: u64, coalesce: bool) -> u64 {
+    if coalesce { asked_then.max(done + 1) } else { done + 1 }
+}
+
 /// The thread's work: rounds asked for, rounds done.
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
@@ -223,11 +319,14 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             // (The submitting thread waits for its rounds: `LEONIDA_HELPER_PRIORITY`.)
             let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-            /// A round is over, however it ends.
-            struct Over;
+            /// A round is over, however it ends: the rounds asked for when it began (`.0`) are done
+            /// with it, under [`sync_coalesce`].
+            struct Over(u64);
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    r.1 = rounds_done(r.1, self.0, sync_coalesce());
+                    drop(r);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
@@ -249,11 +348,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         break;
                     }
                 }
+                let asked_then = r.0;
                 drop(r);
                 priority.keep();
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
-                    Over
+                    Over(asked_then)
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
@@ -515,6 +615,8 @@ pub(crate) fn sync_heaps() {
                 // SAFETY: the parts are ranges of the heap apart from one
                 // another, and only records that lie whole in one are its.
                 unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                // A record the title wrote as bytes moves its slot's counter too (`crate::tablewrites`).
+                crate::tablewrites::synced(start, step, &changed);
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -2076,7 +2178,13 @@ pub(crate) fn make_waiting() {
             let Some(index) = heap.index(handle) else {
                 continue;
             };
-            let same = match view(handle) {
+            // The record is read through the kernel, as `sync_heaps` reads them: a placed heap
+            // lies in title memory, and a page the title unmapped while the heap is still
+            // registered fails the read here instead of faulting the submitting thread.
+            let Some(words) = record_copied(handle) else {
+                continue;
+            };
+            let same = match view_of_words(words) {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
@@ -2094,6 +2202,8 @@ fn record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    #[cfg(windows)]
+    crate::tablewrites::written(handle, 12);
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2177,6 +2287,30 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+/// The three words of the record at `handle`, read through the kernel into a copy
+/// (`crate::host::read_into`): `None` where its page is not readable (a placed heap whose pages
+/// the title unmapped). For the threads that are not the title's own call.
+#[cfg(windows)]
+fn record_copied(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 12];
+    if !crate::host::read_into(handle as *const u8, &mut bytes) {
+        return None;
+    }
+    Some(std::array::from_fn(|n| u32::from_le_bytes([bytes[4 * n], bytes[4 * n + 1], bytes[4 * n + 2], bytes[4 * n + 3]])))
+}
+
+/// The view the record words `words` name, as [`view`] reads them in place.
+#[cfg(windows)]
+fn view_of_words([tag, i, generation]: [u32; 3]) -> Option<View> {
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -2365,6 +2499,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
+        #[cfg(windows)]
+        crate::tablewrites::written(dst, len);
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
@@ -2556,6 +2692,55 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
+    /// A round asked for ends one round, or with the switch every round asked for when it began.
+    #[test]
+    fn a_round_does_the_rounds_asked_before_it_began() {
+        // Round 5 runs; 6 and 7 were asked for meanwhile: the next round begins after both asks.
+        assert_eq!(rounds_done(5, 7, false), 6);
+        assert_eq!(rounds_done(5, 7, true), 7);
+        // Nothing more asked for than the round itself.
+        assert_eq!(rounds_done(5, 6, true), 6);
+        assert_eq!(rounds_done(5, 5, true), 6);
+    }
+
+    /// A slot written many times before its heap's host heap is made is replayed once, and the
+    /// set of waiting slots is let go once taken.
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_written_again_waits_once() {
+        let mut bits = Vec::new();
+        for _ in 0..1000 {
+            pending_mark(&mut bits, 70, 100);
+            pending_mark(&mut bits, 3, 100);
+        }
+        pending_mark(&mut bits, 99, 100);
+        // Past the heap: not noted.
+        pending_mark(&mut bits, 4096, 100);
+        assert_eq!(bits.len(), 2, "one bit a slot");
+        assert_eq!(pending_taken(&mut bits), [3, 70, 99]);
+        assert_eq!(bits.capacity(), 0, "the set was kept");
+        assert!(pending_taken(&mut bits).is_empty());
+    }
+
+    /// `make_waiting` reads a waiting slot's record through a copy: a record that is there gives its
+    /// words, one whose page is gone (reserved, not committed) gives nothing instead of a fault.
+    #[cfg(windows)]
+    #[test]
+    fn a_waiting_record_is_read_through_a_copy() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        let record = [VIEW_TAG, 7, 9, 0u32];
+        assert_eq!(record_copied(record.as_ptr() as u64), Some([VIEW_TAG, 7, 9]));
+        assert_eq!(record_copied(0), None);
+        // SAFETY: a fresh reservation of one page, nothing committed, released below.
+        let gone = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!gone.is_null());
+        assert_eq!(record_copied(gone as u64), None, "an unreadable slot faulted or read as a record");
+        // A record that is not a view's names none.
+        assert!(view_of_words([0, 7, 9]).is_none());
+        // SAFETY: ours, made above.
+        unsafe { VirtualFree(gone, 0, MEM_RELEASE) };
+    }
+
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.
     #[repr(C)]
@@ -2726,6 +2911,50 @@ mod tests {
         assert_eq!(parts, vec![(page - 16, page + 16, false)]);
         // A write of the first byte of the second page only.
         assert_eq!(sync_record_parts(vec![(page, page + 1)], page - 8, 32, 4), vec![(page - 8, page + 24, false)]);
+    }
+
+    #[test]
+    fn dirty_sampler_across_two_watch_pages_is_mirrored() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let page = crate::watch::PAGE;
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        // SAFETY: inside the two pages just allocated.
+        let at = unsafe { memory.cast::<u8>().add(page - 8) };
+        let desc = HeapDesc { kind: SAMPLERS, count: 2, flags: SHADER_VISIBLE, nodes: 1 };
+        let placement = Placement { address: at as u64, size: 32 };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let mut source = [0u64; 2];
+            let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, source.as_mut_ptr() as u64);
+            let hold = TEST_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // This copy writes both watch pages (8 bytes on each), so this
+            // test checks on a real hardware heap that the record across the
+            // page boundary is mirrored end to end (#3445); the "only the second
+            // page written" case is the pure test
+            // `record_across_a_watch_page_is_one_whole_part`. Ported from #3431
+            // (after Darner, TrustNo1/Darner, GPL-3.0-or-later).
+            // SAFETY: the heap's slot 0 and the source both hold 16 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr().cast::<u8>(), at, 16) };
+            assert!(!host.made(0));
+            drop(hold);
+            sync_heaps();
+            assert_eq!((host.made(0), host.made(1)), (true, false));
+        } else {
+            // Without a host GPU the heap has no host side to mirror into, and
+            // the test has checked nothing (shown with `-- --nocapture`).
+            eprintln!("skipped: no hardware heap here");
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
     /// The read loop's view of the parts of a misaligned heap: each part's
