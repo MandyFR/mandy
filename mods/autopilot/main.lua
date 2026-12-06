@@ -55,11 +55,14 @@ local STYLES = {
 
 -- The vehicles to spawn: models seen to spawn in the title (1.0.2.1). Only these: asking the title's spawn
 -- for a model it does not have ends the title.
+-- `model` is the key the title knows the model by (MurmurHash3 x64 128, low half, of the lower-cased name): the
+-- search for the spawned vehicle asks for that model only. Asked for any model, the title's search looks at every
+-- vehicle around and crashes on some of them (a null it does not check, in its look at their seats).
 local VEHICLES = {
-  { key = "sultan",    name = "Sultan (car)",       command = "spawn sultan" },
-  { key = "buffalo",   name = "Buffalo (car)",      command = "spawn buffalo" },
-  { key = "dominator", name = "Dominator (car)",    command = "spawn dominator" },
-  { key = "sanchez",   name = "Sanchez (dirt bike)", command = "spawn sanchez" },
+  { key = "sultan",    name = "Sultan (car)",       command = "spawn sultan", model = 0x17e47fd641c94862 },
+  { key = "buffalo",   name = "Buffalo (car)",      command = "spawn buffalo", model = 0x4a107770fe63d53a },
+  { key = "dominator", name = "Dominator (car)",    command = "spawn dominator", model = 0x01a1ae9ab2380f78 },
+  { key = "sanchez",   name = "Sanchez (dirt bike)", command = "spawn sanchez", model = 0x10d323d555ac74db },
 }
 
 -- config.txt: `name = value` lines, `#` for comments. What is not there keeps the value here.
@@ -256,7 +259,7 @@ end
 
 -- The search for a vehicle. A vehicle's reference is two slots: the first is the same for every vehicle, the
 -- second is the vehicle (it is what tells the spawned one from the one that was there).
-local GET_CLOSEST = function(v0, v1, flags, radius) return { GET_CLOSEST_VEHICLE, v0, v1, f(radius or 30), 0, flags or 70 } end
+local GET_CLOSEST = function(v0, v1, flags, radius) return { GET_CLOSEST_VEHICLE, v0, v1, f(radius or 30), VEHICLES[vehicle_choice].model, flags or 70 } end
 local GET_HEADING = function() return { GET_ENTITY_HEADING, me[1], me[2] } end
 
 local function spawn_step(now)
