@@ -45,7 +45,7 @@ _PREFIX = r"^[ \t*_-]*"
 CLAIM = re.compile(_PREFIX + r"(?i:claiming)[*_]*[ \t]*:(.*)$", re.M)
 CLOSE = re.compile(_PREFIX + r"(?i:done|released|releasing|dropped|dropping)[*_]*[ \t]*:(.*)$", re.M)
 ID = re.compile(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b")
-FENCE = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[ \t]*$", re.M | re.S)
+FENCE = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[ \t\r]*$", re.M | re.S)
 QUOTE = re.compile(r"^[ \t]*>.*$", re.M)
 
 

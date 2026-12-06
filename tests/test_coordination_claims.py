@@ -69,6 +69,15 @@ class Parsing(unittest.TestCase):
                          comment("bob", "11-21", "> done: AA-1 -> #5\nnot yet")])
         self.assertEqual(sorted(closed), ["AA-1"])
 
+    def test_crlf_fenced_code_blocks_are_ignored(self):
+        # GitHub API comments commonly use CRLF; `$` in re.M matches before
+        # `\n`, so the `\r` would keep the fence from closing.
+        text = "```\r\nclaiming: CC-1\r\n```\r\n~~~\r\nclaiming: TT-1\r\n~~~\r\nclaiming: REAL-1"
+        self.assertEqual(sorted(claims([comment("ann", "11-20", text)])), ["REAL-1"])
+        closed = claims([comment("ann", "11-20", "claiming: AA-1"),
+                         comment("bob", "11-21", "```\r\ndone: AA-1 -> #5\r\n```\r\nstill open")])
+        self.assertEqual(sorted(closed), ["AA-1"])
+
     def test_the_first_claimant_keeps_an_open_claim(self):
         state = claims([comment("bob", "11-22", "claiming: AA-1"), comment("ann", "11-20", "claiming: AA-1")])
         self.assertEqual(state["AA-1"]["by"], "ann")        # input order does not matter, time does
