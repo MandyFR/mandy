@@ -1299,13 +1299,21 @@ def optimize(spvasm: str, max_passes: int = 4) -> str:
             elif op == "OpVariable" and res and len(args) >= 2 and args[1] in ("PushConstant", "Input"):
                 readonly_global_vars.add(res)
         else:
-            parsed = _parse_line(raw)
-            if parsed is not None:
-                if parsed[0] is not None:
-                    all_module_ids.add(parsed[0])
-                if parsed[1] == "OpFunctionEnd":
-                    func_ranges.append((fn_start, i + 1))
-                    fn_start = None
+            # The function optimizer parses operands later. This scan only
+            # needs result IDs and function boundaries.
+            if '"' in raw:
+                continue
+            head = raw.split(";", 1)[0].split(None, 3)
+            if not head:
+                continue
+            if len(head) >= 3 and head[1] == "=":
+                all_module_ids.add(head[0])
+                op = head[2]
+            else:
+                op = head[0]
+            if op == "OpFunctionEnd":
+                func_ranges.append((fn_start, i + 1))
+                fn_start = None
 
     if not func_ranges:
         return spvasm
