@@ -1206,7 +1206,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 unsafe { list.list.ResourceBarrier(host) };
             }
             if !alias.is_empty() {
-                list.record_alias(&alias);
+                list.record_alias(&mut alias);
             }
         });
     }
