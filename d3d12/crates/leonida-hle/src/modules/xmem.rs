@@ -404,6 +404,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         leonida_gpu::title_memory_allocated(at as usize, size);
     }
+    // The title's graphics heap, for the fed heap (`LEONIDA_HEAP_FEED=1`; nothing without).
+    #[cfg(windows)]
+    if !at.is_null() && base.is_null() {
+        leonida_gpu::heap_feed::title_heap_reserved(asked_kind, at as usize, size);
+    }
     // Write-combined (the console's 0x400): memory the title's CPU writes and
     // does not read (`LEONIDA_WC_NO_BACK`; trustno1-coder/VIctory-NVIDIA
     // 50c15a1, GPL-3.0).
@@ -3640,10 +3645,19 @@ pub(crate) fn module() -> HleModule {
     if leonida_loader::heapevents::asked() {
         leonida_loader::heapevents::set_sink(leonida_gpu::heapevents::announced);
     }
-    // The loader's detours of the graphics heap's announcements tell the fed heap each call (`LEONIDA_HEAP_FEED=1`).
+    // The loader's detours of the graphics heap's announcements tell the fed heap each call and the ranges they
+    // make final (`LEONIDA_HEAP_FEED=1`).
     #[cfg(windows)]
     if leonida_loader::heapfeed::asked() {
-        leonida_loader::heapfeed::set_sink(leonida_gpu::heap_feed::heard, leonida_gpu::heap_feed::hooked);
+        use leonida_gpu::heap_feed as feed;
+        leonida_loader::heapfeed::set_sinks(leonida_loader::heapfeed::Sinks {
+            heard: feed::heard,
+            hooked: feed::hooked,
+            feeding: feed::feeding,
+            written: feed::written,
+            cards_own: feed::cards_own,
+            flipped: feed::flipped,
+        });
     }
     HleModule {
         name: "xmem",

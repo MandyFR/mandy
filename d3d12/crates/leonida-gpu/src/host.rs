@@ -9146,6 +9146,9 @@ impl Host {
         // What the CPU wrote in the twinned graphics heap, up before the lists run (`crate::heap_twin`,
         // `LEONIDA_HEAP_TWIN`; nothing without).
         crate::heap_twin::sync();
+        // The fed graphics heap's copies queued so far, sent ahead of the lists (`crate::heap_feed`,
+        // `LEONIDA_HEAP_FEED`; nothing without).
+        crate::heap_feed::send(&self.queue);
         // The compare left to this thread ([`compare_on_sender`]): after the lists, as on the
         // submitting thread (before the timing lists are put around them).
         if let Some(pending) = h.compare.take() {
@@ -10011,6 +10014,9 @@ impl Host {
         // What the CPU wrote in the twinned graphics heap, up before the lists run (`crate::heap_twin`,
         // `LEONIDA_HEAP_TWIN`; nothing without).
         crate::heap_twin::sync();
+        // The fed graphics heap's copies queued so far, sent ahead of the lists (`crate::heap_feed`,
+        // `LEONIDA_HEAP_FEED`; nothing without).
+        crate::heap_feed::send(&self.queue);
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -12170,6 +12176,8 @@ impl HostList {
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // Into the graphics heap's twin too, if it holds the bytes (`crate::heap_twin`).
                     crate::heap_twin::wrote_through(dst, len);
+                    // And to the fed graphics heap, if it holds the bytes (`crate::heap_feed`).
+                    crate::heap_feed::layer_wrote(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although

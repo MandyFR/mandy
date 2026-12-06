@@ -46,7 +46,7 @@ extern "system" fn written_back(address: u64, len: u64) -> u64 {
         sink(address, len);
     }
     // The fed heap's (`crate::heapfeed`, `LEONIDA_HEAP_FEED=1`; nothing without its sink).
-    crate::heapfeed::heard(crate::heapfeed::Hook::WriteBack);
+    crate::heapfeed::written_back(address as usize, len as usize);
     // SAFETY: the function as it was, stored before the detour was written; two arguments.
     let original: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(AS_WAS.load(Ordering::Acquire)) };
     original(address, len)

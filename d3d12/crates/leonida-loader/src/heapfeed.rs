@@ -25,7 +25,10 @@
 //! the switch off, nothing is placed. A detour placed while another is refused still only counts: the layer is told
 //! that all are in ([`set_sink`]'s `hooked`) only when every one is.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+mod ranges;
 
 use crate::detour::EntryHash;
 
@@ -130,7 +133,7 @@ fn functions() -> [Function; Hook::WriteBack as usize] {
         detour,
     };
     [
-        f(Hook::Flip, 0x267_84B0, entry(7, FLIP), &[3], args0 as *const () as usize),
+        f(Hook::Flip, 0x267_84B0, entry(7, FLIP), &[3], flip as *const () as usize),
         f(Hook::EnqueueLists, 0x2A_42D0, entry(6, R15_R14_R13), &[], enqueue_lists as *const () as usize),
         f(Hook::EnqueueBatch, 0x60_7530, entry(6, R15_R14_R13), &[], enqueue_batch as *const () as usize),
         f(Hook::DiscardBatch, 0x1F_6130, entry(6, R15_R14_R13), &[], discard_batch as *const () as usize),
@@ -149,21 +152,62 @@ fn functions() -> [Function; Hook::WriteBack as usize] {
     ]
 }
 
-/// The layer's entry told each call (`fn(hook number)`), 0 until [`set_sink`].
-static SINK: AtomicUsize = AtomicUsize::new(0);
-/// The layer's "every detour is in" entry (`fn()`), 0 until [`set_sink`].
-static HOOKED: AtomicUsize = AtomicUsize::new(0);
+/// What the layer is told, by the detours (title threads: each entry is quick, takes no lock held across a wait).
+#[derive(Clone, Copy)]
+pub struct Sinks {
+    /// A call of hook number `n` (counts).
+    pub heard: fn(usize),
+    /// Every detour is in.
+    pub hooked: fn(),
+    /// Whether the heap is fed now: without, the detours only count (and keep their marks).
+    pub feeding: fn() -> bool,
+    /// Title memory `[address, address + len)` of the graphics heap is final, for the reason [`Event`] number.
+    pub written: fn(u64, u64, usize),
+    /// The ranges `[start, end)` only the card writes from now on (frame heap 4's buffers): never fed.
+    pub cards_own: fn(&[(u64, u64)]),
+    /// The frame heaps flipped; the transient pool is `[start, end)` (0, 0: not made yet).
+    pub flipped: fn(u64, u64),
+}
+
+/// Why a range is final (the layer counts by these numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Event {
+    /// A cache write-back of cached heap memory.
+    WriteBack,
+    /// What frame heaps 1 to 3 allocated after their write-back job, at the flip.
+    Flip,
+    /// A transient page released with its batch.
+    TransientRelease,
+    /// A kept transient page at a kick, from its cursor up.
+    TransientKick,
+    /// A transient page its context left and still holds, at the enqueue of lists that read it.
+    TransientRetired,
+    /// Material constants or a material's texture-index table.
+    Material,
+    /// A record of the record pool.
+    RecordPool,
+    /// A draw record of frame heap 1.
+    DrawRecord,
+    /// The instance lists a view's finish job fills (frame heap 5).
+    InstanceLists,
+}
+
+/// How many [`Event`]s there are.
+pub const EVENTS: usize = Event::InstanceLists as usize + 1;
+
+static SINKS: OnceLock<Sinks> = OnceLock::new();
 /// Every detour is placed (the write-back's included).
 static PLACED: AtomicBool = AtomicBool::new(false);
 /// The functions as they were, by [`Hook`] number (the write-back's slot unused: `crate::heapevents` holds it).
 static AS_WAS: [AtomicUsize; HOOKS_HEARD] = [const { AtomicUsize::new(0) }; HOOKS_HEARD];
+/// The image's base, for the title's globals the detours read.
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
 
-/// Gives the entry each call is told to, and the one told once every detour is placed (at once if they are).
-pub fn set_sink(sink: fn(usize), hooked: fn()) {
-    SINK.store(sink as usize, Ordering::Release);
-    HOOKED.store(hooked as usize, Ordering::Release);
-    if PLACED.load(Ordering::Acquire) {
-        hooked();
+/// Gives the layer's entries (once; `hooked` is told at once if every detour is in already).
+pub fn set_sinks(sinks: Sinks) {
+    if SINKS.set(sinks).is_ok() && PLACED.load(Ordering::Acquire) {
+        (sinks.hooked)();
     }
 }
 
@@ -174,69 +218,236 @@ pub fn placed() -> bool {
 
 fn now_placed() {
     PLACED.store(true, Ordering::Release);
-    let hooked = HOOKED.load(Ordering::Acquire);
-    if hooked != 0 {
-        // SAFETY: stored by `set_sink` from a `fn()`.
-        let hooked: fn() = unsafe { std::mem::transmute(hooked) };
-        hooked();
+    if let Some(s) = SINKS.get() {
+        (s.hooked)();
     }
 }
 
-/// Tells the layer a call of `hook` (title threads: the sink counts with atomics).
-pub(crate) fn heard(hook: Hook) {
-    let sink = SINK.load(Ordering::Acquire);
-    if sink != 0 {
-        // SAFETY: stored by `set_sink` from a `fn(usize)`.
-        let sink: fn(usize) = unsafe { std::mem::transmute(sink) };
-        sink(hook as usize);
+/// Tells the layer a call of `hook`; the sinks if the heap is fed now.
+fn heard(hook: Hook) -> Option<&'static Sinks> {
+    let s = SINKS.get()?;
+    (s.heard)(hook as usize);
+    (s.feeding)().then_some(s)
+}
+
+/// Tells the layer `[address, address + len)` final for `event` (nothing for an empty range).
+pub(crate) fn written(s: &Sinks, address: usize, len: usize, event: Event) {
+    if address != 0 && len != 0 {
+        (s.written)(address as u64, len as u64, event as usize);
     }
 }
 
-/// The function as it was for `hook`, with four register arguments (every function here takes four or fewer but
-/// `drawpacket_build`; the ones it does not take are passed as they came, unread).
+/// The image's base, 0 before the detours are placed.
+fn image() -> usize {
+    IMAGE.load(Ordering::Acquire)
+}
+
+/// The function as it was for `hook`, of type `F`.
 ///
 /// # Safety
-/// The detour of `hook` is placed (its slot holds the function as it was).
-unsafe fn as_was4(hook: Hook) -> extern "system" fn(usize, usize, usize, usize) -> u64 {
-    // SAFETY: by the contract, stored before the detour was written.
-    unsafe { std::mem::transmute(AS_WAS[hook as usize].load(Ordering::Acquire)) }
+/// The detour of `hook` is placed (its slot holds the function as it was), and `F` is its signature.
+unsafe fn as_was<F: Copy>(hook: Hook) -> F {
+    let at = AS_WAS[hook as usize].load(Ordering::Acquire);
+    // SAFETY: by the contract, a function pointer of type `F`.
+    unsafe { std::mem::transmute_copy(&at) }
 }
 
-/// One detour of four register arguments or fewer: heard, then the function as it was.
-macro_rules! detour4 {
-    ($name:ident, $hook:expr) => {
-        extern "system" fn $name(a: usize, b: usize, c: usize, d: usize) -> u64 {
-            heard($hook);
-            // SAFETY: this detour is placed only with its slot filled.
-            let original = unsafe { as_was4($hook) };
-            original(a, b, c, d)
-        }
-    };
+type Fn4 = extern "system" fn(usize, usize, usize, usize) -> u64;
+
+/// In place of `xmem_cache_writeback_range(address, len)` (called by `crate::heapevents`' detour, before the
+/// function): the range is final.
+pub(crate) fn written_back(address: usize, len: usize) {
+    if let Some(s) = heard(Hook::WriteBack) {
+        ranges::written_back(s, image(), address, len);
+    }
 }
 
-detour4!(args0, Hook::Flip);
-detour4!(enqueue_lists, Hook::EnqueueLists);
-detour4!(enqueue_batch, Hook::EnqueueBatch);
-detour4!(discard_batch, Hook::DiscardBatch);
-detour4!(kick, Hook::Kick);
-detour4!(kick_async, Hook::KickAsync);
-detour4!(end_phase_submit, Hook::EndPhaseSubmit);
-detour4!(material_create, Hook::MaterialCreate);
-detour4!(material_set_param, Hook::MaterialSetParam);
-detour4!(material_copy_param, Hook::MaterialCopyParam);
-detour4!(material_set_texture, Hook::MaterialSetTexture);
-detour4!(material_rebuild, Hook::MaterialRebuildTextures);
-detour4!(material_bind, Hook::MaterialBind);
-detour4!(record_rebuild, Hook::RecordRebuild);
-detour4!(view_finish, Hook::ViewFinish);
+/// In place of `frameheap_flip()`.
+extern "system" fn flip(a: usize, b: usize, c: usize, d: usize) -> u64 {
+    if let Some(s) = heard(Hook::Flip) {
+        // SAFETY: the image's globals; the flip runs with the render thread idle, the ending frame's bases and
+        // cursors standing.
+        unsafe { ranges::flipping(s, image()) };
+    }
+    // SAFETY: placed with its slot filled; no arguments (the registers passed on as they came).
+    let original = unsafe { as_was::<Fn4>(Hook::Flip) };
+    original(a, b, c, d)
+}
 
-/// `drawpacket_build(item, model, u8, u32, u8)`: its fifth argument is on the stack, passed on whole.
+/// In place of `frame_gpuqueue_enqueue_lists(batch, b, c)`.
+extern "system" fn enqueue_lists(batch: usize, b: usize, c: usize, d: usize) -> u64 {
+    let keeping = ranges::keeping_take();
+    if let Some(s) = heard(Hook::EnqueueLists) {
+        // SAFETY: the batch the title passed, alive for this call; the keep-enqueue this call is nested in, on
+        // this thread.
+        unsafe { ranges::enqueueing_lists(s, image(), batch, keeping) };
+    }
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::EnqueueLists) };
+    original(batch, b, c, d)
+}
+
+/// In place of `frame_gpuqueue_enqueue_batch(queue, batch, c)`.
+extern "system" fn enqueue_batch(queue: usize, batch: usize, c: usize, d: usize) -> u64 {
+    if let Some(s) = heard(Hook::EnqueueBatch) {
+        // SAFETY: the batch the title passed, alive for this call.
+        unsafe { ranges::release_freed(s, image(), batch) };
+    }
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::EnqueueBatch) };
+    original(queue, batch, c, d)
+}
+
+/// In place of `frame_gpuqueue_discard_batch_items_q(queue, batch)`.
+extern "system" fn discard_batch(queue: usize, batch: usize, c: usize, d: usize) -> u64 {
+    if let Some(_s) = heard(Hook::DiscardBatch) {
+        // SAFETY: the batch the title passed, alive for this call.
+        unsafe { ranges::discarding(image(), batch) };
+    }
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::DiscardBatch) };
+    original(queue, batch, c, d)
+}
+
+/// In place of `gctx_kick_q(cmdbuf, &token, ctx)`.
+extern "system" fn kick(cmdbuf: usize, token: usize, ctx: usize, d: usize) -> u64 {
+    // SAFETY: the context's page state the title passed, alive for this call.
+    let _note = heard(Hook::Kick).map(|_| unsafe { ranges::keep_note(cmdbuf, ranges::Seen::KickBelowTrim) });
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::Kick) };
+    original(cmdbuf, token, ctx, d)
+}
+
+/// In place of `gctx_end_phase_submit(ctx)`.
+extern "system" fn end_phase_submit(ctx: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the context the title passed, alive for this call.
+    let _note = heard(Hook::EndPhaseSubmit).and_then(|_| unsafe { ranges::end_phase_note(ctx) });
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::EndPhaseSubmit) };
+    original(ctx, b, c, d)
+}
+
+/// In place of `cctx_kick_async_q(cmdbuf, &token, cctx)`.
+extern "system" fn kick_async(cmdbuf: usize, token: usize, cctx: usize, d: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::KickAsync) };
+    let Some(s) = heard(Hook::KickAsync) else { return original(cmdbuf, token, cctx, d) };
+    // SAFETY: the context's page state the title passed, alive for this call and after it.
+    unsafe { ranges::kicking_async(s, image(), cmdbuf, || original(cmdbuf, token, cctx, d)) }
+}
+
+/// In place of `gbuf_material_cb_instances_create_q(material)`: every block and the table, after the function.
+extern "system" fn material_create(material: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let result = unsafe { as_was::<Fn4>(Hook::MaterialCreate) }(material, b, c, d);
+    if let Some(s) = heard(Hook::MaterialCreate) {
+        // SAFETY: the material the title passed, alive at the return.
+        unsafe { ranges::material_written(s, material, true, true) };
+    }
+    result
+}
+
+/// In place of `gbuf_material_set_cb_param_q(material, param, source, size)`: the parameter's block after the
+/// function; a setter in flight meanwhile.
+extern "system" fn material_set_param(material: usize, param: usize, source: usize, size: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::MaterialSetParam) };
+    let Some(s) = heard(Hook::MaterialSetParam) else { return original(material, param, source, size) };
+    let _setting = ranges::Setting::new(material);
+    let result = original(material, param, source, size);
+    // SAFETY: the material the title passed, alive at the return.
+    unsafe { ranges::param_written(s, material, param & 0xff, false) };
+    result
+}
+
+/// In place of `gbuf_material_copy_param_q(material, param, source, source_param)`: a constant parameter's block
+/// after the function.
+extern "system" fn material_copy_param(material: usize, param: usize, source: usize, source_param: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let result = unsafe { as_was::<Fn4>(Hook::MaterialCopyParam) }(material, param, source, source_param);
+    if let Some(s) = heard(Hook::MaterialCopyParam) {
+        // SAFETY: the material the title passed, alive at the return.
+        unsafe { ranges::param_written(s, material, param & 0xff, true) };
+    }
+    result
+}
+
+/// In place of `gbuf_material_set_texture_index_q(material, slot)`: the table after the function; a setter in
+/// flight meanwhile.
+extern "system" fn material_set_texture(material: usize, slot: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::MaterialSetTexture) };
+    let Some(s) = heard(Hook::MaterialSetTexture) else { return original(material, slot, c, d) };
+    let _setting = ranges::Setting::new(material);
+    let result = original(material, slot, c, d);
+    // SAFETY: the material the title passed, alive at the return.
+    unsafe { ranges::material_written(s, material, false, true) };
+    result
+}
+
+/// In place of `gbuf_material_rebuild_texture_indices_q(material)`: the table after the function; a setter in
+/// flight meanwhile.
+extern "system" fn material_rebuild(material: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::MaterialRebuildTextures) };
+    let Some(s) = heard(Hook::MaterialRebuildTextures) else { return original(material, b, c, d) };
+    let _setting = ranges::Setting::new(material);
+    let result = original(material, b, c, d);
+    // SAFETY: the material the title passed, alive at the return.
+    unsafe { ranges::material_written(s, material, false, true) };
+    result
+}
+
+/// In place of `gbuf_material_bind_instances_q(material, ctx, descriptor)`: what it binds for the first time since
+/// it was written goes first; then the function; then the wait for a setter of the material in flight.
+extern "system" fn material_bind(material: usize, ctx: usize, descriptor: usize, d: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::MaterialBind) };
+    let Some(s) = heard(Hook::MaterialBind) else { return original(material, ctx, descriptor, d) };
+    // SAFETY: the material and the descriptor the title passed, alive for this call.
+    unsafe { ranges::binding(s, material, descriptor) };
+    let result = original(material, ctx, descriptor, d);
+    ranges::bound(material);
+    result
+}
+
+/// In place of `gpupool_record48_rebuild_q(set)`: the record it wrote, by the index it returns.
+extern "system" fn record_rebuild(set: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let original = unsafe { as_was::<Fn4>(Hook::RecordRebuild) };
+    let Some(s) = heard(Hook::RecordRebuild) else { return original(set, b, c, d) };
+    // SAFETY: the set the title passed, alive for this call.
+    let writes = unsafe { ranges::record_writes(set) };
+    let result = original(set, b, c, d);
+    if writes {
+        // SAFETY: the image's globals.
+        unsafe { ranges::record_written(s, image(), result) };
+    }
+    result
+}
+
+/// In place of `drawpacket_build(item, model, u8, u32, u8)`: its fifth argument is on the stack, passed on whole;
+/// the item's draw record after the function.
 extern "system" fn drawpacket_build(item: usize, model: usize, a: usize, b: usize, e: usize) -> u64 {
-    heard(Hook::DrawpacketBuild);
-    // SAFETY: this detour is placed only with its slot filled; five arguments.
-    let original: extern "system" fn(usize, usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(AS_WAS[Hook::DrawpacketBuild as usize].load(Ordering::Acquire)) };
-    original(item, model, a, b, e)
+    // SAFETY: placed with its slot filled; five arguments.
+    let original: extern "system" fn(usize, usize, usize, usize, usize) -> u64 = unsafe { as_was(Hook::DrawpacketBuild) };
+    let result = original(item, model, a, b, e);
+    if let Some(s) = heard(Hook::DrawpacketBuild) {
+        // SAFETY: the item the title passed, alive at the return (its caller uses it after).
+        unsafe { ranges::draw_record_written(s, item) };
+    }
+    result
+}
+
+/// In place of `frameheap_view_finish_fill_items(vis)`: the instance lists it filled, after the function.
+extern "system" fn view_finish(vis: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: placed with its slot filled.
+    let result = unsafe { as_was::<Fn4>(Hook::ViewFinish) }(vis, b, c, d);
+    if let Some(s) = heard(Hook::ViewFinish) {
+        // SAFETY: the view the title passed, alive at the return; the image's globals.
+        unsafe { ranges::view_finished(s, image(), vis) };
+    }
+    result
 }
 
 /// Places every detour for the image mapped at `base` whose original BLAKE3 is `hash`, when the switch asks and the
@@ -253,6 +464,7 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash, write_back_placed: 
         tracing::debug!("{HEAP_FEED_ENV}: not the 1.0.2.1 executable; the graphics heap is not fed");
         return false;
     }
+    IMAGE.store(base, Ordering::Release);
     let functions = functions();
     // Every entry is compared (by hash) before anything is written: "nothing placed" is then true.
     let mut entries = Vec::with_capacity(functions.len());
@@ -329,9 +541,17 @@ mod tests {
         (a + b + c + d + e) as u64
     }
 
+    /// With the heap not fed, a detour only counts and runs its function as it was, every argument passed on.
     #[test]
     fn a_call_is_heard_then_runs_as_it_was_with_every_argument() {
-        set_sink(|h| HEARD.lock().unwrap().push(format!("heard {}", HOOK_NAMES[h])), || {});
+        set_sinks(Sinks {
+            heard: |h| HEARD.lock().unwrap().push(format!("heard {}", HOOK_NAMES[h])),
+            hooked: || {},
+            feeding: || false,
+            written: |_, _, _| panic!("nothing is fed"),
+            cards_own: |_| {},
+            flipped: |_, _| {},
+        });
         AS_WAS[Hook::Kick as usize].store(original4 as *const () as usize, Ordering::Release);
         AS_WAS[Hook::DrawpacketBuild as usize].store(original5 as *const () as usize, Ordering::Release);
         HEARD.lock().unwrap().clear();
@@ -339,7 +559,7 @@ mod tests {
         assert_eq!(drawpacket_build(1, 2, 3, 4, 0x50), 0x5a);
         assert_eq!(
             *HEARD.lock().unwrap(),
-            ["heard gctx_kick_q", "original 1 2 3 4", "heard drawpacket_build", "original 1 2 3 4 50"]
+            ["heard gctx_kick_q", "original 1 2 3 4", "original 1 2 3 4 50", "heard drawpacket_build"]
         );
     }
 }
