@@ -196,6 +196,9 @@ pub struct ScriptHook {
     /// Where the scratch is: 32 slots of 8 bytes, zeroed before each batch, for the natives that write what
     /// they find through a pointer. `None` when there is none.
     pub scratch: fn() -> Option<u64>,
+    /// The reference (two slots, as the natives take a vehicle) of the vehicle the title's spawn made last, while
+    /// it is there; `None` before it is, and once the next spawn is asked.
+    pub spawned: fn() -> Option<[u64; 2]>,
     /// The right stick pushed this far (each axis -1..1) until told otherwise; (0, 0) lets it go.
     pub look: fn(x: f32, y: f32),
     /// Ends the run, in so many seconds.

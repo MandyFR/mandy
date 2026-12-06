@@ -1678,6 +1678,7 @@ fn slots_for_natives_are_made_and_read_and_nothing_is_asked_without_the_game_act
         leonida.log(leonida.f32_bits(1.0), leonida.bits_f32(a), leonida.bits_f32(a, true), leonida.bits_f32(b))
         leonida.log(leonida.natives({ { 0x6471F11FF69D8A77 } }), #leonida.native_results())
         leonida.log(leonida.game("god 1"), leonida.look(0.5, 0), leonida.exit())
+        leonida.log(leonida.spawned_vehicle())
     "#;
     let (_d, fake, rt) = rig(&[("a", code)]);
     let logs = fake.of("a");
@@ -1688,6 +1689,7 @@ fn slots_for_natives_are_made_and_read_and_nothing_is_asked_without_the_game_act
         "{}",
         logs[2]
     );
+    assert!(logs[3].starts_with("nil Not available"), "{}", logs[3]);
     assert_eq!(status(&rt, "a"), Status::Running);
 }
 

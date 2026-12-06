@@ -546,6 +546,20 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
             }
         })?,
     )?;
+    // spawned_vehicle() -> the two slots of the vehicle `game("spawn ...")` made last, as the natives take a
+    // vehicle; nil until the title has made it (and from the moment the next spawn is asked).
+    t.set(
+        "spawned_vehicle",
+        lua.create_function(move |lua, ()| match leonida_menu::knobs::script() {
+            None => refused(lua, Value::Nil, leonida_menu::knobs::NO_SCRIPT),
+            Some(hook) => Ok(match (hook.spawned)() {
+                Some([first, second]) => {
+                    MultiValue::from_iter([Value::Integer(first as i64), Value::Integer(second as i64)])
+                }
+                None => MultiValue::from_iter([Value::Nil]),
+            }),
+        })?,
+    )?;
     // f32_bits(x) -> the slot for a float; bits_f32(slot [, high]) -> the float in a slot's low (or high) half;
     // vector_slots(x, y, z) -> the two slots of a vector.
     t.set("f32_bits", lua.create_function(move |_, x: f64| Ok(i64::from((x as f32).to_bits())))?)?;
