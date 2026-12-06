@@ -13952,6 +13952,14 @@ mod sparse_tests {
         assert!(!super::rtv_in_texture(&tex, &a));
         a.Anonymous.Texture2DArray.ArraySize = u32::MAX;
         assert!(super::rtv_in_texture(&tex, &a));
+        // A volume of depth 4 with 7 mips: at mip 3 its depth is 1, not 0.
+        let vol = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, MipLevels: 7, DepthOrArraySize: 4, ..Default::default() };
+        let mut v = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D, ..Default::default() };
+        v.Anonymous.Texture3D.MipSlice = 3;
+        for w in [1, u32::MAX] {
+            v.Anonymous.Texture3D.WSize = w;
+            assert!(super::rtv_in_texture(&vol, &v), "WSize {w}");
+        }
     }
 
     /// The sparse read leaves a guard page unread (zeros) and guarded, and reads the pages around it.
@@ -14007,7 +14015,7 @@ fn rtv_in_texture(tex: &D3D12_RESOURCE_DESC, d: &D3D12_RENDER_TARGET_VIEW_DESC) 
             }
             D3D12_RTV_DIMENSION_TEXTURE3D => {
                 let v = d.Anonymous.Texture3D;
-                v.MipSlice < mips && range(v.FirstWSlice, v.WSize, depth >> v.MipSlice.min(31))
+                v.MipSlice < mips && range(v.FirstWSlice, v.WSize, (depth >> v.MipSlice.min(31)).max(1))
             }
             _ => true,
         }
