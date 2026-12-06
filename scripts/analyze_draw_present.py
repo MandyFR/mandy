@@ -7,6 +7,7 @@ import json
 from lzma import LZMAError
 from pathlib import Path
 import re
+import sys
 from zipfile import BadZipFile, ZipFile
 from zlib import error as ZlibError
 
@@ -366,4 +367,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     main()
