@@ -82,7 +82,7 @@ pub(crate) fn asked() -> bool {
 }
 
 /// Why a range is final, by the loader's numbers (`leonida_loader::heapfeed::Event`), for the line.
-const EVENTS: [&str; 10] = [
+const EVENTS: [&str; 11] = [
     "write-backs",
     "flips",
     "transient releases",
@@ -93,9 +93,12 @@ const EVENTS: [&str; 10] = [
     "draw records",
     "instance lists",
     "writes of ours",
+    "remaps",
 ];
-/// Ours: a write of the layer's own into the fed part ([`layer_wrote`]).
+/// Ours: a write of the layer's own into the fed part ([`layer_wrote`]); and pages the title mapped anew there
+/// ([`remapped`]).
 const LAYER: usize = 9;
+const REMAP: usize = 10;
 
 /// The fed part of the heap, `[start, end)` (end 0: none known), set when the title reserves its heap
 /// ([`title_heap_reserved`]).
@@ -609,6 +612,19 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     }
 }
 
+/// The title mapped other pages at `[at, at + len)` (`crate::watch::title_memory_remapped`): what they hold is fed,
+/// their committed runs only.
+pub(crate) fn remapped(at: usize, len: usize) {
+    if !feeding() || len == 0 {
+        return;
+    }
+    let (start, end) = (FED[0].load(Relaxed), FED[1].load(Relaxed));
+    let Some((from, to)) = clip(start, end, at as u64, len as u64) else { return };
+    for (a, b) in committed_runs(from as usize, to as usize) {
+        written(a as u64, (b - a) as u64, REMAP);
+    }
+}
+
 /// Title memory `[at, at + len)`, inside the fed part, taken into upload memory and its copy queued (the lock
 /// held): joined to the copy queued last when both its bytes and its destination follow that one's.
 fn queue_copy(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
@@ -903,7 +919,7 @@ fn events_line(ranges: &[u64], bytes: &[u64], frames: f64) -> String {
     let f = frames.max(1.0);
     let mut by: Vec<(u64, u64, &str)> =
         ranges.iter().zip(bytes).zip(EVENTS).filter(|((r, _), _)| **r != 0).map(|((r, b), name)| (*b, *r, name)).collect();
-    by.sort_by(|a, b| b.0.cmp(&a.0));
+    by.sort_by_key(|e| std::cmp::Reverse(e.0));
     by.iter().map(|(b, r, name)| format!("{name} {:.2} MB ({:.0})", *b as f64 / 1e6 / f, *r as f64 / f)).collect::<Vec<_>>().join(", ")
 }
 

@@ -4339,6 +4339,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // What the title said it would not write again is remapped, freed or written: not final any more.
     crate::finals::written(at, len);
     crate::texback::remapped(at, len);
+    // The fed graphics heap takes what the new pages hold (`crate::heap_feed`; nothing without it).
+    #[cfg(windows)]
+    crate::heap_feed::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
