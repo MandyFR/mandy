@@ -1379,6 +1379,8 @@ impl Written {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
         }
+        // Into the heap fed in the card's memory: it goes up to the card buffer too (`crate::heapfeed`).
+        crate::heapfeed::layer_wrote(at as usize, bytes);
     }
 }
 
