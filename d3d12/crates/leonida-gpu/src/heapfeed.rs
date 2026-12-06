@@ -1657,6 +1657,54 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     }
 }
 
+/// The heap's one copy ([`fed_for`]).
+static FED_COPY: Mutex<Option<std::sync::Arc<crate::shadow::Shadow>>> = Mutex::new(None);
+
+/// The copy of the fed part of the heap for the title buffer `[start, start + len)` in it: one [`crate::shadow::Shadow`]
+/// over all of the card buffer, made at the first ask and the answer of every title buffer in the part, as the model's
+/// one copy of the heap. `None` where the heap is not fed or the buffer does not lie in the fed part: the caller does
+/// what it did before ([`place_for`]).
+///
+/// Made under a lock of its own, once: two threads would each make the shadow. The lock is taken inside the table of
+/// title buffers' and before the feed's, nothing takes them the other way round.
+pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    if !crate::event_memory::on() || !taking() {
+        return None;
+    }
+    let (part_start, part_end) = (PART[0].load(Ordering::Acquire), PART[1].load(Ordering::Acquire));
+    if offset_in(start, len, part_start, part_end).is_none() {
+        if start < part_end && start + len > part_start {
+            beside(start, len);
+        }
+        return None;
+    }
+    if !feeding(start, len) {
+        return None;
+    }
+    let mut slot = FED_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(fed) = &*slot {
+        return Some(fed.clone());
+    }
+    let host = crate::host::host()?;
+    match card(host) {
+        Ok(c) => {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { c.buffer.GetGPUVirtualAddress() };
+            let whole = (c.end - c.start) as u64;
+            crate::inplace::counted(false, whole);
+            let placed = crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias: 0 };
+            let fed = std::sync::Arc::new(crate::shadow::Shadow::fed_heap(placed, c.start as u64, whole));
+            *slot = Some(fed.clone());
+            Some(fed)
+        }
+        Err(why) => {
+            drop(slot);
+            refused(start, len, why);
+            None
+        }
+    }
+}
+
 /// A list that records the copies, and the submission that last carried it.
 struct Recorder {
     allocator: ID3D12CommandAllocator,

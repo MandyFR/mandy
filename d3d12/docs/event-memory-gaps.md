@@ -15,11 +15,16 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   as the buffer objects' are, `objfeed::place_for`): a `Placed` over it at the buffer's offset, so all binds of the
   heap's buffers resolve to the same resource, as in the model, and no buffer is placed over the same memory (before,
   `Host::uav_buffer_from` made one per title buffer, which needed an aliasing barrier of the lists' queue after every
-  copy: that list, the model's none, is gone). Still not ported: the copy as the model's one `Shadow` (`fed`, the
-  lookup answering with it, `fed_for`, `holding`, `copy_holding`, the `Kept` answers a thread keeps): ours stays one
-  `Shadow` per table entry over the shared buffer, found by the entry (`shadow::lookup`, whose structure is not the
-  model's: the model's `Plan`, `holding_span` and `Kept` do not exist here). The change is `shadow` (9,749 lines here
-  against 226 KB there) and every caller of `Shadow::refresh`, which has no asker parameter here. No typed-view grid
+  copy: that list, the model's none, is gone). The copy is now the model's one `Shadow` for the fed heap (`heapfeed::fed_for`, as the model's, made once under a lock of its own
+  and answered to every title buffer of the fed part by `shadow::lookup`, after the owned-memory case and before any other
+  placement; `holding` finds the buffer that holds an ask, as theirs). Where ours differs: the one `Shadow` is the
+  placed shape (`Shadow::fed_heap`, the card buffer in its heap at offset 0, `in_place()` true, nothing copied either way), not the model's
+  `fed_copy` with `owned` and `fed` flags and its element-grid buffers (`Lines`, `on_element`), which the typed views
+  of the next line would need. Still not ported: `holding_span`, `Kept` and the thread's kept answers (the model keeps them
+  in a `thread_local` with a destructor, which this tree does not allow; ours keeps `FOUND`, weak answers by hash, as before),
+  `Plan` and `Seen` (ours makes the other copies of `lookup` with the table's write lock held, where the model decides
+  under the read lock, makes with none and stores under the write lock), and `copy_holding`. A raw view with no length
+  now reaches to the end of the heap (`Shadow::left`, as in the model), not to the end of its buffer. No typed-view grid
   (`on_element`, `Lines`) is made, on the reading (not measured in game) that the descriptors here read a typed view off its element through the raw view
   (`byteviews`, `listed_raw`). The buffer objects' copy queue sends and the `LEONIDA_EVENT_COPY_QUEUE=0` list lost
   their aliasing barrier for the same reason (each object's card side is one buffer in a heap of its own).

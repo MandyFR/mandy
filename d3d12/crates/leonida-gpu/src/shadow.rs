@@ -5524,6 +5524,13 @@ impl Shadow {
         shadow
     }
 
+    /// The fed graphics heap's one copy (`crate::heapfeed`): the card buffer placed over all of the fed part
+    /// `[start, start + len)`, which every title buffer in it shares. Shaped as [`Shadow::placed`], which it is: what
+    /// copies does nothing, the feed's copies put the bytes there.
+    pub(crate) fn fed_heap(placed: crate::inplace::Placed, start: u64, len: u64) -> Shadow {
+        Shadow::placed(placed, start, len, false)
+    }
+
     /// The host copy of `[start, start + len)`, memory the GPU owns (`crate::regions::owned`): a buffer in the card's
     /// memory of the copy's size on 64 KiB, made zeroed, that no CPU maps. Shaped as a copy so that everything that
     /// binds, views or keeps one works on it unchanged; what copies does nothing ([`Shadow::refresh`],
@@ -7759,6 +7766,15 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// The table of title buffers.
+type Buffers = BTreeMap<(u64, usize), Entry>;
+
+/// The innermost title buffer holding `[address, end)`: among the 64 that start at or below `address`, the first
+/// going down that ends at or past `end`.
+fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
+    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+}
+
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 
@@ -8128,7 +8144,8 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let map = buffers_read();
+    holding(&map, address, end).and_then(|key| map[&key].shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -8146,9 +8163,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match holding(&map, address, end).map(|key| &map[&key]) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some(Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -8163,13 +8180,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
+    let Some(key) = holding(&map, address, end) else {
         drop(map);
         return loose_remembered(address, len, end, any, counts);
     };
@@ -8200,6 +8211,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 crate::objfeed::owned_up(&owned);
             }
             entry.shadow = Some(owned);
+            return entry.shadow.clone();
+        }
+        // The title's graphics heap while it is fed (`crate::heapfeed`): its one copy, shared by every title buffer in
+        // it ([`heapfeed::fed_for`](crate::heapfeed::fed_for)).
+        if let Some(fed) = crate::heapfeed::fed_for(key.0, len) {
+            entry.shadow = Some(fed);
             return entry.shadow.clone();
         }
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -8405,8 +8422,7 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    holding(&map, address, end).map(|key| (key.0, map[&key].end - key.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
@@ -9745,5 +9761,29 @@ mod taken_tests {
         assert!(buffers().get(&(at, 3)).is_none(), "the old buffer's entry is out");
         assert!(buffers().get(&(at + 0x800, 4)).is_some_and(|e| e.taken && !e.upload));
         assert!(let_go_taken(at + 0x800));
+    }
+
+    #[test]
+    fn the_holder_is_the_first_buffer_going_down_that_reaches_the_ask() {
+        let entry = |end| Entry { end, shadow: None, taken: false, upload: false };
+        let mut map = Buffers::new();
+        map.insert((0x1000, 1), entry(0x9000));
+        map.insert((0x2000, 2), entry(0x3000));
+        map.insert((0x2800, 3), entry(0x2c00));
+        // The innermost that ends at or past the ask's end.
+        assert_eq!(holding(&map, 0x2900, 0x2a00), Some((0x2800, 3)));
+        // The inner one ends too soon: the one below it holds the ask.
+        assert_eq!(holding(&map, 0x2900, 0x2d00), Some((0x2000, 2)));
+        assert_eq!(holding(&map, 0x2900, 0x4000), Some((0x1000, 1)));
+        // Nothing starts at or below, or nothing reaches.
+        assert_eq!(holding(&map, 0x800, 0x900), None);
+        assert_eq!(holding(&map, 0x2900, 0xa000), None);
+        // Only the 64 that start at or below are looked at.
+        let mut many = Buffers::new();
+        many.insert((0, 0), entry(1 << 40));
+        for i in 1..=64u64 {
+            many.insert((i * 0x10, 0), entry(i * 0x10 + 8));
+        }
+        assert_eq!(holding(&many, 0x1000, 0x1004), None);
     }
 }
