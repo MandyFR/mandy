@@ -1,4 +1,3 @@
-// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 1250552d, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
 
 //! The console's audio decoder (`xapu.dll`): Opus packets in, float PCM out.
 //!
