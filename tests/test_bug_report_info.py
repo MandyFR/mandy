@@ -181,6 +181,15 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Variables: (none)", lines)
         self.assertTrue(lines[-1].startswith("Last errors: no play log found"))
 
+    def test_every_line_fits_max_line_and_the_version_has_no_newline(self):
+        text = build("", "", version="abc1234 2026-12-03\n",
+                     variables={f"LEONIDA_OPT_{i:02d}": "1" for i in range(25)},
+                     launch="exit code " + "1 " * 120)
+        lines = text.splitlines()
+        self.assertTrue(all(len(line) <= info.MAX_LINE for line in lines), max(lines, key=len))
+        self.assertIn("Version: abc1234 2026-12-03", lines)
+        self.assertNotIn("", lines)
+
     def test_line_cap(self):
         text = build("", "\n".join(f"ERROR line {i}" for i in range(40)))
         lines = text.splitlines()
@@ -188,7 +197,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(sum(1 for line in lines if line.startswith("ERROR")), 10)
         many = build("", "\n".join(f"ERROR e{i}" for i in range(40)), variables={f"LEONIDA_V{i}": "1" for i in range(90)})
         self.assertLessEqual(len(many.splitlines()), info.MAX_LINES)
-        self.assertTrue(all(len(line) <= info.MAX_LINE + 40 for line in many.splitlines()))
+        self.assertTrue(all(len(line) <= info.MAX_LINE for line in many.splitlines()))
 
     def test_paths_in_variables_are_not_shown(self):
         text = build(variables={"LEONIDA_CACHE_DIR": r"C:\Users\bob\cache", "LEONIDA_X": "/home/bob/x", "LEONIDA_Y": "2"})
