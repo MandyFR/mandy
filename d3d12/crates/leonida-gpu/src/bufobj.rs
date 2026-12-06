@@ -99,6 +99,8 @@ enum Do {
     Nothing,
     Make(usize, usize),
     End(usize, usize, Ended),
+    /// Memory handed out again over older objects: the old span ends, then the new object's bytes are final.
+    Replace(usize, usize, usize, usize),
 }
 
 /// The class's objects by memory, and the decisions on the title's events (no final range is touched here: the
@@ -115,17 +117,25 @@ impl Objects {
 
     /// What a creation does, and whether the object is in the class.
     fn created(&mut self, b: &Buffer, data: bool) -> (Do, Result<(), Out>) {
-        // Memory handed out again: whatever was there is gone.
-        let before = self.0.remove(&b.memory).map_or(0, |o| o.len);
+        // Memory handed out again: every older object overlapping the new one is gone (not only one starting at
+        // the same address), and its whole span ends.
+        let end = b.memory + b.len.max(1);
+        let over: Vec<usize> = self.0.range(..end).filter(|(m, o)| **m + o.len > b.memory).map(|(&m, _)| m).collect();
+        let mut old: Option<(usize, usize)> = None;
+        for m in over {
+            let o = self.0.remove(&m).expect("listed");
+            old = Some(old.map_or((m, m + o.len), |(a, z)| (a.min(m), z.max(m + o.len))));
+        }
         if let Err(why) = class(b) {
-            let what = if before > 0 { Do::End(b.memory, b.memory + before, Ended::Released) } else { Do::Nothing };
+            let what = old.map_or(Do::Nothing, |(a, z)| Do::End(a, z, Ended::Released));
             return (what, Err(why));
         }
         self.0.insert(b.memory, Object { len: b.len, open: BTreeMap::new() });
-        let what = if data {
-            Do::Make(b.memory, b.memory + b.len)
-        } else {
-            Do::End(b.memory, b.memory + b.len.max(before), Ended::Released)
+        let what = match (data, old) {
+            (true, None) => Do::Make(b.memory, b.memory + b.len),
+            (true, Some((a, z))) => Do::Replace(a, z, b.memory, b.memory + b.len),
+            (false, None) => Do::End(b.memory, b.memory + b.len, Ended::Released),
+            (false, Some((a, z))) => Do::End(a.min(b.memory), z.max(b.memory + b.len), Ended::Released),
         };
         (what, Ok(()))
     }
@@ -198,9 +208,20 @@ static MADE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static OPENED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
+/// A range the pager also shows at another address (its window A): left to the guards, as its writes may come
+/// through either address.
+static ALIASED: AtomicU64 = AtomicU64::new(0);
+
 fn apply(what: Do) {
     match what {
         Do::Nothing => {}
+        Do::Replace(a, b, c, d) => {
+            apply(Do::End(a, b, Ended::Released));
+            apply(Do::Make(c, d));
+        }
+        Do::Make(a, b) if crate::streamed::alias(a).is_some() || crate::streamed::alias(b - 1).is_some() => {
+            ALIASED.fetch_add(1, Relaxed);
+        }
         Do::Make(a, b) => {
             crate::finals::make(a, b, a);
             MADE[0].fetch_add(1, Relaxed);
@@ -216,9 +237,13 @@ fn apply(what: Do) {
     }
 }
 
-/// The loader's events, on the title's threads (the decision under the lock, the final ranges after it).
+/// The loader's events, on the title's threads. The decision and its effect on the final ranges are made under
+/// one hold of the objects' lock, so two threads' events reach the final ranges in the order they were decided
+/// (an unlock's make cannot land after a later open's end). The final ranges' own lock is only ever taken inside
+/// this one, never the other way round.
 pub fn created(b: Buffer, data: bool) {
-    let (what, class) = objects().created(&b, data);
+    let mut held = objects();
+    let (what, class) = held.created(&b, data);
     match class {
         Ok(()) => IN.fetch_add(1, Relaxed),
         Err(why) => OUT[why as usize].fetch_add(1, Relaxed),
@@ -227,17 +252,20 @@ pub fn created(b: Buffer, data: bool) {
 }
 
 pub fn locked(l: Lock) {
-    let what = objects().locked(&l);
+    let mut held = objects();
+    let what = held.locked(&l);
     apply(what);
 }
 
 pub fn unlocking(l: Lock) {
-    let what = objects().unlocking(&l);
+    let mut held = objects();
+    let what = held.unlocking(&l);
     apply(what);
 }
 
 pub fn released(memory: usize, _cpu_kind: u8) {
-    let what = objects().released(memory);
+    let mut held = objects();
+    let what = held.released(memory);
     apply(what);
 }
 
@@ -257,7 +285,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "buffer object finals ({BUFOBJ_FINALS_ENV}), per frame: {:.1} creations in the class, out: {:.1} textures, \
          {:.1} elsewhere, {:.1} GPU-written, {:.1} readback, {:.1} empty; {:.1} ranges made final ({:.3} MB), \
-         {:.1} ended by a write lock, {:.1} by a release or a creation; {alive} objects alive ({:.1} MB)",
+         {:.1} ended by a write lock, {:.1} by a release or a creation, {:.1} left to the guards (also in the pager's          window A); {alive} objects alive ({:.1} MB)",
         created as f64 / f,
         out[0] as f64 / f,
         out[1] as f64 / f,
@@ -268,6 +296,7 @@ pub(crate) fn line(frames: f64) {
         MADE[1].swap(0, Relaxed) as f64 / 1e6 / f,
         OPENED.swap(0, Relaxed) as f64 / f,
         RELEASED.swap(0, Relaxed) as f64 / f,
+        ALIASED.swap(0, Relaxed) as f64 / f,
         bytes as f64 / 1e6,
     );
 }
@@ -369,5 +398,20 @@ mod tests {
             (Do::End(0x1000, 0x1100, Ended::Released), Err(Out::GpuWrites))
         );
         assert_eq!(o.holding(0x1000), None);
+    }
+
+    #[test]
+    fn memory_handed_out_inside_older_objects_ends_all_of_them() {
+        let mut o = Objects::default();
+        let _ = o.created(&buffer(0x1000, 0x100), true);
+        let _ = o.created(&buffer(0x1100, 0x100), true);
+        // A new object across the end of the first and the start of the second: both end, whole.
+        assert_eq!(
+            o.created(&buffer(0x1080, 0x100), true),
+            (Do::Replace(0x1000, 0x1200, 0x1080, 0x1180), Ok(()))
+        );
+        assert_eq!(o.0.len(), 1);
+        assert_eq!(o.holding(0x1000), None);
+        assert_eq!(o.holding(0x10ff), Some(0x1080));
     }
 }
