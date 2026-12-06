@@ -406,13 +406,14 @@ def main(argv=None):
     from collections import Counter
     res = Counter()
     total = len(files)
-    every_stem = {os.path.splitext(os.path.basename(p))[0] for p in files}   # before --skip-existing narrows files
+    current_stems = set()
     if a.skip_existing:
         pending = []
         for path in files:
             listing = output_path(path, out)
             if not os.path.islink(listing) and os.path.isfile(listing) and os.path.getsize(listing) > 0:
                 res["reused"] += 1
+                current_stems.add(os.path.splitext(os.path.basename(listing))[0])
             else:
                 pending.append(path)
         files = pending
@@ -426,7 +427,11 @@ def main(argv=None):
             except SystemExit:
                 a.backend = "python"
         with ThreadPoolExecutor(a.jobs) as ex:
-            res.update(ex.map(lambda p: one(p, out, a.mcpu, backend=a.backend, failed=failed), files))
+            results = ex.map(lambda p: one(p, out, a.mcpu, backend=a.backend, failed=failed), files)
+            for path, result in zip(files, results):
+                res[result] += 1
+                if result in ("clean", "invalid words"):
+                    current_stems.add(os.path.splitext(os.path.basename(path))[0])
     print(f"{total} shaders -> {os.path.abspath(out)}: {dict(res)}")
     if failed:
         path, reason = failed[0]
@@ -434,24 +439,20 @@ def main(argv=None):
     if not (res["clean"] or res["invalid words"] or res["reused"]):
         fail(f"no disassembly produced for {a.src}")
     if os.path.isdir(a.src) and not a.limit:
-        # A shader dropped by a re-carve must not keep its old listing: the translator reads every .s in this folder,
-        # so a stale one would still be translated and indexed even though the corpus no longer has it. Prune only
-        # after a successful decode, so a missing llvm-mc or a failed shader never deletes a usable listing. --limit
-        # is a partial run on purpose and leaves the rest of the folder alone.
-        # Every input's stem, not just this run's `files`: --skip-existing leaves the reused listings out of `files`,
-        # and pruning against that list deleted every listing a resumed run had just reused.
-        stems = every_stem
+        # The translator reads every .s in this folder. Keep only listings written or reused in
+        # this run: a current input without decodable code must not keep an older listing alive.
+        # Prune only after a successful full batch; tool failures and --limit leave other listings alone.
         stale = []
         try:
             with os.scandir(out) as entries:
                 stale = sorted(e.path for e in entries
-                               if e.name.endswith(".s") and e.is_file() and e.name[:-2] not in stems)
+                               if e.name.endswith(".s") and e.is_file() and e.name[:-2] not in current_stems)
             for path in stale:
                 os.remove(path)
         except OSError as e:
             fail(f"cannot prune stale .s files in {out}: {e.strerror or e}")
         if stale:
-            print(f"removed {len(stale)} stale .s file(s) that no .fssm in {a.src} names")
+            print(f"removed {len(stale)} stale .s file(s) not produced or reused for {a.src}")
     return 0
 
 
