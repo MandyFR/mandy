@@ -19,6 +19,7 @@ leonida-pipeline.workspace = true
 leonida-shader.workspace = true
 leonida-menu.workspace = true
 leonida-lua.workspace = true
+leonida-tracy.workspace = true
 
 [build-dependencies]
 blake3.workspace = true

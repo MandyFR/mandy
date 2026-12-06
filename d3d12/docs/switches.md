@@ -883,6 +883,12 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_WAVE_WHY` | see the code |  |  | yes | `leonida-shader/emit/lds_flags.rs` +2 | `LEONIDA_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason) |
 | `LEONIDA_WAVE_WIDE_LAST` | see the code |  |  | yes | `leonida-shader/emit/mod.rs` | `LEONIDA_WAVE_WIDE_LAST=all` takes every group [`widen`] does, `0` none; `LEONIDA_WAVE_WIDE=0` turns the form off everywhere. |
 
+## leonida-tracy
+
+| Name | Kind | A/B | L | F | Named in | In the code's words |
+|---|---|---|---|---|---|---|
+| `LEONIDA_TRACY_FINE` | see the code |  |  |  | `leonida-tracy/lib.rs` | ...hs that run thousands of times a frame, recorded only with `LEONIDA_TRACY_FINE=1` (read once). - [`frame_mark`], [`frame_mark_named!`]: the end of a frame (the present) and of other periodic work. - [`thread_name`]: name... |
+
 ## scripts and others
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
