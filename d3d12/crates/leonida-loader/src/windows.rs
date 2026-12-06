@@ -219,6 +219,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() && unsafe { crate::wcheap_events::place(loaded.base(), &prepared.original_hash) } {
         tracing::info!("buffer object events ({})", crate::heap_events::EVENT_MEMORY_ENV);
     }
+    // Leonida: the title's root view setters told to the GPU layer's root view sizes (`LEONIDA_EVENT_MEMORY`).
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::rootsize_events::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("root view size events ({})", crate::heap_events::EVENT_MEMORY_ENV);
+    }
     // Leonida: the title's freed view slots told to the GPU layer (`LEONIDA_VIEW_SLOT_RETURN=1`): a
     // detour of `desc_view_pool_free`, placed only for the 1.0.2.1 hash and the function's first bytes.
     // SAFETY: just mapped, and no title code has run.

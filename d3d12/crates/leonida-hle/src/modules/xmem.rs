@@ -3716,12 +3716,25 @@ fn set_buffer_object_sink() {
     });
 }
 
+/// `LEONIDA_EVENT_MEMORY`: the sizes the title's root view setters store, which `leonida_loader::rootsize_events`
+/// hears, go to the GPU layer (`leonida_gpu::event_rootsize`).
+fn set_root_size_sink() {
+    if !leonida_loader::heap_events::asked() {
+        return;
+    }
+    leonida_loader::rootsize_events::set_sink(leonida_loader::rootsize_events::Sink {
+        learned: leonida_gpu::event_rootsize::learned,
+        hooked: leonida_gpu::event_rootsize::hooked,
+    });
+}
+
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
     #[cfg(windows)]
     {
         set_heap_sink();
         set_buffer_object_sink();
+        set_root_size_sink();
     }
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]

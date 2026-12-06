@@ -658,6 +658,16 @@ extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
     let size = crate::rootsize::bound(false, address);
     front(this).put(GRAPHICS_VIEW, &[u64::from(slot), address, size]);
 }
+/// Root shader resource views: as above, with the size the engine's setter stored for the view
+/// (`crate::event_rootsize`) taken first.
+extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+    let size = state::srv_size(true, address);
+    front(this).put(COMPUTE_VIEW, &[u64::from(slot), address, size]);
+}
+extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+    let size = state::srv_size(false, address);
+    front(this).put(GRAPHICS_VIEW, &[u64::from(slot), address, size]);
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -1070,8 +1080,8 @@ const MINE: [(usize, *const ()); 50] = [
     (40, graphics_constants as *const ()),
     (41, compute_view as *const ()),
     (42, graphics_view as *const ()),
-    (43, compute_view as *const ()),
-    (44, graphics_view as *const ()),
+    (43, compute_srv as *const ()),
+    (44, graphics_srv as *const ()),
     (45, compute_view as *const ()),
     (46, graphics_view as *const ()),
     (47, index_buffer as *const ()),

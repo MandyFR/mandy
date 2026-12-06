@@ -89,3 +89,26 @@ the class stays empty with the switch on and nothing changes). Where ours differ
   placed ones calling their functions and telling nothing. The release of a buffer on borrowed memory is optional.
 - The sink is given when the runtime's modules are made, after the image is loaded, so both the heap events' "all
   hooks in" and the borrowed release are told to the layer when the second of hook and sink is there.
+
+## Root view sizes (`leonida-gpu` `event_rootsize`, `draw`, `list`; `leonida-loader` `rootsize_events`)
+
+The engine's setters of root shader resource views store a size beside the address; with `LEONIDA_EVENT_MEMORY` the
+loader hears them, the next bind of that kind on that thread at that address takes the size (`Root::View(address,
+size)`), and the copy is brought up to date for that many bytes instead of all that is left of its buffer. Where ours
+differs from the model followed:
+
+- Not the same as `LEONIDA_ROOT_SIZES` (`rootsize`, hooked by `leonida-loader` `rootsize`): both feed `Root::View`'s
+  size. A root shader resource view takes the size of the engine's setter heard by `event_rootsize` first, else the
+  one `rootsize` heard (`list::state::srv_size`, also in the thin recording); other root views take only the latter.
+- The two setters are wrapped (the title's function runs, then the address and size it stored in its recording
+  context are read back and told), not replaced whole. The address told is what the title's own function stored,
+  so the window moves it makes are kept.
+- The model brings a view of known size up to date by `Step::Exact`: the range is copied whole from title memory
+  with nothing asked of the guards or the write watch (`Shadow::take_exact`). Ours does not have that step: the
+  ordinary refresh of the smaller range runs (`Shadow::refresh`), which asks the write watch for it. The saving is
+  the bytes beyond the size; the cost of asking stays.
+- The sizes are used for shader resource views only, in both bind forms of ours (`root_view`, `root_srv_table`);
+  the memory directory of a draw (`crate::memory::ready`) still takes every copy it names whole.
+- No tallies of binds, uses and fallbacks (the model's diagnostics report); `bound` keeps no address-to-size map.
+- The ray-tracing structure builder's binds in the model are not detoured here either (nothing of ours reads
+  them).
