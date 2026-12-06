@@ -237,7 +237,7 @@ impl History {
 /// DLSS's mode for an upscale from `render` lines to `output` (`crate::list::dlss_mode`'s ratios).
 fn dlss_mode_name(render: u32, output: u32) -> &'static str {
     match crate::list::dlss_mode(render, output) {
-        2 if render >= output => "DLAA",
+        5 => "DLAA",
         2 => tr("Quality"),
         1 => tr("Balanced"),
         0 => tr("Performance"),

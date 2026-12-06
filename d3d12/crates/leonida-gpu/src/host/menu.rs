@@ -118,7 +118,7 @@ const ITEMS: &[Item] = &[
     // (ultra performance). Unset: Series S renders its own 2/3; the launcher gives Series X 2/3 with DLSS.
     // 1 is what -Resolution makes at the output's own height (1440 on Series X). On Series S it ended the title at
     // its own breakpoint on the loading screen (2026-12-01, RTX 3060), hence the note.
-    Item { var: "LEONIDA_RENDER_SCALE", label: "Render resolution", help: "Share of the screen's lines the game draws; lower is faster.", values: &[("", "Game's choice"), ("0.6667", "Quality (67 %)"), ("0.6", "Balanced (60 %)"), ("0.5", "Performance (50 %)"), ("0.3333", "Ultra performance (33 %)"), ("0.75", "75 %"), ("1", "Native (100 %, Series X)")], live: false, page: Page::Picture, group: "Upscaling" },
+    Item { var: "LEONIDA_RENDER_SCALE", label: "Render resolution", help: "Share of the screen's lines the game draws; lower is faster.", values: &[("", "Game's choice"), ("0.6667", "Quality (67 %)"), ("0.6", "Balanced (60 %)"), ("0.5", "Performance (50 %)"), ("0.3333", "Ultra performance (33 %)"), ("0.75", "75 %"), ("1", "DLAA, native (100 %, Series X)")], live: false, page: Page::Picture, group: "Upscaling" },
     // The picture's sharpening (`crate::compose`, LEONIDA_SHARPEN): DLSS 2.5.1 and later ignore their own sharpness, so
     // this pass is what sharpens, for every upscaler. Read at the start (the pass is built with it), hence not live.
     Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Upscaling" },

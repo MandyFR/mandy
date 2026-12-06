@@ -257,6 +257,7 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("Performance (50 %)", ["Performance (50 %)", "Rendimiento (50 %)", "Desempenho (50 %)", "Leistung (50 %)"]),
     ("Ultra performance (33 %)", ["Ultra performance (33 %)", "Ultra rendimiento (33 %)", "Ultra desempenho (33 %)", "Ultra-Leistung (33 %)"]),
     ("Native (100 %, Series X)", ["Natif (100 %, Series X)", "Nativo (100 %, Series X)", "Nativo (100 %, Series X)", "Nativ (100 %, Series X)"]),
+    ("DLAA, native (100 %, Series X)", ["DLAA, natif (100 %, Series X)", "DLAA, nativo (100 %, Series X)", "DLAA, nativo (100 %, Series X)", "DLAA, nativ (100 %, Series X)"]),
     ("Dynamic resolution floor", ["Résolution dynamique min.", "Resolución dinámica mínima", "Resolução dinâmica mínima", "Untergrenze der dyn. Auflösung"]),
     ("The game lowers its resolution down to this when frames run long.", ["Le jeu baisse sa résolution jusqu'ici quand les images tardent.", "El juego baja su resolución hasta aquí cuando los fotogramas tardan.", "O jogo baixa a resolução até aqui quando os quadros demoram.", "Das Spiel senkt seine Auflösung bis hierhin, wenn Bilder zu lange dauern."]),
     ("75 % (1080 of 1440)", ["75 % (1080 sur 1440)", "75 % (1080 de 1440)", "75 % (1080 de 1440)", "75 % (1080 von 1440)"]),
