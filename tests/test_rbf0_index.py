@@ -234,6 +234,20 @@ class JoinTest(unittest.TestCase):
         self.assertEqual(summary["streams"], 2)
         self.assertGreater(summary["readable_fraction"], 0.5)
 
+    def test_a_bink2_stream_is_not_joined_as_a_resource_continuation(self):
+        blob = large_blob()
+        bink = b"KB2n" + struct.pack("<II", 56, 1) + bytes(8) + struct.pack("<II", 64, 64) + bytes(36)
+        path = os.path.join(self.root, "bink-after-truncated.rpf")
+        header = bytearray(0x100)
+        header[:4] = b"9FPR"
+        struct.pack_into("<I", header, 4, len(header))
+        with open(path, "wb") as f:
+            f.write(header + zlib.compress(blob[:65536]) + bink + bytes(64))
+        rows, records, summary = rbf0_index.scan_rpf(path)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(records), 1)
+        self.assertEqual((records[0]["chunks"], records[0]["status"]), (1, "truncated"))
+
     def test_single_stream_directory(self):
         with open(os.path.join(self.root, "00000000.bin"), "wb") as f:
             f.write(wide_blob())
