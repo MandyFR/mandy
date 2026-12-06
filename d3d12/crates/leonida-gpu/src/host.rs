@@ -6408,7 +6408,7 @@ fn late_helper() {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
             helping.next("helper: looking at what queues hold");
-            crate::queue::release_held(false);
+            crate::queue::release_held_aside();
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -6429,7 +6429,7 @@ fn late_helper() {
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
         land();
-        crate::queue::release_held(false);
+        crate::queue::release_held_aside();
     }
 }
 
@@ -15334,6 +15334,34 @@ impl Meter {
                     "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
                      (LEONIDA_JOIN_COPIES=1 makes those one copy with it: now {})",
                     if join_copies() { "on" } else { "off" }
+                );
+            }
+        }
+        {
+            let [found, looked] = [0, 1].map(|i| crate::draw::HEAP_TABLE_LOOKS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if found + looked > 0.0 {
+                tracing::info!(
+                    "view heap tables per frame (LEONIDA_HEAP_TABLE_CACHE=1): {found:.0} taken from the draw before, {looked:.0} looked up"
+                );
+            }
+        }
+        {
+            let [kept, written] =
+                [0, 1].map(|i| crate::descriptor::host::STRIDE_WRITES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if kept + written > 0.0 {
+                tracing::info!(
+                    "view heap stride writes per frame (LEONIDA_STRIDES_HELD=1): {kept:.0} left out (the slot held the word), {written:.0} written"
+                );
+            }
+        }
+        {
+            static ASIDE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let aside = crate::queue::RELEASES_ASIDE.load(Ordering::Relaxed);
+            let new = aside - ASIDE_SEEN.swap(aside, Ordering::Relaxed);
+            if new > 0 {
+                tracing::info!(
+                    "looks at what queues hold left to the thread looking per frame (LEONIDA_RELEASE_ASIDE=1): {:.1}",
+                    new as f64 / frames
                 );
             }
         }
