@@ -234,6 +234,14 @@ pub fn run(
         Console::SeriesS => leonida_hle::console::Console::SeriesS,
     });
     say!("console        {}", leonida_hle::console::current().name());
+    // The card's budget the launch asks for (`LEONIDA_CARD_BUDGET_MB`), and the texture detail the loader's
+    // replacement of the title's band choice takes off (`LEONIDA_TEXTURE_DETAIL`), for the card's memory.
+    let card_budget = std::env::var("LEONIDA_CARD_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0);
+    leonida_gpu::cardmem::ask(card_budget.map(|mb| mb << 20));
+    if leonida_loader::texture_detail::placed() {
+        leonida_gpu::cardmem::texture_drop_placed();
+    }
+    leonida_gpu::cardmem::ask_texture_drop(leonida_loader::texture_detail::current());
     let dlls = leonida_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         if name.eq_ignore_ascii_case(leonida_hle::modules::ffx::LOADER)
