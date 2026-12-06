@@ -10299,6 +10299,21 @@ impl Host {
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        // A view of a mip or slice the host texture does not have draws outside it (a page
+        // fault or a lost device): a typed null view stands in, which draws nowhere.
+        let mut fixed = None;
+        if let (Some(r), Some(d)) = (resource, desc) {
+            // SAFETY: a live resource.
+            let tex = unsafe { r.GetDesc() };
+            if !rtv_in_texture(&tex, d) {
+                let mut null = *d;
+                if null.Format == DXGI_FORMAT_UNKNOWN {
+                    null.Format = tex.Format;
+                }
+                fixed = Some(null);
+            }
+        }
+        let (resource, desc) = if fixed.is_some() { (None, fixed.as_ref()) } else { (resource, desc) };
         // SAFETY: a slot of our heap and a live resource, or none with a
         // description (a typed null view).
         unsafe {
@@ -14200,7 +14215,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
     let mut offset = 0;
     while offset < len {
@@ -14216,7 +14231,9 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, remaining);
             break;
         }
-        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+        // A guard page (the foot of a thread's stack) is a hole too: reading it takes the guard
+        // away, and the thread then overflows its stack later, with no useful trace.
+        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS || info.Protect & PAGE_GUARD != 0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
@@ -14226,6 +14243,97 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, n);
         }
         offset += n;
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// A view of a mip or slice the texture lacks is out; the others are in.
+    #[test]
+    fn a_target_view_outside_the_texture_is_found() {
+        let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, MipLevels: 3, DepthOrArraySize: 4, ..Default::default() };
+        let mut d = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+        d.Anonymous.Texture2D.MipSlice = 2;
+        assert!(super::rtv_in_texture(&tex, &d));
+        d.Anonymous.Texture2D.MipSlice = 3;
+        assert!(!super::rtv_in_texture(&tex, &d));
+        let mut a = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY, ..Default::default() };
+        a.Anonymous.Texture2DArray.FirstArraySlice = 2;
+        a.Anonymous.Texture2DArray.ArraySize = 2;
+        assert!(super::rtv_in_texture(&tex, &a));
+        a.Anonymous.Texture2DArray.ArraySize = 3;
+        assert!(!super::rtv_in_texture(&tex, &a));
+        a.Anonymous.Texture2DArray.ArraySize = u32::MAX;
+        assert!(super::rtv_in_texture(&tex, &a));
+        // A volume of depth 4 with 7 mips: at mip 3 its depth is 1, not 0.
+        let vol = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, MipLevels: 7, DepthOrArraySize: 4, ..Default::default() };
+        let mut v = D3D12_RENDER_TARGET_VIEW_DESC { ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D, ..Default::default() };
+        v.Anonymous.Texture3D.MipSlice = 3;
+        for w in [1, u32::MAX] {
+            v.Anonymous.Texture3D.WSize = w;
+            assert!(super::rtv_in_texture(&vol, &v), "WSize {w}");
+        }
+    }
+
+    /// The sparse read leaves a guard page unread (zeros) and guarded, and reads the pages around it.
+    #[test]
+    fn a_sparse_read_does_not_touch_a_guard_page() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect, VirtualQuery,
+        };
+        // SAFETY: memory of our own, three pages, the middle one guarded.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 3 << 12, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!p.is_null());
+            std::slice::from_raw_parts_mut(p, 3 << 12).fill(7);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p.add(4096).cast(), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            let mut out = vec![1u8; 3 << 12];
+            super::read_sparse(p, out.as_mut_ptr(), 3 << 12);
+            assert!(out[..4096].iter().all(|&b| b == 7));
+            assert!(out[4096..8192].iter().all(|&b| b == 0), "the guard page is a hole");
+            assert!(out[8192..].iter().all(|&b| b == 7));
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(p.add(4096).cast(), &mut m, size_of_val(&m));
+            assert!(m.Protect & PAGE_GUARD != 0, "the guard is still there");
+            VirtualFree(p.cast(), 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// Whether the mip and slices a render target view names exist in a texture of description `tex`.
+fn rtv_in_texture(tex: &D3D12_RESOURCE_DESC, d: &D3D12_RENDER_TARGET_VIEW_DESC) -> bool {
+    let mips = u32::from(tex.MipLevels.max(1));
+    let depth = if tex.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { u32::from(tex.DepthOrArraySize) } else { 1 };
+    let slices = if tex.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(tex.DepthOrArraySize.max(1)) };
+    // A range from `first` of `count` (all the rest for -1) within `total`.
+    let range = |first: u32, count: u32, total: u32| first < total && (count == u32::MAX || count <= total - first);
+    // SAFETY: the union member read is the one the dimension names.
+    unsafe {
+        match d.ViewDimension {
+            D3D12_RTV_DIMENSION_TEXTURE1D => d.Anonymous.Texture1D.MipSlice < mips,
+            D3D12_RTV_DIMENSION_TEXTURE1DARRAY => {
+                let v = d.Anonymous.Texture1DArray;
+                v.MipSlice < mips && range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.MipSlice < mips,
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+                let v = d.Anonymous.Texture2DArray;
+                v.MipSlice < mips && range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => {
+                let v = d.Anonymous.Texture2DMSArray;
+                range(v.FirstArraySlice, v.ArraySize, slices)
+            }
+            D3D12_RTV_DIMENSION_TEXTURE3D => {
+                let v = d.Anonymous.Texture3D;
+                v.MipSlice < mips && range(v.FirstWSlice, v.WSize, (depth >> v.MipSlice.min(31)).max(1))
+            }
+            _ => true,
+        }
     }
 }
 
