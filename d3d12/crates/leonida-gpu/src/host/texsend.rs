@@ -1,18 +1,19 @@
-//! What the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`): the pieces' bytes
-//! (`crate::pieces`), the textures taken back to their resting state, the mip handles' copies (`crate::mips`) and the
-//! texture events' uploads (`crate::texevents`).
+//! What the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`): the textures taken back to their
+//! resting state, the mip handles' copies (`crate::mips`) and the texture events' uploads (`crate::texevents`); and,
+//! later in the submission, the copies of every class to the copy queue ([`Host::small_and_heap_send`]).
 //!
 //! The same path as the model's: the pieces' bytes go to the copy queue (`crate::copy_queue`, behind the tile mappings,
-//! the host queue going behind them by the submission's own wait), and each of the others is a submission of its own,
-//! sent at once on the host queue (the model's graphics queue) ahead of the submission's lists, not a list among them.
-//! Nothing here runs without the switch.
+//! the host queue going behind them by the submission's own wait) in one send with the buffer objects', the taken
+//! buffers' and the fed heap's copies, and each of the others is a submission of its own, sent at once on the host
+//! queue (the model's graphics queue) ahead of the submission's lists, not a list among them. Nothing here runs
+//! without the switch.
 
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::{Host, retire, transition};
+use super::{CopyClass, CopyRef, Host, retire, transition};
 
 /// A list that records, and the submission that last carried it.
 struct Recorder {
@@ -85,10 +86,10 @@ fn record(device: &ID3D12Device, number: u64, what: &str, record: impl FnOnce(&I
 
 impl Host {
     /// Ahead of submission `number`'s lists, under the submission lock, before the lists' states are prepared: what
-    /// the texture block queued, sent in this order, each on its own: the pieces' bytes, the textures back to rest,
-    /// the mip handles' copies, the texture events' uploads. None is among the submission's lists.
+    /// the texture block queued, sent in this order, each on its own: the textures back to rest, the mip handles'
+    /// copies, the texture events' uploads. None is among the submission's lists. (The pieces' bytes go with the
+    /// other copies of the copy queue, [`Host::small_and_heap_send`].)
     pub(crate) fn event_sends(&self, number: u64) {
-        self.pieces_send(number);
         self.send_now(self.rest_send(number));
         self.send_now(self.mips_send(number));
         self.texture_send(number);
@@ -104,25 +105,84 @@ impl Host {
         self.card_sent();
     }
 
-    /// The pieces' bytes waiting to go up (`crate::pieces`), ahead of everything of the submission. A piece's memory is
-    /// a chunk of a reserved buffer, mapped on the host queue (`crate::sparse`): the mappings of every chunk taken so
-    /// far go out first here, and the copy queue goes behind them.
-    fn pieces_send(&self, number: u64) {
-        let copies = crate::pieces::take();
-        if copies.is_empty() {
-            return;
+    /// Ahead of submission `number`'s lists, under the submission lock (the model's `small_and_heap_send`): the
+    /// pieces' bytes (`crate::pieces`), the buffer objects' and taken buffers' bytes (`crate::objfeed`) and the fed
+    /// graphics heap's copies (`crate::heapfeed`) go to the copy queue in one send ([`crate::copy_queue::send`], the
+    /// model's `copy_send_refs`), in that order, with no COM clone per copy; every host submission from this one on
+    /// goes behind them (`crate::copy_queue::behind`). A piece's memory is a chunk of a reserved buffer, mapped on the
+    /// host queue (`crate::sparse`): the mappings of every chunk taken so far go out first, and the copy queue goes
+    /// behind them. What the copies read and write is kept until this submission has finished.
+    ///
+    /// A readback object's bytes (`crate::copyback`) stay on the host queue: recorded in a list given back, which
+    /// goes first among the submission's lists.
+    pub(crate) fn small_and_heap_send(&self, number: u64) -> Option<ID3D12CommandList> {
+        let _zone = leonida_tracy::zone!("small_and_heap_send");
+        let pieces = crate::pieces::take();
+        let owned_all = if crate::objfeed::queued() { crate::objfeed::take_for_send(number) } else { Vec::new() };
+        let (owned, up): (Vec<_>, Vec<_>) = owned_all.into_iter().partition(|send| send.graphics);
+        let heap = if crate::heapfeed::queued() { crate::heapfeed::take_for_send(number) } else { None };
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        if total > 0 {
+            if !pieces.is_empty() {
+                crate::sparse::send(self);
+                crate::copy_queue::behind_tiles(&self.device);
+            }
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            for c in &pieces {
+                copies.push(CopyRef { class: c.class, to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len });
+            }
+            for send in &up {
+                copies.push(CopyRef { class: send.class, to: &send.dst, from: &send.buffer, offset: send.offset, at: 0, len: send.len });
+            }
+            if let Some((queued, buffer)) = &heap {
+                for q in queued {
+                    copies.push(CopyRef { class: CopyClass::Heap, to: buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len });
+                }
+            }
+            crate::copy_queue::send(&self.device, number, &copies);
+            drop(copies);
+            if !pieces.is_empty() {
+                crate::pieces::sent(&pieces);
+            }
+            // Until this submission has finished (it is counted started), whose queue runs behind the copies: the
+            // copies they go into, and the upload buffers of their own (an arena's piece is kept by its arena until
+            // then).
+            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            let mut retired_cards: Vec<ID3D12Resource> = Vec::with_capacity(up.len());
+            for send in up {
+                if send.arena.is_none() {
+                    retired_up.push(send.buffer);
+                }
+                retired_cards.push(send.dst);
+            }
+            if let Some((queued, _buffer)) = heap {
+                for q in queued {
+                    if q.arena.is_none() {
+                        retired_up.push(q.buffer);
+                    }
+                }
+            }
+            if !pieces.is_empty() || !retired_up.is_empty() || !retired_cards.is_empty() {
+                retire((pieces, retired_up, retired_cards));
+            }
         }
-        crate::sparse::send(self);
-        crate::copy_queue::behind_tiles(&self.device);
-        let refs: Vec<crate::copy_queue::Copy<'_>> =
-            copies.iter().map(|c| crate::copy_queue::Copy { to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len }).collect();
-        crate::copy_queue::send(&self.device, number, &refs);
-        crate::pieces::sent(&copies);
-        // Until this submission has finished (it is counted started): the upload memory and the buffer written.
-        for c in copies {
-            retire(c.from);
-            retire(c.to);
+        if owned.is_empty() {
+            return None;
         }
+        let list = match crate::objfeed::record(&self.device, &owned, number) {
+            Ok(list) => Some(list),
+            Err(e) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!("buffer objects: no list for their copies ({e}); they did not go up (said once)"));
+                None
+            }
+        };
+        for send in owned {
+            if send.arena.is_none() {
+                retire(send.buffer);
+            }
+        }
+        list
     }
 
     /// The textures of the layer's own that lists left out of their resting state: taken back to it.

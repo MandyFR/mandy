@@ -188,7 +188,7 @@ struct Heap {
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
-/// submission takes this lock ([`send`]). Where a range needs upload memory
+/// submission takes this lock ([`take_for_send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
@@ -1557,7 +1557,7 @@ fn lie_line(frames: f64) {
     );
 }
 
-/// Whether copies wait for a submission ([`send`]).
+/// Whether copies wait for a submission ([`take_for_send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
@@ -1725,13 +1725,13 @@ pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shad
     }
 }
 
-/// Ahead of host submission `number`'s lists: every copy queued so far, in the order queued, goes to the copy
-/// queue (`crate::copy_queue`, the staging pieces taken by `number`); the submission's queue goes behind them
-/// where its lists are sent (`crate::copy_queue::behind`); nothing comes back for the lists' queue to take first.
-pub(crate) fn send(device: &ID3D12Device, number: u64) {
-    if !queued() {
-        return;
-    }
+/// Drains queued fed-heap copies for submission `number` (the staging pieces taken by `number`), so that
+/// `Host::small_and_heap_send` can batch them with the other classes' copies in one send to the copy queue
+/// (`crate::copy_queue::send`); the submission's queue goes behind them where its lists are sent
+/// (`crate::copy_queue::behind`). With the heap's card buffer the copies go into: the copies go in through the heap's
+/// one buffer, the only one the title's buffers there are, so no aliasing barrier list for the lists' queue to take
+/// first. `None` with nothing queued.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
@@ -1739,29 +1739,16 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) {
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let Some(heap) = feed.heap.as_ref() else { return };
+        let heap = feed.heap.as_ref()?;
         (queued, heap.card.buffer.clone())
     };
     if queued.is_empty() {
-        return;
+        return None;
     }
     if crate::event_memory::checking() {
         lie(&queued);
     }
-    let copies: Vec<crate::copy_queue::Copy<'_>> = queued
-        .iter()
-        .map(|q| crate::copy_queue::Copy { to: &buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
-        .collect();
-    // The copies go in through the heap's one buffer, the only one the title's buffers there are: no aliasing
-    // barrier list for the lists' queue to take first.
-    crate::copy_queue::send(device, number, &copies);
-    // A buffer of its own is kept until this submission has finished (its queue goes behind the copies); an
-    // arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
-        }
-    }
+    Some((queued, buffer))
 }
 
 #[cfg(test)]

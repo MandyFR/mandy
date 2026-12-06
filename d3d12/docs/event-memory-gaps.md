@@ -34,13 +34,15 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   (`dispatch_late_lists`, the synchronous send; the value is signalled under the submission lock, `Handoff` carries
   it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
   their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
-  (a barrier between runs in one list). The buffer objects' copies (`objfeed`) go there too. Where ours differs: our runs take a quick
+  (a barrier between runs in one list). The buffer objects', taken buffers' and pieces' copies go there too, in the
+  same one send a submission (see "The copy queue's sends as the model's" below). Where ours differs: our runs take a quick
   path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
   is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
   for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
   finished, as in the port. The
   frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
-  sent, megabytes, lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
+  sent, megabytes, the copies and megabytes sent of each class (heap, objects, taken, pieces, the model's
+  `COPY_COUNTS`), lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
   time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
@@ -137,7 +139,7 @@ without the switch nothing is placed). Where ours differs from the model followe
   inside the creation (`wcheap::registering`, called by `shadow::register`): `regions::take`, the table entry flagged
   `taken`, its copy made by `lookup` as `Shadow::owned_copy`. Its initial data, and the whole buffer at the close of
   each write lock on it, go up from title memory to the copy through the buffer objects' feed (`objfeed::owned_up`,
-  sent ahead of the next submission by the same `objfeed::send`, so on the copy queue where there is one). Its
+  sent ahead of the next submission by the same `Host::small_and_heap_send`, on the copy queue). Its
   release (`wcheap::released`) and a failed creation (`create_ended`) give the range back (`regions::untake`,
   `shadow::let_go_taken`); a creation that allocates over a take whose release was not seen gives it back too
   (`stale_takes`, counted, must be 0). A read lock on a taken buffer is counted (must be 0). Frame line:
@@ -505,10 +507,10 @@ objects the title creates are told to `texevents` (the host copy of one it fills
   of its resting state is told to `host::texsend::rest_texture` (in `prepare_prelude`), and the next submission takes it
   back to rest in a list of its own ahead of the drains, so `mips`' and `texevents`' drains find it resting as in the
   model. It is in no table of textures the host fills (`textures()`, `copied()`): no sweep or idle release takes it.
-- `host/texsend.rs` is the model's `pieces_send`, `texture_send`, `texture_drain` and `mips_send`, on the model's path:
-  the pieces' bytes go to the copy queue (`copy_queue::send`, after `copy_queue::behind_tiles` and the tile mappings'
-  send; the host queue goes behind them by the submission's own `copy_queue::signal`/`behind`, as the model's
-  `behind_copies`); the mip handles' copies and the texture events' uploads are each a submission of its own, an
+- `host/texsend.rs` is the model's `small_and_heap_send`, `texture_send`, `texture_drain` and `mips_send`, on the
+  model's path: the pieces' bytes go to the copy queue with the other classes' copies (`copy_queue::send`, after
+  `copy_queue::behind_tiles` and the tile mappings' send; the host queue goes behind them by the submission's own
+  `copy_queue::signal`/`behind`, as the model's `behind_copies`); the mip handles' copies and the texture events' uploads are each a submission of its own, an
   `ExecuteCommandLists` call made at once on the host queue (the model's graphics queue), in the model's order (mips,
   then the drain, then the slots' flips), ahead of the submission's lists and not among them. An earlier version put them
   in lists at the head of the submission's own call: that is the difference that cost 45 % of the frame rate, and it is
@@ -718,8 +720,8 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
 - Closed: the fallbacks without the copy queue (`heapfeed::record`, the rest of `objfeed::send`, `texsend::pieces_send` without the
   queue) and the switch `LEONIDA_EVENT_COPY_QUEUE` are removed, as the model has none: the copy queue always carries the copies.
   Where it cannot be made (`copy_queue::queue`), the copies do not go up and it is said once; to diagnose, turn off
-  `LEONIDA_EVENT_MEMORY` altogether, which brings the old path back. `copy_queue::available` and `wanted` went with them, and
-  `heapfeed::send` returns nothing (no list to put first). The graphics-queue upload of readback objects (`objfeed::record`
+  `LEONIDA_EVENT_MEMORY` altogether, which brings the old path back. `copy_queue::available` and `wanted` went with them;
+  `heapfeed::send` and `objfeed::send` are now the model's `take_for_send` (see "The copy queue's sends as the model's"). The graphics-queue upload of readback objects (`objfeed::record`
   for `graphics` copies) is still there: the model sends it apart, after the graphics send, UAV barrier first and no transition.
 - Audit of the maintainer (not done, in this order): `objfeed` readback uploads in a send of their own; `make_card`, one heap
   per object, for the model's `owned_title_buffer` copies; `AWAY`/`rest_send` for the model's `own_use`/`own_back` in the
@@ -728,10 +730,31 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
 - Levers of the copy volume, against the model: `behind_copies` is `copy_queue::behind` (one `waited` for all queues, the
   model's is by queue); `copy_runs`/`copy_runs_core`/`Spans` is `copy_queue::runs` (present); one list and one signal per
   submission is `copy_queue::send` + `signal` (present); `small_and_heap_send` (one `copy_send_refs` for heap, objects,
-  taken and pieces) is not: ours sends three times; heapfeed `written`/`outside`/`cards_own` are present and as the model's.
+  taken and pieces) is present (`Host::small_and_heap_send`); heapfeed `written`/`outside`/`cards_own` are present and as the model's.
   `heap_feed.rs` (`LEONIDA_HEAP_FEED`, own ring and drain thread, `u64` ranges) duplicates `heapfeed.rs` in `cards_own`,
   `written`, `flipped` and the ranges' helpers (`less`, `sorted_joined` for `outside`); `heapfeed.rs` is the closer to the
   model's `heapfeed.rs` (same signatures, same `Event`, same `outside`).
+
+## The copy queue's sends as the model's (`leonida-gpu` `host::texsend`, `copy_queue`, `objfeed`, `heapfeed`, `host`)
+
+- **One send a submission** (the model's `small_and_heap_send` into `copy_send_refs`, its default path,
+  with its copy-batching switch on): `Host::small_and_heap_send` takes the pieces' copies (`pieces::take`), the buffer objects'
+  and taken buffers' (`objfeed::take_for_send`) and the fed heap's (`heapfeed::take_for_send`), and sends them in one
+  `copy_queue::send` with no COM clone per copy (`host::CopyRef`), from the same place of `Host::submit_for` as the
+  model's (after the texture block's sends and the open uses, before the lists' states are prepared). Before, ours sent
+  three times (pieces in `event_sends`, the heap's and the objects' after the card's own sends). Where ours differs:
+  - `copy_send_refs` is our `copy_queue::send` (its runs, joins and recorders were the model's already); it now joins
+    copies of one class only and counts copies and bytes by class, as the model's, and a failed send is `host::fail`, as
+    the model's (it was a warning said once). `COPY_LIST_COUNT` and `COPIES_UNSIGNALLED` are our `LISTS`/`SENDS` counts
+    and `Queue::unsignalled`.
+  - The model's `shadow::owned_sends` is our `objfeed::take_for_send` (the feed of `objfeed` already holds the taken
+    buffers' uploads, see the taken buffers above); the model's `send.copy.readback()` is our `Queued::graphics`, and
+    its `uploaded()` choice of class is made where the copy is queued (`Queued::class`: `Object` for an object's bytes,
+    `Taken` for `owned_up`'s). The model's `copies_behind_tiles` is `copy_queue::behind_tiles`.
+  - The model retires the copies (`Arc<Shadow>`) with a byte count (`retire_release`); ours retires the card sides the
+    copies go into (`Queued::dst`) and the upload buffers of their own with `retire`, which counts no bytes.
+  - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
+    such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
 
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 

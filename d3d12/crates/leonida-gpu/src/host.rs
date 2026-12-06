@@ -287,25 +287,39 @@ pub(crate) fn frame_thread() {
 }
 
 /// What a copy on the copy queue carries (for the counts only).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
-#[allow(dead_code)] // the texture block's, not wired yet
 pub(crate) enum CopyClass {
     /// The fed graphics heap (`crate::heapfeed`).
     Heap = 0,
-    /// A buffer object's bytes (`crate::event_bufobj`).
+    /// A buffer object's bytes (`crate::event_bufobj`, `crate::objfeed`).
     Object = 1,
+    /// A taken buffer's bytes (`crate::wcheap`, `crate::objfeed::owned_up`).
+    Taken = 2,
     /// Pieces' bytes (`crate::pieces`).
-    Pieces = 2,
+    Pieces = 3,
 }
+
+/// How many [`CopyClass`]es there are.
+pub(crate) const COPY_CLASSES: usize = 4;
 
 /// A copy the copy queue makes: `len` bytes from `offset` of upload buffer `from` to offset `at` of buffer `to` in
 /// the card's memory.
-#[allow(dead_code)] // the texture block's, not wired yet
 pub(crate) struct CopyUp {
     pub(crate) class: CopyClass,
     pub(crate) to: ID3D12Resource,
     pub(crate) from: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+/// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning `ID3D12Resource` COM pointers per copy
+/// (`crate::copy_queue::send`).
+pub(crate) struct CopyRef<'a> {
+    pub(crate) class: CopyClass,
+    pub(crate) to: &'a ID3D12Resource,
+    pub(crate) from: &'a ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
@@ -10331,13 +10345,14 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         // The texture block's sends, ahead of everything of the submission, before the lists' states are prepared (their
-        // textures are in the states the submissions before left them in): the pieces' bytes on the copy queue, the rest
-        // each a send of its own on the host queue, as the model's; nothing without `LEONIDA_EVENT_MEMORY`.
+        // textures are in the states the submissions before left them in): each a send of its own on the host queue, as
+        // the model's; then the copies of every class on the copy queue; nothing without `LEONIDA_EVENT_MEMORY`.
+        let mut readback = None;
         if crate::event_memory::on() {
             self.event_sends(this_submission);
             // An object a list used under an open write lock: the title wrote the bytes the list reads before it
             // recorded the use, and the close that would send them up has not come or comes later. Its bytes as they
-            // are now go up ahead of this submission (`crate::objfeed::send`), as the console's GPU reads them when
+            // are now go up ahead of this submission (`Host::small_and_heap_send`), as the console's GPU reads them when
             // the list runs.
             for l in runs.iter() {
                 for object in l.take_open_uses().iter().filter(|o| o.in_class()) {
@@ -10346,6 +10361,10 @@ impl Host {
                     }
                 }
             }
+            // The pieces', taken buffers', buffer objects' and fed graphics heap's copies queued so far, whichever
+            // threads queued them: to the copy queue in one send, and this submission's lists behind them where they
+            // are sent (`crate::copy_queue::behind`); the readback objects' bytes in a list ahead of everything.
+            readback = self.small_and_heap_send(this_submission);
         }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
@@ -10623,14 +10642,10 @@ impl Host {
         // The reserved buffers' mappings, on the queue ahead of the lists (`crate::sparse`, `LEONIDA_EVENT_MEMORY`; nothing
         // without).
         crate::sparse::send(self);
-        // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
-        // `LEONIDA_EVENT_MEMORY`; nothing without).
-        crate::heapfeed::send(&self.device, this_submission);
         // The copy queue's fence signalled behind the copies sent so far, which the lists go behind where
         // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
         let copies = crate::copy_queue::signal();
-        // And the buffer objects' copies (`crate::objfeed`), ahead of everything.
-        for sent in crate::objfeed::send(&self.device, this_submission).into_iter().rev() {
+        if let Some(sent) = readback {
             lists.insert(0, Some(sent));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
