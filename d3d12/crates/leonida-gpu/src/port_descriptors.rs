@@ -583,6 +583,12 @@ static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static CHECKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Since the start: view records the fallback found that no mark told of.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the fallback has found a view record that no mark told of since the start: a writer of the heap the
+/// patched stores miss (`LEONIDA_TABLES_UNCHANGED` then judges no table: `crate::tables_unchanged::version`).
+pub(crate) fn missed_any() -> bool {
+    MISSED_ALL.load(Relaxed) != 0
+}
 /// Since the start: the missed records by the place that last faulted on their block.
 static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Since the start: slots taken, of them marked by our calls; pages checked.
