@@ -269,7 +269,7 @@ static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// refused, notes refused.
 static FED_RANGES: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
 static FED_BYTES: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
-static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static STATS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 const CARD_PIECES: usize = 0;
 const CARD_BYTES: usize = 1;
 const OUTSIDE: usize = 2;
@@ -289,6 +289,9 @@ const NOT_NOTED: usize = 14;
 /// neighbours go), and waits for the copy queue to free the upload ring.
 const UNREADABLE: usize = 15;
 const RING_WAITS: usize = 16;
+/// Microseconds of [`drain`]'s that are the check's alone (`LEONIDA_HEAP_FEED_CHECK`: the model and the pages'
+/// last notes), counted in [`DRAIN_US`] too.
+const DIAG_US: usize = 17;
 
 /// Whether the card buffer is made: the heap is fed.
 #[inline]
@@ -670,9 +673,15 @@ fn drain(f: &Feed, inner: &mut Inner) {
     let whole = REFUSED.swap(false, SeqCst);
     let mut ranges = std::mem::take(&mut inner.ranges);
     ranges.clear();
+    #[cfg(feature = "diagnostics")]
+    let checking = check::asked();
     let taken = notes.drain(|n| {
         #[cfg(feature = "diagnostics")]
-        check::noted(f.start, f.end, n.at, n.len, n.event);
+        if checking {
+            let started = std::time::Instant::now();
+            check::noted(f.start, f.end, n.at, n.len, n.event);
+            STATS[DIAG_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        }
         FED_RANGES[n.event as usize].fetch_add(1, Relaxed);
         FED_BYTES[n.event as usize].fetch_add(n.len, Relaxed);
         ranges.push((n.at, n.at + n.len));
@@ -873,8 +882,13 @@ fn take_readable(dst: &mut [u8], at: u64, mut each: impl FnMut(u64, u64)) -> u64
 /// [`queue_copy`] of at most [`CHUNK`] bytes.
 fn queue_chunk(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
     let to = at - f.start;
-    reclaim(f, inner);
+    // The fence is asked only when the ring has no room left (one call of the card's per range was some
+    // thousands a frame).
     let mut offset = ring_take(&mut inner.head, inner.tail, len);
+    if offset.is_none() {
+        reclaim(f, inner);
+        offset = ring_take(&mut inner.head, inner.tail, len);
+    }
     if offset.is_none() {
         // The ring is full of copies not done: what is queued goes now, and the copy queue is waited for (a thread
         // of ours, never the title's), after which the whole ring is free again.
@@ -896,13 +910,30 @@ fn queue_chunk(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
         // SAFETY: the ring's bytes `[offset, offset + len)`, mapped for the CPU, which no copy in flight reads.
         let ring = unsafe { std::slice::from_raw_parts_mut((f.mapped as *mut u8).add(offset as usize), len as usize) };
         let mut runs: Vec<(u64, u64)> = Vec::new();
-        let skipped = take_readable(ring, at, |a, b| runs.push((a, b)));
-        if skipped != 0 {
-            STATS[UNREADABLE].fetch_add(skipped, Relaxed);
+        // The check's model takes the bytes first, and the ring from it: the ring is upload memory the CPU writes
+        // combined and reads uncached, so the model is never filled from it.
+        #[cfg(feature = "diagnostics")]
+        let modelled = check::asked() && {
+            let started = std::time::Instant::now();
+            let skipped = check::model_take(f.start, f.end, at, len, |a, b, bytes| {
+                ring[a as usize..b as usize].copy_from_slice(bytes);
+                runs.push((a, b));
+            });
+            if skipped != 0 {
+                STATS[UNREADABLE].fetch_add(skipped, Relaxed);
+            }
+            STATS[DIAG_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+            true
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let modelled = false;
+        if !modelled {
+            let skipped = take_readable(ring, at, |a, b| runs.push((a, b)));
+            if skipped != 0 {
+                STATS[UNREADABLE].fetch_add(skipped, Relaxed);
+            }
         }
         for (a, b) in runs {
-            #[cfg(feature = "diagnostics")]
-            check::model_wrote(f.start, f.end, at + a, &ring[a as usize..b as usize]);
             let (offset, to, len) = (offset + a, to + a, b - a);
             inner.queued_bytes += len;
             STATS[QUEUED_BYTES].fetch_add(len, Relaxed);
@@ -930,6 +961,7 @@ fn queue_chunk(f: &Feed, inner: &mut Inner, at: u64, len: u64) {
             if skipped != 0 {
                 STATS[UNREADABLE].fetch_add(skipped, Relaxed);
             }
+            // (Diagnostics: the model is read back from upload memory here, slowly; this path is the rare one.)
             #[cfg(feature = "diagnostics")]
             for &(a, b) in &runs {
                 check::model_wrote(f.start, f.end, at + a, &bytes[a as usize..b as usize]);
@@ -1112,6 +1144,25 @@ mod check {
         }
     }
 
+    /// The distance most often seen between the starts of the runs of differing bytes in a page (0: one run): a
+    /// field written in every record of an array shows the array's stride.
+    pub(super) fn stride_of(title: &[u8], model: &[u8]) -> usize {
+        let mut starts = Vec::new();
+        let mut inside = false;
+        for (i, (a, b)) in title.iter().zip(model).enumerate() {
+            let differs = a != b;
+            if differs && !inside {
+                starts.push(i);
+            }
+            inside = differs;
+        }
+        let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        for w in starts.windows(2) {
+            *counts.entry(w[1] - w[0]).or_default() += 1;
+        }
+        counts.into_iter().max_by_key(|&(d, n)| (n, std::cmp::Reverse(d))).map_or(0, |(d, _)| d)
+    }
+
     /// Of a page's bytes `title` against `model`: the first differing byte's offset, the bytes that differ, and
     /// their span (first to last). `None`: equal.
     pub(super) fn page_difference(title: &[u8], model: &[u8]) -> Option<(usize, usize, usize)> {
@@ -1122,6 +1173,23 @@ mod check {
     }
 
     /// Title memory `[at, at + len)` was just fed: the model takes it.
+    /// Title memory `[at, at + len)` into the model by [`take_readable`] (the model made at the first byte),
+    /// each readable run then to `each` as its offsets in the range and its bytes in the model; the pages left out.
+    pub(super) fn model_take(start: u64, end: u64, at: u64, len: u64, mut each: impl FnMut(u64, u64, &[u8])) -> u64 {
+        let mut model = MODEL.lock().unwrap_or_else(PoisonError::into_inner);
+        if model.is_empty() {
+            model.resize((end - start) as usize, 0);
+        }
+        let from = (at - start) as usize;
+        let part = &mut model[from..from + len as usize];
+        let mut runs = Vec::new();
+        let skipped = take_readable(part, at, |a, b| runs.push((a, b)));
+        for (a, b) in runs {
+            each(a, b, &part[a as usize..b as usize]);
+        }
+        skipped
+    }
+
     pub(super) fn model_wrote(start: u64, end: u64, at: u64, bytes: &[u8]) {
         if !asked() {
             return;
@@ -1199,6 +1267,10 @@ mod check {
                     let (p_from, p_to) = ((page * 4096).max(from), (page * 4096 + 4096).min(to));
                     let (t, m) = (&title[p_from - from..p_to - from], &model[p_from - start as usize..p_to - start as usize]);
                     let Some((first, n, span)) = page_difference(t, m) else { continue };
+                    let stride = stride_of(t, m);
+                    // What wrote it: shaders whose bytes landed in title memory lately (`crate::watch`, 600 frames),
+                    // or else the CPU.
+                    let class = if crate::watch::landed_lately(page * 4096, 4096, 600) { "gpu landed" } else { "cpu" };
                     let protect = protection_of((page * 4096) as u64);
                     let part = part_index(protect);
                     BY_PART[part][0].fetch_add(n as u64, Relaxed);
@@ -1213,6 +1285,8 @@ mod check {
                             page_offset = format_args!("{:#x}", (p_from + first) % 4096),
                             bytes = n,
                             span,
+                            stride,
+                            class,
                             last_note = last_note((page * 4096 - start as usize) / 4096),
                             "{HEAP_FEED_ENV}_CHECK: a page of the fed heap holds title bytes no note carried, found at a flip (page {said})"
                         );
@@ -1255,6 +1329,14 @@ mod check {
             title[0x4f] = 3;
             assert_eq!(page_difference(&title, &model), Some((0x40, 3, 0x10)));
             assert_eq!(part_index(Some(0x2404)), 3);
+            // One byte in each record of 48: the stride is seen.
+            let mut records = model.clone();
+            for at in (0x30..4096).step_by(48) {
+                records[at] = 7;
+            }
+            assert_eq!(stride_of(&records, &model), 48);
+            assert_eq!(page_difference(&records, &model), Some((0x30, 85, 4033)));
+            assert_eq!(stride_of(&model, &model), 0);
             assert_eq!(part_index(Some(0x4)), PARTS.len());
             assert_eq!(part_index(None), PARTS.len());
         }
@@ -1323,7 +1405,7 @@ pub(crate) fn line(frames: f64) {
         );
     }
     tracing::info!(
-        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.2} pages left out unreadable (unmapped since noted), {:.2} waits for the upload \
+        "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours; {:.2} of it the check's); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.2} pages left out unreadable (unmapped since noted), {:.2} waits for the upload \
          ring; {:.1} sends of {:.0} copies, {:.2} ms sending (submitting thread, its drain included);          {:.1} steps of ours writing where nothing says (not fed); {flips} flips{check}",
         ranges.iter().sum::<u64>() as f64 / f,
         bytes.iter().sum::<u64>() as f64 / 1e6 / f,
@@ -1334,6 +1416,7 @@ pub(crate) fn line(frames: f64) {
         st[JOINED],
         st[QUEUED_BYTES] / 1e6,
         st[DRAIN_US] / 1000.0,
+        st[DIAG_US] / 1000.0,
         st[CARD_PIECES],
         st[CARD_BYTES] / 1e6,
         st[OUTSIDE],
