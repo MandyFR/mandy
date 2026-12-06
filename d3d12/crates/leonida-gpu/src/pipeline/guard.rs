@@ -116,6 +116,9 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
             return;
         }
+        // Where our own instructions are: a fault there is never the compiler's. Known before the handler is
+        // in place, so that no fault of ours is taken for the compiler's in between.
+        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         // SAFETY: a handler that lives as long as the process.
         let registered = unsafe { AddVectoredExceptionHandler(1, Some(crashed)) };
         if registered.is_null() {
@@ -124,8 +127,6 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             );
             return;
         }
-        // Where our own instructions are: a fault there is never the compiler's.
-        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         tracing::info!("the driver's compiler crashing on a worker is caught (LEONIDA_COMPILER_GUARD=0: not)");
     });
 }

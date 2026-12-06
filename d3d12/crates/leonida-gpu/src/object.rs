@@ -80,6 +80,12 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
     refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }
 
+/// How many references an object has now.
+pub(crate) fn refs(this: This) -> u32 {
+    // SAFETY: `this` is one of our objects, not freed yet.
+    unsafe { &*this }.refs.load(Ordering::Acquire)
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -103,11 +109,22 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
         None => E_NOINTERFACE,
     };
     // SAFETY: the title passes an interface id (null is tolerated).
-    let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
-    tracing::warn!(object = KINDS[kind], %iid, "unknown interface");
+    let id = unsafe { iid.as_ref() }.copied();
+    // Said once a kind and id: a title that asks again each frame wrote a line and made a string
+    // each time.
+    if first_unknown(kind, id.unwrap_or_default()) {
+        let iid = id.as_ref().map(guid_text).unwrap_or_default();
+        tracing::warn!(object = KINDS[kind], %iid, "unknown interface");
+    }
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null()) };
     hr
+}
+
+/// Whether an unknown interface `iid` asked of an object of `kind` is asked for the first time.
+fn first_unknown(kind: usize, iid: Iid) -> bool {
+    static SAID: Mutex<BTreeMap<(usize, Iid), ()>> = Mutex::new(BTreeMap::new());
+    SAID.lock().unwrap_or_else(|e| e.into_inner()).insert((kind, iid), ()).is_none()
 }
 
 /// `IUnknown`, which every COM object answers for.
@@ -584,6 +601,14 @@ mod tests {
             S_OK
         );
         this
+    }
+
+    #[test]
+    fn an_unknown_interface_is_said_once() {
+        let iid = [0x5a; 16];
+        assert!(first_unknown(1, iid));
+        assert!(!first_unknown(1, iid));
+        assert!(first_unknown(2, iid), "another kind asking is said too");
     }
 
     #[test]
