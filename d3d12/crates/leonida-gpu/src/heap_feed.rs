@@ -269,7 +269,7 @@ static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// refused, notes refused.
 static FED_RANGES: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
 static FED_BYTES: [AtomicU64; EVENTS.len()] = [const { AtomicU64::new(0) }; EVENTS.len()];
-static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 const CARD_PIECES: usize = 0;
 const CARD_BYTES: usize = 1;
 const OUTSIDE: usize = 2;
@@ -294,6 +294,11 @@ const RING_WAITS: usize = 16;
 const DIAG_US: usize = 17;
 /// Copies queued before [`notes::coalesce`] joined them (the copies recorded are [`COPIES`]).
 const QUEUED_COPIES: usize = 18;
+/// Joined ranges folded into whole pages ([`pages`]); submissions that went while the copies they wait for were
+/// not done (the card waits); microseconds of the host queue's `Wait` call (the CPU's side only).
+const WIDENED: usize = 19;
+const CARD_WAITS: usize = 20;
+const WAIT_US: usize = 21;
 
 /// Whether the card buffer is made: the heap is fed.
 #[inline]
@@ -721,6 +726,11 @@ fn drain(f: &Feed, inner: &mut Inner) {
         return;
     }
     join_in_place(&mut ranges);
+    if pages() {
+        let before = ranges.len();
+        notes::widen_to_pages(&mut ranges, PAGE, PAGE_SHARE, f.start, f.end);
+        STATS[WIDENED].fetch_add(before.saturating_sub(ranges.len()) as u64, Relaxed);
+    }
     let mut cards = std::mem::take(&mut inner.cards);
     cards.clone_from(&CARDS.lock().unwrap_or_else(PoisonError::into_inner));
     let mut pieces = 0u64;
@@ -744,9 +754,22 @@ fn drain(f: &Feed, inner: &mut Inner) {
     STATS[DRAIN_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
 }
 
+/// `LEONIDA_HEAP_FEED_PAGES=1` (off by default): a 64 KiB page of the fed part that holds more than one noted
+/// range, or whose ranges cover a quarter of it, is copied whole, in one copy. Fewer copies, more bytes; and the
+/// page's bytes no note carried go up too, which undoes on the card what shaders wrote there since (the fed heap
+/// reads nothing back): a wrong picture where shaders write beside the title's ranges in such a page. Cut by the
+/// card's own ranges as any copy.
+fn pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_HEAP_FEED_PAGES").is_ok_and(|v| v.trim() == "1"))
+}
+const PAGE: u64 = 64 << 10;
+const PAGE_SHARE: u64 = 25;
+
 /// The thread that takes the notes while the title runs, so that the submitting thread finds few left: every
-/// millisecond (or the timer's step), and the copies go to the copy queue once a quarter of the upload ring waits
-/// (its bytes come back only once the copy queue is past them).
+/// millisecond (or the timer's step). The copies go to the copy queue at each host submission ([`send`]): one list,
+/// one execution and one signal per send. This thread sends only as a safety net, when three quarters of the upload
+/// ring wait between two submissions (its bytes come back only once the copy queue is past them).
 fn drainer() {
     let Some(f) = FEED.get() else { return };
     loop {
@@ -757,7 +780,8 @@ fn drainer() {
         }
         let mut inner = f.inner.lock().unwrap_or_else(PoisonError::into_inner);
         drain(f, &mut inner);
-        if inner.queued_bytes >= RING / 4
+        reclaim(f, &mut inner);
+        if inner.head - inner.tail >= RING / 4 * 3
             && let Err(e) = submit(f, &mut inner)
         {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -1023,8 +1047,16 @@ pub(crate) fn send(queue: &ID3D12CommandQueue) {
     let value = inner.value;
     drop(inner);
     if value != 0 {
+        // Whether the copies are still running when the submission goes: then the card waits for them (the wait is
+        // on the card; its length is not seen here, only how often).
+        // SAFETY: our fence.
+        if unsafe { f.fence.GetCompletedValue() } < value {
+            STATS[CARD_WAITS].fetch_add(1, Relaxed);
+        }
+        let waiting = std::time::Instant::now();
         // SAFETY: the host's queue and our fence, both live.
         let _ = unsafe { queue.Wait(&f.fence, value) };
+        STATS[WAIT_US].fetch_add(waiting.elapsed().as_micros() as u64, Relaxed);
     }
     STATS[SEND_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
 }
@@ -1423,7 +1455,7 @@ pub(crate) fn line(frames: f64) {
     }
     tracing::info!(
         "the fed graphics heap ({HEAP_FEED_ENV}), per frame: {:.0} ranges noted, {:.2} MB [{}]; {:.3} ms noting (the hooks, title threads);          {:.1} drains of {:.0} notes into {:.0} joined ranges ({:.2} MB), {:.2} ms draining (ours; {:.2} of it the check's); {:.1} ranges cut by the card's own          ({:.3} MB left out), {:.1} outside the fed part, {:.1} into upload memory of their own (ring full); {:.2} notes refused (ring of          notes full), {:.2} whole syncs for them; {:.2} pages left out unreadable (unmapped since noted), {:.2} waits for the upload \
-         ring; {:.1} sends of {:.0} copies (of {:.0} queued), {:.2} ms sending (submitting thread, its drain included);          {:.1} steps of ours writing where nothing says (not fed); {flips} flips{check}",
+         ring; {:.1} sends of {:.0} copies (CopyBufferRegion; of {:.0} queued; {:.0} ranges folded into whole pages), {:.1} sends while copies ran (the card waits on them), {:.3} ms in the queue's Wait call, {:.2} ms sending (submitting thread, its drain included);          {:.1} steps of ours writing where nothing says (not fed); {flips} flips{check}",
         ranges.iter().sum::<u64>() as f64 / f,
         bytes.iter().sum::<u64>() as f64 / 1e6 / f,
         events_line(&ranges, &bytes, frames),
@@ -1445,6 +1477,9 @@ pub(crate) fn line(frames: f64) {
         st[SENDS],
         st[COPIES],
         st[QUEUED_COPIES],
+        st[WIDENED],
+        st[CARD_WAITS],
+        st[WAIT_US] / 1000.0,
         st[SEND_US] / 1000.0,
         UNKNOWN.swap(0, Relaxed) as f64 / f,
     );

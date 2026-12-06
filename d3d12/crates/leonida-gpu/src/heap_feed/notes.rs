@@ -170,6 +170,40 @@ pub(crate) fn for_each_left(from: u64, to: u64, holes: &[(u64, u64)], mut each: 
     }
 }
 
+/// The ranges, sorted and joined, widened to whole pages of `page` bytes (cut to `[lo, hi)`) where a page holds
+/// more than one of them or they cover at least `share` percent of it; joined again.
+pub(crate) fn widen_to_pages(ranges: &mut Vec<(u64, u64)>, page: u64, share: u64, lo: u64, hi: u64) {
+    if ranges.is_empty() || page == 0 {
+        return;
+    }
+    // Per page touched, in order: (page, ranges, bytes).
+    let mut pages: Vec<(u64, u32, u64)> = Vec::new();
+    for &(a, b) in ranges.iter() {
+        let mut at = a;
+        while at < b {
+            let p = at / page;
+            let end = ((p + 1) * page).min(b);
+            match pages.last_mut() {
+                Some((q, n, bytes)) if *q == p => {
+                    *n += 1;
+                    *bytes += end - at;
+                }
+                _ => pages.push((p, 1, end - at)),
+            }
+            at = end;
+        }
+    }
+    for (p, n, bytes) in pages {
+        if n > 1 || bytes * 100 >= page * share {
+            let (a, b) = ((p * page).max(lo), ((p + 1) * page).min(hi));
+            if b > a {
+                ranges.push((a, b));
+            }
+        }
+    }
+    join_in_place(ranges);
+}
+
 /// A copy into the card buffer: `len` bytes from offset `from` of source `source` (0: the upload ring; else the
 /// buffer of its own, by a key) to offset `to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +347,18 @@ mod tests {
         assert_eq!(joined[1].1, 1);
         // A gap is not filled.
         assert_eq!(coalesce(&[p(0, 0, 0, 0x10), p(0, 0x20, 0x20, 0x10)]).len(), 2);
+    }
+
+    #[test]
+    fn busy_pages_are_taken_whole() {
+        const P: u64 = 0x1_0000;
+        // Page 0: two ranges; page 1: one small range; page 2: one range of a third; page 3: cut by the end.
+        let mut r = vec![(0x100, 0x200), (0x800, 0x900), (P + 0x10, P + 0x20), (2 * P, 2 * P + P / 3), (3 * P + 0x10, 3 * P + 0x8000)];
+        widen_to_pages(&mut r, P, 25, 0x40, 3 * P + 0x9000);
+        assert_eq!(r, [(0x40, P), (P + 0x10, P + 0x20), (2 * P, 3 * P + 0x9000)]);
+        let mut none: Vec<(u64, u64)> = Vec::new();
+        widen_to_pages(&mut none, P, 25, 0, 4 * P);
+        assert!(none.is_empty());
     }
 
     #[test]
