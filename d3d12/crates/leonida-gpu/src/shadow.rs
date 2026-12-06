@@ -416,6 +416,8 @@ pub(crate) struct Shadow {
     /// Of a taken buffer's copy: a readback object (`crate::copyback`), copied back behind the submissions that
     /// write it.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// A buffer of pieces (`crate::pieces`): memory the GPU owns, no page of it noted, not counted with the copies.
+    pieces: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -5592,6 +5594,12 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        // A buffer of pieces (`crate::pieces`): the layer's own card buffer, with nothing of title memory to bring up
+        // to date; only held.
+        if self.pieces {
+            list.keep_once(&self.buffer);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
@@ -5643,7 +5651,22 @@ impl Shadow {
             owned: false,
             taken: false,
             readback: None,
+            pieces: false,
         }
+    }
+
+    /// The host copy object of a buffer of pieces (`crate::pieces`): `buffer` holds the pieces at addresses
+    /// `[start, start + len)` (`start` on 64 KiB), and the copy is memory the GPU owns, with no page of it noted
+    /// and not counted with the copies. (Named `of_pieces`: `pieces` is a method of the compare's here.)
+    pub(crate) fn of_pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        shadow.len = len;
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.pieces = true;
+        shadow
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -5665,6 +5688,13 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // Shaders writing a buffer object of the class is a fault of the class's rule: it leaves (`crate::event_bufobj`).
         crate::event_bufobj::shader_writes(address as usize, len as usize);
+        // Shaders write a buffer of pieces (`crate::pieces`): what they write stays in the card's buffer, which the
+        // list holds; nothing goes back (the system copy is the title's, not the card's).
+        if self.pieces {
+            crate::pieces::gpu_written(address, len);
+            list.keep_once(&self.buffer);
+            return;
+        }
         // What shaders may write is not final, whether or not it goes back to title memory (`crate::finals`).
         crate::finals::written(address as usize, len as usize);
         // `LEONIDA_NONCOHERENT_NO_BACK` just turned off (`LEONIDA_AB`): the copies that left bytes on the card
@@ -8149,6 +8179,18 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    if crate::event_memory::on() {
+        // A piece's address (`crate::pieces`): its buffer's host copy object.
+        if crate::pieces::holds(address, len) {
+            return crate::pieces::answer(address);
+        }
+        // An address of the streaming allocator's arena reaching the card with no piece: answered as any title memory,
+        // and counted with its asker.
+        #[cfg(feature = "diagnostics")]
+        if crate::pager::in_arena(address as usize, 1) {
+            crate::pieces::arena_asked(address, std::panic::Location::caller());
+        }
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);

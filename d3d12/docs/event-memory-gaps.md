@@ -382,4 +382,249 @@ Our clippy runs with `-D warnings`: `hostmem::Pool` carries `#[allow(clippy::enu
 `AliasPool`), the pager's two remainders are `is_multiple_of`, `Destinations`' none, and `address_destination`
 uses `then_some`. Nothing else changes in the code for them.
 
-Until pieces and mips (the textures block) are ported, the pager is not placed (`LEONIDA_EVENT_PAGER=1` is off by default); afterwards they are placed together, in the order pieces -> pager -> mips. The pager alone crashes the title at start (a read at address 0).
+## Texture block, step 1: the leaf items the block's files call (`leonida-gpu` `host`, `descriptor`, `descriptor::stage`)
+
+Additive, unused until the block is copied and wired; nothing changes with `LEONIDA_EVENT_MEMORY` unset, and no
+existing fix (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard, `LEONIDA_SCREEN_EARLY`,
+`LEONIDA_COPY_RANGE_SEARCH`) is touched. Nothing here turns one off.
+
+- `host`: `started`, `finished`, `frame_thread` with `on_frame_thread`, `CopyClass` (`Heap`, `Object`, `Pieces`; the
+  model's `Taken` is not ported), `CopyUp`, `FastMap`/`FastSet`, `note_buffer` (the log line only; the model also notes
+  the object's end for fault reports, which ours has none of). **`reap_now` drops at once**: the model hands a settled
+  object to a reaper thread within a byte budget, ours has no such path for single objects.
+- `descriptor::stage`: only `KeyHasher` (as the model's), `changed` and `left`. The model keeps a table of staged
+  views by address; ours keeps none (a placed view's record names its shape and address by words), so both tell the
+  next texture pass of the slots about a single address (`host::levels_changed`) and ignore longer ranges, which
+  only the pieces of buffers name (host copies are looked up by address at every draw).
+- `descriptor`: `mirror_now` is `mirror` (one way of making a slot); `view_slot_returning` is `view_slot_return`;
+  `write_mip_view` writes the record and tells the table writes, without making the slot (the next drain does,
+  `mirror_now`) and without the model's note of "the slot's own record"; `writing` tells the table writes on drop.
+- `LEONIDA_EVENT_STREAM_BUDGET_MB` (the model's stream budget, `pager::lower_budget`) was already ported, identical;
+  suggested values are in `switches.md`.
+
+### Not done, with what the first analysis missed
+
+The block's own files were copied (kept out of the build, not committed) and 103 name errors counted; the 17-module
+analysis listed only calls from the block into other modules. It missed calls the block needs that are not in the list
+(`host::{started, finished, frame_thread, note_buffer}`, `Host::{read_now, format_casting}`, the pool-taking buffer
+makers `upload_buffer`/`read_back_buffer`/`uav_buffer(pool, size)` which ours does not have, `descriptor::{stage,
+writing}`, `resource::{evented, creation, addressed, shape, textures_at, lock_excluded, object_at}`, `queue::presented`
+(diagnostics-only in ours), `wcheap::states`, `bufobj::{holding, rings, seen}`, `leonida_core::i18n`), and calls the
+other way, from the title's creation and release paths in `resource` into the block (`object_created`, `object_made`,
+`object_released`, `object_mapped`/`unmapped`, `mips::{is_handle, object_asked, arena_texture, object_gone}`,
+`Backing::Handle`), which are the real integration. `writers` keeps only the call-chain helpers (its fault tables need
+`bufobj::seen` and the rings' watch: "no writers diagnostics" above).
+
+## Texture block, steps 1b and 2: the block's files in the build, not yet called (`leonida-gpu`)
+
+The thirteen files are in the build (`mips`, `texevents`, `cardmem`, `texheap`, `pieces`, `slotfree`, `shows`,
+`titleviews`, `formatviews`, `wcdemand` and, in diagnostics builds only, `texlevels`, `nullviews`, `writers`), and
+nothing calls them yet (step 3): the build with `LEONIDA_EVENT_MEMORY` unset behaves as before, and no fix of the
+VRAM line (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard, `LEONIDA_SCREEN_EARLY`,
+`LEONIDA_COPY_RANGE_SEARCH`, `LEONIDA_TEXTURE_BUDGET_MB`) is touched or turned off by anything here.
+
+Where the files differ from the model, because our runtime is shaped otherwise:
+
+- Names of the title's functions and of the other port are left out of every comment of the files: each is named
+  by its role ("the video decoder's frame write-back", "the mip loader's job entry").
+- `resource`: `Creation`, `creation`, `evented`, `addressed`, `shape`, `textures_at`, `AtAddress`, `object_at`,
+  `ObjectAt`, `placed_*`, `host_copy_made` (is our `made_copy`), `host_copy_stated`, `follow_locks`,
+  `lock_excluded`, `describe_at`, `host_copy_fed`. `Hosted` has two fields more, `evented` and `locked`.
+  **`creation` has no handle case yet** (`Backing::Handle` comes with the loader's front-end, step 3), and the table
+  `ADDRESSED` that `textures_at` and `object_at` read is not filled yet (`create_at_address` fills it in step 3), so
+  both answer "none" until then. `placed_host_texture` and `placed_host_desc` go through our `host_texture` and
+  `host_form`. Our host copy is moved by legacy states, not layouts, so the one log line that named "host layouts"
+  names the host copy's state.
+- `HostTexture`: `fed`/`feed` (the model's), `note_list_write`/`take_list_write` (diagnostics). The model's
+  `layouts` and `stated` are not ported (ours has no layout table).
+- `Shadow::of_pieces` is the model's `Shadow::pieces` (the name is taken by the compare's own method here), and
+  `Shadow` has the `pieces` flag only: the model's `owned`, `taken` and `fed` flags, and the branches that read
+  them in the compare, the landing and the copies' count, come with the pieces' integration (step 3).
+- `Host::{upload_buffer_in, read_back_buffer_in, uav_buffer_in}` take the model's `Pool` and drop it: our buffers
+  are those of `upload_buffer`, `read_back_buffer` and `uav_buffer` (no pool is counted apart, no piece of a heap of
+  ours, `crate::heaps`, serves them), and ours keep their signatures. The files call the `_in` names.
+- `Host::read_now` makes its own allocator and list (ours has no `own_pair`) and signals the host's one queue
+  (`card_sent` takes no queue here). `Host::format_casting` is the model's.
+- `host::read_title` is `read_into` (ours does not count the reads inside buffers the GPU owns).
+- `host::watch_shown` does nothing: ours has no private data on the host's objects (no `Gone`), so `shows` keeps
+  its record and never tells a destroyed object's end (diagnostics only).
+- `finals::Class` has the model's two values, but every final range of ours is a streamed chunk, so
+  `finals::in_class(Class::WcHeap, _)` is false. `regions::is_wc_heap` is the model's; `regions::base_of` is not
+  ported (nothing in the files asks it; ours keeps no table of reservations).
+- `titleviews` is the model's table of the title's views of its physical pages and stands beside our `inplace` (both
+  keep views; `title_memory_view` is still `inplace`'s). It is not fed yet: step 3 decides which of the two the
+  runtime tells with `LEONIDA_EVENT_MEMORY`, and does not touch `inplace` with it off. Its call into the write
+  watch is ours (`views_mapped(section, offset, len)`).
+- `descriptor::host::buffer_null` (the whys of a null buffer view) is the model's numbers, only read by
+  `nullviews`; `descriptor::waits`, `descriptor::{MAKINGS, COPY_AT_STATEMENT}` (diagnostics) are the model's;
+  `queue::presented` is no longer diagnostics-only.
+- The model's text for the texture detail's status line goes through our menu's table (English text as the key,
+  `leonida_menu::i18n::tr`), with the four translations of the model's catalog added to it.
+- The model's two calls from the block into the ray-tracing side (`window_opened`, `released`) are not in the files
+  (the copy left them out): nothing replaces them, ours has no `rt`.
+- Four lints of our configuration were met in the copied code and fixed as the lint asks (`contains_key` then
+  `insert`, a collapsible `if`, `is_multiple_of`, `sort_by_key`): same behaviour.
+
+The pager is placed with the pieces' and the mips' front ends (the next section): `LEONIDA_EVENT_PAGER=0` places none of the three.
+
+## Texture block, step 3 (first part): creation and release calls, the sends, the freed view slots (`leonida-gpu` `resource`, `host/texsend`, `view_slot_return`, `descriptor`; `leonida-loader` `view_slot_return`)
+
+All behind `LEONIDA_EVENT_MEMORY`; with it unset nothing here runs (`event_memory::on()` is tested at each call), and no
+fix of the VRAM line (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard,
+`LEONIDA_SCREEN_EARLY`, `LEONIDA_COPY_RANGE_SEARCH`, `LEONIDA_TEXTURE_BUDGET_MB`) is touched. With the switch on, two of
+the title's behaviours change: the title's free of a view slot is held back from its pool (below), and the texture
+objects the title creates are told to `texevents` (the host copy of one it fills is then fed from its events).
+
+- `resource`: `Backing::Handle`, `at_handle` (the object at a loaded handle), `create_at_address` fills `ADDRESSED`, tells
+  `mips::arena_texture`, and every texture creation (committed, placed, at an address) calls `texevents::object_created`;
+  `Drop` calls `object_released` and `mips::object_gone`; `map`/`unmap` call `object_mapped`/`object_unmapped`.
+  The buffer-side calls of the model's `resource` (`pieces::holds`, `pieces::readable` at a map) are not made: they come
+  with the pieces' front end.
+- A **loaded handle's object is an ordinary resource of ours** with a host copy that is the handle's own texture
+  (`HostTexture::at_handle`, `rest`): ours moves a texture by the states its uses need (legacy states, no layouts), so
+  the title's barriers on it are translated as for any texture. The model passes none to it. A list that leaves it out
+  of its resting state is told to `host::texsend::rest_texture` (in `prepare_prelude`), and the next submission takes it
+  back to rest in a list of its own ahead of the drains, so `mips`' and `texevents`' drains find it resting as in the
+  model. It is in no table of textures the host fills (`textures()`, `copied()`): no sweep or idle release takes it.
+- `host/texsend.rs` is the model's `pieces_send`, `texture_send`, `texture_drain` and `mips_send`, on the model's path:
+  the pieces' bytes go to the copy queue (`copy_queue::send`, after `copy_queue::behind_tiles` and the tile mappings'
+  send; the host queue goes behind them by the submission's own `copy_queue::signal`/`behind`, as the model's
+  `behind_copies`); the mip handles' copies and the texture events' uploads are each a submission of its own, an
+  `ExecuteCommandLists` call made at once on the host queue (the model's graphics queue), in the model's order (mips,
+  then the drain, then the slots' flips), ahead of the submission's lists and not among them. An earlier version put them
+  in lists at the head of the submission's own call: that is the difference that cost 45 % of the frame rate, and it is
+  gone. The model sends the textures' uploads on its graphics queue, not on the copy queue (their copies move
+  textures between states, which a copy queue cannot do); only the pieces' buffer bytes use the copy queue.
+  Differences: with the copy queue off (`LEONIDA_EVENT_COPY_QUEUE=0`, which the model has no equivalent of) the pieces' bytes
+  are a send of their own on the host queue, never a head list. The model's `graphics_send` (an order behind its
+  compute flights: ours has no compute queue), `sends_signal`, `cardzones`/`submitzones` markers, `keep_small` (the
+  recorders are reused once the submission has finished) and `object_send` (the video planes' uploads: no video hook
+  here) are left out; `card_sent` is called after each send as the model does.
+- `slotfree` against ours `view_slot_return`: with the switch on, the loader's detour of the title's view slot free is
+  placed whatever `LEONIDA_VIEW_SLOT_RETURN` says, tells `view_slot_return::freed`, which calls
+  `texevents::slot_freed` and `slotfree::defer`, and does **not** run the title's function (the layer calls it, `slotfree::placed`,
+  when no list can name the slot). With the switch off the loader and `view_slot_return` are as they were. Not
+  ported: `view_slot_freed` (the model tells the host heap that a slot holding a buffer view changed: ours has no
+  such set, the record reads as no view at the next ask), `slotfree::frame_reset` (diagnostics only; ours has no
+  frame-reset hook).
+- `descriptor::{unmake_shown, remake}` and `HostHeap::{unmake_shown, remake}` (the model's `By` is not needed: ours has
+  one way of making a slot).
+- Not done yet in this part: the loader's installation (pieces, pager, mips, in this order, all or none), the front ends,
+  the calls from `descriptor`, `draw`, `list`, `watch`, `shadow` and `bufobj` into the block (the model has 79 in
+  `descriptor/host`, 29 in `draw`, 19 in `descriptor`, 13 in `watch`, 11 in `bufobj`, 9 in `shadow`), and the `Shadow`
+  flags `owned`/`taken`. Until they are, nothing creates a handle, so the object at a handle and the sends have nothing to do.
+
+## Texture block, step 3 (end): the calls into the block from the layer, behind `LEONIDA_EVENT_MEMORY` (`leonida-gpu` `descriptor`, `descriptor::host`, `host`, `list`, `draw`, `shadow`, `resource`, `heapfeed`)
+
+Every call tests `crate::event_memory::on()` first; with the switch unset nothing here runs and no fix of the VRAM line
+(budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard, `LEONIDA_SCREEN_EARLY`,
+`LEONIDA_COPY_RANGE_SEARCH`, `LEONIDA_TEXTURE_BUDGET_MB`) is touched or replaced. With it on, one old path is skipped on purpose:
+`descriptor::host::placed_texture` answers none for a view the registry takes (`texevents::takes`), as the model's does,
+so the texture the title placed in memory is never also made as a host texture of the old kind (`resource::texture_at`).
+
+- `descriptor` `create_placed_srv`: a mip handle where the address was goes to `mips::view_of`; a view the registry takes is
+  told (`texevents::placed`) and written as the slot's own record (`event_record`: `slot_writing`, the record, `slot_written`,
+  under the slot's lock, `HostHeap::apart`) and its slot is made at the next drain; any other view tells `texevents::left`.
+  The model's record kind for a mip handle's view (a handle's bits in a placed view's record) is not made: a handle's view is a
+  table entry of the views here (`words_for`), which costs a table slot per distinct handle view.
+- `descriptor::host::mirror`: the model's judgement of a slot by its record (`freed_held`, `hold` with `Keep` and `Make`,
+  `not_shown`/`not_held`, `record_as_made`, `unshown`, `slot_made`), the view of a registry texture made from what `hold` found
+  (`make_event_found`, the model's), `REMADE_AWAY` for a slot made again that shows what its record no longer names.
+  Ours keeps its own flow around it (the quick path, the kept-view and show-later paths for views of the old kind, the stale
+  list of `note_buffer`); the hold is decided before `note_buffer`, as the model's `Keep` returns before it. `remake` sets
+  `REMADE_AWAY` (not 0) for a slot that shows something. The quick path is not changed: a slot under a hold has its quick key at 0.
+- `host`: `defer_fill` reads a piece's system copy (`pieces::readable`, reader `Fill`); `copy_mapped` refuses a title copy
+  to or from a piece's address (`pieces::refused`). `list::defer_write` refuses a write at a piece's address. `resource::map`
+  of a buffer at a piece's address returns its system copy (reader `Map`). `heapfeed::layer_wrote` (our one point for the
+  layer's own writes into title memory: the model tells this from `watch::our_write`) tells `texevents::ours`.
+- `shadow`: `lookup` answers a piece's address with `pieces::answer`; `Shadow::refresh` of a buffer of pieces only keeps its card
+  buffer for the list (the model's `owned_use`: `HostList::keep_once`), and `gpu_writes` of one counts the write
+  (`pieces::gpu_written`) and returns before every path that reads title memory. **The `owned` and `taken` flags are not
+  added**: they serve memory the GPU owns and the ring members of the title's write-combined heap (the four creations of
+  rings whose members shaders write, the readback objects, the final ranges), none of which is ported (see "Buffer
+  objects" above); the `pieces` flag is the one of them the pieces need, and the fed heap and the buffer objects keep their
+  own marks (`fed`, `uploaded` do not exist here either: their copies are `heapfeed` and `objfeed`).
+- `draw`: a table's constant view inside a piece is a constant view of the piece's own buffer where its address is on 256
+  bytes, else its system copy is read into the list's scratch memory where no program was declared to write the piece
+  (`pieces::readable_unwritten`, reader `Constants`), else the slot is null; the rectangles' expansion reads a piece's system
+  copy through the kernel and zeroes the vertices where it is gone (`pieces::rects_gone`). The model's `piece_constants`
+  and `table_constants` are one function with the card path of memory the GPU owns: ours has only the first two cases.
+- Not done: `titleviews` stays unfed (the views of the title's physical pages are `inplace`'s here, as before; no consumer of
+  the block reads `titleviews`); the model's calls from `watch` into it are not made. The ray-tracing readers of a piece's bytes (the vertex
+  header and the packed indices, readers `Header` and `PackedIndices`): `hwrt` reads at an address it is given, which for a
+  piece's address is not readable and answers none (no geometry for that buffer, no fault). The diagnostics-only calls
+  (`nullviews`, `writers`, `texlevels::bind`, `shows::stale_any`) are made where the model makes them in descriptor/host
+  only as `shows::wrote` for the slots the registry makes; the other `shows::wrote` sites and the `nullviews` notes are not.
+- `host/texsend.rs` sends on the model's path (above). The copies of a piece wait behind the tile mappings
+  (`copy_queue::behind_tiles`, now counted by `pieces::copies_waited`).
+
+## Texture block, step 2: the three replacements in the loader and the application (`leonida-loader` `event_textures`, `event_pager`, `wcheap_events`, `rootsize_events`; `apps/leonida` `event_pieces`, `event_mips`, `event_tables`; `leonida-hle` `xmem`)
+
+With `LEONIDA_EVENT_MEMORY=1` the title's pieces functions, streaming pager and mip functions are replaced together or not
+at all, in the model's order (pieces, pager, mips; the streamed final ranges' detours after). `LEONIDA_EVENT_PAGER=0`
+places none of the three and the pager is no longer off by default; `LEONIDA_EVENT_MEMORY` unset places nothing.
+
+- Where the code lives. The two front ends call the layer, which the loader does not know, so they are in the application
+  (`event_pieces`: six functions and thirteen loads; `event_mips`: fifteen functions, eight CPU sampler view fills and two
+  call sites) with the build's tables (`event_tables`, 1.0.2.1 only: ours has no `hooks` table crate, the loader's own
+  tables are inline). The loader's `event_textures` takes them with `set_front` before the image is loaded, compares every
+  entry of the two and of the pager (`Front::check`, `event_pager::postable`) and writes nothing unless all match; a front
+  end that is missing, a build that is not 1.0.2.1 or an entry that differs leaves all three to the title and says so in a line at
+  the info level. The model checks the pieces' and the mips' tables at their own install and the pager's at its own; here one
+  decision covers the three, since the pager's own placement is at the image's load, before the application's hooks.
+- Replaced whole, as the model's: the title's creation of a buffer and its lock (the pieces), the two root view setters
+  (the pieces). Ours also detours those four entries for the buffer objects (`wcheap_events`) and the root sizes
+  (`rootsize_events`); with the three placed those four detours are not placed and the replacements tell the same
+  events themselves (`wcheap_events::told_*`, `event_rootsize::learned` and `hooked`). The model's front end keeps flags
+  for whether its heap events are hooked; here the events go through the buffer objects' sink, which tells nothing until
+  every other detour is in.
+- The pager's init reserves a second range of the same size for the pieces' addresses (model: same call), through two
+  entries added to `event_pager::Sink` (`open_pieces`, `pieces_not_reserved`), given by `leonida-hle`.
+- The model's `rootsize::hooked`/`learned` is `event_rootsize` here (the fed heap's root sizes).
+- Names: every function or global of the title that the model's comments named is named by its role; the commented
+  addresses and the disassembly labels are left out; the function names of its log lines are roles. The model's front end for
+  the pieces reads a buffer's memory field at +0x18 and writes the GPU address at +0x38, as it does (offsets of the title's
+  own objects, not names).
+- Four lints of our configuration were met in the copied code and fixed as the lint asks (collapsible `if` twice, a
+  checked division, `std::ptr::eq`): same behaviour.
+- Not copied: the model's `crate::hooks::{resource_at, lock_at}` are the buffer objects' own (`wcheap_events`, now `pub`);
+  the model's title TLS block reader is `title_tls_block` in `event_mips`, from `leonida_loader::title_tls_index`.
+
+## Texture block, step 4: the line (`leonida-gpu` `event_bilan`, `mips`, `hostmem`)
+
+`event_bilan::line`, at most once a second at the info level with `LEONIDA_EVENT_MEMORY`, now also says the card's memory of
+the blocks: the streamed textures' pool (the host textures' heaps with their free part, `hostmem` account) with the kept mip
+textures among them, and the pieces' buffers. Its other figures are fed from the block: the megabytes given back and the
+pages given up (`mips::given_up`, which also tells the bilan), and the textures sent at the place (`mips::hand_out_loaded`).
+The `hostmem` account's two figures that were 0 for lack of the allocator's counts (`texheap::bytes`, the kept mip textures'
+bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the account reads as before.
+
+## Texture block, review fixes: what is the model's and what differs
+
+- A failure after the comparison panics, as the model's does. `event_pieces::place` (a load not rewritten, a function not
+  replaced) and `event_mips::place` (a call site not changed, a function not replaced) panic where the model's `pieces.rs`
+  and `mips.rs` panic, with the same lines: identical to the model. The reason is the model's: every entry was compared
+  with the title's bytes before the first write, so a write that then fails means a page that cannot be written, and
+  going on would leave the three replacements half placed (a handle reaching title code that takes it for an address);
+  nothing is lost by stopping, since no title code has run yet.
+- `REMADE_AWAY` is the model's value, `u32::MAX as u64` (generation 0, which no record of a table entry carries and
+  no record of another kind can). Ours had `u64::MAX` and nothing needed it; the guards that skip it before reading a
+  view at `shown` are kept.
+- The condition that keeps a slot shown for a record that names another texture is `shown == REMADE_AWAY` only: the
+  other half, `shown != 0 && shown == key`, could not be true there (the making is inside `shown != key`). The model keeps
+  the slot by `again && prev_made == key`, a different shape of the same decision (ours has no `again`).
+- Not ported, with what is missing: the model's `By::Drain` (who makes a slot: a draw, a write or the submission's drain),
+  `stated_late` and the counts `COPY_LEFT_BY_DRAIN` / `COPY_AT_WRITE`. They rest on `mirror_by`, which ours does not have
+  (ours asks `for_draw`); with them a texture the title fills and has stated written is copied at the slot's making
+  outside a drain, and left to the next submission inside one. Ours makes that copy as the registry asks
+  (`crate::texevents` `object_made`), and `wait_for` is ported (a slot of a texture with no host copy waits). The
+  difference is a copy made one submission later in a drain; no data is lost.
+- The thread-local notes of the block (`mips` `NOTES`, `ARENA_NOTES`, `texevents` read buffer, `nullviews`' stage) are
+  tables under a lock indexed by the thread's id: the title's threads must not get a thread-exit callback of ours (the
+  title aborts with `0xC0000409` before its first frame). The model has plain `thread_local!` for these. Same behaviour:
+  a thread's notes are taken when its place ends; the read buffer is taken out for a read and put back.
+- The alias pool's sharing by the card's budget (`cardmem::share_pool`, `may_place`) has no caller yet and runs only
+  with `LEONIDA_EVENT_MEMORY`. The model reads its own switch for it; ours is `LEONIDA_EVENT_POOL_SHARE=1` or `0`, as
+  `LEONIDA_ALIAS_SHARE` already means the experimental sharing of `poolshare` and keeps that meaning.
+- `view_slot_return::freed` says once, at the warn level, that slots are deferred while the push of the title's pool
+  (`slotfree`) is not placed: they stay held back. Not in the model.

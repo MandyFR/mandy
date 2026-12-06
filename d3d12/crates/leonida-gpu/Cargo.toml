@@ -23,6 +23,8 @@ leonida-tracy.workspace = true
 
 [build-dependencies]
 blake3.workspace = true
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+cc = "1"
 
 [dev-dependencies]
 tempfile.workspace = true

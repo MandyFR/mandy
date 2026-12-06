@@ -7210,7 +7210,28 @@ impl State {
                             }
                         }
                         let slot = (std::ptr::from_ref(heap) as usize, index);
-                        let src = address as *const u8;
+                        let mut src = address as *const u8;
+                        // A view inside a piece (`crate::pieces`, `LEONIDA_EVENT_MEMORY`): on 256 bytes of its buffer it
+                        // reads the card's bytes where they are; else, where no program was declared to write the piece,
+                        // its system copy is read into the list's scratch memory (the piece's bytes are final while it
+                        // lives); where one was, nothing reads it.
+                        if crate::event_memory::on() && crate::pieces::holds(address, u64::from(size)) {
+                            if let Some(shadow) = crate::shadow::find(address, u64::from(size)) {
+                                let gpu = shadow.gpu(address);
+                                if gpu % 256 == 0 {
+                                    list.keep_once(&shadow.buffer);
+                                    host.constant_at(index, &shadow.buffer, gpu, size);
+                                    continue;
+                                }
+                            }
+                            match crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) {
+                                Some(system) => src = system as *const u8,
+                                None => {
+                                    host.make_null(index);
+                                    continue;
+                                }
+                            }
+                        }
                         let Some((buffer, gpu)) = list.constants(src, size as usize, slot) else {
                             host.make_null(index);
                             continue;
@@ -7435,9 +7456,38 @@ impl State {
             let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
                 return false;
             };
+            // A piece's address is not memory: its system copy is read (`crate::pieces`, `LEONIDA_EVENT_MEMORY`).
+            let address = from;
+            let from = if crate::event_memory::on() {
+                crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects)
+            } else {
+                from
+            };
+            // No live piece behind a piece's address: nothing to read.
+            if crate::event_memory::on() && crate::pieces::holds(from, 1) {
+                once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
+                return false;
+            }
+            // A piece's system copy lies in the streaming allocator's arena, whose blocks' pages are decommitted at
+            // their release (`crate::pager`), which nothing orders with the submission that reads them.
+            let system_copy = from != address;
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
             list.defer_host_read(from, n * 3 * stride, move || {
+                if system_copy {
+                    // The system copy may be gone by now: copied with a read that fails instead of faulting. Gone, the
+                    // vertices are zeros: every vertex the same, triangles of no area, nothing drawn.
+                    let mut src = vec![0u8; n * 3 * stride];
+                    // SAFETY: the scratch memory is the list's.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
+                    if crate::host::read_into(from as *const u8, &mut src) {
+                        crate::primitive::expand_rects(&src, dst, stride, &elements);
+                    } else {
+                        dst.fill(0);
+                        crate::pieces::rects_gone();
+                    }
+                    return;
+                }
                 // The vertices are read through the kernel, at submission; in
                 // place only if that fails, with no change of mapping under
                 // the read (see `crate::watch::title_memory_reading`): while

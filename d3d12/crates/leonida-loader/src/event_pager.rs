@@ -3,7 +3,10 @@
 //! the layer's (`leonida-gpu` `pager`), reached through the sink `leonida-hle` sets ([`set_sink`]): this crate does
 //! not depend on `leonida-gpu`.
 //!
-//! Until pieces and mips (the textures block) are ported, the pager is not placed; then they are placed together, in the order pieces -> pager -> mips (`LEONIDA_EVENT_PAGER=1`, off by default).
+//! The pager is placed with the texture block's two front ends, the pieces' and the mips' (`crate::event_textures`), in
+//! the order pieces -> pager -> mips, all or none: the pager alone crashes the title at start (a read at address 0). Its
+//! init also reserves the range of the pieces' addresses (below). `LEONIDA_EVENT_PAGER=0` places none of the three (a
+//! diagnostic: the heap events and the buffer objects are heard without them).
 //!
 //! Only RVAs and the first bytes of five functions, in the hook format of the others here. All or none: every
 //! entry is compared before the first is written, and a build whose entries are not the code the table names is
@@ -125,6 +128,10 @@ pub struct Sink {
     pub open: fn(base: usize, size: usize),
     /// The arena could not be reserved (said).
     pub not_reserved: fn(size: usize),
+    /// The range `[base, base + size)` reserved beside the arena (same size, never backed) is the pieces' addresses.
+    pub open_pieces: fn(base: usize, size: usize),
+    /// The pieces' range could not be reserved (said).
+    pub pieces_not_reserved: fn(size: usize),
     /// Hands out the map's chunks, or none.
     pub alloc_map: unsafe fn(map: *mut u8) -> bool,
     /// Takes the map's chunks back.
@@ -154,17 +161,17 @@ fn sink() -> &'static Sink {
     SINK.get().expect("set before the replacements are placed")
 }
 
-/// The switch that places the pager's replacements (off by default).
+/// The switch that keeps the pager's replacements out (`=0`; on otherwise, with `LEONIDA_EVENT_MEMORY`).
 pub const EVENT_PAGER_ENV: &str = "LEONIDA_EVENT_PAGER";
 
-/// `LEONIDA_EVENT_PAGER=1` places the pager's replacements with `LEONIDA_EVENT_MEMORY` on (read once at the start; off by
-/// default): until pieces and mips (the textures block) are ported, the pager is not placed; then they are placed
-/// together, in the order pieces -> pager -> mips. Placed alone the pager crashes the title at start (a read at address
-/// 0), as the paths that leave the windows A and B and the pool are not covered. With it off none of the five
-/// replacements is placed, no sink is set, and what needs the arena takes the path it takes when they are not placed.
+/// Whether the pager's replacements are wanted with `LEONIDA_EVENT_MEMORY` on (read once at the start): on unless
+/// `LEONIDA_EVENT_PAGER=0`. They are placed with the pieces' and the mips' front ends or not at all
+/// (`crate::event_textures`): placed alone the pager crashes the title at start (a read at address 0), as the paths
+/// that leave the windows A and B and the pool are not covered. With `=0` none of the three is placed, no sink is
+/// set, and what needs the arena takes the path it takes when they are not placed.
 pub fn pager_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os(EVENT_PAGER_ENV).is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os(EVENT_PAGER_ENV).is_some_and(|v| v == "0"))
 }
 
 /// Whether `LEONIDA_EVENT_MEMORY` asks for the arena (the same switch the heap events read) and
@@ -193,6 +200,14 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         return 0;
     }
     (sink().open)(arena, size);
+    // Beside it, by the same call, the range of the pieces' addresses (`leonida-gpu` `pieces`), of the same size:
+    // reserved, never backed.
+    let pieces = (sink().reserve)(size);
+    if pieces == 0 {
+        (sink().pieces_not_reserved)(size);
+    } else {
+        (sink().open_pieces)(pieces, size);
+    }
     // SAFETY: the title's globals, as above; no title thread reads them before the init returns.
     unsafe {
         ((b + TABLE.window_size) as *mut u64).write_volatile(size as u64);
@@ -297,31 +312,32 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
     }
 }
 
-/// Replaces the pager's entry points of the image mapped at `base` whose original BLAKE3 is `hash`, when
-/// `LEONIDA_EVENT_MEMORY` asks and the build is 1.0.2.1 (the sink is set later, by the runtime, before the title calls the init). Returns whether the pager is replaced.
+/// The five replacements (name, entry, hook).
+fn replacements() -> [(&'static str, Function, usize); 5] {
+    [
+        ("the pager's init", TABLE.init, pager_init as *const () as usize),
+        ("the pager's resource map allocation", TABLE.alloc_map, pager_alloc_map as *const () as usize),
+        ("the pager's resource map release", TABLE.free_map, pager_free_map as *const () as usize),
+        ("the pager's span encoding", TABLE.span_encode, pager_span_encode as *const () as usize),
+        ("the read-back destination", TABLE.readback_dest, readback_dest as *const () as usize),
+    ]
+}
+
+/// Whether the five prologues of the image mapped at `base` are the ones the table names (nothing is written):
+/// `LEONIDA_EVENT_MEMORY` asks, the pager is wanted ([`pager_wanted`]) and the build is 1.0.2.1.
 ///
 /// # Safety
-/// `base` is the mapped image whose original BLAKE3 is `hash`, and no title code is running yet.
-pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
+/// `base` is the mapped image whose original BLAKE3 is `hash`.
+pub(crate) unsafe fn postable(base: usize, hash: &blake3::Hash) -> bool {
     if !asked() {
-        if crate::heap_events::asked() {
-            tracing::info!("event memory: the title's streaming pager is kept by default until pieces and mips are in ({EVENT_PAGER_ENV}=1 places it)");
-        }
         return false;
     }
     if !crate::hooks::is_build_1_0_2_1(hash) {
         tracing::debug!("event memory: not the 1.0.2.1 executable; the pager is the title's");
         return false;
     }
-    let replacements = [
-        ("the pager's init", TABLE.init, pager_init as *const () as usize),
-        ("the pager's resource map allocation", TABLE.alloc_map, pager_alloc_map as *const () as usize),
-        ("the pager's resource map release", TABLE.free_map, pager_free_map as *const () as usize),
-        ("the pager's span encoding", TABLE.span_encode, pager_span_encode as *const () as usize),
-        ("the read-back destination", TABLE.readback_dest, readback_dest as *const () as usize),
-    ];
     // All five prologues are compared before anything is written.
-    for (what, f, _) in &replacements {
+    for (what, f, _) in &replacements() {
         // SAFETY: the function's first bytes, in the image mapped at `base`.
         let same = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } == f.entry;
         if !same {
@@ -333,6 +349,17 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
             return false;
         }
     }
+    true
+}
+
+/// Replaces the pager's entry points of the image mapped at `base` (checked by [`postable`]), after the pieces'
+/// front end and before the mips' (`crate::event_textures`). The sink is set later, by the runtime, before the title
+/// calls the init.
+///
+/// # Safety
+/// `base` is the mapped image whose original BLAKE3 is `hash`, [`postable`] answered true, and no title code is
+/// running yet.
+pub(crate) unsafe fn place(base: usize) {
     let _ = BASE.set(base);
     let _ = LOCATIONS.set(Locations {
         lock: base + TABLE.lock,
@@ -344,8 +371,8 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
         peak: base + TABLE.peak,
         categories: base + TABLE.categories,
     });
-    for (what, f, hook) in replacements {
-        // SAFETY: the table is for this image (its hash), mapped at `base`, its entries compared above, and no
+    for (what, f, hook) in replacements() {
+        // SAFETY: the table is for this image (its hash), mapped at `base`, its entries compared by `postable`, and no
         // title code runs yet.
         match unsafe { crate::detour::replace(base + f.rva, f.entry, hook) } {
             Ok(()) => tracing::debug!(what, rva = format_args!("{:#x}", f.rva), "hook: replaced (event memory pager)"),
@@ -356,5 +383,4 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
         }
     }
     tracing::info!("event memory: the streaming pager is replaced by the layer's allocator (LEONIDA_EVENT_MEMORY)");
-    true
 }
