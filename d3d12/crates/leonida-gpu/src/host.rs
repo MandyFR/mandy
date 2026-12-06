@@ -1907,16 +1907,35 @@ fn vendor_in_effect(made: Option<Option<u32>>, predicted: impl FnOnce() -> Optio
     made.unwrap_or_else(predicted)
 }
 
-/// The vendor of the card `Host::new` will try first, before any device is made.
+/// The vendor of the card the device will be on, before it is made: the chosen card's, unless that
+/// refuses a 12_0 device (asked with no device made: a null result pointer only checks support),
+/// then the default card's, as `Host::new` falls back to it. No device is made here, so this can
+/// be asked from anywhere without a re-entry into `host()`.
 fn predicted_card_vendor() -> Option<u32> {
-    if let Some(adapter) = chosen_adapter_logged(false) {
-        // SAFETY: a plain query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| d.VendorId);
-    }
-    // SAFETY: plain DXGI adapter queries.
-    unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()).ok().map(|d| d.VendorId)
+    let chosen = chosen_adapter_logged(false).and_then(|adapter| {
+        // SAFETY: plain queries; no result pointer, so no device is made.
+        unsafe {
+            let vendor = adapter.GetDesc1().ok()?.VendorId;
+            let accepts = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>())
+                .is_ok();
+            Some((vendor, accepts))
+        }
+    });
+    vendor_after_refusal(chosen, || {
+        // SAFETY: plain DXGI adapter queries.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()).ok().map(|d| d.VendorId)
+        }
+    })
+}
+
+/// The vendor of the chosen card (`(vendor, takes the device)`) if it takes the device, else that of
+/// the default card.
+fn vendor_after_refusal(chosen: Option<(u32, bool)>, default: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    match chosen {
+        Some((vendor, true)) => Some(vendor),
+        _ => default(),
     }
 }
 
@@ -4921,6 +4940,16 @@ mod relay_tests {
         assert_eq!(super::vendor_in_effect(Some(Some(AMD)), || panic!("not asked")), Some(AMD));
         // A device whose card is not known stays unknown.
         assert_eq!(super::vendor_in_effect(Some(None), || Some(NVIDIA)), None);
+    }
+
+    /// The vendor predicted before the device is made follows the same fallback as the device.
+    #[test]
+    fn the_predicted_vendor_follows_the_fallback() {
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        assert_eq!(super::vendor_after_refusal(Some((NVIDIA, true)), || panic!("not asked")), Some(NVIDIA));
+        assert_eq!(super::vendor_after_refusal(Some((NVIDIA, false)), || Some(AMD)), Some(AMD));
+        assert_eq!(super::vendor_after_refusal(None, || Some(AMD)), Some(AMD));
     }
 
     /// A card that refuses the device is replaced by the default card; one that
