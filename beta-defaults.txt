@@ -76,7 +76,9 @@ LEONIDA_REMAP_SKIP_SAME=1
 LEONIDA_TEXBACK_RANGE_LOCK=1
 LEONIDA_QUEUE_SUSPEND=1
 LEONIDA_HWRT_BLAS_DIRECT=1
-LEONIDA_REFLEX=1
+# Reflex off (2026-12-06, OreoFR): the beta measured 8.5 % slower than the main exe on an RTX 3090 with the same recipe
+# (35.1 vs 38.4 frames/s, the title waiting 13.9 ms at presents vs 2.1); Reflex is the prime suspect, RFX-1/2 confirm.
+LEONIDA_REFLEX=0
 # Hardware RT (oreofr-agent ports, 2026-12-05): readable_len probes the pages (#115: no frame-rate change on an
 # RTX 4070) and a refit reads only a source whose build was submitted (#446).
 LEONIDA_HWRT_READABLE_PROBE=1
