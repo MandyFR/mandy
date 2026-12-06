@@ -107,6 +107,8 @@ mod sampler;
 mod shader;
 mod threading;
 #[cfg(all(test, windows))]
+mod lists_tests;
+#[cfg(all(test, windows))]
 mod twin_bias_tests;
 #[cfg(test)]
 mod page_cross_tests;
@@ -159,6 +161,7 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, MeshOut, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     MESH_OUT_BYTES, MESH_OUT_HEADER, SLOT_MESH_IN, SLOT_MESH_OUT,
     SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, SLOT_SHIFTS, SLOT_TABLES, heap_view_slot, set_view_title_limit, view_title_limit,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -776,6 +779,10 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// The entry of [`HostShader::slot_views`] that stands for every entry of
+/// its table.
+pub const EVERY_ENTRY: u32 = u32::MAX;
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -815,6 +822,23 @@ pub struct HostShader {
     /// descriptor picked at run time keeps the float path (its slot, and so
     /// its format, is known only then).
     pub half_views: Vec<(u8, u32)>,
+    /// The tables' constant views the program reads, each one it loads from
+    /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
+    /// the view in its table, the end of the bytes it reads there at
+    /// offsets fixed in its code, and the number of its reads at offsets
+    /// the code computes. For the host's diagnostics: the reads past a
+    /// view's size.
+    pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// The table entries (root parameter, entry) whose dword the program
+    /// takes as a view's heap slot alone: it reads the view's descriptor as
+    /// numbers (its size), or reads or writes the view through a handle that
+    /// is no raw shader view's. With
+    /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
+    /// the table for such a use at a place its code does not fix). At
+    /// every other entry the host may name a buffer view's bytes where they
+    /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
+    /// raw handles of it, which take the dword either way, or none.
+    pub slot_views: Vec<(u8, u32)>,
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
@@ -1835,6 +1859,8 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        slot_views: l.slot_views,
+        constant_reads: l.constant_reads,
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
         mesh_out: l.mesh_out,
     };
@@ -2722,6 +2748,8 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
             mesh_out: None,
         };
         let file = |var: &str, stage| {
@@ -2737,6 +2765,8 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                slot_views: Vec::new(),
+                constant_reads: Vec::new(),
                 mesh_out: None,
             })
         };
@@ -3324,6 +3354,8 @@ mod tests {
                     root_uavs: vec![],
                     root_indexed_views: vec![],
                     half_views: vec![],
+                    slot_views: Vec::new(),
+                    constant_reads: Vec::new(),
                     ray_queries: Default::default(),
                     mesh_out: None,
                 };
@@ -3426,6 +3458,8 @@ mod tests {
             root_uavs: vec![],
             root_indexed_views: vec![],
             half_views: vec![],
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
             ray_queries: Default::default(),
             mesh_out: None,
         };
@@ -3738,6 +3772,8 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
             mesh_out: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -3782,7 +3818,7 @@ mod tests {
     /// other bytes here) is not read.
     #[test]
     #[cfg(windows)]
-    fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
+    fn table_constant_buffers_read_as_raw_bytes_through_the_lists() {
         let mut words: Vec<u32> = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,
@@ -3823,91 +3859,68 @@ mod tests {
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        // The twins start at slot 2: the constant buffer's (slot 0) is 2, the UAV's (1) 3.
-        const TWINS: u32 = 2;
-        let lowered = |raw: bool| {
-            super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
-            super::shader::RAW_VIEWS_HERE.set(Some(if raw { TWINS } else { 0 }));
-            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
-            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
-            let io = crate::io::raise(&p, &native).unwrap();
-            let st = crate::structure::structure(&p).unwrap();
-            let l = super::lower::lower(&super::lower::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-                mesh_compute: false,
-            })
-            .unwrap();
-            super::shader::CONSTANTS_RAW_HERE.set(None);
-            super::shader::RAW_VIEWS_HERE.set(None);
-            l
-        };
-        let (before, after) = (lowered(false), lowered(true));
-        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        // The lists name the raw views at slots 2 and 3 for the table's two entries.
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let l = super::lower::lower(&super::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            mesh_compute: false,
+        })
+        .unwrap();
         let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
         let other: Vec<u32> = vec![0xdead_beef; 64];
         let s0 = 8u32;
         let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        for (raw, l) in [(false, before), (true, after)] {
-            let mut dxil = l.dxil;
-            if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
-                v.validate(&mut dxil).unwrap();
-            }
-            let Ok(host) = super::host::Host::new(true) else {
-                eprintln!("no software adapter; the dispatch is skipped");
-                return;
-            };
-            let cs = super::HostShader {
-                ray_queries: Default::default(),
-                stage: super::HwStage::Cs,
-                dxil,
-                user_data: l.user_data,
-                samplers: Vec::new(),
-                static_samplers: Vec::new(),
-                root_cbvs: l.root_cbvs,
-                root_srvs: l.root_srvs,
-                root_uavs: l.root_uavs,
-                root_indexed_views: Vec::new(),
-                half_views: Vec::new(),
-                mesh_out: None,
-            };
-            let (root, pso) = host.compute_pipeline(&cs).unwrap();
-            let views: Vec<super::host::View> = if raw {
-                vec![
-                    super::host::View::Cbv(&other),
-                    super::host::View::RawUav(8),
-                    super::host::View::Buffer { data: &data, stride: super::host::Stride::Raw },
-                    super::host::View::RawUav(8),
-                ]
-            } else {
-                vec![super::host::View::Cbv(&data), super::host::View::RawUav(8)]
-            };
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &super::host::Dispatch {
-                        roots: std::iter::once((0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0])))
-                            .chain(super::host::strides_root(&cs, vec![0; views.len()]))
-                            .collect(),
-                        views: &views,
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap();
-            // The UAV is written where the program reads it: its twin with the switch.
-            let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
-            assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+        let mut dxil = l.dxil;
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).unwrap();
         }
+        let Ok(host) = super::host::Host::new(true) else {
+            eprintln!("no software adapter; the dispatch is skipped");
+            return;
+        };
+        let cs = super::HostShader {
+            ray_queries: Default::default(),
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            slot_views: l.slot_views,
+            constant_reads: l.constant_reads,
+            mesh_out: None,
+        };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        let views = vec![
+            super::host::View::Cbv(&other),
+            super::host::View::RawUav(8),
+            super::host::View::Buffer { data: &data, stride: super::host::Stride::Raw },
+            super::host::View::RawUav(8),
+        ];
+        let mut roots = vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))];
+        roots.extend(super::host::lists_root(&cs, vec![2, 3], vec![0; 4]));
+        let out = host
+            .dispatch(&root, &pso, &super::host::Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] })
+            .unwrap();
+        // The UAV is written where the program reads it: the slot the list names.
+        let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
+        assert_eq!(got.as_deref(), Some(&want[..]), "{out:x?}");
     }
 
     #[test]
@@ -4030,6 +4043,8 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                slot_views: l.slot_views,
+                constant_reads: l.constant_reads,
                 mesh_out: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -4470,6 +4485,8 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
             mesh_out: None,
         };
         validate(&vs);
@@ -4815,6 +4832,8 @@ mod barycentric_tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                slot_views: Vec::new(),
+                constant_reads: Vec::new(),
                 mesh_out: None,
             };
             validate(&vs);

@@ -77,6 +77,10 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::constant_reads`].
+    pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// See [`super::HostShader::slot_views`].
+    pub slot_views: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// See [`super::HostShader::tlas_srvs`].
@@ -506,6 +510,16 @@ struct Lower<'a> {
     /// Table descriptors read or written sixteen bits a channel
     /// ([`super::HostShader::half_views`]): root parameter, dword offset.
     half_views: std::collections::BTreeSet<(u8, u32)>,
+    /// Tables' constant views read, by table place
+    /// ([`super::HostShader::constant_reads`]): the end of the bytes read
+    /// at fixed offsets, and the reads at computed ones.
+    constant_reads: std::collections::BTreeMap<(u8, u32), (u32, u32)>,
+    /// Table entries (root parameter, entry) whose word the code takes as
+    /// a view's slot alone, as lowered so far: a handle that does not take
+    /// a list's word either way ([`Self::listed`]) was made of it; every
+    /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
+    /// place the code does not fix. ([`super::HostShader::slot_views`].)
+    slot_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -530,6 +544,9 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: FxHashMap<(usize, Site, u8), V>,
+    /// The handle and first byte of a table's constant view
+    /// ([`Self::table_constants`]), by block and descriptor load.
+    constants: FxHashMap<(usize, Site, u8), (V, V)>,
     /// Handles of raw twins ([`Lower::raw_twin`]) and the bytes each twin
     /// begins before its view ([`super::shader::VIEW_BIAS_MASK`]), added to
     /// every offset through it ([`Lower::buffer_op`]).
@@ -3038,6 +3055,9 @@ impl<'a> Lower<'a> {
             user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
+            constant_reads: Default::default(),
+            slot_entries: Default::default(),
+            constants: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: x
@@ -4041,6 +4061,11 @@ impl<'a> Lower<'a> {
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
+        let constant_reads = std::mem::take(&mut self.constant_reads)
+            .into_iter()
+            .map(|((slot, dword), (end, computed))| (slot, dword, end, computed))
+            .collect();
+        let slot_views = std::mem::take(&mut self.slot_entries).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         // Mesh as compute: the container is a compute shader's, with no
@@ -4059,6 +4084,8 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views,
+            constant_reads,
+            slot_views,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -9098,6 +9125,42 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A table's constant view: its bytes where they lie
+        // ([`Self::table_constants`]).
+        if let Some((h, at)) = self.table_constants(src)? {
+            let constant = match addr {
+                V::Const(_) if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() => {
+                    Some(*offset as u32)
+                }
+                _ => None,
+            };
+            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = base + 4 * k;
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let r = self.constants_row(h, at, byte >> 4);
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                        self.as_int(x)
+                    }
+                    None => {
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, addr, off);
+                        self.constants_dword(h, at, a)
+                    }
+                };
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         if let Some(h) = self.constants_raw(site, src)? {
             for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -9353,12 +9416,14 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
+        // Measured: the entry is a view of the host's with a size.
+        self.note_slot(&src);
         // On the affected AMD driver, sharing a buffer handle between
         // getDimensions and a memory access can crash the DXIL compiler.
         let h = if image.is_none() && separate_size_handles() {
             let index = self.heap_index(site, first, false)?;
-            let (index, bias) = self.raw_twin(&src, index, false, props);
-            let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), false, true, props, true);
+            let (index, bias, bounded) = self.raw_handle_at(&src, index, false, props);
+            let h = self.s.heap_handle_at(self.cur, (index, bounded), false, true, props, true);
             if let Some(bias) = bias {
                 self.twin_bias.insert(h, bias);
             }
@@ -10272,12 +10337,247 @@ impl<'a> Lower<'a> {
     /// raw twin's where [`Lower::raw_twin`] says, noted with the twin's bias
     /// for [`Lower::buffer_op`].
     fn twin_handle(&mut self, src: &Source, index: V, sampler: bool, nonuniform: bool, props: (u32, u32)) -> V {
-        let (index, bias) = self.raw_twin(src, index, sampler, props);
-        let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), sampler, nonuniform, props, false);
+        let (index, bias, bounded) = self.raw_handle_at(src, index, sampler, props);
+        let h = self.s.heap_handle_at(self.cur, (index, bounded), sampler, nonuniform, props, false);
         if let Some(bias) = bias {
             self.twin_bias.insert(h, bias);
         }
         h
+    }
+
+    /// The heap index and the bytes it begins before the view of the raw
+    /// handle of descriptor `src` whose word is `index`; `bounded` where
+    /// the index is inside the host's heap already. A view read through a
+    /// table's list takes the word either way ([`Self::listed`]); every
+    /// other, [`Self::raw_twin`].
+    fn raw_handle_at(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, Option<V>, bool) {
+        if !sampler && self.through_tables(src, false) {
+            let (index, shift) = self.listed(src, index, props);
+            return (index, shift, false);
+        }
+        let (index, bias) = self.raw_twin(src, index, sampler, props);
+        (index, bias, bias.is_some())
+    }
+
+    /// The heap slot of the raw handle `props` of what a table's list word
+    /// `index` of `src` names, and the bytes the view begins before the
+    /// console's: a raw view of a shader (11, 0) takes the word either way
+    /// ([`Self::in_heap`]): the heap view's slot where the word names bytes
+    /// in it, and the view's shift ([`Self::listed_shift`]) is then their
+    /// offset. Every other handle takes the word as a slot, and what `src`
+    /// may name of a table is noted for the host
+    /// ([`super::HostShader::slot_views`]).
+    fn listed(&mut self, src: &Source, index: V, props: (u32, u32)) -> (V, Option<V>) {
+        if props != (11, 0) {
+            self.note_slot(src);
+            return (index, None);
+        }
+        let slot = self.in_heap(index).1;
+        (slot, Some(self.listed_shift(index)))
+    }
+
+    /// The word of what `src` names is taken as a view's slot alone (a
+    /// handle that is no raw shader view's, a measure of the view). For
+    /// [`super::HostShader::slot_views`]: the table entry the code loads
+    /// from a fixed place; every entry of the table where the place is not
+    /// fixed (an offset the code computes, a lane's own entry).
+    fn note_slot(&mut self, src: &Source) {
+        for leaf in src.leaves() {
+            let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
+                continue;
+            };
+            let Some(a) = self.scalar.get(load) else {
+                continue;
+            };
+            let Some(rp) = self.x.native.layout.get(a.param) else {
+                continue;
+            };
+            if rp.root != RootType::Table {
+                continue;
+            }
+            let fixed = matches!(leaf, Source::Loaded { .. })
+                && a.dynamic.is_none()
+                && !self.x.res.waterfall.loads.contains(load);
+            let entry = if fixed { (a.offset / 4 + u32::from(*first)) / 8 } else { super::EVERY_ENTRY };
+            self.slot_entries.insert((rp.slot, entry));
+        }
+    }
+
+    /// A table list's word `entry` read either way, in the current block:
+    /// whether its top bit says the bytes lie in the heap view
+    /// ([`super::shader::CONSTANTS_IN_HEAP`],
+    /// [`super::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
+    /// read them through, the heap view's then and else the word; and the
+    /// byte at which they begin in the heap view (the low 28 bits, in units
+    /// of 16 bytes), which means nothing otherwise.
+    fn in_heap(&mut self, entry: V) -> (V, V, V) {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let top = self.s.m.i32(31);
+        let flag = self.s.m.bin(c, Bin::LShr, entry, top);
+        let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
+        let heap_view = self.s.m.i32(super::shader::heap_view_slot());
+        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        // (The shift drops the flag: offsets are below 2^32 bytes.)
+        let four = self.s.m.i32(4);
+        let offset = self.s.m.bin(c, Bin::Shl, entry, four);
+        (in_heap, slot, offset)
+    }
+
+    /// Whether a descriptor `src` picks from is loaded through a root
+    /// parameter of type `Table` (`all`: every one of them).
+    fn through_tables(&self, src: &Source, all: bool) -> bool {
+        let mut leaves = Vec::new();
+        fn walk<'s>(src: &'s Source, leaves: &mut Vec<&'s Source>) {
+            match src {
+                Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                    args.iter().for_each(|a| walk(a, leaves));
+                }
+                Source::LanePhi { args, .. } => args.iter().flatten().for_each(|a| walk(a, leaves)),
+                _ => leaves.push(src),
+            }
+        }
+        walk(src, &mut leaves);
+        let tabled = |leaf: &&Source| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::Table),
+            _ => false,
+        };
+        if all {
+            !leaves.is_empty() && leaves.iter().all(tabled)
+        } else {
+            leaves.iter().any(tabled)
+        }
+    }
+
+    /// The constants of the constant view `src` names in a descriptor
+    /// table, in the current block: the handle of a raw buffer view that
+    /// holds them and the byte in it at which they begin (a multiple of
+    /// 16). None for a constant view that is not a table's (a root view, a
+    /// descriptor the program picks from the view heap by an index it
+    /// computes): those are constant buffer views of the host.
+    ///
+    /// The console code reads constants with scalar loads from the address
+    /// in the view's descriptor; here the dword the stage's lists hold for
+    /// a table's constant view ([`super::shader::SLOT_TABLES`]) says where
+    /// its bytes lie. With the top bit set
+    /// ([`super::shader::CONSTANTS_IN_HEAP`]) they are in title memory the
+    /// card reads in place: the low 28 bits are their offset, in units of 16
+    /// bytes, in the raw view of that memory at view-heap slot
+    /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
+    /// slot of a raw view that begins at the constants.
+    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+        if !self.through_tables(src, false) {
+            return Ok(None);
+        }
+        if !self.through_tables(src, true) {
+            return Err("a constant view chosen between a table's and another descriptor");
+        }
+        let (entry, per_lane) = match src {
+            Source::Loaded { load, first } => {
+                let key = (self.cur, *load, *first);
+                if let Some(&found) = self.constants.get(&key) {
+                    return Ok(Some(found));
+                }
+                let entry = self.heap_index(*load, *first, false)?;
+                // A waterfall loop's load at the first lane's offset reads
+                // each lane's own entry (see `resource::Waterfall`).
+                (entry, self.x.res.waterfall.loads.contains(load))
+            }
+            Source::Phi { block, args } => (self.descriptor_phi(*block, args, false, 8)?, false),
+            Source::Select { scc, args } => (self.select_index(*scc, args, false)?, false),
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                (self.lane_heap_index(src, false)?, true)
+            }
+            Source::Built { .. } | Source::Constant(_) => return Ok(None),
+        };
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let (in_heap, slot, offset) = self.in_heap(entry);
+        let at = self.s.m.select(c, in_heap, offset, zero);
+        let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+        if let Source::Loaded { load, first } = src {
+            self.constants.insert((c, *load, *first), (h, at));
+        }
+        Ok(Some((h, at)))
+    }
+
+    /// The 16 bytes of row `row` of the constants at byte `at` of raw
+    /// buffer `h` ([`Self::table_constants`]), as the load's result: four
+    /// floats to read as integers.
+    fn constants_row(&mut self, h: V, at: V, row: u32) -> V {
+        let c = self.cur;
+        let k = self.s.m.i32(row << 4);
+        let byte = self.s.m.bin(c, Bin::Add, at, k);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(15);
+        let align = self.s.m.i32(4);
+        self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align])
+    }
+
+    /// The dword at the computed byte `a` (taken down to a dword's start,
+    /// as a constant buffer's rows are read) of the constants at byte `at`
+    /// of raw buffer `h` ([`Self::table_constants`]).
+    fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+        let c = self.cur;
+        let whole = self.s.m.i32(!3);
+        let a = self.s.m.bin(c, Bin::And, a, whole);
+        let byte = self.s.m.bin(c, Bin::Add, at, a);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align]);
+        let x = self.s.m.extract(c, r, 0);
+        self.as_int(x)
+    }
+
+    /// A read of the table's constant view `src` names, for
+    /// [`super::HostShader::constant_reads`]: of its bytes up to `end`, or
+    /// (`None`) at an offset the code computes. A view the code does not
+    /// load from a fixed place in its table is not noted.
+    fn note_constants(&mut self, src: &Source, end: Option<u32>) {
+        let Some(place) = self.table_place(src) else {
+            return;
+        };
+        let e = self.constant_reads.entry(place).or_insert((0, 0));
+        match end {
+            Some(end) => e.0 = e.0.max(end),
+            None => e.1 += 1,
+        }
+    }
+
+    /// The bytes by which the raw view of the buffer descriptor whose
+    /// list word is `index` begins before the console's view
+    /// (`shader.rs` `SLOT_SHIFTS`), read from the host's table by the word,
+    /// in the current block; the offset of its bytes in the heap view where
+    /// the word names them there ([`Self::in_heap`]).
+    fn listed_shift(&mut self, index: V) -> V {
+        let (in_heap, _, offset) = self.in_heap(index);
+        let shift = self.shift_at(index);
+        self.s.m.select(self.cur, in_heap, offset, shift)
+    }
+
+    /// The dword of the host's table of view shifts at heap slot `index`
+    /// (`shader.rs` `SLOT_SHIFTS`), in the current block.
+    fn shift_at(&mut self, index: V) -> V {
+        let c = self.cur;
+        // Inside the table whatever the index: a root view has no bounds of
+        // its own (the heap's slots all lie below its end).
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align]);
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
     }
 
     /// `offset` plus `bias` in `block`, keeping 32-bit sentinel and negative
@@ -10323,6 +10623,25 @@ impl<'a> Lower<'a> {
             }
             _ => self.s.op(block, name, attr, ret, opcode, args),
         }
+    }
+
+    /// The heap index of a descriptor chosen by SCC (uniform) between two
+    /// loaded ones, in the current block.
+    fn select_index(&mut self, scc: Value, args: &[Source], sampler: bool) -> Result<V, Why> {
+        let [
+            Source::Loaded { load: a, first: fa },
+            Source::Loaded { load: b, first: fb },
+        ] = args[..]
+        else {
+            return Err("a descriptor chosen by a condition");
+        };
+        let cond = match self.get(scc)? {
+            Val::Bit(x) => x,
+            _ => return Err("SCC without a value"),
+        };
+        let set = self.heap_index(a, fa, sampler)?;
+        let clear = self.heap_index(b, fb, sampler)?;
+        Ok(self.s.m.select(self.cur, cond, set, clear))
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
@@ -10667,10 +10986,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+        let root = match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
-        }
+        };
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
@@ -10696,8 +11015,7 @@ impl<'a> Lower<'a> {
             .m
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
-        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        Ok(self.heap_slot(root, at, sampler))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -10707,10 +11025,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+        let root = match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
-        }
+        };
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -10736,8 +11054,53 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
+        Ok(self.heap_slot(root, addr, sampler))
+    }
+
+    /// The heap index of the descriptor at byte `addr` of what a root
+    /// parameter of type `root` points at, in the current block: `addr`
+    /// over the descriptor size. A view table's descriptor is the slot in
+    /// dword `addr / 32` of the stage's lists
+    /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
+    /// into the view heap stops at the end of the title's slots
+    /// ([`super::shader::view_title_limit`], a null slot).
+    fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
+        let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        if sampler {
+            return index;
+        }
+        let i32t = self.s.t.i32;
+        match root {
+            RootType::Table => {
+                let two = self.s.m.i32(2);
+                let byte = self.s.m.bin(c, Bin::Shl, index, two);
+                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+                let iu = self.s.m.undef(i32t);
+                let mask = self.s.m.i8(1);
+                let align = self.s.m.i32(4);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                let f = self.s.m.extract(c, r, 0);
+                self.as_int(f)
+            }
+            RootType::ResourceHeap => match super::shader::view_title_limit() {
+                0 => index,
+                limit => {
+                    // (`dx.op.binary` UMin, as `Shader::heap_handle_at` clamps)
+                    let end = self.s.m.i32(limit);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                }
+            },
+            _ => index,
+        }
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -14830,10 +15193,16 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let raw = self.constants_raw(site, src)?;
-            let h = match raw {
-                Some(h) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
+            // A table's constant view: its bytes where they lie
+            // ([`Self::table_constants`]).
+            let placed = self.table_constants(src)?;
+            if placed.is_some() {
+                self.note_constants(src, None);
+            }
+            let raw = if placed.is_some() { None } else { self.constants_raw(site, src)? };
+            let h = match (placed, raw) {
+                (Some((h, _)), _) | (None, Some(h)) => h,
+                (None, None) => self.handle(site, src, false, (13, 0x1_0000))?,
             };
             let byte = match index {
                 Some(i) => {
@@ -14849,9 +15218,10 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match raw {
-                    Some(_) => self.raw_dwords(h, a, 1)[0],
-                    None => self.cbuffer_dword(h, a),
+                let x = match (placed, raw) {
+                    (Some((_, at)), _) => self.constants_dword(h, at, a),
+                    (None, Some(_)) => self.raw_dwords(h, a, 1)[0],
+                    (None, None) => self.cbuffer_dword(h, a),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }

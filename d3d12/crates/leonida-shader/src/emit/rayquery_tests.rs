@@ -215,6 +215,8 @@ fn ray_query_program() -> HostShader {
     s.m.terminate(done, Term::Ret);
     HostShader {
         half_views: Vec::new(),
+        slot_views: Vec::new(),
+        constant_reads: Vec::new(),
         mesh_out: None,
         stage: HwStage::Cs,
         dxil: s.finish(),
@@ -492,6 +494,8 @@ fn ray_valid_program() -> HostShader {
     s.m.terminate(entry, Term::Ret);
     HostShader {
         half_views: Vec::new(),
+        slot_views: Vec::new(),
+        constant_reads: Vec::new(),
         mesh_out: None,
         stage: HwStage::Cs,
         dxil: s.finish(),
