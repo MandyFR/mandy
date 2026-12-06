@@ -3792,6 +3792,11 @@ pub(crate) fn module() -> HleModule {
     // The loader's detour of the title's view slot free tells the GPU layer (`LEONIDA_VIEW_SLOT_RETURN`).
     #[cfg(windows)]
     leonida_loader::view_slot_return::set_sink(leonida_gpu::view_slot_return::freed);
+    // With `LEONIDA_EVENT_MEMORY` the detour holds the free back: the layer pushes the slot onto the title's pool later.
+    #[cfg(windows)]
+    if leonida_loader::view_slot_return::held() && leonida_loader::view_slot_return::original() != 0 {
+        leonida_gpu::slotfree::placed(leonida_loader::view_slot_return::original());
+    }
     set_pager_sink();
     set_streamed_sink();
     // The loader's detours of the engine's root view setters tell the GPU layer the views' sizes

@@ -142,7 +142,7 @@ mod texheap;
 mod pieces;
 #[cfg(windows)]
 #[allow(dead_code)]
-mod slotfree;
+pub mod slotfree;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod shows;

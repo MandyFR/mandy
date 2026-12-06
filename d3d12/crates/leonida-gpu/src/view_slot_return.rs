@@ -125,6 +125,15 @@ pub fn released() -> u64 {
 /// Called on any thread of the title; the slot is only noted.
 #[cfg(windows)]
 pub fn freed(handle: u64) {
+    // With `LEONIDA_EVENT_MEMORY` the slot is held back from the title's pool (`crate::slotfree`): the registry's hold on
+    // what the slot showed ends first, the record reads as no view, and the slot is pushed when no list can name it.
+    if crate::event_memory::on() {
+        let _ = std::panic::catch_unwind(|| {
+            crate::texevents::slot_freed(handle);
+            crate::slotfree::defer(handle);
+        });
+        return;
+    }
     if !on() {
         return;
     }

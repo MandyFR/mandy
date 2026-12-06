@@ -366,3 +366,43 @@ Where the files differ from the model, because our runtime is shaped otherwise:
   `insert`, a collapsible `if`, `is_multiple_of`, `sort_by_key`): same behaviour.
 
 Until pieces and mips (the textures block) are ported, the pager is not placed (`LEONIDA_EVENT_PAGER=1` is off by default); afterwards they are placed together, in the order pieces -> pager -> mips. The pager alone crashes the title at start (a read at address 0).
+
+## Texture block, step 3 (first part): creation and release calls, the sends, the freed view slots (`leonida-gpu` `resource`, `host/texsend`, `view_slot_return`, `descriptor`; `leonida-loader` `view_slot_return`)
+
+All behind `LEONIDA_EVENT_MEMORY`; with it unset nothing here runs (`event_memory::on()` is tested at each call), and no
+fix of the VRAM line (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard,
+`LEONIDA_SCREEN_EARLY`, `LEONIDA_COPY_RANGE_SEARCH`, `LEONIDA_TEXTURE_BUDGET_MB`) is touched. With the switch on, two of
+the title's behaviours change: the title's free of a view slot is held back from its pool (below), and the texture
+objects the title creates are told to `texevents` (the host copy of one it fills is then fed from its events).
+
+- `resource`: `Backing::Handle`, `at_handle` (the object at a loaded handle), `create_at_address` fills `ADDRESSED`, tells
+  `mips::arena_texture`, and every texture creation (committed, placed, at an address) calls `texevents::object_created`;
+  `Drop` calls `object_released` and `mips::object_gone`; `map`/`unmap` call `object_mapped`/`object_unmapped`.
+  The buffer-side calls of the model's `resource` (`pieces::holds`, `pieces::readable` at a map) are not made: they come
+  with the pieces' front end.
+- A **loaded handle's object is an ordinary resource of ours** with a host copy that is the handle's own texture
+  (`HostTexture::at_handle`, `rest`): ours moves a texture by the states its uses need (legacy states, no layouts), so
+  the title's barriers on it are translated as for any texture. The model passes none to it. A list that leaves it out
+  of its resting state is told to `host::texsend::rest_texture` (in `prepare_prelude`), and the next submission takes it
+  back to rest in a list of its own ahead of the drains, so `mips`' and `texevents`' drains find it resting as in the
+  model. It is in no table of textures the host fills (`textures()`, `copied()`): no sweep or idle release takes it.
+- `host/texsend.rs` is the model's `pieces_send`, `texture_send`, `texture_drain` and `mips_send`. The model sends each
+  as submissions on its graphics queue; ours records each in a list that goes first among the submission's lists (as the
+  fed heap's and the buffer objects' copies do), called before the lists' states are prepared. The pieces' bytes go on
+  the copy queue when there is one (behind the tile mappings, `copy_queue::behind_tiles`), else in a list. Left out: the
+  model's `graphics_send` (nothing to order against a send queue), `cardzones`/`submitzones` markers, `card_sent`,
+  `keep_small` (the recorders are reused once the submission has finished), `object_send` (the video planes'
+  uploads: `texevents::take_objects` is not drained yet, no video hook exists here).
+- `slotfree` against ours `view_slot_return`: with the switch on, the loader's detour of the title's view slot free is
+  placed whatever `LEONIDA_VIEW_SLOT_RETURN` says, tells `view_slot_return::freed`, which calls
+  `texevents::slot_freed` and `slotfree::defer`, and does **not** run the title's function (the layer calls it, `slotfree::placed`,
+  when no list can name the slot). With the switch off the loader and `view_slot_return` are as they were. Not
+  ported: `view_slot_freed` (the model tells the host heap that a slot holding a buffer view changed: ours has no
+  such set, the record reads as no view at the next ask), `slotfree::frame_reset` (diagnostics only; ours has no
+  frame-reset hook).
+- `descriptor::{unmake_shown, remake}` and `HostHeap::{unmake_shown, remake}` (the model's `By` is not needed: ours has
+  one way of making a slot).
+- Not done yet in this part: the loader's installation (pieces, pager, mips, in this order, all or none), the front ends,
+  the calls from `descriptor`, `draw`, `list`, `watch`, `shadow` and `bufobj` into the block (the model has 79 in
+  `descriptor/host`, 29 in `draw`, 19 in `descriptor`, 13 in `watch`, 11 in `bufobj`, 9 in `shadow`), and the `Shadow`
+  flags `owned`/`taken`. Until they are, nothing creates a handle, so the object at a handle and the sends have nothing to do.

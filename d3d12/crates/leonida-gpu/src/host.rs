@@ -7441,6 +7441,8 @@ fn late_line(frames: f64) {
     if crate::event_memory::on() {
         crate::hostmem::second();
         crate::pager::line(frames);
+        crate::mips::line(frames);
+        crate::slotfree::line(frames);
         crate::event_bilan::line();
         crate::made::log(frames);
     }
@@ -7493,6 +7495,8 @@ mod trainer;
 mod ui_layer;
 mod place;
 mod send;
+// Leonida: what the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`).
+mod texsend;
 mod preludes;
 pub(crate) use send::{goes_as_words, words_under};
 // For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check` (`crate::copystat`).
@@ -10274,6 +10278,10 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        // The title's freed view slots whose lists have finished go back to its pool (`LEONIDA_EVENT_MEMORY`).
+        if crate::event_memory::on() {
+            crate::slotfree::send();
+        }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -10284,6 +10292,10 @@ impl Host {
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
+        // The texture block's copies and uploads, ahead of everything of the submission, before the lists' states are
+        // prepared (their textures are in the states the submissions before left them in); nothing without
+        // `LEONIDA_EVENT_MEMORY`.
+        let event_lists = if crate::event_memory::on() { self.event_lists(this_submission) } else { Vec::new() };
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
@@ -10555,6 +10567,11 @@ impl Host {
         // The reserved buffers' mappings, on the queue ahead of the lists (`crate::sparse`, `LEONIDA_EVENT_MEMORY`; nothing
         // without).
         crate::sparse::send(self);
+        // The texture block's lists, first of all.
+        for list in event_lists.into_iter().rev() {
+            lists.insert(0, Some(list));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
         // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
         // `LEONIDA_EVENT_MEMORY`; nothing without).
         let mut fed_listed = false;
@@ -11936,6 +11953,13 @@ impl HostList {
                     let real = copy.state.load(Ordering::Relaxed);
                     discards.push((copy.texture.clone(), real, state));
                 }
+            }
+        }
+        // A texture of the layer's own (an object at a loaded handle) a list leaves out of its resting state is taken
+        // back to it at the head of the next submission (`texsend`).
+        for (_, last, copy) in states.values() {
+            if copy.rest().is_some_and(|rest| rest != *last) {
+                texsend::rest_texture(copy);
             }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {

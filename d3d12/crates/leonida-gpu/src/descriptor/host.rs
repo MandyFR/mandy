@@ -3843,6 +3843,31 @@ impl HostHeap {
         }
     }
 
+    /// Makes the host slot behind `handle` null if it shows `texture`, a texture whose memory the title released, at the
+    /// end of its linger, and the linger is still over (`crate::texevents::linger_over`). True if it did.
+    pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
+        use windows::core::Interface;
+        let _held = self.made.lock(index);
+        let shows = self.kept.get(index as usize).is_some_and(|k| {
+            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
+        });
+        if !shows || !crate::texevents::linger_over(handle) {
+            return false;
+        }
+        self.unmake(index);
+        true
+    }
+
+    /// Makes host slot `index` from the record at `handle` again: the record is taken for changed whether it is or not.
+    pub(crate) fn remake(&self, index: u32, handle: u64) {
+        {
+            let _held = self.made.lock(index);
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        let _ = self.mirror(index, handle, false);
+    }
+
     /// Whether host slot `index` shows a view or holds a host resource for one: what a free of the title's slot
     /// would let go of (`crate::view_slot_return`). A slot being made at this moment counts as holding.
     pub(crate) fn holds(&self, index: u32) -> bool {

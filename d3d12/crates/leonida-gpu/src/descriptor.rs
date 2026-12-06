@@ -2235,6 +2235,21 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle);
 }
 
+/// Makes the host slot behind `handle` null if it shows `texture`, a texture whose memory the title released, at the end
+/// of the slot's linger (`crate::texevents::lingered`), and the linger is still over (`HostHeap::unmake_shown`). True
+/// if it did.
+#[cfg(windows)]
+pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    with_view_slot(handle, |host, index| host.unmake_shown(index, handle, texture)).unwrap_or(false)
+}
+
+/// Makes the host slot for the record at `handle` again, whatever it was made from (a submission's drain: a slot that
+/// shows a loaded handle whose levels it sent).
+#[cfg(windows)]
+pub(crate) fn remake(handle: u64) {
+    let _ = with_view_slot(handle, |host, index| host.remake(index, handle));
+}
+
 /// `crate::slotfree` is about to give the view slot at `handle` back to the title's pool: a host slot that still
 /// holds a host resource is made from its record, which names no view (null), and lets the resource go
 /// ([`view_slot_return`] does it; its answer is not needed here).
