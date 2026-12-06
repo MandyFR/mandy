@@ -1,3 +1,5 @@
+// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
+
 //! The card's memory as one budget (`LEONIDA_CARD_BUDGET=1`, off by default).
 //!
 //! What a store's trim does elsewhere, [`keep`] does here through the host copies' sweep, adapted to this layer.

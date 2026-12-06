@@ -276,6 +276,35 @@ class Phases(unittest.TestCase):
         s = ab.phase_effects(phases)["switches"][0]
         self.assertEqual((s["pairs"], s["left_out_for_draws"]), (0, 1))
 
+    def test_an_incomplete_block_pair_is_left_out_for_higher_switches(self):
+        # Two switches: switch 0 saves 4 ms; switch 1 has zero effect.
+        # 11 phases (0..10) leave the third switch-1 ON block (phases 10..11) with only phase 10 (s0=0),
+        # which would otherwise confound switch 0's effect (+2 ms) into switch 1.
+        phases = {}
+        for n in range(11):
+            s0 = n & 1
+            phases[n] = {"bits": n & 3, "median": 30.0 - (4.0 if s0 else 0.0), "draws": 4000.0, "counters": {}}
+        r = ab.phase_effects(phases)
+        s0_res, s1_res = r["switches"][0], r["switches"][1]
+        self.assertEqual((s0_res["pairs"], s0_res["left_out_incomplete"]), (5, 0))
+        self.assertAlmostEqual(s0_res["effects"]["median"]["effect"], -4.0, places=6)
+        self.assertEqual((s1_res["pairs"], s1_res["left_out_incomplete"]), (2, 1))
+        self.assertAlmostEqual(s1_res["effects"]["median"]["effect"], 0.0, places=6)
+        self.assertEqual(s1_res["verdict"], "no clear difference")
+        rendered = ab.render_phases(r)
+        self.assertIn("1 left out incomplete", rendered)
+
+    def test_a_missing_phase_inside_off_block_leaves_that_pair_out(self):
+        # Two switches, 8 phases except phase 1 is missing: pair (block 0, block 1) is incomplete,
+        # pair (block 2, block 3) is complete.
+        phases = {}
+        for n in range(8):
+            if n == 1:
+                continue
+            phases[n] = {"bits": n & 3, "median": 25.0 + (2.0 if (n & 2) else 0.0), "draws": 4000.0, "counters": {}}
+        s1_res = ab.phase_effects(phases)["switches"][1]
+        self.assertEqual((s1_res["pairs"], s1_res["left_out_incomplete"]), (1, 1))
+
 
 class Plan(unittest.TestCase):
     def test_builds_end_the_warm_up_on_the_first_measured_side(self):

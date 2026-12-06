@@ -103,7 +103,11 @@ A change of code, or a switch that cannot be turned in play, needs separate runs
   deletes nothing. Set both arms' switch explicitly (`LEONIDA_X=0` against `LEONIDA_X=1`): only what an arm sets is
   checked. `-Pairs` is 4, and 3 at least: 2 pairs are 2 runs a side, which `abba` can never compare (it needs 3 runs a
   side, or 4 pairs for a verdict from the pairs themselves), so they are refused before any run. At 4 pairs and 300 s
-  in the world it is 11 or 12 runs, about an hour.
+  in the world it is 11 or 12 runs, about an hour. The gate's memory stops (`-StopPrivateMB`, `-StopCommitLeftMB`,
+  `-StopOverBudgetSeconds`, [game_gate.md](game_gate.md)) go to every gate run of both arms when given; one left out
+  keeps the gate's own default, and a checkout whose gate lacks one given (before 2026-12-01) is refused. On a PC
+  with 16 GB of memory the default private-bytes cap is under what the title holds in the world, so there a measured
+  run fails its gate without `-StopPrivateMB`.
 - Refused before any run, besides the above: an `-Out` inside a checkout or holding one, or the same folder as
   `-Game`, `-DataTemplate` or a data folder, inside one or holding one; a `-MoreA`/`-MoreB` item the settings line
   could never show, read the way the gate reads `-More` (split at `;`, name and value trimmed, a name's last value
@@ -112,16 +116,16 @@ A change of code, or a switch that cannot be turned in play, needs separate runs
   (`d3d12_ab_compare.py settings --more=<text>` says which item, by its position). A value with any other character,
   such as a folder (`LEONIDA_DLSS_DIR=C:\Program Files\NVIDIA`), shows as hidden, which counts as shown, so it can
   be an arm. Also refused: a missing `-Game`, `-DataTemplate` or data folder.
-- `<Out>\abba.json` records the arms' inputs (`more`, `more_a`, `more_b`, `play_args`, `world_seconds`, `max_minutes`,
-  `retry`, `pairs`, and this machine's `game`, `data_template`, `checkout_a`, `checkout_b`, `data_a`, `data_b`) and each
-  run: its folder, exe, commit and why it was left out. It is written at the start and after each run, so a run that
-  stops on an error leaves it as far as it went. A run into an `-Out` whose `abba.json` this runner wrote first deletes
-  what the earlier one wrote there (`runs`, `abba.json`, `comparison.txt`, `comparison.json`), and nothing else; an
-  `-Out` holding any of those without a readable `abba.json` of the runner is refused. The files it writes are LF
-  text, each written beside itself and moved over it, so none is ever found cut short. Exit code 0 with
-  a comparison ("no clear difference" is one); 1 without one: too few runs left or unbalanced pairs (the comparison
-  files say why), or an error (a refusal, a failed warm-up, a gate that did not start, a comparator that failed),
-  which writes no comparison.
+- `<Out>\abba.json` records the arms' inputs (`more`, `more_a`, `more_b`, `play_args`, `memory_stops` (only those given,
+  as given: each run's `run.json` has the values the gate used), `world_seconds`, `max_minutes`, `retry`, `pairs`, and
+  this machine's `game`, `data_template`, `checkout_a`, `checkout_b`, `data_a`, `data_b`) and each run: its folder, exe,
+  commit and why it was left out. It is written at the start and after each run, so a run that stops on an error leaves
+  it as far as it went. A run into an `-Out` whose `abba.json` this runner wrote first deletes what the earlier one
+  wrote there (`runs`, `abba.json`, `comparison.txt`, `comparison.json`), and nothing else; an `-Out` holding any of
+  those without a readable `abba.json` of the runner is refused. The files it writes are LF text, each written beside
+  itself and moved over it, so none is ever found cut short. Exit code 0 with a comparison ("no clear difference" is
+  one); 1 without one: too few runs left or unbalanced pairs (the comparison files say why), or an error (a refusal, a
+  failed warm-up, a gate that did not start, a comparator that failed), which writes no comparison.
 
 ## 4. Which number means what
 
@@ -134,7 +138,9 @@ A change of code, or a switch that cannot be turned in play, needs separate runs
   submitting thread"; what other threads lost to it is in the line about *settles*.
 - Draws "left out on purpose" are not missing pipelines; the line gives both counts.
 - The frame stands at the longest of its walls (the card, the submitting thread, the title). Work taken off another one
-  does not show. Cards and CPUs differ: say the card, driver, CPU, memory, profile, resolution, scene and commit.
+  does not show. Cards and CPUs differ: say the card, driver, CPU, memory, profile, resolution, scene and commit. A gate
+  run's `summary.json` says which wall held its seconds and how long the card stood idle behind each (`walls`,
+  docs/game_gate.md); before measuring a change, check that it takes work off that wall.
 
 ## 5. Where a frame goes
 

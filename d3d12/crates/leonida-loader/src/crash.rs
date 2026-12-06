@@ -111,6 +111,9 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    // Diagnostics only: the present that empties the counters every frame
+    // (`frame_ends` in leonida-gpu) exists in that build alone.
+    #[cfg(feature = "diagnostics")]
     leonida_core::title_stats::init();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.

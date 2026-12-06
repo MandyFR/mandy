@@ -77,3 +77,10 @@ impl Span {
 pub fn span(_name: &'static str) -> Span {
     Span
 }
+
+/// Whether timeline recording is active.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[inline(always)]
+pub(crate) fn on() -> bool {
+    false
+}

@@ -1,3 +1,5 @@
+// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
+
 // Only the entry hook and the after-stub are taken (the call-site redirect and `patch_bytes` are left out).
 //! Small hooks in the title's code: a function entry turned into a jump to a thunk (entry hook). Same mechanism as the static TLS redirect (`crate::tls`):
 //! generated code on a page within `rel32` reach of the image, the title's

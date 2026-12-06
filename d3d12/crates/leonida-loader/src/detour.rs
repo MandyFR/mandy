@@ -1,3 +1,5 @@
+// Portions copied from larp (https://github.com/gamingwithhomie/larp), commit 459db13, GPL-3.0-or-later, by its contributors; modified 2026-12-06 for Mandy.
+
 //! Detours: our code in place of a title function, which stays callable.
 //!
 //! `near_data` is for the alias pool's table, `crate::tls::near` is this
