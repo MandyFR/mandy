@@ -776,7 +776,7 @@ fn replaced(rip: usize, code: &[u8]) -> bool {
         &[0xe9, a, b, c, d, ..] => {
             let to = (rip as i64 + 5).wrapping_add(i64::from(i32::from_le_bytes([a, b, c, d]))) as usize;
             let stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-            stubs.is_some_and(|(place, _)| (place..place + STUBS_LEN).contains(&to))
+            stubs.iter().any(|&(place, _)| (place..place + STUBS_LEN).contains(&to))
         }
         _ => false,
     }

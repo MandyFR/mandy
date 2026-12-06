@@ -94,14 +94,17 @@ impl Fields {
         };
         // clamp(x, a, b) + c = clamp(x + c, a + c, b + c): the bias added
         // after the clamp is the host's bias with both bounds moved by it.
-        let (min_lod, max_lod) = if words.follow && self.flags & BIAS_AFTER_CLAMP != 0 {
-            (
-                finite_lod(min_lod + bias, min_lod),
-                finite_lod(max_lod + bias, max_lod),
-            )
-        } else {
-            (min_lod, max_lod)
-        };
+        // Not without a mip filter: RDNA2 then ignores the S#'s LOD fields
+        // and reads the base level (docs/d3d12_vulkan.md, SHADER-539).
+        let (min_lod, max_lod) =
+            if words.follow && self.flags & BIAS_AFTER_CLAMP != 0 && self.mip != 0 {
+                (
+                    finite_lod(min_lod + bias, min_lod),
+                    finite_lod(max_lod + bias, max_lod),
+                )
+            } else {
+                (min_lod, max_lod)
+            };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0], words.follow),
@@ -460,10 +463,10 @@ mod tests {
         // Off: the flag word is not read.
         let d = console_with(&w, true, Words::OFF);
         assert_eq!((d.MinLOD, d.MaxLOD), (1.0, 6.0));
-        // Without a mip filter the one LOD moves too.
+        // Without a mip filter the base level is read: the bounds stay at 0.
         w[3] = 0;
         let d = console_with(&w, true, ON);
-        assert_eq!((d.MinLOD, d.MaxLOD), (1.5, 1.5));
+        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
         // A negative bias moves them down.
         w[3] = 2;
         w[11] = (-2.0f32).to_bits();
