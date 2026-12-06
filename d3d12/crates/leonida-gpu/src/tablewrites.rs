@@ -104,7 +104,7 @@ pub(crate) fn check() -> bool {
 /// here does nothing, as before.
 #[inline]
 pub(crate) fn feeding() -> bool {
-    on() || crate::tables_unchanged::on()
+    on() || crate::tables_unchanged::wanted()
 }
 
 /// Writes seen since the last line: by our copy and view calls, and by the title itself (its own stores and
@@ -147,7 +147,7 @@ pub(crate) fn title_moved(start: u64, slot: u32) {
 /// counters over them move, a record only partly covered (the second half of one, or 8 bytes of its words) too.
 /// Only for `LEONIDA_TABLES_UNCHANGED`: the stamp as key keeps what it did.
 pub(crate) fn title_bytes(at: u64, len: u64) {
-    if crate::tables_unchanged::on() {
+    if crate::tables_unchanged::wanted() {
         COUNTERS.written(at, len);
     }
 }
@@ -156,7 +156,7 @@ pub(crate) fn title_bytes(at: u64, len: u64) {
 /// (`port_descriptors::take`): their counters move first, so that a table found with no mark over it also finds
 /// its version moved. Only for `LEONIDA_TABLES_UNCHANGED`.
 pub(crate) fn title_marked(start: u64, first: u32, count: u32) {
-    if crate::tables_unchanged::on() {
+    if crate::tables_unchanged::wanted() {
         COUNTERS.written(start + u64::from(first) * 32, u64::from(count) * 32);
     }
 }

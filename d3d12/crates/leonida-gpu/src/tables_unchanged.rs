@@ -32,19 +32,52 @@
 //! The key is then made from the records read, so the check run draws right either way.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
-/// Whether the lever is on. Read once: counters left unfed while it was off would make a later "on" stale, so it
-/// does not turn while the title runs.
+/// Whether the lever is on. With `LEONIDA_AB` naming it (diagnostics builds), on and off while the title runs:
+/// the counters are then fed the whole run ([`wanted`]), so that they are right whenever it comes on, and each turn
+/// either way starts another [`EPOCH`], so that no table hashed before a turn is reused after it (off, every table
+/// is read and hashed as before; on again, every table is hashed once more before it can be skipped).
 #[cfg(windows)]
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("LEONIDA_TABLES_UNCHANGED"))
+    let on = crate::asked!("LEONIDA_TABLES_UNCHANGED");
+    turned(&LAST, &EPOCH, on);
+    on
 }
 
 #[cfg(not(windows))]
 pub(crate) fn on() -> bool {
     false
+}
+
+/// Whether the counters of `crate::tablewrites` are to be fed for the lever: it is on, or `LEONIDA_AB` may turn
+/// it on. Neither: every hook does what it did before.
+#[cfg(windows)]
+pub(crate) fn wanted() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("LEONIDA_TABLES_UNCHANGED").is_some() {
+        return true;
+    }
+    on()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn wanted() -> bool {
+    false
+}
+
+/// The value [`on`] last gave (2: none yet), and the epoch, moved at each turn.
+static LAST: AtomicU8 = AtomicU8::new(2);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// `on` is what the switch says now: if it is not what it said last, another epoch begins. (One load when it did
+/// not turn; of the threads that see a turn, one moves the epoch.)
+fn turned(last: &AtomicU8, epoch: &AtomicU64, on: bool) {
+    let now = u8::from(on);
+    let before = last.load(Relaxed);
+    if before != now && last.compare_exchange(before, now, AcqRel, Relaxed).is_ok() {
+        epoch.fetch_add(1, Release);
+    }
 }
 
 /// Whether tables judged unchanged are hashed anyway, to count the stale ones (`LEONIDA_TABLES_UNCHANGED_CHECK=1`,
@@ -56,7 +89,15 @@ pub(crate) fn check() -> bool {
 
 /// The version of the table `[table, table + len)`, if the lever may judge it: wholly in the marked heap, with no
 /// mark over it not yet taken. The marks are read before the counters ([`crate::port_descriptors::quiet`]).
+///
+/// No table is judged any more once a write was found that moved no version: by the check (a table judged unchanged
+/// whose records hashed otherwise), or by renderer port #2's fallback (a view record no mark told of, from a writer
+/// the patched stores miss). Every table is then read and hashed as with the lever off, for the rest of the run.
 pub(crate) fn version(table: u64, len: u64) -> Option<u64> {
+    if stopped() {
+        UNJUDGED.fetch_add(1, Relaxed);
+        return None;
+    }
     #[cfg(windows)]
     let quiet = crate::port_descriptors::quiet(table, len);
     #[cfg(not(windows))]
@@ -68,6 +109,21 @@ pub(crate) fn version(table: u64, len: u64) -> Option<u64> {
     Some(crate::tablewrites::stamp(table, len))
 }
 
+/// A table judged unchanged had other records (`LEONIDA_TABLES_UNCHANGED_CHECK`): nothing is judged from then on.
+static STALE_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the lever judges no more tables: a write that moved no version was found ([`version`]).
+fn stopped() -> bool {
+    if STALE_SEEN.load(Relaxed) {
+        return true;
+    }
+    #[cfg(windows)]
+    if crate::port_descriptors::missed_any() {
+        return true;
+    }
+    false
+}
+
 /// What a root slot last hashed.
 #[derive(Clone, Copy, Default)]
 struct Seen {
@@ -75,6 +131,8 @@ struct Seen {
     n: u32,
     version: u64,
     records: u64,
+    /// The [`EPOCH`] it was hashed in.
+    epoch: u64,
     valid: bool,
 }
 
@@ -92,18 +150,27 @@ impl LastSeen {
     /// The hash of the records of the table of `n` slots at `table`, if root slot `slot` hashed that same table at
     /// this same version last.
     pub(crate) fn get(&self, compute: bool, slot: u8, table: u64, n: u32, version: u64) -> Option<u64> {
+        self.get_in(EPOCH.load(Acquire), compute, slot, table, n, version)
+    }
+
+    fn get_in(&self, epoch: u64, compute: bool, slot: u8, table: u64, n: u32, version: u64) -> Option<u64> {
         self.by_slot
             .get(Self::at(compute, slot))
-            .filter(|s| s.valid && s.table == table && s.n == n && s.version == version)
+            .filter(|s| s.valid && s.epoch == epoch && s.table == table && s.n == n && s.version == version)
             .map(|s| s.records)
     }
 
     /// Root slot `slot` hashed the table of `n` slots at `table`, at `version`, to `records`.
     pub(crate) fn put(&mut self, compute: bool, slot: u8, table: u64, n: u32, version: u64, records: u64) {
+        self.put_in(EPOCH.load(Acquire), compute, slot, table, n, version, records);
+    }
+
+    #[allow(clippy::too_many_arguments)] // the key's parts, and the epoch for the tests
+    fn put_in(&mut self, epoch: u64, compute: bool, slot: u8, table: u64, n: u32, version: u64, records: u64) {
         if self.by_slot.is_empty() {
             self.by_slot.resize(512, Seen::default());
         }
-        self.by_slot[Self::at(compute, slot)] = Seen { table, n, version, records, valid: true };
+        self.by_slot[Self::at(compute, slot)] = Seen { table, n, version, records, epoch, valid: true };
     }
 }
 
@@ -130,11 +197,12 @@ pub(crate) fn checked(same: bool) {
     CHECKED[0].fetch_add(1, Relaxed);
     if !same {
         CHECKED[1].fetch_add(1, Relaxed);
+        STALE_SEEN.store(true, Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
                 "LEONIDA_TABLES_UNCHANGED_CHECK: a table judged unchanged had other records (a write that moved no \
-                 version; said once, counted)"
+                 version; said once, counted; no table is judged from now on)"
             );
         });
     }
@@ -150,12 +218,13 @@ pub(crate) fn line(frames: f64) {
     let f = frames.max(1.0);
     tracing::info!(
         "tables unchanged (LEONIDA_TABLES_UNCHANGED), per frame: {:.1} tables skipped, {:.1} hashed ({:.1} of them not \
-         judged: outside the marked heap or marked); check: {:.1} checked, {} stale",
+         judged: outside the marked heap, marked, or judging stopped); check: {:.1} checked, {} stale; judging {}",
         skipped as f64 / f,
         hashed as f64 / f,
         unjudged as f64 / f,
         looked as f64 / f,
-        stale
+        stale,
+        if stopped() { "stopped (a write that moved no version was found)" } else { "on" }
     );
 }
 
@@ -226,10 +295,48 @@ mod tests {
         assert_eq!(seen.get(false, 3, TABLE, n, c.stamp(TABLE, LEN)), None);
     }
 
+    /// Turned off and on again while the title runs (`LEONIDA_AB`): each turn starts another epoch, and a table
+    /// hashed before it is hashed again after it, even at the same version.
+    #[test]
+    fn a_turn_of_the_switch_hashes_every_table_again() {
+        use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+        let (last, epoch) = (AtomicU8::new(2), AtomicU64::new(0));
+        super::turned(&last, &epoch, true);
+        let on_first = epoch.load(Relaxed);
+        let mut seen = LastSeen::default();
+        seen.put_in(on_first, false, 1, TABLE, 16, 7, 0x55);
+        super::turned(&last, &epoch, true);
+        assert_eq!(epoch.load(Relaxed), on_first, "no turn, same epoch");
+        assert_eq!(seen.get_in(epoch.load(Relaxed), false, 1, TABLE, 16, 7), Some(0x55));
+        // Off: another epoch (and off, `State::tables` asks nothing of the cache).
+        super::turned(&last, &epoch, false);
+        assert_ne!(epoch.load(Relaxed), on_first);
+        // On again: the table of before is not reused.
+        super::turned(&last, &epoch, true);
+        let on_again = epoch.load(Relaxed);
+        assert_eq!(on_again, on_first + 2);
+        assert_eq!(seen.get_in(on_again, false, 1, TABLE, 16, 7), None);
+        seen.put_in(on_again, false, 1, TABLE, 16, 7, 0x66);
+        assert_eq!(seen.get_in(on_again, false, 1, TABLE, 16, 7), Some(0x66));
+    }
+
+    /// A stale table found by the check stops all judging: every table is hashed from then on.
+    #[test]
+    fn a_stale_table_stops_judging() {
+        use std::sync::atomic::Ordering::Relaxed;
+        super::checked(true);
+        // (The flag is the module's own; with the lever off in the tests, nothing else depends on it.)
+        super::checked(false);
+        assert!(super::STALE_SEEN.load(Relaxed));
+        assert!(super::stopped());
+        assert_eq!(super::version(TABLE, LEN), None);
+    }
+
     /// The lever off (the tests' environment): nothing is judged, and the counters are not fed by the hooks.
     #[test]
     fn off_judges_nothing() {
         assert!(!super::on());
+        assert!(!super::wanted());
         assert!(!super::check());
         let before = crate::tablewrites::stamp(TABLE, LEN);
         crate::tablewrites::title_bytes(TABLE, 32);
