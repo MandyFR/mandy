@@ -306,3 +306,53 @@ other way, from the title's creation and release paths in `resource` into the bl
 `object_released`, `object_mapped`/`unmapped`, `mips::{is_handle, object_asked, arena_texture, object_gone}`,
 `Backing::Handle`), which are the real integration. `writers` keeps only the call-chain helpers (its fault tables need
 `bufobj::seen` and the rings' watch: "no writers diagnostics" above).
+
+## Texture block, steps 1b and 2: the block's files in the build, not yet called (`leonida-gpu`)
+
+The thirteen files are in the build (`mips`, `texevents`, `cardmem`, `texheap`, `pieces`, `slotfree`, `shows`,
+`titleviews`, `formatviews`, `wcdemand` and, in diagnostics builds only, `texlevels`, `nullviews`, `writers`), and
+nothing calls them yet (step 3): the build with `LEONIDA_EVENT_MEMORY` unset behaves as before, and no fix of the
+VRAM line (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard, `LEONIDA_SCREEN_EARLY`,
+`LEONIDA_COPY_RANGE_SEARCH`, `LEONIDA_TEXTURE_BUDGET_MB`) is touched or turned off by anything here.
+
+Where the files differ from the model, because our runtime is shaped otherwise:
+
+- Names of the title's functions and of the other port are left out of every comment of the files: each is named
+  by its role ("the video decoder's frame write-back", "the mip loader's job entry").
+- `resource`: `Creation`, `creation`, `evented`, `addressed`, `shape`, `textures_at`, `AtAddress`, `object_at`,
+  `ObjectAt`, `placed_*`, `host_copy_made` (is our `made_copy`), `host_copy_stated`, `follow_locks`,
+  `lock_excluded`, `describe_at`, `host_copy_fed`. `Hosted` has two fields more, `evented` and `locked`.
+  **`creation` has no handle case yet** (`Backing::Handle` comes with the loader's front-end, step 3), and the table
+  `ADDRESSED` that `textures_at` and `object_at` read is not filled yet (`create_at_address` fills it in step 3), so
+  both answer "none" until then. `placed_host_texture` and `placed_host_desc` go through our `host_texture` and
+  `host_form`. Our host copy is moved by legacy states, not layouts, so the one log line that named "host layouts"
+  names the host copy's state.
+- `HostTexture`: `fed`/`feed` (the model's), `note_list_write`/`take_list_write` (diagnostics). The model's
+  `layouts` and `stated` are not ported (ours has no layout table).
+- `Shadow::of_pieces` is the model's `Shadow::pieces` (the name is taken by the compare's own method here), and
+  `Shadow` has the `pieces` flag only: the model's `owned`, `taken` and `fed` flags, and the branches that read
+  them in the compare, the landing and the copies' count, come with the pieces' integration (step 3).
+- `Host::{upload_buffer_in, read_back_buffer_in, uav_buffer_in}` take the model's `Pool` and drop it: our buffers
+  are those of `upload_buffer`, `read_back_buffer` and `uav_buffer` (no pool is counted apart, no piece of a heap of
+  ours, `crate::heaps`, serves them), and ours keep their signatures. The files call the `_in` names.
+- `Host::read_now` makes its own allocator and list (ours has no `own_pair`) and signals the host's one queue
+  (`card_sent` takes no queue here). `Host::format_casting` is the model's.
+- `host::read_title` is `read_into` (ours does not count the reads inside buffers the GPU owns).
+- `host::watch_shown` does nothing: ours has no private data on the host's objects (no `Gone`), so `shows` keeps
+  its record and never tells a destroyed object's end (diagnostics only).
+- `finals::Class` has the model's two values, but every final range of ours is a streamed chunk, so
+  `finals::in_class(Class::WcHeap, _)` is false. `regions::is_wc_heap` is the model's; `regions::base_of` is not
+  ported (nothing in the files asks it; ours keeps no table of reservations).
+- `titleviews` is the model's table of the title's views of its physical pages and stands beside our `inplace` (both
+  keep views; `title_memory_view` is still `inplace`'s). It is not fed yet: step 3 decides which of the two the
+  runtime tells with `LEONIDA_EVENT_MEMORY`, and does not touch `inplace` with it off. Its call into the write
+  watch is ours (`views_mapped(section, offset, len)`).
+- `descriptor::host::buffer_null` (the whys of a null buffer view) is the model's numbers, only read by
+  `nullviews`; `descriptor::waits`, `descriptor::{MAKINGS, COPY_AT_STATEMENT}` (diagnostics) are the model's;
+  `queue::presented` is no longer diagnostics-only.
+- The model's text for the texture detail's status line goes through our menu's table (English text as the key,
+  `leonida_menu::i18n::tr`), with the four translations of the model's catalog added to it.
+- The model's two calls from the block into the ray-tracing side (`window_opened`, `released`) are not in the files
+  (the copy left them out): nothing replaces them, ours has no `rt`.
+- Four lints of our configuration were met in the copied code and fixed as the lint asks (`contains_key` then
+  `insert`, a collapsible `if`, `is_multiple_of`, `sort_by_key`): same behaviour.

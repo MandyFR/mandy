@@ -15328,6 +15328,146 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// [`read_into`] with no count of reads inside buffers the GPU owns: for the one reader that is meant to read
+/// them, the upload of a taken buffer's bytes to its copy on the card (`crate::shadow`). Here nothing counts
+/// such reads, so it is [`read_into`].
+pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
+    read_into(src, dst)
+}
+
+/// The texture block's buffer factories (`crate::texevents`, `crate::pieces`), which name what the memory is for
+/// ([`crate::hostmem::Pool`]). Ours do not count a pool apart, so the pool is not used: the buffers are those of
+/// [`Host::upload_buffer`], [`Host::read_back_buffer`] and [`Host::uav_buffer`].
+impl Host {
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn upload_buffer_in(&self, _pool: crate::hostmem::Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer(size)
+    }
+
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn read_back_buffer_in(&self, _pool: crate::hostmem::Pool, size: u64) -> Option<ID3D12Resource> {
+        self.read_back_buffer(size)
+    }
+
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    pub(crate) fn uav_buffer_in(&self, _pool: crate::hostmem::Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer(size)
+    }
+
+    /// Whether the device casts a texture to formats outside its family (`D3D12_OPTIONS12.
+    /// RelaxedFormatCastingSupported`, what `crate::formatviews` needs); with the answer and whether the device
+    /// has that interface. Asked once.
+    pub(crate) fn format_casting(&self) -> (Option<&'static ID3D12Device10>, bool, bool) {
+        static CASTING: OnceLock<(Option<ID3D12Device10>, bool, bool)> = OnceLock::new();
+        let (device, relaxed, device10) = CASTING.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS12,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let relaxed = ok && options.RelaxedFormatCastingSupported.as_bool();
+            let device = self.device.cast::<ID3D12Device10>().ok();
+            let device10 = device.is_some();
+            (device.filter(|_| relaxed), relaxed, device10)
+        });
+        (device.as_ref(), *relaxed, *device10)
+    }
+
+    /// Copies subresources `parts` of `texture` (a resting texture, in a state a copy reads) into a read-back
+    /// buffer of `total` bytes by a list of the layer's own on the host queue, waits for it on this thread (one
+    /// such read at a time), and returns the buffer's bytes. The layer's fences and submission numbers are not
+    /// touched. For `crate::mips::level_image`.
+    pub(crate) fn read_now(
+        &self,
+        texture: &ID3D12Resource,
+        parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+        total: u64,
+    ) -> Option<Vec<u8>> {
+        struct Own {
+            list: Prelude,
+            fence: ID3D12Fence,
+            event: HANDLE,
+            sent: u64,
+        }
+        // SAFETY: D3D12 objects and an event handle, used under the lock.
+        unsafe impl Send for Own {}
+        static OWN: Mutex<Option<Own>> = Mutex::new(None);
+        let _zone = leonida_tracy::zone!("mips: a level read back");
+        let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+        if own.is_none() {
+            // SAFETY: plain object creation.
+            *own = unsafe {
+                let allocator: ID3D12CommandAllocator =
+                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+                list.Close().ok()?;
+                let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                let event = CreateEventW(None, false, false, None).ok()?;
+                Some(Own { list: (allocator, list), fence, event, sent: 0 })
+            };
+        }
+        let o = own.as_mut()?;
+        let buffer = self.read_back_buffer_in(crate::hostmem::Pool::ReadBack, total)?;
+        o.sent += 1;
+        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
+        // SAFETY: the list's last run was waited for under this lock; a live texture and buffer, footprints
+        // inside the buffer, subresources of the texture; the fence and the event are ours.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                for (sub, footprint) in parts {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&buffer),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+                list.Close()?;
+                self.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                self.queue.Signal(fence, sent)?;
+                self.card_sent();
+                fence.SetEventOnCompletion(sent, event)?;
+                WaitForSingleObject(event, INFINITE);
+                Ok(())
+            })()
+        };
+        if let Err(e) = ran {
+            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+            return None;
+        }
+        let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE { Begin: 0, End: total as usize };
+        let written = D3D12_RANGE::default();
+        // SAFETY: a read-back buffer of `total` bytes the card has written and finished with; mapped for
+        // reading, copied, unmapped with nothing written.
+        unsafe {
+            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
+            buffer.Unmap(0, Some(&raw const written));
+            Some(bytes)
+        }
+    }
+}
+
+/// Diagnostics (`crate::shows`): `object`, written into a descriptor for the first time, would tell that record
+/// its end. Ours has no private data on the host's objects (no `Gone`), so nothing is attached.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_shown(_object: &ID3D12Resource, _shape: String) {}
+
 /// The Lua mods' read of title memory (`leonida-lua`): false where a page of
 /// it is not readable, as [`read_into`].
 pub(crate) fn lua_read(address: usize, out: &mut [u8]) -> bool {

@@ -2120,6 +2120,19 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Diagnostics, since the start: what the title's statements made (`crate::texevents`): host copies made at a
+/// statement because slots waited for them are the fifth.
+#[cfg(feature = "diagnostics")]
+pub(crate) static MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "diagnostics")]
+pub(crate) const COPY_AT_STATEMENT: usize = 4;
+
+/// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
+#[cfg(windows)]
+pub(crate) fn waits(resource: usize) -> bool {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get(&resource).is_some_and(|slots| !slots.is_empty())
+}
+
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]

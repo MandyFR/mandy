@@ -98,6 +98,21 @@ pub(crate) struct ResourceDesc {
     flags: u32,
 }
 
+impl ResourceDesc {
+    /// Diagnostics: width, height, depth or slices, levels and format.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn brief(&self) -> (u64, u32, u32, u32, u32) {
+        (self.width, self.height, u32::from(self.depth_or_array_size), u32::from(self.mip_levels), self.format)
+    }
+
+    /// Diagnostics: [`ResourceDesc::brief`] of a description as words.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn brief_of(desc: &[u32; 14]) -> (u64, u32, u32, u32, u32) {
+        // SAFETY: 56 bytes in the description's layout.
+        unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() }.brief()
+    }
+}
+
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
@@ -1282,6 +1297,11 @@ pub(crate) struct HostTexture {
     /// Placed in a heap its members share (`crate::poolshare`): its first use of a submission is behind an
     /// aliasing barrier.
     pub(crate) shared: bool,
+    /// Its contents go up at the title's events (`crate::texevents`) from the moment it was fed.
+    fed: std::sync::atomic::AtomicBool,
+    /// Diagnostics: a list recorded it in a write state since the last ask ([`HostTexture::take_list_write`]).
+    #[cfg(feature = "diagnostics")]
+    list_wrote: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1346,6 +1366,13 @@ struct Hosted {
     /// [`base_level`] of the description for a first level of 1 to 16, once worked out
     /// ([`base_level_kept`], `LEONIDA_BASE_LEVEL_MEMO=1`); [`NOT_KEPT`] until then.
     base_levels: [std::sync::atomic::AtomicU8; 16],
+    /// Its contents come from the title's texture events (`crate::texevents`), set at the creation of a texture
+    /// object the title fills and for a texture [`texture_at`] makes for views placed at such an object's memory.
+    /// Only set with `LEONIDA_EVENT_MEMORY`.
+    evented: std::sync::atomic::AtomicBool,
+    /// The title wrote it by a lock although its contents are the host's: from that unlock on its lock writes
+    /// are its content events (`crate::texevents` `lock_written`).
+    locked: std::sync::atomic::AtomicBool,
 }
 
 /// A first level whose [`base_level`] [`Hosted::base_levels`] does not keep yet.
@@ -3445,6 +3472,29 @@ impl HostTexture {
         self.flags
     }
 
+    /// Whether its contents go up at the title's events ([`HostTexture::feed`]).
+    pub(crate) fn fed(&self) -> bool {
+        self.fed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Its contents go up at the title's events from now on; whether they did before.
+    pub(crate) fn feed(&self) -> bool {
+        self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Diagnostics: a list records it in a write state.
+    #[cfg(feature = "diagnostics")]
+    #[allow(dead_code)] // told by the lists' recording of a write state when the texture block is wired
+    pub(crate) fn note_list_write(&self) {
+        self.list_wrote.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Diagnostics: whether a list recorded it in a write state since the last ask.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn take_list_write(&self) -> bool {
+        self.list_wrote.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -3466,6 +3516,9 @@ impl HostTexture {
             flags,
             castable_r9g9b9e5: false,
             shared: false,
+            fed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -3493,6 +3546,9 @@ impl HostTexture {
             flags,
             castable_r9g9b9e5: false,
             shared: false,
+            fed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -3995,6 +4051,8 @@ fn hand_out_resource(
             made_base: std::sync::atomic::AtomicU32::new(NO_COPY),
             grown: std::sync::atomic::AtomicBool::new(false),
             base_levels: [const { std::sync::atomic::AtomicU8::new(NOT_KEPT) }; 16],
+            evented: std::sync::atomic::AtomicBool::new(false),
+            locked: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4818,6 +4876,322 @@ mod idle_rank_tests {
         assert!(idle_rank(moment(7, 750), 1) < idle_rank(moment(7, 1000), 0));
     }
 }
+
+// ---- The texture block's view of the resources (`LEONIDA_EVENT_MEMORY`, `crate::texevents`) ----
+
+/// How a title texture came to be, for the texture events' counts.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Creation {
+    /// The title's object at an address of its own: its initial data is tiled there before the call.
+    Address,
+    /// A committed resource: memory of ours, zeros until the title writes it through a map.
+    Committed,
+    /// Placed in a heap (memory of ours).
+    Heap,
+    /// Made by [`texture_at`] for views placed at an object's memory.
+    PlacedView,
+}
+
+#[cfg(windows)]
+impl Creation {
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Creation::Address => "the title's object at an address",
+            Creation::Committed => "committed",
+            Creation::Heap => "placed in a heap",
+            Creation::PlacedView => "made for placed views at an object's memory",
+        }
+    }
+}
+
+/// How `this` (a texture) came to be.
+#[cfg(windows)]
+pub(crate) fn creation(this: This) -> Creation {
+    let r = resource(this);
+    match r.backing {
+        Backing::Committed(_) => Creation::Committed,
+        Backing::Placed { .. } => Creation::Heap,
+        Backing::Address(_) if r.host.placed.load(std::sync::atomic::Ordering::Relaxed) => Creation::PlacedView,
+        Backing::Address(_) => Creation::Address,
+    }
+}
+
+/// Whether `this` takes its contents from the title's texture events.
+#[cfg(windows)]
+pub(crate) fn evented(this: This) -> bool {
+    !this.is_null() && resource(this).host.evented.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `this` is one of the title's own texture objects at an address ([`ADDRESSED`]): the textures
+/// [`textures_at`] its memory gives are those its events reach.
+#[cfg(windows)]
+pub(crate) fn addressed(this: This) -> bool {
+    !this.is_null() && matches!(resource(this).backing, Backing::Address(_)) && creation(this) == Creation::Address
+}
+
+/// The title wrote texture `this`, one the host writes or wrote, by a lock: its lock writes are its content
+/// events from now on. Whether this is the first.
+#[cfg(windows)]
+pub(crate) fn follow_locks(this: This) -> bool {
+    !this.is_null() && !resource(this).host.locked.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Why a lock's write of texture `this` cannot go into its host copy, if it cannot: a depth texture (the host
+/// copies whole subresources of depth only, and one shaders also write has a colour twin the copy would miss;
+/// the title locks none for writing) or one of several samples (no copy from a buffer reaches it).
+#[cfg(windows)]
+pub(crate) fn lock_excluded(this: This) -> Option<&'static str> {
+    const DEPTH: u32 = 0x2;
+    let d = &resource(this).desc;
+    if d.flags & DEPTH != 0 {
+        Some("depth")
+    } else if d.sample_count > 1 {
+        Some("multisampled")
+    } else {
+        None
+    }
+}
+
+/// Texture `this`'s description as a line names it: dimension, width x height x depth or layers, levels,
+/// format, flags, samples.
+#[cfg(windows)]
+pub(crate) fn shape(this: This) -> String {
+    let d = &resource(this).desc;
+    let dimension = match d.dimension {
+        2 => "1D",
+        3 => "2D",
+        TEXTURE_3D => "3D",
+        _ => "?",
+    };
+    format!(
+        "{dimension} {}x{}x{} levels {} format {} flags {:#x} samples {}",
+        d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.flags, d.sample_count
+    )
+}
+
+/// A title texture's host copy if it is made, without making it (the name the texture block uses; [`made_copy`]).
+#[cfg(windows)]
+pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    made_copy(this)
+}
+
+/// Whether the host copy of `this` is fed at the title's events, None if it has none made (looking is no use).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
+    if this.is_null() {
+        return None;
+    }
+    resource(this).host.made.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed())
+}
+
+/// A statement of the title's said the memory of texture `resource` written while it had no host copy
+/// (`crate::texevents` `feed`), or a slot made inside a submission's drain found it so (`crate::descriptor`
+/// `stated_late`): if slots wait for its copy, the copy is made now, and its making fills it from the
+/// statement. Whether it was. `resource` may be gone by now: it is looked up under the table's lock, which a
+/// texture leaves before it is freed.
+#[cfg(windows)]
+pub(crate) fn host_copy_stated(resource: This) -> bool {
+    let all = textures();
+    all.contains(&(resource as usize))
+        && crate::descriptor::waits(resource as usize)
+        && host_waits(resource)
+        && hosted(resource, true).is_some()
+}
+
+/// Texture objects the title created at an address of its own ([`create_at_address`]), by address while they
+/// live. A texture leaves the table before it is freed. Filled only with `LEONIDA_EVENT_MEMORY`.
+#[cfg(windows)]
+static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A title texture whose memory starts at an address ([`textures_at`]).
+#[cfg(windows)]
+pub(crate) struct AtAddress {
+    /// The resource (an object the title created there, or one [`texture_at`] made for placed views there); a
+    /// key only once the lock that found it is let go.
+    pub(crate) resource: This,
+    /// Made by [`texture_at`] for placed views (else the title's object).
+    pub(crate) placed: bool,
+    pub(crate) desc: ResourceDesc,
+    /// Its host copy if one is made (asking is not a use).
+    pub(crate) host: Option<std::sync::Arc<HostTexture>>,
+}
+
+/// The textures the title fills ([`fills`]) whose memory starts at `address`: those it created there itself and
+/// those placed views there are shown through ([`texture_at`], one per description).
+#[cfg(windows)]
+pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
+    let at = |this: This, placed: bool| {
+        let r = resource(this);
+        let host = r.host.made.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.clone());
+        AtAddress { resource: this, placed, desc: r.desc, host }
+    };
+    let placed: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, &r)| r)
+        .collect();
+    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
+    // Under the table's lock: a texture leaves it before it is freed.
+    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
+    drop(addressed);
+    found.retain(|t| fills(&t.desc));
+    found
+}
+
+/// What title texture object has its memory at `address`, if any: one the title created there
+/// ([`create_at_address`]), or one the host writes (target, depth, unordered access) wherever its memory is.
+#[cfg(windows)]
+pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
+    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+        return Some(ObjectAt::HostWritten);
+    }
+    ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address).then_some(ObjectAt::Created)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectAt {
+    /// One the host writes.
+    HostWritten,
+    /// One the title created at that address.
+    Created,
+}
+
+/// `desc` (resource description words, of a texture of `mips` levels) with its levels from `first` on as the
+/// whole texture: width and height halved `first` times (at least 1), `first` fewer levels.
+#[cfg(windows)]
+pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32; 14] {
+    // SAFETY: 56 bytes in the description's layout.
+    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    d.width = (d.width >> first.min(63)).max(1);
+    d.height = (d.height >> first.min(31)).max(1);
+    d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
+    let mut out = [0u32; 14];
+    // SAFETY: as above, into 56 bytes.
+    unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
+    out
+}
+
+/// The console layout of plane 0 of a texture with the resource description `desc` (words); `None` for a
+/// buffer or a description the layout library does not know.
+#[cfg(windows)]
+pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension == BUFFER {
+        return None;
+    }
+    let t = texture_layout(&d)?;
+    Some(t.planes.first()?.layout.clone())
+}
+
+/// The description [`placed_host_texture`] makes the host texture of `desc` (words) with; `None` for a buffer's.
+#[cfg(windows)]
+pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension == BUFFER {
+        return None;
+    }
+    Some(to_host_desc(&host_form(&d, false)))
+}
+
+/// A host texture for a texture the title placed in memory, with the resource description `desc` (words), made
+/// in the copy destination state.
+#[cfg(windows)]
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    const COPY_DEST: u32 = 0x400;
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    host_texture(&d, COPY_DEST, std::ptr::null(), None).ok().map(|(t, _, _)| t)
+}
+
+/// Diagnostics: what is known of the textures whose memory starts at `address` (and of `viewed`, the resource a
+/// slot's view names): the title's objects there, a texture the host writes there, the textures made for placed
+/// views there; each with its description, how it came to be, whether its contents come from the title's events
+/// and its host copy is fed, and whether the host wrote it.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
+    use std::fmt::Write;
+    let one = |this: This| {
+        let r = resource(this);
+        let d = &r.desc;
+        let host = match host_copy_fed(this) {
+            None => "none",
+            Some(true) => "fed",
+            Some(false) => "not fed",
+        };
+        format!(
+            "{this:?} {}x{}x{} format {} levels {} flags {:#x} ({}; {}), contents {}, host copy {host}, the host wrote \
+             it {}, {}",
+            d.width,
+            d.height,
+            d.depth_or_array_size,
+            d.format,
+            d.mip_levels,
+            d.flags,
+            creation(this).name(),
+            if fills(d) { "the title fills it" } else { "the host writes it" },
+            if evented(this) { "from the title's events" } else { "not from the title's events" },
+            crate::texture::host_wrote(this as usize),
+            crate::texevents::seen(this),
+        )
+    };
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "{}",
+        match object_at(address) {
+            Some(ObjectAt::Created) => "the title's object lies there",
+            Some(ObjectAt::HostWritten) => "a texture the host writes lies there",
+            None => "no texture object lies there",
+        }
+    );
+    // The viewed texture and the title's objects under their tables' locks (a texture leaves them before it
+    // is freed); the textures for placed views are kept for the run.
+    if let Some(v) = viewed {
+        let all = textures();
+        if all.contains(&(v as usize)) {
+            let _ = write!(out, "; the slot's view names {}", one(v));
+        }
+    }
+    {
+        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
+            let _ = write!(out, "; object {}", one(o as This));
+        }
+    }
+    let placed: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, &p)| p)
+        .collect();
+    for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
+        let _ = write!(out, "; for placed views {}", one(p as This));
+    }
+    out
+}
+
+/// Normalizes a placed resource description for keying: words 1 and 13 are struct padding where the title
+/// leaves uninitialized stack values, so two views of the same texture can differ only there.
+#[cfg(windows)]
+pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    key
+}
+
 
 #[cfg(test)]
 mod tests {

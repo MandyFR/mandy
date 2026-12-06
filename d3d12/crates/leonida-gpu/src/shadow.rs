@@ -408,6 +408,8 @@ pub(crate) struct Shadow {
     /// What the copy holds of the title's final ranges (`crate::finals`, `LEONIDA_STREAMED_FINALS`): the parts it
     /// took at their range's generation, which a refresh then passes over. Empty with the switch off.
     finals_held: crate::finals::Held,
+    /// A buffer of pieces (`crate::pieces`): memory the GPU owns, no page of it noted, not counted with the copies.
+    pieces: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -5532,7 +5534,28 @@ impl Shadow {
             mapped: false,
             place: None,
             finals_held: Default::default(),
+            pieces: false,
         }
+    }
+
+    /// The host copy object of a buffer of pieces (`crate::pieces`): `buffer` holds the pieces at addresses
+    /// `[start, start + len)` (`start` on 64 KiB), and the copy is memory the GPU owns, with no page of it noted
+    /// and not counted with the copies. (Named `of_pieces`: `pieces` is a method of the compare's here.)
+    pub(crate) fn of_pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        shadow.len = len;
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.pieces = true;
+        shadow
+    }
+
+    /// Whether this is a buffer of pieces (`crate::pieces`).
+    #[allow(dead_code)] // read by the compare and the landing when the pieces are made (`LEONIDA_EVENT_MEMORY`)
+    pub(crate) fn pieces_buffer(&self) -> bool {
+        self.pieces
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.

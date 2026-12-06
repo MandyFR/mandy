@@ -31,6 +31,11 @@ pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
     WC_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(base, n)| base <= at && end <= base + n)
 }
 
+/// Whether these arguments of `XMemVirtualAlloc` are the write-combined heap's ([`WC_HEAP`]).
+pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
+    (kind, flags, protect) == WC_HEAP
+}
+
 /// A reservation of `[base, base + len)` with these arguments: noted if it is the write-combined heap's.
 fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     if (kind, flags, protect) != WC_HEAP {

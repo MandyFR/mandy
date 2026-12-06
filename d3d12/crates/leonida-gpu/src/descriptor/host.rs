@@ -7499,6 +7499,25 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod listed_raw_tests;
 
+/// Why a buffer view the layer made reads nothing, from [`NO_COPY`] on (`crate::nullviews`, which counts them
+/// by the numbers here; the numbers below it are its own).
+#[allow(dead_code)] // read by `crate::nullviews` (diagnostics builds) and the view makers when they report
+pub(crate) mod buffer_null {
+    pub(crate) const NO_COPY: u8 = 10;
+    pub(crate) const OFF_ELEMENT: u8 = 11;
+    pub(crate) const OFF_ELEMENT_NO_ALIAS: u8 = 12;
+    pub(crate) const TYPELESS: u8 = 13;
+    pub(crate) const NO_ELEMENTS: u8 = 14;
+    pub(crate) const PAST_END: u8 = 15;
+    pub(crate) const RAW_REFUSED: u8 = 16;
+    pub(crate) const REFUSED: u8 = 17;
+    pub(crate) const NOT_WRITABLE: u8 = 18;
+    #[cfg(feature = "diagnostics")]
+    pub(crate) const STRUCTURED_OFF_16: u8 = 19;
+    #[cfg(feature = "diagnostics")]
+    pub(crate) const ROOT_OFF_16: u8 = 20;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

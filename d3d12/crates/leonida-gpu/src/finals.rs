@@ -143,6 +143,23 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
     v
 }
 
+/// The classes of final ranges. Here every final range is a streamed resource's physical chunk
+/// (`crate::streamed`): the write-combined heap's buffers are not final ranges ([`docs/event-memory-gaps.md`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Class {
+    /// A streamed resource's physical chunk.
+    Streamed = 0,
+    /// A buffer of the write-combined heap (none are kept here).
+    #[allow(dead_code)]
+    WcHeap = 1,
+}
+
+/// Whether the byte at `at` lies in a final range of `class`.
+pub(crate) fn in_class(class: Class, at: usize) -> bool {
+    class == Class::Streamed && touches(at, at + 1) && !overlapping(&finals(), at, at + 1).is_empty()
+}
+
 /// Why final ranges stopped being final.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
