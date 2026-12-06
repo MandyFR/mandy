@@ -27,28 +27,38 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
-/// Leonida: `LEONIDA_SERIES_S_OUTPUT=1440|2160` (`leonida_loader::series_s_output`): on the Series S profile with
-/// DLSS, the output the loader writes into the title; said either way, and refused without DLSS. After Darner
-/// (TrustNo1/Darner, GPL-3.0-or-later) commits f3080a5, d55c9fd, cb07682 by Jesper-Andersson.
+/// Leonida: `LEONIDA_RESOLUTION=<width>x<height>` (`leonida_loader::resolution`), the title's output size on either
+/// console and with any upscaler, `LEONIDA_SERIES_S_OUTPUT=1440|2160` its older alias; said either way. Unset, the
+/// console's own output, and `LEONIDA_SERIES_S_OUTPUT` alone is no longer read anywhere else.
 #[cfg(windows)]
-fn series_s_output(console: Console) {
-    use leonida_loader::series_s_output::{ENV, Plan, ask, plan};
+fn resolution(console: Console) {
+    use leonida_loader::resolution::{ENV, Plan, ask, plan};
     let var = |name: &str| std::env::var(name).ok();
     let dlss = cfg!(feature = "dlss") && var("LEONIDA_UPSCALE").as_deref() == Some("dlss");
     let own = var("LEONIDA_OWN_UPSCALER").is_some_and(|v| v != "0");
-    match plan(var(ENV).as_deref(), matches!(console, Console::SeriesS), dlss, own, var("LEONIDA_RENDER_SCALE").as_deref()) {
+    let alias = var(leonida_loader::series_s_output::ENV);
+    let series_s = matches!(console, Console::SeriesS);
+    match plan(var(ENV).as_deref(), alias.as_deref(), series_s, dlss, own, var("LEONIDA_RENDER_SCALE").as_deref()) {
         Plan::Off => {}
+        Plan::Native((w, h)) => println!("display        {ENV}: {w}x{h} is this console's own output; nothing changed"),
         Plan::Refused(why) => println!("display        {why}"),
         Plan::On(output) => {
-            let (w, h) = output.scene();
+            let scene = match output.scale {
+                Some(scale) => {
+                    let at = |v: u32| (v as f32 * scale).round() as u32;
+                    format!("a {}x{} scene through DLSS", at(output.width), at(output.height))
+                }
+                None => "the render scale asked for, or the game's own".to_owned(),
+            };
             println!(
-                "display        Series S output {}x{} from a {w}x{h} scene through DLSS ({ENV}, experimental)",
-                output.width, output.height
+                "display        output {}x{} on {} from {scene} ({ENV}, experimental)",
+                output.width,
+                output.height,
+                if series_s { "Series S" } else { "Series X" }
             );
-            if output.height > 1440 {
+            if output.larger_budgets {
                 println!(
-                    "display        3840x2160 on Series S: the title gets the Series X render-target pool and heap; one \
-                     run elsewhere peaked at 5.6 GB of video memory, so a card under 10 GB may run short"
+                    "display        Series S above its own scene: the title gets the Series X render-target pool and                      heap; 3840x2160 peaked at 5.6 GB of video memory in one run, so a card under 10 GB may run short"
                 );
             }
             ask(output);
@@ -161,7 +171,9 @@ pub fn run(
     leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Leonida: the Series S profile's output at 1440p or 4K (`LEONIDA_SERIES_S_OUTPUT`, after Darner), decided here
     // where the console and the DLSS build are known, before the loader patches the image. Refused without DLSS.
-    series_s_output(console);
+    // Leonida: the output size (`LEONIDA_RESOLUTION`, or the older `LEONIDA_SERIES_S_OUTPUT` as its alias): it wins
+    // over the older output switches in the loader.
+    resolution(console);
     // Leonida: the Series X output's shape (`LEONIDA_OUTPUT_ASPECT`, after Darner #143), decided the same way; the
     // display mode follows it once the loader has written it, and so does the interface's place in the picture.
     output_aspect(console);

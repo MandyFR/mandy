@@ -104,6 +104,8 @@ const CONSOLE: &str = "LEONIDA_MENU_CONSOLE";
 const FRAMEGEN: &str = "LEONIDA_MENU_FRAMEGEN";
 /// The Series X output's shape (`leonida_loader::output_aspect::ENV`): a Series X row, hidden on Series S.
 const OUTPUT_ASPECT: &str = "LEONIDA_OUTPUT_ASPECT";
+/// The title's output size (`leonida_loader::resolution::ENV`): `WIDTHxHEIGHT`, or unset for the console's own.
+const RESOLUTION: &str = "LEONIDA_RESOLUTION";
 
 const OFF_ON: &[(&str, &str)] = &[("0", "Off"), ("1", "On")];
 const UNSET_ON: &[(&str, &str)] = &[("", "Off"), ("1", "On")];
@@ -145,6 +147,10 @@ const ITEMS: &[Item] = &[
     // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
     Item { var: "LEONIDA_ASPECT", label: "Window shape", help: "Wider windows get bars or stretch, unless the game picture is wide.", values: &[("", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "Your screen's")], live: false, page: Page::Display, group: "Window" },
     Item { var: "LEONIDA_PRESENT_SCALE", label: "Fill the window", help: "How a 16:9 picture fills a wider window.", values: &[("", "Auto"), ("fit", "Black bars"), ("stretch", "Stretch to fill")], live: true, page: Page::Display, group: "Window" },
+    // The title's output size on either console (`leonida_loader::resolution`): unset, the console's own (Series S
+    // 1920x1080, Series X 3840x2160). Not greyed: the loader writes any of them. The detail panel names the screen's
+    // size and marks the choice that matches it (`screen_choice`).
+    Item { var: RESOLUTION, label: "Output resolution", help: "The size of the picture the game makes for the screen. Native: the console's own. The render resolution is a part of it.", values: &[("", "Native (default)"), ("3840x2160", "3840x2160"), ("3440x1440", "3440x1440"), ("2560x1440", "2560x1440"), ("1920x1080", "1920x1080"), ("1664x936", "1664x936"), ("1280x720", "1280x720")], live: false, page: Page::Display, group: "Window" },
     // Leonida: HDR10 output (`super::hdr`), only on a display Windows shows in HDR; else SDR as before.
     // Its help line says whether HDR is shown now, or why not (`hdr_help`).
     Item { var: "LEONIDA_HDR", label: "HDR10", help: "Needs Windows HDR on; applies at the next start", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
@@ -456,6 +462,90 @@ fn memory_advice(vram: Option<u64>) -> Vec<(String, Tone)> {
         .enumerate()
         .map(|(n, line)| if mine == Some(n) { (format!("\u{203a} {}", tr(line)), Tone::Ok) } else { (tr(line).to_owned(), Tone::Info) })
         .collect()
+}
+
+/// Leonida: the choice of the Output resolution row ([`RESOLUTION`]) that is the screen's own size `screen` (none:
+/// not read, or a size the row does not offer, such as 5120x1440). 1920x1080 is that size, not Native, which is the
+/// console's own output.
+fn screen_choice(screen: Option<(u32, u32)>) -> Option<&'static str> {
+    let (w, h) = screen?;
+    let row = ITEMS.iter().find(|i| i.var == RESOLUTION)?;
+    row.values.iter().map(|(v, _)| *v).find(|v| *v == format!("{w}x{h}"))
+}
+
+/// The Output resolution row's lines on the screen: its size (Info), then the choice that is that size, marked and in
+/// the Ok tone; a line saying it was not read when it was not.
+fn screen_lines(screen: Option<(u32, u32)>) -> Vec<(String, Tone)> {
+    let Some((w, h)) = screen else {
+        return vec![(tr("Your screen's size was not read").to_owned(), Tone::Info)];
+    };
+    let size = format!("{w}x{h}");
+    let mut lines = vec![(trf("Your screen: {size}", &[("size", &size)]), Tone::Info)];
+    if let Some(choice) = screen_choice(screen) {
+        lines.push((format!("\u{203a} {}", trf("{size}: your screen's size", &[("size", choice)])), Tone::Ok));
+    }
+    lines
+}
+
+/// Leonida: the output size the Auto action picks ([`RESOLUTION`]'s value; `""`: the console's own).
+/// - Series X: the console's own (the usual advice there: keep the output, lower the render scale instead).
+/// - Series S without DLSS: its own 1920x1080 (without DLSS the scene is 2/3 of the output, above what Series S holds).
+/// - Series S with DLSS, the screen's own size when it is 2560x1440 or 3840x2160 and the card has room for it:
+///   3840x2160 only at the top Series S tier of the launcher's rule (tier 2, 9 to 14 GB, not capped lower by the RAM
+///   or a laptop: never on 6 to 8 GB cards, and one run of it peaked at 5.6 GB), 2560x1440 from 8 GB (whole GB, as
+///   [`memory_advice_line`] rounds). Any other screen (3440x1440 among them, not run on Series S here): its own.
+fn auto_output(pick: &AutoPick, dlss: bool, vram: u64, screen: Option<(u32, u32)>) -> &'static str {
+    if !pick.series_s || !dlss {
+        return "";
+    }
+    let gb = (vram + GIB / 2) / GIB;
+    match screen_choice(screen) {
+        Some("3840x2160") if pick.tier == 2 => "3840x2160",
+        Some("2560x1440") if gb >= 8 => "2560x1440",
+        _ => "",
+    }
+}
+
+/// Leonida: the size in pixels of the screen the game's window is on (its monitor's display mode, which DPI scaling
+/// does not change), else of the primary screen; none when neither is read. Read at most every two seconds: the
+/// detail panel asks at every paint.
+fn screen_size() -> Option<(u32, u32)> {
+    static LAST: Mutex<Option<(Instant, Option<(u32, u32)>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, size)) = *last
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return size;
+    }
+    let size = read_screen_size();
+    *last = Some((Instant::now(), size));
+    size
+}
+
+fn read_screen_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MONITORINFOEXW, MonitorFromWindow,
+    };
+    // The display mode of a device (none: the primary one): physical pixels whatever the process' DPI awareness, where
+    // the monitor's rectangle and `GetSystemMetrics` are scaled for a process that is not DPI aware.
+    let mode = |device: *const u16| {
+        let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        // SAFETY: `dm` is ours with its size set; `device` is null or a NUL-terminated name.
+        let ok = unsafe { EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut dm) } != 0;
+        (ok && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0).then_some((dm.dmPelsWidth, dm.dmPelsHeight))
+    };
+    let on_window = super::title_window().and_then(|window| {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: plain queries on our own window; `info` is ours with its size set.
+        let ok = unsafe {
+            let monitor = MonitorFromWindow(window.0, MONITOR_DEFAULTTONEAREST);
+            !monitor.is_null() && GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) != 0
+        };
+        if ok { mode(info.szDevice.as_ptr()) } else { None }
+    });
+    on_window.or_else(|| mode(std::ptr::null()))
 }
 
 /// The items of page `page`, as indices into [`ITEMS`].
@@ -1016,6 +1106,8 @@ pub(super) struct Menu {
     backdrop: super::menu_blur::Backdrop,
     /// The card's name and the play script's arguments as the tests give them (none: this run's, [`Menu::card`]).
     card: Option<(Option<String>, String)>,
+    /// The screen's size as the tests give it (none: this run's, [`screen_size`]).
+    screen: Option<Option<(u32, u32)>>,
     /// Leonida: the note in [`Menu::note`] that is good news though it says neither "Saved" nor "Reset" (the page
     /// actions' notes, already in this run's language).
     good_note: Option<String>,
@@ -1054,6 +1146,7 @@ impl Menu {
             origin: (0, 0),
             backdrop: super::menu_blur::Backdrop::default(),
             card: None,
+            screen: None,
             good_note: None,
         }
     }
@@ -1259,6 +1352,9 @@ impl Menu {
             let scale = ITEMS.iter().position(|it| it.var == "LEONIDA_RENDER_SCALE").map(|k| self.values[k].clone()).unwrap_or_default();
             lines.extend(dlss_advice(&name, &scale));
         }
+        if item.var == RESOLUTION {
+            lines.extend(screen_lines(self.screen.unwrap_or_else(screen_size)));
+        }
         if item.var == "LEONIDA_CARD_BUFFERS_MB" {
             lines.extend(memory_advice(crate::host::host().and_then(|h| h.adapter_name()).map(|(_, memory)| memory)));
         }
@@ -1383,7 +1479,7 @@ impl Menu {
                 let card = crate::host::host().and_then(|h| h.adapter_name());
                 let ram = super::facts::memory().map(|[total, ..]| total);
                 let (name, vram) = card.unwrap_or_default();
-                self.auto(&name, vram, ram);
+                self.auto(&name, vram, ram, screen_size());
             }
             Action::Close => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
         }
@@ -1657,9 +1753,9 @@ impl Menu {
 
     /// Leonida: the launcher's Auto preset ([`auto_pick`]) for the card `name` with `vram` bytes of its own memory
     /// (`""`, 0: not read) on a PC with `ram` bytes of RAM: the console, the upscale, the render resolution and frame
-    /// generation set as the launcher's switches make them in play-nvidia.ps1 (never a choice this card cannot run),
-    /// waiting for a save, and a note saying what was chosen.
-    fn auto(&mut self, name: &str, vram: u64, ram: Option<u64>) {
+    /// generation set as the launcher's switches make them in play-nvidia.ps1 (never a choice this card cannot run), the
+    /// output size by the screen `screen` ([`auto_output`]), waiting for a save, and a note saying what was chosen.
+    fn auto(&mut self, name: &str, vram: u64, ram: Option<u64>, screen: Option<(u32, u32)>) {
         let pick = auto_pick(vram, ram, name);
         let series_s = pick.series_s;
         self.set_if_runs(CONSOLE, if series_s { "series-s" } else { "series-x" });
@@ -1685,6 +1781,9 @@ impl Menu {
         if !(pick.frame_gen && dlss && self.set_if_runs(FRAMEGEN, "dlss2")) {
             self.set_if_runs(FRAMEGEN, "");
         }
+        // The output size by the screen ([`auto_output`]).
+        let output = auto_output(&pick, dlss, vram, screen);
+        self.set_if_runs(RESOLUTION, output);
         let shown = |var: &str| {
             let i = ITEMS.iter().position(|it| it.var == var).expect("a row of the menu");
             index_of(&ITEMS[i], &self.values[i]).map_or("", |k| ITEMS[i].values[k].1)
@@ -1692,6 +1791,9 @@ impl Menu {
         let mut what = vec![tr(shown(CONSOLE)).to_owned(), tr(shown("LEONIDA_UPSCALE")).to_owned()];
         if !scale.is_empty() {
             what.push(tr(shown("LEONIDA_RENDER_SCALE")).to_owned());
+        }
+        if !output.is_empty() {
+            what.push(output.to_owned());
         }
         what.push(trf("frame generation: {choice}", &[("choice", tr(shown(FRAMEGEN)))]));
         let mut card = if vram > 0 { trf("{gb} GB card", &[("gb", &whole_gb(vram))]) } else { tr("card memory not read").to_owned() };
@@ -2198,6 +2300,10 @@ mod tests {
             "{gb} GB card",
             "card memory not read",
             "{gb} GB of RAM",
+            // The Output resolution row's screen lines (`screen_lines`).
+            "Your screen's size was not read",
+            "Your screen: {size}",
+            "{size}: your screen's size",
         ]);
         for page in [Page::Picture, Page::Advanced] {
             let (_, label, help, shown) = page_action(page).unwrap();
@@ -2833,7 +2939,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         ];
         for (name, vram, args) in cards {
             let mut menu = menu_on((!name.is_empty()).then_some(name), args);
-            menu.auto(name, vram * GIB, Some(32 * GIB));
+            menu.auto(name, vram * GIB, Some(32 * GIB), None);
             // The rows it sets (the DLSS version row, greyed whole without the DLSS upscale, keeps its value).
             for (i, item) in ITEMS.iter().enumerate().filter(|(_, it)| [CONSOLE, "LEONIDA_UPSCALE", "LEONIDA_RENDER_SCALE", FRAMEGEN].contains(&it.var)) {
                 if let Some(k) = index_of(item, &menu.values[i]) {
@@ -2847,29 +2953,108 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070"), "");
         menu.values[ITEMS.iter().position(|i| i.var == CONSOLE).unwrap()] = "series-x".into();
         menu.started = menu.values.clone();
-        menu.auto("NVIDIA GeForce RTX 4070", 12 * GIB, Some(32 * GIB));
+        menu.auto("NVIDIA GeForce RTX 4070", 12 * GIB, Some(32 * GIB), None);
         assert_eq!((value(&menu, CONSOLE), value(&menu, "LEONIDA_UPSCALE"), value(&menu, "LEONIDA_RENDER_SCALE"), value(&menu, FRAMEGEN)), ("series-s".into(), "dlss".into(), "".into(), "dlss2".into()));
         assert!(menu.waiting() >= 1);
         assert_eq!(menu.note, trf("Auto: {what} ({card}). Save to keep it", &[("what", &format!("Series S, DLSS, {}", trf("frame generation: {choice}", &[("choice", tr("NVIDIA \u{b7} DLSS 2x"))]))), ("card", &format!("{}, {}", trf("{gb} GB card", &[("gb", "12")]), trf("{gb} GB of RAM", &[("gb", "32")])))]));
         // 8 GB: DLSS Performance; the launcher's NoFrameGen mask: frame generation off.
         let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070 Laptop GPU"), "-CardMask 'NoFrameGen'");
-        menu.auto("NVIDIA GeForce RTX 4070 Laptop GPU", 8 * GIB, Some(32 * GIB));
+        menu.auto("NVIDIA GeForce RTX 4070 Laptop GPU", 8 * GIB, Some(32 * GIB), None);
         assert_eq!((value(&menu, "LEONIDA_RENDER_SCALE"), value(&menu, FRAMEGEN)), ("0.5".into(), "".into()));
         // 24 GB RTX 4090: Series X, DLSS Quality, 2x; an RTX 3090: no frame generation.
         let mut menu = menu_on(Some("NVIDIA GeForce RTX 4090"), "");
-        menu.auto("NVIDIA GeForce RTX 4090", 24 * GIB, Some(64 * GIB));
+        menu.auto("NVIDIA GeForce RTX 4090", 24 * GIB, Some(64 * GIB), None);
         assert_eq!((value(&menu, CONSOLE), value(&menu, "LEONIDA_UPSCALE"), value(&menu, "LEONIDA_RENDER_SCALE"), value(&menu, FRAMEGEN)), ("series-x".into(), "dlss".into(), "0.6667".into(), "dlss2".into()));
         // AMD RX 6750 XT: FSR 4, no frame generation; an RX 5700 XT 4 GB: the simple resize at 540 lines.
         let mut menu = menu_on(Some("AMD Radeon RX 6750 XT"), "");
-        menu.auto("AMD Radeon RX 6750 XT", 12 * GIB, Some(32 * GIB));
+        menu.auto("AMD Radeon RX 6750 XT", 12 * GIB, Some(32 * GIB), None);
         assert_eq!((value(&menu, CONSOLE), value(&menu, "LEONIDA_UPSCALE"), value(&menu, FRAMEGEN)), ("series-s".into(), "fsr4".into(), "".into()));
         let mut menu = menu_on(Some("AMD Radeon RX 5700 XT"), "");
-        menu.auto("AMD Radeon RX 5700 XT", 4 * GIB, Some(32 * GIB));
+        menu.auto("AMD Radeon RX 5700 XT", 4 * GIB, Some(32 * GIB), None);
         assert_eq!((value(&menu, "LEONIDA_UPSCALE"), value(&menu, "LEONIDA_RENDER_SCALE")), ("stretch".into(), "0.5".into()));
         // Nothing read, DLSS masked by the launcher: never the greyed DLSS.
         let mut menu = menu_on(None, "-CardMask 'NoDlss'");
-        menu.auto("", 0, None);
+        menu.auto("", 0, None, None);
         assert_eq!(value(&menu, "LEONIDA_UPSCALE"), "stretch");
         assert!(menu.note.contains(tr("card memory not read")));
+    }
+
+    fn resolution_row() -> usize {
+        ITEMS.iter().position(|i| i.var == RESOLUTION).unwrap()
+    }
+
+    #[test]
+    fn the_output_resolution_row_offers_every_size_greys_none_and_names_the_screen() {
+        let row = resolution_row();
+        let item = &ITEMS[row];
+        assert_eq!((item.label, item.page, item.group, item.live), ("Output resolution", Page::Display, "Window", false));
+        let values: Vec<&str> = item.values.iter().map(|(v, _)| *v).collect();
+        // Native, then the loader's sizes (`leonida_loader::resolution::SIZES`; leonida-gpu does not depend on it).
+        assert_eq!(values, ["", "3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"]);
+        // Right after Fill the window.
+        assert_eq!(ITEMS[row - 1].var, "LEONIDA_PRESENT_SCALE");
+        // Never greyed, on either console and whatever the upscaler or the card.
+        for (console, upscale, card) in [
+            ("series-s", "stretch", Some("AMD Radeon RX 5700 XT")),
+            ("series-x", "", None),
+            ("series-s", "dlss", Some("NVIDIA GeForce RTX 4070")),
+        ] {
+            let mut menu = menu_on(card, "-CardMask 'NoDlss'");
+            menu.values[ITEMS.iter().position(|i| i.var == CONSOLE).unwrap()] = console.into();
+            menu.values[upscale_row()] = upscale.into();
+            assert!(menu.disabled(row).iter().all(|d| !d), "{console} {upscale}");
+        }
+        // The screen's size and the choice that is it.
+        assert_eq!(screen_choice(Some((1920, 1080))), Some("1920x1080"));
+        assert_eq!(screen_choice(Some((2560, 1440))), Some("2560x1440"));
+        assert_eq!(screen_choice(Some((3840, 2160))), Some("3840x2160"));
+        assert_eq!(screen_choice(Some((3440, 1440))), Some("3440x1440"));
+        assert_eq!(screen_choice(Some((5120, 1440))), None);
+        assert_eq!(screen_choice(Some((2560, 1600))), None);
+        assert_eq!(screen_choice(None), None);
+        let mark = |size: &str| (format!("\u{203a} {}", trf("{size}: your screen's size", &[("size", size)])), Tone::Ok);
+        let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070"), "");
+        menu.screen = Some(Some((3840, 2160)));
+        let status = menu.detail(row).status;
+        assert!(status.contains(&(trf("Your screen: {size}", &[("size", "3840x2160")]), Tone::Info)), "{status:?}");
+        assert!(status.contains(&mark("3840x2160")), "{status:?}");
+        menu.screen = Some(Some((5120, 1440)));
+        let status = menu.detail(row).status;
+        assert!(status.contains(&(trf("Your screen: {size}", &[("size", "5120x1440")]), Tone::Info)), "{status:?}");
+        assert!(!status.iter().any(|(t, _)| t.starts_with('\u{203a}')), "{status:?}");
+        menu.screen = Some(None);
+        assert!(menu.detail(row).status.contains(&(tr("Your screen's size was not read").to_owned(), Tone::Info)));
+    }
+
+    #[test]
+    fn auto_picks_the_screens_size_on_series_s_with_dlss_from_the_right_memory() {
+        let (s4k, s1440) = (Some((3840, 2160)), Some((2560, 1440)));
+        let rtx = |name: &str, gb: u64, screen| auto_output(&auto_pick(gb * GIB, Some(32 * GIB), name), true, gb * GIB, screen);
+        // 10 and 12 GB: the top Series S tier, 3840x2160 and 2560x1440 both.
+        assert_eq!(rtx("NVIDIA GeForce RTX 3080", 10, s4k), "3840x2160");
+        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, s1440), "2560x1440");
+        // 8 GB: 2560x1440 yes, 3840x2160 never; 6 GB: neither.
+        assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s1440), "2560x1440");
+        assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s4k), "");
+        assert_eq!(rtx("NVIDIA GeForce RTX 3060 Laptop GPU", 6, s1440), "");
+        // A 12 GB card on a 16 GB PC: the launcher caps it at tier 1, so no 3840x2160.
+        let pick = auto_pick(12 * GIB, Some(16 * GIB), "NVIDIA GeForce RTX 4070");
+        assert_eq!((auto_output(&pick, true, 12 * GIB, s4k), auto_output(&pick, true, 12 * GIB, s1440)), ("", "2560x1440"));
+        // Other screens, no screen read, no DLSS, Series X: the console's own.
+        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, Some((3440, 1440))), "");
+        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, Some((1920, 1080))), "");
+        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, None), "");
+        let pick = auto_pick(12 * GIB, Some(32 * GIB), "NVIDIA GeForce RTX 4070");
+        assert_eq!(auto_output(&pick, false, 12 * GIB, s1440), "");
+        let pick = auto_pick(24 * GIB, Some(64 * GIB), "NVIDIA GeForce RTX 4090");
+        assert_eq!(auto_output(&pick, true, 24 * GIB, s4k), "");
+        // Through the action: the row set and named in the note; the console's own elsewhere.
+        let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070"), "");
+        menu.auto("NVIDIA GeForce RTX 4070", 12 * GIB, Some(32 * GIB), s1440);
+        assert_eq!(menu.values[resolution_row()], "2560x1440");
+        assert!(menu.note.contains("2560x1440"), "{}", menu.note);
+        menu.values[resolution_row()] = "1280x720".into();
+        menu.auto("NVIDIA GeForce RTX 4090", 24 * GIB, Some(64 * GIB), s4k);
+        assert_eq!(menu.values[resolution_row()], "");
     }
 }
