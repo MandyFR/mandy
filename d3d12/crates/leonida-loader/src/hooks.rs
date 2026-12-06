@@ -1036,24 +1036,30 @@ pub(crate) unsafe fn game_patches(base: usize, info: &leonida_pe::ImageInfo) -> 
             .collect();
         for patch in vipatch::PATCHES.iter().filter(|p| p.wanted()) {
             match vipatch::plan(patch, &code) {
-                Ok(places) => writes.extend(places),
+                Ok(places) => writes.push(places),
                 Err(miss) => tracing::warn!(patch = patch.name, "game patch not applied: {miss}"),
             }
         }
     }
     writes
         .iter()
-        .filter(|w| {
-            let p = Patch {
-                what: w.what,
-                rva: w.rva,
-                expect: &w.expect,
-                new: w.new,
-            };
-            // SAFETY: forwarded from this function's contract; the place is in the image's code.
-            unsafe { apply(base, &p) }
-        })
-        .count()
+        // SAFETY: forwarded from this function's contract; the places are in the image's code.
+        .map(|places| unsafe { apply_places(base, places) })
+        .sum()
+}
+
+/// Writes all the places of one game patch or none of them (`apply_all`): a place whose bytes an earlier patch
+/// changed, or that cannot be made writable, leaves the whole patch out rather than half of it written.
+///
+/// # Safety
+/// See `disarm_watchdog`.
+unsafe fn apply_places(base: usize, places: &[crate::vipatch::Write]) -> usize {
+    let owned: Vec<OwnedPatch> = places
+        .iter()
+        .map(|w| OwnedPatch { what: w.what, rva: w.rva, expect: w.expect.clone(), new: w.new.to_vec() })
+        .collect();
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &owned) }
 }
 
 /// # Safety
@@ -1084,6 +1090,23 @@ pub(crate) unsafe fn apply(base: usize, p: &Patch<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_game_patch_is_written_whole_or_not_at_all() {
+        use crate::vipatch::Write;
+        let mut code = vec![0x90u8; 64];
+        let base = code.as_mut_ptr() as usize;
+        let place = |rva: usize, expect: &[u8], new: &'static [u8]| Write { what: "test", rva, expect: expect.to_vec(), new };
+        // The second place's bytes are not the ones planned (an earlier patch wrote them): nothing is written.
+        let places = [place(0, &[0x90, 0x90], &[0xCC, 0xCC]), place(8, &[0x11], &[0xCC])];
+        // SAFETY: both places are inside `code`, which is ours.
+        assert_eq!(unsafe { apply_places(base, &places) }, 0);
+        assert!(code.iter().all(|&b| b == 0x90));
+        let places = [place(0, &[0x90, 0x90], &[0xCC, 0xCC]), place(8, &[0x90], &[0xCC])];
+        // SAFETY: as above.
+        assert_eq!(unsafe { apply_places(base, &places) }, 2);
+        assert_eq!((code[0], code[1], code[2], code[8]), (0xCC, 0xCC, 0x90, 0xCC));
+    }
 
     #[test]
     fn the_watchdog_is_quieted_unless_told_not_to() {

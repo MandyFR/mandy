@@ -194,8 +194,8 @@ fn end_other_threads(keep: &[u32]) {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_SYNCHRONIZE, THREAD_TERMINATE, TerminateThread,
+        THREAD_QUERY_INFORMATION, WaitForSingleObject,
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
@@ -232,10 +232,12 @@ fn end_other_threads(keep: &[u32]) {
         for id in new {
             // SAFETY: a thread of this process, which is exiting.
             unsafe {
-                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
+                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION | THREAD_SYNCHRONIZE, 0, id);
                 if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
-                        TerminateThread(thread, 0);
+                    // `TerminateThread` only starts the end: waited for (bounded; the watchdog covers a thread
+                    // that never ends), so no title thread still runs while the images detach below.
+                    if !starts_in(thread, c"ntdll.dll") && TerminateThread(thread, 0) != 0 {
+                        WaitForSingleObject(thread, 500);
                     }
                     CloseHandle(thread);
                 }

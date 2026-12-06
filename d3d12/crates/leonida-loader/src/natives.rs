@@ -53,7 +53,7 @@ fn error_hash(block: &[u8]) -> Option<u64> {
     let b = block.get(..16)?;
     let load = b[..2] == [0x48, 0x8B] && b[2] & 0xF8 == 0 && !matches!(b[2], 4 | 5);
     let movabs = b[3] == 0x48 && (0xB8..=0xBF).contains(&b[4]);
-    let store = b[13..15] == [0x48, 0x89] && b[15] & 0xC7 == 0 && b[15] >> 3 == b[4] - 0xB8;
+    let store = b[13..15] == [0x48, 0x89] && b[15] & 0xC7 == 0 && b[15] >> 3 == b[4].wrapping_sub(0xB8);
     (load && movabs && store).then(|| u64::from_le_bytes(b[5..13].try_into().unwrap()))
 }
 
@@ -149,6 +149,18 @@ pub unsafe fn find(base: usize, info: &leonida_pe::ImageInfo) -> Natives {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block whose store matches but whose fifth byte is below `0xB8` (no `movabs`): not an error block, and
+    /// no overflow on the way (a debug build panicked on `b[4] - 0xB8`).
+    #[test]
+    fn a_store_without_its_movabs_is_no_error_block() {
+        let mut b = [0u8; 16];
+        b[..3].copy_from_slice(&[0x48, 0x8B, 0x01]);
+        b[3] = 0x48;
+        b[4] = 0x10;
+        b[13..16].copy_from_slice(&[0x48, 0x89, 0x08]);
+        assert_eq!(error_hash(&b), None);
+    }
 
     /// A handler as the title's are: a prologue, the count check, `mov rsi, rcx`, the `js` (near or far) to its
     /// error block right after a `ret`, which stores `hash`.
