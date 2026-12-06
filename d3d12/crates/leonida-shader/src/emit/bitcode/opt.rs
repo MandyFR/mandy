@@ -105,7 +105,10 @@ pub(crate) struct Usage {
     pub raytracing_tier_1_1: bool,
 }
 
-/// What makes two instructions without an effect the same value.
+/// What makes two instructions without an effect the same value. The
+/// argument lists are shared: a walk keeps every key twice (in its table
+/// and in the list of what a block added), and cloning a key is then a
+/// refcount bump instead of a copy of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Bin(u8, V, V),
@@ -113,9 +116,32 @@ enum Key {
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
-    Call(u32, Vec<V>),
-    Gep(Ty, V, Vec<V>),
+    Call(u32, std::rc::Rc<[V]>),
+    Gep(Ty, V, std::rc::Rc<[V]>),
     Load(V),
+}
+
+/// What one [`Module::merge`] walk holds. [`Module::optimise`] keeps one
+/// on each thread, between its rounds and between programs, cleared at
+/// the start of every round: the tables and buffers keep the room they
+/// grew to instead of growing again for every program. Nothing in it is
+/// read that the round did not put there itself.
+#[derive(Default)]
+struct MergeWalk {
+    /// The values every path to the block being walked has computed.
+    known: FxHashMap<Key, V>,
+    /// Dominating memory reads still valid (no `Effect::Writes` since).
+    dom_reads: FxHashMap<Key, V>,
+    /// Wave/quad operations of the current block.
+    lane_reads: FxHashMap<Key, V>,
+    /// What a replaced instruction gives instead, by instruction.
+    repl: Vec<Option<V>>,
+    /// The blocks `path_has_write` has visited, by visit stamp.
+    seen: Vec<u32>,
+    /// The last visit stamp `path_has_write` used.
+    stamp: u32,
+    /// `path_has_write`'s frontier.
+    stack: Vec<usize>,
 }
 
 /// The blocks reached from the entry, each after the blocks that dominate
@@ -250,12 +276,19 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             let mut need_merge = false;
+            // The walk's tables are kept on the thread between programs:
+            // they are cleared at the start of every round, and a thread
+            // translating thousands of programs grows them once.
+            thread_local! {
+                static WALK: std::cell::RefCell<MergeWalk> = std::cell::RefCell::new(MergeWalk::default());
+            }
             for _ in 0..4 {
                 let mut changed = false;
                 if passes & REUSE != 0 {
                     changed |= self.hoist_handles();
                 }
-                changed |= self.merge(passes);
+                // Borrow only around `merge` so the other passes cannot hit a re-entrant borrow.
+                changed |= WALK.with(|w| self.merge(passes, &mut w.borrow_mut()));
                 need_merge = false;
                 if passes & FOLD != 0 {
                     changed |= self.prune();
@@ -273,7 +306,7 @@ impl Module {
                 }
             }
             if need_merge && passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
-                self.merge(passes);
+                WALK.with(|w| self.merge(passes, &mut w.borrow_mut()));
             }
         }
         if passes & DEAD != 0 {
@@ -816,8 +849,8 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
+            Op::Call(f, args) => Key::Call(*f, args.as_slice().into()),
+            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.as_slice().into()),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
         })
@@ -940,13 +973,15 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, walk: &mut MergeWalk) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
-        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let repl = &mut walk.repl;
+        repl.clear();
+        repl.resize(self.insts.len(), None);
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -965,7 +1000,7 @@ impl Module {
                         let mut one = None;
                         let mut same = true;
                         for &(v, _) in incoming {
-                            let v = resolve(&repl, v);
+                            let v = resolve(repl, v);
                             if v == V::Inst(p) {
                                 continue;
                             }
@@ -1007,15 +1042,22 @@ impl Module {
         } else {
             (Vec::new(), Vec::new())
         };
-        let path_has_write = |b: usize, dom: usize| -> bool {
+        walk.seen.resize(self.blocks.len(), 0);
+        let (seen, stamp, stack) = (&mut walk.seen, &mut walk.stamp, &mut walk.stack);
+        let mut path_has_write = |b: usize, dom: usize| -> bool {
             if tree.preds[b].as_slice() == [dom] {
                 return false;
             }
-            let mut visited = vec![false; has_write.len()];
-            let mut stack = Vec::new();
+            *stamp = stamp.wrapping_add(1);
+            if *stamp == 0 {
+                seen.iter_mut().for_each(|s| *s = 0);
+                *stamp = 1;
+            }
+            let mark = *stamp;
+            stack.clear();
             for &p in &tree.preds[b] {
-                if p != dom && !visited[p] {
-                    visited[p] = true;
+                if p != dom && seen[p] != mark {
+                    seen[p] = mark;
                     stack.push(p);
                 }
             }
@@ -1024,8 +1066,8 @@ impl Module {
                     return true;
                 }
                 for &p in &tree.preds[u] {
-                    if p != dom && !visited[p] {
-                        visited[p] = true;
+                    if p != dom && seen[p] != mark {
+                        seen[p] = mark;
                         stack.push(p);
                     }
                 }
@@ -1034,11 +1076,11 @@ impl Module {
         };
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: FxHashMap<Key, V> = FxHashMap::default();
-        // Dominating memory reads still valid (no `Effect::Writes` since).
-        let mut dom_reads: FxHashMap<Key, V> = FxHashMap::default();
-        // Wave/quad operations in the current block (active lanes stay fixed within a block).
-        let mut lane_reads: FxHashMap<Key, V> = FxHashMap::default();
+        walk.known.clear();
+        walk.dom_reads.clear();
+        walk.lane_reads.clear();
+        let (known, dom_reads, lane_reads) =
+            (&mut walk.known, &mut walk.dom_reads, &mut walk.lane_reads);
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1060,7 +1102,7 @@ impl Module {
                         facts.compares.remove(&k);
                     }
                     if let Some(prev) = saved_reads {
-                        dom_reads = prev;
+                        *dom_reads = prev;
                     } else {
                         for k in added_reads {
                             dom_reads.remove(&k);
@@ -1080,7 +1122,7 @@ impl Module {
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
+                self.learn(resolve(repl, c), b == t, &mut facts, &mut learned, 8);
             }
             let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
                 Some(true) => yes,
@@ -1092,7 +1134,7 @@ impl Module {
                 && b != 0
                 && idom[b].is_none_or(|dom| path_has_write(b, dom))
             {
-                saved_reads = Some(std::mem::take(&mut dom_reads));
+                saved_reads = Some(std::mem::take(dom_reads));
             }
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
@@ -1107,7 +1149,7 @@ impl Module {
                     };
                     let mut key: Vec<(usize, V)> = incoming
                         .iter()
-                        .map(|&(v, from)| (from, resolve(&repl, v)))
+                        .map(|&(v, from)| (from, resolve(repl, v)))
                         .collect();
                     key.sort();
                     // The type too: an undefined value of one type is not
@@ -1124,11 +1166,14 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            // Compacted in place: `body[kept]` is the instruction being
+            // read or one already kept, never one still to read.
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = 0;
+            for r in 0..body.len() {
+                let i = body[r];
                 map_operands(&mut self.insts[i as usize].op, |v| {
-                    let v = resolve(&repl, v);
+                    let v = resolve(repl, v);
                     let bit = known_bit(&facts, v);
                     changed |= bit != v;
                     bit
@@ -1197,16 +1242,18 @@ impl Module {
                         for k in added_reads.drain(..) {
                             dom_reads.remove(&k);
                         }
-                        saved_reads = Some(std::mem::take(&mut dom_reads));
+                        saved_reads = Some(std::mem::take(dom_reads));
                     } else {
                         dom_reads.clear();
                     }
                 }
-                kept.push(i);
+                body[kept] = i;
+                kept += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(kept);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = known_bit(&facts, resolve(&repl, c));
+                let c = known_bit(&facts, resolve(repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
             steps.push(Step::Leave(added, learned, added_reads, saved_reads));
@@ -1222,13 +1269,13 @@ impl Module {
         for blk in &mut self.blocks {
             blk.phis.retain(|&p| repl[p as usize].is_none());
             if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
             }
         }
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
             }
         }
         true
