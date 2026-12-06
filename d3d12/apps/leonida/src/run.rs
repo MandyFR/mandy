@@ -181,6 +181,13 @@ pub fn run(
         place_mips: |base| unsafe { crate::event_mips::place(base) },
     });
     let image = leonida_loader::load(&prepared, &images)?;
+    // `LEONIDA_EVENT_MEMORY`: the write-combined heap's allocator entries for the GPU layer's books of that heap, and
+    // (diagnostics builds) mip streaming's decisions for the mip counts; the loader's detours of those entries are not
+    // placed under the switch.
+    #[cfg(windows)]
+    crate::event_detours::capacities(&hash, image.base());
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::event_detours::mip_counts(&hash, image.base());
     // Leonida: texture events, phase 0 (`LEONIDA_TEX_EVENTS=check`): the title's counts beside the layer's reads.
     if leonida_loader::mip_counts::on() {
         leonida_gpu::texcheck::set_title_counts(leonida_loader::mip_counts::counts);

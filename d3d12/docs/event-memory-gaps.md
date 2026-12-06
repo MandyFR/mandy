@@ -293,8 +293,8 @@ as nothing in `Sparse::new` does).
 - `hostmem`: the model's, with: the pool names are the English fallbacks (our core has no translation table); the
   streamed textures' allocator heaps are counted as 0 (`crate::texheap`, D3D12 Memory Allocator: not in our layer);
   the kept mip textures' bytes are 0 until the mip handles are ported (the next step); the title's
-  write-combined heap line says "committed whole" (the model reads its on-demand commit figures from its
-  `wcdemand`, whose counters ours keeps in `leonida-loader`); the line now ends with the card budget's text
+  write-combined heap's part has the layer's on-demand figures under `LEONIDA_EVENT_MEMORY` (the layer's `wcdemand`,
+  armed by the application's detours, see "Front-end calls wired" below) and says "committed whole" otherwise; the line now ends with the card budget's text
   (`cardmem::line`, see "Front-end calls wired" below). The account's other parts are as the model's.
 
 ### What the rest of the block rests on (not ported)
@@ -769,16 +769,34 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     and the application tells the layer what it takes off (`cardmem::ask_texture_drop(texture_detail::current())`)
     and that it is placed (`texture_drop_placed`, from `texture_detail::placed`). Ours has no settings menu entry for
     it (the model's `Target::TextureDetail`), so the level is the launch's.
-  - `wcdemand::arm/allocated/freeing` are not called. Ours commits the write-combined heap on demand in the loader
-    (`leonida_loader::wcdemand`, `LEONIDA_WC_ON_DEMAND`), on the same two entries of the title's allocator, placed at
-    the image's load; arming the layer's copy too would detour the same entries twice and commit and give back the
-    same pages from two books. The layer's `wcdemand` stays unarmed, so `wcdemand::figures` (now in the host
-    account's line, as the model's) answers `None` and the line says the heap is committed whole; the loader's own
-    line (every 10 s) has the on-demand figures. The host account's line ends with `cardmem::line`, as the model's.
-    `hostmem::title_wc_heap` still has no caller here (the model's capacities hook sets it), so the heap's part of
-    that line is not written.
+  - `wcdemand::arm/allocated/freeing` are called as the model calls them (`apps/leonida` `event_detours::capacities`,
+    `event_tables::capacities`; `leonida-hle` `xmem`): the application detours the allocator's two entries after the
+    image is loaded, the alloc's first, both or none, arms the layer's `wcdemand` with the allocator object, and names
+    that object for the host account's line (`leonida_gpu::title_wc_heap`, before the detours, as the model's); `xmem`
+    then reserves the heap without its commit and tells the layer (`wcdemand::on_demand`, `reserved`), and
+    `wcdemand::figures` fills the heap's part of that line. Differences, imposed:
+    - Placed only under `LEONIDA_EVENT_MEMORY` (the model places it whenever its table has the build). Ours already has
+      the loader's book of the same heap on the same two entries (`leonida_loader::wcdemand`, `LEONIDA_WC_ON_DEMAND`,
+      placed at the image's load); under the switch the loader's detours are not placed (`wcdemand::place` returns
+      first), so each entry has one detour and the heap one book. `xmem` asks the loader's book, then the layer's:
+      at most one is armed.
+    - The table keeps the allocator object and the two entries only. The model's same hook also patches the heap's
+      size in the title's memory-type table and moves the alias pool's page table; neither is done here (the heap
+      keeps the title's size, the alias pool is our `alias_pool` under its own switch).
+    - The commit registry's `wc_on_demand` counts the loader's book only; the layer's figures are in the host
+      account's line.
+    - Risk to watch, not a change: the layer's book gives a freed allocation's pages back at the free (the model's),
+      where the loader's waits ten seconds because host copies of title memory read a range after the title's free; a
+      read of such a page now finds it decommitted, the handler commits a zero page and counts it (`outside` in the
+      line). Not measured in game.
   - The pager's debug line says the textures placed in the arena (`texevents::placed_in`) and the loaded textures'
     pages given up (`mips::given_up_bytes`), as the model's.
-  - Not ported: the model's mip-streaming counts (`texevents::mips::asked`/`queued` and the five others), a
-    diagnostics-only block of seven detours and thirteen title globals; ours has its own loader `mip_counts`
-    (`LEONIDA_TEX_EVENTS=check`) on two of the same entries, which would have to give way to it.
+  - The model's mip-streaming counts are ported (`apps/leonida` `event_detours::mip_counts`, `event_tables::mip_counts`,
+    diagnostics builds only, as the model's): the seven detours (add entry, eligibility, lowering of caps, records'
+    expiry, handle release, record making, band setting) and the thirteen title globals given to
+    `texevents::mips::hooked`, placed after the image is loaded; `texevents::mips::asked`/`queued` and the five others
+    now have their callers. Differences, imposed: placed only under `LEONIDA_EVENT_MEMORY`; the loader's own
+    `mip_counts` (`LEONIDA_TEX_EVENTS=check`, on two of the same entries, the add entry and the handle release) is not
+    placed under that switch, so each entry has one detour; `leonida_gpu::texcheck`'s title counts are then zero (in
+    every build, the loader's hooks being off under the switch). The functions are named by role in the table and the
+    log lines, not by the title's symbol names.

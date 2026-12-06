@@ -336,7 +336,14 @@ pub extern "system" fn XMemVirtualAlloc(
     // Leonida (`LEONIDA_WC_ON_DEMAND=1`): the write-combined heap is only reserved here and
     // committed as the title allocates from it (`leonida_loader::wcdemand`, where its allocator's entries are hooked).
     let wc_on_demand = base.is_null() && leonida_loader::wcdemand::on_demand(asked_kind, flags, asked);
-    if wc_on_demand {
+    // Leonida (`LEONIDA_EVENT_MEMORY`): the same heap on demand through the GPU layer's books
+    // (`leonida_gpu::wcdemand`), armed where the application detours the allocator's two entries; the loader's
+    // detours of those entries are not placed then, so at most one of the two answers.
+    #[cfg(windows)]
+    let wc_on_demand_layer = base.is_null() && !wc_on_demand && leonida_gpu::wcdemand::on_demand(asked_kind, flags, asked);
+    #[cfg(not(windows))]
+    let wc_on_demand_layer = false;
+    if wc_on_demand || wc_on_demand_layer {
         kind &= !MEM_COMMIT;
     }
     if placeholder {
@@ -414,6 +421,10 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if wc_on_demand && !at.is_null() {
         leonida_loader::wcdemand::reserved(at as usize, size, protect);
+    }
+    #[cfg(windows)]
+    if wc_on_demand_layer && !at.is_null() {
+        leonida_gpu::wcdemand::reserved(at as usize, size, protect);
     }
     if !at.is_null() && !placeholder {
         leonida_gpu::title_memory_allocated(at as usize, size);
