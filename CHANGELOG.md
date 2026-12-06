@@ -60,8 +60,7 @@ on the day they were made.
 - DirectStorage markers are played by numbered turns, so no worker waits on the lanes while one thread plays them.
 - Less work and memory on the title's threads: one decode buffer per audio connection instead of 46 KB a packet,
   audio heap blocks zeroed outside the heap lock, a queue's held entries taken off the front without moving the rest,
-  descriptor writes waiting for a host heap kept as one bit a slot, written pages published without a temporary
-  vector (#3569), and a shader checked once for the structure builder.
+  descriptor writes waiting for a host heap kept as one bit a slot, and a shader checked once for the structure builder.
 - A pipeline library save started by a worker no longer waits for one already running.
 - Copies that ray tracing reads stay on the card: the card total they count against is counted down when a
   copy goes, so later copies are no longer left in PC memory for the rest of the session. The spare buffers of exact
@@ -104,9 +103,6 @@ on the day they were made.
   value for a plain setting; bug reports keep every line within the limit; a relative missing path in a report is
   probed in the current folder; the archive scanner validates its limit in the Python API and no longer joins a
   stream as a continuation when it is not one.
-- Tests and build (#3516, #3525, #3553, #3563, #3564, #3567): the texture time caps are measurable in the A/B phases
-  (passes cut short), the number of LLVM compile jobs can be capped, the launcher's desktop shortcut tests stay off
-  the real desktop, and the shader-cache probe is scheduled on the launcher's own thread.
 
 ## December 5, 2026
 
@@ -143,6 +139,7 @@ on the day they were made.
   ratio the settings ask for.
 
 ### Performance
+- Reflex without frame generation on by default in the beta (`LEONIDA_REFLEX=1`; turned off again on December 6).
 - Idle textures are let go from just under the texture room line, and the line rises once frame generation runs
   (`LEONIDA_ROOM_LINE_FG=0` turns it off); the texture room is 80 % for any frame generation, not only FSR 3, and the
   render-target reserve follows the targets' peak (`LEONIDA_TARGETS_ROOM_FROM_PEAK=0` gives back the flat reserve).
@@ -164,6 +161,7 @@ on the day they were made.
   and the RT tables walked once per scatter mapping (`LEONIDA_HWRT_BLAS_DIRECT`, `LEONIDA_HWRT_READABLE_PROBE`,
   `LEONIDA_HW_RT_REFIT_BUILT`, `LEONIDA_HWRT_FREED_GATHERED_SCATTER`).
 - The idle texture sweep looks through the textures that have a host copy, not every texture of the run.
+- Written pages are published without a temporary vector (#3569).
 
 ### Launcher
 - PLAY runs the release build; a new **Diagnostic mode** runs the diagnostics build. It frames the launcher window in
@@ -196,10 +194,13 @@ on the day they were made.
     twin (`LEONIDA_HEAP_TWIN=1`);
   - audio and input: `LEONIDA_DSP_RAMP=1`, `LEONIDA_DSP_CLIP_STATS=1`, `LEONIDA_RUMBLE_THREAD=1`, `LEONIDA_KEYBOARD=1`
     (the mouse turns the camera 1:1, F2 frees the pointer);
-  - picture: `LEONIDA_OUTPUT_ASPECT=16:9|16:10|21:9|32:9|4:3` (Series X, with an F1 row), `LEONIDA_REFLEX=on|boost` and
+  - picture: `LEONIDA_OUTPUT_ASPECT=16:9|16:10|21:9|32:9|4:3` (Series X, with an F1 row), and
     `LEONIDA_FG_REFLEX=boost` (Reflex On + Boost).
 - `LEONIDA_MESH_OUTPUT_STRICT` and `LEONIDA_STRICT_JOINS` turn on only at 1 (`=0` used to turn them on), and
   `LEONIDA_ROOT_SRV_DIRECT=0` keeps the bounded root tables instead of going back to the path that removes the device.
+- Tests and build (#3516, #3525, #3553, #3563, #3567): the texture time caps are measurable in the A/B phases
+  (passes cut short), the number of LLVM compile jobs can be capped and the launcher's desktop shortcut tests stay off
+  the real desktop.
 
 ## December 4, 2026
 
@@ -237,7 +238,7 @@ on the day they were made.
   by itself, the FSR 4 generator on RX 9000, FSR 3.1's elsewhere (#3465; `LEONIDA_FSR_FRAMEGEN=0` turns it off).
 - DLSS mip bias: the title's textures pick sharper mip levels while DLSS upscales (#3415; `LEONIDA_MIP_BIAS=0`).
 - F1 and F3 in the launcher's look, in the player's language (English, French, Spanish, Portuguese, German), with
-  pad support; F3 shows its full panel in the release build too (#3491).
+  pad support (#3491).
 - A short notice on screen when Windows has less than 2 GB of commit memory left (#3408; `LEONIDA_LOW_COMMIT_MB=0`).
 
 ### Performance
