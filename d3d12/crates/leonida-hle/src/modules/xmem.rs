@@ -3756,6 +3756,7 @@ fn set_buffer_object_sink() {
         create_ended: gpu::create_ended,
         locked: |l| gpu::locked(lock(l)),
         unlocking: |l| gpu::unlocking(lock(l)),
+        unlock_mode: leonida_gpu::texevents::unlocking,
         released: gpu::released,
         buffer_releasing: |buffer, r| {
             leonida_gpu::pieces::ended(buffer, r.memory);

@@ -44,6 +44,9 @@ pub struct Sink {
     pub create_ended: fn(bool),
     pub locked: fn(Lock),
     pub unlocking: fn(Lock),
+    /// The calling thread enters the title's unlock with a lock of that mode, or (`None`) has left it: the texture
+    /// events take the mode at the Unmap the function makes.
+    pub unlock_mode: fn(Option<u8>),
     pub released: fn(memory: usize, cpu_kind: u8),
     /// The buffer object at that address is released, with its resource as it is then.
     pub buffer_releasing: fn(usize, Resource),
@@ -171,15 +174,22 @@ extern "system" fn lock(lock: *mut u8) -> u64 {
     result
 }
 
-/// In place of the title's unlock `(lock)`: the end of the write window is told, then the function runs.
+/// In place of the title's unlock `(lock)`: the end of the write window is told, then the function runs with the
+/// lock's mode left for the Unmap it makes (the texture events take it there: the lock never passes the mode to the
+/// API), and the mode is taken back after it.
 extern "system" fn unlock(lock: *mut u8) -> u64 {
-    if let Some(s) = sink() {
-        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
-        // SAFETY: the lock the title passed, alive for this call.
-        (s.unlocking)(unsafe { lock_at(lock) });
-    }
     let f: extern "system" fn(*mut u8) -> u64 = original(UNLOCK);
-    f(lock)
+    let Some(s) = sink() else { return f(lock) };
+    // SAFETY: the lock the title passed, alive for this call.
+    let l = unsafe { lock_at(lock) };
+    {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
+        (s.unlocking)(l);
+        (s.unlock_mode)(Some(l.mode));
+    }
+    let result = f(lock);
+    (s.unlock_mode)(None);
+    result
 }
 
 /// In place of the release of a buffer's memory `(parts)`: the memory is told released, then the function gives it
