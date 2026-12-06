@@ -2234,6 +2234,7 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        crate::texcheck::refreshed(read);
     }
 
     fn movie_plane(&self) -> bool {

@@ -1331,12 +1331,33 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The tally of a title occlusion query at this address
+    /// (`crate::query`, `LEONIDA_OCCLUSION=1`) as it stands then.
+    Tally(usize),
+    /// Into one of our own qwords (a tally), not title memory: this value.
+    OwnSet(u64),
+    /// Into one of our own qwords: the qword at this address of a mapped
+    /// read-back buffer the list keeps (a host segment's count) added.
+    OwnAdd(usize),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
+            Written::OwnSet(v) => {
+                // SAFETY: a tally of `crate::query`, aligned, which the list keeps.
+                unsafe { &*at.cast::<std::sync::atomic::AtomicU64>() }.store(v, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            Written::OwnAdd(from) => {
+                // SAFETY: a qword of a read-back mapping, written by the list that has run.
+                let n = unsafe { std::ptr::read_volatile(from as *const u64) };
+                // SAFETY: as above.
+                unsafe { &*at.cast::<std::sync::atomic::AtomicU64>() }.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            Written::Tally(from) => crate::query::tally(from),
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 let now = gpu_clock();

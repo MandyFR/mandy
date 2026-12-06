@@ -457,6 +457,7 @@ fn start() {
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("leonida-list");
+            leonida_tracy::thread_name(&format!("leonida-list-{i}"));
             crate::queue::no_drain_here();
             loop {
                 if parked(i, threads) {

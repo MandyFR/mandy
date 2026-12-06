@@ -68,6 +68,12 @@ pub mod view_slot_return;
 // on unless 0) and the rain height range read with its view (`LEONIDA_RAIN_RANGE=1`).
 #[cfg(windows)]
 pub mod title_fixes;
+// Leonida: LEONIDA_LIVE_UPSCALER=1, the menu's upscaler taken at the title's frame reset while it runs.
+#[cfg(windows)]
+pub mod upscaler_reset;
+// Leonida: LEONIDA_TEX_EVENTS=check, the title's texture streaming events counted (texture events, phase 0).
+#[cfg(windows)]
+pub mod mip_counts;
 // Leonida: LEONIDA_VIEW_FINISH_GUARD, the view finish job spared objects the frame's instance map lacks.
 #[cfg(windows)]
 pub mod view_finish_guard;

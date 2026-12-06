@@ -188,6 +188,18 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             );
         }
     }
+    // Leonida: the menu's upscaler taken at the title's frame reset (`LEONIDA_LIVE_UPSCALER=1`), placed only for the
+    // 1.0.2.1 hash and the bytes the hooks replace.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::upscaler_reset::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("upscaler changes while running ({})", crate::upscaler_reset::LIVE_UPSCALER_ENV);
+    }
+    // Leonida: the title's texture streaming events counted (`LEONIDA_TEX_EVENTS=check`), for `leonida_gpu::texcheck`;
+    // placed only for the 1.0.2.1 hash and the bytes the hooks replace.
+    // SAFETY: just mapped, and no title code has run.
+    if !loaded.info.is_dll() && unsafe { crate::mip_counts::place(loaded.base(), &prepared.original_hash) } {
+        tracing::info!("texture events counted ({}=check)", crate::mip_counts::TEX_EVENTS_ENV);
+    }
     // Leonida: the view finish job spared listed objects the frame's instance map lacks
     // (`LEONIDA_VIEW_FINISH_GUARD=1`): a detour placed only for the 1.0.2.1 hash and the job's first bytes.
     // SAFETY: just mapped, and no title code has run.

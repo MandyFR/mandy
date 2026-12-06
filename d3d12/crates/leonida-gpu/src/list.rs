@@ -645,6 +645,8 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    // Live occlusion queries go on in the next part.
+    let carried = crate::query::on_host::carry_out(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -660,6 +662,7 @@ fn cut(this: This, wait: ValueWait) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        crate::query::on_host::carry_in(host, carried);
     }
 }
 
@@ -2540,33 +2543,73 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: answered when resolved, except an
+/// occlusion query with `LEONIDA_OCCLUSION=1`, which the host counts
+/// (`crate::query`).
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if kind == crate::query::OCCLUSION
+        && crate::query::on()
+        && let Some(host) = host_list(this)
+    {
+        crate::query::on_host::begin(host, heap, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
+
+/// `EndQuery(heap, type, index)`, as [`begin_query`].
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if kind == crate::query::OCCLUSION
+        && crate::query::on()
+        && let Some(host) = host_list(this)
+    {
+        crate::query::on_host::end(host, heap, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
 /// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
+/// by a query. With `LEONIDA_OCCLUSION=1` the occlusion counts of a heap
+/// the host counts are its tallies (`crate::query`) as they stand when this
+/// list has run.
+/// shortcut: otherwise no query runs on the host GPU; results are plausible
+/// values, not measured ones (time spans come out as the submission's length).
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
 ) {
-    const OCCLUSION: u32 = 0;
-    const BINARY: u32 = 1;
-    const TIMESTAMP: u32 = 2;
-    const PIPELINE_STATISTICS: u32 = 3;
+    use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
+    if let Some((tallies, at)) = crate::query::tallies_resolved(heap, kind, first, count) {
+        if offset.checked_add(at.len() as u64 * 8).is_none_or(|end| end > size) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(list) = host_list(this) {
+            list.queries().keep(tallies);
+        }
+        #[cfg(not(windows))]
+        drop(tallies);
+        for (i, &from) in at.iter().enumerate() {
+            // SAFETY: inside the buffer, checked above.
+            let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
+            defer_write(this, to as u64, Written::Tally(from), 8);
+        }
+        return;
+    }
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
         BINARY => (Written::Value(1), 8),
@@ -3195,6 +3238,10 @@ extern "system" fn execute_indirect(
             [execute_indirect as *const () as usize, 0],
             |list, s| {
                 ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+                // A draw (not a dispatch) counts for live occlusion queries.
+                if kind != DISPATCH {
+                    crate::query::on_host::drawn(list, ran);
+                }
             }
         );
     } else {
@@ -3611,6 +3658,8 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
+        // Live occlusion queries go on in the next part.
+        let carried = crate::query::on_host::carry_out(current);
         current.close();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
@@ -3623,6 +3672,7 @@ fn value_written(this: This, address: u64, value: u64) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .replay(host);
+            crate::query::on_host::carry_in(host, carried);
         }
     }
     #[cfg(not(windows))]
@@ -3703,8 +3753,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310

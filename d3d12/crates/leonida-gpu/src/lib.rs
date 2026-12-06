@@ -22,6 +22,10 @@
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod commit_breakdown;
+#[cfg(all(windows, feature = "aftermath"))]
+mod aftermath;
+#[cfg(all(windows, feature = "aftermath"))]
+mod pix;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -52,6 +56,8 @@ mod drops;
 mod rootcache;
 pub mod dxgi;
 pub mod fence;
+#[cfg(windows)]
+pub mod fillclose;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
@@ -109,6 +115,8 @@ mod land;
 pub mod list;
 #[cfg(windows)]
 pub mod nvprofile;
+// Leonida: LEONIDA_TEX_EVENTS=check, texture memory read against the title's streaming events (phase 0).
+pub mod texcheck;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

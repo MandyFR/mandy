@@ -1700,6 +1700,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
+            // The driver's dump is written before the run ends.
+            #[cfg(feature = "aftermath")]
+            crate::aftermath::wait_dump();
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1849,6 +1852,13 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("GPU-based validation on");
             }
         }
+        // NVIDIA Aftermath and PIX's capture libraries (`aftermath` feature,
+        // `LEONIDA_AFTERMATH`, `LEONIDA_PIX`): loaded before the device is made.
+        #[cfg(feature = "aftermath")]
+        {
+            crate::pix::load();
+            crate::aftermath::enable();
+        }
         // Diagnostics: device-removed data (the command that faulted, the
         // faulting address), read when the device is removed.
         if dred_any() {
@@ -1888,6 +1898,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // The driver's resource tracking, before anything is made with it.
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::initialize(&device);
         // Before anything is made with it (`LEONIDA_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -2409,6 +2422,9 @@ pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Host occlusion segments for the title's queries
+    /// (`crate::query::on_host`, `LEONIDA_OCCLUSION=1`).
+    queries: crate::query::on_host::Segments,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4833,6 +4849,11 @@ struct Deferred {
     /// once the list has run its last time: let go when it is reset
     /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
     held: Vec<Box<dyn Send>>,
+    /// `LEONIDA_FILL_AT_CLOSE=check`: the table constant fills done at the
+    /// close (source, bytes, where their bytes start in `close_bytes`) and
+    /// the bytes they copied, compared with the source at the submission.
+    close_fills: Vec<(usize, usize, usize)>,
+    close_bytes: Vec<u8>,
 }
 
 impl Deferred {
@@ -7586,6 +7607,7 @@ impl Host {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
                 deferred: Mutex::default(),
+                queries: Default::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -10829,6 +10851,8 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        // The occlusion segments end and are resolved (`crate::query`).
+        crate::query::on_host::close(self);
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10838,6 +10862,9 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        // `LEONIDA_FILL_AT_CLOSE`: table constant fills from execute-read
+        // memory, done here by the recording thread (`crate::fillclose`).
+        self.fill_tables_now();
         // The steps are all there: what they refresh, found once, here, by
         // the thread that closes the list ([`list_fronts`]).
         if list_fronts_kept() {
@@ -10860,6 +10887,71 @@ impl HostList {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
+        }
+    }
+
+    /// With `LEONIDA_FILL_AT_CLOSE`, at the close: every fill step of a table
+    /// constant buffer (`Step::Fill` for a slot, made by
+    /// [`HostList::constants`]) whose source [`crate::fillclose::takes`] is
+    /// copied now, and its step left empty in its place.
+    fn fill_tables_now(&self) {
+        let mode = crate::fillclose::mode();
+        if mode == crate::fillclose::Mode::Off {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut deferred = self.deferred();
+        let deferred = &mut *deferred;
+        let mut any = false;
+        for step in deferred.copies.iter_mut() {
+            let &mut Step::Fill(dst, src, len, Some(card_steps::FillTo::One(_) | card_steps::FillTo::Slots(_))) = step else {
+                continue;
+            };
+            if !crate::fillclose::takes(src, len) {
+                continue;
+            }
+            any = true;
+            // What the step at the submission would have told.
+            crate::shadow::elide::cpu_read(src, len);
+            crate::port::filled(src, len);
+            if mode == crate::fillclose::Mode::Check {
+                let at = deferred.close_bytes.len();
+                deferred.close_bytes.resize(at + len, 0);
+                copy_mapped(deferred.close_bytes[at..].as_mut_ptr(), src as *const u8, len, false);
+                // SAFETY: `dst` is `len` bytes of this list's scratch memory,
+                // which it keeps until its reset.
+                unsafe { std::ptr::copy_nonoverlapping(deferred.close_bytes[at..].as_ptr(), dst as *mut u8, len) };
+                deferred.close_fills.push((src, len, at));
+            } else {
+                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+            *step = Step::Host(Box::new(|| {}), (0, 0));
+        }
+        if any {
+            crate::fillclose::closed(started.elapsed().as_micros() as u64);
+        }
+    }
+
+    /// `LEONIDA_FILL_AT_CLOSE=check`, at the submission: the bytes the close
+    /// copied against their sources now.
+    fn check_fills_at_close(&self) {
+        let (fills, bytes) = {
+            let mut deferred = self.deferred();
+            if deferred.close_fills.is_empty() {
+                drop(deferred);
+                if crate::fillclose::mode() != crate::fillclose::Mode::Off {
+                    crate::fillclose::say_now_and_then();
+                }
+                return;
+            }
+            (std::mem::take(&mut deferred.close_fills), std::mem::take(&mut deferred.close_bytes))
+        };
+        let mut now = Vec::new();
+        for (src, len, at) in fills {
+            now.clear();
+            now.resize(len, 0);
+            copy_mapped(now.as_mut_ptr(), src as *const u8, len, false);
+            crate::fillclose::compare(src, &bytes[at..at + len], &now);
         }
     }
 
@@ -10908,6 +11000,7 @@ impl HostList {
         self.gate.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        crate::query::on_host::reset(self);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11620,6 +11713,11 @@ impl HostList {
             deferred.kept.push(root.clone().into());
         }
         self.used_pipeline(name);
+    }
+
+    /// Its occlusion segments (`crate::query::on_host`).
+    pub(crate) fn queries(&self) -> &crate::query::on_host::Segments {
+        &self.queries
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -12341,6 +12439,7 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        self.check_fills_at_close();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
