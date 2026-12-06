@@ -126,7 +126,7 @@ pub(crate) fn line(frames: f64) {
     let f = frames.max(1.0);
     let [sized, unsized_, saved, over] = [&SIZED, &UNSIZED, &SAVED, &OVERWRITTEN].map(|c| c.swap(0, Relaxed));
     tracing::info!(
-        "root view sizes ({ROOT_SIZES_ENV}), per frame: {:.1} binds with the engine's size, {:.1} without; {:.3} MB kept out of root view refreshes; {:.1} sizes stored over before a bind took them",
+        "root view sizes ({ROOT_SIZES_ENV}), per frame: {:.1} binds with the engine's size, {:.1} without; {:.3} MB of view range cut (range, not bytes copied: refreshes copy written pages only); {:.1} sizes stored over before a bind took them",
         sized as f64 / f,
         unsized_ as f64 / f,
         saved as f64 / 1e6 / f,
