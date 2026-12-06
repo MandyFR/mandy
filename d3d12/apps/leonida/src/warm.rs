@@ -289,6 +289,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
+    // `LEONIDA_PIPELINE_LEARN=1`: the pipelines the game learned (made, never created by the title) are numbered
+    // after the book's ([`known::learned_from`]).
+    let learned_from = if known::learn_on() { known::learned_from(&dir) } else { keys.len() };
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -392,6 +395,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
+    if known::learn_on() {
+        let (held, to_make) = learned_counts(keys.len(), learned_from, &all);
+        say!("LEONIDA_PIPELINE_LEARN=1: {held} pipelines learned in the game are in the list, {to_make} of them to make");
+    }
+    let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -418,6 +426,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
                                 lock(&answered).insert(n);
+                                if there && n >= learned_from {
+                                    made_learned.fetch_add(1, Ordering::Relaxed);
+                                }
                                 let mut state = lock(&state);
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
@@ -487,6 +498,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if known::learn_on() {
+        say!("LEONIDA_PIPELINE_LEARN=1: {} made from the list of pipelines learned in the game", made_learned.into_inner());
+    }
     // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
     // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
     // under this name (with `again`: all of them, its cache was emptied); in the order they were made in.
@@ -508,6 +522,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     todo.truncate(limit.unwrap_or(usize::MAX));
     store_in_library(&dir, &fingerprint, &mark, &keys, &todo);
     Ok(())
+}
+
+/// How many of the `keys` pipelines known were learned in the game (those numbered from `learned_from` on), and
+/// how many of those `todo` holds.
+fn learned_counts(keys: usize, learned_from: usize, todo: &[usize]) -> (usize, usize) {
+    (keys.saturating_sub(learned_from), todo.iter().filter(|&&n| n >= learned_from).count())
 }
 
 /// Leonida: whether a pipeline goes through the library step: made here or kept there, not both unless `again`
@@ -1293,6 +1313,13 @@ d x
         assert_eq!(known, 2);
         assert_eq!(items, ["a", "b", "x", "y", "z"]);
         assert_eq!(slow_first(&mut Vec::<&str>::new(), |_| None), 0);
+    }
+
+    #[test]
+    fn learned_pipelines_are_counted_after_the_book() {
+        assert_eq!(learned_counts(10, 7, &[0, 6, 7, 9]), (3, 2));
+        assert_eq!(learned_counts(10, 10, &[0, 9]), (0, 0), "nothing learned");
+        assert_eq!(learned_counts(0, 0, &[]), (0, 0));
     }
 
     #[test]

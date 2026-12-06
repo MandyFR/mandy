@@ -17,6 +17,14 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! `LEONIDA_PIPELINE_LEARN=1` (off by default, with the book on): a third file
+//! beside them, `learned-pipelines.bin`, of the same records, holds the host
+//! pipelines the game made that the title never created (one made again for
+//! the formats bound at a draw, a masked twin: [`learn`]), and the lists of
+//! `leonida warm` and of the precompilation read it after the book
+//! ([`walk_listed`]). A masked twin's shader is written with its form
+//! ([`MASKED`]). It stays on this PC, in the cache folder.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -33,6 +41,11 @@ use super::host::{GraphicsState, HostPipeline};
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
+/// The pipelines the game made that the title never created ([`learn`]), as [`PIPELINES`].
+const LEARNED: &str = "learned-pipelines.bin";
+/// In a record, a stage's number with this bit set: the shader is a masked twin (`Shader::masked`), and the
+/// row of its form follows the hash (u32, little-endian; `u32::MAX` for none). Only learned records have it.
+const MASKED: u8 = 0x80;
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -43,6 +56,18 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_BOOK").is_some_and(|v| v == "1"))
 }
 
+/// `LEONIDA_PIPELINE_LEARN=1` (off by default): the host pipelines the game made that the title never
+/// created (made again for the formats bound at a draw, the masked twins of its pixel shaders) are put down
+/// in `learned-pipelines.bin` beside the book, on this PC alone ([`learn`]), and the next `leonida warm`
+/// and precompilation (`LEONIDA_PRECOMPILE_ALL`) make them with the book's ([`walk_listed`]): the book holds
+/// what the title creates, some 89,000 pipelines, and a session draws with these others too, each compiled
+/// in the game the first time. Needs the book (`LEONIDA_PIPELINE_BOOK=1`) in the game: the learned records
+/// name its shaders' file.
+pub fn learn_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_LEARN").is_some_and(|v| v == "1"))
+}
+
 struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
@@ -50,6 +75,12 @@ struct Book {
     /// Not yet written: shaders, then pipelines.
     new: [Vec<u8>; 2],
     added: usize,
+    /// The learned pipelines' keys ([`learn`]), those not written yet, how many they are, and how many this
+    /// run learned.
+    learned: HashSet<[u8; 16]>,
+    new_learned: Vec<u8>,
+    learned_added: usize,
+    learned_run: usize,
 }
 
 static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
@@ -60,6 +91,7 @@ fn book() -> Option<&'static Mutex<Book>> {
         std::fs::create_dir_all(&dir).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
+        let mut learned = HashSet::new();
         // Where each file's last whole entry ends; `None` when the file could not be read (held by another
         // program, a read error): it is then not cut, where an end of 0 cut the whole book away.
         let ends = [
@@ -69,8 +101,16 @@ fn book() -> Option<&'static Mutex<Book>> {
             walk_pipelines_read(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
+            // (Not read without the switch: the file is left as it is.)
+            if learn_on() {
+                walk_entries_read(&dir.join(LEARNED), |_, bytes| {
+                    learned.extend(bytes.first_chunk::<16>().copied());
+                })
+            } else {
+                None
+            },
         ];
-        for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
+        for (file, end) in [SHADERS, PIPELINES, LEARNED].iter().zip(ends) {
             let path = dir.join(file);
             if let Some(end) = end
                 && std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
@@ -80,19 +120,38 @@ fn book() -> Option<&'static Mutex<Book>> {
             }
         }
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+        if learn_on() {
+            tracing::info!(learned = learned.len(), "pipelines learned in the game by earlier runs (LEONIDA_PIPELINE_LEARN=1)");
+        }
         let _ = WRITER.set(writer::Writer::start(flush).ok()?);
-        Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }))
+        Some(Mutex::new(Book {
+            dir,
+            keys,
+            shaders,
+            new: Default::default(),
+            added: 0,
+            learned,
+            new_learned: Vec::new(),
+            learned_added: 0,
+            learned_run: 0,
+        }))
     })
     .as_ref()
+}
+
+/// The 16 bytes a key's 32 hex digits stand for (zeros where they do not read).
+fn id_of(key: &str) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    for (at, b) in id.iter_mut().enumerate() {
+        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
+    }
+    id
 }
 
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
     let Some(book) = book() else { return };
-    let mut id = [0u8; 16];
-    for (at, b) in id.iter_mut().enumerate() {
-        *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
-    }
+    let id = id_of(key);
     let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
@@ -102,8 +161,35 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.added += 1;
 }
 
+/// The game made the host pipeline `key` of `shaders` and `graphics` (`LEONIDA_PIPELINE_LEARN=1`): one the
+/// title never created (its creations are in the book from the moment it makes them) is put down once,
+/// for the next precompile, with the shaders the book lacks. Whether it was new.
+pub(super) fn learn(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> bool {
+    if !learn_on() || shaders.is_empty() {
+        return false;
+    }
+    let Some(book) = book() else { return false };
+    let id = id_of(key);
+    let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+    learn_into(&mut book, id, shaders, graphics)
+}
+
+fn learn_into(book: &mut Book, id: [u8; 16], shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> bool {
+    if book.keys.contains(&id) || !book.learned.insert(id) {
+        return false;
+    }
+    let mut new = [std::mem::take(&mut book.new[0]), Vec::new()];
+    encode(id, shaders, graphics, &mut book.shaders, &mut new);
+    let [shaders_new, entry] = new;
+    book.new[0] = shaders_new;
+    book.new_learned.extend(entry);
+    book.learned_added += 1;
+    book.learned_run += 1;
+    true
+}
+
 /// Appends the pipeline `id` to `new` (shaders' file, then pipelines' file), and the shaders of it
-/// `known` does not hold yet to the first.
+/// `known` does not hold yet to the first. A masked twin's stage has [`MASKED`] and its form after the hash.
 fn encode(
     id: [u8; 16],
     shaders: &[Arc<Shader>],
@@ -116,8 +202,11 @@ fn encode(
     for s in shaders {
         let hash = *blake3::hash(&s.container).as_bytes();
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-        entry.push(stage);
+        entry.push(if s.mask.is_some() { stage | MASKED } else { stage });
         entry.extend(hash);
+        if let Some(mask) = s.mask {
+            entry.extend(mask.position_row.unwrap_or(u32::MAX).to_le_bytes());
+        }
         if known.insert(hash) {
             new[0].push(stage);
             new[0].extend(hash);
@@ -235,17 +324,28 @@ mod writer {
     }
 }
 
-/// Writes what was noted.
+/// Writes what was noted: the shaders first, which the pipelines of both lists name.
 fn flush() {
     let Some(Some(book)) = BOOK.get() else { return };
-    let (dir, new, added) = {
+    let (dir, new, added, learned, learned_added, learned_run, learned_held) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-        if book.added == 0 {
+        if book.added == 0 && book.learned_added == 0 {
             return;
         }
-        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
+        (
+            book.dir.clone(),
+            std::mem::take(&mut book.new),
+            std::mem::take(&mut book.added),
+            std::mem::take(&mut book.new_learned),
+            std::mem::take(&mut book.learned_added),
+            book.learned_run,
+            book.learned.len(),
+        )
     };
-    for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
+    for (file, bytes) in [SHADERS, PIPELINES, LEARNED].iter().zip([&new[0], &new[1], &learned]) {
+        if bytes.is_empty() {
+            continue;
+        }
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -256,7 +356,17 @@ fn flush() {
             return;
         }
     }
-    tracing::info!(pipelines = added, "title pipelines written down");
+    if added > 0 {
+        tracing::info!(pipelines = added, "title pipelines written down");
+    }
+    if learned_added > 0 {
+        tracing::info!(
+            written = learned_added,
+            learned_this_run = learned_run,
+            in_the_list = learned_held,
+            "pipelines learned in the game written down for the next precompile (LEONIDA_PIPELINE_LEARN=1)"
+        );
+    }
 }
 
 /// Calls `f` with each container's stage, hash, place and length; where the
@@ -329,8 +439,14 @@ fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> u64 {
 }
 
 /// [`walk_pipelines`]; `None` when the file could not be read.
-fn walk_pipelines_read(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> Option<u64> {
-    let bytes = std::fs::read(dir.join(PIPELINES)).ok()?;
+fn walk_pipelines_read(dir: &Path, f: impl FnMut(usize, &[u8])) -> Option<u64> {
+    walk_entries_read(&dir.join(PIPELINES), f)
+}
+
+/// Calls `f` with each entry's number and bytes of the file at `path` (each behind its length); where the last
+/// whole one ends, `None` when the file could not be read.
+fn walk_entries_read(path: &Path, mut f: impl FnMut(usize, &[u8])) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -341,17 +457,43 @@ fn walk_pipelines_read(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> Option<u6
     Some(at as u64)
 }
 
-/// How many pipelines are known in `dir`.
+/// The pipelines to make ahead in `dir`: the book's, then with `LEONIDA_PIPELINE_LEARN=1` the learned ones
+/// ([`LEARNED`]), numbered on from the book's. `leonida warm` hands its processes these numbers.
+fn walk_listed(dir: &Path, f: impl FnMut(usize, &[u8])) {
+    walk_listed_with(dir, learn_on(), f);
+}
+
+fn walk_listed_with(dir: &Path, learned: bool, mut f: impl FnMut(usize, &[u8])) {
+    let mut book = 0;
+    walk_pipelines(dir, |n, e| {
+        book = n + 1;
+        f(n, e);
+    });
+    if learned {
+        walk_entries_read(&dir.join(LEARNED), |n, e| f(book + n, e));
+    }
+}
+
+/// How many pipelines are known in `dir` (the learned ones included, [`walk_listed`]).
 pub fn count(dir: &Path) -> usize {
+    let mut n = 0;
+    walk_listed(dir, |_, _| n += 1);
+    n
+}
+
+/// The number of the first learned pipeline in [`keys`] (the book's count): those from it on were learned in
+/// the game ([`learn`]).
+pub fn learned_from(dir: &Path) -> usize {
     let mut n = 0;
     walk_pipelines(dir, |_, _| n += 1);
     n
 }
 
-/// The key of each pipeline known in `dir`, as the early list has it.
+/// The key of each pipeline known in `dir`, as the early list has it (the learned ones after the book's,
+/// [`walk_listed`]).
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
+    walk_listed(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
     all
@@ -427,7 +569,7 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
     });
     let wanted: HashMap<usize, usize> = which.iter().enumerate().map(|(i, &n)| (n, i)).collect();
     let mut entries = vec![Vec::new(); which.len()];
-    walk_pipelines(dir, |n, bytes| {
+    walk_listed(dir, |n, bytes| {
         if let Some(&i) = wanted.get(&n) {
             entries[i] = bytes.to_vec();
         }
@@ -538,7 +680,7 @@ pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize
     });
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    walk_listed(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
@@ -588,7 +730,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    walk_listed(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
@@ -625,7 +767,7 @@ pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shad
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
     let mut entries = Vec::new();
     // (A failed read leaves the entries read before it.)
-    walk_pipelines(dir, |_, bytes| {
+    walk_listed(dir, |_, bytes| {
         let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
         if wanted.contains(&key) {
             entries.push(bytes.to_vec());
@@ -657,7 +799,7 @@ pub(super) fn recipe_batches(
     });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let mut entries = Vec::new();
-    walk_pipelines(dir, |_, bytes| {
+    walk_listed(dir, |_, bytes| {
         let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
         if wanted.contains(&key) {
             entries.push(bytes.to_vec());
@@ -692,7 +834,16 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        let shader = super::shader(STAGES.get(usize::from(head[0] & !MASKED))?, &read(&hash)?);
+        if head[0] & MASKED == 0 {
+            shaders.push(shader);
+            continue;
+        }
+        let (row, after) = rest.split_first_chunk::<4>()?;
+        rest = after;
+        let row = u32::from_le_bytes(*row);
+        let position_row = (row != u32::MAX).then_some(row);
+        shaders.push(shader.masked(leonida_shader::emit::PixelMask { position_row }));
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -981,6 +1132,84 @@ mod tests {
         assert!(recipes(&dir, &HashSet::new()).is_empty());
         assert!(recipes(&dir.join("nowhere"), &wanted).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pipeline the game made that the title never created (here: the title's pipeline made again for
+    /// other formats, with a masked twin of its pixel shader) is learned once, after the book's in the list,
+    /// and described again to the key the game gave it; one the book holds is not learned.
+    #[test]
+    fn a_learned_pipeline_comes_back_after_the_book_with_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let vertex = super::super::shader("vertex", &[11, 12, 13]);
+        let pixel = super::super::shader("pixel", &[14, 15, 16, 17]);
+        let mut g = GraphicsState { sample_mask: 1, ..Default::default() };
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let title = super::super::make::Pending::new(vec![vertex.clone(), pixel.clone()], Some(Box::new(g.clone())));
+        let mut other = g.clone();
+        other.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let masked = pixel.masked(leonida_shader::emit::PixelMask { position_row: Some(2) });
+        let unrowed = pixel.masked(leonida_shader::emit::PixelMask { position_row: None });
+        let made = [
+            (vec![vertex.clone(), masked], other.clone()),
+            (vec![vertex.clone(), unrowed], g.clone()),
+        ];
+        let mut book = Book {
+            dir: dir.path().to_owned(),
+            keys: HashSet::new(),
+            shaders: HashSet::new(),
+            new: Default::default(),
+            added: 0,
+            learned: HashSet::new(),
+            new_learned: Vec::new(),
+            learned_added: 0,
+            learned_run: 0,
+        };
+        // The title's own goes into the book, as `note` puts it.
+        let title_id = id_of(title.key());
+        book.keys.insert(title_id);
+        encode(title_id, &[vertex.clone(), pixel.clone()], Some(&g), &mut book.shaders, &mut book.new);
+        assert!(!learn_into(&mut book, title_id, &[vertex.clone(), pixel.clone()], Some(&g)), "the book has it");
+        let mut keys = Vec::new();
+        for (shaders, state) in &made {
+            let p = super::super::make::Pending::new(shaders.clone(), Some(Box::new(state.clone())));
+            assert!(learn_into(&mut book, id_of(p.key()), shaders, Some(state)));
+            assert!(!learn_into(&mut book, id_of(p.key()), shaders, Some(state)), "learned once");
+            keys.push(p.key().to_owned());
+        }
+        assert_eq!((book.learned_added, book.learned_run), (2, 2));
+        std::fs::write(dir.path().join(SHADERS), &book.new[0]).unwrap();
+        std::fs::write(dir.path().join(PIPELINES), &book.new[1]).unwrap();
+        std::fs::write(dir.path().join(LEARNED), &book.new_learned).unwrap();
+        let mut entries = Vec::new();
+        walk_listed_with(dir.path(), true, |n, e| entries.push((n, e.to_vec())));
+        assert_eq!(entries.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [0, 1, 2]);
+        let mut without = 0;
+        walk_listed_with(dir.path(), false, |_, _| without += 1);
+        assert_eq!(without, 1, "without the switch, the book alone");
+        assert_eq!(learned_from(dir.path()), 1);
+        let mut file = std::fs::File::open(dir.path().join(SHADERS)).unwrap();
+        let mut places = HashMap::new();
+        walk_shaders(dir.path(), |_, hash, at, len| {
+            places.insert(hash, (at, len));
+        });
+        let mut read = |hash: &[u8; 32]| {
+            let &(at, len) = places.get(hash)?;
+            let mut bytes = vec![0; len as usize];
+            file.seek(SeekFrom::Start(at)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        let back: Vec<String> = entries[1..]
+            .iter()
+            .map(|(_, e)| {
+                let (shaders, g) = parse(e, &mut read).expect("described");
+                super::super::make::Pending::new(shaders, g).key().to_owned()
+            })
+            .collect();
+        assert_eq!(back, keys);
+        let (title_back, _) = parse(&entries[0].1, &mut read).expect("the book's own");
+        assert!(title_back.iter().all(|s| s.mask.is_none()));
     }
 
     /// What the title creates is noted, read back and described again to the same key: the one

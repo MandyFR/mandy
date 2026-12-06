@@ -213,6 +213,18 @@ pub(crate) fn take_last_kept() -> bool {
 }
 
 std::thread_local! {
+    /// Leonida: how the last pipeline this thread asked [`pipeline`] for by name with the blobs on came: 0 not
+    /// told, 1 made from its blob, 2 made without one; for the count of pipelines made again after they were let
+    /// go (`super::make`, `LEONIDA_PIPELINE_RELEASE`). Plain data, no destructor.
+    static LAST_CAME: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Leonida: [`LAST_CAME`], which goes back to 0.
+pub(crate) fn take_last_came() -> u8 {
+    LAST_CAME.with(|came| came.replace(0))
+}
+
+std::thread_local! {
     /// Leonida: whether this thread only names pipelines ([`name_only`]): [`pipeline`] makes and loads nothing.
     /// Plain data, no destructor (a `thread_local` with one breaks the title's own thread-exit callback).
     static NAMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1038,6 +1050,7 @@ fn from_blobs(
         super::blobs::Came::FromBlob => {
             LOADED.fetch_add(1, Ordering::Relaxed);
             LAST_KEPT.with(|kept| kept.set(true));
+            LAST_CAME.with(|c| c.set(1));
             crate::host::trail(|| {
                 let label = label_text();
                 format!("pipeline blobs: made {label} from its blob in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -1045,6 +1058,7 @@ fn from_blobs(
         }
         super::blobs::Came::Made { why, kept, took } => {
             MADE.fetch_add(1, Ordering::Relaxed);
+            LAST_CAME.with(|c| c.set(2));
             note_miss(name);
             // The making alone: a disk read or a blob the driver refused is no compile.
             note_took(took);
@@ -1155,6 +1169,7 @@ pub(crate) fn save(now: bool) {
             if !super::blobs::flush(most) {
                 tracing::warn!(waited_s = most.as_secs(), "pipeline blobs: the writer has not written all it was given (what it has not written is made again by the next run)");
             }
+            super::make::release_line();
         }
         static LAST_WRITTEN: AtomicU64 = AtomicU64::new(0);
         let written = super::blobs::written_bytes();
