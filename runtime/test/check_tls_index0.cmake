@@ -4,6 +4,9 @@
 # index its block moved to. Then, with TMP and TEMP naming a missing folder, the home clone cannot be written and the
 # reservation fails before main: --run and --init refuse the image with that reason and run none of its code, and
 # --dry-run maps it with the note. (A TMP longer than MAX_PATH does not get this far: GetTempPathW then skips it.)
+# LEONIDA_TEST_DIR is unset for that half: the loader writes the clone there before it looks at TMP and TEMP
+# (tls_host_clone_dir), so a caller who set it, as AGENTS.md says to when antivirus blocks loader_test, would give the
+# clone a folder that exists.
 foreach(mode run init)
   set(trace "${TRACE_DIR}/tls_index0_${mode}.jsonl")
   file(REMOVE "${trace}")  # --trace only creates a new file
@@ -36,7 +39,8 @@ file(REMOVE_RECURSE "${missing}")
 # running the image: with the override in effect it maps the image with the note about index 0.
 if(RUNNER)
   execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env "TMP=${missing}" "TEMP=${missing}" ${RUNNER} "${LOADER}" --dry-run "${GUEST}"
+    COMMAND ${CMAKE_COMMAND} -E env --unset=LEONIDA_TEST_DIR "TMP=${missing}" "TEMP=${missing}"
+            ${RUNNER} "${LOADER}" --dry-run "${GUEST}"
     TIMEOUT 90
     RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE error)
   if(code STREQUAL "0" AND NOT error MATCHES "module TLS index 0")
@@ -47,7 +51,8 @@ if(RUNNER)
 endif()
 foreach(mode run init dry-run)
   execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env "TMP=${missing}" "TEMP=${missing}" ${RUNNER} "${LOADER}" --${mode} "${GUEST}"
+    COMMAND ${CMAKE_COMMAND} -E env --unset=LEONIDA_TEST_DIR "TMP=${missing}" "TEMP=${missing}"
+            ${RUNNER} "${LOADER}" --${mode} "${GUEST}"
     TIMEOUT 90
     RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE error)
   set(reason "module TLS index 0 \\(the home clone of gta6rt_tls_host.dll cannot be loaded")
