@@ -320,6 +320,15 @@ pub(crate) fn aliasing_barrier(texture: &ID3D12Resource) -> windows::Win32::Grap
     aliasing_between(None, texture)
 }
 
+/// The interface pointer of `resource` (`None`: null) as a barrier holds it, borrowed: the barrier never releases
+/// it. (Not `transmute_copy(&resource)` of the `Option<&T>`: that copies the address of the reference, which is no
+/// interface pointer; the interface is the pointer inside `*resource`.)
+fn borrowed<T>(resource: Option<&T>) -> std::mem::ManuallyDrop<Option<T>> {
+    // SAFETY: an interface type is one pointer, `Option` of it null when none: the copy of `*resource` is the
+    // pointer it holds, and `ManuallyDrop` never gives its reference back.
+    resource.map_or(std::mem::ManuallyDrop::new(None), |r| unsafe { std::mem::transmute_copy(r) })
+}
+
 /// An aliasing barrier from `before` (`None`: any resource) to `texture`.
 pub(crate) fn aliasing_between(
     before: Option<&ID3D12Resource>,
@@ -334,8 +343,7 @@ pub(crate) fn aliasing_between(
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                // SAFETY: a borrowed pointer the barrier never releases (`None` is a null pointer).
-                pResourceBefore: unsafe { std::mem::transmute_copy(&before) },
+                pResourceBefore: borrowed(before),
                 // SAFETY: as above.
                 pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
             }),
@@ -891,5 +899,23 @@ mod tests {
         other_heap.place(1, 7, 0, 0x20000);
         other_heap.place(2, 8, 0, 0x20000);
         assert!(other_heap.sharing_with(&2, &[1]).is_empty(), "another heap shares nothing");
+    }
+
+    #[test]
+    fn a_borrowed_barrier_resource_is_the_interface_pointer_not_the_address_of_the_reference() {
+        // A stand-in for an interface: one non-null pointer, as `ID3D12Resource` is.
+        #[repr(transparent)]
+        struct Fake(std::ptr::NonNull<u8>);
+        let mut object = 0u8;
+        let fake = Fake(std::ptr::NonNull::from(&mut object));
+        let raw = |f: &Fake| f.0.as_ptr() as usize;
+        let held = borrowed(Some(&fake));
+        // SAFETY: the same one-pointer layout.
+        let held: usize = unsafe { std::mem::transmute_copy(&held) };
+        assert_eq!(held, raw(&fake));
+        assert_ne!(held, std::ptr::from_ref(&fake) as usize);
+        let none = borrowed::<Fake>(None);
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::mem::transmute_copy::<_, usize>(&none) }, 0);
     }
 }
