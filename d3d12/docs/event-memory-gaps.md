@@ -185,8 +185,25 @@ watching. Where ours differs:
 - `watch::our_write` does not exist here: `host::write_mapped` opens the guards itself (`watch::writing`).
 - `Out::Readback` (the class's reason) stands for the model's `Out::ReadbackObject`.
 - Not ported: the model's hardware test of the object (`readbacks/tests.rs`, needs `barriers` and a device); three
-  tests of the registry and the close's hash stand in. The textures' readback buffers (`copyback::buffers`,
-  `copyback::mapped`, `copyback::writes`) are the next step of this page.
+  tests of the registry and the close's hash stand in.
+- **The textures' readback buffers are not ported** (`copyback::buffers`, `copyback::mapped`, `copyback::writes`, the
+  textures' half of `copyback::behind`, `list::copy_into_block`, `barriers::bracket` / `record_textures`,
+  `resource::host_copy_made`). What stops the copy, found by reading both trees:
+  - `bracket` moves each host texture from the layout the runs leave it in to the copy-source layout and back; the
+    model knows that layout at the submission (`HostList::layouts_submitted`, from its enhanced-barrier tracking).
+    Ours has one `HostTexture::state` per texture, moved by the lists when they are recorded
+    (`HostList::transition_queued`), not when they are submitted; whether it is the state the runs leave at a
+    submission, with other lists being recorded, was not established, and a wrong guess is a validation error or a
+    lost device. It needs a per-submission capture of the textures' states first.
+  - Of its five cases only two have a caller without the model's front end: the read Map of a texture the host
+    writes (`resource::map`, `mapped`) and the item block. The three by-address cases (the ocean's region maps, the
+    water query targets, the water sets A and B) are asked by title functions the model's front end replaces whole;
+    ours has no such replacements, and its `texback` (the kinds of `LEONIDA_TEXTURE_BACK`) already lands those
+    textures into title memory, so the CPU reads of them are not lost today. Replacing `texback` by the buffers for
+    the read Map alone would change what the exposure targets and the trail map's grids read, with no way here to
+    tell it from a regression short of an in-game run.
+  - Left as the next step: the capture of states, then `buffers` with the read Map and the item block, then the
+    front end's replacements as optional detours (`leonida-loader`, the form of `wcheap_events`).
 - Frame line (info, once a second at most, `LEONIDA_EVENT_MEMORY`): `readback objects (LEONIDA_EVENT_MEMORY), per
   frame`: copies sent and landed, frames from send to landing, read locks by what they found, CPU writes found at a
   close, objects alive. Diagnostics builds add the model's check lines (hash of title memory at a read lock, compare
