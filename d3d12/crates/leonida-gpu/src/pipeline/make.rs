@@ -283,7 +283,9 @@ impl Pending {
     fn make(&self) {
         self.make_with(|| {
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = super::library::making_title(&self.key, || {
+                HostPipeline::new(&self.shaders, self.graphics.as_deref())
+            });
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
