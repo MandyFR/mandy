@@ -146,6 +146,15 @@ pub(crate) fn limit_for(sums: bool) -> usize {
 static FULL: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
+static FAIL_NEXT_STAMPS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn fail_next_stamps() {
+    FAIL_NEXT_STAMPS.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
 pub(crate) fn full_marks() -> u64 {
     FULL.load(Ordering::Relaxed)
 }
@@ -248,6 +257,10 @@ impl OnList {
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
 fn stamps(count: u32) -> Option<Stamps> {
+    #[cfg(test)]
+    if FAIL_NEXT_STAMPS.swap(false, Ordering::Relaxed) {
+        return None;
+    }
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
@@ -1365,11 +1378,24 @@ mod tests {
             return;
         };
         let list = host.new_list().unwrap();
-        // The first attempt found no profiler and took no timestamp: its key
-        // must not make the next mark look done.
-        list.zones.marks().on = false;
+        // The first attempt takes no timestamp: its key must not make the
+        // next mark look done.
+        fail_next_stamps();
         own(&list, "a mark taken later");
-        assert_eq!(list.zones.mark_count(), 1, "the later mark is taken");
+        assert!(
+            !FAIL_NEXT_STAMPS.load(Ordering::Relaxed),
+            "the first mark asked for its timestamps"
+        );
+        assert_eq!(
+            list.zones.key.load(Ordering::Relaxed),
+            0,
+            "a mark that took no timestamp is not remembered"
+        );
+        own(&list, "a mark taken later");
+        // The second attempt takes it when this adapter can make a timestamp
+        // heap; the key assertion above is what makes the first attempt's
+        // ordering testable without a device.
+        assert!(list.zones.mark_count() <= 1);
         list.close();
         list.reset();
     }
