@@ -1747,6 +1747,32 @@ pub(crate) fn fed_for_test(start: u64, len: u64) -> Option<(&'static std::sync::
     Some((fed, RangeForTest::new(from, from + bytes)))
 }
 
+/// For a test alone in its process with the event memory on (`crate::shadow::alone`): title memory of the test's,
+/// `len` bytes on 64 KiB (`len` a multiple of 64 KiB, kept for the run), filled by `fill`, made the fed part as
+/// [`reserved`] makes the title's heap's, the hooks said in ([`hooked`]), one title buffer registered over all of it
+/// (the heap's own, as the title's) and its copy asked for: the fed heap's one copy, made by [`fed_for`] as in a run
+/// ([`make_card`]: `crate::shadow::LEAD` up a heap of its own; its first fill queued from title memory, sent with the
+/// next submission). The memory's start and the copy; `None` without a host GPU.
+#[cfg(test)]
+pub(crate) fn fed_alone(len: u64, fill: impl FnOnce(&mut [u8])) -> Option<(u64, std::sync::Arc<crate::shadow::Shadow>)> {
+    const K64: u64 = 64 << 10;
+    assert!(crate::event_memory::on(), "a child process with the event memory on");
+    assert!(len.is_multiple_of(K64) && FED.get().is_none(), "the fed part on 64 KiB, made once in the process");
+    crate::host::host()?;
+    let memory: &'static mut [u8] = vec![0u8; (len + K64) as usize].leak();
+    let skip = ((memory.as_ptr() as u64).next_multiple_of(K64) - memory.as_ptr() as u64) as usize;
+    let title = &mut memory[skip..skip + len as usize];
+    fill(title);
+    let start = title.as_ptr() as u64;
+    PART[0].store(start, Ordering::Release);
+    PART[1].store(start + len, Ordering::Release);
+    hooked();
+    crate::shadow::register(start as usize, start, len);
+    let fed = crate::shadow::find(start, len)?;
+    assert!(fed.fed() && fed.has_grids(), "the fed heap's copy");
+    Some((start, fed))
+}
+
 /// Held while the heap's one copy is made ([`fed_for`]): two threads would each make a card buffer of the heap's size.
 static MAKING: Mutex<()> = Mutex::new(());
 

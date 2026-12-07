@@ -2302,12 +2302,22 @@ fn structured_bytes() -> bool {
 
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
 /// its buffer has, or one of the view's own bytes ([`off_elements`]).
+///
+/// A typed view of the fed heap (`crate::heapfeed`, the one copy with grids, `LEONIDA_EVENT_MEMORY`) keeps the fed
+/// heap's copy, as the model makes it (it has no copies of a view's own bytes): off its elements its shader view is
+/// made on a buffer of the same bytes on the element's grid ([`buffer_srv`], `crate::shadow::Shadow::on_element`) and
+/// its unordered view is null ([`buffer_uav`]). A copy of its own bytes would be a mirror of title memory that nothing
+/// brings up to date there (the write watch says nothing written in the fed part, `crate::watch::writes`) and that
+/// holds nothing shaders wrote in the card buffer.
 fn view_home(
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     start: u64,
     len: u64,
     (stride, raw, format): (u32, bool, u32),
 ) -> std::sync::Arc<crate::shadow::Shadow> {
+    if stride == 0 && !raw && shadow.has_grids() {
+        return shadow;
+    }
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
         return shadow;
     };
@@ -6269,20 +6279,31 @@ fn buffer_srv(
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    // The host buffer the view is made on: the copy, or for a typed view not on an element of it, a buffer of the same
+    // bytes on the element's grid where the copy has one (`Shadow::on_element`: the fed heap), with its bytes (the
+    // model's). Any other copy has no grid: such a view is left null, as before.
+    let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     if window.is_none() {
+        let mut start = offset;
         if element == 0 || offset % element != 0 {
-            once!(
-                offset,
-                element,
-                "buffer view not on an element of its host copy"
-            );
-            return None;
+            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+            let Some((grid, at, bytes)) = grid else {
+                once!(
+                    offset,
+                    element,
+                    "buffer view not on an element of its host copy"
+                );
+                return None;
+            };
+            start = at;
+            on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement += start / element;
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    let width = shadow.width();
+    let width = on_grid.as_ref().map_or_else(|| shadow.width(), |g| g.1);
+    let on = on_grid.as_ref().map_or(&shadow.buffer, |g| &g.0);
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -6302,8 +6323,9 @@ fn buffer_srv(
     }
     let host = host()?;
     // (a live buffer and a slot of our heap)
-    crate::byteviews::srv(&host.device, &shadow.buffer, &desc, at);
+    crate::byteviews::srv(&host.device, on, &desc, at);
     if let Some(twin) = twin {
+        // (On the buffer the view is made on: the twin shows the view's bytes.)
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
             desc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -6315,15 +6337,15 @@ fn buffer_srv(
             };
             // SAFETY: a live buffer and a slot of our heap.
             let start = unsafe {
-                crate::byteviews::srv(&host.device, &shadow.buffer, &desc, twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
+                crate::byteviews::srv(&host.device, on, &desc, twin);
+                on.GetGPUVirtualAddress() + first * 4
             };
             settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(on.clone()))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -8212,6 +8234,9 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 #[cfg(test)]
 mod listed_raw_tests;
+
+#[cfg(test)]
+mod fed_grid_tests;
 
 /// Why a buffer view the layer made reads nothing, from [`NO_COPY`] on (`crate::nullviews`, which counts them
 /// by the numbers here; the numbers below it are its own).

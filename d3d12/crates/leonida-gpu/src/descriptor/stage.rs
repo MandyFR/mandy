@@ -3006,4 +3006,83 @@ pub(crate) mod tests {
         assert!(bound_for(false));
         assert!(!bound_for(true));
     }
+
+    /// A typed view of 12-byte elements off its copy's elements in the fed heap is staged as a fresh making makes it
+    /// (`super::super::host::make`, the model's one maker of both): its staged slot keeps the buffer on the element's
+    /// grid (`crate::shadow::Shadow::on_element`) and holds the descriptor a fresh making of the view writes, and its
+    /// resolved copy is the fed heap's (nothing copied for it at a submission). Alone in a child process with the event
+    /// memory on, over a fed heap of the test's (`crate::heapfeed::fed_alone`). Red before: both were made on a copy of
+    /// the view's own bytes.
+    #[test]
+    fn a_typed_view_off_its_element_in_the_fed_heap_is_staged_as_it_is_made_fresh() {
+        use windows::core::Interface;
+        const NAME: &str = "descriptor::stage::tests::a_typed_view_off_its_element_in_the_fed_heap_is_staged_as_it_is_made_fresh";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
+        }
+        let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_heap) = super::super::host::staged_test_heap() else {
+            return; // no host GPU
+        };
+        let region = heap().expect("a staged region");
+        let Some((start, fed)) = crate::heapfeed::fed_alone(4 << 16, |_| ()) else {
+            return; // no host GPU
+        };
+        let host = crate::host::host().expect("a host");
+        // R32G32B32_FLOAT from element 2, 100 elements, of the title buffer of 4,096 bytes 65,540 bytes into the copy
+        // (8 bytes past one of its 12-byte elements).
+        let base = start + (64 << 10) + 4;
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (BUFFER, 4096);
+        let mut desc = [0u32; 16];
+        desc[..9].copy_from_slice(&[6, 1, 5768, 0, 2, 0, 100, 0, 0]);
+        (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+        let view = View::Placed(false, resource, desc);
+        let [i, generation] = super::super::words_for(view.clone());
+        let r = Record { i, generation, carried: [0; 5] };
+        let mut live = Live::default();
+        live.begin();
+        let Got::Staged(taken) = take(&r, &live) else {
+            panic!("staged");
+        };
+        let Shows::Kept(kept) = taken.shows else {
+            panic!("a kept view");
+        };
+        let kept = live_ref(kept);
+        let (grid, ..) = fed.on_element(base, 12).expect("a buffer on the element's grid");
+        assert_eq!(
+            kept.staged.resource.as_ref().map(Interface::as_raw),
+            Some(grid.as_raw()),
+            "the staged view keeps the grid's buffer"
+        );
+        assert!(
+            kept.resolved.as_ref().is_some_and(|(copy, ..)| Arc::ptr_eq(copy, &fed)),
+            "its resolved copy is the fed heap's"
+        );
+        // The same view made fresh in a slot of the CPU's.
+        // SAFETY: plain creation and queries of a live heap.
+        let (fresh, step) = unsafe {
+            let fresh: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .expect("a descriptor heap");
+            (fresh, host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize)
+        };
+        // SAFETY: a live heap.
+        let at = unsafe { fresh.GetCPUDescriptorHandleForHeapStart() };
+        let made = super::super::host::make(&view, at, None);
+        assert!(made.as_ref().is_some_and(|(k, _)| k.as_ref().map(Interface::as_raw) == Some(grid.as_raw())), "made fresh on the grid");
+        let bytes = |at: usize| {
+            let mut b = vec![0u8; step];
+            assert!(crate::host::read_into(at as *const u8, &mut b), "a slot's bytes read");
+            b
+        };
+        assert_eq!(bytes(cpu(region, kept.staged.slot).ptr), bytes(at.ptr), "the staged slot holds the fresh making's descriptor");
+        live.end();
+    }
 }

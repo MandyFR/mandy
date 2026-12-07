@@ -5647,7 +5647,6 @@ impl Shadow {
 
     /// Whether the copy's bytes can be had in a buffer on another element
     /// grid ([`Shadow::on_element`]): the fed heap.
-    #[allow(dead_code)] // asked by the typed views of the fed heap (`crate::descriptor::host`), not ported yet
     pub(crate) fn has_grids(&self) -> bool {
         self.lines.is_some()
     }
@@ -5680,8 +5679,10 @@ impl Shadow {
     /// below it: its buffer starts in the [`LEAD`] lines below the copy,
     /// whose bytes no view reads (a view begins in the copy). Every other
     /// copy is a buffer of its own with no heap to place in: its views off
-    /// its elements are left null.
-    #[allow(dead_code)] // asked by the typed views of the fed heap (`crate::descriptor::host`), not ported yet
+    /// its elements are left null (in the model; ours makes them on a copy
+    /// of their own bytes, `crate::descriptor::host` `view_home`, but for
+    /// the fed heap's). Unordered views off an element are not made here at
+    /// all (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
         let offset = address.checked_sub(self.start)?;
