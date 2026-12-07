@@ -1242,6 +1242,18 @@ fn alone_now(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>
     clamped_alone(args, count, in_place_order(), card_side_alone() || card_side_kept_alone(batches()))
 }
 
+/// For the census (`crate::indirect::census`, `LEONIDA_INDIRECT_CENSUS=1`): why [`alone_now`] clamps alone an execution
+/// whose arguments lie in `args` and its count (if it has one) in `count`. `in_place` where either is title memory in
+/// place, `card_side` where they are card-side copies only (kept alone by [`card_side_alone`] or by the batch setting,
+/// [`card_side_kept_alone`]), so that the line says which of the two an A/B of those measured.
+fn alone_reason(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>) -> crate::indirect::census::Why {
+    if args.title_in_place() || count.is_some_and(crate::shadow::Shadow::title_in_place) {
+        crate::indirect::census::Why::InPlace
+    } else {
+        crate::indirect::census::Why::CardSide
+    }
+}
+
 /// Whether the batch setting `mode` ([`batches`]) keeps the records of card-side copies in place out of its batches,
 /// clamped alone as they were before they were told apart from title memory in place ([`alone_now`]): 2 and 3.
 ///
@@ -8249,6 +8261,7 @@ impl State {
                 // (A clamp of no record records barriers but no dispatch: not a pass counted.)
                 if records > 0 {
                     crate::indirect::census::single(kind, count.is_some(), || {
+                        let alone = alone.then(|| alone_reason(&args, counter.as_ref().map(|(s, _)| &**s)));
                         crate::indirect::census::why(alone, batches(), max, count.is_some())
                             .or(refused)
                             .expect("a single pass has a reason: a condition, or the batch that refused it")
@@ -8584,8 +8597,10 @@ mod batch_tests {
 #[cfg(test)]
 mod card_side_tests {
     use super::{
-        Batch, State, alone_now, batch_spans, batch_stale, batches, card_side_alone, clamped_alone, in_place_order,
+        Batch, State, alone_now, alone_reason, batch_spans, batch_stale, batches, card_side_alone, clamped_alone,
+        in_place_order,
     };
+    use crate::indirect::census::Why;
     use crate::inplace::tests::{warp, warp_placed};
     use crate::shadow::Shadow;
     use std::sync::Arc;
@@ -8661,6 +8676,22 @@ mod card_side_tests {
         assert!(alone_now(&title, None), "a record in title memory in place is clamped alone");
         assert!(alone_now(&fed, Some(&*title)), "a card-side record counted in title memory in place");
         assert!(!alone_now(&fed, Some(&*object)), "a card-side record counted in a card-side copy");
+    }
+
+    /// For `LEONIDA_INDIRECT_CENSUS` an execution clamped alone counts under `in_place` when its arguments or its count
+    /// lie in title memory in place, and under `card_side` when they lie in card-side copies only (kept alone by
+    /// `LEONIDA_CLAMP_CARD_SIDE_ALONE` or by batch setting 2 or 3), so that an A/B of the switch says what it measured.
+    #[test]
+    fn a_card_side_record_clamped_alone_is_counted_apart() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let [fed, object, title, _] = places(&device);
+        assert_eq!(alone_reason(&fed, None), Why::CardSide, "the fed heap");
+        assert_eq!(alone_reason(&object, None), Why::CardSide, "a buffer object");
+        assert_eq!(alone_reason(&fed, Some(&*object)), Why::CardSide, "counted in a card-side copy");
+        assert_eq!(alone_reason(&title, None), Why::InPlace, "title memory in place");
+        assert_eq!(alone_reason(&fed, Some(&*title)), Why::InPlace, "counted in title memory in place");
+        assert_eq!(alone_reason(&title, Some(&*fed)), Why::InPlace, "title memory in place, counted in the fed heap");
     }
 
     /// Whether this is the child process that runs test `name` alone, with `env` set; in the parent, runs it there
