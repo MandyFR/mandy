@@ -498,7 +498,7 @@ fn place(device: &ID3D12Device, at: u64, end: u64, start: u64) -> Result<crate::
     let buffer = place_plain(device, &t.heap, at - t.start as u64, end - at).map_err(|e| e.to_string())?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(crate::inplace::Placed { buffer, heap: t.heap.clone(), gpu, bias: start - at })
+    Ok(crate::inplace::Placed { buffer, heap: t.heap.clone(), gpu, bias: start - at, card_side: true })
 }
 
 /// The chunks of a twin from `start` with `chunks` of them that hold `[at, at + len)` (a `len` of 0

@@ -1115,7 +1115,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
             crate::inplace::counted(window, len);
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-            Some(crate::inplace::Placed { buffer, heap: f.heap.clone(), gpu, bias: start - at })
+            Some(crate::inplace::Placed { buffer, heap: f.heap.clone(), gpu, bias: start - at, card_side: true })
         }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();

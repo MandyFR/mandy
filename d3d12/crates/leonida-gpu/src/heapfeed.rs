@@ -1676,7 +1676,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
             // SAFETY: a live buffer.
             let gpu = unsafe { c.buffer.GetGPUVirtualAddress() } + bias;
             crate::inplace::counted(window, len);
-            Some(crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias })
+            Some(crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias, card_side: true })
         }
         Err(why) => {
             refused(start, len, why);
@@ -1723,7 +1723,7 @@ pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shad
             let gpu = unsafe { c.buffer.GetGPUVirtualAddress() };
             let whole = (c.end - c.start) as u64;
             crate::inplace::counted(false, whole);
-            let placed = crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias: 0 };
+            let placed = crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias: 0, card_side: true };
             let fed = std::sync::Arc::new(crate::shadow::Shadow::fed_copy(placed, c.start as u64, whole));
             let _ = FED.set(fed.clone());
             Some(fed)
