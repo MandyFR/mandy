@@ -1459,7 +1459,23 @@ fn take_carried(c: &Carried) -> Option<Taken> {
 
 /// The frame number a use is noted at.
 fn now() -> u64 {
-    crate::frame::current() + 1
+    frame() + 1
+}
+
+/// Frames begun so far (`crate::frame::current`); in a test, the calling thread's own if it set one
+/// (`TEST_FRAME`), so that a test of what is done once a frame moves no other test's frames.
+fn frame() -> u64 {
+    #[cfg(test)]
+    if let Some(frame) = TEST_FRAME.get() {
+        return frame;
+    }
+    crate::frame::current()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// See [`frame`]. Plain data, no destructor.
+    static TEST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// A use at frame `now` noted in `used`: written only if it is another
@@ -2016,7 +2032,7 @@ impl Mine {
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
     fn begin(&mut self) {
-        let frame = crate::frame::current();
+        let frame = frame();
         if frame != self.framed_in || self.made >= FRAMED_MOST {
             self.next_set(frame);
         }
@@ -2189,7 +2205,7 @@ fn range(view: &View) -> Option<(u64, u64)> {
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
-    let frame = crate::frame::current();
+    let frame = frame();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
@@ -2890,25 +2906,22 @@ mod tests {
         let memory: &'static [u8] = vec![0u8; 5 << 16].leak();
         let (idle, used) = (entry_record(placed_buffer_view(&memory[..3 << 16])), entry_record(placed_buffer_view(&memory[2 << 16..])));
         assert_ne!(idle.i, used.i);
+        // Frames of this thread's own, far past the run's (`TEST_FRAME`): the frames of other tests do not move.
+        let base = crate::frame::current() + (1 << 40);
+        TEST_FRAME.set(Some(base));
         let mut live = Live::default();
         live.begin();
         assert!(matches!((take(&idle, &live), take(&used, &live)), (Got::Staged(_), Got::Staged(_))), "staged");
         live.end();
-        for _ in 0..IDLE_FRAMES + SWEEP_FRAMES {
-            crate::frame::test_advance();
-        }
-        let before = crate::frame::current();
+        TEST_FRAME.set(Some(base + IDLE_FRAMES + SWEEP_FRAMES));
         live.begin();
         assert!(matches!(take(&used, &live), Got::Staged(_)), "used now");
         live.end();
         sweep();
-        // (Other tests move the frame too: the used one is looked at only if it moved less than the idle time.)
-        let moved = crate::frame::current() - before;
+        TEST_FRAME.set(None);
         live.begin();
         assert!(find(&idle, &live).is_none(), "an idle view is let go");
-        if moved < IDLE_FRAMES {
-            assert!(find(&used, &live).is_some(), "a view used lately stays");
-        }
+        assert!(find(&used, &live).is_some(), "a view used lately stays");
         live.end();
     }
 

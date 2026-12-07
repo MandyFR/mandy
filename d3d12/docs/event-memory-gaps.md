@@ -1030,6 +1030,14 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
 the binds of `draw.rs` are not done, so nothing takes or finds a staged view yet (`take`, `find`, `quick`, `Live` have
 no caller, and the module keeps its `allow(dead_code)`).
 
+- **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
+  reads the constants of a table's constant view in place when they lie in the fed graphics heap
+  (`table_constants`: `heapfeed::holds`, then `Constants::InHeap`, an offset in the heap view the list names), and
+  resolves a buffer view's copy there with no lookup (`Memo::find`: `heapfeed::copy_holding`). Ours calls neither:
+  a fresh table's constant view is made in a dynamic slot over the constants' host copy (`HostHeap::constant_at`),
+  and every copy is found through `shadow::find`. Both belong to the binds' second part (the heap view, `heap_view_slot`); a possible saving
+  of the draw's CPU time, to be measured then.
+
 - **Slot numbers (imposed).** The model's `SLOT_TABLES` is 252 and its `SLOT_SHIFTS` 253. Here 252 is
   `SLOT_TABLE_STRIDES`, read by the translator already, so changing it would change its output for every shader: only
   moving `SLOT_TABLES` off 252 is forced. 253 is our `SLOT_FAULTS` (a root UAV); a root SRV of the same number would

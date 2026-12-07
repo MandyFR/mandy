@@ -10485,7 +10485,7 @@ mod stage_change_tests {
     #[test]
     fn a_buffers_registration_and_release_are_told_with_the_switch_on() {
         // An address no other test uses.
-        let start = 0x7400_0000_0000u64;
+        let start = 0x6a00_0000_0000u64;
         crate::event_memory::ON_IN_TEST.set(true);
         let before = crate::descriptor::stage::seq();
         super::register(0x5150, start, 0x1000);
@@ -10504,7 +10504,7 @@ mod stage_change_tests {
     #[test]
     fn a_taken_buffers_takeover_and_its_letting_go_are_told_with_the_switch_on() {
         // An address no other test uses.
-        let start = 0x7410_0000_0000u64;
+        let start = 0x6a10_0000_0000u64;
         crate::event_memory::ON_IN_TEST.set(true);
         let before = crate::descriptor::stage::seq();
         super::insert(0x5151, start, 0x2000, super::Registered::Taken(false));
@@ -10521,7 +10521,7 @@ mod stage_change_tests {
     #[test]
     fn a_buffer_object_leaving_its_class_is_told() {
         // An address no other test uses.
-        let start = 0x7420_0000_0000usize;
+        let start = 0x6a20_0000_0000usize;
         let object = crate::event_bufobj::Object::new(start, 0x1000, 0, 0, crate::event_bufobj::Heap::WcHeap, false);
         let before = crate::descriptor::stage::seq();
         object.leave(crate::event_bufobj::Leave::LayerWrite);
@@ -10532,9 +10532,18 @@ mod stage_change_tests {
     /// With the event memory on, a window of memory outside buffers made for an ask is told to the staged views.
     #[test]
     fn a_window_made_is_told_with_the_switch_on() {
-        // (Kept for the run, as title memory is: the window stays in the tables.)
-        let memory: &'static [u8] = vec![0u8; 3 << 16].leak();
-        let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+        use windows_sys::Win32::System::Memory as mem;
+        // A window is told when it is made, and windows are cells of `WINDOW` bytes: the ask is in a cell no other
+        // test's memory shares, a fresh one at an address no test uses (none there: skipped), kept for the run as
+        // title memory is (the window stays in the tables).
+        const CELL: usize = 0x6a30_0000_0000;
+        // SAFETY: a fresh reservation of ours, kept for the run.
+        let made = unsafe { mem::VirtualAlloc(CELL as *const _, super::WINDOW as usize, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+        if made.is_null() {
+            eprintln!("the address {CELL:#x} is taken in this process: the test is skipped");
+            return;
+        }
+        let at = CELL as u64 + (64 << 10);
         crate::event_memory::ON_IN_TEST.set(true);
         let before = crate::descriptor::stage::seq();
         let found = super::find(at, 256);
