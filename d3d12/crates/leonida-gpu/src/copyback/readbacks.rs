@@ -734,7 +734,11 @@ pub(crate) fn line(frames: f64) {
     let per = |i: usize| d[i] as f64 / frames;
     let (alive, bytes) = objects().values().fold((0u64, 0u64), |(n, b), rb| (n + 1, b + rb.len as u64));
     tracing::info!(
-        "readback objects (LEONIDA_EVENT_MEMORY), per frame: {:.2} copies sent behind the submissions ({:.3} MB), {:.2} landed          (frames from send to landing {:.2} on average, {} at most since the start), {:.2} not written (released {:.2},          not mapped {:.2}); read locks {:.2} (every copy landed {:.2}, a copy in the air {:.2}, none landed {:.2}, never          written {:.2}); CPU writes found at a close {:.2} ({:.3} MB); {alive} alive, {:.2} MB; no read-back buffer {} / no          list {} since the start",
+        "readback objects (LEONIDA_EVENT_MEMORY), per frame: {:.2} copies sent behind the submissions ({:.3} MB), \
+         {:.2} landed (frames from send to landing {:.2} on average, {} at most since the start), {:.2} not written \
+         (released {:.2}, not mapped {:.2}); read locks {:.2} (every copy landed {:.2}, a copy in the air {:.2}, none \
+         landed {:.2}, never written {:.2}); CPU writes found at a close {:.2} ({:.3} MB); {alive} alive, {:.2} MB; no \
+         read-back buffer {} / no list {} since the start",
         per(COPIES),
         d[COPY_BYTES] as f64 / 1e6 / frames,
         per(LANDED),

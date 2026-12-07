@@ -3801,6 +3801,45 @@ fn set_root_size_sink() {
     });
 }
 
+/// `LEONIDA_EVENT_MEMORY`: the entries the loader's replacements of the title's CPU views of the textures the card
+/// writes call (`leonida_loader::event_copyback`): the textures' readback buffers and the items' blocks
+/// (`leonida_gpu::copyback::buffers`), and in diagnostics builds the check of their reads (`leonida_gpu::copyback::check`).
+#[cfg(windows)]
+fn set_copyback_sink() {
+    use leonida_gpu::copyback::buffers::{self, Case};
+    use leonida_loader::event_copyback as front;
+    if !leonida_loader::heap_events::asked() {
+        return;
+    }
+    front::set_sink(front::Sink {
+        texture_buffer: |resource, case| {
+            let case = match case {
+                front::Case::RegionMap => Case::RegionMap,
+                front::Case::QueryTarget => Case::QueryTarget,
+                front::Case::WaterTarget => Case::WaterTarget,
+            };
+            buffers::texture_buffer(resource, case)
+        },
+        card_written: buffers::card_written,
+        item_block: buffers::item_block,
+        item_copy: buffers::item_copy,
+        item_free: buffers::item_free,
+        #[cfg(feature = "diagnostics")]
+        read_buffer: leonida_gpu::copyback::check::read_buffer,
+        #[cfg(feature = "diagnostics")]
+        read_views: leonida_gpu::copyback::check::read_views,
+        #[cfg(feature = "diagnostics")]
+        read_water: |set, cpus, written| {
+            use leonida_gpu::copyback::check::{WaterSet, read_water};
+            let set = match set {
+                front::WaterSet::A => WaterSet::A,
+                front::WaterSet::B => WaterSet::B,
+            };
+            read_water(set, cpus, written);
+        },
+    });
+}
+
 pub(crate) fn module() -> HleModule {
     register_commit_posts();
     #[cfg(windows)]
@@ -3808,7 +3847,8 @@ pub(crate) fn module() -> HleModule {
         set_heap_sink();
         set_buffer_object_sink();
         set_root_size_sink();
-        // The three groups of hooks were placed when the image was loaded and the three sinks are given now: say once
+        set_copyback_sink();
+        // The four groups of hooks were placed when the image was loaded and the four sinks are given now: say once
         // what is in and whether the heap is taken over (`LEONIDA_EVENT_MEMORY`).
         let why = if leonida_gpu::event_memory::twin_keeps_heap() {
             "LEONIDA_HEAP_TWIN keeps it, the two exclude each other"
@@ -3900,6 +3940,50 @@ mod tests {
     }
 
     use super::*;
+
+    /// Runs `name` of this module (ignored in a plain run) in a child process of this test binary, with
+    /// `LEONIDA_EVENT_MEMORY` set or removed: the switch is read once per process.
+    #[cfg(windows)]
+    fn in_child(name: &str, switch: bool) {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        child.args(["--exact", &format!("modules::xmem::tests::{name}"), "--ignored", "--test-threads=1"]);
+        if switch {
+            child.env(leonida_loader::heap_events::EVENT_MEMORY_ENV, "1");
+        } else {
+            child.env_remove(leonida_loader::heap_events::EVENT_MEMORY_ENV);
+        }
+        let out = child.output().expect("the child process runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("1 passed"), "the child did not run exactly 1 test:\n{stdout}");
+        assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The copies back's entries are given to the loader with `LEONIDA_EVENT_MEMORY` (its replacements take them at
+    /// their first call), and without it nothing is given: no work and no state when the switch is unset.
+    #[cfg(windows)]
+    #[test]
+    fn the_copies_back_sink_is_given_only_with_the_switch() {
+        in_child("copyback_sink_with_the_switch", true);
+        in_child("copyback_sink_without_the_switch", false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "runs in a child process of the_copies_back_sink_is_given_only_with_the_switch"]
+    fn copyback_sink_with_the_switch() {
+        assert!(leonida_loader::heap_events::asked());
+        set_copyback_sink();
+        assert!(leonida_loader::event_copyback::sink_given());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "runs in a child process of the_copies_back_sink_is_given_only_with_the_switch"]
+    fn copyback_sink_without_the_switch() {
+        assert!(!leonida_loader::heap_events::asked());
+        set_copyback_sink();
+        assert!(!leonida_loader::event_copyback::sink_given());
+    }
 
     /// The 32-bit requests are placed in the window of 2-4 GiB, every other in the title's range;
     /// a request at an address goes where the address lies.

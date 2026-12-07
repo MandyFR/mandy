@@ -80,6 +80,10 @@ pub mod wcheap_events;
 pub mod rootsize_events;
 #[cfg(windows)]
 pub mod event_hooks;
+// Leonida: LEONIDA_EVENT_MEMORY, the title's CPU views of the textures the card writes read through the GPU layer's
+// readback buffers (the copies back's replacements, all or none).
+#[cfg(windows)]
+pub mod event_copyback;
 // Leonida: two faults of the title fixed in its code: the audio mix's lock without an output (`LEONIDA_AUDIO_MIX_UNLOCK`,
 // on unless 0) and the rain height range read with its view (`LEONIDA_RAIN_RANGE=1`).
 #[cfg(windows)]
@@ -156,7 +160,7 @@ pub use relocate::{MoveError, Moved, function_ends, move_data};
 #[cfg(windows)]
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 #[cfg(windows)]
-pub use tls::title_tls_index;
+pub use tls::{title_tls_block, title_tls_index};
 #[cfg(windows)]
 pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, before_hooks, load, load_title_dll,

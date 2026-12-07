@@ -1389,6 +1389,9 @@ struct Hosted {
     /// The title wrote it by a lock although its contents are the host's: from that unlock on its lock writes
     /// are its content events (`crate::texevents` `lock_written`).
     locked: std::sync::atomic::AtomicBool,
+    /// The host wrote it by a copy or resolve (`crate::texture::host_written`):
+    /// its contents are on the host, not in title memory.
+    host_written: std::sync::atomic::AtomicBool,
 }
 
 /// A first level whose [`base_level`] [`Hosted::base_levels`] does not keep yet.
@@ -3498,9 +3501,8 @@ impl HostTexture {
         self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Diagnostics: a list records it in a write state.
+    /// Diagnostics: a list records it in a write state ([`HostTexture::list_wrote`]).
     #[cfg(feature = "diagnostics")]
-    #[allow(dead_code)] // told by the lists' recording of a write state when the texture block is wired
     pub(crate) fn note_list_write(&self) {
         self.list_wrote.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -4087,6 +4089,7 @@ fn new_resource(
             base_levels: [const { std::sync::atomic::AtomicU8::new(NOT_KEPT) }; 16],
             evented: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
+            host_written: std::sync::atomic::AtomicBool::new(false),
         },
     })
 }
@@ -4460,6 +4463,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
     *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
     *resource.host.made_base.get_mut() = 0;
+    resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -5244,6 +5248,20 @@ pub(crate) fn shape(this: This) -> String {
         "{dimension} {}x{}x{} levels {} format {} flags {:#x} samples {}",
         d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.flags, d.sample_count
     )
+}
+
+/// Whether the host wrote texture `this` by a copy or resolve
+/// ([`Hosted::host_written`]). `this` is a live resource.
+#[cfg(windows)]
+pub(crate) fn host_wrote(this: This) -> bool {
+    !this.is_null() && resource(this).host.host_written.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The host writes texture `this` by a copy or resolve: whether it had not
+/// before.
+#[cfg(windows)]
+pub(crate) fn note_host_written(this: This) -> bool {
+    !this.is_null() && !resource(this).host.host_written.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A title texture's host copy if it is made, without making it (the name the texture block uses; [`made_copy`]).
