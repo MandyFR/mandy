@@ -20,7 +20,8 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   placement; `holding` finds the buffer that holds an ask, as theirs). Where ours differs: the one `Shadow` is the
   placed shape (`Shadow::fed_copy`, see "The copy queue's sends as the model's" below: `in_place()` true, nothing copied
   either way), with the model's `fed` flag and element-grid buffers (`Lines`, `on_element`) but not its `owned` shape. Still not ported: `holding_span`, `Kept` and the thread's kept answers (the model keeps them
-  in a `thread_local` with a destructor, which this tree does not allow; ours keeps `FOUND`, weak answers by hash, as before),
+  in a `thread_local` with a destructor, which this tree does not allow; ours keeps `FOUND`, weak answers by hash, as before,
+  in tables under a lock with the switch on, see "The copy queue's sends as the model's"),
   `Plan` and `Seen` (ours makes the other copies of `lookup` with the table's write lock held, where the model decides
   under the read lock, makes with none and stores under the write lock), and `copy_holding`. A raw view with no length
   now reaches to the end of the heap (`Shadow::left`, as in the model), not to the end of its buffer. The typed-view grid
@@ -797,6 +798,12 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     tells in-place copies apart in `draw`, `card_steps`, `cross` and `place` (`in_place()`): the owned shape would send
     those readers to a null pointer (the class of crash `Shadow::of_pieces` had, see above). `has_grids` and `on_element`
     have no caller yet (the typed views of the fed heap in `descriptor::host` are not ported).
+  - `shadow::FOUND` (ours, not the model's: the last answers of `lookup` by a hash of the ask) is a `thread_local` of a
+    `Vec`, which gives every thread that asks a destructor run at its exit, which the title's threads must not get
+    (`0xC0000409`). With the switch on it is plain data instead: `FOUND_TABLES`, tables under a lock by
+    `host::thread_id()` (16 tables, at most 16 threads each, the smallest ids go), as `Kept`; the `thread_local` is
+    then never touched. Without the switch it stays as it was (default unchanged). The answers are the same (weak, by
+    the same hash, ended by the same count); the cost is a lock a thread takes alone in most asks (its table's).
   - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
     such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
 

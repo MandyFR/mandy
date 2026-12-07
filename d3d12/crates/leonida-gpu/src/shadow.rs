@@ -7943,8 +7943,43 @@ thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
     /// ask: the same buffers are asked about draw after draw, from five
     /// threads, each time through the map's lock and a dozen of its nodes
-    /// (7 % of the recording threads' time, profile waits-1).
+    /// (7 % of the recording threads' time, profile waits-1). With
+    /// `LEONIDA_EVENT_MEMORY` on, [`FOUND_TABLES`] instead (never touched
+    /// then, so no thread gets its destructor).
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`FOUND`] with `LEONIDA_EVENT_MEMORY` on: the same answers, in tables under a lock by the thread's id
+/// ([`crate::host::thread_id`]), in [`FOUND_SHARDS`] tables so that threads take their lock alone. Not a `thread_local`
+/// with a destructor, which the title's threads must not get (a thread-exit callback of ours aborts the title with
+/// `0xC0000409`): plain data under a lock, as [`KEPT_ANSWERS`]. A thread that ended leaves its answers (weak, they hold
+/// no copy): a table keeps at most [`FOUND_THREADS`] threads' (the smallest ids go).
+const FOUND_SHARDS: usize = 16;
+const FOUND_THREADS: usize = 16;
+type FoundTable = BTreeMap<u32, Vec<Found>>;
+static FOUND_TABLES: [Mutex<FoundTable>; FOUND_SHARDS] = [const { Mutex::new(BTreeMap::new()) }; FOUND_SHARDS];
+
+/// What thread `thread` remembers in [`FOUND_TABLES`] of an ask while `changed` is the count, if it still stands.
+fn table_found(thread: u32, address: u64, len: u64, changed: u64) -> Option<Arc<Shadow>> {
+    let table = FOUND_TABLES[thread as usize % FOUND_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+    let (a, n, at, shadow) = table.get(&thread)?.get(found_at(address, len))?;
+    ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+}
+
+/// Thread `thread` remembers in [`FOUND_TABLES`] an answer given while `changed` was the count.
+fn table_remember(thread: u32, address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+    let mut table = FOUND_TABLES[thread as usize % FOUND_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+    if !table.contains_key(&thread) {
+        while table.len() >= FOUND_THREADS {
+            let Some(first) = table.keys().next().copied() else { break };
+            table.remove(&first);
+        }
+    }
+    let f = table.entry(thread).or_default();
+    if f.is_empty() {
+        f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+    }
+    f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
 }
 
 /// Whether [`FOUND`] is kept (`LEONIDA_QUICK_FIND=0`: not).
@@ -7960,11 +7995,15 @@ fn found_at(address: u64, len: u64) -> usize {
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let shadow = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
-    })?;
+    let shadow = if crate::event_memory::on() {
+        table_found(crate::host::thread_id(), address, len, changed)
+    } else {
+        FOUND.with(|f| {
+            let f = f.borrow();
+            let (a, n, at, shadow) = f.get(found_at(address, len))?;
+            ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        })
+    }?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
@@ -7973,6 +8012,10 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Remembers an answer given while `changed` was the count.
 fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+    if crate::event_memory::on() {
+        table_remember(crate::host::thread_id(), address, len, changed, shadow);
+        return;
+    }
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
@@ -10232,6 +10275,41 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod found_table_tests {
+    use super::*;
+
+    /// An answer a thread remembers is found by that thread while the table is as it was, and by no other thread.
+    #[test]
+    fn a_thread_finds_its_own_answer_while_nothing_changed() {
+        let mut bytes = vec![0u8; 256];
+        let shadow = Shadow::unbacked(0x7400_0000_0000, bytes.as_mut_ptr(), 256, false);
+        let thread = 0x6100_0001;
+        table_remember(thread, 0x7400_0000_0000, 64, 5, &shadow);
+        assert!(table_found(thread, 0x7400_0000_0000, 64, 5).is_some_and(|s| Arc::ptr_eq(&s, &shadow)));
+        assert!(table_found(thread, 0x7400_0000_0000, 64, 6).is_none(), "the table changed since");
+        assert!(table_found(thread + 1, 0x7400_0000_0000, 64, 5).is_none(), "another thread's");
+        assert!(table_found(thread, 0x7400_0000_0040, 64, 5).is_none(), "another ask");
+    }
+
+    /// A table keeps at most `FOUND_THREADS` threads' answers: the smallest id goes for a new thread.
+    #[test]
+    fn a_table_keeps_the_answers_of_sixteen_threads() {
+        let mut bytes = vec![0u8; 256];
+        let shadow = Shadow::unbacked(0x7500_0000_0000, bytes.as_mut_ptr(), 256, false);
+        // Ids of one table, above any other test's.
+        let first = 0x6200_0000u32;
+        let ids: Vec<u32> = (0..=FOUND_THREADS as u32).map(|k| first + k * FOUND_SHARDS as u32).collect();
+        for &id in &ids {
+            table_remember(id, 0x7500_0000_0000, 32, 9, &shadow);
+        }
+        assert!(table_found(ids[0], 0x7500_0000_0000, 32, 9).is_none(), "the smallest id went");
+        for &id in &ids[1..] {
+            assert!(table_found(id, 0x7500_0000_0000, 32, 9).is_some(), "thread {id:#x}");
+        }
     }
 }
 
