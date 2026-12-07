@@ -30,7 +30,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_D3D12_DRED` | off unless set and not `0` |  | yes | yes | `leonida/replay.rs` +8 | Whether device-removed data is on (`LEONIDA_D3D12_DRED`, diagnostics builds). |
 | `LEONIDA_DLSS_DIR` | see the code |  | yes |  | `leonida/leonida.rs` +3 | ... `LEONIDA_DLSS_SDK`, and `nvngx_dlss.dll` is looked for in `LEONIDA_DLSS_DIR` (else beside the executable).... |
 | `LEONIDA_DUMP_MATCH` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_DUMP_MATCH=&lt;dir&gt;;&lt;text&gt;\|&lt;text&gt;...`: the containers whose line holds one of the texts (a name, `#hash`), as the title has them. |
-| `LEONIDA_DXIL` | see the code |  |  |  | `leonida/main.rs` +1 | The DLL is found at `LEONIDA_DXIL` if set, else the newest Windows SDK's `bin\&lt;version&gt;\x64\dxil.dll`, else wherever `LoadLibrary` finds it. |
+| `LEONIDA_DXIL` | see the code |  |  |  | `leonida/main.rs` +2 | The DLL is found at `LEONIDA_DXIL` if set, else the newest Windows SDK's `bin\&lt;version&gt;\x64\dxil.dll`, else wherever `LoadLibrary` finds it. |
 | `LEONIDA_EMIT_DUMP` | see the code |  |  |  | `leonida/translate.rs` +2 | `LEONIDA_EMIT_DUMP` with `--list`: every emitted shader as a file. |
 | `LEONIDA_FAIL_DUMP` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_FAIL_DUMP=&lt;dir&gt;`: the first 3 containers of each failure reason, as the title has them (`.cdxil`), to work on a translator gap offline |
 | `LEONIDA_FFX_SAFE_JITTER` | see the code |  |  | yes | `leonida/run.rs` +1 | `LEONIDA_FFX_SAFE_JITTER=0` gives back what was before: a refused context stays refused and the title's own jitter queries are not checked. |
@@ -516,7 +516,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SEND_CHANGED` | see the code | yes |  | yes | `leonida-gpu/host.rs` +1 | Whether a refresh of a copy in the card's memory takes, and sends up, the dwords that title memory changed and no others (`LEONIDA_SEND_CHANGED=1`; off: the 64 KiB pages written since it last took them, whole). |
 | `LEONIDA_SEND_OWN` | see the code |  |  |  | `leonida-gpu/host/send.rs` | What goes up to copies in the card's memory goes up as it was when its submission was prepared (`LEONIDA_SEND_OWN`, on by default; `0`: as before). |
 | `LEONIDA_SEND_TAKE_BESIDE` | see the code | yes |  | yes | `leonida-gpu/host.rs` +1 | ...re waited for before that list is closed ([`Own::settle`]; `LEONIDA_SEND_TAKE_BESIDE=0`: waited for in `take`, as before; `check`: the bytes are compared with where they came from when they are waited for, which reads up... |
-| `LEONIDA_SHADER_SAVE` | see the code |  |  |  | `leonida-gpu/pipeline.rs` +1 | `LEONIDA_SHADER_SAVE=&lt;dir&gt;`: each shader as the title gave it (`.cdxil`) and as translated (`.dxil`), by the hash crash reports name it with |
+| `LEONIDA_SHADER_REPLACE` | see the code |  |  |  | `leonida-gpu/pipeline.rs` +2 | `LEONIDA_SHADER_REPLACE=&lt;dir&gt;`: a program of the player's own in `dir` in place of a translated one, as `&lt;dir&gt;/&lt;hash&gt;.&lt;stage&gt;[.mask&lt;row&gt;].dxil`, the name `LEONIDA_SHADER_SAVE` gives the translation. |
+| `LEONIDA_SHADER_SAVE` | see the code |  |  |  | `leonida-gpu/pipeline.rs` +3 | `LEONIDA_SHADER_SAVE=&lt;dir&gt;`: each shader as the title gave it (`.cdxil`) and as translated (`.dxil`), by the hash crash reports name it with |
 | `LEONIDA_SHARPEN` | see the code |  |  |  | `leonida-gpu/compose.rs` | Leonida: the scene sharpened before the interface goes over it (SHARPEN, 0 to 1, set when the pass is made from LEONIDA_SHARPEN). |
 | `LEONIDA_SHOW_AFTER` | see the code |  | yes | yes | `leonida-gpu/descriptor/host.rs` +4 | Whether a title slot shows a texture that is new to it only once the submission with its upload has finished (`LEONIDA_SHOW_AFTER=1`; off). |
 | `LEONIDA_SHOW_NEW_LATER` | see the code | yes |  |  | `leonida-gpu/descriptor/host.rs` | ...e it may still run shows it only once those have finished (`LEONIDA_SHOW_NEW_LATER`, on; 0: at once, as before; A/B-able). [`show_after`] left out slots made "at once" from a draw's table, the texture pass's paths that a... |
@@ -809,6 +810,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_SAVE_CHILD`
 - `LEONIDA_SAVE_OP`
 - `LEONIDA_SAVE_STOP`
+- `LEONIDA_SHADER_REPLACE_TEST_FOLDER`
 - `LEONIDA_TEST_D3D_DEBUG`
 - `LEONIDA_TEST_FOLDER`
 - `LEONIDA_TEST_KEYS`

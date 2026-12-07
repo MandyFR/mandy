@@ -121,6 +121,8 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+mod shader_replace;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod shadow;
