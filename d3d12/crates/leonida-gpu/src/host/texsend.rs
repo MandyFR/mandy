@@ -669,6 +669,38 @@ mod tests {
         crate::copy_queue::tests::run_all();
     }
 
+    /// The fed heap's copies of two adjacent announcements, cut exactly by its feed (`crate::heapfeed`), sent as a
+    /// submission sends them: one copy, from an offset of the upload buffer that is not on 16, and the card buffer
+    /// holds the title's bytes there and nothing else. Announced the other way round they are two copies (only
+    /// pieces cut in the order of their places join), with the same bytes.
+    #[test]
+    fn adjacent_fed_heap_copies_go_as_one_copy_from_an_offset_not_on_16() {
+        use crate::copy_queue::tests::{classes, read_back, run_all, warp_buffer};
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title: Vec<u8> = (0..256).map(|i| (i % 255 + 1) as u8).collect();
+        let start = title.as_ptr() as usize;
+        // A piece of 5 bytes first, which an earlier submission took: the two adjacent pieces begin 5 bytes in.
+        for (ranges, offsets, copies) in [
+            ([(10, 15), (100, 121), (121, 132)], [5, 26], 1),
+            ([(10, 15), (121, 132), (100, 121)], [5, 16], 2),
+        ] {
+            let arena = crate::staging::tests::warp_arena(&device).0;
+            let mut queued = crate::heapfeed::queued_for_test(start, &ranges, arena);
+            queued.remove(0);
+            assert_eq!(queued.iter().map(|q| q.offset).collect::<Vec<_>>(), offsets, "places in the upload buffer");
+            let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+            let before = classes();
+            assert!(copies_send(&device, u64::MAX, &[], &[], Some((&queued, &card))));
+            let now = classes();
+            assert_eq!((now[0] - before[0], now[1] - before[1]), (copies, 32), "the heap's copies and bytes");
+            run_all();
+            let back = read_back(&device, &card, 256);
+            assert_eq!(back[100..132], title[100..132], "the title's bytes");
+            assert!(back[..100].iter().chain(&back[132..]).all(|&b| b == 0), "nothing else written");
+        }
+    }
+
     /// With `LEONIDA_EVENT_MEMORY` on, a texture of the layer's own that the list moves (`HostList::settle`, as for a
     /// twin's or a copy's side) is moved by `own_use` in the list itself: noted away, out of the list's states (no
     /// prelude moves it), and taken back by `own_back`.

@@ -248,16 +248,23 @@ pub(crate) mod tests {
     fn none(_: bool, _: u64) {}
 
     /// Two consecutive cuts of 20 bytes: an exact staging (the fed heap's) cuts the second where the first ends, so
-    /// that their copies can be one; a rounding one (the buffer objects') on 16 bytes, as before.
+    /// that their copies can be one; a rounding one (the buffer objects') on 16 bytes, as before. A piece of no bytes
+    /// takes one byte of an exact staging, 16 of a rounding one.
     #[test]
     fn an_exact_staging_cuts_a_piece_where_the_one_before_ends_and_a_rounding_one_on_16() {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
-        for (mut staging, second) in [(Staging::exact("test", none), 20), (Staging::new("test", none), 32)] {
+        // The second piece's offset; then where a piece of no bytes is cut, and the piece of one byte after it.
+        for (mut staging, second, empty) in
+            [(Staging::exact("test", none), 20, (40, 41)), (Staging::new("test", none), 32, (64, 80))]
+        {
             let Ok(first) = staging.cut_with(20, warp_arena(&device).0) else { panic!("cut from the arena made") };
             let Ok(next) = staging.cut(20) else { panic!("cut from the current arena") };
             assert!(first.buffer == next.buffer && first.arena == next.arena, "one arena");
             assert_eq!((first.offset, next.offset), (0, second));
+            let Ok(nothing) = staging.cut(0) else { panic!("cut from the current arena") };
+            let Ok(after) = staging.cut(1) else { panic!("cut from the current arena") };
+            assert_eq!((nothing.offset, after.offset), empty);
         }
     }
 
@@ -299,5 +306,33 @@ pub(crate) mod tests {
             staging.taken(p.arena, u64::MAX);
         }
         assert!(staging.cut(1).is_err(), "the first arena's submission has not finished");
+    }
+
+    /// An arena all of whose pieces were taken by a submission that has finished (0: finished from the start) is cut
+    /// from again, from its first byte, once the current one is full.
+    #[test]
+    fn an_arena_whose_pieces_went_with_a_finished_submission_is_cut_from_again() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let mut staging = Staging::exact("test", none);
+        let most = ARENA_PIECE_MOST;
+        let cut = |staging: &mut Staging| staging.cut(most).unwrap_or_else(|_| panic!("room for {most} bytes"));
+        let Ok(piece) = staging.cut_with(most, warp_arena(&device).0) else { panic!("cut from the arena made") };
+        let mut first = vec![piece];
+        for _ in 0..3 {
+            first.push(cut(&mut staging));
+        }
+        // The first arena is full: a second takes over, and is filled but for 5 bytes.
+        let Ok(piece) = staging.cut_with(5, warp_arena(&device).0) else { panic!("cut from the arena made") };
+        assert_eq!(piece.arena, Some(1));
+        for _ in 0..3 {
+            cut(&mut staging);
+        }
+        assert!(staging.cut(most).is_err(), "the first arena's pieces wait");
+        for p in &first {
+            staging.taken(p.arena, 0);
+        }
+        let again = cut(&mut staging);
+        assert_eq!((again.arena, again.offset), (Some(0), 0));
     }
 }

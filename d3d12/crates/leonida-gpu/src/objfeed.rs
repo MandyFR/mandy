@@ -54,11 +54,18 @@ struct Feed {
     staging: Staging,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    cards: BTreeMap::new(),
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of buffer objects", uploads_made),
-});
+impl Feed {
+    /// Nothing held yet. Its pieces are rounded up to 16 bytes, as the model's (`Staging::new`).
+    const fn new() -> Feed {
+        Feed {
+            cards: BTreeMap::new(),
+            queued: Vec::new(),
+            staging: Staging::new("upload memory of buffer objects", uploads_made),
+        }
+    }
+}
+
+static FEED: Mutex<Feed> = Mutex::new(Feed::new());
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -402,6 +409,17 @@ mod tests {
     fn nothing_is_placed_or_sent_without_the_switch() {
         assert!(place_for(0x1000, 16, false).is_none());
         assert!(!queued());
+    }
+
+    /// The buffer objects' pieces stay on 16 bytes (only the fed heap's are cut exactly, `crate::heapfeed`).
+    #[test]
+    fn the_feeds_pieces_are_rounded_to_16() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let mut feed = Feed::new();
+        let Ok(first) = feed.staging.cut_with(20, crate::staging::tests::warp_arena(&device).0) else { panic!("cut") };
+        let Ok(next) = feed.staging.cut(20) else { panic!("cut from the current arena") };
+        assert_eq!((first.offset, next.offset), (0, 32));
     }
 
     #[test]

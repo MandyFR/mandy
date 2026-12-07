@@ -1778,6 +1778,19 @@ mod placing_tests {
     }
 }
 
+/// For a test of the submission's send (`host::texsend`): the copies a feed of its own, made as [`FEED`] is
+/// ([`Feed::new`]), queues for title ranges `ranges` (`[from, to)` from `start`, in that order), cut from upload memory
+/// `arena`.
+#[cfg(test)]
+pub(crate) fn queued_for_test(start: usize, ranges: &[(usize, usize)], arena: Made) -> Vec<Queued> {
+    let mut feed = Feed::new();
+    let mut made = Some(arena);
+    for &(from, to) in ranges {
+        assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the arena given");
+    }
+    std::mem::take(&mut feed.queued)
+}
+
 #[cfg(test)]
 mod staging_tests {
     use super::*;
