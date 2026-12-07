@@ -143,7 +143,8 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
     counts and lines do not say the stating event (the lines that said a range in full are left out, above), so
     nothing would read it.
   - `heapfeed::flipped` does not call `passrec::flip`: ours has no `passrec` module (the model's per-pass recorder,
-    not ported). `Follow::flipped` returns no lines (the model returns those of the ranges it says in full, left out
+    not ported: 2,080 lines, called from `draw` (7 sites), `host`, `list`, `queue` and the input module's key; left out of
+    the small gaps). `Follow::flipped` returns no lines (the model returns those of the ranges it says in full, left out
     above).
   - `CHECKED` has 5 counters, not the model's 4: besides flips, differing bytes, their pages and those in the card's
     own ranges, ours counts the differing bytes that lie in ranges a list's binds read since the flip before
@@ -165,13 +166,18 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   `host/place`, `host/card_steps`, `hwrt`, `memory`), and `heapfeed` has `Binding` (the program whose stage binds), `Submitting`
   (the title queue of the submission) and `Released` (a part a queue held), with a line by reader. Differences: the model's
   `fed_read` is `HostList::defer_refresh` noting the range itself here; the model's report on top of `Ask` (the units of a
-  batch with their reservations, creations and bytes said written, 39 KB) is not ported; stages are named "compute" and
+  batch with their reservations, creations and bytes said written, 39 KB, about 700 lines that read `regions::base_of`,
+  `wcheap::states` and `bufobj::seen`, which ours does not have in that shape) is not ported; stages are named "compute" and
   "graphics stage" (ours has no stage kind at the bind), and `Submitting` is set at the title queue's `ExecuteCommandLists`
   and at a held part's release, so a submission posted to another thread (`queue::behind`) has no queue known; `refresh_exact`
   (the model's by-size step) does not exist here.
-- Not ported: `titleviews::shown` as a condition of feeding (the runtime's views must show all the heap's memory) and
-  `safecopy::copy_known` for the feed's takes (ours reads through `host::read_into`, which is `safecopy::copy` with the
-  kernel's read as the fall back: the same effect where the runtime's views are as expected, no check that they are).
+- `titleviews::shown` is a condition of feeding as the model's (`heapfeed::feeding`: the runtime's views must show all
+  the heap's memory, else the heap is not fed, said once). Where ours differs: the runtime tells its views to `inplace`
+  (`title_memory_view`, `views_gone`), not to `titleviews`, so with `LEONIDA_EVENT_MEMORY` on those two also keep the
+  `titleviews` table (`titleviews::mapped`, the table's part of the model's `title_memory_view`; the call into the
+  write watch stays `inplace`'s, once). Not ported: `safecopy::copy_known` for the feed's takes (ours reads through
+  `host::read_into`, which is `safecopy::copy` with the kernel's read as the fall back: the same effect where the
+  runtime's views are as expected, no check that they are).
 - The layer's own writes into title memory go up to the card buffer as announcements do (`heapfeed::layer_wrote`,
   `Event::Layer`): the values a list writes when it has run (`queue::Written::write`, as the model), what shaders wrote
   put back (`shadow::put_changed`, which also makes a buffer object of the class there leave it), and a title copy
@@ -369,8 +375,14 @@ watching. Where ours differs:
   the shared CRT's only slot, the title then aborts with 0xC0000409 before its first frame); AGENTS.md forbids it in the
   runtime.
 - `Out::Readback` (the class's reason) stands for the model's `Out::ReadbackObject`.
-- Not ported: the model's hardware test of the object (`readbacks/tests.rs`, needs `barriers` and a device); three
-  tests of the registry and the close's hash stand in.
+- The model's hardware test of the object is ported (`copyback/readbacks/hardware_tests.rs`,
+  `readback_write_ranges_on_hardware`, `#[ignore]`d: it needs a hardware D3D12 adapter, as the crate's other tests of
+  a card are). Where ours differs: no `barriers::wait(&list, Wait::CopyAfter)` after each write (ours has no such
+  call: the test's lists hold copies only, and each submission is waited for); `regions::reserved` has no `fixed`
+  argument; `Host::upload_buffer` takes no pool; `copyback::behind` has no `moved` out-parameter; the delivery is
+  `HostList::land_readbacks_for_test` (taken from `read_backs`); the event memory is switched on for the test's
+  thread (`event_memory::ON_IN_TEST`). Not run here (no card used); it compiles under clippy's `--all-targets`. Three
+  tests of the registry and the close's hash stand in for it where no card is.
 - The buffer `title_hash` reads title memory into is a table under a lock indexed by the thread's id (`SCRATCH`, at
   most 64 buffers), taken out for a hash and put back after it, as the texture block's read buffer (`texevents`
   `READ`); the model's is a `thread_local!` with a destructor. `title_hash` runs on the title's threads (a creation, a
@@ -890,12 +902,14 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
 - The condition that keeps a slot shown for a record that names another texture is `shown == REMADE_AWAY` only: the
   other half, `shown != 0 && shown == key`, could not be true there (the making is inside `shown != key`). The model keeps
   the slot by `again && prev_made == key`, a different shape of the same decision (ours has no `again`).
-- Not ported, with what is missing: the model's `By::Drain` (who makes a slot: a draw, a write or the submission's drain),
-  `stated_late` and the counts `COPY_LEFT_BY_DRAIN` / `COPY_AT_WRITE`. They rest on `mirror_by`, which ours does not have
-  (ours asks `for_draw`); with them a texture the title fills and has stated written is copied at the slot's making
-  outside a drain, and left to the next submission inside one. Ours makes that copy as the registry asks
-  (`crate::texevents` `object_made`), and `wait_for` is ported (a slot of a texture with no host copy waits). The
-  difference is a copy made one submission later in a drain; no data is lost.
+- `By::Drain` is ported (`descriptor::host::By`: `Write`, `Draw`, `Drain`; `HostHeap::mirror_by`, which `mirror` calls with
+  `Draw` or `Write`; `descriptor::mirror_now` and `remake`, which the drain's callers make by `Drain`), with `stated_late`
+  (`descriptor::STATED_LATE`, taken first by `make_waiting`) and the counts `COPY_AT_WRITE` / `COPY_LEFT_BY_DRAIN`
+  (diagnostics). A texture the title fills and has stated written no longer waits when its slot is made at the title's
+  write: its copy is made there, and left to the next submission inside a drain, as the model's. Where ours differs:
+  the model's `mirror_by` is called by the model's `mirror` of its own heap; ours is `HostHeap::mirror_by` under our
+  `mirror(index, handle, for_draw)`, the callers that pass `for_draw` unchanged; the report line of `MAKINGS`
+  (`makings_line`) is not ported (the counts are).
 - The thread-local notes of the block (`mips` `NOTES`, `ARENA_NOTES`, `texevents` read buffer, `nullviews`' stage) are
   tables under a lock indexed by the thread's id, because a `thread_local` with a destructor is a measured runtime trap
   (the loader's thread-exit callback takes the shared CRT's only slot, the title then aborts with 0xC0000409 before its
@@ -1137,7 +1151,9 @@ may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB 
     table is chosen by the thread's id over 4, as Windows thread ids are multiples of 4). Other `thread_local`s with a
     destructor are still reached on the title's threads with the switch on (`shadow` `TITLE`, `MERGE_WAS`, `watch`
     `FOUND`, and `shadow` `FOUND_WINDOWS` with `LEONIDA_QUICK_FIND_WINDOWS=1`): not changed here.
-  - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
+  - Not ported (measured against the model's code, left out as a second send path of several hundred lines: a switch,
+    `pieces_send`, `small_send`, `heapfeed::send` and `copy_send` apart, and the `opt` argument of the copy runs' emit):
+    the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
     such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers. The model's `heapfeed::send`
     since sends its copies borrowed (`copy_send_refs`, no clone of either buffer a copy) and takes its pieces with
     `take_queued_pieces`, as its `take_for_send`: ours has only the one send, whose copies were borrowed already
@@ -1286,3 +1302,12 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     be a table under a lock indexed by the thread's id, as the other thread notes of the block are, because a
     `thread_local` with a destructor is a measured runtime trap (the loader's thread-exit callback takes the shared
     CRT's only slot, the title then aborts with 0xC0000409 before its first frame); AGENTS.md forbids it in the runtime.
+  - The model's two seqlock tests of the readbacks (`compare_seqlocked`, `test_readback`) are not taken: the code they
+    test is not in our `readbacks.rs` (the readbacks here take no seqlock), so there is nothing to run them against.
+  - `heapfeed::NOT_FED` is sticky, as the model's: a `feeding` the runtime's views refuse (`titleviews::shown` false)
+    cuts the heap off for the session. A heap cut off by one early refusal can cost performance; it cannot show a
+    wrong image, as the heap is then read the way it was before the feed.
+  - The tests of `titleviews::shown` (contiguous views, a gap, a start outside, a length of 0, `views_gone`) are an
+    addition to the model, which has none.
+  - No test of `mirror_by` in `By::Drain` (the slot waits and `stated_late` is filled): it needs a made `HostHeap`
+    (a Vulkan device) and a texture the title fills and has stated written, so it is for the card test.

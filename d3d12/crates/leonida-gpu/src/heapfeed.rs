@@ -125,6 +125,12 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
         );
         return false;
     }
+    // Taken from the other PC port of the same title (GPL-3.0-or-later, credited in the README):
+    // the runtime's views must show all of the heap's memory.
+    if !crate::titleviews::shown(start as usize, len as usize) {
+        refused(start, len, "the runtime's views do not show all of its memory");
+        return false;
+    }
     true
 }
 

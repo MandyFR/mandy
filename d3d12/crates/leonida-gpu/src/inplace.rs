@@ -371,6 +371,12 @@ pub(crate) fn pages_under(at: usize, end: usize, pool: impl Fn(usize) -> bool) -
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    // Taken from the model's `titleviews` table's feed: its `shown` is a condition of feeding the heap
+    // (`crate::heapfeed::feeding`). Ours tells the views to this table, so it tells that one too, only with
+    // `LEONIDA_EVENT_MEMORY` on (default unchanged).
+    if crate::event_memory::on() {
+        crate::titleviews::mapped(at, len, section, offset);
+    }
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -391,6 +397,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    if crate::event_memory::on() {
+        crate::titleviews::views_gone(at, len);
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;

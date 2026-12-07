@@ -290,7 +290,7 @@ impl Host {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
             for slot in slots {
-                crate::descriptor::remake(slot);
+                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
         }
         list

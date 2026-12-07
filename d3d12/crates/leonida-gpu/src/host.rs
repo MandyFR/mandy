@@ -12185,6 +12185,13 @@ impl HostList {
         self.deferred().readback_backs.extend(backs);
     }
 
+    /// A test's delivery of the readback objects' copies recorded behind this list's submission (`read_backs`).
+    #[cfg(test)]
+    pub(crate) fn land_readbacks_for_test(&self) {
+        let backs = std::mem::take(&mut self.deferred().readback_backs);
+        crate::copyback::readbacks::land(backs);
+    }
+
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.
     fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
         let PreludePlan { syncs, aliasing, discards, to_copy, barriers, uploads } = plan;
