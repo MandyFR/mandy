@@ -263,6 +263,12 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
+    #[cfg(test)]
+    let _held = may_place_test_lock();
+    may_place_inner(bytes)
+}
+
+fn may_place_inner(bytes: u64) -> bool {
     if !crate::event_memory::on() {
         return true;
     }
@@ -272,6 +278,14 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+#[cfg(test)]
+static MAY_PLACE_TEST: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn may_place_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    MAY_PLACE_TEST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -427,15 +441,19 @@ mod tests {
     }
 
     #[test]
-    fn with_event_memory_off_the_cards_figures_decide_nothing() {
-        // `PLACED_SINCE` is global and other tests may run `may_place` beside
-        // this one; the off path returns before it reads that counter, which
-        // `may` alone checks.
+    fn with_event_memory_off_every_copy_may_be_placed_and_nothing_is_counted() {
+        // `PLACED_SINCE` is global: hold the test lock so no other test's
+        // `may_place` moves it between the two reads.
+        let _held = may_place_test_lock();
         crate::event_memory::ON_IN_TEST.set(false);
         FIGURES_IN_TEST.set(Some(card(8192 * MB, 8192 * MB)));
-        let may = may_place(MB);
+        let before = PLACED_SINCE.load(Relaxed);
+        let may = may_place_inner(MB);
         FIGURES_IN_TEST.set(None);
         assert!(may || crate::event_memory::on(), "off, the card's figures decide nothing");
+        if !crate::event_memory::on() {
+            assert_eq!(PLACED_SINCE.load(Relaxed), before);
+        }
         crate::event_memory::ON_IN_TEST.set(false);
     }
 
