@@ -10926,6 +10926,9 @@ mod handle_slot_tests {
         let Some(device) = crate::host::host() else {
             return; // no host GPU here
         };
+        // The process's one staged region is the tests' staged heap's, made first: a view heap made with the event
+        // memory on takes the region if it is the first, and the tests of the region then failed.
+        let _ = staged_test_heap();
         let _switches = Switches::on(true);
         // A shader-visible view heap of 4 slots in memory of its own, as `crate::descriptor::create_heap` is asked.
         #[repr(C)]
@@ -11287,7 +11290,9 @@ pub(crate) fn made_alone(view: &View) -> Option<bool> {
 
 /// For the tests: the view heap that gives the staged region, made once and kept for the run (the region is one
 /// heap's for the process, `super::stage`'s `REGION`); none without a host GPU. Every test that needs the region
-/// takes it here, so that the region is this heap's whichever test runs first.
+/// takes it here, so that the region is this heap's whichever test runs first; and a test that makes a view heap of
+/// its own with the event memory on (in this process: `crate::event_memory::ON_IN_TEST`) takes this one first, or
+/// its heap would be the region's if it came first.
 #[cfg(test)]
 pub(crate) fn staged_test_heap() -> Option<&'static HostHeap> {
     struct Kept(Option<HostHeap>);
