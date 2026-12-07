@@ -490,6 +490,14 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     }
 }
 
+/// For a test: of texture `resource`'s buffer, the copies in the air and [`Kept::ran_sent`].
+#[cfg(test)]
+pub(crate) fn copies_of(resource: usize) -> Option<(usize, u64)> {
+    let kepts = kept();
+    let k = kepts.by_resource.get(&resource)?;
+    Some((k.in_air.lock().unwrap_or_else(|e| e.into_inner()).len(), k.ran_sent.load(Relaxed)))
+}
+
 /// A copy sent in `frame` has run (its submission's lists have): counted,
 /// nothing else to do.
 pub(super) fn ran(k: &Kept, frame: u64) {
@@ -521,7 +529,7 @@ pub fn card_written(resource: usize) -> bool {
     const DEPTH: u32 = 0x2;
     desc.flags() & DEPTH == 0
         && desc.samples() <= 1
-        && (!crate::resource::title_fills(this) || crate::texture::host_wrote(resource))
+        && (!crate::resource::title_fills(this) || crate::resource::host_wrote(this))
         && crate::resource::host_copy(this).is_some()
 }
 

@@ -129,7 +129,7 @@ pub(crate) fn mapped(resource: crate::object::This, read: *const std::ffi::c_voi
             return None;
         }
     }
-    if crate::resource::title_fills(resource) && !crate::texture::host_wrote(resource as usize) {
+    if crate::resource::title_fills(resource) && !crate::resource::host_wrote(resource) {
         add(MAP_READ_TITLE, 1);
         return None;
     }

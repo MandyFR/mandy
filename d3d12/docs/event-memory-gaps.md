@@ -245,12 +245,23 @@ watching. Where ours differs:
     under the submission lock, before `copyback::behind`) takes the texture from its real state to the first and
     stores the last as its real state. So after the runs' plans `state` is what the runs leave. No capture is added:
     `barriers::bracket` reads it.
-  - `barriers::bracket` takes a texture from its state to COPY_SOURCE and back with one explicit legacy transition
-    each way where the state does not name COPY_SOURCE (the model's table of layouts that hold a copy read has no
-    host-state form; the common state is not taken to be promoted, the prelude's transitions from it are explicit as
-    well). `behind` has no `moved` out-parameter (the model orders its host queues by it; one host queue here).
-  - `HostList::wrote` is filled in `transition_queued`, with the switch on, when the state asked for writes
-    (`copyback::writes`): the model fills it where it records a use.
+  - `barriers::holds` is the model's table of the accesses each layout holds (a shader's read, a copy's read or
+    write; no other access) in host-state form: the common state holds each (no barrier; the host promotes the
+    texture at the use), as does a state that names the access. `bracket` takes any other state to COPY_SOURCE and
+    back with one legacy transition each way, the whole texture. A state of shader reads alone is one of those: the
+    model's host has the title's layouts, whose shader read layout holds a copy's read, where a legacy host state that
+    does not name COPY_SOURCE does not. Its diagnostics count (`barriers::stats::BRACKETS`, the model's) is of
+    textures, not subresource ranges; its line has no twin counts (ours has no such barriers) and is printed with
+    `LEONIDA_EVENT_MEMORY` only (nothing is bracketed without it). `behind` has no `moved` out-parameter (the model
+    orders its host queues by it; one host queue here).
+  - `HostList::uses` (a command of the title's that uses a texture) fills `wrote` only with the switch on, and also
+    moves the host copy to the state of the use (`HostList::transition`): this host has legacy states, which the
+    layer sets at each use, where the model's host has the title's layouts. It is called where the model calls it,
+    but at two places: the unordered access of a depth texture whose colour twin takes it (`draw.rs` moves neither
+    when `twin_use` does; the model calls `uses`), and the frame generation's copies of the frame's depth and motion
+    vectors, which ours does not make (its one copy of a title texture, the picture without the interface in
+    `fg.rs`, moves it with `ensure_state`). Neither would note anything: a copy's source is a read, and unordered
+    access is not a legal state of a depth texture's host copy (`legal_for`), so not a write.
   - The read Map is answered in `resource::map` (with the switch on), and the Map is counted open as any other
     (`texevents::object_mapped`) so that its Unmap pairs with it. The buffer goes with the resource
     (`buffers::forget`, beside `texback::released`).
@@ -311,6 +322,9 @@ watching. Where ours differs:
     frame` and `readback buffers' reads checked per frame` (reads before any copy had run, or with a copy two frames
     old not yet run: expected near 0 after the first frames) and `copies back checked, the CPU water query's samplers`;
     in play, boats on the sea and the water's height under the player.
+    copy list behind a submission that has such a buffer (one per submission, with two barriers per texture neither in
+    COPY_SOURCE nor in the common state), are to be read in game with `LEONIDA_EVENT_MEMORY=1` (frame line
+    `readback buffers of textures` in diagnostics builds).
 - Frame line (info, once a second at most, `LEONIDA_EVENT_MEMORY`): `readback objects (LEONIDA_EVENT_MEMORY), per
   frame`: copies sent and landed, frames from send to landing, read locks by what they found, CPU writes found at a
   close, objects alive. Diagnostics builds add the model's check lines (hash of title memory at a read lock, compare
@@ -530,7 +544,15 @@ Where the files differ from the model, because our runtime is shaped otherwise:
   by its role ("the video decoder's frame write-back", "the mip loader's job entry").
 - `resource`: `Creation`, `creation`, `evented`, `addressed`, `shape`, `textures_at`, `AtAddress`, `object_at`,
   `ObjectAt`, `placed_*`, `host_copy_made` (is our `made_copy`), `host_copy_stated`, `follow_locks`,
-  `lock_excluded`, `describe_at`, `host_copy_fed`. `Hosted` has two fields more, `evented` and `locked`.
+  `lock_excluded`, `describe_at`, `host_copy_fed`. `Hosted` has two fields more, `evented` and `locked`. Its
+  `host_written` flag is the model's, but only the read Map's checks load it (`resource::host_wrote`, from
+  `copyback::mapped` and `buffers::card_written`). Ours keeps its set of the textures the host wrote
+  (`texture::HOST_WRITTEN`) beside the flag, and the other readers read the set (`texture::host_wrote`, which in the
+  model loads the flag): the uploads from title memory (`upload_from`, `host_write_listed`, under the lock a release
+  takes too, by address once the resource is gone), the texture block's readers in `texevents` (an object's Unmap,
+  its creation, a made copy's feed), the idle release in `resource`, the title's bytes put under a partial copy in
+  `list` (`LEONIDA_COPY_OVER_TITLE`) and two diagnostics texts. The flag and the set differ for an object at a
+  handle: the flag is set at its creation, the set never holds it.
   **`creation` has no handle case yet** (`Backing::Handle` comes with the loader's front-end, step 3), and the table
   `ADDRESSED` that `textures_at` and `object_at` read is not filled yet (`create_at_address` fills it in step 3), so
   both answer "none" until then. `placed_host_texture` and `placed_host_desc` go through our `host_texture` and

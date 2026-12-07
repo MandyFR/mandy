@@ -1467,14 +1467,14 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         ) else {
             return;
         };
-        ensure_state(list, colour, SHADER_READ);
-        ensure_state(list, output, UNORDERED);
+        uses(list, colour, SHADER_READ);
+        uses(list, output, UNORDERED);
         // AMD's PC FSR 4 (`LEONIDA_UPSCALE=fsr4`): only on an AMD adapter, and anything it cannot do (no DLL, a
         // refused context, a refused dispatch) leaves this upscale to the stretch below.
         if up.fsr4 {
             let input = |a: u64| {
                 let r = t(a);
-                crate::resource::host_resource(r).inspect(|_| ensure_state(list, r, SHADER_READ))
+                crate::resource::host_resource(r).inspect(|_| uses(list, r, SHADER_READ))
             };
             let inputs = crate::fsr4::Inputs {
                 colour: from,
@@ -1504,7 +1504,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         if !done && up.dlss {
             let input = |a: u64| {
                 let r = t(a);
-                crate::resource::host_resource(r).inspect(|_| ensure_state(list, r, SHADER_READ))
+                crate::resource::host_resource(r).inspect(|_| uses(list, r, SHADER_READ))
             };
             let inputs = crate::dlss::Inputs {
                 colour: from,
@@ -1604,11 +1604,30 @@ pub fn upscale_inputs(textures: &[*const std::ffi::c_void]) -> Vec<String> {
         .collect()
 }
 
-/// Moves a title texture's host copy to `state` in the list, if needed.
+/// Moves a title texture's host copy to `state` in the list, if needed: for a use of the layer's own (an upload, a
+/// zero fill); a command of the title's goes through [`uses`].
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+    record_move(list, list.transition(resource, state), state);
+}
+
+/// A command of the title's about to be recorded into the list uses title texture `resource` in a way that needs
+/// host state `state` (`crate::host::HostList::uses`), and its host copy is moved there if needed: nothing for a
+/// resource with no host texture.
+#[cfg(windows)]
+pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
+    record_move(list, list.uses(resource, state), state);
+}
+
+/// The barrier of a move of [`ensure_state`] or [`uses`] to `state`, if there is one, recorded into the list.
+#[cfg(windows)]
+fn record_move(
+    list: &crate::host::HostList,
+    moved: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    state: u32,
+) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
+    if let Some((texture, before)) = moved {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
@@ -1853,8 +1872,8 @@ fn copy_resource_inner(this: This, dst: This, src: This, entry: usize) {
                     });
                     return;
                 }
-                ensure_state(list, dst, COPY_DEST);
-                ensure_state(list, src, COPY_SOURCE);
+                uses(list, dst, COPY_DEST);
+                uses(list, src, COPY_SOURCE);
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
                 // SAFETY: an open list and live textures.
@@ -2017,7 +2036,7 @@ fn copy_texture_region_inner(
                 crate::texture::upload(list, src.resource, texture);
             }
             if !same {
-                ensure_state(list, src.resource, COPY_SOURCE);
+                uses(list, src.resource, COPY_SOURCE);
             }
             if copy_clip() && dst.kind != FOOTPRINT {
                 // SAFETY: a live resource.
@@ -2072,7 +2091,7 @@ fn copy_texture_region_inner(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        ensure_state(list, dst.resource, COPY_DEST);
+        uses(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let mut host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
@@ -2252,7 +2271,7 @@ fn read_back(
     if crate::texture::title_written(texture) {
         crate::texture::upload(list, src.resource, texture);
     }
-    ensure_state(list, src.resource, COPY_SOURCE);
+    uses(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
@@ -2293,7 +2312,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
-    ensure_state(list, resource, COPY_SOURCE);
+    uses(list, resource, COPY_SOURCE);
     // SAFETY: an open list; a live texture and our buffer, which the list keeps until it is reset; the footprint
     // lies in the buffer.
     unsafe {
@@ -2372,8 +2391,8 @@ extern "system" fn resolve(
             list.twin_use(src, false, false);
             // As for a copy (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, Some(dst_sub));
-            ensure_state(list, dst, RESOLVE_DEST);
-            ensure_state(list, src, RESOLVE_SOURCE);
+            uses(list, dst, RESOLVE_DEST);
+            uses(list, src, RESOLVE_SOURCE);
             crate::texture::host_written(dst);
             crate::texture::host_write_listed(list, dst, to);
             #[cfg(feature = "diagnostics")]
@@ -2459,7 +2478,7 @@ extern "system" fn clear_rtv(
             let rtv = host.rtv(Some(texture), record.desc().as_ref());
             // SAFETY: an open list, a fresh view of a live texture.
             unsafe {
-                if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+                if let Some((_, before)) = list.uses(record.resource, RENDER_TARGET) {
                     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
                     list.list.ResourceBarrier(&[crate::host::transition(
                         texture,
@@ -2511,7 +2530,7 @@ extern "system" fn clear_dsv(
             // A depth texture shaders also write: what they wrote, first (the
             // clear may be of one slice or of some rectangles).
             list.twin_use(record.resource, false, true);
-            ensure_state(list, record.resource, DEPTH_WRITE);
+            uses(list, record.resource, DEPTH_WRITE);
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
