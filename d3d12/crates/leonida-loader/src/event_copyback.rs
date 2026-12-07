@@ -246,9 +246,9 @@ pub struct Sink {
     /// The check: the title reads the buffer at `address` (the query step).
     #[cfg(feature = "diagnostics")]
     pub read_buffer: fn(address: usize),
-    /// The check: the region map sampler begins with `query`.
+    /// The check: the region map sampler begins with `query` (the title's query object, which the sampler reads).
     #[cfg(feature = "diagnostics")]
-    pub read_views: fn(query: usize),
+    pub read_views: unsafe fn(query: usize),
     /// The check: a water sampler reads the targets at `cpus`; `written` is set B's slot flag.
     #[cfg(feature = "diagnostics")]
     pub read_water: fn(set: WaterSet, cpus: &[usize], written: Option<bool>),
@@ -264,6 +264,11 @@ pub fn set_sink(sink: Sink) {
 
 fn sink() -> &'static Sink {
     SINK.get().expect("set before the title runs")
+}
+
+/// Whether the GPU layer's entries were given ([`set_sink`]).
+pub fn sink_given() -> bool {
+    SINK.get().is_some()
 }
 
 /// Where the image is.
@@ -659,7 +664,8 @@ static SET_A_SAMPLE: AtomicUsize = AtomicUsize::new(0);
 /// In place of the region map sampler `(query, out, xy)`: the check judges the read of the views' buffers.
 #[cfg(feature = "diagnostics")]
 extern "system" fn region_sampled(query: u64, out: u64, xy: u64, d: u64) -> u64 {
-    (sink().read_views)(query as usize);
+    // SAFETY: the sampler's query object, as the sampler reads it.
+    unsafe { (sink().read_views)(query as usize) };
     // SAFETY: the function as it was; the fourth register is passed as found.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(REGION_SAMPLE.load(Ordering::Acquire)) };
@@ -816,6 +822,7 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     /// What the fake GPU layer was asked, in order.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -881,12 +888,15 @@ mod tests {
         serial
     }
 
+    /// Each entry is what a replacement may displace (five bytes up to the detour's most, so that none is refused
+    /// after the call site was written); the call site is a direct call. That the bytes are whole instructions rests
+    /// on the table's comments.
     #[test]
-    fn every_entry_is_whole_instructions_of_five_bytes_or_more_and_the_call_site_is_a_call() {
+    fn every_entry_is_five_bytes_to_the_detours_most_and_the_call_site_is_a_call() {
         let rows = entries();
         assert_eq!(rows.len(), 8, "seven functions and the call site");
         for (name, _, bytes) in &rows {
-            assert!(bytes.len() >= 5, "{name}");
+            assert!((5..=crate::detour::MAX_DISPLACED).contains(&bytes.len()), "{name}: {} bytes", bytes.len());
         }
         let (_, _, site) = rows.last().expect("the call site last");
         assert_eq!((site.len(), site[0]), (5, 0xE8), "a direct call");
@@ -1033,21 +1043,24 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
-    /// Nothing is placed when one entry differs, and the line's group says which (a synthetic image of zeros stands
-    /// for the title's: no game file). The switch is read once per process and the other tests of the crate must not
-    /// see it set, so the checks run in a child process of this test binary ([`inner`]).
-    #[test]
-    fn nothing_is_placed_when_one_entry_differs() {
+    /// Runs test `name` of this module (ignored in a plain run) in a child process of this test binary, with
+    /// `LEONIDA_EVENT_MEMORY` set or unset: the switch is read once per process, the image's base once per process,
+    /// and the other tests of the crate must not see either.
+    fn in_child(name: &str, switch: bool) {
         let me = std::env::current_exe().expect("this test binary");
-        let out = std::process::Command::new(me)
-            .args(["--exact", "event_copyback::tests::inner", "--ignored", "--test-threads=1"])
-            .env(crate::heap_events::EVENT_MEMORY_ENV, "1")
-            .output()
-            .expect("the child process runs");
+        let mut child = std::process::Command::new(me);
+        child.args(["--exact", &format!("event_copyback::tests::{name}"), "--ignored", "--test-threads=1"]);
+        if switch {
+            child.env(crate::heap_events::EVENT_MEMORY_ENV, "1");
+        } else {
+            child.env_remove(crate::heap_events::EVENT_MEMORY_ENV);
+        }
+        let out = child.output().expect("the child process runs");
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-            "the child process did not run exactly 1 test:\n{}",
-            String::from_utf8_lossy(&out.stdout)
+            "the child process did not run exactly 1 test:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
         assert!(
             out.status.success(),
@@ -1064,12 +1077,63 @@ mod tests {
         blake3::Hash::from_bytes(bytes)
     }
 
+    /// The title functions the four replacements by address call, by offset in the image.
+    fn calls() -> [usize; 8] {
+        let c = &TABLE.calls;
+        [c.bits_per_element, c.thread_id, c.fills[0], c.fills[1], c.fills[2], c.uav_target_create,
+            c.uav_target_create_square, c.query_item_buffer]
+    }
+
+    /// The title globals the query setup reads (offset in the image, bytes).
+    fn globals() -> [(usize, usize); 5] {
+        let g = &TABLE.globals;
+        [(g.views[0], 8), (g.views[1], 8), (g.views[2], 8), (g.region_map_layout, 8), (g.query_scale, 4)]
+    }
+
+    /// A synthetic image standing for the title's (no game file): zeros as long as the table's addresses, with the
+    /// table's own bytes written at the seven functions' entries and at the call site when asked.
+    fn image(functions: bool, call_site: bool) -> Vec<u8> {
+        let end = entries()
+            .iter()
+            .map(|(_, rva, bytes)| rva + bytes.len())
+            .chain(calls().iter().map(|rva| rva + 14))
+            .chain(globals().iter().map(|(rva, len)| rva + len))
+            .max()
+            .expect("rows");
+        let mut image = vec![0u8; end + 16];
+        for (name, rva, bytes) in entries() {
+            if (name == QUERY_READ && call_site) || (name != QUERY_READ && functions) {
+                image[rva..rva + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        image
+    }
+
+    /// Where the jump or call at `at` (E9 or E8 and a 32-bit displacement) lands: through the detour's relay
+    /// (`jmp [rip+0]` and the address) when it has one.
+    ///
+    /// # Safety
+    /// `at` holds such an instruction, and what it reaches is readable.
+    unsafe fn lands(at: usize) -> usize {
+        // SAFETY: by the caller.
+        unsafe {
+            let to = (at as i64 + 5 + i64::from(get::<i32>(at + 1))) as usize;
+            if get::<[u8; 6]>(to) == [0xFF, 0x25, 0, 0, 0, 0] { get::<usize>(to + 6) } else { to }
+        }
+    }
+
+    /// Nothing is placed for another build, nor when every entry differs (an image of zeros); the line's group names
+    /// the first entry. In a child process ([`in_child`]).
     #[test]
-    #[ignore = "runs in a child process of nothing_is_placed_when_one_entry_differs, with the switch set"]
-    fn inner() {
+    fn nothing_is_placed_for_another_build_or_when_every_entry_differs() {
+        in_child("inner_every_entry_differs", true);
+    }
+
+    #[test]
+    #[ignore = "runs in a child process of nothing_is_placed_for_another_build_or_when_every_entry_differs"]
+    fn inner_every_entry_differs() {
         assert!(crate::heap_events::asked(), "the switch is set in the child process");
-        let end = entries().iter().map(|(_, rva, bytes)| rva + bytes.len()).max().expect("rows");
-        let image = vec![0u8; end];
+        let image = image(false, false);
         let base = image.as_ptr() as usize;
         // Another build: nothing, and the group not recorded.
         // SAFETY: `base` is a readable image as long as the table's addresses; no title code runs.
@@ -1082,5 +1146,351 @@ mod tests {
         let first = entries()[0].0;
         assert_eq!(crate::event_hooks::recorded(crate::event_hooks::Group::CopyBack), Some((0, vec![first])));
         assert!(image.iter().all(|&b| b == 0), "nothing written");
+    }
+
+    /// All or none: the seven functions' entries are the table's and only the call site differs; nothing is written,
+    /// nothing placed, and the line's group names the call site. In a child process ([`in_child`]).
+    #[test]
+    fn nothing_is_placed_when_only_the_call_site_differs() {
+        in_child("inner_call_site_differs", true);
+    }
+
+    #[test]
+    #[ignore = "runs in a child process of nothing_is_placed_when_only_the_call_site_differs"]
+    fn inner_call_site_differs() {
+        assert!(crate::heap_events::asked(), "the switch is set in the child process");
+        let image = image(true, false);
+        let before = image.clone();
+        // SAFETY: a readable image as long as the table's addresses; no title code runs.
+        assert!(!unsafe { place(image.as_ptr() as usize, &build_hash()) });
+        assert!(!placed());
+        assert_eq!(crate::event_hooks::recorded(crate::event_hooks::Group::CopyBack), Some((0, vec![QUERY_READ])));
+        assert!(image == before, "nothing written");
+    }
+
+    /// Every entry is the table's: the eight are placed (each function's entry a jump to its replacement, the call
+    /// site a call of the query step's read), the copies back say they are placed and the line's group counts 8. In a
+    /// child process ([`in_child`]).
+    #[test]
+    fn every_hook_is_placed_when_all_eight_entries_match() {
+        in_child("inner_all_match", true);
+    }
+
+    #[test]
+    #[ignore = "runs in a child process of every_hook_is_placed_when_all_eight_entries_match"]
+    fn inner_all_match() {
+        assert!(crate::heap_events::asked(), "the switch is set in the child process");
+        let image = image(true, true);
+        let base = image.as_ptr() as usize;
+        // SAFETY: a readable image as long as the table's addresses, writable by the detours; no title code runs.
+        assert!(unsafe { place(base, &build_hash()) });
+        assert!(placed());
+        assert_eq!(crate::event_hooks::recorded(crate::event_hooks::Group::CopyBack), Some((8, vec![])));
+        // Each function and its replacement, listed apart from the placement's own list.
+        let expected: [(Function, usize); 7] = [
+            (TABLE.view_init, view_init as *const () as usize),
+            (TABLE.views_setup, views_setup as *const () as usize),
+            (TABLE.target_create, target_create as *const () as usize),
+            (TABLE.targets_a_clear, targets_a_clear as *const () as usize),
+            (TABLE.query_item_create, query_item_create as *const () as usize),
+            (TABLE.copy_from_texture, copy_from_texture as *const () as usize),
+            (TABLE.free_copy_dest, free_copy_dest as *const () as usize),
+        ];
+        for (f, hook) in expected {
+            let rva = f.rva;
+            assert_eq!(image[rva], 0xE9, "title+{rva:#x}: a jump");
+            assert!(image[rva + 5..rva + f.entry.len()].iter().all(|&b| b == 0xCC), "title+{rva:#x}: the rest int3");
+            // SAFETY: the jump just checked, to the hook or the detour's relay.
+            assert_eq!(unsafe { lands(base + rva) }, hook, "title+{rva:#x}: to its replacement");
+        }
+        let site = TABLE.query_read.rva;
+        assert_eq!(image[site], 0xE8, "the call site is still a call");
+        // SAFETY: the call just checked.
+        assert_eq!(unsafe { lands(base + site) }, query_target as *const () as usize, "the call site calls the read");
+    }
+
+    /// With `LEONIDA_EVENT_MEMORY` unset nothing is placed, even in an image of this build whose every entry is the
+    /// table's: nothing written, the group not recorded. In a child process with the switch removed ([`in_child`]).
+    #[test]
+    fn nothing_is_placed_with_the_switch_unset() {
+        in_child("inner_switch_unset", false);
+    }
+
+    #[test]
+    #[ignore = "runs in a child process of nothing_is_placed_with_the_switch_unset"]
+    fn inner_switch_unset() {
+        assert!(!crate::heap_events::asked(), "the switch is unset in the child process");
+        let image = image(true, true);
+        let before = image.clone();
+        // SAFETY: a readable image as long as the table's addresses; no title code runs.
+        assert!(!unsafe { place(image.as_ptr() as usize, &build_hash()) });
+        assert!(!placed());
+        assert_eq!(crate::event_hooks::recorded(crate::event_hooks::Group::CopyBack), None);
+        assert!(image == before, "nothing written");
+        assert!(!sink_given(), "nothing gave the sink");
+    }
+
+    // ----- The four replacements by address, on the synthetic image -----
+
+    static BITS_OF: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static FILLED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+    static CALLED: Mutex<Vec<(&str, Vec<u64>)>> = Mutex::new(Vec::new());
+    const THREAD: u64 = 0x77;
+
+    fn called(name: &'static str, args: &[u64]) {
+        CALLED.lock().unwrap_or_else(|e| e.into_inner()).push((name, args.to_vec()));
+    }
+
+    fn calls_made() -> Vec<(&'static str, Vec<u64>)> {
+        std::mem::take(&mut *CALLED.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    extern "system" fn bits_of(format: u64) -> u64 {
+        BITS_OF.store(format as usize, Ordering::SeqCst);
+        32
+    }
+    extern "system" fn thread_of() -> u64 {
+        THREAD
+    }
+    extern "system" fn fill_0() -> u64 {
+        FILLED[0].fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    extern "system" fn fill_1() -> u64 {
+        FILLED[1].fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    extern "system" fn fill_2() -> u64 {
+        FILLED[2].fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    extern "system" fn target_made(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+        called("target", &[a, b, c, d, e, f, g]);
+        0
+    }
+    extern "system" fn square_made(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+        called("square", &[a, b, c, d, e]);
+        0
+    }
+    extern "system" fn item_buffer_made(a: u64, b: u64) -> u64 {
+        called("item buffer", &[a, b]);
+        0
+    }
+
+    /// Writes at `at` a jump to `to` (`jmp [rip+0]` and the address), executable: the title function of the
+    /// synthetic image a replacement calls.
+    ///
+    /// # Safety
+    /// `at..at + 14` lies in the image, out of every other row.
+    unsafe fn stub(at: usize, to: usize) {
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+        let mut code = [0u8; 14];
+        code[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        code[6..].copy_from_slice(&(to as u64).to_le_bytes());
+        let mut old = 0u32;
+        // SAFETY: by the caller; the page stays writable for the globals the test writes next.
+        unsafe {
+            assert_ne!(VirtualProtect(at as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old), 0);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        }
+    }
+
+    /// Runs `f` with the calling thread's TLS array swapped for one whose slot 0 is `block`: where no title is mapped
+    /// the title's TLS index is none and its block is read from slot 0 (`crate::tls::title_tls_block`). Nothing in
+    /// `f` may use a thread-local of ours, nor panic.
+    ///
+    /// # Safety
+    /// `block` is as large as the title's thread-local fields the replacements use.
+    unsafe fn with_title_block<R>(block: usize, f: impl FnOnce() -> R) -> R {
+        let teb: usize;
+        // SAFETY: reads the TEB's own address.
+        unsafe { std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags)) };
+        let array = [block];
+        let slot = (teb + 0x58) as *mut usize;
+        // SAFETY: the TEB's pointer to the thread's TLS array, given back before anything else reads it.
+        unsafe {
+            let old = slot.read();
+            slot.write(array.as_ptr() as usize);
+            let r = f();
+            slot.write(old);
+            r
+        }
+    }
+
+    fn q(bytes: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+    }
+
+    fn d(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+    }
+
+    /// A title texture of the region maps' and water targets' kind: its resource object at +0x20, its width and
+    /// height at +0x38 and +0x3A, its format at +0x3F.
+    fn texture(resource: u64, width: u16, height: u16, format: u8) -> Vec<u8> {
+        let mut t = vec![0u8; 0x40];
+        t[0x20..0x28].copy_from_slice(&resource.to_le_bytes());
+        t[0x38..0x3A].copy_from_slice(&width.to_le_bytes());
+        t[0x3A..0x3C].copy_from_slice(&height.to_le_bytes());
+        t[0x3F] = format;
+        t
+    }
+
+    /// A title target: its texture at +8, its level << 1 at +0x12.
+    fn target(texture: &[u8], level: u8) -> Vec<u8> {
+        let mut t = vec![0u8; 0x20];
+        t[8..16].copy_from_slice(&(texture.as_ptr() as u64).to_le_bytes());
+        t[0x12] = level << 1;
+        t
+    }
+
+    /// Each of the four replacements by address writes the title's fields as the title's function did, with the
+    /// texture's readback buffer where the title took the texture's memory: a region map's view, the query's views
+    /// (one current and one previous view with no address take their buffers), a water target's CPU pointer and a
+    /// query item. On a synthetic image whose called title functions are this test's, in a child process
+    /// ([`in_child`]).
+    #[test]
+    fn the_four_replacements_by_address_write_the_titles_fields() {
+        in_child("inner_by_address", true);
+    }
+
+    #[test]
+    #[ignore = "runs in a child process of the_four_replacements_by_address_write_the_titles_fields"]
+    fn inner_by_address() {
+        let _serial = with_fake();
+        let mut image = image(true, true);
+        let base = image.as_mut_ptr() as usize;
+        // SAFETY: as in `inner_all_match`.
+        assert!(unsafe { place(base, &build_hash()) });
+        // The called functions and the globals lie apart from each other and from the entries.
+        let mut rows: Vec<(usize, usize)> = entries().iter().map(|(_, rva, bytes)| (*rva, bytes.len())).collect();
+        rows.extend(calls().iter().map(|&rva| (rva, 14)));
+        rows.extend(globals());
+        rows.sort();
+        assert!(rows.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "the synthetic image's rows overlap");
+        let hooks: [usize; 8] = [
+            bits_of as *const () as usize,
+            thread_of as *const () as usize,
+            fill_0 as *const () as usize,
+            fill_1 as *const () as usize,
+            fill_2 as *const () as usize,
+            target_made as *const () as usize,
+            square_made as *const () as usize,
+            item_buffer_made as *const () as usize,
+        ];
+        for (rva, hook) in calls().into_iter().zip(hooks) {
+            // SAFETY: inside the image, apart from every other row (checked above).
+            unsafe { stub(base + rva, hook) };
+        }
+        let g = &TABLE.globals;
+        for (i, view) in g.views.iter().enumerate() {
+            image[*view..view + 8].copy_from_slice(&(0x100 + i as u64).to_le_bytes());
+        }
+        image[g.region_map_layout..g.region_map_layout + 8].copy_from_slice(&0xABCDu64.to_le_bytes());
+        image[g.query_scale..g.query_scale + 4].copy_from_slice(&2.5f32.to_le_bytes());
+        let block_len = g.tls_thread_id.max(g.tls_thread_id_set) + 16;
+        let mut block = vec![0u8; block_len];
+
+        // A region map's view: the target, the buffer, bytes per texel, the level's width and height; the thread's id
+        // made as the title makes it.
+        let t = texture(0x31, 256, 128, 0x1A);
+        let tg = target(&t, 1);
+        let mut view = [0u8; 0x20];
+        // SAFETY: the block is as large as the fields; `view_init` uses no thread-local of ours and the fake sink
+        // does not panic.
+        let address = unsafe {
+            with_title_block(block.as_mut_ptr() as usize, || {
+                view_init(view.as_mut_ptr() as u64, tg.as_ptr() as u64, 0)
+            })
+        };
+        assert_eq!(address, 0x5000_0031);
+        assert_eq!(asked(), vec![Asked::Buffer(0x31, Case::RegionMap)]);
+        assert_eq!(BITS_OF.load(Ordering::SeqCst), 0x1A);
+        assert_eq!(
+            (q(&view, 0), q(&view, 8), d(&view, 0x10), d(&view, 0x14), d(&view, 0x18)),
+            (tg.as_ptr() as u64, 0x5000_0031, 4, 128, 64)
+        );
+        assert_eq!((block[g.tls_thread_id_set], q(&block, g.tls_thread_id)), (1, THREAD), "the thread's id made");
+
+        // A water target: made by the title's function, then its CPU pointer the buffer; one that has a pointer keeps
+        // it.
+        let t = texture(0x32, 64, 32, 0x1A);
+        let tg = target(&t, 0);
+        let mut object = [0u8; 0x18];
+        object[..8].copy_from_slice(&(tg.as_ptr() as u64).to_le_bytes());
+        let o = object.as_mut_ptr() as u64;
+        // SAFETY: as above.
+        unsafe { with_title_block(block.as_mut_ptr() as usize, || target_create(o, 0x1A, 64, 32, 0x1FF)) };
+        assert_eq!(calls_made(), vec![("target", vec![o, 0x1A, 64, 32, 0, 0xFF, 0])]);
+        assert_eq!(asked(), vec![Asked::Buffer(0x32, Case::WaterTarget)]);
+        assert_eq!(q(&object, 0x10), 0x5000_0032);
+        object[0x10..0x18].copy_from_slice(&0x1234u64.to_le_bytes());
+        // SAFETY: as above.
+        unsafe { with_title_block(block.as_mut_ptr() as usize, || target_create(o, 0x1A, 64, 32, 0)) };
+        assert_eq!(calls_made().len(), 1);
+        assert_eq!((asked(), q(&object, 0x10)), (vec![], 0x1234), "a pointer of its own kept");
+
+        // A query item: its fields, its two plain buffers, its square target, the target's texture and its buffer.
+        let t = texture(0x33, 64, 64, 0x32);
+        let tg = target(&t, 0);
+        let mut item = vec![0u8; 0x290];
+        item[0x38..0x3C].copy_from_slice(&7u32.to_le_bytes());
+        item[0x278..0x280].copy_from_slice(&(tg.as_ptr() as u64).to_le_bytes());
+        let i = item.as_mut_ptr() as u64;
+        assert_eq!(query_item_create(i, 0x4444), t.as_ptr() as u64);
+        assert_eq!(
+            calls_made(),
+            vec![
+                ("item buffer", vec![i, 0x4444]),
+                ("item buffer", vec![i + 0x18, 0x4444]),
+                ("square", vec![i + 0x278, 0x32, 0x40, 0, 0]),
+            ]
+        );
+        assert_eq!(asked(), vec![Asked::Buffer(0x33, Case::QueryTarget)]);
+        assert_eq!((d(&item, 0x38), d(&item, 0x30), q(&item, 0x288)), (0, 2, t.as_ptr() as u64));
+
+        // The query's views: three, each with its current and previous region map views; the current view of the
+        // first and the previous view of the third have no address and take their textures' buffers.
+        let textures: Vec<Vec<u8>> = (0..6u16).map(|n| texture(0x40 + u64::from(n), 0x100 + n, 0x80 + n, 0)).collect();
+        let targets: Vec<Vec<u8>> = textures.iter().map(|t| target(t, 0)).collect();
+        let views: Vec<Vec<u8>> = (0..6)
+            .map(|n| {
+                let mut v = vec![0u8; 0x20];
+                v[0x10..0x18].copy_from_slice(&(targets[n].as_ptr() as u64).to_le_bytes());
+                let address: u64 = if n == 0 || n == 5 { 0 } else { 0x1000 + n as u64 };
+                v[0x18..0x20].copy_from_slice(&address.to_le_bytes());
+                v
+            })
+            .collect();
+        let mut slots = [0u8; 0x80];
+        for k in 0..3 {
+            slots[8 + 16 * k..12 + 16 * k].copy_from_slice(&1u32.to_le_bytes());
+            slots[0x50 + 8 * k..0x58 + 8 * k].copy_from_slice(&(views[k].as_ptr() as u64).to_le_bytes());
+            slots[0x68 + 8 * k..0x70 + 8 * k].copy_from_slice(&(views[3 + k].as_ptr() as u64).to_le_bytes());
+        }
+        let mut query = [0u8; 0xE0];
+        let ok = views_setup(query.as_mut_ptr() as u64, slots.as_ptr() as u64, 1.0, 2.0, 3.0);
+        assert_eq!(ok, 1);
+        assert!(FILLED.iter().all(|n| n.load(Ordering::SeqCst) == 1), "each sampler view filled once");
+        assert_eq!(asked(), vec![Asked::Buffer(0x40, Case::RegionMap), Asked::Buffer(0x45, Case::RegionMap)]);
+        let size = |n: usize| (0x80 + n as u64) << 32 | (0x100 + n as u64);
+        for k in 0..3 {
+            let at = 32 * k;
+            let current = if k == 0 { 0x5000_0040 } else { 0x1000 + k as u64 };
+            let previous = if k == 2 { 0x5000_0045 } else { 0x1000 + 3 + k as u64 };
+            assert_eq!(
+                (q(&query, at + 0x18), q(&query, at + 0x20), q(&query, at + 0x28)),
+                (current, size(k), 0xABCD),
+                "view {k}, current"
+            );
+            assert_eq!(
+                (q(&query, at + 0x78), q(&query, at + 0x80), q(&query, at + 0x88)),
+                (previous, size(3 + k), 0xABCD),
+                "view {k}, previous"
+            );
+        }
+        let f = |at: usize| f32::from_le_bytes(query[at..at + 4].try_into().expect("4 bytes"));
+        assert_eq!((f(0), f(4), f(8), d(&query, 0xC)), (3.0, 1.0, 2.0, 3));
+        assert_eq!((q(&query, 0xD0), f(0xD8)), ((base + g.query_sampler) as u64, 2.5));
     }
 }

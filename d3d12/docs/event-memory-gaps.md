@@ -224,7 +224,8 @@ watching. Where ours differs:
     (`texevents::object_mapped`) so that its Unmap pairs with it. The buffer goes with the resource
     (`buffers::forget`, beside `texback::released`).
   - The three cases read by address, the item block and the check go through the front end's replacements (next
-    bullet); without them those textures keep `texback`.
+    bullet). `texback` keeps landing its kinds into title memory either way; without the replacements it is what
+    serves those textures.
   - No in-game run yet: what the exposure targets and the trail map's grids read through the buffer, and the
     copy list behind a submission that has such a buffer (one per submission, with two barriers per texture not in
     COPY_SOURCE), are to be read in game with `LEONIDA_EVENT_MEMORY=1` (frame line `readback buffers of textures`
@@ -272,8 +273,9 @@ watching. Where ours differs:
     the CPU samplers of sets A and B) are detoured in diagnostics builds only, each optional, as the model's, and call
     it through the sink.
   - Not run in game (game runs are stopped on the machine of this port). To read with `LEONIDA_EVENT_MEMORY=1`: at the
-    start `event memory: the title's CPU views of the textures the card writes are its readback buffers` and the
-    group in `event memory: 34/34 hooks placed`; no `copies back: ... stopping`; in diagnostics builds the frame lines
+    start `event memory: the title's CPU views of the textures the card writes are its readback buffers`, and in the
+    line `event memory: N/M hooks placed` no copies back hook named missing; no `copies back: ... stopping`; in
+    diagnostics builds the frame lines
     `readback buffers of textures the card writes and the CPU reads` (buffers by case), `readback buffers' copies per
     frame` and `readback buffers' reads checked per frame` (reads before any copy had run, or with a copy two frames
     old not yet run: expected near 0 after the first frames) and `copies back checked, the CPU water query's samplers`;

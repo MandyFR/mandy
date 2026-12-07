@@ -3916,6 +3916,52 @@ mod tests {
 
     use super::*;
 
+    /// Runs `name` of this module (ignored in a plain run) in a child process of this test binary, with
+    /// `LEONIDA_EVENT_MEMORY` set or removed: the switch is read once per process.
+    #[cfg(windows)]
+    fn in_child(name: &str, switch: bool) {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        child.args(["--exact", &format!("modules::xmem::tests::{name}"), "--ignored", "--test-threads=1"]);
+        if switch {
+            child.env(leonida_loader::heap_events::EVENT_MEMORY_ENV, "1");
+        } else {
+            child.env_remove(leonida_loader::heap_events::EVENT_MEMORY_ENV);
+        }
+        let out = child.output().expect("the child process runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("1 passed"), "the child did not run exactly 1 test:
+{stdout}");
+        assert!(out.status.success(), "{stdout}
+{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The copies back's entries are given to the loader with `LEONIDA_EVENT_MEMORY` (its replacements take them at
+    /// their first call), and without it nothing is given: no work and no state when the switch is unset.
+    #[cfg(windows)]
+    #[test]
+    fn the_copies_back_sink_is_given_only_with_the_switch() {
+        in_child("copyback_sink_with_the_switch", true);
+        in_child("copyback_sink_without_the_switch", false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "runs in a child process of the_copies_back_sink_is_given_only_with_the_switch"]
+    fn copyback_sink_with_the_switch() {
+        assert!(leonida_loader::heap_events::asked());
+        set_copyback_sink();
+        assert!(leonida_loader::event_copyback::sink_given());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "runs in a child process of the_copies_back_sink_is_given_only_with_the_switch"]
+    fn copyback_sink_without_the_switch() {
+        assert!(!leonida_loader::heap_events::asked());
+        set_copyback_sink();
+        assert!(!leonida_loader::event_copyback::sink_given());
+    }
+
     /// The 32-bit requests are placed in the window of 2-4 GiB, every other in the title's range;
     /// a request at an address goes where the address lies.
     #[test]

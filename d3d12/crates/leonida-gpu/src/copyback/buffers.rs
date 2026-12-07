@@ -16,7 +16,8 @@
 //! they looked for it in the texture's memory. The loader's front end (`leonida_loader::event_copyback`, with
 //! `LEONIDA_EVENT_MEMORY`) replaces those functions whole and retargets the query step's one call; each asks here for
 //! the texture's buffer by its resource object ([`texture_buffer`]). When the front end could not be placed nothing
-//! asks for these cases, and those textures keep `crate::texback`.
+//! asks for these cases. `crate::texback` still lands its kinds into title memory either way; without the front end
+//! it is what serves those textures.
 //!
 //! **The buffer** ([`Kept`]): one per texture, in the readback heap, mapped for its life and zeros until its first
 //! copy; its rows whole (a reader of the last row at the row pitch stays inside it). It is filled behind each
@@ -623,6 +624,12 @@ pub(super) fn judge_read(address: usize) {
     if oldest.is_some_and(|sent| frame >= sent + 2) {
         add(READ_LATE + case, 1);
     }
+}
+
+/// The reads judged of an address that is no buffer's, since the start (the check's tests).
+#[cfg(all(test, feature = "diagnostics"))]
+pub(super) fn reads_of_no_buffer() -> u64 {
+    EVER[READ_NO_BUFFER].load(Relaxed)
 }
 
 // ----- The report -----

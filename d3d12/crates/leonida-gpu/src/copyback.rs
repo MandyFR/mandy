@@ -11,8 +11,8 @@
 //! previous write of the same target), and a wait at the Map would hold the recording thread until the card
 //! finished the frame before. The title also reaches a buffer by address: the water's targets and the readback items
 //! over a texture the card writes, where the title took the texture's own memory (the loader's `event_copyback`
-//! replaces those functions with `LEONIDA_EVENT_MEMORY`; when it could not place them, those textures keep
-//! `crate::texback`).
+//! replaces those functions with `LEONIDA_EVENT_MEMORY`). `crate::texback` still lands its kinds into title memory
+//! either way; when those functions are not replaced, it is what serves those textures.
 //!
 //! In diagnostics builds the title's read points judge the buffer they read: a read Map, the water's samplers and the
 //! query step, whether a copy into it had run, or one two frames old or more is still in the air ([`check`],
@@ -244,11 +244,14 @@ pub mod check {
 
     /// The region map sampler begins with `query`: the views' count is at query+12, their addresses at +24 and +120,
     /// 32 bytes apart; each a region map's readback buffer (`buffers`).
-    pub fn read_views(query: usize) {
+    ///
+    /// # Safety
+    /// `query` is 0 or the title's query object that the sampler reads, readable as far as its views' addresses.
+    pub unsafe fn read_views(query: usize) {
         if query == 0 {
             return;
         }
-        // SAFETY: the title's query object, which the sampler reads.
+        // SAFETY: by the caller.
         unsafe {
             let count = (query as *const u8).add(12).cast::<u32>().read_unaligned().min(3) as usize;
             for k in 0..count {
@@ -349,15 +352,20 @@ mod tests {
     }
 
     /// The water samplers' calls are counted by set; a set B slot whose written flag is not set is counted apart and
-    /// its pointers are not judged (the title reads zeros there by its own rule). Null pointers: nothing is judged.
+    /// its pointers are not judged (the title reads zeros there by its own rule); every other pointer is judged (here
+    /// addresses that are no buffer's, counted as such by the judge). The flag's two values come in different numbers,
+    /// so that reading it the other way round changes the counts.
     #[cfg(feature = "diagnostics")]
     #[test]
     fn a_water_sampler_is_counted_by_set_and_an_unwritten_slot_apart() {
         let ever = |i: usize| EVER[i].load(Relaxed);
         let (a, b, unwritten) = (ever(WATER_READS), ever(WATER_READS + 1), ever(WATER_UNWRITTEN));
-        check::read_water(check::WaterSet::B, &[0, 0], Some(false));
-        check::read_water(check::WaterSet::B, &[0, 0], Some(true));
-        check::read_water(check::WaterSet::A, &[0; 6], None);
-        assert_eq!((ever(WATER_READS) - a, ever(WATER_READS + 1) - b, ever(WATER_UNWRITTEN) - unwritten), (1, 2, 1));
+        let judged = buffers::reads_of_no_buffer();
+        check::read_water(check::WaterSet::B, &[0x11, 0x12], Some(false));
+        check::read_water(check::WaterSet::B, &[0x13, 0x14], Some(false));
+        check::read_water(check::WaterSet::B, &[0x15, 0x16], Some(true));
+        check::read_water(check::WaterSet::A, &[0x17, 0x18, 0x19], None);
+        assert_eq!((ever(WATER_READS) - a, ever(WATER_READS + 1) - b, ever(WATER_UNWRITTEN) - unwritten), (1, 3, 2));
+        assert_eq!(buffers::reads_of_no_buffer() - judged, 5, "set B's written slot's two and set A's three judged");
     }
 }
