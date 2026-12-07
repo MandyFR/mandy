@@ -25,6 +25,13 @@ dakisback2 ecc49d5b and 72f8316a), GPL-3.0, and fitted to this tree:
   was, and its node test misses every node (`emit/intersect.rs` `bvh_miss`): the console structures are never
   written, so a walk of them would read memory nobody filled. A program in the paired form (one host lane for two
   console lanes) is not lifted. The structure is bound as root SRV `t230..t241`.
+  A query whose structure the program picks from the view heap (not through a root view) is traced only where the
+  host's table of the slots' words holds `SLOT_STRIDE_STRUCTURE` for the slot (`descriptor/host.rs` writes it once
+  the slot's descriptor is a host structure's); elsewhere the lane misses, as on an empty structure, since tracing a
+  buffer's, a texture's or an unwritten descriptor is undefined. The program reads that word through root SRV 252
+  (`SLOT_TABLE_STRIDES`), which every shader with such a query claims, and an index past the table is never traced.
+  This is a change of the translator: its hash is part of the shader cache's key, so the whole cache is translated
+  again after it (a full precompile, about an hour).
 - the light stand-in (`LEONIDA_AMBIENT`) stands aside and the passes left out without structures run, as with the
   title's builder. Frame generation runs with it, as with `-RayTracing`, except on the Series X profile with under
   20 GB of video memory, where the play script leaves it off (`play-nvidia.ps1`: a 16 GB card passed its budget
@@ -54,8 +61,10 @@ Gaps, as written:
   info is asked with null geometry pointers; instance transforms are not checked for non-finite values.
 - The memory budget covers bottom levels only (a tenth of the card's budget, 256 MB to 1.5 GB); top levels,
   scratch and the remap tables come on top.
-- The ray-query opcodes are pinned against `dxc` (`rayquery_tests.rs` `the_ray_query_opcodes_are_dxils`), but no
-  test dispatches a ray: what a lifted loop returns is checked only by eye in the game.
+- The ray-query opcodes are pinned against `dxc` (`rayquery_tests.rs` `the_ray_query_opcodes_are_dxils`), and the
+  ray guards and the heap slot test run on WARP (`the_ray_guard_tells_the_rays_dxr_does_not_define`,
+  `the_slot_guard_tells_the_slots_that_show_a_structure`), but no test dispatches a ray: what a lifted loop
+  returns is checked only by eye in the game.
 
 Measured once, by the person who asked for the port (RTX 4070 laptop, 12 GB, Series X profile, no frame
 generation, 2026-12-01, the frame log's lines): 22 to 25 frames a second with 3 MB a frame copied back, 14 of 14
