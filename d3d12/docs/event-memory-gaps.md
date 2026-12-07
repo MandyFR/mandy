@@ -100,6 +100,7 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   bytes, never fewer). The other places where the layer writes title memory (`land`, `texback`, the placed buffers' CPU copy,
   `host/place`) announce too, the way the model's `our_write` does (the buffer object class there leaves it, the fed heap
   is told); the readbacks of the model's `copyback` are not here (see the taken buffers below).
+- `CopyMemoryToMemoryX` not placed is, with the switch on, a buffer copy's step (`list::memory_copy`), so its destination is announced (`layer_wrote`) as `CopyBufferRegion`'s; the model copies a side in the fed heap on the card (`copy_owned`), ours keeps title memory the heap's truth outside the card's own ranges (a source there is not closed).
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not
