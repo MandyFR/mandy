@@ -39,17 +39,33 @@ fn owned_map() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, (usize, Ow
 }
 
 /// The base of the reservation holding `address` (the taken buffer there),
-/// or 0 when it lies in none. Only the diagnostics writers report names it.
-#[cfg(feature = "diagnostics")]
+/// or 0 when it lies in none. The diagnostics fault handler uses
+/// [`base_of_at_fault`]; the blocking form is kept for its test only.
+#[cfg(all(feature = "diagnostics", test))]
 pub(crate) fn base_of(address: usize) -> usize {
     if !ANY_OWNED.load(Relaxed) {
         return 0;
     }
-    owned_map()
-        .range(..=address)
+    base_in(&owned_map(), address)
+}
+
+#[cfg(feature = "diagnostics")]
+fn base_in(map: &BTreeMap<usize, (usize, Owner)>, address: usize) -> usize {
+    map.range(..=address)
         .next_back()
         .filter(|(_, (end, _))| address < *end)
         .map_or(0, |(&start, _)| start)
+}
+
+/// The base lookup for the write-fault handler: if another thread holds the
+/// reservations, this says 0 rather than waiting in the handler.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn base_of_at_fault(address: usize) -> usize {
+    if !ANY_OWNED.load(Relaxed) {
+        return 0;
+    }
+    let Ok(map) = OWNED.try_read() else { return 0 };
+    base_in(&map, address)
 }
 
 /// The ranges of `map` sharing a byte with `[at, end)`, highest first.
@@ -195,7 +211,23 @@ pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    WC_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(base, n)| base <= at && end <= base + n)
+    wc_heap_in(&WC_HEAPS.read().unwrap_or_else(|e| e.into_inner()), at, end)
+}
+
+fn wc_heap_in(heaps: &[(usize, usize)], at: usize, end: usize) -> bool {
+    heaps.iter().any(|&(base, n)| base <= at && end <= base + n)
+}
+
+/// [`in_wc_heap`] for the write-fault handler: if another thread holds the
+/// reservations, this says false rather than waiting in the handler.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn in_wc_heap_at_fault(at: usize, len: usize) -> bool {
+    if !ANY_WC_HEAP.load(Relaxed) {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    let Ok(heaps) = WC_HEAPS.try_read() else { return false };
+    wc_heap_in(&heaps, at, end)
 }
 
 /// Whether any of `[at, at + len)` lies in the write-combined heap.
@@ -300,6 +332,32 @@ mod tests {
         assert!(untake(at) && !untake(at));
         assert!(!owned(at, 1) && owned(at + 0x1000, 1));
         assert!(untake(at + 0x1000));
+    }
+
+    #[test]
+    #[cfg(feature = "diagnostics")]
+    fn base_of_at_fault_does_not_wait_for_a_held_table() {
+        // Addresses no other test uses. `take` sets ANY_OWNED, which the
+        // fault form checks before its try_read; without it the test would
+        // pass without reaching the lock.
+        let at = 0x7400_0000_0000usize;
+        assert!(take(at, 0x1000));
+        let held = OWNED.write().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(base_of_at_fault(at), 0);
+        drop(held);
+        assert!(untake(at));
+    }
+
+    #[test]
+    #[cfg(feature = "diagnostics")]
+    fn in_wc_heap_at_fault_does_not_wait_for_a_held_table() {
+        // Addresses no other test uses; `test_wc_heap` sets ANY_WC_HEAP.
+        let at = 0x7500_0000_0000usize;
+        test_wc_heap(at, 0x1000);
+        let held = WC_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        assert!(!in_wc_heap_at_fault(at, 1));
+        drop(held);
+        assert!(in_wc_heap(at, 1));
     }
 
     #[test]

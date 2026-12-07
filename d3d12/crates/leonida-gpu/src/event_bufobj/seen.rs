@@ -482,6 +482,17 @@ mod tests {
         gone(at, false);
     }
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_fault_lookups_do_not_wait_for_a_held_table() {
+        // Held here, the table would deadlock a blocking lookup. Both
+        // fault forms must return at once with nothing.
+        let held = creations();
+        assert!(holding_at_fault(BASE).is_none());
+        assert_eq!(meeting_at_fault(BASE, BASE + 16, 0), (Vec::new(), 0));
+        drop(held);
+    }
+
     #[test]
     fn a_creation_with_an_object_takes_the_objects_chain() {
         let at = BASE + 0x30_0000;

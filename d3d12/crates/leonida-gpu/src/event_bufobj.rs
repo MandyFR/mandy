@@ -687,6 +687,21 @@ mod tests {
 
     #[cfg(feature = "diagnostics")]
     #[test]
+    fn holding_at_fault_does_not_wait_for_a_held_table() {
+        // Addresses no other test uses; `created` sets ANY, without which
+        // the fault form would return before reaching the lock.
+        let base = 0x6600_0000_0000usize;
+        let a = make(base, 0x1000);
+        created(&a);
+        let held = OBJECTS.write().unwrap_or_else(|e| e.into_inner());
+        assert!(holding_at_fault(base).is_none());
+        drop(held);
+        assert!(holding_at_fault(base).is_some());
+        released(base);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
     fn a_miss_in_the_two_heaps_is_counted_by_who_asked_and_what_it_is() {
         let heap = 0x6500_0000_0000usize;
         crate::regions::test_wc_heap(heap, 0x10_0000);

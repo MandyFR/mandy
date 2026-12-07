@@ -196,7 +196,7 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
     let class = match &object {
         Some(o) if o.in_class() && o.lock_open() => AT_OPEN,
         Some(o) if o.in_class() => AT_OUTSIDE,
-        _ if crate::regions::in_wc_heap(at, 1) => {
+        _ if crate::regions::in_wc_heap_at_fault(at, 1) => {
             if crate::wcheap::lock_open_at(at) { AT_OPEN } else { AT_OUTSIDE }
         }
         _ => AT_UNTRACKED,
@@ -204,8 +204,10 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
     let block = at & !(BLOCK - 1);
     let shared = crate::event_bufobj::seen::meeting_at_fault(block, block + BLOCK, 0).1 > 1;
     let state = object.as_ref().map(|o| o.left_words());
-    let key = (chain, crate::regions::base_of(at));
-    let mut map = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (chain, crate::regions::base_of_at_fault(at));
+    // The fault table is only written by this handler; try-lock it too so a
+    // fault that races another is dropped rather than blocking the thread.
+    let Ok(mut map) = FAULTS.try_lock() else { return };
     let w = map.get_or_insert_with(HashMap::new).entry(key).or_default();
     w.seen.note(at as u64);
     w.at[class] += 1;
