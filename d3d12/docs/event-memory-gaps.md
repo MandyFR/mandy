@@ -27,9 +27,9 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   hash, as before, in tables under a lock with the switch on, see "The copy queue's sends as the model's"),
   `Plan` and `Seen` (ours makes the other copies of `lookup` with the table's write lock held, where the model decides
   under the read lock, makes with none and stores under the write lock), and `copy_holding`. A raw view with no length
-  now reaches to the end of the heap (`Shadow::left`, as in the model), not to the end of its buffer. The typed-view grid
-  (`on_element`, `Lines`) is there but nothing asks it yet: the descriptors here read a typed view off its element through
-  the raw view (`byteviews`, `listed_raw`; a reading not measured in game). The buffer objects' copy queue sends lost
+  now reaches to the end of the heap (`Shadow::left`, as in the model), not to the end of its buffer. A typed view off
+  the copy's elements is made on a buffer of its bytes on the element's grid (`on_element`, `Lines`), as the model's:
+  see "The typed views of the fed heap on the element's grid" below. The buffer objects' copy queue sends lost
   their aliasing barrier for the same reason (each object's card side is one buffer in a heap of its own).
 - The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
   the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
@@ -962,8 +962,9 @@ may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB 
     alone (our table's entries have no buffer object). Before `fed` existed here, the answer was the fed copy of
     `heapfeed::copy_holding` (`Arc::ptr_eq`), which the draw's lists now ask (`draw::lists`: `table_constants`,
     `bytes_word`) as the model's do.
-  - The comments' addresses of the title's functions (in `view_extent`) are not copied, and `view_extent` and the callers
-    of `fed_copy`'s grids (`Lines`, `on_element`) in `descriptor::host` are not ported yet.
+  - The comments' addresses of the title's functions (in `view_extent`) are not copied, and `view_extent` is not ported
+    yet. The callers of `fed_copy`'s grids (`Lines`, `on_element`) in `descriptor::host` are ported since: "The typed
+    views of the fed heap on the element's grid" below.
 - Not closed: `Found`. (`fed_copy` with `Lines`, `on_element` and the flag `fed` on `Shadow` are in, see "The copy queue's
   sends as the model's".)
 - Closed: `copy_queue::behind` keeps the value waited for by host queue, as the model's `copy_waited` (`behind_copies`), so
@@ -1058,7 +1059,8 @@ may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB 
     instead of the model's `owned` shape (`data` null), because ours reads an in-place copy's bytes at title memory and
     tells in-place copies apart in `draw`, `card_steps`, `cross` and `place` (`in_place()`): the owned shape would send
     those readers to a null pointer (the class of crash `Shadow::of_pieces` had, see above). `has_grids` and `on_element`
-    have no caller yet (the typed views of the fed heap in `descriptor::host` are not ported).
+    are asked by `descriptor::host` (`view_home`, `buffer_srv`): "The typed views of the fed heap on the element's grid"
+    below.
   - `shadow::FOUND` (ours, not the model's: the last answers of `lookup` by a hash of the ask) is a `thread_local` of a
     `Vec`, which gives every thread that asks a destructor run at its exit, which the title's threads must not get
     (`0xC0000409`). With the switch on it is plain data instead: `FOUND_TABLES`, tables under a lock by
@@ -1070,6 +1072,61 @@ may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB 
     `FOUND`, and `shadow` `FOUND_WINDOWS` with `LEONIDA_QUICK_FIND_WINDOWS=1`): not changed here.
   - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
     such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
+
+## The typed views of the fed heap on the element's grid (`leonida-gpu` `descriptor::host`, `shadow`)
+
+With `LEONIDA_EVENT_MEMORY`, a typed buffer view whose bytes lie in the fed graphics heap and do not begin on an element
+of the heap's copy (a host typed view begins a whole number of elements into its buffer, the console's at any 4 bytes) is
+made as the model makes it (its `buffer_srv_on`): on a buffer of the same bytes on the element's grid
+(`Shadow::on_element`: a buffer placed in the copy's host heap from another 64 KiB line, from the `LEAD` lines below the
+copy for a view in its first lines), from the element `on_element` gives, with that buffer's bytes as its width, and the
+slot keeps that buffer. A view no grid has on an element (a power-of-two element: a 64 KiB line keeps the residue) is
+null, the model's answer (`OFF_ELEMENT_NO_ALIAS`); an unordered typed view off its element is null, as the model's
+(`buffer_uav`, `OFF_ELEMENT`). The grid branch is in `buffer_srv`, under `make`, which makes both the title's slots and the
+staged views (`stage::make_kept`, `Mine::frame`), so both take the same answer, as in the model.
+
+- The gate: only the fed heap's copy has grids (`Shadow::fed_copy`, made by `heapfeed::fed_for` with the switch on). For
+  any other copy nothing changes: `view_home` runs as before, and `on_element` answers none at once where the null was
+  before. Without the switch no copy has grids.
+- Where ours differs:
+  - Ours makes a buffer view off its copy's elements on a copy of its own bytes (`view_home`, `shadow::exact`, ours alone,
+    for every copy; `LEONIDA_VIEW_BYTES`); the model has no such copy. A typed view of the fed heap no longer takes one:
+    `view_home` answers the fed heap's copy for it, and so does `buffer_copy_by`, so the copy a list refreshes and keeps
+    and the copy a staged view resolves is the fed heap's, which nothing copies. That copy of its own bytes was a mirror
+    of title memory that nothing brought up to date (`watch::writes` says nothing written in the fed part) and that held
+    nothing shaders wrote in the card buffer: before this port, with the switch on, such a shader view read stale title
+    memory, and such an unordered view wrote a copy whose writes reached the fed heap only through title memory. Now the
+    shader view reads the card buffer's bytes and the unordered view is null (the model's). Every other copy keeps ours'
+    copies of a view's own bytes.
+  - Raw and structured views of the fed heap still go through `view_home` in a title slot: a raw view off 16 bytes, and on
+    a host without raw twins a structured one off 16 bytes and off its stride, get that same stale mirror. The lists read
+    such views by their place in the heap view (`BYTES_IN_HEAP`, `stage::carry`); a pick from the view heap that names a
+    title slot reads the mirror. Not changed here: the model's answer for them is its `raw_window`'s shift, which ours
+    carries with the raw twins, and hosts without twins have none.
+  - Where the heap has raw twins (2^22 views; not the 3090), the twin of a view on the grid is made on the grid's buffer,
+    from the 16 bytes at or below the view's first byte (`twin_window`, `settle_twin`, its bias in `TWIN_BIAS`): the model
+    has no twins.
+  - The model's clamp of a view's elements to its buffer (`elements_inside`) and its float view of a typeless typed view
+    (`typeless_as_float`) are not ported: a view past its buffer's end is refused (`buffer_view_ok`), as before.
+  - The model's diagnostics counts at this place (`nullviews::BUFFER_MADE`'s `MADE_ON_GRID`, `left_null`, `null_buffer`)
+    are not made: nothing here reports `nullviews`' lines.
+- Device safety: the view is checked against the grid's buffer (`buffer_view_ok`, its width `LEAD` plus the copy's bytes
+  on 64 KiB, less the heap byte the buffer starts at), so it lies inside that buffer, and the buffer inside the copy's
+  host heap (the fed part is 0xae0_0000 bytes, a multiple of 64 KiB; a placement past the heap's end would be refused by
+  the runtime, `uav_buffer_from` answering none: a null view). The view's first byte is a whole number of elements into
+  the grid's buffer (`grid_start`). No aliasing barrier is recorded between the card buffer and a grid's buffer, as in the
+  model (the bytes are read where they lie).
+- Tests (`descriptor::host::fed_grid_tests`, and `descriptor::stage`
+  `a_typed_view_off_its_element_in_the_fed_heap_is_staged_as_it_is_made_fresh`; each alone in a child process, with the
+  switch on over a fed heap of the test's made by the run's path, `heapfeed::fed_alone`, or off): a typed view of 12-byte
+  elements 8 bytes past an element is made on the buffer from the line below the copy, with the descriptor of that view
+  made by hand at the model's element; one of 8-byte elements 4 bytes past is null; an unordered one is null; its twin is
+  the raw view of the grid's buffer from the 16 bytes at or below; a dispatch on the card reads the card buffer's bytes at
+  the view's place, not title memory's; its staged view keeps the grid's buffer, resolves the fed heap's copy and holds
+  the descriptor of a fresh making (all red before: made on a copy of the view's own bytes); with the switch off, such a
+  view still gets a copy of its own bytes (a guard: it fails when the gate is dropped).
+- Not tested: a translated program's typed read of such a view through a list (the dispatch reads it through a table of
+  its own), a host with raw twins (the twin is checked by its descriptor only), and no game run.
 
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 
@@ -1476,9 +1533,10 @@ but one with raw twins, where the first part stays.
     table of reservations with their counts is not ported (see "Buffer objects" above), and ours tells reservations
     with the event memory on only (`regions::reserved`), so the graphics heap is empty with it off, where nothing
     asks for it.
-  - `shadow::Found`, `Shadow::on_element`: not in the tree. `heapfeed::copy_holding` is (`heapfeed.rs`, the fed heap's
-    one copy from `FED`, asked by `shadow::lookup`'s kept answer; see "The one Shadow, step 2"); its callers in
-    `descriptor::host` and `draw` are not.
+  - `shadow::Found`: not in the tree. `Shadow::on_element` is, with its callers ("The typed views of the fed heap on the
+    element's grid"). `heapfeed::copy_holding` is (`heapfeed.rs`, the fed heap's one copy from `FED`, asked by
+    `shadow::lookup`'s kept answer; see "The one Shadow, step 2"), and its callers `fed_bytes` (`descriptor::host`) and
+    `draw::lists` are; the model's per-list memo of copies in `descriptor::host` (`find_in_list`) is not.
   - `descriptor/stage.rs` whole (done): the model's file, copied, with these differences:
     - The thread's own (`Mine`: its spare staging slots, its set of views of per-frame memory, its views made at a
       bind) is a table under a lock by `host::thread_id()` (`MINES`, `mine`, `with_mine`), not the model's
