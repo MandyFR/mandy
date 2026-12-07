@@ -312,3 +312,72 @@ fn with_the_event_memory_off_a_typed_view_off_its_element_gets_a_copy_of_its_own
     };
     assert_eq!(kept.as_raw(), own.buffer.as_raw(), "made on the copy of its own bytes, as before");
 }
+
+/// A typed view on the grid from a line above the copy's start is checked against that grid's buffer, which ends where
+/// the copy does and so is shorter than the copy's (the line the buffer starts at is past the copy's first): a view that
+/// ends at the copy's end is made on it, one an element longer is refused, not made past the buffer's end (which the host
+/// answers by removing the device, `buffer_view_ok`). The view 3 lines and 4 bytes into the copy (8 bytes past one of
+/// its 12-byte elements) is on an element of the buffer from the line above the copy's start (`LEAD` + 4 bytes into it).
+#[test]
+fn a_view_on_a_grid_above_the_copys_start_past_the_copys_end_is_refused() {
+    if !alone("descriptor::host::fed_grid_tests::a_view_on_a_grid_above_the_copys_start_past_the_copys_end_is_refused", true) {
+        return;
+    }
+    let Some((start, fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    let base = start + 3 * K64 + 4;
+    let (grid, at, bytes) = fed.on_element(base, 12).expect("a buffer on the element's grid");
+    let lead = crate::shadow::LEAD;
+    assert_eq!((at, bytes), (lead + 4, PART - K64), "the buffer from the line above the copy's start");
+    let fits = ((bytes - at) / 12) as u32;
+    let (_heap, cpu, _, step) = slots(false, 2);
+    let made = make(&typed(false, base, R32G32B32_FLOAT, 0, fits), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
+    assert!(matches!(&made, Some((Some(k), _)) if k.as_raw() == grid.as_raw()), "to the copy's end: made on the grid, {made:?}");
+    let past = make(&typed(false, base, R32G32B32_FLOAT, 0, fits + 1), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + step }, None);
+    assert!(past.is_none(), "past the grid's buffer's end: refused, not {past:?}");
+}
+
+/// A raw view off 16 bytes in the fed heap keeps its copy of its own bytes (`view_home`): the fed heap's answer is for
+/// typed views only: it fails where the gate lets raw views through (made on the fed heap's copy).
+#[test]
+fn a_raw_view_off_16_bytes_in_the_fed_heap_still_gets_a_copy_of_its_own_bytes() {
+    if !alone("descriptor::host::fed_grid_tests::a_raw_view_off_16_bytes_in_the_fed_heap_still_gets_a_copy_of_its_own_bytes", true) {
+        return;
+    }
+    let Some((start, _fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    let base = start + BASE;
+    // R32_TYPELESS (39), 64 dwords, raw.
+    let mut view = typed(false, base, 39, 0, 64);
+    if let View::Placed(_, _, desc) = &mut view {
+        desc[8] = 1;
+    }
+    let (_heap, cpu, _, _) = slots(false, 1);
+    let made = make(&view, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
+    let own = crate::shadow::exact(base, 256).expect("the view's own bytes' copy");
+    assert!(matches!(&made, Some((Some(k), _)) if k.as_raw() == own.buffer.as_raw()), "made on its own bytes' copy, {made:?}");
+}
+
+/// A structured view of 12-byte elements off 16 bytes and off its stride in the fed heap keeps its copy of its own bytes
+/// (`view_home`): the fed heap's answer is for typed views only: it fails where the gate lets structured views through.
+#[test]
+fn a_structured_view_off_its_stride_in_the_fed_heap_still_gets_a_copy_of_its_own_bytes() {
+    if !alone("descriptor::host::fed_grid_tests::a_structured_view_off_its_stride_in_the_fed_heap_still_gets_a_copy_of_its_own_bytes", true) {
+        return;
+    }
+    let Some((start, _fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    let base = start + BASE;
+    // No format, 16 elements of 12 bytes.
+    let mut view = typed(false, base, 0, 0, 16);
+    if let View::Placed(_, _, desc) = &mut view {
+        desc[7] = 12;
+    }
+    let (_heap, cpu, _, _) = slots(false, 1);
+    let made = make(&view, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
+    let own = crate::shadow::exact(base, 192).expect("the view's own bytes' copy");
+    assert!(matches!(&made, Some((Some(k), _)) if k.as_raw() == own.buffer.as_raw()), "made on its own bytes' copy, {made:?}");
+}
