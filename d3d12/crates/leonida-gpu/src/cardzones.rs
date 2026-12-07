@@ -86,7 +86,8 @@
 
 use crate::host::HostList;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
@@ -117,6 +118,13 @@ fn on() -> bool {
     leonida_tracy::ON || times()
 }
 
+/// Whether lists take timestamps in this run, for callers that would build
+/// a mark's name before asking: the name is not built when they do not.
+#[inline(always)]
+pub(crate) fn enabled() -> bool {
+    on()
+}
+
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
@@ -130,12 +138,17 @@ fn limit() -> usize {
 }
 
 /// The number of marks a list keeps, by whether both ends are summed.
-fn limit_for(sums: bool) -> usize {
+pub(crate) fn limit_for(sums: bool) -> usize {
     if sums { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
 static FULL: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn full_marks() -> u64 {
+    FULL.load(Ordering::Relaxed)
+}
 
 /// Frames presented since the last report: what the sums are divided by.
 /// (The frame line's own count is of its last second only, and the line
@@ -432,11 +445,23 @@ pub(crate) struct Layer {
     sent: Sending,
 }
 
-thread_local! {
-    /// The layer's own lists recorded on this thread for the submission
-    /// it prepares, in the order they were closed ([`layers_sent`] takes
-    /// them).
-    static LAYERS: RefCell<Vec<Layer>> = const { RefCell::new(Vec::new()) };
+/// The layer's own lists recorded on each thread for the submission it
+/// prepares, in the order they were closed ([`layers_sent`] takes them).
+/// A table under a lock, not a `thread_local` whose value has a `Drop`: the
+/// recording threads are the title's, where a thread-exit callback of ours
+/// would be one too many. Only threads with layers sit in it, and only
+/// until their submission takes them or is waited for.
+static LAYERS: Mutex<BTreeMap<u32, Vec<Layer>>> = Mutex::new(BTreeMap::new());
+
+fn take_layers() -> Vec<Layer> {
+    LAYERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::host::thread_id()).unwrap_or_default()
+}
+
+fn put_layers(layers: Vec<Layer>) {
+    if layers.is_empty() {
+        return;
+    }
+    LAYERS.lock().unwrap_or_else(|e| e.into_inner()).insert(crate::host::thread_id(), layers);
 }
 
 /// Layers whose runs were read, or will not be: their timestamps are
@@ -483,7 +508,12 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         None,
         Cow::Borrowed(name),
     );
-    LAYERS.with(|l| l.borrow_mut().push(layer));
+    LAYERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(crate::host::thread_id())
+        .or_default()
+        .push(layer);
 }
 
 /// A layer list that will not be submitted (its recording failed): its marks are not read, and it goes back
@@ -494,7 +524,13 @@ pub(crate) fn layer_forget(list: &ID3D12GraphicsCommandList) {
         return;
     }
     let at = list.as_raw() as usize;
-    let layer: Option<Layer> = LAYERS.with(|layers| forget(&mut layers.borrow_mut(), at));
+    let thread = crate::host::thread_id();
+    let mut table = LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    let layer: Option<Layer> = table.get_mut(&thread).and_then(|layers| forget(layers, at));
+    if table.get(&thread).is_some_and(Vec::is_empty) {
+        table.remove(&thread);
+    }
+    drop(table);
     if let Some(layer) = layer {
         SPARE
             .lock()
@@ -516,23 +552,18 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
         return;
     }
     let at = list.as_raw() as usize;
-    LAYERS.with(|layers| {
-        if let Some(layer) = layers
-            .borrow_mut()
-            .iter_mut()
-            .rev()
-            .find(|x| x.list == at && x.zones.marks().closed == 0)
+    let mut layers = take_layers();
+    if let Some(layer) = layers.iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+        close_on(list, &layer.zones);
+        // (A send ahead goes to its queue right after its close.)
+        if layer.ahead
+            && times()
+            && let Some(host) = crate::host::host()
         {
-            close_on(list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
-            if layer.ahead
-                && times()
-                && let Some(host) = crate::host::host()
-            {
-                layer.sent = Sending::now(host, crate::queues::GRAPHICS);
-            }
+            layer.sent = Sending::now(host, crate::queues::GRAPHICS);
         }
-    });
+    }
+    put_layers(layers);
 }
 
 /// A wait a host queue was told to make before it runs what is sent to it
@@ -663,7 +694,9 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
     if !on() {
         return;
     }
-    LAYERS.with(|layers| place(&mut layers.borrow_mut(), run, queue));
+    let mut layers = take_layers();
+    place(&mut layers, run, queue);
+    put_layers(layers);
 }
 
 /// [`layers_before`]'s placement, apart from the thread's list and the switch (for a test).
@@ -683,7 +716,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
         return Vec::new();
     }
     layers_before(runs, queue);
-    let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let mut layers = take_layers();
     layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
     layers
 }
@@ -696,7 +729,7 @@ pub(crate) fn layers_unread() {
         return;
     }
     SENT.take();
-    let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let layers = take_layers();
     SPARE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -708,14 +741,7 @@ pub(crate) fn layers_unread() {
 /// that ran before it ([`layers_sent`]), each as [`landed`] lands a list.
 /// `sent`: the flight's [`sent_at`].
 pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) {
-    if layers.is_empty() {
-        return;
-    }
-    let n = layers
-        .iter()
-        .take_while(|l| l.at.unwrap_or(0) <= run)
-        .count();
-    let done: Vec<Layer> = layers.drain(..n).collect();
+    let done = take_through(layers, run);
     for layer in &done {
         landed_on(
             layer.queue,
@@ -724,6 +750,20 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
         );
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+}
+
+/// [`layers_landed`]'s selection: the layers at or before `run`, apart from
+/// the landing (for a test). A layer behind all the title lists (`at` unset)
+/// ran before every place and is taken by every landing.
+fn take_through(layers: &mut Vec<Layer>, run: usize) -> Vec<Layer> {
+    if layers.is_empty() {
+        return Vec::new();
+    }
+    let n = layers
+        .iter()
+        .take_while(|l| l.at.unwrap_or(0) <= run)
+        .count();
+    layers.drain(..n).collect()
 }
 
 /// A host queue's row in the profiler, and when the profiler was last told
@@ -1225,6 +1265,90 @@ mod tests {
     fn a_submission_with_no_layers_of_its_own_sends_none() {
         assert!(layers_sent(1, crate::queues::GRAPHICS).is_empty());
         layers_unread();
+    }
+
+    fn layer(list: usize, ahead: bool, at: Option<usize>) -> Layer {
+        Layer {
+            list,
+            zones: OnList::default(),
+            queue: 0,
+            ahead,
+            at,
+            sent: Sending::default(),
+        }
+    }
+
+    #[test]
+    fn a_submission_sorts_its_layers_by_place_and_takes_the_ahead_ones_first() {
+        const NAME: &str = "cardzones::tests::a_submission_sorts_its_layers_by_place_and_takes_the_ahead_ones_first";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
+        }
+        put_layers(vec![
+            layer(1, false, Some(5)),
+            layer(2, true, None),
+            layer(3, false, None),
+            layer(4, true, Some(3)),
+            layer(5, false, Some(3)),
+        ]);
+        let sent = layers_sent(9, crate::queues::GRAPHICS);
+        let order: Vec<usize> = sent.iter().map(|l| l.list).collect();
+        assert_eq!(order, [2, 4, 5, 1, 3]);
+        assert!(take_layers().is_empty(), "the submission took every layer");
+    }
+
+    #[test]
+    fn an_unread_submission_gives_its_layers_back_and_empties_the_thread() {
+        const NAME: &str = "cardzones::tests::an_unread_submission_gives_its_layers_back_and_empties_the_thread";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
+        }
+        let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        put_layers(vec![layer(6, false, None), layer(7, true, Some(2))]);
+        layers_unread();
+        assert!(take_layers().is_empty(), "the thread's layers were taken");
+        assert!(
+            SPARE.lock().unwrap_or_else(|e| e.into_inner()).len() >= spare + 2,
+            "the layers went back for the next recording"
+        );
+    }
+
+    #[test]
+    fn a_sending_takes_the_waits_put_before_it_and_leaves_none_for_the_next() {
+        const NAME: &str =
+            "cardzones::tests::a_sending_takes_the_waits_put_before_it_and_leaves_none_for_the_next";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device; the send-time waits not tested");
+            return;
+        };
+        // As `dispatch_late_lists` puts it: the copy queue's wait, then the submission's sending.
+        behind(crate::queues::GRAPHICS, WAIT_COPY);
+        sending(&host, crate::queues::GRAPHICS);
+        let first = SENT.get();
+        assert_eq!(first.behind, WAIT_COPY);
+        assert_ne!(first.submission, 0);
+        // A wait put after a submission began belongs to the next sending: `sending` replaces the waits with 0,
+        // and `Sending::now` (here the next submission) takes nothing. The first sending's cell still carries what
+        // that submission was sent with until the flight takes it.
+        behind(crate::queues::GRAPHICS, WAIT_OTHER);
+        sending(&host, crate::queues::GRAPHICS);
+        assert_eq!(SENT.get().submission, first.submission);
+        let next = Sending::now(&host, crate::queues::GRAPHICS);
+        assert_eq!(next.behind, 0);
+        SENT.take();
+    }
+
+    #[test]
+    fn a_landing_takes_the_layers_at_or_before_its_run_only() {
+        let mut layers = vec![layer(1, false, Some(1)), layer(2, false, Some(3)), layer(3, false, Some(3))];
+        assert_eq!(take_through(&mut layers, 3).iter().map(|l| l.list).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(take_through(&mut layers, 3).is_empty());
+        let mut layers = vec![layer(4, false, Some(3)), layer(5, false, Some(8))];
+        assert_eq!(take_through(&mut layers, 2).len(), 0);
+        assert_eq!(take_through(&mut layers, usize::MAX).iter().map(|l| l.list).collect::<Vec<_>>(), [4, 5]);
     }
 
     #[test]

@@ -282,9 +282,9 @@ without the switch nothing is placed). Where ours differs from the model followe
     phases" (`leonida_gpu::title_records`), on the thread that runs it: lists recorded on the other recording threads
     are outside it. A prelude recorded by the async preludes' worker (`LEONIDA_ASYNC_PRELUDES`) and a compare
     recorded by the submit sender (`compare_on_sender`) are not timed: the layer's own lists are kept on the thread
-    that prepares the submission, and those two record on other threads. A present whose composite does not record
-    gives its layer back (`layer_forget`) instead of landing it with another flight. Nothing in `take` depends on
-    any of it.
+    that prepares the submission, and those two record on other threads. A present's layer is given back
+    (`layer_forget`) after its submission if no flight took it: when its composite does not record, or when the
+    submission was prepared on another thread. Nothing in `take` depends on any of it.
 
     The first 3090 run (7 December) found the sums growing without bound: a host list reused for another recording
     kept the previous recording's marks and timestamps. The model's `clear` resets `zones`; this port's
@@ -297,8 +297,30 @@ without the switch nothing is placed). Where ours differs from the model followe
     now appears (0.095 ms in 3.2 stretches a frame on the last line), and the `between lists` entries account for
     the graphics queue's gaps (1.85 ms/frame on that line: 0.97 inside a submission, 0.46 before it was sent, 0.42
     sent and not begun).
-    `writers` (the write-fault chains, 20 KB, diagnostics), `bufobj::rings` and `bufobj::seen` (the ring watch and
-    the per-creation table, diagnostics) are still not ported.
+
+    The layers a thread prepares are a table under a lock keyed by its thread id (`LAYERS`, a `BTreeMap`), not a
+    `thread_local` holding them: each `Layer` holds the list's stamps, whose `Drop` would give the recording thread a
+    thread-exit callback, which this runtime forbids (AGENTS.md). A thread's entry exists only while it has layers,
+    and is removed when its submission takes them (`layers_sent`), gives them back (`layers_unread`), or forgets one
+    (`layer_forget`). The present's copy records its layer on the presenting thread and starts its submission from
+    that thread; after the submission `layer_forget` removes it again if a submission prepared elsewhere did not
+    take it, so a present does not leave a layer behind. Every list is on the graphics queue (`queues::GRAPHICS`):
+    the copy queue's lists carry no timestamps, so its stretches cannot be summed. A list keeps 255 marks without
+    `LEONIDA_CARD_TIMES` (the profiler's zones alone) and 4,095 with it; a mark past the limit is dropped and counted
+    in the report's `marks not taken`. Normal draws are keyed by a fold of their bound targets and depth
+    (`draw::State::targets_key`), not by a pointer or the `| 2` tag an earlier draft added: the key is taken only
+    when `cardzones::enabled()` is true. `cardzones::pipeline` leaks each pipeline's joined program names once
+    (`Box::leak` in its `OnceLock`): the name lives as long as the pipeline, so the leak is bounded by the pipelines
+    made, as the profiler's names are.
+
+    Left as they are: a recording error after a `layer()` in the copy paths (`Host::card_before` and the compares)
+    and in the copies back and the preludes does not call `layer_forget`; the layer is not landed, and the next
+    submission on that thread takes or gives it back. A mark's name is built before `leonida_tracy::connected()` is
+    asked in `marked` (the name is needed only when the list takes it; a disconnected profiler still counts the
+    mark), and `SPANS` grows until `report()` takes it, so a run with `LEONIDA_CARD_TIMES` and no report reaching
+    it keeps the landed stretches. None of these affects the marks of a submission that runs. `writers` (the
+    write-fault chains, 20 KB, diagnostics) is still not ported; the ring watch and the per-creation table are
+    `event_bufobj::rings` and `event_bufobj::seen` (below).
 - No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,
   uploads and leaves, and the buffers taken.
 - **The per-creation table and the ring watch** (`event_bufobj::seen`, `event_bufobj::rings`, diagnostics builds

@@ -13595,12 +13595,26 @@ mod card_mark_reset_tests {
         let list = host.new_list().unwrap();
         crate::cardzones::own(&list, "test mark");
         assert!(list.zones.mark_count() > 0);
+        // The same kind of work under the same phase is one mark; another is a second.
+        crate::cardzones::own(&list, "test mark");
+        assert_eq!(list.zones.mark_count(), 1);
+        crate::cardzones::own(&list, "another mark");
+        assert_eq!(list.zones.mark_count(), 2);
         list.close();
         list.reset();
         assert_eq!(list.zones.mark_count(), 0);
         // The reset list takes a new recording's first mark, with no other.
         crate::cardzones::own(&list, "test mark");
         assert_eq!(list.zones.mark_count(), 1);
+
+        // A list takes no more than its limit; the overflow is counted.
+        let full = crate::cardzones::full_marks();
+        for i in 0..=crate::cardzones::limit_for(true) {
+            // `mark` tags a key with bit 0, so every other number is another mark.
+            crate::cardzones::mark(&list, i as u64 * 2 + 2, || std::borrow::Cow::Owned(format!("mark {i}")));
+        }
+        assert_eq!(list.zones.mark_count(), crate::cardzones::limit_for(true));
+        assert!(crate::cardzones::full_marks() > full);
     }
 }
 
@@ -17454,6 +17468,7 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            let list_for_forget = copy.list.clone();
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -17465,6 +17480,9 @@ impl Host {
                     0
                 }
             };
+            // The copy's own layer is taken by the submission's flight when it is prepared on this thread; a
+            // submission prepared elsewhere leaves it here, so it is given back as a present that never ran.
+            crate::cardzones::layer_forget(&list_for_forget);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
