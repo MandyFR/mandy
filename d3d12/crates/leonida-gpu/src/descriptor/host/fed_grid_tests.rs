@@ -407,3 +407,26 @@ fn a_structured_view_off_its_stride_on_the_fed_heaps_copy_is_null_not_made_on_a_
     let made = make(&view, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
     assert!(made.is_none(), "null, not made on {made:?}");
 }
+
+/// The tests' fed heap's copy of `crate::heapfeed::fed_for_test` has the run's shape (`make_card`): its buffer
+/// `crate::shadow::LEAD` up a heap of its own, so the buffers `on_element` places from the other lines lie in that heap.
+/// A view 4 bytes into a copy of one line is on an element of the buffer from the heap's first byte (`LEAD` + 4 =
+/// 12 * 10,923), which runs to the copy's end. Red before: the copy lay at the heap's first byte in a heap of its own
+/// bytes, so no such buffer could be placed.
+#[test]
+fn the_tests_fed_heaps_copy_lies_lead_up_its_heap_as_in_a_run() {
+    if !alone("descriptor::host::fed_grid_tests::the_tests_fed_heaps_copy_lies_lead_up_its_heap_as_in_a_run", false) {
+        return;
+    }
+    let memory: &'static [u8] = vec![0u8; (2 * K64) as usize].leak();
+    let start = (memory.as_ptr() as u64).next_multiple_of(K64);
+    let Some((fed, _range)) = crate::heapfeed::fed_for_test(start, K64) else {
+        return; // no host GPU
+    };
+    assert!(fed.has_grids());
+    let (grid, at, bytes) = fed.on_element(start + 4, 12).expect("a buffer on the element's grid");
+    let lead = crate::shadow::LEAD;
+    assert_eq!((at, bytes), (lead + 4, lead + K64), "the buffer from the heap's first byte to the copy's end");
+    // SAFETY: a live buffer.
+    assert_eq!(unsafe { grid.GetDesc() }.Width, bytes);
+}

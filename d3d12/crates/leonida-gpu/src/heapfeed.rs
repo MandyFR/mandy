@@ -1717,16 +1717,18 @@ impl Drop for RangeForTest {
 }
 
 /// For a test: the fed heap's copy ([`FED`]), made as [`fed_for`] makes it over title memory `[start, start + len)`
-/// (`len` on 64 KiB) with a card buffer of the test's, unless a test of the run made it first (it is made once); and
-/// the range the feed holds set to its span until the guard is dropped.
+/// (`len` on 64 KiB) with a card buffer of the test's, in the shape of a run's ([`make_card`]: `crate::shadow::LEAD` up
+/// a heap of its own, whose lines below it hold the buffers `crate::shadow::Shadow::on_element` places), unless a test of
+/// the run made it first (it is made once); and the range the feed holds set to its span until the guard is dropped.
 #[cfg(test)]
 pub(crate) fn fed_for_test(start: u64, len: u64) -> Option<(&'static std::sync::Arc<crate::shadow::Shadow>, RangeForTest)> {
     let host = crate::host::host()?;
     let fed = match FED.get() {
         Some(fed) => fed,
         None => {
+            let lead = crate::shadow::LEAD;
             let desc = D3D12_HEAP_DESC {
-                SizeInBytes: len,
+                SizeInBytes: lead + len,
                 Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -1735,7 +1737,7 @@ pub(crate) fn fed_for_test(start: u64, len: u64) -> Option<(&'static std::sync::
             // SAFETY: plain creation.
             unsafe { host.device.CreateHeap(&desc, &mut heap) }.ok()?;
             let heap = heap?;
-            let buffer = host.owned_title_buffer(len, Some((&heap, 0)))?;
+            let buffer = host.owned_title_buffer(len, Some((&heap, lead)))?;
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let placed = crate::inplace::Placed { buffer, heap, gpu, bias: 0 };
@@ -1748,27 +1750,43 @@ pub(crate) fn fed_for_test(start: u64, len: u64) -> Option<(&'static std::sync::
 }
 
 /// For a test alone in its process with the event memory on (`crate::shadow::alone`): title memory of the test's,
-/// `len` bytes on 64 KiB (`len` a multiple of 64 KiB, kept for the run), filled by `fill`, made the fed part as
-/// [`reserved`] makes the title's heap's, the hooks said in ([`hooked`]), one title buffer registered over all of it
-/// (the heap's own, as the title's) and its copy asked for: the fed heap's one copy, made by [`fed_for`] as in a run
-/// ([`make_card`]: `crate::shadow::LEAD` up a heap of its own; its first fill queued from title memory, sent with the
-/// next submission). The memory's start and the copy; `None` without a host GPU.
+/// `len` bytes on 64 KiB (`len` a multiple of 64 KiB, kept for the run), made the fed heap by [`fed_over`]. The memory's
+/// start and the copy; `None` without a host GPU.
 #[cfg(test)]
 pub(crate) fn fed_alone(len: u64, fill: impl FnOnce(&mut [u8])) -> Option<(u64, std::sync::Arc<crate::shadow::Shadow>)> {
     const K64: u64 = 64 << 10;
-    assert!(crate::event_memory::on(), "a child process with the event memory on");
-    assert!(len.is_multiple_of(K64) && FED.get().is_none(), "the fed part on 64 KiB, made once in the process");
     crate::host::host()?;
     let memory: &'static mut [u8] = vec![0u8; (len + K64) as usize].leak();
     let skip = ((memory.as_ptr() as u64).next_multiple_of(K64) - memory.as_ptr() as u64) as usize;
-    let title = &mut memory[skip..skip + len as usize];
+    fed_over(&mut memory[skip..skip + len as usize], fill)
+}
+
+/// For a test alone in its process with the event memory on (`crate::shadow::alone`): `title`, memory of the test's
+/// on 64 KiB (its bytes a multiple of 64 KiB, kept for the run), filled by `fill`, made the fed part as [`reserved`]
+/// makes the title's heap's, the hooks said in ([`hooked`]), one title buffer registered over all of it (the heap's
+/// own, as the title's) and its copy asked for: the fed heap's one copy, made by [`fed_for`] as in a run
+/// ([`make_card`]: `crate::shadow::LEAD` up a heap of its own; its first fill queued from title memory, sent with the
+/// next submission). The memory's start and the copy; `None` without a host GPU.
+#[cfg(test)]
+pub(crate) fn fed_over(
+    title: &'static mut [u8],
+    fill: impl FnOnce(&mut [u8]),
+) -> Option<(u64, std::sync::Arc<crate::shadow::Shadow>)> {
+    const K64: u64 = 64 << 10;
+    let (start, len) = (title.as_ptr() as u64, title.len() as u64);
+    assert!(crate::event_memory::on(), "a child process with the event memory on");
+    assert!(
+        start.is_multiple_of(K64) && len.is_multiple_of(K64) && FED.get().is_none(),
+        "the fed part on 64 KiB, made once in the process"
+    );
+    crate::host::host()?;
     fill(title);
-    let start = title.as_ptr() as u64;
     PART[0].store(start, Ordering::Release);
     PART[1].store(start + len, Ordering::Release);
     hooked();
     crate::shadow::register(start as usize, start, len);
-    let fed = crate::shadow::find(start, len)?;
+    // (With a host GPU the copy is made: a `None` here is a fault of the test's, not a reason to skip it.)
+    let fed = crate::shadow::find(start, len).expect("the fed heap's copy found by the title buffer over the fed part");
     assert!(fed.fed() && fed.has_grids(), "the fed heap's copy");
     Some((start, fed))
 }
