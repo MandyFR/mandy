@@ -1233,6 +1233,12 @@ fn clamped_alone(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Sha
     order && (ordered(args) || count.is_some_and(ordered))
 }
 
+/// [`clamped_alone`] by the process's switches, as `State::execute_indirect` asks it for an execution whose arguments
+/// lie in `args` and its count (if it has one) in `count`: [`in_place_order`], [`card_side_alone`].
+fn alone_now(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>) -> bool {
+    clamped_alone(args, count, in_place_order(), card_side_alone())
+}
+
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `LEONIDA_INDIRECT_BATCH=0`: each on its own,
 /// or in windows ([`windows`])).
@@ -8109,9 +8115,9 @@ impl State {
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before their
         // execution, never ahead in a batch or window. Not event memory's
-        // card-side copies ([`clamped_alone`]).
+        // card-side copies ([`alone_now`]).
         // Ported from Belobug/VIctory-Belobug-AMD 631400f.
-        let alone = clamped_alone(&args, counter.as_ref().map(|(s, _)| &**s), in_place_order(), card_side_alone());
+        let alone = alone_now(&args, counter.as_ref().map(|(s, _)| &**s));
         if alone {
             self.batch = None;
             self.window = None;
@@ -8558,7 +8564,7 @@ mod batch_tests {
 
 #[cfg(test)]
 mod card_side_tests {
-    use super::{batch_spans, batch_stale, card_side_alone, clamped_alone, in_place_order};
+    use super::{alone_now, batch_spans, batch_stale, card_side_alone, clamped_alone, in_place_order};
     use crate::inplace::tests::{warp, warp_placed};
     use crate::shadow::Shadow;
 
@@ -8614,6 +8620,24 @@ mod card_side_tests {
     fn by_default_card_side_records_are_batched_and_title_ones_ordered() {
         assert!(!card_side_alone(), "LEONIDA_CLAMP_CARD_SIDE_ALONE is off by default");
         assert!(in_place_order(), "LEONIDA_PORT_CONSTANTS_ORDER is on by default");
+    }
+
+    /// What `State::execute_indirect` asks ([`alone_now`]), with the process's switches unset: a record in a card-side
+    /// copy (the fed heap, a buffer object) goes to the batches, one in title memory in place is clamped alone, and so
+    /// is a card-side record whose count lies in title memory in place; a count in a card-side copy changes nothing.
+    #[test]
+    fn as_an_execution_asks_card_side_records_are_batched_and_title_ones_alone() {
+        assert!(in_place_order() && !card_side_alone(), "the switches unset");
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let fed = Shadow::fed_for_test(warp_placed(&device, true), START, LEN);
+        let object = Shadow::placed_for_test(warp_placed(&device, true), START, LEN);
+        let title = Shadow::placed_for_test(warp_placed(&device, false), START, LEN);
+        assert!(!alone_now(&fed, None), "a record in the fed heap is batched");
+        assert!(!alone_now(&object, None), "a record in a buffer object is batched");
+        assert!(alone_now(&title, None), "a record in title memory in place is clamped alone");
+        assert!(alone_now(&fed, Some(&*title)), "a card-side record counted in title memory in place");
+        assert!(!alone_now(&fed, Some(&*object)), "a card-side record counted in a card-side copy");
     }
 
     /// With `LEONIDA_INDIRECT_BATCH=4` (the launcher's), a shader bound to write the fed heap behind a batch's pass
