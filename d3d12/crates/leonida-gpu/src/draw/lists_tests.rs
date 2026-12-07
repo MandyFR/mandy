@@ -782,3 +782,298 @@ fn a_dispatch_reads_a_tables_view_and_constants_through_its_list() {
     assert!(got[5] >= host.count() && crate::descriptor::stage::numbered(got[5]).is_none());
     state.tables_done();
 }
+
+/// A placed raw buffer view of the 4,096 bytes of title memory at `data`: R32_TYPELESS, a buffer, the default
+/// mapping, from element 0, 1,024 dwords, raw.
+fn raw_view_of(data: u64) -> crate::descriptor::View {
+    let mut resource = [0u32; 14];
+    (resource[0], resource[4]) = (1, 4096);
+    let mut desc = [0u32; 16];
+    desc[..9].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 1024, 0, 1]);
+    (desc[10], desc[11]) = (data as u32, (data >> 32) as u32);
+    crate::descriptor::View::Placed(false, resource, desc)
+}
+
+/// A table's layout as the title's fill has it: `count` slots, shader resource views at the entries `srvs`, a constant
+/// view at entry 3. Kept for the run (the readers keep its address).
+fn listed_layout(count: u8, srvs: &[u32]) -> u64 {
+    let mut bytes = vec![0u8; 24 + 4 * (srvs.len() + 1)];
+    bytes[8] = count;
+    bytes[11] = srvs.len() as u8;
+    bytes[15] = 1;
+    for (i, &k) in srvs.iter().chain(&[3]).enumerate() {
+        bytes[24 + 4 * i..28 + 4 * i].copy_from_slice(&(k << 16).to_le_bytes());
+    }
+    Box::leak(bytes.into_boxed_slice()).as_ptr() as u64
+}
+
+/// What the dispatch tests share (`LISTED_PROGRAM`), with the event memory on: the title's view heap of 16 slots,
+/// whose host heap is the process's first and carves the staged region; title memory with the words entry 2's raw view
+/// reads and entry 3's constants; the place the dispatch writes; the table at slot 0 with those two records, and its
+/// layout; the stand-in compiled. None (the test skipped) without a host GPU, on a host with raw twins (the lists are
+/// not bound there) and without dxc.
+struct Scene {
+    device: &'static crate::host::Host,
+    h: crate::object::This,
+    host: &'static crate::descriptor::host::HostHeap,
+    data: u64,
+    out: u64,
+    table: u64,
+    layout: u64,
+    dxil: Vec<u8>,
+}
+
+fn scene() -> Option<Scene> {
+    assert!(crate::event_memory::on());
+    let device = crate::host::host()?;
+    if !super::bound() {
+        eprintln!("a host with raw twins: the lists are not bound, skipped");
+        return None;
+    }
+    let Some(dxil) = dxc(LISTED_PROGRAM) else {
+        eprintln!("no dxc to compile the stand-in: skipped");
+        return None;
+    };
+    let h = crate::descriptor::test_heap(0, 16, true);
+    let heap = crate::descriptor::heap(h);
+    let host = heap.host().expect("a host view heap");
+    assert!(crate::descriptor::stage::region_in(&host.heap), "the staged region in the view heap");
+    let data = title_memory(4096);
+    let constants = title_memory(256);
+    let out = title_memory(256);
+    // SAFETY: the memory above, ours.
+    unsafe {
+        (data as *mut [u32; 2]).write([0x1111_2222, 0x3333_4444]);
+        (constants as *mut [u32; 4]).write([0x5555_6666, 0x7777_8888, 9, 10]);
+    }
+    let table = heap.handle(0).expect("slot 0");
+    crate::descriptor::record_for_test(table + 2 * 32, raw_view_of(data));
+    crate::descriptor::record_for_test(table + 3 * 32, crate::descriptor::View::Constant(constants, 16));
+    let layout = listed_layout(4, &[2]);
+    Some(Scene { device, h, host, data, out, table, layout, dxil })
+}
+
+/// A pipeline of the stand-in whose stage reads the tables at the root parameters `tables` (the user-data dword of
+/// each in order) and, of the table at a root parameter, the entries `used` (its kind and dword in the table).
+fn listed_pipeline(dxil: &[u8], tables: &[u8], used: &[(u8, ResourceType, u32)]) -> crate::pipeline::host::HostPipeline {
+    use leonida_shader::emit::{HostShader, SLOT_SHIFTS, SLOT_TABLES, UserData};
+    use leonida_shader::{RootType, UsedResource};
+    let user_data = tables
+        .iter()
+        .enumerate()
+        .map(|(i, &slot)| UserData { index: i as u32, slot, root: RootType::Table, dword: 0 })
+        .collect();
+    let shader = crate::pipeline::Shader::translated_for_test_with(
+        "compute",
+        HostShader {
+            stage: leonida_shader::HwStage::Cs,
+            dxil: dxil.to_vec(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: vec![2],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
+            mesh_out: None,
+            ray_queries: Default::default(),
+        },
+        used.iter()
+            .map(|&(slot, kind, dword)| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: dword,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: tables.iter().position(|&s| s == slot).unwrap_or(0) as u8,
+                slot,
+            })
+            .collect(),
+        true,
+    );
+    let p = crate::pipeline::host::HostPipeline::new(&[shader], None).expect("a host pipeline");
+    assert!(p.stages[0].plan.lists, "a stage that reads its tables through lists");
+    p
+}
+
+/// The stand-in's stage: it reads the table at root parameter 1, entries 2 and 3.
+fn listed_stand_in(dxil: &[u8]) -> crate::pipeline::host::HostPipeline {
+    listed_pipeline(dxil, &[1], &[(1, ResourceType::Srv, 16), (1, ResourceType::Cbv, 24)])
+}
+
+/// Runs the dispatch bound on `list` and returns what it wrote at `out`: entry 2's two words, entry 3's two, then the
+/// two list words it read them through.
+fn dispatched(device: &crate::host::Host, list: &crate::host::HostList, out: u64) -> [u32; 6] {
+    // SAFETY: an open list with the pipeline and roots bound.
+    unsafe { list.list.Dispatch(1, 1, 1) };
+    list.close();
+    device.execute(&[list]);
+    // SAFETY: the memory the dispatch's writes went back to.
+    unsafe { (out as *const [u32; 6]).read_volatile() }
+}
+
+/// A dispatch recorded right after the first bind of its table reads the title's bytes: the bind that builds a list
+/// makes the entries its stage reads readable then, not at a later bind.
+#[test]
+fn a_dispatch_right_after_the_first_bind_reads_the_titles_bytes() {
+    const NAME: &str = "draw::lists::tests::a_dispatch_right_after_the_first_bind_reads_the_titles_bytes";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
+    }
+    let Some(s) = scene() else {
+        return;
+    };
+    let p = listed_stand_in(&s.dxil);
+    let list = s.device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    state.set_heaps(&[s.h]);
+    crate::tablefill::filled(s.table, s.layout);
+    state.set_table(true, 1, s.table);
+    state.set_view(true, 2, s.out, 256);
+    assert!(state.bind(&list, &p, true), "the first bind: the list built");
+    let got = dispatched(s.device, &list, s.out);
+    assert_eq!(&got[..4], &[0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888], "read through the list: {got:x?}");
+    state.tables_done();
+}
+
+/// A draw or dispatch whose stage reads a table nothing described (no fill noted on the thread, no persistent table)
+/// is dropped: its bind fails, counted.
+#[test]
+fn a_dispatch_whose_table_nothing_describes_is_dropped() {
+    const NAME: &str = "draw::lists::tests::a_dispatch_whose_table_nothing_describes_is_dropped";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
+    }
+    let Some(s) = scene() else {
+        return;
+    };
+    let p = listed_stand_in(&s.dxil);
+    let list = s.device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    state.set_heaps(&[s.h]);
+    state.set_table(true, 1, s.table);
+    state.set_view(true, 2, s.out, 256);
+    let dropped = crate::tablefill::total(crate::tablefill::N::Dropped);
+    assert!(!state.bind(&list, &p, true), "dropped");
+    assert_eq!(crate::tablefill::total(crate::tablefill::N::Dropped), dropped + 1, "counted");
+    list.close();
+    state.tables_done();
+}
+
+/// A stage that names an entry past its table's size reads a list of its own, made at the bind: the table's words, then
+/// the null slot up to the entry it reads. The table's list stays as it is.
+#[test]
+fn a_stage_reading_past_its_table_reads_the_null_slot_in_a_list_of_its_own() {
+    const NAME: &str = "draw::lists::tests::a_stage_reading_past_its_table_reads_the_null_slot_in_a_list_of_its_own";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
+    }
+    let Some(s) = scene() else {
+        return;
+    };
+    // Entries 2 and 3 as before, and entry 5 of a table of four.
+    let p = listed_pipeline(&s.dxil, &[1], &[(1, ResourceType::Srv, 16), (1, ResourceType::Cbv, 24), (1, ResourceType::Srv, 40)]);
+    let list = s.device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    state.set_heaps(&[s.h]);
+    crate::tablefill::filled(s.table, s.layout);
+    state.set_table(true, 1, s.table);
+    state.set_view(true, 2, s.out, 256);
+    assert!(state.bind(&list, &p, true));
+    let built = &state.table_slots[1][1].built;
+    assert_eq!(built.words.len(), 4, "the table's list");
+    let own = &state.lists_scratch.words;
+    assert_eq!(own.len(), 6, "up to the entry read");
+    assert_eq!(&own[..4], &built.words[..], "the table's words");
+    assert_eq!(&own[4..], &[s.host.title_null(); 2], "the null slot past its end");
+    let made = &state.lists_scratch.made;
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].0, 1);
+    assert_ne!(u64::from(made[0].1), built.offset * 8, "not the table's list");
+    list.close();
+    state.tables_done();
+}
+
+/// The lists a stage reads lie in one scratch chunk: a table's list standing in a chunk the list's scratch memory has
+/// gone on from is copied forward into the chunk of the other's, and lies there from then on.
+#[test]
+fn lists_in_two_chunks_are_read_from_one() {
+    const NAME: &str = "draw::lists::tests::lists_in_two_chunks_are_read_from_one";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
+    }
+    let Some(s) = scene() else {
+        return;
+    };
+    let one = listed_stand_in(&s.dxil);
+    let two = listed_pipeline(&s.dxil, &[1, 4], &[(1, ResourceType::Srv, 16), (1, ResourceType::Cbv, 24), (4, ResourceType::Srv, 16), (4, ResourceType::Cbv, 24)]);
+    let list = s.device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    state.set_heaps(&[s.h]);
+    crate::tablefill::filled(s.table, s.layout);
+    state.set_table(true, 1, s.table);
+    state.set_view(true, 2, s.out, 256);
+    // (Taken again once at the second bind, as the first take's copy was made while it was made; standing after.)
+    assert!(state.bind(&list, &one, true) && state.bind(&list, &one, true));
+    let first = state.table_slots[1][1].built.chunk;
+    // The list's scratch memory goes on to another chunk; the second table's list is put there.
+    let (whole, ..) = list.scratch_view(4 << 20).expect("a chunk");
+    use windows::core::Interface;
+    assert_ne!(whole.as_raw() as usize, first, "another chunk");
+    let other = crate::descriptor::heap(s.h).handle(8).expect("slot 8");
+    crate::descriptor::record_for_test(other + 2 * 32, raw_view_of(s.data));
+    crate::descriptor::record_for_test(other + 3 * 32, crate::descriptor::View::Constant(s.data + 256, 16));
+    crate::tablefill::filled(other, s.layout);
+    state.set_table(true, 4, other);
+    assert!(state.bind(&list, &two, true), "both lists in one chunk");
+    let (a, b) = (&state.table_slots[1][1].built, &state.table_slots[1][4].built);
+    assert_eq!(a.chunk, b.chunk, "one chunk");
+    assert_ne!(a.chunk, first, "the first table's list copied forward");
+    list.close();
+    state.tables_done();
+}
+
+/// A fill at the same root slot, of the same layout, builds its table's list from the list of the fill before: the
+/// word of an entry whose record is the same is carried, and an entry whose record changed is found anew.
+#[test]
+fn a_fill_at_the_same_root_slot_carries_the_words_of_records_that_stay() {
+    const NAME: &str = "draw::lists::tests::a_fill_at_the_same_root_slot_carries_the_words_of_records_that_stay";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
+    }
+    let Some(s) = scene() else {
+        return;
+    };
+    // Shader resource views at entries 1 and 2, the constants at 3.
+    let layout = listed_layout(4, &[1, 2]);
+    let p = listed_pipeline(&s.dxil, &[1], &[(1, ResourceType::Srv, 8), (1, ResourceType::Srv, 16), (1, ResourceType::Cbv, 24)]);
+    let other_data = title_memory(4096);
+    crate::descriptor::record_for_test(s.table + 32, raw_view_of(other_data));
+    let list = s.device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    state.set_heaps(&[s.h]);
+    crate::tablefill::filled(s.table, layout);
+    state.set_table(true, 1, s.table);
+    state.set_view(true, 2, s.out, 256);
+    // (Taken again once at the second bind, as the first takes' copies were made while they were made.)
+    assert!(state.bind(&list, &p, true) && state.bind(&list, &p, true));
+    let before = state.table_slots[1][1].built.words.clone();
+    // The next fill at the slot: entry 1's record copied as the title's fill copies it, entry 2 another view.
+    let next = crate::descriptor::heap(s.h).handle(8).expect("slot 8");
+    // SAFETY: two records of the test's view heap, 32 bytes each.
+    unsafe { std::ptr::copy_nonoverlapping((s.table + 32) as *const u8, (next + 32) as *mut u8, 32) };
+    crate::descriptor::record_for_test(next + 2 * 32, raw_view_of(title_memory(4096)));
+    crate::descriptor::record_for_test(next + 3 * 32, crate::descriptor::View::Constant(s.data + 256, 16));
+    crate::tablefill::filled(next, layout);
+    state.set_table(true, 1, next);
+    assert!(state.bind(&list, &p, true));
+    let after = &state.table_slots[1][1].built.words;
+    assert_eq!(after[1], before[1], "the same record: its word carried");
+    assert_ne!(after[2], before[2], "another record: found anew");
+    list.close();
+    state.tables_done();
+}
