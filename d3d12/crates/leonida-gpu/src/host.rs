@@ -8147,27 +8147,17 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        unsafe {
-            D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+        // SAFETY: literal names are NUL-terminated.
+        let code = unsafe {
+            crate::compiler::compile_named(
+                CARD_COMPARE,
                 windows::core::s!("card compare"),
-                None,
-                None,
                 windows::core::s!("main"),
                 windows::core::s!("cs_5_1"),
                 0,
-                0,
-                &mut code,
-                None,
-            )?;
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+            )?
+        };
+        let bytes = code.bytes()?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
@@ -8183,10 +8173,9 @@ impl Host {
         } else {
             (differs.clone(), data)
         };
-        // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader.
+        // SAFETY: `code` owns `bytes` through root-signature and PSO creation;
+        // the root signature is inside the shader.
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -8217,27 +8206,18 @@ impl Host {
     /// [`CardInflight`] for `results` bytes of the compare's results; `None` (and the old fetch) if the shader
     /// or the memory cannot be had.
     fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
-            let mut code: Option<ID3DBlob> = None;
-            // SAFETY: the source and names live through the call; the out pointer is ours.
-            unsafe {
-                D3DCompile(
-                    cardfetch::CARD_FETCH.as_ptr().cast(),
-                    cardfetch::CARD_FETCH.len(),
+            // SAFETY: literal names are NUL-terminated.
+            let code = unsafe {
+                crate::compiler::compile_named(
+                    cardfetch::CARD_FETCH,
                     windows::core::s!("card fetch in flight"),
-                    None,
-                    None,
                     windows::core::s!("main"),
                     windows::core::s!("cs_5_1"),
                     0,
-                    0,
-                    &mut code,
-                    None,
-                )?;
-            }
-            let code = code.ok_or_else(windows::core::Error::empty)?;
+                )?
+            };
+            let bytes = code.bytes()?;
             let slots = cardfetch::slots_for(cardfetch::asked_bytes(std::env::var("LEONIDA_CARD_FETCH_MB").ok().as_deref()));
             let (table, table_data) = self.shared_buffer(4 + results).ok_or_else(windows::core::Error::empty)?;
             name(&table, || "card fetch in flight: tickets".into());
@@ -8246,9 +8226,9 @@ impl Host {
             name(&fetched, || "card fetch in flight: pieces".into());
             // SAFETY: the mapping holds the counter; nothing of ours ran on the card with it yet.
             unsafe { table_data.cast::<u32>().write_volatile(0) };
-            // SAFETY: the blob's own bytes; the root signature is inside the shader.
+            // SAFETY: `code` owns `bytes` through root-signature and PSO creation;
+            // the root signature is inside the shader.
             unsafe {
-                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
                 let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
                 let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
