@@ -1075,23 +1075,43 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
   runs and the first part's identity lists stay.
   - The model's `Plan` and `TablePlan` (`pipeline::host`), made with each host pipeline beside what ours laid out
     before (`Stage::plan`). Not made, ours having its own: `memory` and `structures` (our bind asks the translation's
-    root views), `biased` (`Stage::root_srvs_biased`), `structure_user` (our ray tracing structures are bound by
-    `LEONIDA_HW_RT`'s own path) and `table_used` (a stage that reads no table through lists has its sampler tables
-    made by ours, `draw::TablePlan`). `Plan::of_shader` is the model's `Plan::of` taking the translation's two parts
+    root views: `draw.rs` `State::bind_all`, `t.host.root_srvs.contains(&SLOT_MEMORY)`), `biased`
+    (`pipeline/host.rs` `Stage::root_srvs_biased`, made by `biased_root_srvs` with the pipeline and read by
+    `Stage::root_srv_biased` in `State::bind_all`'s loop of root views), `structure_user` (our ray tracing structures
+    are bound by `LEONIDA_HW_RT`'s own path: `State::bind_all`'s `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` branch, the
+    structure's address from `t.host.ray_queries.tlas_srvs` through `State::view_address`) and `table_used` (a stage
+    that reads no table through lists has its sampler tables made by ours, `draw::TablePlan`). `Plan::of_shader` is the model's `Plan::of` taking the translation's two parts
     a test can give.
   - The model's answer of `readable` (`draw::lists::readable_staged`: `Steady`, `Lasts`, `lasts_of`), which says
     what a later use of a view made readable needs in the same list, and takes what a staged view's making resolved
     (`Taken::answer`, the copy; `Taken::texture`, the view a placed one stands for) in place of resolving it again.
     Its work is ours' `readable`'s, the same calls (`draw::buffer_readable`, `draw::texture_readable`, taken out of it;
-    ours' callers keep `readable` and its answer, whether the view shows an aliased texture, unchanged). Where ours
-    differs: a texture's host side (cast, alias, host copy) is asked at each use, as ours did, where the model takes
-    the side its staged view kept (`TextureUse::side`); the model's `Shadow::{only_held, uploaded, writes_stay,
+    ours' callers keep `readable` and its answer, whether the view shows an aliased texture, unchanged), with the
+    model's diagnostics at its start (`texevents::picked`, `drawn_object`). Where ours differs: a texture's host side
+    (cast, alias, host copy) is asked at each use, as ours did, where the model takes the side its staged view kept
+    (`TextureUse::side`): a perf debt, a lookup or three per texture entry made readable, to close when the binds read
+    the kept side (the binds' last step); the model's `Shadow::{only_held, uploaded, writes_stay,
     used_again}` are ours over our copies: only held is a buffer of pieces, memory the GPU owns or a placed copy (the
     fed heap, title memory in place, a buffer object's copy: nothing of them is copied at a submission), and a
     buffer object's copy is any placed copy but the fed heap's while the class has objects (ours tells an object's copy
     apart only by a look in the class's table: such a copy's answer stands until a write lock opens, which asks again
     more than the model does, never less). Ours' readable work for a texture is done once per list where the model's
     is (`crate::texture::upload_from` keeps its own once per list), so the model's rule of a texture's answer stands.
+  - What describes a table bound by address: the model's `tablefill` whole (`crate::tablefill`: a thread's last fill
+    noted for the bind of that table, the title's persistent tables read from its array once made, their writes
+    counted), with the front end's detours of the title's two fill functions and the place of its array of table
+    objects (`apps/leonida` `event_detours::descriptor_tables`, the build's table in `event_tables::DescriptorTables`,
+    the model's offsets, placed through `leonida_loader::detour` as our other detours of the event memory), and
+    `descriptor::copy_simple` telling the writes of view descriptors (`tablefill::written`, after the slots are
+    mirrored, as the model's). All three with the event memory on only (imposed fork): off, no detour is placed and
+    the copy tells nothing. Where ours differs: the counts are kept in diagnostics builds only (ours has no report of
+    the card's time: the model's `cardzones::times` and `report`), their line is among the frame lines beside
+    `stage::line`; the model's counts of root arguments sent (`RootTables` .. `RootConstantsSame`, its `Sent`) are not
+    made, ours keeps its own (`crate::rootcache`); `noted` is public, for the front end's test of its detours. The
+    model's detour of the title's binds of the global blocks' shared tables (its `GlobalTables`: one thread rewrites
+    a block's table a frame and no other records from it meanwhile) is not ported: not part of the lists, and our
+    runtime reads those tables at record time as before. A layout and a table object are title data read where the
+    title keeps them; the tests make their shapes in memory of their own.
 - **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
   reads the constants of a table's constant view in place when they lie in the fed graphics heap
   (`table_constants`: `heapfeed::holds`, then `Constants::InHeap`, an offset in the heap view the list names), and

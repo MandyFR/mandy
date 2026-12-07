@@ -186,6 +186,10 @@ pub fn run(
     // mip counts; the loader's detours of those entries and its enlarging of the pool are not placed under the switch.
     #[cfg(windows)]
     crate::event_detours::capacities(&hash, image.base());
+    // `LEONIDA_EVENT_MEMORY`: the two fills of the title's transient descriptor tables and the place of its persistent
+    // ones, for the layer's lists of staged views (`leonida_gpu::tablefill`).
+    #[cfg(windows)]
+    crate::event_detours::descriptor_tables(&hash, image.base());
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::event_detours::mip_counts(&hash, image.base());
     // Leonida: texture events, phase 0 (`LEONIDA_TEX_EVENTS=check`): the title's counts beside the layer's reads.

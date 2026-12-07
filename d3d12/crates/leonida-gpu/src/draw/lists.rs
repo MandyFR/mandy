@@ -103,6 +103,16 @@ pub(super) fn readable_staged(
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Option<Steady> {
+    // Diagnostics: a registry texture read with its copy not drained yet, and a texture object of the title's
+    // events bound with pages missing at its last fill (the model's, at the start of its `readable`).
+    #[cfg(feature = "diagnostics")]
+    crate::texevents::picked(view);
+    #[cfg(feature = "diagnostics")]
+    if let View::Shader(resource, _) = view
+        && crate::descriptor::host::is_texture_view(view)
+    {
+        crate::texevents::drawn_object(*resource as crate::object::This);
+    }
     // A view of nothing: nothing to make readable, now or later.
     if crate::descriptor::stage::of_nothing(view) {
         return Some(Steady::Any);

@@ -734,6 +734,47 @@ pub fn capacities(blake3_hex: &str) -> Option<&'static Capacities> {
     CAPACITIES.iter().find(|c| c.blake3.eq_ignore_ascii_case(blake3_hex))
 }
 
+/// What describes the title's descriptor tables to the layer (`leonida_gpu::tablefill`, `LEONIDA_EVENT_MEMORY`;
+/// `crate::event_detours::descriptor_tables`), the model's table. A transient table is filled whole by one of two
+/// functions and bound right after, in the same call on the same thread; the persistent tables of the global blocks
+/// are objects made once at the title's init. Offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct DescriptorTables {
+    pub blake3: &'static str,
+    /// The graphics table fill `(binding block, layout, table)` (graphics, and dispatches on a graphics context) and
+    /// the async compute table fill, the same arguments; neither returns a value. Each is reached only through the
+    /// jump of its thunk, and writes every entry the layout names into the table, which nothing writes after.
+    pub fills: [Function; 2],
+    /// The title's array of persistent table objects, `count` pointers (null until the title's init makes them, and
+    /// for a block whose hash has no layout); the byte its maker sets when it has made them all; in an object, the
+    /// layout pointer (its low two bits the root table index) and the table's address.
+    pub objects: usize,
+    pub count: usize,
+    pub made: usize,
+    pub layout_at: usize,
+    pub table_at: usize,
+}
+
+const DESCRIPTOR_TABLES: &[DescriptorTables] = &[DescriptorTables {
+    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    // Each begins with eight pushes and the frame's allocation; the first four pushes (r15, r14, r13, r12) are
+    // displaced.
+    fills: [
+        Function { rva: 0x4D9_EFD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+        Function { rva: 0x4EE_C8E0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+    ],
+    objects: 0x765_0D90,
+    count: 124,
+    made: 0x765_118C,
+    layout_at: 8,
+    table_at: 0x10,
+}];
+
+/// The table of the descriptor tables' fills and objects for the build whose BLAKE3 is `blake3_hex`.
+pub fn descriptor_tables(blake3_hex: &str) -> Option<&'static DescriptorTables> {
+    DESCRIPTOR_TABLES.iter().find(|t| t.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
 /// Mip streaming's decisions, for the diagnostics counts that follow each mip slot (`leonida_gpu` `texevents` `mips`;
 /// `crate::event_detours::mip_counts`). Read in the title's code; a mip slot is named by the u16 at texinfo+6, the
 /// index into the slot array.

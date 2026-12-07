@@ -7510,6 +7510,7 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     if crate::event_memory::on() {
         crate::descriptor::stage::line(frames);
+        crate::tablefill::line(frames);
     }
     crate::copyback::readbacks::line(frames);
     #[cfg(feature = "diagnostics")]

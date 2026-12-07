@@ -4,7 +4,9 @@
 //! diagnostics builds, mip streaming's decisions for the counts that follow each mip slot
 //! (`leonida_gpu::texevents::mips`, [`mip_counts`]). The loader's own detours of the same entries
 //! (`leonida_loader::wcdemand`, `leonida_loader::mip_counts`) and its enlarging of the pool (`leonida_loader::alias_pool`)
-//! are not placed under the switch: one detour per entry, one owner of the pool.
+//! are not placed under the switch: one detour per entry, one owner of the pool. And the two functions that fill the
+//! title's transient descriptor tables, with the place of its persistent tables, for the layer's lists of staged views
+//! (`leonida_gpu::tablefill`, [`descriptor_tables`]).
 //! The tables are the build's (`crate::event_tables`), each entry's bytes compared before anything is written.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -313,5 +315,104 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }
+    }
+}
+
+/// The two fill functions as they were (graphics, async compute).
+static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// In place of a descriptor table fill `fn(binding block, layout, table)`: the function fills the table, then the
+/// layer is told the table and its layout, for the bind that follows on this thread (`leonida_gpu::tablefill`). The
+/// model's.
+fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
+    // SAFETY: the function as it was, three integer arguments; it returns nothing, and `rax` is passed back as it
+    // comes.
+    let original: extern "system" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    let result = original(block, layout, table);
+    leonida_gpu::tablefill::filled(table, layout);
+    result
+}
+
+extern "system" fn table_filled_gfx(block: u64, layout: u64, table: u64) -> u64 {
+    table_filled::<0>(block, layout, table)
+}
+
+extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> u64 {
+    table_filled::<1>(block, layout, table)
+}
+
+/// Detours the two functions that fill a transient descriptor table in the image at `base`, and places the title's
+/// array of persistent tables, so that the layer is told what each table a draw binds holds. Without them (another
+/// build, or a detour not placed) no transient table is described and every draw or dispatch that reads one through
+/// the lists of staged views is dropped: the layer has no other way to a table's contents. The model's; placed with
+/// `LEONIDA_EVENT_MEMORY` only (nothing without it). Call before the title runs.
+pub fn descriptor_tables(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "every draw or dispatch that reads a transient descriptor table through the lists is dropped";
+    if !leonida_loader::heap_events::asked() {
+        return;
+    }
+    let Some(tables) = crate::event_tables::descriptor_tables(blake3_hex) else {
+        tracing::error!("hook: none for this build (descriptor table fills): {WITHOUT}");
+        return;
+    };
+    leonida_gpu::tablefill::persistent_tables(
+        base + tables.objects,
+        tables.count,
+        base + tables.made,
+        tables.layout_at,
+        tables.table_at,
+    );
+    let fills = [
+        ("the graphics table fill", table_filled_gfx as *const () as usize),
+        ("the async compute table fill", table_filled_compute as *const () as usize),
+    ];
+    for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+        match unsafe { leonida_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
+            Err(e) => tracing::error!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    /// What the stand-in for a fill function was called with.
+    static CALLED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+    extern "system" fn fill(block: u64, layout: u64, table: u64) -> u64 {
+        for (c, v) in CALLED.iter().zip([block, layout, table]) {
+            c.store(v, Ordering::Relaxed);
+        }
+        0x1234
+    }
+
+    /// A fill's detour calls the function as it was with its three arguments, passes its `rax` back, and leaves
+    /// the layer a note of the table and layout for the bind that follows on the thread; the two detours call their
+    /// own function each.
+    #[test]
+    fn a_fill_is_the_titles_then_told_to_the_layer() {
+        // A layout of the title's shape, of no entry: the note keeps its address, and only +10 and +12 are read.
+        let layout = Box::leak(vec![0u8; 24].into_boxed_slice()).as_ptr() as u64;
+        for (n, hook) in [(0, super::table_filled_gfx as extern "system" fn(u64, u64, u64) -> u64), (1, super::table_filled_compute)] {
+            super::TABLE_FILLS[1 - n].store(0, Ordering::Release);
+            super::TABLE_FILLS[n].store(fill as *const () as usize, Ordering::Release);
+            let table = 0x10_0000 + n as u64 * 0x100;
+            assert_eq!(hook(7, layout, table), 0x1234);
+            assert_eq!(CALLED.each_ref().map(|c| c.load(Ordering::Relaxed)), [7, layout, table]);
+            assert_eq!(leonida_gpu::tablefill::noted(table), Some(layout), "fill {n}");
+        }
+    }
+
+    /// The build's table names the fills and the persistent tables; another build has none.
+    #[test]
+    fn the_builds_table_is_found_by_its_hash() {
+        let t = crate::event_tables::descriptor_tables("B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93")
+            .expect("the build's");
+        assert!(t.fills.iter().all(|f| f.entry.len() >= 5));
+        assert_eq!((t.layout_at, t.table_at), (8, 0x10));
+        assert!(crate::event_tables::descriptor_tables("00").is_none());
     }
 }

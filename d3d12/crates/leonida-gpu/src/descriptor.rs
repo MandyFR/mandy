@@ -2904,6 +2904,11 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
         }
+        // With the event memory on: the only writes into the title's persistent tables (`crate::tablefill`).
+        #[cfg(windows)]
+        if kind == VIEWS_KIND && crate::event_memory::on() {
+            crate::tablefill::written(dst, len);
+        }
     }
 }
 
