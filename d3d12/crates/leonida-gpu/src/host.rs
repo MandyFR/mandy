@@ -9470,14 +9470,16 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    if !early {
-                        for (run, &i) in flight.order.iter().enumerate() {
-                            crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at.get());
+                    for (run, &i) in flight.order.iter().enumerate() {
+                        crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at.get());
+                        // With `LEONIDA_TELL_EARLY` the read-backs already ran above; the layers' and
+                        // the lists' timestamps are still landed here, after the card ran them.
+                        if !early {
                             read_backs(flight.lists[i].host());
-                            crate::cardzones::landed(crate::queues::GRAPHICS, flight.lists[i].host(), flight.sent_at.get());
                         }
-                        crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at.get());
+                        crate::cardzones::landed(crate::queues::GRAPHICS, flight.lists[i].host(), flight.sent_at.get());
                     }
+                    crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at.get());
                     let done_from = std::time::Instant::now();
                     if let Some(card) = flight.card {
                         self.card_done(card);

@@ -122,7 +122,7 @@ fn on() -> bool {
 /// a mark's name before asking: the name is not built when they do not.
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
-    on()
+    times() || leonida_tracy::connected()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -331,7 +331,6 @@ fn marked(
     scope: Option<&'static str>,
     name: Cow<'static, str>,
 ) {
-    zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
         m.on = times() || leonida_tracy::connected();
@@ -345,6 +344,7 @@ fn marked(
     }
     if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
+        zones.key.store(key, Ordering::Relaxed);
         return;
     }
     let at = m.marks.len() as u32;
@@ -353,6 +353,9 @@ fn marked(
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
     m.marks.push(Mark { scope, name });
+    // A mark that no profiler or no timestamp could take is not remembered
+    // as done: the next mark of the same kind asks again, and then takes it.
+    zones.key.store(key, Ordering::Relaxed);
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -1349,6 +1352,52 @@ mod tests {
         let mut layers = vec![layer(4, false, Some(3)), layer(5, false, Some(8))];
         assert_eq!(take_through(&mut layers, 2).len(), 0);
         assert_eq!(take_through(&mut layers, usize::MAX).iter().map(|l| l.list).collect::<Vec<_>>(), [4, 5]);
+    }
+
+    #[test]
+    fn a_mark_no_profiler_took_is_taken_by_the_next_one() {
+        const NAME: &str = "cardzones::tests::a_mark_no_profiler_took_is_taken_by_the_next_one";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device; the late first mark not tested");
+            return;
+        };
+        let list = host.new_list().unwrap();
+        // The first attempt found no profiler and took no timestamp: its key
+        // must not make the next mark look done.
+        list.zones.marks().on = false;
+        own(&list, "a mark taken later");
+        assert_eq!(list.zones.mark_count(), 1, "the later mark is taken");
+        list.close();
+        list.reset();
+    }
+
+    #[test]
+    fn a_recorded_layer_lands_and_returns_to_the_spare_pool() {
+        const NAME: &str = "cardzones::tests::a_recorded_layer_lands_and_returns_to_the_spare_pool";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
+        }
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device; the layer round trip not tested");
+            return;
+        };
+        let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let list = host.new_list().unwrap();
+        super::layer(&list.list, false, "layer round trip");
+        layer_close(&list.list);
+        let mut layers = layers_sent(1, crate::queues::GRAPHICS);
+        assert_eq!(layers.len(), 1, "the layer belongs to the submission");
+        layers_landed(&mut layers, 1, Sending::default());
+        assert!(layers.is_empty(), "the landing took the layer");
+        assert!(
+            SPARE.lock().unwrap_or_else(|e| e.into_inner()).len() >= spare + 1,
+            "the layer went back for the next recording"
+        );
+        list.close();
+        list.reset();
     }
 
     #[test]

@@ -290,7 +290,7 @@ without the switch nothing is placed). Where ours differs from the model followe
     kept the previous recording's marks and timestamps. The model's `clear` resets `zones`; this port's
     `HostList::reset` did not, so every reuse added the old marks to the new recording (the report's kinds and
     `marks not taken` grew until the list was full). `HostList::reset` now resets `zones` too, with a test on a
-    reset host list (`a_reset_host_list_drops_its_card_marks`). The second 3090 run (7 December, `91762092f`)
+    reset host list (`a_reset_host_list_drops_its_card_marks`). The second 3090 run (7 December)
     confirmed the report: its graphics queue stays at 47-48 ms/frame for ~20 fps at the end (7-14 ms while the
     scene loaded), its kinds stay between ~1 250 and ~1 570, and `marks not taken` is 0 every line. The copy
     queue's 0.00 ms is expected: only graphics lists are card-timed (above); `behind a wait for the copy queue`

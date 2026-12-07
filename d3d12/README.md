@@ -90,7 +90,9 @@ sum and the marks a full list did not take, the heaviest kinds of work (the time
 parts), and the draws summed by the program of their last stage. The names it prints for shader programs are
 their stage and hash (`vertex 0123456789abcdef`). `LEONIDA_SHADER_NAMES=<file>` names them: one line per program,
 its hash and its name separated by a tab, read once. Timestamps are also what the Tracy profiler's GPU timeline
-shows when it is connected; the report is the same data without it.
+shows when it is connected; the report is the same data without it. The title lists' sums are landed by the late
+path: run with `LEONIDA_LATE_WAIT=1` (or `LEONIDA_RELAY=1`) as well, or no flight lands and the report has no
+lists to sum.
 
 ## Shaders and pipelines are made before the title starts
 
