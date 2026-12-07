@@ -406,7 +406,9 @@ of every texture the title loaded), and they are placed together: `LEONIDA_EVENT
   (`lib.rs`; see "Texture block, steps 1b and 2"). The calls from `descriptor`, `descriptor::host`, `host`, `list`,
   `draw`, `shadow`, `resource` and `heapfeed` into the block are made ("Texture block, step 3 (end)"); the front ends
   are `apps/leonida` `event_pieces`, `event_mips`, `event_tables`, `event_detours` and `leonida-loader`
-  `event_textures`, `event_pager`. The pages are given back by `mips::given_up` (`DiscardVirtualMemory`, `MEM_RESET`
+  `event_textures`, `event_pager`, and for the water's and the ocean's CPU reads of textures the card writes
+  `event_copyback` (placed apart, all or none; without it `texback` serves those textures: "Readback objects" above).
+  The pages are given back by `mips::given_up` (`DiscardVirtualMemory`, `MEM_RESET`
   where it refuses), and the bilan line says it ("Texture block, step 4").
 - **`texheap` was decided:** the D3D12 Memory Allocator is vendored as it is (`crates/leonida-gpu/d3d12ma/`, with its
   licence and notices, `shim.cpp`, the four `d3d12ma_*` entry points) and built by `crates/leonida-gpu/build.rs`, which
