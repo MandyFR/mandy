@@ -194,10 +194,49 @@ without the switch nothing is placed). Where ours differs from the model followe
     other buffer events are, not from `heap_layout`; each is optional as the object rings' is (without it, its
     rings' members are mirrored).
   - Not ported and needed by the model's other consumers: `cardzones` (profiler zones, 41 KB: nothing in `take`
-    depends on it), `writers` (the write-fault chains, 20 KB, diagnostics), `bufobj::rings` and `bufobj::seen`
-    (the ring watch and the per-creation table, diagnostics).
-- No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame lines (`event_bufobj::line`,
-  `wcheap::line`) count creations, uploads and leaves, and the buffers taken.
+    depends on it) and `writers` (the write-fault chains, 20 KB, diagnostics). `bufobj::rings` and `bufobj::seen`
+    (the ring watch and the per-creation table) are ported (below).
+- No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,
+  uploads and leaves, and the buffers taken.
+- **The per-creation table and the ring watch** (`event_bufobj::seen`, `event_bufobj::rings`, diagnostics builds
+  only, ported from the model's `bufobj::seen` and `bufobj::rings` as they are at 459db13). `seen` keeps every
+  creation in the two heaps with what became of it (registered in a heap, left out and why, a texture, not decided),
+  the creator's bind, mem_flags and ring membership (`wcheap::creation_under_way`) and its chain (the object's, kept
+  on `event_bufobj::Object` in diagnostics builds as the model's is): told by `wcheap::created` (the model's
+  `object_created`) and `wcheap::created_borrowed`, taken out by `wcheap::released` and `wcheap::buffer_releasing`.
+  Its `holding`, `meeting`, `pieces`, `Desc` and `Kind` are what the write-fault tables of `writers` read; nothing
+  calls them yet. Its misses come from the model's miss count, ported with it (`event_bufobj::{Miss, counts_miss,
+  missed}`, fed by `shadow::lookup` where no registered buffer holds an ask: `shadow::missed`, as the model's, with
+  `crossing_of` and `count_miss`). `rings` reads
+  the title's thread state at each open of the two watched rings' write lock (`wcheap::watch_rings`,
+  `wcheap::watched_ring_locked`, from the loader's detour of the ring lock) and at a list's first use of a member
+  under its open lock (`shadow::open_use_watched`, from `Shadow::refresh`); `rings::in_title` is what `writers` reads.
+  Lines (debug, once a second, with `LEONIDA_EVENT_MEMORY`, among the event memory lines of `host`'s frame lines,
+  which are made with the relay, on by default except on AMD cards, or `LEONIDA_LATE_WAIT`): `event_bufobj::report`
+  (the miss count's line, then `seen::report` and `rings::report`). Where ours differs:
+  - The modules are `event_bufobj::{seen, rings}`: our `bufobj` is the final ranges' class of
+    `LEONIDA_BUFOBJ_FINALS`, and `event_bufobj` is the model's `bufobj`.
+  - The miss count: an ask that a buffer object holds whole is not a miss, though no entry of the table holds it
+    (an object made at its creation's return, or on borrowed memory, is registered in `event_bufobj` only here; the
+    model registers every object in the table, `register_object`); one that begins inside such an object and ends
+    past it is a crossing miss, as the model counts it. The model's first line of each asker names the reservation
+    (`regions::describe`); ours keeps no table of reservations, so it does not. With `LEONIDA_QUICK_FIND_WINDOWS=1`
+    an ask that the thread's remembered windows answer (`found_window`) is not counted (off by default). `find`,
+    `find_any` and `lookup` follow their caller (`track_caller`) in diagnostics builds only, where the model does so
+    in all builds: a plain build is unchanged, and `pieces::arena_asked` names the caller of `find` too.
+  - The report: of the model's `bufobj::report`, only the miss count's line and the lines of `seen` and `rings`; the
+    others (the class's counts, the open-lock count by object, the check) are our frame line's or not ported. It is
+    called with the event memory lines in `host`, not from `finals::report`.
+  - The ring lock is detoured by `wcheap_events` (below), not by the front end; where the model passes the ring and
+    the lock to the layer from its detour, ours reads them there too (`ring_lock_at`).
+  - A list's first use of an object under an open lock: one site here (`Shadow::refresh`, where
+    `HostList::note_open_use` is asked), two in the model (`owned_use`, `used_by`).
+  - `event_bufobj::Out` has the model's `Api` and `ReadbackObject`. A creation on borrowed memory with a resource the
+    API registered inside it is left out as `Api` (before: as `Over`, the resource's entry being over it); a readback
+    object's creation is left out as `ReadbackObject`, kept from its take (before: `wcheap::created` decided again at
+    the return and counted it as a GPU-write bind, so the frame line's "left out by a GPU-write bind" no longer
+    counts readback objects). A taken buffer's creation keeps its take's answer the same way; no object is made for
+    either, as before.
 - The per-thread state is plain `Cell`s (no destructor), which is why the creation's object is not kept in a
   `RefCell<Option<Arc>>`; it is not needed without the registration inside the creation.
 - A class leave lets the copies placed over the object go (`shadow::in_place_let_go`); what shaders of a list that
@@ -362,12 +401,17 @@ watching. Where ours differs:
 - Placed from the same table of the 1.0.2.1 image (RVAs and first bytes as they are), with `LEONIDA_EVENT_MEMORY`.
   The creation and the lock are wrapped (the function runs, and its result is told), not replaced whole as the model
   replaces them with its own lines inside; the unlock, the two releases, the ring fill and the creation of the object
-  rings are wrapped the same way. The creations of the rings whose members the GPU owns are detoured (four, optional, `TAKEN_RINGS`); the lock of the ring watched by
-  the diagnostics is not (not ported).
+  rings are wrapped the same way. The creations of the rings whose members the GPU owns are detoured (four, optional, `TAKEN_RINGS`).
+- In diagnostics builds only, as the model: the ring lock of the open-lock watch (`RING_LOCK`, wrapped: a lock that
+  succeeded on one of the two watched rings is told with its member, the members' memory, their count and the ring's
+  counter), and the watched rings, the thread's flags byte and the two counters (`WATCHED_RINGS`, image offsets as
+  the model's table has them), with the title's TLS index. Placed after the five that must be in, optional (without
+  it the watched rings' line is empty), and not counted with the group's hooks (`event_hooks`).
 - Told only when the first five (release, unlock, ring fill, lock, creation) are all in; a failure there leaves the
   placed ones calling their functions and telling nothing. The release of a buffer on borrowed memory is optional.
 - The sink is given when the runtime's modules are made, after the image is loaded, so both the heap events' "all
-  hooks in" and the borrowed release are told to the layer when the second of hook and sink is there.
+  hooks in", the borrowed release and the watched rings' thread state are told to the layer when the second of hook
+  and sink is there.
 
 ## Root view sizes (`leonida-gpu` `event_rootsize`, `draw`, `list`; `leonida-loader` `rootsize_events`)
 
@@ -458,7 +502,8 @@ of every texture the title loaded), and they are placed together: `LEONIDA_EVENT
   differences are listed in "Texture block, steps 1b and 2" (`HostTexture`'s `fed`/`feed`, no layout table).
 - **Still missing:**
   - `writers` is the call-chain helper only (63 lines here, 469 in the model): its write-fault tables need
-    `bufobj::seen` and the rings' open-lock watch, not ported ("Buffer objects" above).
+    `bufobj::seen` and the rings' open-lock watch, ported (`event_bufobj::{seen, rings}`, "Buffer objects" above),
+    and `bufobj::Object::left_words`, `wcheap::states`, `regions::base_of` and the guard faults of `watch`, not.
   - `titleviews` is in the build and not fed (the views of the title's physical pages stay `inplace`'s), and the
     model's calls from `watch` into the block are not made ("Texture block, step 3 (end)").
   - `planes` (the model's drawing of the title's display planes into the window's back buffer at a present) is not in
@@ -555,7 +600,7 @@ writing}`, `resource::{evented, creation, addressed, shape, textures_at, lock_ex
 other way, from the title's creation and release paths in `resource` into the block (`object_created`, `object_made`,
 `object_released`, `object_mapped`/`unmapped`, `mips::{is_handle, object_asked, arena_texture, object_gone}`,
 `Backing::Handle`), which are the real integration. `writers` keeps only the call-chain helpers (its fault tables need
-`bufobj::seen` and the rings' watch: "no writers diagnostics" above).
+`bufobj::seen` and the rings' watch, now ported, and more: "no writers diagnostics" above).
 
 ## Texture block, steps 1b and 2: the block's files in the build, not yet called (`leonida-gpu`)
 

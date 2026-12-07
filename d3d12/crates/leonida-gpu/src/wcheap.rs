@@ -76,6 +76,12 @@ pub fn ring_filling(entering: bool) {
     RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
 }
 
+/// Diagnostics: the creation under way on this thread, as [`creating`] read it: bind flags, mem_flags, a ring member.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn creation_under_way() -> Option<(u16, u16, bool)> {
+    CREATING.with(Cell::get).map(|c| (c.bind, c.mem_flags, c.ring))
+}
+
 /// A function that makes rings whose members are taken (the shallow-water rings, the ray-tracing instance rings and
 /// two rings of the unordered-access ring creator) begins (`entering`) or ends on this thread: the ring members with a
 /// GPU-write bind made between are taken as the GPU's.
@@ -171,7 +177,7 @@ fn take_rule(start: usize, len: usize) -> crate::shadow::Registered {
         if (coherent || crate::regions::in_wc_heap(start, len)) && crate::regions::take(start, len) {
             c.registered = Some((start, len, true));
             c.readback = true;
-            c.decided = Some(Err(crate::event_bufobj::Out::Readback));
+            c.decided = Some(Err(crate::event_bufobj::Out::ReadbackObject));
             CREATING.with(|cell| cell.set(Some(c)));
             crate::copyback::readbacks::created(start, len, coherent);
             return Registered::Taken(true);
@@ -371,7 +377,9 @@ pub fn created(resource: Resource, _initial_data: bool) {
     }
     let _taken_here = stale_takes(&resource);
     let Some(mut c) = CREATING.with(Cell::get) else { return };
-    let object = if resource.texture() {
+    // A buffer the layer took inside the creation (a taken buffer, a readback object) keeps what its take decided:
+    // no object of the class.
+    let object = if resource.texture() || c.registered.is_some_and(|r| r.2) {
         None
     } else {
         let decided = crate::event_bufobj::decide(class_bind(&c), c.mem_flags, resource.memory, resource.len);
@@ -379,6 +387,18 @@ pub fn created(resource: Resource, _initial_data: bool) {
         CREATING.with(|cell| cell.set(Some(c)));
         decided.ok().map(|heap| crate::event_bufobj::Object::new(resource.memory, resource.len, c.bind, c.mem_flags, heap, false))
     };
+    // Diagnostics: the creation, with what became of it.
+    #[cfg(feature = "diagnostics")]
+    if crate::regions::in_wc_heap(resource.memory, 0) || crate::regions::in_coherent(resource.memory, 0) {
+        use crate::event_bufobj::seen::Verdict;
+        let verdict = match c.decided {
+            Some(Ok(heap)) => Verdict::Registered(heap),
+            Some(Err(why)) => Verdict::Out(why),
+            None if resource.texture() => Verdict::Texture,
+            None => Verdict::Undecided,
+        };
+        crate::event_bufobj::seen::seen(resource.memory, resource.len, false, verdict, object.as_deref());
+    }
     let stale = match &object {
         Some(object) => crate::event_bufobj::created(object),
         None => crate::event_bufobj::allocated_over(resource.memory, resource.len),
@@ -408,9 +428,13 @@ pub fn created_borrowed(resource: Resource) {
         return;
     }
     let Some(c) = CREATING.with(Cell::get) else { return };
-    let decided = crate::event_bufobj::decide(class_bind(&c), c.mem_flags, start, len).and_then(|heap| {
-        if crate::shadow::meets_registered(start, len) || crate::event_bufobj::meets(start, len) { Err(Out::Over) } else { Ok(heap) }
-    });
+    let decided = if c.registered.is_some() {
+        Err(Out::Api)
+    } else {
+        crate::event_bufobj::decide(class_bind(&c), c.mem_flags, start, len).and_then(|heap| {
+            if crate::shadow::meets_registered(start, len) || crate::event_bufobj::meets(start, len) { Err(Out::Over) } else { Ok(heap) }
+        })
+    };
     let object = decided.ok().map(|heap| crate::event_bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true));
     let decided = match &object {
         Some(object) if crate::event_bufobj::created_borrowed(object) => decided,
@@ -420,6 +444,48 @@ pub fn created_borrowed(resource: Resource) {
     if let Err(why) = decided {
         crate::event_bufobj::borrowed_out(why);
     }
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::event_bufobj::seen::Verdict;
+        let verdict = match decided {
+            Ok(heap) => Verdict::Registered(heap),
+            Err(why) => Verdict::Out(why),
+        };
+        crate::event_bufobj::seen::seen(start, len, true, verdict, object.as_deref().filter(|_| decided.is_ok()));
+    }
+}
+
+/// Where the title keeps what the ring functions read of the calling thread, and nothing else: read by the open-lock
+/// diagnostic of the two rings locked across the render frame (`crate::event_bufobj::rings`, diagnostics).
+#[derive(Clone, Copy, Debug)]
+pub struct RingWatch {
+    /// The slot of the thread's TLS array holding the title's static TLS block (`leonida_loader::title_tls_index`).
+    pub tls_index: Option<u32>,
+    /// The thread's flags byte in that block (+0x12D8) and the bits the ring functions test (6: the snapshot count,
+    /// else the live one).
+    pub flags_at: usize,
+    pub flags_mask: u8,
+    /// The live game tick count (a dword), and the pointer to the snapshot count, as addresses.
+    pub live_counter: usize,
+    pub snapshot_counter: usize,
+}
+
+/// The open-lock diagnostic's thread state is read as `watch` says (once, before the title runs).
+pub fn watch_rings(watch: RingWatch) {
+    #[cfg(feature = "diagnostics")]
+    crate::event_bufobj::rings::watch(watch);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = watch;
+}
+
+/// The title's ring lock returned true on one of the two watched rings (its global at image offset `name`, the ring
+/// object `ring`): `member` the index of the member locked, if it is one of the `count` members whose memory is
+/// `members`, and the ring's counter (ring+0x20) after the lock. Diagnostics.
+pub fn watched_ring_locked(name: usize, ring: usize, member: Option<u8>, members: [usize; 3], count: u8, counter: u64) {
+    #[cfg(feature = "diagnostics")]
+    crate::event_bufobj::rings::opened(name, ring, member, members, count, counter);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (name, ring, member, members, count, counter);
 }
 
 /// Whether the releases of buffers on borrowed memory are seen ([`buffer_releasing`]): without them none is
@@ -440,6 +506,8 @@ pub fn buffer_releasing(resource: Resource) {
     if let Some(object) = crate::event_bufobj::released_borrowed(resource.memory) {
         crate::objfeed::let_go(&object);
     }
+    #[cfg(feature = "diagnostics")]
+    crate::event_bufobj::seen::gone(resource.memory, true);
 }
 
 /// The buffer memory at `memory` (cpu_kind `cpu_kind`) is about to go back to its heap: the object of
@@ -451,6 +519,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if let Some(object) = crate::event_bufobj::released(memory) {
         crate::objfeed::let_go(&object);
     }
+    #[cfg(feature = "diagnostics")]
+    crate::event_bufobj::seen::gone(memory, false);
     // A readback object (either heap): no longer the GPU's.
     if crate::copyback::readbacks::released(memory) {
         crate::regions::untake(memory);
@@ -693,6 +763,106 @@ mod tests {
         assert_eq!(stale_takes(&resource), None);
         assert!(!crate::regions::in_taken(heap, 1));
         create_ended(true);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_creation_under_way_is_told_with_its_flags_and_whether_it_is_a_ring_member() {
+        ring_filling(true);
+        creating(0x88, 5, true, false);
+        assert_eq!(creation_under_way(), Some((0x88, 5, true)));
+        ring_filling(false);
+        create_ended(true);
+        assert_eq!(creation_under_way(), None);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_creation_in_the_two_heaps_is_seen_with_what_became_of_it_until_its_release() {
+        use crate::event_bufobj::seen::{Verdict, holding};
+        use crate::event_bufobj::{Heap, Out};
+        use crate::shadow::Registered;
+        // Addresses no other test uses.
+        let heap = 0x6600_0000_0000usize;
+        crate::regions::test_wc_heap(heap, 0x100_0000);
+        crate::event_memory::ON_IN_TEST.set(true);
+        let resource = |at: usize, bind: u16, mem_flags: u16| Resource { mem_flags, bind, memory: at, len: 0x1000 };
+        // An object of the class.
+        creating(0x8, 4, true, false);
+        created(resource(heap, 0x8, 4), false);
+        create_ended(true);
+        let d = holding(heap).expect("the creation is seen");
+        assert_eq!((d.verdict, d.borrowed, d.flags), (Verdict::Registered(Heap::WcHeap), false, Some((0x8, 4, false))));
+        assert!(crate::event_bufobj::at(heap).is_some());
+        // A taken buffer: left out for its GPU-write bind.
+        creating(0x80, 4, true, false);
+        assert!(matches!(take_rule(heap + 0x2000, 0x1000), Registered::Taken(false)));
+        created(resource(heap + 0x2000, 0x80, 4), false);
+        create_ended(true);
+        assert_eq!(holding(heap + 0x2000).map(|d| d.verdict), Some(Verdict::Out(Out::GpuWrite)));
+        assert!(crate::event_bufobj::at(heap + 0x2000).is_none(), "no object for a taken buffer");
+        // A readback object: left out as such, not for its bind.
+        creating(0x80, 4 | (2 << 3), true, false);
+        assert!(matches!(take_rule(heap + 0x4000, 0x1000), Registered::Taken(true)));
+        created(resource(heap + 0x4000, 0x80, 4 | (2 << 3)), false);
+        create_ended(true);
+        assert_eq!(holding(heap + 0x4000).map(|d| d.verdict), Some(Verdict::Out(Out::ReadbackObject)));
+        assert!(crate::event_bufobj::at(heap + 0x4000).is_none(), "no object for a readback object");
+        // A texture.
+        creating(0x8, 4 | 0x980, true, false);
+        created(resource(heap + 0x6000, 0x8, 4 | 0x980), false);
+        create_ended(true);
+        assert_eq!(holding(heap + 0x6000).map(|d| d.verdict), Some(Verdict::Texture));
+        // The releases of their memory: the records go.
+        for at in [heap, heap + 0x2000, heap + 0x4000, heap + 0x6000] {
+            released(at, 0);
+            assert!(holding(at).is_none(), "{at:#x}");
+        }
+        assert!(crate::event_bufobj::at(heap).is_none());
+        crate::event_memory::ON_IN_TEST.set(false);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_creation_on_borrowed_memory_is_seen_and_goes_at_the_buffers_release() {
+        use crate::event_bufobj::seen::{Verdict, holding};
+        use crate::event_bufobj::{Heap, Out};
+        use crate::shadow::Registered;
+        // Addresses no other test uses.
+        let heap = 0x6700_0000_0000usize;
+        crate::regions::test_wc_heap(heap, 0x100_0000);
+        crate::event_memory::ON_IN_TEST.set(true);
+        borrowed_releases_seen();
+        let resource = |at: usize| Resource { mem_flags: 0, bind: 0x8, memory: at, len: 0x100 };
+        creating(0x8, 0, false, false);
+        created_borrowed(resource(heap));
+        create_ended(true);
+        assert_eq!(holding(heap).map(|d| (d.verdict, d.borrowed)), Some((Verdict::Registered(Heap::WcHeap), true)));
+        assert!(crate::event_bufobj::at(heap).is_some());
+        // The API made a resource for it inside the creation: left out, as such.
+        creating(0x8, 0, false, false);
+        assert!(matches!(take_rule(heap + 0x1000, 0x100), Registered::Mirrored));
+        created_borrowed(resource(heap + 0x1000));
+        create_ended(true);
+        assert_eq!(holding(heap + 0x1000).map(|d| (d.verdict, d.borrowed)), Some((Verdict::Out(Out::Api), true)));
+        assert!(crate::event_bufobj::at(heap + 0x1000).is_none(), "not registered");
+        // The buffers' releases: their records go, and the object.
+        for at in [heap, heap + 0x1000] {
+            buffer_releasing(resource(at));
+            assert!(holding(at).is_none(), "{at:#x}");
+        }
+        assert!(crate::event_bufobj::at(heap).is_none());
+        crate::event_memory::ON_IN_TEST.set(false);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_watched_rings_lock_goes_to_the_open_lock_watch() {
+        // A name no other test uses; the ring object is read at +0x20 by the first uses said.
+        let name = 0x1_0003;
+        let ring = Box::new([0u64; 8]);
+        watched_ring_locked(name, ring.as_ptr() as usize, Some(0), [0x6800_0000_0000, 0x6800_0001_0000, 0], 2, 0);
+        assert_eq!(crate::event_bufobj::rings::opens_of(name), 1);
     }
 
     #[test]
