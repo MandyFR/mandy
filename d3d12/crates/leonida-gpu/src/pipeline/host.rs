@@ -552,6 +552,30 @@ fn bounded_for(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v == "0")
 }
 
+/// Whether the root view `slot` (an unordered one: `uav`) of a translated stage is a one-view table in its root
+/// signature, else a root descriptor: the stage's lists of view slots always (`t<SLOT_TABLES>`, a raw view of the
+/// lists, as the model binds it); ours, not the title's, never (the table of strides, the shifts of raw views, the
+/// directory of title memory by address and its fault notes, the mesh buffers, a ray tracing structure); a title's
+/// root view where they are `bounded` ([`bounded_root_srvs`]).
+fn as_table(slot: u8, uav: bool, bounded: bool) -> bool {
+    use leonida_shader::emit as e;
+    if !uav && slot == e::SLOT_TABLES {
+        return true;
+    }
+    let ours = if uav {
+        slot == e::SLOT_FAULTS || slot == e::SLOT_MESH_OUT
+    } else {
+        slot == e::SLOT_STRIDES
+            || slot == e::SLOT_TABLE_STRIDES
+            || slot == e::SLOT_SHIFTS
+            || slot == e::SLOT_MEMORY
+            // (a hardware ray tracing structure, `LEONIDA_HW_RT`)
+            || (e::SLOT_TLAS_BASE..=e::SLOT_TLAS_MAX).contains(&slot)
+            || slot == e::SLOT_MESH_IN
+    };
+    !ours && bounded
+}
+
 #[cfg(test)]
 mod root_srv_direct_tests {
     use super::bounded_for;
@@ -779,21 +803,7 @@ impl HostPipeline {
             ] {
                 for &slot in slots {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // Ours, not the title's, stay root descriptors: the
-                    // table of strides, the directory of title memory by
-                    // address and its fault notes.
-                    let ours = if uav {
-                        slot == leonida_shader::emit::SLOT_FAULTS || slot == leonida_shader::emit::SLOT_MESH_OUT
-                    } else {
-                        slot == leonida_shader::emit::SLOT_STRIDES
-                            || slot == leonida_shader::emit::SLOT_TABLE_STRIDES
-                            || slot == leonida_shader::emit::SLOT_MEMORY
-                            // (a hardware ray tracing structure, `LEONIDA_HW_RT`)
-                            || (leonida_shader::emit::SLOT_TLAS_BASE..=leonida_shader::emit::SLOT_TLAS_MAX)
-                                .contains(&slot)
-                            || slot == leonida_shader::emit::SLOT_MESH_IN
-                    };
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && as_table(slot, uav, bounded_root_srvs()) {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
@@ -1579,6 +1589,21 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// The stage's lists of view slots (`t<SLOT_TABLES>`) are a one-view table, the model's, whatever
+    /// `LEONIDA_ROOT_SRV_DIRECT` says; the shifts of raw views (`t<SLOT_SHIFTS>`) a root descriptor, as our other
+    /// tables are; a title root SRV a one-view table only where root SRVs are bounded.
+    #[test]
+    fn the_lists_are_a_table_and_the_shifts_a_root_descriptor() {
+        use leonida_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+        for bounded in [false, true] {
+            assert!(as_table(SLOT_TABLES, false, bounded), "lists, bounded {bounded}");
+            assert!(!as_table(SLOT_SHIFTS, false, bounded), "shifts, bounded {bounded}");
+            assert!(!as_table(SLOT_STRIDES, false, bounded));
+            assert_eq!(as_table(3, false, bounded), bounded, "a title root SRV");
+            assert_eq!(as_table(3, true, bounded), bounded, "a title root UAV");
+        }
+    }
 
     /// The root SRVs a shader reads with a bias are known with the pipeline
     /// as a draw found them: by a user-data word of that kind for the title's

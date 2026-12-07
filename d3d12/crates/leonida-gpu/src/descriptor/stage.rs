@@ -2627,22 +2627,10 @@ fn fed(copy: &Arc<crate::shadow::Shadow>) -> bool {
     crate::heapfeed::copy_holding(copy.start_at(), 1).is_some_and(|fed| Arc::ptr_eq(fed, copy))
 }
 
-/// The root SRV `t<SLOT_TABLES>` in the translator's root constant-buffer space (`leonida_shader::emit::ROOT_CBV_SPACE`):
-/// a raw buffer of host view slots the host binds for a stage that reads a view table's descriptors, the lists of
-/// the draw's tables (`crate::draw`, step 3 of the views' port).
-///
-/// The model numbers it 252, which is `SLOT_TABLE_STRIDES` here and is read by the translator already; changing that
-/// would change the translator's output for everyone. These two are the first free numbers below our top block
-/// (`SLOT_MESH_IN` 250 to `SLOT_STRIDES` 255; 242..=247 stay free): `docs/event-memory-gaps.md`. The translator's own
-/// constants of them come with its change (`crates/leonida-shader/src/emit/shader.rs`), which takes these values.
-#[allow(dead_code)] // read by the translator's change and the draw's binds, which come after this one
-pub(crate) const SLOT_TABLES: u8 = 249;
-/// The root SRV `t<SLOT_SHIFTS>` of a stage that reads a buffer through a descriptor from a table or the view heap: a
-/// raw buffer of `SLOT_STRIDES_COUNT` dwords, dword `i` the bytes (0, 4, 8 or 12) by which the raw view at host view
-/// heap slot `i` begins before the console's view it was made from. The model numbers it 253, which is our `SLOT_FAULTS`
-/// (a root UAV; an SRV of the same number would not clash, so 248 is a choice, not forced).
-#[allow(dead_code)] // as `SLOT_TABLES`
-pub(crate) const SLOT_SHIFTS: u8 = 248;
+// The lists of the draw's tables are the translator's root SRV `t<SLOT_TABLES>` (249) and the shifts of raw views its
+// `t<SLOT_SHIFTS>` (248), `leonida_shader::emit`: the model numbers them 252 and 253, which are `SLOT_TABLE_STRIDES`
+// (read by the translator already) and `SLOT_FAULTS` here; 249 and 248 are the first free numbers below our top block
+// (`SLOT_MESH_IN` 250 to `SLOT_STRIDES` 255; 242..=247 stay free): `docs/event-memory-gaps.md`.
 
 #[cfg(test)]
 mod tests {
@@ -2652,10 +2640,10 @@ mod tests {
     #[test]
     fn the_two_slots_collide_with_no_root_view_of_the_translator() {
         use leonida_shader::emit::{
-            SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_IN, SLOT_MESH_OUT, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+            SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_IN, SLOT_MESH_OUT, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_TABLES,
+            SLOT_TLAS_BASE, SLOT_TLAS_MAX,
         };
-        // (`SLOT_TABLE_STRIDES` of `emit/shader.rs`, which the translator does not export.)
-        const SLOT_TABLE_STRIDES: u8 = 252;
+        assert_eq!((SLOT_TABLES, SLOT_SHIFTS), (249, 248), "the numbers `docs/event-memory-gaps.md` gives");
         let taken = [SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_IN, SLOT_MESH_OUT, SLOT_STRIDES, SLOT_TABLE_STRIDES];
         for ours in [SLOT_TABLES, SLOT_SHIFTS] {
             assert!(!taken.contains(&ours), "slot {ours} is another root view's");

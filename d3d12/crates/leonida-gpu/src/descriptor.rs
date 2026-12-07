@@ -71,6 +71,17 @@ pub(crate) struct Heap {
     written: Option<crate::watch::Tracked>,
 }
 
+/// Tells the translator what the host's view heaps are, before any shader is translated: their null slot `null`
+/// (`leonida_shader::emit::set_view_heap_limit`) and the end of the title's slots before it, where the heap view
+/// follows (`set_view_title_limit`, `host::reserved_slots`). A translation made otherwise (a replay, a warm-up of the
+/// cache) differs from the run's.
+#[cfg(windows)]
+pub fn tell_view_limit(null: u32) {
+    let (heap, title) = host::view_limits(null);
+    leonida_shader::emit::set_view_heap_limit(heap);
+    leonida_shader::emit::set_view_title_limit(title);
+}
+
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }

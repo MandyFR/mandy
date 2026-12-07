@@ -104,11 +104,19 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&leonida_shader::emit::translation_fingerprint());
         bytes
     });
+    // So is the null slot that ends the title's slots, where an index a program computes into the heap stops (it
+    // follows from the host's own slots, `descriptor::host::reserved_slots`): the model's, told with the null slot.
+    key(fixed, leonida_shader::emit::host_settings(), leonida_shader::emit::view_title_limit())
+}
+
+/// [`build`]'s hash of what does not change in a run (`fixed`), the host's settings and the end of the title's slots.
+fn key(fixed: &[u8], settings: [u32; 6], title: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in leonida_shader::emit::host_settings() {
+    for value in settings {
         hash.update(&value.to_le_bytes());
     }
+    hash.update(&title.to_le_bytes());
     *hash.finalize().as_bytes()
 }
 
@@ -657,6 +665,15 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end of the title's slots the translator clamps to is part of what tells translations apart, as the view
+    /// heap's null slot is (the model hashes both): a translation made under another end is not served.
+    #[test]
+    fn the_title_slots_end_tells_translations_apart() {
+        let settings = leonida_shader::emit::host_settings();
+        assert_ne!(key(b"fixed", settings, 999_997), key(b"fixed", settings, 999_996));
+        assert_eq!(key(b"fixed", settings, 999_997), key(b"fixed", settings, 999_997));
+    }
 
     #[test]
     fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {

@@ -93,13 +93,14 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   (`buffer_op`, the size query), and a raw handle through a table no longer takes a raw twin (`raw_twin`: the list's slot
   is the raw view, so a table's descriptor has no twin of its own; picks from the view heap keep theirs; where a
   descriptor is chosen between a table's and a pick from the heap, the list rule applies to both); `heap_slot` also
-  clamps a pick from the view heap to `view_title_limit()` where it is set (the model's; 0 here until the runtime sets
-  it). The `bitcode/opt.rs` pass `FIXED` (reads of the host's own tables reused over stores) is not ported: ours has no
-  such pass and its `LOADS` pass reuses reads of the lists only where no store lies between. The translator's output
-  changes for every program with a view table, with or without event memory (the model's does the same): the
-  runtime must bind `t<SLOT_TABLES>` and `t<SLOT_SHIFTS>` for them, and the shader cache is invalidated.
-  The model's `descriptor/stage.rs` is ported ("Views made once per record" below); the binds of `draw.rs` come with this
-  change (same section).
+  clamps a pick from the view heap to `view_title_limit()` where it is set (the model's; the runtime sets it to a null
+  slot of its own, `Reserved::title_limit`, below). The `bitcode/opt.rs` pass `FIXED` (reads of the host's own
+  tables reused over stores) is not ported: ours has no such pass and its `LOADS` pass reuses reads of the lists
+  only where no store lies between. The translator's output changes for every program with a view table, with or
+  without event memory (the model's does the same): the runtime binds `t<SLOT_TABLES>` and `t<SLOT_SHIFTS>` for them
+  (`draw.rs`), and the shader cache is invalidated.
+  The model's `descriptor/stage.rs` is ported ("Views made once per record" below), and the first part of the binds of
+  `draw.rs` comes with this change (same section).
 - The asker of each range in `check` is ported: `Shadow::refresh` and `HostList::defer_refresh` take an `Ask` (`askwhy`: the
   asker's kind and the bytes the title's call declares; zero-sized outside diagnostics builds) from every caller (`draw`,
   `host/place`, `host/card_steps`, `hwrt`, `memory`), and `heapfeed` has `Binding` (the program whose stage binds), `Submitting`
@@ -1026,9 +1027,41 @@ The model keeps a host view per record in a staged region of the shader-visible 
 those slots through a raw buffer of host view slots (`t<SLOT_TABLES>`), with a second raw buffer for the bytes by which
 a raw view begins early (`t<SLOT_SHIFTS>`). Ours makes a draw's table views itself, at the draw. This port is in three
 steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `draw.rs`). The first is done
-(`descriptor/stage.rs` whole, below); the translator is on its own branch, reverted from beta2 until the binds are in;
-the binds of `draw.rs` are not done, so nothing takes or finds a staged view yet (`take`, `find`, `quick`, `Live` have
-no caller, and the module keeps its `allow(dead_code)`).
+(`descriptor/stage.rs` whole, below); the translator is back with the first part of the binds (below); the binds' second
+part, the lists of the staged views, is not done, so nothing takes or finds a staged view yet (`take`, `find`,
+`quick`, `Live` have no caller, `stage::bound` is false, and the module keeps its `allow(dead_code)`).
+
+- **The binds, first part (done): every table read through lists, in both modes.** The translator reads a view
+  table's descriptor `i` (byte `32 i` past the table's user-data dword) as the host slot in word `i` of
+  `t<SLOT_TABLES>`, the shift of a raw view in `t<SLOT_SHIFTS>`, and a table's constants as raw bytes at the slot its
+  list names, whether the event memory is on or off (the lead's decision: as the model, with an A/B of the draw with
+  the event memory off before any merge). What is the model's: `t<SLOT_TABLES>` a one-view table of a raw view of the
+  lists (`pipeline::host::as_table`, the model's `Arg::Table`), whatever `LEONIDA_ROOT_SRV_DIRECT` says;
+  `t<SLOT_SHIFTS>` a root descriptor (the model's `Arg::Srv`); a table's constant view a raw view of its constants
+  (`HostHeap::constant_at`, the model's `raw_at` of a table's constants in a slot of the list's own).
+  Where ours differs, imposed by our draw, which makes a table's views itself (in the title's own slots, or in a
+  fresh table's dynamic slots) and gives the shader the table's place in the heap as before (its user-data dword the
+  first slot times 32):
+  - The list is the same for every table and every view heap (`descriptor::host::ListTables`): word `i` the host
+    slot `i`, made once in an upload buffer of `SLOT_STRIDES_COUNT` dwords, with its raw view in each view heap's
+    `Reserved::lists` slot. The model builds a list per table at each bind, naming its staged views (`stage_lists`,
+    `Built`, `list_entry`, `Seen`, `bytes_word`, `table_constants`): that is the second part, with the event memory.
+  - The shifts are all zero (`ListTables::shifts`): no view a list names begins before the console's (our raw twins,
+    which do, are not named). On a host with raw twins (2^22 views a heap: not the 3090), a table's raw reads now
+    read the slot's own view, as on a host without twins, and no longer its twin; not measured there.
+  - Not adapted: `LEONIDA_PORT_CBV` and `LEONIDA_TABLES_IN_PLACE` (off by default), whose constant views in the
+    title's slots are read through their twins; and a constant view a table holds at an entry its plan does not name
+    (the table is then not made fresh, and its title slot holds a constant buffer view).
+  - **Slots of ours (imposed: no free slot there).** The model's heap view is the slot after the null slot that ends
+    the title's slots; ours has its dynamic slots right after the title's, and the title's count is known only when
+    its heap is made, after its first shaders are translated. So three fixed slots at the heap's end, before the
+    null slot every index is clamped to (`Reserved`): the lists' view, a null slot that is the end of the title's slots
+    for the translator (`set_view_title_limit`, where a pick from the heap stops) and the heap view after it
+    (`heap_view_slot`, null until a list names bytes in it: the second part). The title's and the dynamic slots end
+    before them (`HostHeap::new_with`). `descriptor::tell_view_limit` tells the translator both limits, at the probe
+    of the host (`probe_view_limit`) and where a translation is made otherwise (`translate` with `LEONIDA_VIEW_LIMIT`,
+    the replay), so that every translation reads the same slots; the shader cache keys on that end as well as on the
+    null slot (`shader_cache::key`, the model's).
 
 - **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
   reads the constants of a table's constant view in place when they lie in the fed graphics heap
@@ -1110,8 +1143,9 @@ no caller, and the module keeps its `allow(dead_code)`).
     region's slots (`Shifts::held`, one word a staging slot, where the model keeps one byte a heap slot), and a slot
     outside the region is not written. `Shifts` holds the table's buffer as well as its mapping (the model's holds the
     mapping alone, its view heap holding the buffer): the region is the first view heap's for the run, and a heap
-    let go before it (the tests make and drop several) would leave the mapping written after its buffer was released. The model's table of shifts read by the translator (`t<SLOT_SHIFTS>`) is the
-    binds' step.
+    let go before it (the tests make and drop several) would leave the mapping written after its buffer was released. The
+    table of shifts the translator reads (`t<SLOT_SHIFTS>`) is another: all zeros for now (`ListTables::shifts`, the
+    binds' first part above).
   - The texture side of a kept view (done): `TextureUse`, `TextureSide` (`of`), `texture_use`, `placed_texture` with
     `placed_texture_with` (the making counts), `resource::{host_side, made_for_views, Left, cast_at, one_texture,
     same_shape}`, `NotFed` and `fed_bytes`, the model's. Where ours differs:

@@ -367,6 +367,8 @@ pub(crate) struct HostHeap {
     /// [`strides_held`]; empty without): a write of the word a slot holds
     /// already does not touch the table, which is write-combined upload memory.
     strides_held: Box<[std::sync::atomic::AtomicU32]>,
+    /// Whether the heap has the raw view of the lists of view slots in its [`Reserved::lists`] slot.
+    lists: bool,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2479,7 +2481,7 @@ pub(crate) fn probe_view_limit() {
             raw_twins = twins,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
-        leonida_shader::emit::set_view_heap_limit(views - 1);
+        super::tell_view_limit(views - 1);
     });
 }
 
@@ -2501,6 +2503,83 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 const SINGLES: u32 = 1 << 17;
 /// The model's slots of staged views (`super::stage`).
 const STAGED: u32 = 1 << 18;
+
+/// The tables the translator reads a view table's descriptors through, for every view heap
+/// (`leonida_shader::emit::SLOT_TABLES`, `SLOT_SHIFTS`): each an upload buffer of `SLOT_STRIDES_COUNT` dwords, its
+/// GPU address and its mapping.
+///
+/// The model builds a list per table at each bind, naming its staged views (`super::stage`). Ours makes a table's
+/// views itself, in the title's own slots or in a fresh table's dynamic slots, and gives the shader the table's place
+/// in the heap as before (a table's user-data dword is its first slot times 32): so the list it reads is the same for
+/// every table, word `i` the host slot `i`, and no view of ours begins before the console's (a raw view's twin, which
+/// does, is not named: `shifts` is all zero). Made once, with the first view heap, and never written again.
+pub(crate) struct ListTables {
+    pub(crate) lists: (ID3D12Resource, u64, usize),
+    pub(crate) shifts: (ID3D12Resource, u64, usize),
+}
+// SAFETY: D3D12 objects are free-threaded; the mappings are written once, at the making.
+unsafe impl Send for ListTables {}
+// SAFETY: as above.
+unsafe impl Sync for ListTables {}
+
+/// The [`ListTables`], made at the first ask; none without a host.
+pub(crate) fn lists_tables() -> Option<&'static ListTables> {
+    static TABLES: std::sync::OnceLock<Option<ListTables>> = std::sync::OnceLock::new();
+    TABLES
+        .get_or_init(|| {
+            let host = host()?;
+            let count = leonida_shader::emit::SLOT_STRIDES_COUNT;
+            let table = |what: &'static str, word: fn(u32) -> u32| -> Option<(ID3D12Resource, u64, usize)> {
+                let (buffer, data) = host.upload_buffer(u64::from(count) * 4)?;
+                // SAFETY: the buffer's whole mapping, written before any list can read it; a live buffer.
+                let gpu = unsafe {
+                    let words = std::slice::from_raw_parts_mut(data.cast::<u32>(), count as usize);
+                    for (i, w) in words.iter_mut().enumerate() {
+                        *w = word(i as u32);
+                    }
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || what.to_owned());
+                Some((buffer, gpu, data as usize))
+            };
+            Some(ListTables {
+                lists: table("the lists of view slots: slot i at word i", |i| i)?,
+                shifts: table("the shifts of raw views: none", |_| 0)?,
+            })
+        })
+        .as_ref()
+}
+
+/// The slots of ours at the end of a view heap whose last slot, the null one every view index is clamped to, is
+/// `null` (`leonida_shader::emit::view_heap_limit`), before it ([`reserved_slots`]).
+pub(crate) struct Reserved {
+    /// The raw view of the lists of view slots (`ListTables::lists`), the one-view table `t<SLOT_TABLES>` is.
+    pub(crate) lists: u32,
+    /// A null slot: the end of the title's slots for the translator, which stops a pick from the heap there
+    /// (`leonida_shader::emit::set_view_title_limit`).
+    pub(crate) title_limit: u32,
+    /// The heap view (`leonida_shader::emit::heap_view_slot`, the slot after `title_limit`), null until a list
+    /// names bytes in it.
+    #[allow(dead_code)] // made by the binds' second part (`HostHeap::heap_view`), not yet
+    pub(crate) heap_view: u32,
+}
+
+/// What the translator is told of a view heap whose null slot is `null` (0: none): that slot, and the end of the
+/// title's slots ([`Reserved::title_limit`]; 0: none).
+pub(crate) fn view_limits(null: u32) -> (u32, u32) {
+    (null, if null < RESERVED { 0 } else { reserved_slots(null).title_limit })
+}
+
+/// How many slots [`Reserved`] takes.
+const RESERVED: u32 = 3;
+
+/// The [`Reserved`] slots before the null slot `null`. The model has a null slot past the title's and its heap view
+/// right after it; ours has its dynamic slots right after the title's, and the title's count is known only when its
+/// heap is made, after its first shaders are translated (`probe_view_limit`): so ours are fixed at the heap's end.
+pub(crate) fn reserved_slots(null: u32) -> Reserved {
+    let lists = null.saturating_sub(RESERVED);
+    Reserved { lists, title_limit: lists + 1, heap_view: lists + 2 }
+}
 
 /// The slots of the staged region taken at the end of `dynamic` dynamic slots: the model's [`STAGED`], or where
 /// that would leave fewer than the model's [`SINGLES`] to the lists' own slots, what lies past those.
@@ -2698,7 +2777,9 @@ impl HostHeap {
             leonida_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { leonida_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        // The title's and the dynamic slots end before the slots of ours ([`reserved_slots`]).
+        let end = if null == 0 { 0 } else { reserved_slots(null).lists };
+        let extra = if sampler { 0 } else { dynamic_slots(count, end) };
         // A sampler heap has all 2,048 slots a host allows, whatever the title's count: shaders clamp
         // a sampler index to 2,047 (`leonida-shader`, `emit/shader.rs`), not to the bound heap's own
         // count, so a smaller heap would let them read past its end. The slots past the title's
@@ -2723,13 +2804,13 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
+            let fitted = if count + extra <= end {
                 count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                end - extra
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
@@ -2779,7 +2860,7 @@ impl HostHeap {
                     .map(|s| std::sync::Arc::new(Shifts::new(Some(s.0.clone()), s.2 as *mut u32, count + extra - region, region)))
             })
             .flatten();
-        let h = HostHeap {
+        let mut h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2839,6 +2920,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            lists: false,
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2849,6 +2931,27 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // The raw view of the lists of view slots, the same for the run.
+        if null != 0
+            && let Some(tables) = lists_tables()
+        {
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: leonida_shader::emit::SLOT_STRIDES_COUNT,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: a live buffer of `SLOT_STRIDES_COUNT` dwords and a slot of our heap no other making writes.
+            unsafe { host.device.CreateShaderResourceView(&tables.lists.0, Some(&raw), h.cpu(reserved_slots(null).lists)) };
+            h.lists = true;
+        }
         if region > 0 {
             super::stage::use_region(&h.heap, h.cpu, h.step, count + h.dynamic, region, raw, shifts);
         }
@@ -4783,8 +4886,16 @@ impl HostHeap {
         }
     }
 
-    /// Makes slot `index` (a dynamic one) a constant buffer view of host
-    /// memory, `size` bytes at `gpu` of `buffer`, which the slot holds.
+    /// The shader-visible handle of the raw view of the lists of view slots, the one-view table a stage reads its
+    /// tables through (`t<SLOT_TABLES>`, [`Reserved::lists`]); none in a heap without it.
+    pub(crate) fn lists_handle(&self) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        self.lists.then(|| self.gpu_handle(reserved_slots(leonida_shader::emit::view_heap_limit()).lists))
+    }
+
+    /// Makes slot `index` (a dynamic one) show the constants of a table's constant view, `size` bytes at `gpu` of
+    /// host memory in `buffer`, which the slot holds: a raw view of them (the translator reads a table's constants as
+    /// raw bytes, where the table's list names: the model's raw view of a table's constants in a slot of the
+    /// list's own), its twin the same where the heap has twins.
     ///
     /// The list holds it too, until it is reset; the slot shows it until it
     /// is made again, and a shader that picks the slot by an index it
@@ -4796,34 +4907,34 @@ impl HostHeap {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("LEONIDA_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
-        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-            BufferLocation: gpu,
-            SizeInBytes: constant_bytes(size),
-        };
-        // SAFETY: a slot of our heap; the memory is the caller's.
-        unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
-        };
-        self.put(index);
-        // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
-        if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
-            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
-                        StructureByteStride: 0,
-                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                    },
+        // A table's constants are read as raw bytes through the slot its list names (`leonida_shader::emit::
+        // SLOT_TABLES`): a raw view of the bytes a constant buffer view of them would take, in the buffer.
+        // SAFETY: a live buffer that holds the range.
+        let (first, width) = unsafe { ((gpu - buffer.GetGPUVirtualAddress()) / 4, buffer.GetDesc().Width) };
+        let bytes = u64::from(constant_bytes(size)).min(width.saturating_sub(first * 4)) & !3;
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: (bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                 },
-            };
+            },
+        };
+        if bytes == 0 {
+            null_buffer_view(self.at(index));
+        } else {
+            // (a slot of our heap and a live buffer covering the range)
+            crate::byteviews::srv(&host.device, buffer, &raw, self.at(index));
+        }
+        self.put(index);
+        // A program that picks it from the heap as raw bytes reads its twin.
+        let twin = self.twin(index).filter(|_| bytes > 0);
+        if let Some(twin) = twin {
             // (as above, and a slot of our heaps)
             crate::byteviews::srv(&host.device, buffer, &raw, twin);
         }
@@ -7973,6 +8084,109 @@ pub(crate) mod buffer_null {
 mod tests {
     use super::*;
 
+    /// The lists our tables are read through name, for descriptor `i` of the heap, host slot `i` (our draw makes a
+    /// table's views in the title's slots or in a fresh table's own), and no view begins early.
+    #[test]
+    fn the_lists_name_each_slot_and_no_view_begins_early() {
+        let Some(t) = lists_tables() else {
+            return; // no host GPU
+        };
+        let last = leonida_shader::emit::SLOT_STRIDES_COUNT - 1;
+        // SAFETY: the tables' mappings, `SLOT_STRIDES_COUNT` dwords each, for the run.
+        let (lists, shifts) = unsafe {
+            (
+                std::slice::from_raw_parts(t.lists.2 as *const u32, last as usize + 1),
+                std::slice::from_raw_parts(t.shifts.2 as *const u32, last as usize + 1),
+            )
+        };
+        for i in [0, 1, 7, 12_345, 737_855, last] {
+            assert_eq!(lists[i as usize], i, "the list's word {i}");
+            assert_eq!(shifts[i as usize], 0, "the shift of slot {i}");
+        }
+    }
+
+    /// The slots of ours at the end of a view heap: the lists' view, then the null slot the translator stops a
+    /// pick from the heap at (`view_title_limit`) and the heap view after it (`heap_view_slot`), before the null
+    /// slot every index is clamped to; no title or dynamic slot reaches them, and the lists' view is made with the
+    /// heap.
+    #[test]
+    fn the_slots_of_ours_lie_past_the_title_and_dynamic_ones() {
+        let r = reserved_slots(999_999);
+        assert_eq!((r.lists, r.title_limit, r.heap_view), (999_996, 999_997, 999_998));
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let r = reserved_slots(leonida_shader::emit::view_heap_limit());
+        assert_eq!(leonida_shader::emit::view_title_limit(), r.title_limit, "told before any translation");
+        assert_eq!(leonida_shader::emit::heap_view_slot(), r.heap_view);
+        assert!(heap.count + heap.dynamic <= r.lists, "no slot of the title's or of a list's reaches them");
+        assert_eq!(heap.lists_handle().map(|h| h.ptr), Some(heap.gpu_handle(r.lists).ptr));
+    }
+
+    /// What the translator is told of a view heap is told whole by one call: its null slot and, from it, the end of
+    /// the title's slots (the heap view after it); with no null slot, no end either.
+    #[test]
+    fn the_view_limits_are_told_together() {
+        // (The values the heaps of this process have: other tests translate under them.)
+        probe_view_limit();
+        let null = leonida_shader::emit::view_heap_limit();
+        super::super::tell_view_limit(null);
+        assert_eq!(leonida_shader::emit::view_heap_limit(), null);
+        assert_eq!(leonida_shader::emit::view_title_limit(), if null == 0 { 0 } else { reserved_slots(null).title_limit });
+        assert_eq!(view_limits(0), (0, 0));
+        assert_eq!(view_limits(999_999), (999_999, 999_997));
+    }
+
+    /// A table's constant view is a raw view of its constants (the translator reads a table's constants as raw
+    /// bytes through the slot its list names), of the bytes a constant buffer view of them would take.
+    #[test]
+    fn a_tables_constant_view_is_a_raw_view_of_its_constants() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let Some((buffer, _)) = host.upload_buffer(1 << 16) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        heap.constant_at(1, &buffer, base + 512, 100);
+        // The same view made by the host in a heap of ours the card does not see, to compare the bytes with.
+        let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        };
+        let Ok(reference) = made else { return };
+        // SAFETY: a live heap.
+        let at = unsafe { reference.GetCPUDescriptorHandleForHeapStart() };
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 512 / 4,
+                    NumElements: constant_bytes(100) / 4,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a live buffer and a slot of a heap of ours.
+        unsafe { host.device.CreateShaderResourceView(&buffer, Some(&raw), at) };
+        let step = heap.step as usize;
+        let (mut ours, mut want) = (vec![0u8; step], vec![0u8; step]);
+        if !crate::host::read_into(heap.cpu(1).ptr as *const u8, &mut ours) || !crate::host::read_into(at.ptr as *const u8, &mut want) {
+            return; // descriptors the processor cannot read here
+        }
+        assert_eq!(ours, want, "the slot holds a raw view of the constants");
+    }
+
     /// The staged region (`super::stage::use_region`) is the end of a view heap's dynamic slots: the model's 2^18
     /// slots where the model's 2^17 single slots stay beside them, else what lies past those.
     #[test]
@@ -8080,7 +8294,7 @@ mod tests {
         let (Some(first), Some(later)) = (staged_test_heap(), HostHeap::new_with(false, 4, true)) else {
             return; // no host GPU
         };
-        let all = dynamic_slots(4, leonida_shader::emit::view_heap_limit());
+        let all = dynamic_slots(4, reserved_slots(leonida_shader::emit::view_heap_limit()).lists);
         let slots = staged_slots(all);
         assert!(slots > 0);
         assert_eq!(later.dynamic, all, "the region is given once");

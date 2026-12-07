@@ -302,7 +302,7 @@ fn main() -> Result<()> {
         } => {
             // `LEONIDA_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("LEONIDA_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
-                leonida_shader::emit::set_view_heap_limit(n);
+                leonida_gpu::descriptor::tell_view_limit(n);
             }
             // `LEONIDA_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
             if let Some(n) = std::env::var("LEONIDA_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {

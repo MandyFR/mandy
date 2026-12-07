@@ -469,7 +469,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     say!("{} containers not found", missing.len());
     leonida_shader::emit::set_host_max_wave(64);
     leonida_shader::emit::set_host_rdna(true);
-    leonida_shader::emit::set_view_heap_limit(view_limit);
+    leonida_gpu::descriptor::tell_view_limit(view_limit);
     leonida_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));

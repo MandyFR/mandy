@@ -4071,6 +4071,34 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == leonida_shader::emit::SLOT_TABLES {
+                        // Ours: the stage's lists of view slots, a one-view
+                        // table of the raw view of them in the bound view heap
+                        // (`crate::descriptor::host::ListTables`).
+                        let handle = match self.heaps[0] {
+                            0 => None,
+                            h => crate::descriptor::heap(h as This).host().and_then(|host| host.lists_handle()),
+                        };
+                        let Some(handle) = handle else {
+                            once!("a stage reads its tables through lists without a view heap that has them: the draw is dropped");
+                            return false;
+                        };
+                        // An open list; the slot is in the bound view heap.
+                        self.put_table(l, compute, param, handle);
+                        continue;
+                    }
+                    if srv && slot == leonida_shader::emit::SLOT_SHIFTS {
+                        // Ours: the bytes each raw view of the bound view
+                        // heap begins before the title's view, which the
+                        // shader adds to its offsets (none of ours does).
+                        let Some(tables) = crate::descriptor::host::lists_tables() else {
+                            once!("a stage reads the shifts of raw views without the table of them: the draw is dropped");
+                            return false;
+                        };
+                        // An open list; the table lives for the run.
+                        self.put_view(l, compute, crate::rootcache::Kind::Srv, param, tables.shifts.1);
+                        continue;
+                    }
                     if srv && slot == leonida_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
