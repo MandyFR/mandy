@@ -615,9 +615,16 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+/// Reports the exception; whether it did: not when it was raised by a report
+/// of this thread under way ([`Reporting`]), from the vectored handler or
+/// the unhandled-exception filter alike.
+///
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) -> bool {
+    let Some(_reporting) = Reporting::enter() else {
+        return false;
+    };
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
@@ -701,12 +708,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             file.display()
         );
     }
+    true
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
 /// instruction up, by the unwind data of each image (the Windows loader
-/// registered it for title images too). Code without unwind data (our
-/// thunks, leaf functions) is taken to have its return address at `rsp`.
+/// registered it for title images too). A module's code without unwind
+/// data (a leaf function) is taken to have its return address at `rsp`;
+/// at code of ours outside every module the walk stops
+/// ([`goes_on_as_leaf`]).
 fn unwind(context: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
@@ -730,16 +740,20 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
+    let mut first = true;
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
-        let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        let rsp = context.Rsp;
+        if !on_stack(rsp, low, high) {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
+            if !goes_on_as_leaf(context.Rip, first) {
+                break;
+            }
             // SAFETY: `rsp` is inside this thread's stack.
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
@@ -759,10 +773,64 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                 )
             };
         }
-        if context.Rip == 0 {
+        first = false;
+        // An older frame's stack pointer is higher: a step that did not move
+        // up read something other than frames.
+        if context.Rip == 0 || context.Rsp <= rsp {
             break;
         }
         frames.push(context.Rip);
+    }
+}
+
+/// Whether a walk goes on from `pc`, which no function table covers, as from a leaf function: its return address
+/// on top of the stack. In a module's code (the title's images are modules too) that is so. Code of ours outside
+/// every module (thunks, relays, the stubs of renderer port #2's patched stores) has no unwind data either, but the
+/// title may enter it by a jump from the middle of a function, and the thunks that call keep their own frame: the
+/// top of the stack is then not a return address, and a walk that took it for one unwound garbage and faulted. The
+/// walk stops there. `first`: `pc` is the faulting one, and where nothing can run (a call through a null or freed
+/// pointer) the call's return address is on top, so the walk goes on once. `VirtualQuery` takes no lock of the
+/// loader's, which a suspended thread (`crate::stacks`) may hold.
+fn goes_on_as_leaf(pc: u64, first: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, VirtualQuery,
+    };
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `pc` itself.
+    let n = unsafe { VirtualQuery(pc as *const _, &mut info, size_of_val(&info)) };
+    let code = n != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0;
+    if code { info.Type == MEM_IMAGE } else { first }
+}
+
+/// Whether the word at `rsp` lies in the stack `low..high`.
+fn on_stack(rsp: u64, low: usize, high: usize) -> bool {
+    rsp >= low as u64 && rsp.checked_add(8).is_some_and(|end| end <= high as u64)
+}
+
+thread_local! {
+    /// This thread is inside [`report`] (plain data: no destructor, see AGENTS.md).
+    static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread is inside [`report`] while it lives.
+struct Reporting;
+
+impl Reporting {
+    /// `None` if this thread is inside a report already: the exception at hand was raised by that report (its
+    /// walk of the stack, a read of what it names), and reporting it would walk the same frames and fault again,
+    /// each fault one report deeper, until the stack overflows.
+    fn enter() -> Option<Self> {
+        REPORTING.with(|r| (!r.replace(true)).then_some(Self))
+    }
+}
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        REPORTING.with(|r| r.set(false));
     }
 }
 
@@ -1651,5 +1719,157 @@ mod tests {
             assert_eq!(std::fs::read(dir.0.join("dump-a.bin")).expect("dump-a.bin"), b"crash-dump-a");
             assert_eq!(std::fs::read(dir.0.join("dump-b.bin")).expect("dump-b.bin"), b"crash-dump-b");
         }
+    }
+
+    /// A page of code of ours outside every module, as the stubs of renderer port #2's patched stores are
+    /// (`descriptor_sites`): `nop`s. [`Stub::with_frame_pointer`] gives it unwind data too.
+    struct Stub {
+        page: usize,
+        /// The function table registered for it, at +0x200 of the page.
+        table: bool,
+    }
+
+    impl Stub {
+        fn new() -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            // SAFETY: a fresh page of ours, filled before anything runs or reads it.
+            let page = unsafe {
+                let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                assert!(!page.is_null());
+                std::ptr::write_bytes(page.cast::<u8>(), 0x90, 0x1000);
+                page as usize
+            };
+            Self { page, table: false }
+        }
+
+        /// A function at +0 (0x10 bytes) whose unwind data says `rbp` is its frame pointer (`UWOP_SET_FPREG`,
+        /// no prolog): unwinding it moves the stack pointer to `rbp`, wherever `rbp` points.
+        fn with_frame_pointer() -> Self {
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0, RtlAddFunctionTable,
+            };
+            let mut stub = Self::new();
+            let page = stub.page as *mut u8;
+            // Version 1, no flags; prolog 0 bytes; one code; frame register 5 (rbp) at offset 0. The code: at
+            // offset 0, UWOP_SET_FPREG (3). Padded to an even count of codes.
+            let unwind = [0x01u8, 0x00, 0x01, 0x05, 0x00, 0x03, 0x00, 0x00];
+            let entry = IMAGE_RUNTIME_FUNCTION_ENTRY {
+                BeginAddress: 0,
+                EndAddress: 0x10,
+                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 { UnwindData: 0x100 },
+            };
+            // SAFETY: the page is ours and writable; the table lies in it, so it lives as long as the
+            // registration (taken back in `drop` before the page goes).
+            unsafe {
+                std::ptr::copy_nonoverlapping(unwind.as_ptr(), page.add(0x100), unwind.len());
+                let table = page.add(0x200).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+                table.write(entry);
+                assert!(RtlAddFunctionTable(table, 1, stub.page as u64));
+            }
+            stub.table = true;
+            stub
+        }
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY, RtlDeleteFunctionTable};
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the table registered in `with_frame_pointer`, then the page allocated in `new`.
+            unsafe {
+                if self.table {
+                    RtlDeleteFunctionTable((self.page + 0x200) as *const IMAGE_RUNTIME_FUNCTION_ENTRY);
+                }
+                VirtualFree(self.page as *mut _, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// The start of a function of ours that has unwind data, as a return address into it.
+    fn our_function() -> u64 {
+        entry_start_at(level_a as fn() -> Captured as usize as u64).expect("unwind data for level_a")
+    }
+
+    #[test]
+    fn code_in_a_module_is_a_leaf_and_code_of_ours_outside_one_is_not() {
+        let stub = Stub::new();
+        assert!(goes_on_as_leaf(our_function(), false));
+        assert!(goes_on_as_leaf(our_function() + 1, false));
+        assert!(!goes_on_as_leaf(stub.page as u64, false));
+        assert!(!goes_on_as_leaf(stub.page as u64 + 0x10, true));
+        // The faulting pc where nothing can run (a call through a null pointer): the call's return address is
+        // on top of the stack. Further up, such a pc is not a return address.
+        assert!(goes_on_as_leaf(0, true));
+        assert!(!goes_on_as_leaf(0, false));
+    }
+
+    #[test]
+    fn a_walk_stops_at_code_of_ours_outside_every_module() {
+        let stub = Stub::new();
+        // The title jumped into the stub: the top of the stack is the title's data, here a word that reads as a
+        // return address into a function of ours, then garbage.
+        let stack = [our_function(), 1, 0, 0];
+        std::hint::black_box(&stack);
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rip = stub.page as u64 + 0x10;
+        context.0.Rsp = stack.as_ptr() as u64;
+        let frames = unwind(context.0);
+        std::hint::black_box(&stack);
+        assert_eq!(frames, [stub.page as u64 + 0x10]);
+    }
+
+    #[test]
+    fn a_call_to_nothing_keeps_its_caller() {
+        let stack = [our_function(), 0];
+        std::hint::black_box(&stack);
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rsp = stack.as_ptr() as u64;
+        let frames = unwind(context.0);
+        std::hint::black_box(&stack);
+        assert_eq!(frames, [0, our_function()]);
+    }
+
+    #[test]
+    fn a_walk_stops_where_the_stack_pointer_does_not_move_up() {
+        let stub = Stub::with_frame_pointer();
+        // `rbp` points below `rsp`, at a word that reads as a return address into a function of ours.
+        let stack = [our_function(), 0, 0, 0, 0, 0, 0, 0];
+        std::hint::black_box(&stack);
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rip = stub.page as u64 + 4;
+        context.0.Rbp = stack.as_ptr() as u64;
+        context.0.Rsp = stack.as_ptr() as u64 + 32;
+        let frames = unwind(context.0);
+        std::hint::black_box(&stack);
+        assert_eq!(frames, [stub.page as u64 + 4]);
+    }
+
+    #[test]
+    fn the_stack_is_the_threads_own_to_its_last_word() {
+        let (low, high) = (0x1000, 0x2000);
+        assert!(on_stack(0x1000, low, high));
+        assert!(on_stack(0x1ff8, low, high));
+        assert!(!on_stack(0x1ff9, low, high));
+        assert!(!on_stack(0xfff, low, high));
+        assert!(!on_stack(u64::MAX - 3, low, high));
+    }
+
+    #[test]
+    fn a_fault_inside_a_report_is_not_reported_again() {
+        // A report of this thread is under way, and its walk faulted.
+        let outer = Reporting::enter().expect("no report under way on this thread");
+        // SAFETY: zeroed EXCEPTION_RECORD and CONTEXT are valid.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        // SAFETY: as above.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        let info = EXCEPTION_POINTERS { ExceptionRecord: &raw mut record, ContextRecord: &raw mut context.0 };
+        // SAFETY: valid EXCEPTION_POINTERS built above.
+        assert!(!unsafe { report("first-chance exception", &raw const info, false) });
+        drop(outer);
+        assert!(Reporting::enter().is_some(), "the report's end lets the next one through");
     }
 }
