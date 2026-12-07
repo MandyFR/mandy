@@ -1991,3 +1991,55 @@ refusal whatever the sizes.
 - **In-game test to do** (not run): Series S, DLSS performance, FG 2x, on an RTX 50 card if possible, 300 s in the
   world with no device loss. The log must show whether the fallback serves: "upscale context: a stand-in context" or "upscale
   jitter: the phase count is made here" means it did (and the cause); neither means the crash comes from elsewhere.
+
+## AMD Anti-Lag 2.0 at the start of the title's frame (2026-12-06, LEONIDA_ANTILAG2)
+
+`LEONIDA_ANTILAG2=1` asks AMD's driver for Anti-Lag 2.0 (`leonida-gpu/src/antilag.rs`; off unless set, and unset nothing is
+read). Once, after the device is made, the `amdxc64.dll` the driver itself loaded is asked for `IAmdExtAntiLagApi`; the state
+goes to the driver when it changes; and once a frame, where the title's frame-start wait ends (`frame::wait`, on the title's
+thread), the driver's one method is called with nothing, in which the driver waits for the card. The how is AMD's public SDK's
+(`GPUOpen-LibrariesAndSDKs/AntiLag2-SDK`, MIT: `ffx_antilag2_dx12.h` at its commit `390aa4a8c8`): exactly `S_OK` for the
+interface and for the state it starts with (any other answer and the interface is released, as the SDK's own end does), `S_OK` or
+`S_FALSE` for a frame's call, and that call made with the state off as well as on, as the SDK makes it (it has no effect then;
+AMD's overlay reads a frame without it as no integration).
+
+- **MEASURED, in a process of its own, no game** (RX 7900 XTX, driver 32.0.32029.2010): with a D3D12 device on the card the
+  process holds `amdxc64.dll` and `amdihk64.dll`; `AmdExtD3DCreateInterface` answers `S_OK` and gives the interface; the state off
+  and the state on are each `S_OK`; the frame call answers `S_FALSE` (a call made, as the SDK reads it) in 13 us with the state
+  off, and in 6 to 25 us over twenty calls with it on; released, no reference is left.
+- **What a stand-in for the driver caught before any run** (`antilag::tests`, with a vtable laid out by position): a switch macro
+  that is on unless set to `0` where the opt-in one belonged (it would have been on for every AMD player); a vtable read from the
+  object's own words instead of its vtable (a call through null on the title's thread); and the word C leaves between `eMode` and
+  the pointer, which Rust does not write, sent as whatever was on the stack (`0x01000000` in the test).
+
+**MEASURED, in the game**: commit `aa4067eea8`, `scripts/game-gate.ps1 run ... -WorldSeconds 60 -MaxMinutes 3 -PlayArgs '-SeriesX
+-NoDlss -NoFrameGen -NoPrecompile'`, each run PASS with a clean exit and no crash, 2 min 20 s, 2 min 03 s, 2 min 06 s and 2 min 10 s
+long. The frame rate is the mean over world+20 to world+55 s; the A/B is `tools/d3d12_ab_compare.py phases`.
+
+| run | switches | draws a frame | fps | on minus off, the median frame time |
+|---|---|---|---|---|
+| `20261206-232850-antilag2-ab` | `LEONIDA_AB=4,LEONIDA_ANTILAG2` | 6,489 | 28.29 | +0.58 +- 0.30 ms (9 pairs, 4 left out for a draw jump; the pairs' median +0.10; 5 of 9 of one sign) |
+| `20261206-233250-antilag2-ab2` | the same | 6,332 | 29.09 | -3.32 +- 2.49 ms (10 pairs, 4 left out; the pairs' median -0.60; 7 of 10 of one sign) |
+| `20261206-233525-antilag2-on` | `LEONIDA_ANTILAG2=1` | 7,683 | 27.80 | no A/B (a busier scene than the two above) |
+| `20261206-234410-antilag2-threads` | `LEONIDA_ANTILAG2=1` | 6,380 | 29.77 | no A/B |
+
+Both A/B runs say "no clear difference", and lean opposite ways: on this PC the switch is not measured to change the frame time,
+and two runs cannot rule a cost under about a millisecond a frame in or out.
+
+- **What the driver's call holds the title's thread** (the module's own lines, world+15 to world+60 s): 0.13, 0.20, 0.24 and 0.28 ms
+  a frame in the four runs, any one stretch from 0.07 to 0.36 ms, single waits up to 11 ms: 0.2 to 1.1 % of a 34 ms frame. The
+  card is idle most of each frame here (the frame lines say 0.0 ms waiting for it), so the driver has little to hold back. The
+  switch is for a PC where the card is the limit, and what it gains there is not measured: the gate measures frame rates, not
+  the time from a click to its pixel (AMD's overlay, Alt+Shift+L, and its Frame Latency Meter do).
+- **Where the title reads what the player holds** (the last run, with two log fields that are not in the commit: the thread id on
+  the frame-wait line and on the input hub's `current reading` line; window of 1,041 frames): one thread of the title makes all
+  2,083 frame waits and reads nothing; eight threads of its own (45 to 52) read, as a rule both kinds once a frame, at the
+  frame's boundary. Of 1,974 reads within 2 ms before or 10 ms after a frame-start line, 1,707 (86.5 %) come after it: a median
+  0.11 to 0.16 ms after it for kind `0x10` and 0.64 to 1.01 ms for kind `0x40000`; 267 (13.5 %) come within 2 ms before it, a
+  median 0.10 to 0.84 ms before it among the threads that read often. The line is written after the driver's call, so the call
+  comes before those 86.5 %, and after, or inside the time of, the others. The third run, without the thread ids (973 frames,
+  1,946 reads), says the same: 73 % after the line, 24 % within 2 ms before it.
+- **Not done**: frame generation (the SDK's `APIData_v2` tells Anti-Lag which shown frames are the title's own; the switch is turned
+  off while Streamline presents or frames are generated instead); the interface is not released after a good start (nothing ends
+  the device); and the reads that come before the line are not placed against the call itself, which the log does not time, nor
+  is it known which of the title's threads' readings the frame's simulation uses.

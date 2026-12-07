@@ -5,6 +5,10 @@
 //!
 //! The call is made once a frame, where the title's frame-start wait ends
 //! ([`crate::frame::wait`], on the title's thread): there its frame begins.
+//! The title's own threads read what the player holds at that point, not the
+//! waiting one: in one run 86.5 % of their reads came after that wait was
+//! logged (which is after the call) and 13.5 % within 2 ms before it
+//! (`d3d12/docs/findings.md`).
 //!
 //! The how is AMD's public SDK's (`GPUOpen-LibrariesAndSDKs/AntiLag2-SDK`,
 //! MIT: `ffx_antilag2_dx12.h`). The driver of an AMD card has `amdxc64.dll`
