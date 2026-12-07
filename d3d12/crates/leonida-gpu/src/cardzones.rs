@@ -118,8 +118,9 @@ fn on() -> bool {
     leonida_tracy::ON || times()
 }
 
-/// Whether lists take timestamps in this run, for callers that would build
-/// a mark's name before asking: the name is not built when they do not.
+/// Whether a caller that would build a mark's name should ask: card times
+/// are on, or a profiler is connected. A Tracy build with no profiler does
+/// not make the name.
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
     times() || leonida_tracy::connected()
@@ -148,6 +149,9 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static FAIL_NEXT_STAMPS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static STAMP_TRIES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 fn fail_next_stamps() {
@@ -212,6 +216,9 @@ struct Marks {
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
+    /// Whether this recording asked for its timestamps: a list whose heap
+    /// could not be made does not ask again at every mark.
+    attempted: bool,
     /// Timestamps the close copied out (0: none): one for each mark and
     /// the close's.
     closed: usize,
@@ -244,7 +251,7 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.attempted, m.closed, m.probed) = (false, false, 0, false);
     }
 
     #[cfg(test)]
@@ -257,6 +264,8 @@ impl OnList {
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
 fn stamps(count: u32) -> Option<Stamps> {
+    #[cfg(test)]
+    STAMP_TRIES.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
     if FAIL_NEXT_STAMPS.swap(false, Ordering::Relaxed) {
         return None;
@@ -345,12 +354,17 @@ fn marked(
     name: Cow<'static, str>,
 ) {
     let mut m = zones.marks();
-    if m.marks.is_empty() {
+    if m.marks.is_empty() && !m.attempted {
         m.on = times() || leonida_tracy::connected();
         if m.on && m.stamps.is_none() {
+            // Only a list that could take timestamps remembers the attempt:
+            // one that found no profiler asks again at its next mark.
+            m.attempted = true;
             m.stamps = stamps(limit() as u32 + 2);
-            m.on = m.stamps.is_some();
         }
+        // A heap that could not be made is not asked for again in this
+        // recording: no timestamp, and no allocation at every mark.
+        m.on = m.on && m.stamps.is_some();
     }
     if !m.on {
         return;
@@ -1279,8 +1293,14 @@ mod tests {
 
     #[test]
     fn a_submission_with_no_layers_of_its_own_sends_none() {
+        const NAME: &str = "cardzones::tests::a_submission_with_no_layers_of_its_own_sends_none";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
+        }
+        assert!(take_layers().is_empty(), "the child starts with no layers");
         assert!(layers_sent(1, crate::queues::GRAPHICS).is_empty());
         layers_unread();
+        assert!(take_layers().is_empty(), "no layer was made by the empty table");
     }
 
     fn layer(list: usize, ahead: bool, at: Option<usize>) -> Layer {
@@ -1368,8 +1388,8 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_no_profiler_took_is_taken_by_the_next_one() {
-        const NAME: &str = "cardzones::tests::a_mark_no_profiler_took_is_taken_by_the_next_one";
+    fn a_mark_whose_heap_could_not_be_made_is_not_remembered() {
+        const NAME: &str = "cardzones::tests::a_mark_whose_heap_could_not_be_made_is_not_remembered";
         if !crate::shadow::alone::is_child(NAME) {
             return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
         }
@@ -1380,6 +1400,7 @@ mod tests {
         let list = host.new_list().unwrap();
         // The first attempt takes no timestamp: its key must not make the
         // next mark look done.
+        let tries = STAMP_TRIES.load(Ordering::Relaxed);
         fail_next_stamps();
         own(&list, "a mark taken later");
         assert!(
@@ -1387,15 +1408,22 @@ mod tests {
             "the first mark asked for its timestamps"
         );
         assert_eq!(
+            STAMP_TRIES.load(Ordering::Relaxed),
+            tries + 1,
+            "the first mark asked for a heap once"
+        );
+        assert_eq!(
             list.zones.key.load(Ordering::Relaxed),
             0,
             "a mark that took no timestamp is not remembered"
         );
         own(&list, "a mark taken later");
-        // The second attempt takes it when this adapter can make a timestamp
-        // heap; the key assertion above is what makes the first attempt's
-        // ordering testable without a device.
-        assert!(list.zones.mark_count() <= 1);
+        assert_eq!(
+            STAMP_TRIES.load(Ordering::Relaxed),
+            tries + 1,
+            "a heap that failed is not asked for again in this recording"
+        );
+        assert_eq!(list.zones.mark_count(), 0, "no mark without timestamps");
         list.close();
         list.reset();
     }

@@ -307,7 +307,9 @@ without the switch nothing is placed). Where ours differs from the model followe
     take it, so a present does not leave a layer behind. Every list is on the graphics queue (`queues::GRAPHICS`):
     the copy queue's lists carry no timestamps, so its stretches cannot be summed. A list keeps 255 marks without
     `LEONIDA_CARD_TIMES` (the profiler's zones alone) and 4,095 with it; a mark past the limit is dropped and counted
-    in the report's `marks not taken`. Normal draws are keyed by a fold of their bound targets and depth
+    in the report's `marks not taken`. A list asks for its timestamp heap once a profiler is connected or the sums
+    are on; if the heap cannot be made, it does not ask again in that recording (a list that found no profiler
+    asks again at its next mark). Normal draws are keyed by a fold of their bound targets and depth
     (`draw::State::targets_key`), not by a pointer or the `| 2` tag an earlier draft added: the key is taken only
     when `cardzones::enabled()` is true. `cardzones::pipeline` leaks each pipeline's joined program names once
     (`Box::leak` in its `OnceLock`): the name lives as long as the pipeline, so the leak is bounded by the pipelines
