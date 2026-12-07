@@ -35,6 +35,9 @@ pub(crate) fn carry(_view: &super::View, _i: u32, _generation: u32) -> [u32; 5] 
 
 /// The host copy that answers for addresses in `[start, end)` may be another from now on, or the texture object
 /// there is another: the slots that show a placed texture at `start` are made again at the next texture pass.
+/// A mip handle (`crate::mips`) is no such start: its slots have no span of memory
+/// ([`super::host::is_handle_slot`]), and the drain that sends the handle's texture makes again those that show it
+/// (`crate::texevents::slots_showing`).
 pub(crate) fn changed(start: u64, end: u64) {
     if end == start.wrapping_add(1) {
         super::host::levels_changed(start);
