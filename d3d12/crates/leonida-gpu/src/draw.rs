@@ -5373,7 +5373,16 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            let recorded = heap.handle(index).and_then(crate::descriptor::view);
+            // A view of a mip handle is made through the registry: nothing is mapped at a handle, nor uploaded from
+            // it, and it is never found away.
+            if recorded.as_ref().is_some_and(crate::descriptor::host::is_handle_slot)
+                && let Some(handle) = heap.handle(index)
+            {
+                host.texture_slot_of_handle(index, handle, write, frame, most);
+                continue;
+            }
+            if let Some(View::Placed(false, resource, desc)) = recorded {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
