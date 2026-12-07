@@ -552,21 +552,45 @@ fn a_guarded_miss_keeps_tmax_and_zeroes_only_the_hit_and_barycentrics() {
     assert!(!zeroed(K::CommittedFrontFace) && !zeroed(K::IterOverflowZero));
 }
 
-/// What the host's table says of six slots, for [`slot_guard_program`]: nothing, a structure, a
-/// buffer of 16-byte elements, a constant buffer's mark, a structure's mark with a raw twin's bias
-/// bits (no such word is written: the whole dword is compared), a structure again.
-const SLOT_WORDS: [(u32, bool); 6] = [
-    (0, false),
-    (super::SLOT_STRIDE_STRUCTURE, true),
-    (16, false),
-    (super::SLOT_STRIDE_CONSTANT, false),
-    (super::SLOT_STRIDE_STRUCTURE | 4 << super::VIEW_BIAS_SHIFT, false),
-    (super::SLOT_STRIDE_STRUCTURE, true),
+/// What the host's table says of the first six slots, for [`slot_guard_program`]: nothing, a
+/// structure, a buffer of 16-byte elements, a constant buffer's mark, a structure's mark with a raw
+/// twin's bias bits (no such word is written: the whole dword is compared), a structure again.
+const SLOT_WORDS: [u32; 6] = [
+    0,
+    super::SLOT_STRIDE_STRUCTURE,
+    16,
+    super::SLOT_STRIDE_CONSTANT,
+    super::SLOT_STRIDE_STRUCTURE | 4 << super::VIEW_BIAS_SHIFT,
+    super::SLOT_STRIDE_STRUCTURE,
 ];
 
-/// A compute program that asks of each slot of [`SLOT_WORDS`] whether it shows a structure, with the
-/// lifted query's own test, and stores 1 or 0. (The host's table has a word for every index the test
-/// clamps to; the one here has these alone, so no slot behind them is asked.)
+/// The slots [`slot_guard_program`] asks of, and what the guard must say: the six of
+/// [`SLOT_WORDS`], the last slot of the table (a structure's mark), and two past it (their clamped
+/// word is that mark: not shown all the same).
+const GUARDED_SLOTS: [(u32, bool); 9] = [
+    (0, false),
+    (1, true),
+    (2, false),
+    (3, false),
+    (4, false),
+    (5, true),
+    (super::SLOT_STRIDES_COUNT - 1, true),
+    (super::SLOT_STRIDES_COUNT, false),
+    (u32::MAX, false),
+];
+
+/// The host's table for [`slot_guard_program`]: [`SLOT_WORDS`], zeros, and a structure's mark at the end.
+fn slot_table() -> Vec<u32> {
+    let mut words = vec![0; super::SLOT_STRIDES_COUNT as usize];
+    words[..SLOT_WORDS.len()].copy_from_slice(&SLOT_WORDS);
+    *words.last_mut().unwrap() = super::SLOT_STRIDE_STRUCTURE;
+    words
+}
+
+/// A compute program that asks of each slot of [`GUARDED_SLOTS`] whether it shows a structure, with
+/// the lifted query's own functions (`slot_shows_structure`, then `with_slot_guard` with a ray guard
+/// that holds for the even slots), and stores per slot: the test alone, the test with the ray guard,
+/// the clamped slot, and the test with no ray guard (`None`) as a 1 or a 0.
 fn slot_guard_program() -> HostShader {
     let mut s = Shader::new(false);
     s.threads = Some([1, 1, 1]);
@@ -575,13 +599,23 @@ fn slot_guard_program() -> HostShader {
     let (i32t, void) = (s.t.i32, s.t.void);
     let (mask4, align) = (s.m.i8(15), s.m.i32(4));
     let (one, zero) = (s.m.i32(1), s.m.i32(0));
-    for n in 0..SLOT_WORDS.len() as u32 {
-        let slot = s.m.i32(n);
-        let shown = super::lower::rayquery::slot_shows_structure(&mut s, entry, slot);
-        let word = s.m.select(entry, shown, one, zero);
-        let at = s.m.i32(16 * n);
+    for (n, &(slot, _)) in GUARDED_SLOTS.iter().enumerate() {
+        let slot_v = s.m.i32(slot);
+        let (clamped, shown) = super::lower::rayquery::slot_shows_structure(&mut s, entry, slot_v);
+        let ray_guard = s.m.bool(n % 2 == 0);
+        let both = super::lower::rayquery::with_slot_guard(&mut s, entry, Some(ray_guard), Some(shown)).expect("a guard");
+        let alone = super::lower::rayquery::with_slot_guard(&mut s, entry, None, Some(shown)).expect("a guard");
+        let words = [s.m.select(entry, shown, one, zero), s.m.select(entry, both, one, zero), clamped, s.m.select(entry, alone, one, zero)];
+        let at = s.m.i32(16 * n as u32);
         let undef = s.m.undef(i32t);
-        s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at, undef, word, word, word, word, mask4, align]);
+        s.op(
+            entry,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, at, undef, words[0], words[1], words[2], words[3], mask4, align],
+        );
     }
     s.m.terminate(entry, Term::Ret);
     HostShader {
@@ -601,8 +635,12 @@ fn slot_guard_program() -> HostShader {
 }
 
 /// A ray query whose structure the program picks from the heap traces a slot only where the host's
-/// word for it is a structure's mark: not a buffer's, a constant buffer's nor an empty slot's. Run on
-/// WARP (and the hardware adapter).
+/// word for it is a structure's mark: not a buffer's, a constant buffer's nor an empty slot's, and
+/// not a slot past the table. The functions `emit_ray_query` builds the guard with
+/// (`slot_shows_structure`, `with_slot_guard`), run on WARP (and the hardware adapter). No test
+/// lifts a traversal loop that takes its structure from the heap (the loops of `intersect_tests.rs`
+/// are not lifted; the offline cache test lifts the title's), so the call in `emit_ray_query` is
+/// held by the compiler alone: both results are used there, or the build warns.
 #[test]
 fn the_slot_guard_tells_the_slots_that_show_a_structure() {
     use super::host::{Dispatch, Host, Root};
@@ -610,12 +648,11 @@ fn the_slot_guard_tells_the_slots_that_show_a_structure() {
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => v.validate(&mut shader.dxil).expect("dxil.dll accepts the guard's program"),
         Err(e) => {
-            eprintln!("no dxil.dll ({e}): the guard's program is not signed, not run");
+            eprintln!("no dxil.dll ({e}); skipped");
             return;
         }
     }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let words: Vec<u32> = SLOT_WORDS.iter().map(|&(word, _)| word).collect();
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
@@ -623,15 +660,35 @@ fn the_slot_guard_tells_the_slots_that_show_a_structure() {
             continue;
         };
         let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{label}: {e}"));
-        let table = super::host::strides_root(&shader, words.clone()).expect("the program reads the table of the slots' words");
-        let roots = vec![(0, Root::Constants(vec![0])), (1, Root::Uav(4 * SLOT_WORDS.len() as u32)), table];
+        let table = super::host::strides_root(&shader, slot_table()).expect("the program reads the table of the slots' words");
+        let roots = vec![(0, Root::Constants(vec![0])), (1, Root::Uav(16 * GUARDED_SLOTS.len() as u32)), table];
         let out = host
             .dispatch(&root, &pso, &Dispatch { roots, views: &[], samplers: &[], groups: [1, 1, 1] })
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        for (n, &(word, shown)) in SLOT_WORDS.iter().enumerate() {
-            assert_eq!(out[0][4 * n], u32::from(shown), "{label}: slot {n}, word {word:#x}");
+        for (n, &(slot, shown)) in GUARDED_SLOTS.iter().enumerate() {
+            let got = &out[0][4 * n..4 * n + 4];
+            let last = super::SLOT_STRIDES_COUNT - 1;
+            assert_eq!(got[0], u32::from(shown), "{label}: slot {slot:#x}");
+            assert_eq!(got[1], u32::from(shown && n % 2 == 0), "{label}: slot {slot:#x} with a ray guard that holds {}", n % 2 == 0);
+            assert_eq!(got[2], slot.min(last), "{label}: slot {slot:#x} is taken inside the table");
+            assert_eq!(got[3], u32::from(shown), "{label}: slot {slot:#x} with no ray guard");
         }
         ran += 1;
     }
     assert!(ran > 0, "no SM 6.6 device available");
+}
+
+/// The trace condition of a heap query is the slot's test and the ray guard's: `with_slot_guard`
+/// gives none where there is neither (a root query with the ray guards off), the one that is there
+/// where there is one, and an `and` of the two where there are both.
+#[test]
+fn the_trace_condition_holds_the_slot_test() {
+    let mut s = Shader::new(false);
+    let entry = s.entry;
+    let (a, b) = (s.m.bool(true), s.m.bool(false));
+    assert_eq!(super::lower::rayquery::with_slot_guard(&mut s, entry, None, None), None);
+    assert_eq!(super::lower::rayquery::with_slot_guard(&mut s, entry, Some(a), None), Some(a));
+    assert_eq!(super::lower::rayquery::with_slot_guard(&mut s, entry, None, Some(b)), Some(b));
+    let both = super::lower::rayquery::with_slot_guard(&mut s, entry, Some(a), Some(b)).expect("a guard");
+    assert!(both != a && both != b, "an `and` of the two");
 }

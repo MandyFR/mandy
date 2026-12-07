@@ -81,16 +81,21 @@ pub(crate) fn ray_valid(
 }
 
 /// Whether view-heap slot `slot` shows a ray-tracing structure, in `block`: the host's word for the
-/// slot is [`SLOT_STRIDE_STRUCTURE`] (read from [`SLOT_TABLE_STRIDES`], the table of the slots'
-/// words bound without a sweep of the heap). A query whose structure the program picks from the
-/// heap at an index it computes is traced only where this holds: the index is the title's, and a
-/// slot the title has not given a structure's view yet (or has given another view since) shows a
-/// buffer, a texture or nothing. `TraceRayInline` on such a descriptor is undefined; the lane
-/// misses instead, as it does on an empty structure.
-pub(crate) fn slot_shows_structure(s: &mut super::super::shader::Shader, block: usize, slot: V) -> V {
+/// slot is [`SLOT_STRIDE_STRUCTURE`] (read from [`SLOT_TABLE_STRIDES`], the table of the slots' words
+/// bound without a sweep of the heap). A query whose structure the program picks from the heap at an
+/// index it computes is traced only where this holds: the index is the title's, and a slot the title
+/// has not given a structure's view yet (or has given another view since) shows a buffer, a texture
+/// or nothing. `TraceRayInline` on such a descriptor is undefined; the lane misses instead, as it
+/// does on an empty structure.
+///
+/// Returns the slot clamped into the table (the index to take the descriptor at, and the one the
+/// word is read at: a root view has no bounds of its own) and the test. A slot past the table is
+/// never shown (the clamp would otherwise make it the last slot's word), so the lane is not traced
+/// and the descriptor at the clamped index is never used.
+pub(crate) fn slot_shows_structure(s: &mut super::super::shader::Shader, block: usize, slot: V) -> (V, V) {
     let i32t = s.t.i32;
-    // Inside the table whatever the index: a root view has no bounds of its own.
     let last = s.m.i32(SLOT_STRIDES_COUNT - 1);
+    let inside = s.m.cmp(block, pred::IULE, slot, last);
     let slot = s.op(block, "binary.i32", super::Attr::ReadNone, i32t, 40, &[slot, last]);
     s.m.tag(slot, super::Tag::Clamp);
     let two = s.m.i32(2);
@@ -102,7 +107,22 @@ pub(crate) fn slot_shows_structure(s: &mut super::super::shader::Shader, block: 
     let float = s.m.extract(block, loaded, 0);
     let word = s.m.cast(block, Cast::Bitcast, float, i32t);
     let mark = s.m.i32(SLOT_STRIDE_STRUCTURE);
-    s.m.cmp(block, pred::EQ, word, mark)
+    let marked = s.m.cmp(block, pred::EQ, word, mark);
+    (slot, s.m.bin(block, Bin::And, inside, marked))
+}
+
+/// A lifted query's trace condition: the ray guard's (`valid`, when `LEONIDA_RAY_GUARDS=1`) and the
+/// slot's (`shown`, when the structure is picked from the heap), both when both are there.
+pub(crate) fn with_slot_guard(
+    s: &mut super::super::shader::Shader,
+    block: usize,
+    valid: Option<V>,
+    shown: Option<V>,
+) -> Option<V> {
+    match (valid, shown) {
+        (Some(v), Some(h)) => Some(s.m.bin(block, Bin::And, v, h)),
+        (v, h) => v.or(h),
+    }
 }
 
 /// The live-outs a lane the ray guard turned away gets 0 for: the hit sentinel and the barycentrics.
@@ -7815,7 +7835,9 @@ impl<'a> Lower<'a> {
                 }
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
-                shown = Some(slot_shows_structure(&mut self.s, c, idx));
+                // (The descriptor is taken at the index inside the table, and traced where the slot shows one.)
+                let (idx, slot_shown) = slot_shows_structure(&mut self.s, c, idx);
+                shown = Some(slot_shown);
                 // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
                 self.s.heap_handle(c, idx, false, false, (16, 0))
             }
@@ -7883,10 +7905,7 @@ impl<'a> Lower<'a> {
         // 3c. `LEONIDA_RAY_GUARDS=1`: a ray DXR does not define is not traced (the lane misses).
         let valid = super::super::ray_guards().then(|| self.ray_valid(entry_blk, tmin, tmax, origin, dir));
         // 3d. A heap slot that shows no structure is not traced either: the lane misses the same way.
-        let valid = match (valid, shown) {
-            (Some(v), Some(s)) => Some(self.s.m.bin(entry_blk, Bin::And, v, s)),
-            (v, s) => v.or(s),
-        };
+        let valid = with_slot_guard(&mut self.s, entry_blk, valid, shown);
         let guard_cond = match (active_cond, valid) {
             (Some(a), Some(v)) => Some(self.s.m.bin(entry_blk, Bin::And, a, v)),
             (a, v) => a.or(v),
