@@ -506,15 +506,101 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
 }
 
+const OUTSIDE_INLINE: usize = 4;
+
+/// Stack-first storage for the disjoint pieces returned by [`outside`].
+/// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
+/// announcements never heap-allocate under `FEED`.
+struct OutsidePieces {
+    inline: [(usize, usize); OUTSIDE_INLINE],
+    inline_len: usize,
+    spilled: Vec<(usize, usize)>,
+}
+
+impl OutsidePieces {
+    #[inline]
+    fn new() -> Self {
+        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, piece: (usize, usize)) {
+        if self.inline_len < OUTSIDE_INLINE {
+            self.inline[self.inline_len] = piece;
+            self.inline_len += 1;
+        } else {
+            self.spilled.push(piece);
+        }
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.inline[..self.inline_len].iter().chain(self.spilled.iter())
+    }
+}
+
+struct OutsideIntoIter {
+    inline: [(usize, usize); OUTSIDE_INLINE],
+    inline_idx: usize,
+    inline_len: usize,
+    spilled: std::vec::IntoIter<(usize, usize)>,
+}
+
+impl Iterator for OutsideIntoIter {
+    type Item = (usize, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.inline_idx < self.inline_len {
+            let item = self.inline[self.inline_idx];
+            self.inline_idx += 1;
+            Some(item)
+        } else {
+            self.spilled.next()
+        }
+    }
+}
+
+impl IntoIterator for OutsidePieces {
+    type Item = (usize, usize);
+    type IntoIter = OutsideIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        OutsideIntoIter {
+            inline: self.inline,
+            inline_idx: 0,
+            inline_len: self.inline_len,
+            spilled: self.spilled.into_iter(),
+        }
+    }
+}
+
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
+    let mut out = OutsidePieces::new();
+    if from >= to {
+        return out;
+    }
+    if skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1 {
+        out.push((from, to));
+        return out;
+    }
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+    for &(a, b) in skip {
+        if b <= at {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
         if a > at {
             out.push((at, a));
         }
         at = at.max(b);
+        if at >= to {
+            break;
+        }
     }
     if at < to {
         out.push((at, to));
@@ -1979,6 +2065,68 @@ mod queue_tests {
     use super::*;
     use std::sync::Arc;
 
+    fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = from;
+        for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < to {
+            out.push((at, to));
+        }
+        out
+    }
+
+    #[test]
+    fn outside_stack_first_matches_reference_and_avoids_heap_alloc() {
+        // Common no-overlap fast path: 0 heap allocation.
+        let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
+        let pieces = outside(0x2000, 0x5000, &skip);
+        assert_eq!(pieces.spilled.capacity(), 0);
+        assert_eq!(pieces.into_iter().collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
+
+        // Empty range or fully skipped range.
+        assert!(outside(0x1200, 0x1800, &skip).into_iter().collect::<Vec<_>>().is_empty());
+        assert!(outside(0x3000, 0x3000, &skip).into_iter().collect::<Vec<_>>().is_empty());
+
+        // Spill past OUTSIDE_INLINE (7 disjoint pieces).
+        let many_skip: Vec<(usize, usize)> = (0..6).map(|i| (100 + i * 20, 110 + i * 20)).collect();
+        let got: Vec<_> = outside(90, 230, &many_skip).into_iter().collect();
+        let expected = old_outside(90, 230, &many_skip);
+        assert_eq!(got, expected);
+        assert_eq!(got.len(), 7);
+
+        // Randomized equivalence over 500 cases.
+        let mut seed = 0xCAFE_BABE_1357_2468u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let mut skip = Vec::new();
+            let mut cur = (next() % 40) as usize;
+            let n = (next() % 10) as usize;
+            for _ in 0..n {
+                let len = 1 + (next() % 20) as usize;
+                skip.push((cur, cur + len));
+                cur += len + 1 + (next() % 20) as usize;
+            }
+            let from = (next() % 250) as usize;
+            let to = from + (next() % 200) as usize;
+            let pieces = outside(from, to, &skip);
+            let got: Vec<_> = pieces.iter().copied().collect();
+            let got_into: Vec<_> = pieces.into_iter().collect();
+            let expected = old_outside(from, to, &skip);
+            assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
+            assert_eq!(got_into, expected);
+        }
+    }
+
     #[test]
     fn coalesce_span_merges_only_contiguous_arena_copies_and_tracks_pieces() {
         // Touching arena cuts merge cleanly.
@@ -2208,6 +2356,44 @@ mod queue_tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_heapfeed_outside_and_coalesce() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. outside() on 4 cards_own ranges x 2,000,000 announcements.
+        const ANNOUNCE: usize = 2_000_000;
+        let skip = [(0x10_0000, 0x20_0000), (0x40_0000, 0x50_0000), (0x80_0000, 0x90_0000), (0xC0_0000, 0xD0_0000)];
+        let ranges = [(0x25_0000, 0x25_1000), (0x35_0000, 0x45_0000), (0x01_0000, 0x02_0000), (0xE0_0000, 0xE1_0000)];
+
+        let t0 = Instant::now();
+        let mut old_bytes = 0usize;
+        for i in 0..ANNOUNCE {
+            let (from, to) = ranges[i & 3];
+            for (a, b) in old_outside(black_box(from), black_box(to), black_box(&skip)) {
+                old_bytes += b - a;
+            }
+        }
+        let old_outside_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_bytes = 0usize;
+        for i in 0..ANNOUNCE {
+            let (from, to) = ranges[i & 3];
+            for (a, b) in outside(black_box(from), black_box(to), black_box(&skip)) {
+                new_bytes += b - a;
+            }
+        }
+        let new_outside_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_bytes, new_bytes);
+
+        println!(
+            "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
+            old_outside_ms / new_outside_ms
+        );
     }
 }
 

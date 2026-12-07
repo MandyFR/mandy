@@ -83,6 +83,12 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   the flag is never false with copies queued. The model's test with threads
   (`queued_mirror_concurrent_append_and_drain_never_hides_nonempty_queue`) is a mirror of that protocol, not the feed
   itself; ours (`the_queued_flag_is_stored_only_when_the_queue_turns_non_empty`) is on the feed.
+- An announcement's range is cut around the card's own ranges (`outside`) into the model's stack-first list
+  (`OutsidePieces`: four pieces in place, more in a `Vec`), not a `Vec` an announcement, with an answer at once for a
+  range that ends before the first of the card's ranges or begins after the last; the reads' check (`compare`,
+  diagnostics) and the flip's (`check`) take the same list. Its test is the model's
+  (`outside_stack_first_matches_reference_and_avoids_heap_alloc`, against the former `outside` over 500 random cases),
+  as is the benchmark beside it (ignored, a release run by hand; not run here).
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
