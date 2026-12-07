@@ -454,3 +454,30 @@ fn the_fed_heaps_typed_views_off_their_element_are_counted_for_the_frame_line() 
     assert_eq!(crate::shadow::take_grid_views(), [1, 1, 1], "made on a grid, null for want of one, unordered null");
     assert_eq!(crate::shadow::take_grid_views(), [0; 3], "taken");
 }
+
+/// In diagnostics builds, the heap's pass counts the slots that show another host buffer than the copy it brings up
+/// to date for them (`crate::draw::HEAP_VIEWS_ELSEWHERE`, `HostHeap::shows`): a slot of a typed view made on the fed
+/// heap's grid shows that copy's bytes, on a buffer of its own, and is not counted; one made on a copy of the view's own
+/// bytes shows another buffer. Red before: the grid's slot counted as showing another buffer.
+#[cfg(feature = "diagnostics")]
+#[test]
+fn a_slot_made_on_the_fed_heaps_grid_shows_the_fed_heaps_copy() {
+    if !alone("descriptor::host::fed_grid_tests::a_slot_made_on_the_fed_heaps_grid_shows_the_fed_heaps_copy", true) {
+        return;
+    }
+    let Some((start, fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    let heap = HostHeap::new_with(false, 8, false).expect("a view heap");
+    let slot = heap.dynamic(2).expect("two dynamic slots");
+    let base = start + BASE;
+    heap.make_at(slot, &typed(false, base, R32G32B32_FLOAT, 0, 16));
+    assert_eq!(heap.shows(slot, &fed), Some(true), "the grid's buffer shows the fed heap's copy");
+    // R32_TYPELESS (39), 64 dwords, raw, off 16 bytes: on a copy of its own bytes.
+    let mut raw = typed(false, base, 39, 0, 64);
+    if let View::Placed(_, _, desc) = &mut raw {
+        desc[8] = 1;
+    }
+    heap.make_at(slot + 1, &raw);
+    assert_eq!(heap.shows(slot + 1, &fed), Some(false), "a copy of its own bytes is another buffer");
+}

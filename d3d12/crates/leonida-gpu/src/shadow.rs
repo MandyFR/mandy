@@ -5651,6 +5651,19 @@ impl Shadow {
         self.lines.is_some()
     }
 
+    /// Whether host buffer `buffer` shows the copy's bytes: the copy's own
+    /// buffer, or one placed on another element grid ([`Shadow::on_element`])
+    /// (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn is_shown_by(&self, buffer: &ID3D12Resource) -> bool {
+        use windows::core::Interface;
+        buffer.as_raw() == self.buffer.as_raw()
+            || self.lines.as_ref().is_some_and(|lines| {
+                let made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
+                made.iter().any(|(_, grid)| grid.as_raw() == buffer.as_raw())
+            })
+    }
+
     /// A host buffer showing the copy's bytes in which title address
     /// `address` lies a whole number of `element`s from the buffer's first
     /// byte: the buffer, the offset of `address` in it, and its bytes.

@@ -5667,13 +5667,15 @@ impl HostHeap {
         self.made.get(index).is_some_and(|key| key != 0)
     }
 
-    /// Whether host slot `index` shows `buffer`; `None` if it shows no
+    /// Whether host slot `index` shows `copy`: its buffer, or one of its
+    /// buffers on another element grid (a typed view of the fed heap off its
+    /// elements, `crate::shadow::Shadow::on_element`); `None` if it shows no
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
+    pub(crate) fn shows(&self, index: u32, copy: &crate::shadow::Shadow) -> Option<bool> {
         let shown = self.kept_in(index)?;
-        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+        Some(copy.is_shown_by(&shown))
     }
 
     /// What the queue of textures picked by index knows of title slot
