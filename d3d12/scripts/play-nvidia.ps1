@@ -802,6 +802,14 @@ if ($betaAmd.Count -and -not $relayChosen -and $settings.ContainsKey('LEONIDA_RE
 $noWaitChosen = $More.ContainsKey('LEONIDA_TEXTURE_NO_WAIT') -or $menu.Contains('LEONIDA_TEXTURE_NO_WAIT')
 if (-not $noWaitChosen) { $settings['LEONIDA_TEXTURE_NO_WAIT'] = '1' }
 # End of the beta texture block.
+# Kept mip levels on cards above 12 GB. With event memory (LEONIDA_EVENT_MEMORY=1) the runtime keeps no more mip
+# levels than target/24 clamped to 128-512 MiB (mips.rs kept_limit; target = budget - max(budget/16, 256 MiB)), which
+# only bites when the card's budget is above about 12.8 GiB, and there it costs frames: RTX 3090, 512 -> 24.1 fps,
+# 2048 -> 32.0, event memory off 32.3. Above 12 GB of video memory ($vram, the largest card's, as above) it is 2048 MiB
+# here, unless the start already sets it (-More or the launcher's Advanced mode, the F1 menu's file, beta-defaults.txt);
+# at 12 GB or less, or when the size is unknown, nothing is set and the runtime's own formula applies.
+if ($vram -gt 12GB -and -not $settings.ContainsKey('LEONIDA_KEPT_MIPS_MB')) { $settings['LEONIDA_KEPT_MIPS_MB'] = '2048' }
+# End of the kept mip levels block.
 # Beta branch only (BETA.md, #3404): AMD's FSR 4 upscaler by default on the AMD cards it is made for. When the cards the
 # title may run on (-Adapter's, else all; the relay block's list above) hold an AMD card, no NVIDIA card, the upscale
 # would be the stretch and nobody chose LEONIDA_UPSCALE (-More or the launcher's Advanced mode, the F1 menu's file, the
