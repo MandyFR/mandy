@@ -1668,6 +1668,42 @@ fn waits_report(frames: f64) {
 /// of its description) has had its first copy drained; `None`: no such
 /// entry. Counts nothing, unlike [`lookup`].
 #[cfg(feature = "diagnostics")]
+/// Diagnostics (bisection build, `crate::descriptor::census`): the mip handle a view names, if it is the registry's view
+/// of one.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn mip_handle_of(view: &View) -> Option<u64> {
+    let View::Placed(false, resource, desc) = view else { return None };
+    let at = address(desc);
+    (resource[0] != BUFFER && crate::mips::is_handle(at)).then_some(at)
+}
+
+/// Diagnostics (bisection build, `crate::descriptor::census`): what the registry has for a record, as [`find`] judges
+/// it, counted nowhere.
+#[cfg(feature = "diagnostics")]
+pub(crate) struct Peek {
+    /// The texture and the view words, or why none.
+    pub(crate) found: Result<(Arc<Hosted>, [u32; 10]), Miss>,
+    /// A newer texture of the handle waits behind its entry ([`handle_shows`]).
+    pub(crate) waiting: bool,
+}
+
+/// Diagnostics (bisection build): [`Peek`] for each of `views`, under one hold of the registry's lock.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census_peek(views: &[View]) -> Vec<Peek> {
+    with_registry(|r| {
+        views
+            .iter()
+            .map(|view| {
+                let waiting = match view {
+                    View::Placed(_, _, desc) => r.waiting.get(&address(desc)).is_some_and(|w| !w.is_empty()),
+                    _ => false,
+                };
+                Peek { found: find(r, view).texture, waiting }
+            })
+            .collect()
+    })
+}
+
 pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     let View::Placed(false, resource, desc) = view else { return None };
     let key = crate::resource::placed_desc_key(resource);

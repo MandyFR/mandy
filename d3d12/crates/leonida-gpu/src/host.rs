@@ -7520,6 +7520,8 @@ fn late_line(frames: f64) {
         {
             crate::texevents::report(frames);
             crate::pieces::report(frames);
+            // The census of the title's view slots naming a mip handle (at most every 5 s).
+            crate::descriptor::census::run();
         }
     }
     #[cfg(feature = "diagnostics")]

@@ -32,6 +32,16 @@ pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resou
     let _ = (at, object, by);
 }
 
+/// Diagnostics (bisection build): the descriptor at `at`, just written by a registry texture's making, holds the view
+/// of words `words` (for `crate::descriptor::census`; any other write of it forgets them).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn wrote_view(at: D3D12_CPU_DESCRIPTOR_HANDLE, words: &[u32; 10]) {
+    on::wrote_view(at.ptr, words);
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) use on::{census, view_hash};
+
 #[cfg(feature = "diagnostics")]
 mod on {
     use std::sync::Mutex;
@@ -82,6 +92,9 @@ mod on {
         objects: FastMap<usize, u32>,
         stale: FastMap<usize, Stale>,
         heaps: Vec<Heap>,
+        /// By descriptor handle: the words of the view a registry texture's making wrote last, hashed
+        /// ([`wrote_view`]); forgotten at any other write.
+        views: FastMap<usize, u64>,
     }
 
     static RECORD: Mutex<Option<Record>> = Mutex::new(None);
@@ -110,7 +123,8 @@ mod on {
         let mut guard = record();
         let r = guard.get_or_insert_with(Default::default);
         let range = cpu..cpu + step as usize * ends[2] as usize;
-        let Record { shown, objects, stale, heaps } = r;
+        let Record { shown, objects, stale, heaps, views } = r;
+        views.retain(|at, _| !range.contains(at));
         shown.retain(|at, s| {
             let out = !range.contains(at);
             if !out && let Some(n) = objects.get_mut(&s.object) {
@@ -150,6 +164,7 @@ mod on {
         let first = {
             let mut guard = record();
             let r = guard.get_or_insert_with(Default::default);
+            r.views.remove(&at);
             if r.stale.remove(&at).is_some() {
                 STALE.store(r.stale.len(), Relaxed);
                 N[N_REWRITTEN].fetch_add(1, Relaxed);
@@ -188,6 +203,31 @@ mod on {
                 ),
             );
         }
+    }
+
+    /// The hash of view words `words` ([`wrote_view`], [`census`]): never 0.
+    pub(crate) fn view_hash(words: &[u32; 10]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for w in words {
+            h = (h ^ u64::from(*w)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h.max(1)
+    }
+
+    pub(super) fn wrote_view(at: usize, words: &[u32; 10]) {
+        let mut guard = record();
+        guard.get_or_insert_with(Default::default).views.insert(at, view_hash(words));
+    }
+
+    /// Diagnostics (bisection build, `crate::descriptor::census`): for each descriptor handle of `ats`, the object it
+    /// was last written with (0: none, a null view) and the hash of the view words a registry texture's making wrote
+    /// last ([`view_hash`]; 0: none since its last write), under one hold of the record.
+    pub(crate) fn census(ats: &[usize]) -> Vec<(usize, u64)> {
+        let guard = record();
+        let Some(r) = guard.as_ref() else { return vec![(0, 0); ats.len()] };
+        ats.iter()
+            .map(|at| (r.shown.get(at).map_or(0, |s| s.object), r.views.get(at).copied().unwrap_or(0)))
+            .collect()
     }
 
     /// The host destroyed `object` (`shape`: what it was). Called from the

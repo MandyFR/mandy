@@ -286,6 +286,10 @@ pub(crate) struct HostHeap {
     written: Vec<std::sync::atomic::AtomicU32>,
     /// The record (view index and generation) each slot was last made from.
     made: Made,
+    /// Diagnostics (bisection build): by title slot, the path that last made it null ([`nulled`]), for the census of
+    /// the slots naming a mip handle (`super::census`).
+    #[cfg(feature = "diagnostics")]
+    nulled_by: Box<[std::sync::atomic::AtomicU8]>,
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
@@ -510,7 +514,44 @@ pub(crate) fn show_new_later() -> bool {
 /// (kept on it by a hold, `crate::texevents::hold`): any making of the record makes the slot, and a record of no view
 /// makes it null. A key no record has (generation 0, which no record of a table entry carries and no record of another
 /// kind can: their generations carry the kind's bits), and not 0, which is a slot that shows nothing.
-const REMADE_AWAY: u64 = u32::MAX as u64;
+pub(super) const REMADE_AWAY: u64 = u32::MAX as u64;
+
+/// Diagnostics (bisection build, `super::census`): the paths that make a title slot null, as
+/// `HostHeap::note_nulled` keeps the last one per slot.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) mod nulled {
+    pub(crate) const NEVER: u8 = 0;
+    /// `HostHeap::texture_slot_gone`: its texture's memory found away.
+    pub(crate) const GONE: u8 = 1;
+    /// `HostHeap::unmake_stale`: a buffer view near its record's value.
+    pub(crate) const STALE: u8 = 2;
+    /// `HostHeap::unmake_shown`: a released texture's linger over.
+    pub(crate) const SHOWN: u8 = 3;
+    /// `HostHeap::make_null` in a making: the record names no view.
+    pub(crate) const NO_VIEW: u8 = 4;
+    /// `crate::slotfree` gave the slot back (`crate::descriptor::view_slot_return`).
+    pub(crate) const FREED: u8 = 5;
+    /// A making of a registry texture's view that made nothing (`make_event_found`: no entry, no texture, refused).
+    pub(crate) const MISSED_REGISTRY: u8 = 6;
+    /// Another making that made nothing.
+    pub(crate) const MISSED: u8 = 7;
+    /// A new texture's view held back, the neutral texture shown (`show_new_later`).
+    pub(crate) const NEUTRAL: u8 = 8;
+    /// A cast view's making that made nothing.
+    pub(crate) const CAST: u8 = 9;
+    pub(crate) const NAMES: [&str; 10] = [
+        "never",
+        "texture away",
+        "stale buffer",
+        "released, linger over",
+        "record of no view",
+        "slot freed",
+        "making missed (registry)",
+        "making missed (other)",
+        "neutral",
+        "cast making missed",
+    ];
+}
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record.
 static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
@@ -2730,6 +2771,8 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
+            #[cfg(feature = "diagnostics")]
+            nulled_by: (0..count).map(|_| std::sync::atomic::AtomicU8::new(nulled::NEVER)).collect(),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
@@ -3497,6 +3540,7 @@ impl HostHeap {
             }
         }
         self.unmake(index);
+        self.note_nulled(index, nulled::GONE);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -3867,6 +3911,7 @@ impl HostHeap {
             return false;
         }
         self.unmake(index);
+        self.note_nulled(index, nulled::SHOWN);
         true
     }
 
@@ -3928,6 +3973,7 @@ impl HostHeap {
             let _made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
                 self.unmake(slot);
+                self.note_nulled(slot, nulled::STALE);
             }
         }
     }
@@ -4428,6 +4474,30 @@ impl HostHeap {
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+
+    /// Diagnostics (bisection build): title slot `index` was made null by `why` ([`nulled`]).
+    #[inline]
+    pub(crate) fn note_nulled(&self, index: u32, why: u8) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(b) = self.nulled_by.get(index as usize) {
+            b.store(why, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (index, why);
+    }
+
+    /// Diagnostics (bisection build, `super::census`): title slot `index`'s made key, the raw pointer of the texture
+    /// it keeps (0: none), the path that last made it null ([`nulled`]), and its descriptor's handle.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn census_slot(&self, index: u32) -> (u64, usize, u8, usize) {
+        use windows::core::Interface;
+        let made = self.made.get(index).unwrap_or(0);
+        let kept = self.kept.get(index as usize).map_or(0, |k| {
+            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |r| r.as_raw() as usize)
+        });
+        let by = self.nulled_by.get(index as usize).map_or(nulled::NEVER, |b| b.load(std::sync::atomic::Ordering::Relaxed));
+        (made, kept, by, self.at(index).ptr)
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -5033,6 +5103,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
+                self.note_nulled(index, nulled::NO_VIEW);
                 self.note_tlas_slot(index, None);
                 let _ = self.note_buffer(index, None, false);
                 if event {
@@ -5156,6 +5227,7 @@ impl HostHeap {
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
+                    self.note_nulled(index, nulled::NEUTRAL);
                     self.put(index);
                     self.clear_twin(index);
                     self.keep(index, kept);
@@ -5174,6 +5246,8 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            // (Diagnostics: a registry texture's making, for the path that made the slot null.)
+            let judged_made = judged.is_some() && !later;
             let (kept, cast_serial) = if later {
                 (None, None)
             } else if let Some(found) = judged {
@@ -5204,6 +5278,7 @@ impl HostHeap {
             }
             if !is_made && !self.sampler {
                 null_for(&view, self.at(index));
+                self.note_nulled(index, if judged_made { nulled::MISSED_REGISTRY } else { nulled::MISSED });
             }
             if is_made || !self.sampler {
                 self.put(index);
@@ -5222,6 +5297,7 @@ impl HostHeap {
             let (kept, cast_serial) = make_twinned_info(&view, self.at(index), self.twin(index));
             if kept.is_none() {
                 null_for(&view, self.at(index));
+                self.note_nulled(index, nulled::CAST);
             }
             let is_made = kept.is_some();
             self.put(index);
@@ -6919,14 +6995,29 @@ fn make_event_found(
     let (hosted, words) = found.ok()?;
     // (Made here if neither the texture thread nor a drain needed it yet; none: the host had no memory for it.)
     let texture = hosted.texture(crate::texevents::Maker::Slot)?;
-    let mut desc = srv_desc(&words);
-    if !fits(texture, false, Some(&mut desc.Format), false) || !in_texture(texture, &mut desc, 4, false) {
-        return None;
-    }
+    let desc = event_desc(texture, &words)?;
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
+    // Diagnostics: the view's words, for the census of the slots naming a mip handle (`super::census`).
+    #[cfg(feature = "diagnostics")]
+    crate::shows::wrote_view(at, &view_words(&desc));
     Some((Some(texture.clone()), hosted))
+}
+
+/// The shader view a registry texture's making makes of `texture` from the view words `words` ([`make_event_found`]):
+/// the title's words, in a format that fits the texture and with levels and slices it has. None where it refuses
+/// them.
+fn event_desc(texture: &ID3D12Resource, words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let mut desc = srv_desc(words);
+    (fits(texture, false, Some(&mut desc.Format), false) && in_texture(texture, &mut desc, 4, false)).then_some(desc)
+}
+
+/// Diagnostics (bisection build, `super::census`): the words of the view [`make_event_found`] would make now of
+/// `texture` from `words`; nothing is made.
+#[cfg(feature = "diagnostics")]
+pub(super) fn census_view_words(texture: &ID3D12Resource, words: &[u32; 10]) -> Option<[u32; 10]> {
+    event_desc(texture, words).map(|desc| view_words(&desc))
 }
 
 /// Names, once each, the shader views the title makes of volumes (3D

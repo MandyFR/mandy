@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::{AcqRel, Acq
 
 #[cfg(windows)]
 pub(crate) mod host;
+// Bisection build: the census of the title's view slots naming a mip handle (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod census;
 /// The texture events' and the pieces' word to the descriptor layer, and the per-list maps' hasher.
 #[cfg(windows)]
 #[allow(dead_code)] // used by the texture block, not wired yet
@@ -242,6 +245,9 @@ pub(crate) fn view_slot_return(handle: u64) -> Option<bool> {
         let held = host.holds(index);
         if held {
             host.mirror(index, handle, false);
+            if !host.holds(index) {
+                host.note_nulled(index, host::nulled::FREED);
+            }
         }
         Some(held && !host.holds(index))
     })
