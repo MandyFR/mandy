@@ -1889,7 +1889,7 @@ pub(crate) fn fed_for_test(start: u64, len: u64) -> Option<(&'static std::sync::
             let buffer = host.owned_title_buffer(len, Some((&heap, 0)))?;
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            let placed = crate::inplace::Placed { buffer, heap, gpu, bias: 0 };
+            let placed = crate::inplace::Placed { buffer, heap, gpu, bias: 0, card_side: true };
             let _ = FED.set(std::sync::Arc::new(crate::shadow::Shadow::fed_copy(placed, start, len)));
             FED.get()?
         }
