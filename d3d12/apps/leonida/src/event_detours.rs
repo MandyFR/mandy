@@ -341,8 +341,9 @@ thread_local! {
 /// The title takes no lock here: two threads that find the byte clear both rewrite the table, and a rewrite first
 /// writes the entry of the render slot's state as the null view and then puts a view of a fresh copy there. The
 /// console's card reads the entries when the lists run, after every rewrite; the layer reads them as each draw is
-/// recorded (`leonida_gpu`'s lists of staged views, `table_lists`), where a draw on one thread met another thread's
-/// rewrite and read that entry as null for one frame. The model's.
+/// recorded (`leonida_gpu`'s lists of staged views, `table_lists`; with the event memory off, its tables made afresh,
+/// `State::tables`), where a draw on one thread met another thread's rewrite and read that entry as null for one
+/// frame. The model's.
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
@@ -394,8 +395,10 @@ fn not_named(base: usize, functions: &[crate::event_tables::Function]) -> Option
 
 /// Detours the two functions that bind a global block's shared table in the image at `base`, if it is a build we have
 /// them for, so that one thread rewrites a block's table in a frame and no other thread records from it meanwhile. The
-/// model's, placed with `LEONIDA_EVENT_MEMORY` only (nothing without it: only the lists of staged views read the
-/// entries as draws are recorded). Ours places both or neither: both entries are compared first, as for the
+/// model's, which places it in every mode; ours with `LEONIDA_EVENT_MEMORY` only. Without the switch the layer reads a
+/// table's entries at record time too (`leonida_gpu`'s tables made afresh for a draw, `State::tables`: every table that
+/// holds a constant view), so the race is there as well: the lock without the switch is a change of its own, to
+/// measure (`docs/event-memory-gaps.md`). Ours places both or neither: both entries are compared first, as for the
 /// capacities' entries (a lock taken by one of the two binds would leave the other's rewrites unordered). Call before
 /// the title runs.
 pub fn global_tables(blake3_hex: &str, base: usize) {

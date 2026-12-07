@@ -1257,8 +1257,13 @@ but one with raw twins, where the first part stays.
     offsets): one thread at a time rewrites a block's table while its byte says it is not written this frame, so no
     other thread builds a list from it meanwhile (the lists read a table's entries as each draw is recorded, and a
     rewrite writes an entry as the null view before its view; without the lock a draw on another thread read that
-    entry as null for a frame). With the event memory on only, as the fills' detours. Where ours differs: both binds
-    are placed or neither, both entries compared first (the model places each alone). A layout and a table object are
+    entry as null for a frame). Where ours differs: placed with the event memory on only, as the fills' detours (the
+    model places it in every mode). With the event memory off, ours' tables made afresh for a draw read a table's
+    entries at record time as well (`State::tables`: every table that holds a constant view, as
+    `LEONIDA_TABLES_IN_PLACE` is off by default, and one with a half view, a cast conflict or a snapshot), so the same
+    race is there: the lock with the event memory off is a change of its own, to measure (it puts the recording
+    threads' first binds of each block in a frame one after another), not made here. Both binds are placed or
+    neither, both entries compared first (the model places each alone). A layout and a table object are
     title data read where the title keeps them; the tests make their shapes in memory of their own.
   - The lists' bookkeeping, the model's (`draw::lists`: `Built`, `Counts`, `Reads`, `SlotTable`, `Own`, `OWED`,
     `Lasts::of`, `Entry`, `At`, `Placed`, `Source`, `Seen`, `Sight`, `Bits`, `SINGLES_AT_ONCE`, `LIST_MOST`,

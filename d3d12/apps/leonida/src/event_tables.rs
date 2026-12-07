@@ -739,8 +739,8 @@ pub fn capacities(blake3_hex: &str) -> Option<&'static Capacities> {
 /// table, then sets the block's byte; a bind that finds the byte set binds the table's address alone. Nothing orders
 /// the threads that record: each that binds a block before the first has set its byte rewrites the same table, while
 /// one that has finished may be recording draws that name it. The console reads the entries when the card runs the
-/// draws; the layer's lists read them when a draw is recorded (`crate::event_detours::global_tables`). The model's
-/// table. Offsets in the image.
+/// draws; the layer reads them when a draw is recorded (its lists of staged views, and with the event memory off its
+/// tables made afresh: `crate::event_detours::global_tables`). The model's table. Offsets in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct GlobalTables {
     pub blake3: &'static str,
