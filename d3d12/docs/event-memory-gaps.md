@@ -647,38 +647,6 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
 - `view_slot_return::freed` says once, at the warn level, that slots are deferred while the push of the title's pool
   (`slotfree`) is not placed: they stay held back. Not in the model.
 
-## Views made once per record (`descriptor/stage.rs`, the lists of view slots)
-
-The model keeps a host view per record in a staged region of the shader-visible view heap, and a draw's tables name
-those slots through a raw buffer of host view slots (`t<SLOT_TABLES>`), with a second raw buffer for the bytes by which
-a raw view begins early (`t<SLOT_SHIFTS>`). Ours makes a draw's table views itself, at the draw. This port is in three
-steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `draw.rs`); the first is not done yet.
-
-- **Slot numbers (imposed).** The model's `SLOT_TABLES` is 252 and its `SLOT_SHIFTS` 253. Here 252 is
-  `SLOT_TABLE_STRIDES` and 253 `SLOT_FAULTS`, both read by the translator already, so changing them would change its
-  output for every shader. `SLOT_TABLES` is 249 and `SLOT_SHIFTS` 248 here (`descriptor::stage`; the first free numbers
-  below the top block of root views, 242..=247 stay free; a test checks them against the translator's). The
-  translator's change takes these two values.
-- **Taken whole from the model when the event memory is on (imposed fork).** The view's port follows the model's
-  mechanism as is when `crate::event_memory::on()`, and ours stays as it was when off (same behaviour as beta2, same
-  translator output). Each place that keeps both paths is listed here:
-  - `Record` and its five carried words (done): `descriptor::write_words` writes the model's eight words
-    (`[tag, i, generation, carried..]`, `tablewrites::written(handle, 32)`) for a view's record when on, and the three
-    words as before (`written(handle, 12)`) when off; `record` writes zero carried words, `event_record` and
-    `placed_record` the words `stage::carry` gives (zero until the staged views come). The readers of the first three
-    words (`record_at`, `record_copied`, the reads of `PUBLISHED`, `view`) read what both write and are unchanged; the
-    model's `staged_record` (all eight) is added. The copies of slots (`copy_simple`, `titlewrite::put`) already move a
-    slot's 32 bytes whole, so the carried words go with them with no second path.
-  - A staged region in `HostHeap` (`use_region`): ours has the title's slots, the dynamic slots and, with raw views,
-    the twins at `slot + raw`. The region has to come out of the dynamic slots and have its twins.
-  - `host::make` that returns the view's resource and the bytes its raw view begins early by: ours is
-    `make_twinned_info` with a twin handle and a bias in the strides word (`take_twin_bias`), not a raw view moved in
-    its slot, so the model's `Shifts` table and `write_shift` have no writer yet.
-  - The texture side of a kept view (`TextureUse`, `TextureSide`, `placed_texture`, `resource::{HostTexture, Twin,
-    host_side, made_for_views, alias_of}`), `shadow::Found`, `heapfeed::copy_holding` and `Shadow::on_element` (for
-    `fed_bytes`), `regions::{told, graphics_heap}`: none is in the tree.
-  - The model's per-thread set of views of per-frame memory is a `thread_local!` of an `Arc` (a destructor): it has to
-    be a table under a lock indexed by the thread's id, as the other thread notes of the block are.
 ## The one Shadow, step 2: `holding_span`, `Kept`, `Plan`, `Seen`, `copy_holding` (`leonida-gpu` `shadow`, `heapfeed`)
 
 - `holding_span`, `Kept` (and its `KEPT` of 4), `Plan`, `Seen` and `copy_holding` are the model's, in `shadow::lookup` (our `planned`
@@ -821,3 +789,51 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     placed under that switch, so each entry has one detour; `leonida_gpu::texcheck`'s title counts are then zero (in
     every build, the loader's hooks being off under the switch). The functions are named by role in the table and the
     log lines, not by the title's symbol names.
+## Views made once per record (`descriptor/stage.rs`, the lists of view slots)
+
+The model keeps a host view per record in a staged region of the shader-visible view heap, and a draw's tables name
+those slots through a raw buffer of host view slots (`t<SLOT_TABLES>`), with a second raw buffer for the bytes by which
+a raw view begins early (`t<SLOT_SHIFTS>`). Ours makes a draw's table views itself, at the draw. This port is in three
+steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `draw.rs`); the first is not done yet.
+
+- **Slot numbers (imposed).** The model's `SLOT_TABLES` is 252 and its `SLOT_SHIFTS` 253. Here 252 is
+  `SLOT_TABLE_STRIDES`, read by the translator already, so changing it would change its output for every shader: only
+  moving `SLOT_TABLES` off 252 is forced. 253 is our `SLOT_FAULTS` (a root UAV); a root SRV of the same number would
+  not clash in D3D12 (SRVs and UAVs are numbered apart), so 248 for `SLOT_SHIFTS` is a choice, the next free number
+  below `SLOT_TABLES` (249), not a constraint. For now both are defined in `descriptor::stage`; the model defines them
+  once, in the translator. The translator's change adds them to `leonida-shader` `emit/shader.rs`, and the GPU side
+  imports them from there when that change is merged (one definition then). A test checks they meet no other root view
+  of the translator.
+- **Taken whole from the model when the event memory is on (imposed fork).** The view's port follows the model's
+  mechanism as is when `crate::event_memory::on()`, and ours stays as it was when off (same behaviour as beta2, same
+  translator output). Each place that keeps both paths is listed here:
+  - `Record` and its five carried words (done): `descriptor::write_words` writes the model's eight words
+    (`[tag, i, generation, carried..]`, `tablewrites::written(handle, 32)`) for a view's record when on, and the three
+    words as before (`written(handle, 12)`) when off; `record` writes zero carried words, `event_record` and
+    `placed_record` the words `stage::carry` gives (zero until the staged views come). The readers of the first three
+    words (`record_at`, `record_copied`, the reads of `PUBLISHED`, `view`) read what both write and are unchanged; the
+    model's `staged_record` (all eight) is added. The copies of slots (`copy_simple`, `titlewrite::put`) already move a
+    slot's 32 bytes whole, so the carried words go with them with no second path.
+  - Torn reads of a record (review fixes of step 1): with the event memory on, every write of a record by the layer
+    (`write_words`, `copy_simple` slot by slot, `slotfree`'s clear of the tag) is counted in one of 64 guard words
+    (`descriptor::writing`), and `staged_record` and the three-word readers (`record_words`: `view`, `record_at`, the
+    host heap's `record_key`, `texture_slot_made_from` and the making) read through `read_record`, which retries while
+    a write in the record's guard word is in progress or finished meanwhile; the first 16 bytes are one aligned 16-byte
+    load against the title's own single stores. Off, the reads and writes are as before (imposed fork). Our `Writing`
+    told the table writes 4 bytes when it dropped; that telling moved into `slotfree::defer`, its only caller, since
+    `write_words` tells the table writes its own sizes. `staged_record` has no `handle == 0` check, as the model's.
+  - `placed_record` makes the slot with `mirror` (the model's `mirror(handle, By::Write)`, a making that compares the
+    record's key, `make_from(.., again = false)`), not `remake`: checked against the model's current tree
+    (`descriptor.rs` `placed_record`, `host.rs` `mirror_by`), which does not remake there. A texture placed where one of the
+    same shape was keeps the slot's key in both; if that shows black squares, the fix is not the model's and needs its own
+    decision.
+  - A staged region in `HostHeap` (`use_region`): ours has the title's slots, the dynamic slots and, with raw views,
+    the twins at `slot + raw`. The region has to come out of the dynamic slots and have its twins.
+  - `host::make` that returns the view's resource and the bytes its raw view begins early by: ours is
+    `make_twinned_info` with a twin handle and a bias in the strides word (`take_twin_bias`), not a raw view moved in
+    its slot, so the model's `Shifts` table and `write_shift` have no writer yet.
+  - The texture side of a kept view (`TextureUse`, `TextureSide`, `placed_texture`, `resource::{HostTexture, Twin,
+    host_side, made_for_views, alias_of}`), `shadow::Found`, `heapfeed::copy_holding` and `Shadow::on_element` (for
+    `fed_bytes`), `regions::{told, graphics_heap}`: none is in the tree.
+  - The model's per-thread set of views of per-frame memory is a `thread_local!` of an `Arc` (a destructor): it has to
+    be a table under a lock indexed by the thread's id, as the other thread notes of the block are.
