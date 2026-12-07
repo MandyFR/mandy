@@ -302,7 +302,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_GPU_TIMING` | off unless set and not `0` |  |  | yes | `leonida-gpu/copystat.rs` +1 | With `LEONIDA_GPU_TIMING`: a GPU timestamp before each noted command and at the end, and where they are read back. |
 | `LEONIDA_GPU_TIMING_KINDS` | see the code |  |  |  | `leonida-gpu/copystat.rs` | (`LEONIDA_GPU_TIMING_KINDS=&lt;n&gt;`: so many of the heaviest are listed instead of forty.) |
 | `LEONIDA_GPU_TIMING_SLOW_MS` | see the code |  |  |  | `leonida-gpu/host.rs` | From how many milliseconds a list of the timing run is logged as slow, with what its time is made of (`LEONIDA_GPU_TIMING_SLOW_MS`, 50). |
-| `LEONIDA_GROUP_PACK` | see the code |  |  | yes | `leonida-gpu/draw.rs` +7 | `LEONIDA_GROUP_PACK=&lt;K&gt;`: the most console groups of 32 threads a host group runs (2, 4 or 8; 0, 1 or unset: one to a group, as the console does). |
+| `LEONIDA_GROUP_PACK` | see the code |  |  | yes | `leonida-gpu/draw.rs` +8 | `LEONIDA_GROUP_PACK=&lt;K&gt;`: the most console groups of 32 threads a host group runs (2, 4 or 8; 0, 1 or unset: one to a group, as the console does). |
 | `LEONIDA_GUARD_ASK` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_GUARD_ASK=1` asks every time, as before. |
 | `LEONIDA_GUARD_HOLES` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_GUARD_HOLES=0` looks at the first address only, as before. |
 | `LEONIDA_GUARD_HOT` | see the code | yes |  |  | `leonida-gpu/watch.rs` | Also with the switch: - a block the title writes again soon after each time it was taken rests longer ([`hot_rest`]; `LEONIDA_GUARD_HOT=0`: 3 ms as before); - view memory is not asked of the kernel, which refuses it ([`V... |
@@ -516,7 +516,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SEND_CHANGED` | see the code | yes |  | yes | `leonida-gpu/host.rs` +1 | Whether a refresh of a copy in the card's memory takes, and sends up, the dwords that title memory changed and no others (`LEONIDA_SEND_CHANGED=1`; off: the 64 KiB pages written since it last took them, whole). |
 | `LEONIDA_SEND_OWN` | see the code |  |  |  | `leonida-gpu/host/send.rs` | What goes up to copies in the card's memory goes up as it was when its submission was prepared (`LEONIDA_SEND_OWN`, on by default; `0`: as before). |
 | `LEONIDA_SEND_TAKE_BESIDE` | see the code | yes |  | yes | `leonida-gpu/host.rs` +1 | ...re waited for before that list is closed ([`Own::settle`]; `LEONIDA_SEND_TAKE_BESIDE=0`: waited for in `take`, as before; `check`: the bytes are compared with where they came from when they are waited for, which reads up... |
-| `LEONIDA_SHADER_REPLACE` | see the code |  |  |  | `leonida-gpu/pipeline.rs` +2 | `LEONIDA_SHADER_REPLACE=&lt;dir&gt;`: a program of the player's own in `dir` in place of a translated one, as `&lt;dir&gt;/&lt;hash&gt;.&lt;stage&gt;[.mask&lt;row&gt;].dxil`, the name `LEONIDA_SHADER_SAVE` gives the translation. |
+| `LEONIDA_SHADER_REPLACE` | see the code |  |  |  | `leonida-gpu/picked.rs` +3 | `LEONIDA_SHADER_REPLACE=&lt;dir&gt;`: a program of the player's own in `dir` in place of a translated one, as `&lt;dir&gt;/&lt;hash&gt;.&lt;stage&gt;[.mask&lt;row&gt;].dxil`, the name `LEONIDA_SHADER_SAVE` gives the translation. |
 | `LEONIDA_SHADER_SAVE` | see the code |  |  |  | `leonida-gpu/pipeline.rs` +3 | `LEONIDA_SHADER_SAVE=&lt;dir&gt;`: each shader as the title gave it (`.cdxil`) and as translated (`.dxil`), by the hash crash reports name it with |
 | `LEONIDA_SHARPEN` | see the code |  |  |  | `leonida-gpu/compose.rs` | Leonida: the scene sharpened before the interface goes over it (SHARPEN, 0 to 1, set when the pass is made from LEONIDA_SHARPEN). |
 | `LEONIDA_SHOW_AFTER` | see the code |  | yes | yes | `leonida-gpu/descriptor/host.rs` +4 | Whether a title slot shows a texture that is new to it only once the submission with its upload has finished (`LEONIDA_SHOW_AFTER=1`; off). |
@@ -811,6 +811,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_SAVE_OP`
 - `LEONIDA_SAVE_STOP`
 - `LEONIDA_SHADER_REPLACE_TEST_FOLDER`
+- `LEONIDA_SHADER_REPLACE_TEST_SAME`
 - `LEONIDA_TEST_D3D_DEBUG`
 - `LEONIDA_TEST_FOLDER`
 - `LEONIDA_TEST_KEYS`

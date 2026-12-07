@@ -3,19 +3,30 @@
 //! the name `LEONIDA_SHADER_SAVE` gives the translation. Unset, or empty,
 //! nothing is read.
 //!
-//! Only the code is taken from the file. What the program is bound to, what
-//! it may write and how it is dispatched stay the translation's, so a file
-//! is used only when it fits the program
+//! Only the code is taken from the file. What the program is bound to is the
+//! translation's still, so a file is used only when it fits the program
 //! (`leonida_shader::replace::check`) and `dxil.dll` validates its DXIL:
 //! D3D12 does not, and code that is not valid can take the driver down. A
 //! file not used is said once with why, and the translation is.
 //!
-//! Not checked: that the program reads the registers the root signature
-//! binds and writes what the next stage reads. A program that does not is
-//! refused its pipeline, as any other such.
+//! What such code does with memory is not known here as the translation's
+//! was, so the most is taken of it: that it stores to buffers, by address
+//! and through views it picks from the heap, and to images. What it writes
+//! is waited for and sent back to the title's memory, as for a program whose
+//! code is not known. A program translated to run several console groups to
+//! a host group (`LEONIDA_GROUP_PACK`) is not replaced: its dispatch is not
+//! the console's.
+//!
+//! Not checked: that the program reads what the root signature binds and
+//! writes what reads it back. D3D12 refuses a pipeline whose program uses a
+//! register it does not bind. One whose program does not write what the next
+//! stage reads, or the mesh output that the pass-through vertex shader of a
+//! mesh program's compute form reads (on a host without mesh shaders), draws
+//! nothing right, and nothing here says so.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use leonida_shader::emit::HostShader;
@@ -23,6 +34,10 @@ use leonida_shader::emit::validator::Validator;
 use leonida_shader::replace::{self, Kind, Program};
 
 use crate::pipeline::{Shader, Translated};
+
+/// Said of a program whose dispatch is packed (`Translated::pack`), for
+/// which nothing of a file's is taken.
+const PACKED: &str = "its dispatch is packed (LEONIDA_GROUP_PACK) and is not the console's";
 
 /// What came of looking for a program of the player's own for a shader.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,32 +50,78 @@ pub(crate) enum Found {
     Refused(String),
 }
 
+/// The folder `LEONIDA_SHADER_REPLACE` names, read once: `None` when unset or
+/// empty.
+fn dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var_os("LEONIDA_SHADER_REPLACE")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_deref()
+}
+
 /// `LEONIDA_SHADER_REPLACE=<dir>`: a program of the player's own in `dir` in
 /// place of `shader`'s translation, by the name `LEONIDA_SHADER_SAVE` gives
 /// it.
 pub(crate) fn apply(shader: &Shader, translated: &mut Translated) {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let Some(dir) = DIR.get_or_init(|| {
-        std::env::var_os("LEONIDA_SHADER_REPLACE")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-    }) else {
-        return;
+    if let Some(dir) = dir() {
+        apply_from(dir, shader, translated);
+    }
+}
+
+/// Whether `LEONIDA_SHADER_REPLACE` names the folder `LEONIDA_SHADER_SAVE`
+/// does, `save`: said once. What is read from there is then not written over.
+pub(crate) fn same_folder(save: &Path) -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let Some(mine) = dir() else {
+        return false;
     };
-    apply_from(dir, shader, translated);
+    if !same_place(save, mine) {
+        return false;
+    }
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "LEONIDA_SHADER_SAVE and LEONIDA_SHADER_REPLACE name one folder: the translations are not saved over what is read from it"
+        );
+    }
+    true
+}
+
+/// Whether two paths name one folder, written either way.
+fn same_place(one: &Path, other: &Path) -> bool {
+    let written = |path: &Path| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    };
+    written(one).eq_ignore_ascii_case(&written(other))
 }
 
 /// [`apply`] with the folder given: for a check of the latter without the
 /// variable, which is read once. Says what it found ([`Found`]).
 pub(crate) fn apply_from(dir: &Path, shader: &Shader, translated: &mut Translated) -> Found {
     let stem = shader.stem();
+    let not = translated.pack.is_some().then_some(PACKED);
     let found = take(
         dir,
         &stem,
         shader.stage,
         &mut translated.host,
         translated.threads,
+        not,
     );
+    if let Found::Code(_) = found {
+        // Of code that is not the translation's nothing is known: the most is
+        // taken of it, as of a program whose code is not known.
+        translated.stores = true;
+        translated.stores_by_address = true;
+        translated.stores_past_views = true;
+        translated.writes = true;
+        crate::picked::may_pick(&translated.picks);
+    }
     match &found {
         Found::None => {}
         Found::Code(bytes) => tracing::info!(
@@ -77,15 +138,17 @@ pub(crate) fn apply_from(dir: &Path, shader: &Shader, translated: &mut Translate
     found
 }
 
-/// Takes the code of `<dir>/<stem>.dxil` for `host` ([`Found`]), which is
-/// the translation of a program of the stage `stage` with, for a compute
-/// program, the thread group `group`.
+/// Takes the code of `<dir>/<stem>.dxil` for `host` ([`Found`]), which is the
+/// translation of a program of the stage `stage` with, for a compute program,
+/// the thread group `group`. `not`: why nothing of a file's may be taken,
+/// when there is a file.
 fn take(
     dir: &Path,
     stem: &str,
     stage: &str,
     host: &mut HostShader,
     group: Option<[u32; 3]>,
+    not: Option<&'static str>,
 ) -> Found {
     let path = dir.join(format!("{stem}.dxil"));
     let mut bytes = Vec::new();
@@ -99,19 +162,29 @@ fn take(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Found::None,
         Err(e) => return Found::Refused(format!("it could not be read: {e}")),
     }
+    if let Some(why) = not {
+        return Found::Refused(why.to_owned());
+    }
     let Some(kind) = Kind::of_stage(stage) else {
         return Found::Refused(format!("no program of the translation's runs as '{stage}'"));
     };
+    let program = Program { kind, group };
     // Before `dxil.dll` is asked, and for a reason: given fewer bytes than a
     // container's header to validate, it faults and takes the process with
     // it (the Windows SDK 10.0.26100 one, on 4 bytes; a container-shaped
     // file with any `DXIL` in it it refuses). After the check there is a
     // container.
-    if let Err(why) = replace::check(&bytes, Program { kind, group }) {
+    if let Err(why) = replace::check(&bytes, program) {
         return Found::Refused(why.to_string());
     }
     if let Err(why) = validated(&mut bytes) {
         return Found::Refused(format!("dxil.dll does not take its DXIL: {why}"));
+    }
+    // `dxil.dll` signs in place, and leaves a container it takes as it found
+    // it (404 of 407 translated programs, measured). Were it to change one,
+    // the digest checked would not be the one D3D12 gets.
+    if let Err(why) = replace::check(&bytes, program) {
+        return Found::Refused(format!("as dxil.dll left it: {why}"));
     }
     host.dxil = bytes;
     Found::Code(host.dxil.len())
@@ -176,9 +249,10 @@ void main(uint3 t : SV_GroupThreadID) {
         ))
     }
 
-    /// What `take` makes of the folder `dir` for a compute program of [`GROUP`].
+    /// What `take` makes of the folder `dir` for a compute program of
+    /// [`GROUP`] whose file may be taken.
     fn taken(dir: &Path, host: &mut HostShader) -> Found {
-        take(dir, STEM, "compute", host, Some(GROUP))
+        take(dir, STEM, "compute", host, Some(GROUP), None)
     }
 
     /// Puts `file` where [`taken`] looks, under the name `LEONIDA_SHADER_SAVE`
@@ -242,10 +316,8 @@ void main(uint3 t : SV_GroupThreadID) {
                 host.dxil.len()
             ),
         }
-        assert!(
-            host.dxil.starts_with(b"DXBC"),
-            "the file's container is the program's now"
-        );
+        // What was checked is what D3D12 gets: `dxil.dll` leaves a file it takes as it is.
+        assert_eq!(host.dxil, file);
         assert!(host.dxil != translation.dxil);
         // Everything but the code is the translation's.
         assert_eq!(
@@ -255,6 +327,79 @@ void main(uint3 t : SV_GroupThreadID) {
             },
             translation
         );
+    }
+
+    #[test]
+    fn a_file_of_a_program_that_may_not_be_replaced_is_refused_and_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = translation();
+        let not = take(
+            dir.path(),
+            STEM,
+            "compute",
+            &mut host,
+            Some(GROUP),
+            Some("not this one"),
+        );
+        assert_eq!(not, Found::None, "no file, nothing said");
+        put(dir.path(), b"whatever");
+        let not = take(
+            dir.path(),
+            STEM,
+            "compute",
+            &mut host,
+            Some(GROUP),
+            Some("not this one"),
+        );
+        assert_eq!(not, Found::Refused("not this one".into()));
+        assert_eq!(host, translation(), "the translation is used");
+    }
+
+    #[test]
+    fn one_folder_written_two_ways_is_one_folder() {
+        let one = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert!(same_place(one.path(), &one.path().join(".")));
+        assert!(!same_place(one.path(), other.path()));
+        let mut upper = one.path().as_os_str().to_string_lossy().into_owned();
+        upper.make_ascii_uppercase();
+        assert!(same_place(one.path(), Path::new(&upper)), "{upper}");
+    }
+
+    /// The folder is read once a process, so this runs a child of its own
+    /// with the variable set.
+    #[test]
+    fn the_save_folder_is_known_to_be_the_one_read_from() {
+        const FOLDER: &str = "LEONIDA_SHADER_REPLACE_TEST_SAME";
+        let read = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        if std::env::var_os(FOLDER).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shader_replace::tests::the_save_folder_is_known_to_be_the_one_read_from",
+                    "--nocapture",
+                ])
+                .env(FOLDER, read.path())
+                .env("LEONIDA_SHADER_REPLACE", read.path())
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(
+                child.status.success() && said.contains("test result: ok. 1 passed"),
+                "the child: {}; {said}",
+                child.status
+            );
+            return;
+        }
+        // The child: its folder is the one it was given, written with a dot.
+        let read = PathBuf::from(std::env::var_os(FOLDER).unwrap());
+        assert!(same_folder(&read.join(".")));
+        assert!(!same_folder(elsewhere.path()));
     }
 
     /// The validator is loaded once a process, so this runs a child of its

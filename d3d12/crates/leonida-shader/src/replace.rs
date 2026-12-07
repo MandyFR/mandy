@@ -3,12 +3,13 @@
 //! for its code to be used.
 //!
 //! The file is a DXBC container as `dxc.exe` writes it ([`crate::dxbc`]).
-//! Only the code changes. What the program is bound to, what it may write
-//! and how it is dispatched stay the translation's, so a file is refused
-//! ([`Refusal`]) unless:
+//! Only the code changes. What the program is bound to and how it is
+//! dispatched stay the translation's, so a file is refused ([`Refusal`])
+//! unless:
 //!
 //! - its digest is the one its bytes give, the hash D3D12 checks too
-//!   (`emit::container_hash`);
+//!   (`emit::container_hash`), and it is the container and nothing else: no
+//!   byte past its end;
 //! - it has one `DXIL` part, not empty, and no `ACCC` part, code of another
 //!   kind;
 //! - it has no `RTS0` part: the root signature is made from the
@@ -21,7 +22,7 @@
 //! `PSV0` is as `DxilPipelineStateValidation.h` lays it out (public,
 //! microsoft/DirectXShaderCompiler): a `u32` with the size of the runtime
 //! info, then the info. "Versioning is additive and based on size": with
-//! validator 1.0 the info is 16 bytes and names no stage, from 1.1 it is 36
+//! validator 1.0 the info is 24 bytes and names no stage, from 1.1 it is 36
 //! and does, from 1.6 it is 48 or more and carries the thread group. What
 //! the `dxc.exe` of Windows SDK 10.0.26100 makes was read for this: 52 bytes
 //! by default, 36 with `-validator-version 1.1` or `1.5`.
@@ -205,6 +206,9 @@ pub fn check(bytes: &[u8], program: Program) -> Result<(), Refusal> {
     })?;
     // From the version fields to the end of the container, as `dxc.exe` hashes it.
     let end = u32_at(bytes, 0x18).map_err(|e| Refusal::Malformed(e.to_string()))? as usize;
+    if end != bytes.len() {
+        return Err(Refusal::Malformed("bytes past the container's end".into()));
+    }
     if container.digest != container_hash(&bytes[20..end]) {
         return Err(Refusal::Digest);
     }
@@ -323,6 +327,16 @@ mod tests {
         let mut zero = good();
         zero[4..20].fill(0);
         assert_eq!(check(&zero, COMPUTE), Err(Refusal::Digest));
+    }
+
+    #[test]
+    fn a_file_with_bytes_past_the_container_is_refused() {
+        let mut extra = good();
+        extra.push(0);
+        assert_eq!(
+            check(&extra, COMPUTE),
+            Err(Refusal::Malformed("bytes past the container's end".into()))
+        );
     }
 
     #[test]

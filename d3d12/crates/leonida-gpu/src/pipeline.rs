@@ -285,11 +285,15 @@ impl Shader {
                     let stem = self.stem();
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        // Not where `LEONIDA_SHADER_REPLACE` reads from: a program of the
+                        // player's own is not written over.
+                        if !crate::shader_replace::same_folder(&dir) {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        }
                     }
                 }
                 // `LEONIDA_SHADER_REPLACE=<dir>`: a program of the player's own in place of the
-                // translation (saved above as it was made), when there is one that fits
+                // translation, when there is one that fits
                 if let Ok(t) = &mut done {
                     crate::shader_replace::apply(self, t);
                 }
@@ -1544,10 +1548,50 @@ mod tests {
     /// `LEONIDA_SHADER_REPLACE`: a file of the name `LEONIDA_SHADER_SAVE` gives a shader's
     /// translation gives the shader its code, and nothing else of the translation changes. (A
     /// `dxil.dll` is asked: without one no file is used, and there is nothing to see here.)
+    /// A translation as [`Shader::translated`] is given one, beside its code: the test pixel
+    /// program's, for a compute program of the thread group `group`.
+    #[cfg(windows)]
+    fn translated_of(group: [u32; 3]) -> Translated {
+        Translated {
+            host: leonida_shader::emit::test_programs::color_ps([0.0; 4]),
+            threads: Some(group),
+            used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false,
+            stores_by_address: false,
+            stores_past_views: false,
+            writes: false,
+            pack: None,
+            pack_logged: Default::default(),
+            picks: Default::default(),
+            bound: Default::default(),
+        }
+    }
+
+    /// A shader of the stage `stage` and the hash `hash`, with a container of nothing: only its
+    /// name is asked for here.
+    #[cfg(windows)]
+    fn shader_named(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            ambient: None,
+            translated: OnceLock::new(),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// `LEONIDA_SHADER_REPLACE`: a file of the name `LEONIDA_SHADER_SAVE` gives a shader's
+    /// translation gives the shader its code, and nothing else of the translation changes, but
+    /// that of its code the most is taken. (A `dxil.dll` is asked: without one no file is used,
+    /// and there is nothing to see here.)
     #[cfg(windows)]
     #[test]
     fn a_program_of_the_players_own_takes_the_translation_place_by_its_saved_name() {
-        use leonida_shader::emit::test_programs::{color_ps, dxc_made};
+        use crate::shader_replace::Found;
+        use leonida_shader::emit::test_programs::dxc_made;
         const COMPUTE: &str = "RWStructuredBuffer<uint> out_ : register(u0);
 [numthreads(64,2,1)]
 void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {
@@ -1566,35 +1610,12 @@ void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {
             return;
         }
         let file = dxc_made(&dxc, dir.path(), COMPUTE, "cs_6_0", &[]);
-        let translated = || Translated {
-            host: color_ps([0.0; 4]),
-            threads: Some(group),
-            used: Vec::new(),
-            tables: crate::draw::TablePlan::new(&[], &[]),
-            stores: false,
-            stores_by_address: false,
-            stores_past_views: false,
-            writes: false,
-            pack: None,
-            pack_logged: Default::default(),
-            picks: Default::default(),
-            bound: Default::default(),
-        };
-        let shader = Shader {
-            stage: "compute",
-            hash: "0123456789abcdef".to_owned(),
-            container: Vec::new(),
-            ambient: None,
-            translated: OnceLock::new(),
-            mask: None,
-            masked_twins: Mutex::new(Vec::new()),
-        };
+        let shader = shader_named("compute", "0123456789abcdef");
         // As `LEONIDA_SHADER_SAVE` leaves it: `<hash>.<stage>.dxil`.
         std::fs::write(dir.path().join("0123456789abcdef.compute.dxil"), &file).unwrap();
-        let mut replaced = translated();
+        let mut replaced = translated_of(group);
         let found = crate::shader_replace::apply_from(dir.path(), &shader, &mut replaced);
-        let was = translated();
-        use crate::shader_replace::Found;
+        let was = translated_of(group);
         if let Found::Refused(why) = &found {
             // Only without a `dxil.dll` is a fitting file left, and said so.
             assert!(why.contains("no dxil.dll"), "{found:?}");
@@ -1605,14 +1626,47 @@ void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {
             matches!(found, Found::Code(n) if n == replaced.host.dxil.len()),
             "{found:?}"
         );
-        assert!(replaced.host.dxil.starts_with(b"DXBC"));
-        assert_ne!(replaced.host.dxil, was.host.dxil);
+        assert_eq!(replaced.host.dxil, file, "what was checked is what D3D12 gets");
         // Everything but the code is the translation's.
         assert_eq!(
             leonida_shader::emit::HostShader { dxil: was.host.dxil.clone(), ..replaced.host.clone() },
             was.host
         );
         assert_eq!(replaced.threads, was.threads);
+        // Of code that is not the translation's the most is taken: that it stores, by address,
+        // past views and through views it picks, so that what it writes is waited for and sent back.
+        assert!(
+            replaced.stores && replaced.stores_by_address && replaced.stores_past_views && replaced.writes,
+            "taken as a program that stores"
+        );
+        assert!(
+            crate::picked::picks(&shader, &replaced.picks),
+            "taken as one that stores through a picked view, without asking"
+        );
+    }
+
+    /// A program translated to run several console groups to a host group is not replaced: its
+    /// dispatch is not the console's. Without a file nothing is said.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_whose_dispatch_is_packed_is_not_replaced() {
+        use crate::shader_replace::Found;
+        let group = [64, 2, 1];
+        let packed = || Translated {
+            pack: Some(crate::draw::PackWords { k: 2, param: 0, words: [0, 1, 2] }),
+            ..translated_of(group)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let shader = shader_named("compute", "0123456789abcdef");
+        let mut not = packed();
+        assert_eq!(crate::shader_replace::apply_from(dir.path(), &shader, &mut not), Found::None);
+        std::fs::write(dir.path().join("0123456789abcdef.compute.dxil"), b"a file, whatever is in it").unwrap();
+        let mut not = packed();
+        let found = crate::shader_replace::apply_from(dir.path(), &shader, &mut not);
+        assert!(matches!(&found, Found::Refused(why) if why.contains("packed")), "{found:?}");
+        // The translation's, as it was.
+        assert_eq!(not.host.dxil, translated_of(group).host.dxil);
+        assert!(!not.stores && !not.stores_by_address && !not.stores_past_views && !not.writes);
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
