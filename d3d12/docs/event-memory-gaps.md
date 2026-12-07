@@ -86,7 +86,11 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   card buffer (the model's). Both happen under the feed's lock, which also clears the flag with the queue emptied, so
   the flag is never false with copies queued. The model's test with threads
   (`queued_mirror_concurrent_append_and_drain_never_hides_nonempty_queue`) is a mirror of that protocol, not the feed
-  itself; ours (`the_queued_flag_is_stored_only_when_the_queue_turns_non_empty`) is on the feed.
+  itself; ours are on the feed: `the_queued_flag_is_stored_only_when_the_queue_turns_non_empty`, and
+  `under_threads_every_piece_queued_is_taken_and_the_flag_is_down_only_with_the_queue_empty` (four threads queue
+  16,000 pieces in the process's feed while a fifth takes them when the flag is up). Since the flag is raised only by
+  an empty queue's first copy, a take that lowered it after letting the feed's lock go would hide the copies queued
+  meanwhile for good, where before the next copy queued raised it again; that test fails on such a take.
 - An announcement's range is cut around the card's own ranges (`outside`) into the model's stack-first list
   (`OutsidePieces`: four pieces in place, more in a `Vec`), not a `Vec` an announcement, with an answer at once for a
   range that ends before the first of the card's ranges or begins after the last; the reads' check (`compare`,

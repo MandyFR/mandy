@@ -2104,6 +2104,63 @@ mod staging_tests {
         assert!(queued(), "stored when the queue turns non-empty again");
     }
 
+    /// The flag ([`queued`]) and the queue under threads, on the process's feed: four threads queue copies (a byte
+    /// each, every second one after the one before in the title's memory, so some are joined) while another takes
+    /// them as a submission does, only when the flag is up (`Host::small_and_heap_send`). Every piece queued is taken,
+    /// and the flag is down only with the queue empty. A take that lowered the flag after letting the feed's lock go
+    /// could lower it over a copy queued meanwhile, which no later copy raises again (only an empty queue's first copy
+    /// does): that copy and those joined to it or queued behind it would never be sent.
+    #[test]
+    fn under_threads_every_piece_queued_is_taken_and_the_flag_is_down_only_with_the_queue_empty() {
+        const THREADS: usize = 4;
+        const EACH: usize = 4_000;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let _feed = TestFeed::with_a_heap(&device);
+        let title = vec![5u8; THREADS * EACH * 2];
+        let start = title.as_ptr() as usize;
+        // An arena for the feed, with room for every piece: no thread has upload memory made.
+        let mut made = Some(crate::staging::tests::warp_arena(&device).0);
+        assert!(feed().queue(start, start, start + 1, &mut made).is_ok(), "cut from the arena made");
+        assert!(take_for_send(0).is_some(), "its first piece taken");
+        let done = AtomicBool::new(false);
+        let taken = std::thread::scope(|s| {
+            let taker = s.spawn(|| {
+                let (mut pieces, mut number) = (0usize, 1u64);
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    if queued() {
+                        if let Some((copies, _)) = take_for_send(number) {
+                            pieces += copies.iter().map(|q| q.pieces as usize).sum::<usize>();
+                            number += 1;
+                        }
+                    } else if finished {
+                        return pieces;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            let queuers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    s.spawn(move || {
+                        for i in 0..EACH {
+                            let at = start + t * 2 * EACH + 3 * (i / 2) + i % 2;
+                            assert!(feed().queue(start, at, at + 1, &mut None).is_ok(), "cut from the feed's arena");
+                        }
+                    })
+                })
+                .collect();
+            for q in queuers {
+                q.join().expect("a thread that queues");
+            }
+            done.store(true, Ordering::Release);
+            taker.join().expect("the thread that takes")
+        });
+        let left = feed().queued.len();
+        assert_eq!((taken, left), (THREADS * EACH, 0), "pieces taken, copies left with the flag down");
+    }
+
     /// A submission's take of the feed's copies ([`take_for_send`]) answers them with the card buffer: two copies of four
     /// announced ranges here, three of them joined; an empty queue is taken as nothing. In diagnostics builds the take
     /// is counted, with the pieces the copies hold, for the copy queue's frame line (`taken_since`), and an empty one is
