@@ -675,6 +675,24 @@ mod tests {
         assert_eq!(key(b"fixed", settings, 999_997), key(b"fixed", settings, 999_997));
     }
 
+    /// What [`build`] keys on is the end of the title's slots the translator is told now: two ends, two keys. Alone in
+    /// a child process, which tells the translator ends of its own.
+    #[test]
+    fn the_key_follows_the_title_slots_end_told() {
+        const NAME: &str = "shader_cache::tests::the_key_follows_the_title_slots_end_told";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[]);
+        }
+        // (The probe of the host, which tells the ends once, has run.)
+        let _ = build();
+        let told = |end| {
+            leonida_shader::emit::set_view_title_limit(end);
+            build()
+        };
+        assert_ne!(told(999_996), told(999_997), "another end, another key");
+        assert_eq!(told(999_997), told(999_997));
+    }
+
     #[test]
     fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
         let plain = shader();
