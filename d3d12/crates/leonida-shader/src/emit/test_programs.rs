@@ -72,6 +72,8 @@ fn plain(stage: crate::native::HwStage, dxil: Vec<u8>) -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        slot_views: Vec::new(),
+        constant_reads: Vec::new(),
         ray_queries: Default::default(),
         mesh_out: None,
     }

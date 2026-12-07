@@ -275,6 +275,8 @@ impl Shader {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
             mesh_out: None,
             ray_queries: Default::default(),
         };

@@ -88,6 +88,8 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
         half_views: lowered.half_views,
+        slot_views: Vec::new(),
+        constant_reads: Vec::new(),
         mesh_out: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -397,6 +399,8 @@ fn immediate_sampler_chosen_by_control_flow() {
             root_uavs: lowered.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
             mesh_out: None,
         };
         if let Ok(mut v) =

@@ -464,6 +464,18 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    word(&mut out, s.constant_reads.len() as u32);
+    for &(slot, dword, end, computed) in &s.constant_reads {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+        word(&mut out, end);
+        word(&mut out, computed);
+    }
+    word(&mut out, s.slot_views.len() as u32);
+    for &(slot, entry) in &s.slot_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
     // A mesh program lowered as compute: its output layout (0: none).
     match &s.mesh_out {
         None => word(&mut out, 0),
@@ -573,6 +585,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut constant_reads = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
+    }
+    let n = r.word()? as usize;
+    let mut slot_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     let mesh_out = match r.word()? {
         0 => None,
         1 => {
@@ -625,6 +647,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         half_views,
+        slot_views,
+        constant_reads,
         ray_queries,
         mesh_out,
     })
@@ -736,6 +760,8 @@ mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            slot_views: vec![(2, 5), (3, leonida_shader::emit::EVERY_ENTRY)],
+            constant_reads: vec![(1, 4, 64, 0), (1, 8, 0, 3)],
             // A mesh program's output layout survives the round trip.
             mesh_out: Some(leonida_shader::emit::MeshOut {
                 max_vertices: 64,
