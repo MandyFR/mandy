@@ -2099,13 +2099,16 @@ pub(crate) enum Left {
 /// Ours keeps every texture made at an address ([`TARGETS_AT`]): the one
 /// made last is the one [`alias_of`] finds there, and this takes it too. A
 /// host copy is castable to R9G9B9E5 alone (`HostTexture::castable_r9g9b9e5`),
-/// the one format of the pair table.
+/// the one format of the pair table. The texture is held ([`Held`]) as
+/// [`alias_of`] holds it, for as long as the caller keeps the answer: the
+/// title may drop its last reference once the table's lock is let go (the
+/// model uses it unheld there); one being released already is not found.
 #[cfg(windows)]
 pub(crate) fn cast_at(
     address: u64,
     desc: &[u32; 14],
     format: u32,
-) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+) -> Option<Result<(Held, std::sync::Arc<HostTexture>), Left>> {
     const R9G9B9E5: u32 = 67;
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -2120,12 +2123,10 @@ pub(crate) fn cast_at(
         if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
             return Some(Err(Left::Shape));
         }
-        written
+        // Pinned under the table's lock.
+        crate::object::add_ref_alive(written).then(|| Held(written))?
     };
-    // shortcut: as for `alias_of`'s answer, the texture is used after the
-    // table's lock is let go: the title releases a texture only after the
-    // lists that name it ran, and rewrites the views placed at it.
-    match hosted(written, true) {
+    match hosted(written.get(), true) {
         Some((copy, _)) if format == R9G9B9E5 && copy.castable_r9g9b9e5 => Some(Ok((written, copy))),
         _ => Some(Err(Left::NotCastable)),
     }

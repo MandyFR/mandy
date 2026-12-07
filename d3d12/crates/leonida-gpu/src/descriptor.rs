@@ -1442,7 +1442,8 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                let handle = crate::mips::is_handle(address);
+                // (A handle exists only with the event memory on: without it, such a value is a table entry, as before.)
+                let handle = crate::event_memory::on() && crate::mips::is_handle(address);
                 if handle || address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
                     let known = views_read().shape_index.get(&shape).copied();
@@ -1499,8 +1500,10 @@ impl ViewsWrite {
             view_generation_set(i, generation);
             PUBLISHED.entry_freed(i, generation);
             // Under the lock: a staged view made of the entry after this asks
-            // for its generation and finds the new one.
-            stage::forgot(i, generation);
+            // for its generation and finds the new one. (Only with the event memory on: views are staged only then.)
+            if crate::event_memory::on() {
+                stage::forgot(i, generation);
+            }
         });
     }
 }
@@ -3043,16 +3046,21 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
-    /// A view of a mip handle is named whole in its record (kind [`MIP`]: its shape and the handle's bits where a
-    /// placed view has its address) and read back as the view of that handle; [`placed_address`] answers a view of
-    /// placed memory and no other.
+    /// With the event memory on, a view of a mip handle is named whole in its record (kind [`MIP`]: its shape and
+    /// the handle's bits where a placed view has its address) and read back as the view of that handle; with it off
+    /// (no handle exists then) such a value is a table entry, as before. [`placed_address`] answers a view of placed
+    /// memory and no other.
     #[test]
     fn a_mip_handles_view_is_named_whole_and_read_back() {
         // A handle of generation 7, index 0x123 (`crate::mips`).
         let handle = crate::mips::HANDLE | 7 << 24 | 0x123;
         let texture = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, 0];
         let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, handle as u32, (handle >> 32) as u32, 0, 0, 0, 0];
+        let [_, generation] = words_for(View::Placed(false, texture, desc));
+        assert_eq!(generation >> KIND_SHIFT, 0, "a table entry with the switch off");
+        crate::event_memory::ON_IN_TEST.set(true);
         let [i, generation] = words_for(View::Placed(false, texture, desc));
+        crate::event_memory::ON_IN_TEST.set(false);
         assert_eq!(generation >> KIND_SHIFT, MIP);
         let Some(View::Placed(false, resource, read)) = view_at(i, generation) else {
             panic!("the record names a view of placed memory");

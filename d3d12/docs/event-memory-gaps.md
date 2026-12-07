@@ -1056,10 +1056,21 @@ no caller, and the module keeps its `allow(dead_code)`).
     (imposed: our heap has no room past the dynamic slots, which on a host capped at 1,000,000 views are 2^18 taken
     from the title's slots): `staged_slots` takes the model's 2^18 where the model's 2^17 single slots are left
     beside them, else what lies past those (2^17 on that host, so the lists' own dynamic slots there are halved).
-    Made only with the event memory on (with it off the dynamic slots are as before). A staging slot's raw twin is
-    heap slot `base + slot + raw` (`stage::twin`, where the heap has twins: not on a host capped at 1,000,000 views),
-    so the region has its twins as every dynamic slot does; the model has no twins (its `Heap` keeps `shifts`, ours
-    `raw` beside them). `Heap::new` is the model's `use_region` body taken out for the tests. `Shifts` is our view
+    Carved only with the event memory on and the draw's binds in (`stage::bound`, false until the binds take the
+    staged views: until then the lists of the draws still take dynamic slots for every fresh table, and nothing would
+    read the region), and only by the view heap that gives it (`stage::region_given`: a later heap keeps its dynamic
+    slots whole). With the event memory off the dynamic slots are as before. Decided against taking the region from
+    the title's slots on a host capped at 1,000,000 views (as `LEONIDA_DYNAMIC_SLOTS` takes dynamic slots there):
+    the title's slots reach about 720,000 of the 999,999 there (`DYNAMIC`'s note) and the dynamic slots take 262,144
+    of the rest, so about 17,800 are left, not the model's 2^18 nor 2^17. Once the binds name staged views, a table
+    no longer takes dynamic slots at every draw, and the 2^17 left to the lists are the model's single slots. (A run
+    of the earlier carving, 43c683eb8, diagnostics, `check`, 180 s on that host, refused no table at up to 181 tables
+    a frame; 2^18 had run out there before at 12,000 to 16,600 tables a frame, `dynamic_slots`' note.) A staging
+    slot's raw twin is heap slot `base + slot + raw` (`stage::twin`, where the heap has twins: not on a host capped
+    at 1,000,000 views): the making writes it for a buffer's or a constant view, and a slot made of any other view
+    (a texture's, the title's null view) gets a null raw view there (`host::twin_settled`, `null_twin`), as a dynamic
+    slot's twin is cleared (`clear_twin`); the model has no twins (its `Heap` keeps `shifts`, ours `raw` beside
+    them). `Heap::new` is the model's `use_region` body taken out for the tests. `Shifts` is our view
     heap's strides table (`SLOT_STRIDES`) for the region's slots, not a table of shifts of its own (below).
   - `host::make` → `(resource, shift)` (done, the model's signature and answer). Its making is ours,
     `make_twinned_info`: the view at its slot and, given a twin handle, its raw twin from the 16 bytes at or below the
@@ -1085,7 +1096,13 @@ no caller, and the module keeps its `allow(dead_code)`).
       no such count (`formatviews`' counts of host textures are not fed).
     - `cast_at`: ours keeps every texture made at an address (`TARGETS_AT` holds a list), and takes the last one made,
       the one `alias_of` finds; a host copy is castable to R9G9B9E5 alone (`castable_r9g9b9e5`, ours has no list of
-      casts per copy), the one format the pair table names.
+      casts per copy), the one format the pair table names. It holds the written texture it answers with (`Held`,
+      pinned under the targets' lock as `alias_of` pins), and the making keeps it while it makes the view: imposed,
+      ours's title threads release a texture once its last use is recorded, while another thread may still be making
+      a view of it (the model uses it unheld after the lock). For the same reason only a making asks for the cast
+      (`placed_texture_with(view, true)`): `placed_texture` for a use, and so `texture_use`, takes no cast (the view of
+      the texture made for the memory; `TextureSide::cast` is then never set), where the model's uses ask too; this
+      also spares a use the targets' lock.
     - `TextureSide::alias`: ours's `alias_of` holds the texture it finds while its answer lives (`Held`); the side
       keeps its address alone, as the model's unheld answer.
     - The model's `texture_check` (diagnostics: a kept `TextureUse` compared at every use) comes with the draw's binds,
@@ -1093,7 +1110,10 @@ no caller, and the module keeps its `allow(dead_code)`).
   - The `MIP` record kind (done): `mip_words`, and `words_for` names a view of a mip handle whole by its shape and the
     handle's record bits, as the model's (before, a table entry each); `view_at` reads it through our three readers of
     placed records (the published shapes, the thread's shapes, the table: `placed_bits`, where the model has one
-    `placed_of`). `placed_address` is the model's. Not gated by the event memory: no handle exists without it.
+    `placed_of`). `placed_address` is the model's. Named so with the event memory on only (no handle exists without
+    it, and a value of that shape stays a table entry, as before). Our readers of the placed R9G9B9E5 views of a table
+    (`table_r9g9b9e5_views`, `r9_view_at`) skip the kind, as `texevents::takes` routes the views of handles away from
+    `placed_texture`.
   - `regions::{told, graphics_heap}` (done, with `with_flags`, `GRAPHICS_HEAP` and the count `RESERVED`, the model's).
     Ours keeps the reservations in a table of (base, bytes, flags) of its own (`REGIONS`, `noted`): the model's
     table of reservations with their counts is not ported (see "Buffer objects" above), and ours tells reservations
@@ -1113,7 +1133,8 @@ no caller, and the module keeps its `allow(dead_code)`).
       as the model's.
     - The region's `Heap` has `raw` (our twins) beside `shifts`; a staged view is made with its twin
       (`super::host::make(view, at, twin)`), and its word in our strides table is `shift_word(view, shift)` (step 2).
-    - `retire_release(0, r)` is our `host::retire_resource(r)` (the same wait for the submissions running); the
+    - `retire_release(0, r)` is our `host::retire_resource(r)` (a wait at least as long: ours also waits for the
+      submissions queued and the run's bury lag); the
       model's `shown_after_let_go` and `drawstat` counts (diagnostics) are not made, ours has neither.
     - `changed` and `left` also tell our texture pass of the title's slots about a single address
       (`host::levels_changed`), which ours keeps beside the staged views (the model has no such pass).
@@ -1126,12 +1147,21 @@ no caller, and the module keeps its `allow(dead_code)`).
       outside buffers (ours does not tell those copies apart); the fed heap's copy is `heapfeed::copy_holding`'s
       (`fed`), the model's `Shadow::fed` flag. `regions::in_execute_read` (the transient pool, for the diagnostics'
       classes) is ported with the protection kept in our table of reservations.
-    - Wired as the model's: `forgot` at a release of a table entry's resource (`Views::forget`), `sweep` before a
-      submission (ours: with the event memory on only, from `host::sweep`), `line` among the frame lines. `carry` is
-      the model's now: with the event memory on, a placed buffer view of the graphics heap is made at the title's
-      making in the thread's set (and its record carries the slot), a view of the fed heap's bytes carries their
-      place, and a view of a placed texture, a mip handle or a piece carries its entry. Until the binds read them,
-      those views are made and let go for nothing (a cost with the event memory on only).
+    - Wired as the model's, each with the event memory on only: `forgot` at a release of a table entry's resource
+      (`Views::forget`), `sweep` before a submission (`host::sweep`), `line` among the frame lines, and `changed` where
+      the host copy that answers for an address may become another (`shadow::answer_changed`, under the copies' table
+      lock as the model's): a buffer's registration (and the taken entries it replaces), its release, a taken
+      buffer let go, a window made (three places in `loose`), and a buffer object leaving its class
+      (`event_bufobj::leave`, the model's `bufobj` leave). Ours also tells it where it lets go what lay in place
+      (`shadow::in_place_let_go`). Not mapped: the model's replacement of an entry's stale copy in `lookup` (ours makes
+      an entry's copy once; what replaces one is `in_place_let_go`, above) and its letting go of a buffer object's
+      entries (`let_go_object`: ours keeps no buffer objects in the copies' table, their copies are `objfeed`'s).
+      `carry` is the model's: with the event memory on, a view of the fed heap's bytes carries their place and a view
+      of a placed texture, a mip handle or a piece carries its entry; a placed buffer view of the graphics heap is made
+      in the thread's set (its record carrying the slot) only once there is a region, that is once the binds are in.
+    - `mine` keeps the thread's own `Arc`'s address in a plain-data `thread_local!` (`MINE_HERE`, a pointer: no
+      destructor) after its first look in the table, so the table's lock is taken once per thread, as the model's
+      `thread_local!` costs nothing per view.
     - Two lints: `make_kept` and `Mine::frame` return the model's `Result<_, Got>` whole, with
       `allow(clippy::result_large_err)`; `fed_bytes` uses `saturating_add` where the model's `checked_add` falls back
       to the most (same value).
