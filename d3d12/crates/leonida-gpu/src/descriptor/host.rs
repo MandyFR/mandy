@@ -8199,6 +8199,36 @@ mod tests {
         assert_eq!(bytes(r.heap_view), Some(nothing), "the heap view is null");
     }
 
+    /// A title's view heap too big for the host's is cut where its slots, the lists' dynamic slots and the staged
+    /// region at their end all end before the slots of ours (`super::super::reserved_slots`): here the title's slots
+    /// and the dynamic ones would end at the null slot. Alone in a child process: the staged region is one heap's for
+    /// the process.
+    #[test]
+    fn a_view_heap_at_the_cap_ends_its_slots_before_ours() {
+        const NAME: &str = "descriptor::host::tests::a_view_heap_at_the_cap_ends_its_slots_before_ours";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[]);
+        }
+        probe_view_limit();
+        let null = leonida_shader::emit::view_heap_limit();
+        if null == 0 {
+            return; // no host GPU
+        }
+        let r = reserved_slots(null);
+        // (The dynamic slots of a heap this full are `DYNAMIC` on every host.)
+        let count = null - DYNAMIC;
+        let Some(heap) = HostHeap::new_with(false, count, true) else {
+            return;
+        };
+        assert!(heap.count < count, "the title's slots are cut");
+        assert!(heap.count + heap.dynamic <= r.lists, "the title's and the lists' dynamic slots end before ours");
+        assert!(super::super::stage::region_in(&heap.heap), "the heap gives the staged region");
+        assert!(super::super::stage::numbered(r.lists - 1).is_some(), "the region is the last of the dynamic slots");
+        for (what, slot) in [("the lists' view", r.lists), ("the end of the title's slots", r.title_limit), ("the heap view", r.heap_view), ("the null slot", null)] {
+            assert_eq!(super::super::stage::numbered(slot), None, "{what} is no slot of the region");
+        }
+    }
+
     /// The staged region (`super::stage::use_region`) is the end of a view heap's dynamic slots: the model's 2^18
     /// slots where the model's 2^17 single slots stay beside them, else what lies past those.
     #[test]
