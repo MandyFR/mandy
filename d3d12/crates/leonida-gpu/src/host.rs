@@ -287,25 +287,39 @@ pub(crate) fn frame_thread() {
 }
 
 /// What a copy on the copy queue carries (for the counts only).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
-#[allow(dead_code)] // the texture block's, not wired yet
 pub(crate) enum CopyClass {
     /// The fed graphics heap (`crate::heapfeed`).
     Heap = 0,
-    /// A buffer object's bytes (`crate::event_bufobj`).
+    /// A buffer object's bytes (`crate::event_bufobj`, `crate::objfeed`).
     Object = 1,
+    /// A taken buffer's bytes (`crate::wcheap`, `crate::objfeed::owned_up`).
+    Taken = 2,
     /// Pieces' bytes (`crate::pieces`).
-    Pieces = 2,
+    Pieces = 3,
 }
+
+/// How many [`CopyClass`]es there are.
+pub(crate) const COPY_CLASSES: usize = 4;
 
 /// A copy the copy queue makes: `len` bytes from `offset` of upload buffer `from` to offset `at` of buffer `to` in
 /// the card's memory.
-#[allow(dead_code)] // the texture block's, not wired yet
 pub(crate) struct CopyUp {
     pub(crate) class: CopyClass,
     pub(crate) to: ID3D12Resource,
     pub(crate) from: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+/// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning `ID3D12Resource` COM pointers per copy
+/// (`crate::copy_queue::send`).
+pub(crate) struct CopyRef<'a> {
+    pub(crate) class: CopyClass,
+    pub(crate) to: &'a ID3D12Resource,
+    pub(crate) from: &'a ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
@@ -682,6 +696,30 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
 
 /// Resources [`prioritise`] gave a high priority, and those the system refused.
 static PRIORITISED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+mod pieces_batch_tests {
+    use super::Batch;
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// A refresh of a buffer of pieces among a list's steps (as the heap pass done aside puts it there, without
+    /// `Shadow::refresh`) through the submission's batch (`run_deferred`'s path for a refresh step: add, fill,
+    /// flush): nothing is copied into it, it has no host copy. Before a buffer of pieces was memory the GPU owns, the
+    /// flush wrote into a null pointer (the process aborts here; a release build wrote at address 0).
+    #[test]
+    fn a_refresh_of_a_buffer_of_pieces_through_the_batch_copies_nothing() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let buffer = crate::copy_queue::tests::warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 1 << 16, D3D12_RESOURCE_STATE_COMMON);
+        let (start, len) = (0x7300_0000_0000usize, 1usize << 20);
+        let shadow = Arc::new(crate::shadow::Shadow::of_pieces(buffer, start as u64, len as u64));
+        let mut batch = Batch::default();
+        batch.add(&shadow, start, len);
+        batch.fill();
+        batch.flush();
+    }
+}
 
 #[cfg(test)]
 mod residency_priority_tests {
@@ -1357,6 +1395,9 @@ fn reaper_limit_from(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod reaper_tests;
+
+#[cfg(test)]
+mod copyback_tests;
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
@@ -2548,6 +2589,12 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// The textures of the layer's own that the list has out of their resting state now, each with the state it is
+    /// in ([`HostList::own_use`]): back there before the list closes.
+    away: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>>,
+    /// True when `away` may be non-empty, so `own_back` skips locking `away` on lists that never moved an owned
+    /// texture.
+    has_away: std::sync::atomic::AtomicBool,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<ByCopy<TwinUse>>,
@@ -7467,6 +7514,8 @@ fn late_line(frames: f64) {
     crate::copyback::readbacks::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::copyback::report(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::barriers::stats::report(frames);
     if crate::event_memory::on() {
         crate::hostmem::second();
         crate::pager::line(frames);
@@ -7568,7 +7617,7 @@ mod late_tests {
         producer.defer_read_back(readback, title.as_mut_ptr(), [16, 2, 32]);
         producer.close();
 
-        let (submitted, sent) = host.submit(&[&producer], &[], true).unwrap();
+        let (submitted, sent) = host.submit(&[&producer], &[], true, false).unwrap();
         // SAFETY: the submission lock is held and the event and fence are
         // ours. The test keeps the producer, upload and destination alive.
         unsafe {
@@ -8015,6 +8064,8 @@ impl Host {
                 queries: Default::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                away: Mutex::default(),
+                has_away: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 prelude,
                 behind: OnceLock::new(),
@@ -9665,7 +9716,7 @@ impl Host {
         let (caller, began) = (std::panic::Location::caller(), std::time::Instant::now());
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, false);
         #[cfg(feature = "diagnostics")]
         sync_callers::note(caller, began.elapsed());
     }
@@ -9678,7 +9729,7 @@ impl Host {
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
         #[cfg(feature = "diagnostics")]
         let (caller, began) = (std::panic::Location::caller(), std::time::Instant::now());
-        let _ = self.submit(&[list], &[], false);
+        let _ = self.submit(&[list], &[], false, false);
         #[cfg(feature = "diagnostics")]
         sync_callers::note(caller, began.elapsed());
     }
@@ -9798,7 +9849,7 @@ impl Host {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             let overlap = crate::asked!("LEONIDA_SUBMIT_SENDER") && relay_exact() && relay_copy()
                 && send::own() && self.relay_copying().is_some() && sender_ready();
-            self.submit_for(&runs, parts, true, overlap)
+            self.submit_for(&runs, parts, true, overlap, false)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -9964,7 +10015,7 @@ impl Host {
     /// submission, given the host fence's value that follows it on the card.
     fn execute_own_then(&self, list: &HostList, then: impl FnOnce(u64)) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, true) else {
             return 0;
         };
         then(*submitted);
@@ -10202,11 +10253,27 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        self.submit_for(runs, parts, late, false)
+    ///
+    /// `own_list`: `runs` is a list of the layer's own ([`Host::execute_own`]; the model's `own`), behind which
+    /// nothing is copied back (`crate::copyback::behind`).
+    fn submit<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        own_list: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        self.submit_for(runs, parts, late, false, own_list)
     }
 
-    fn submit_for<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, overlap: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit_for<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        overlap: bool,
+        own_list: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10339,21 +10406,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         // The texture block's sends, ahead of everything of the submission, before the lists' states are prepared (their
-        // textures are in the states the submissions before left them in): the pieces' bytes on the copy queue, the rest
-        // each a send of its own on the host queue, as the model's; nothing without `LEONIDA_EVENT_MEMORY`.
+        // textures are in the states the submissions before left them in): each a send of its own on the host queue, as
+        // the model's (`Host::send_now`, behind the submissions before); nothing without `LEONIDA_EVENT_MEMORY`.
         if crate::event_memory::on() {
             self.event_sends(this_submission);
-            // An object a list used under an open write lock: the title wrote the bytes the list reads before it
-            // recorded the use, and the close that would send them up has not come or comes later. Its bytes as they
-            // are now go up ahead of this submission (`crate::objfeed::send`), as the console's GPU reads them when
-            // the list runs.
-            for l in runs.iter() {
-                for object in l.take_open_uses().iter().filter(|o| o.in_class()) {
-                    if matches!(crate::objfeed::written(object).0, crate::event_bufobj::Closed::Sent) {
-                        crate::event_bufobj::sent_at_submission(object.len as u64);
-                    }
-                }
-            }
         }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
@@ -10552,9 +10608,9 @@ impl Host {
             // a null entry in `ExecuteCommandLists`, so it is not expected to happen.
             lists.push(list.list.cast().ok());
         }
-        // The readback objects' ranges the lists wrote (`crate::copyback`), copied into their read-back buffers
-        // behind the lists.
-        if let Some(behind) = crate::copyback::behind(self, runs, this_submission) {
+        // The textures read through a readback buffer and the readback objects' ranges the lists wrote
+        // (`crate::copyback`), copied into their buffers behind the lists; nothing behind a list of the layer's own.
+        if !own_list && let Some(behind) = crate::copyback::behind(self, runs, this_submission) {
             lists.push(Some(behind));
         }
         let ticket = (!prelude_jobs.is_empty()).then(|| prelude_worker().start(std::mem::take(&mut prelude_jobs)));
@@ -10617,7 +10673,7 @@ impl Host {
             preludes::note(overlapped_count, joined.recorded, joined.waited);
         }
         // With the check: what the lists' binds read of the fed graphics heap against what went up, before the copies
-        // queued so far are sent (`crate::heapfeed::Reads`).
+        // queued so far are sent (`crate::heapfeed::Reads`, `Host::small_and_heap_send` below).
         #[cfg(feature = "diagnostics")]
         if crate::heapfeed::check_on() {
             for run in runs {
@@ -10628,20 +10684,31 @@ impl Host {
         // decay to COMMON between ExecuteCommandLists calls, so submit
         // the compare separately before signalling this submission's fence.
         // Keep it in the list array so the timing end markers follow it.
+        // The model's place (after the preparation, which can still queue copies: the deferred steps' CPU copies of
+        // title memory and the settle's copies back, `heapfeed::layer_wrote`; after the wait for the submissions
+        // before; before the tile mappings' send); nothing without `LEONIDA_EVENT_MEMORY`.
+        if crate::event_memory::on() {
+            // An object a list used under an open write lock: the title wrote the bytes the list reads before it
+            // recorded the use, and the close that would send them up has not come or comes later. Its bytes as they
+            // are now go up ahead of this submission (`Host::small_and_heap_send`), as the console's GPU reads them when
+            // the list runs.
+            texsend::open_uses_once(runs.iter().map(|l| l.take_open_uses()), |object| {
+                if matches!(crate::objfeed::written(object).0, crate::event_bufobj::Closed::Sent) {
+                    crate::event_bufobj::sent_at_submission(object.len as u64);
+                }
+            });
+            // The pieces', taken buffers', buffer objects' and fed graphics heap's copies queued so far, whichever
+            // threads queued them: to the copy queue in one send, and this submission's lists behind them where they
+            // are sent (`crate::copy_queue::behind`); the readback objects' bytes in a send of their own on the host
+            // queue, ahead of the lists.
+            self.small_and_heap_send(this_submission);
+        }
         // The reserved buffers' mappings, on the queue ahead of the lists (`crate::sparse`, `LEONIDA_EVENT_MEMORY`; nothing
         // without).
         crate::sparse::send(self);
-        // The fed graphics heap's copies queued so far, first among the lists (`crate::heapfeed`,
-        // `LEONIDA_EVENT_MEMORY`; nothing without).
-        crate::heapfeed::send(&self.device, this_submission);
         // The copy queue's fence signalled behind the copies sent so far, which the lists go behind where
         // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
         let copies = crate::copy_queue::signal();
-        // And the buffer objects' copies (`crate::objfeed`), ahead of everything.
-        for sent in crate::objfeed::send(&self.device, this_submission).into_iter().rev() {
-            lists.insert(0, Some(sent));
-            firsts.iter_mut().for_each(|first| *first += 1);
-        }
         let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
             let at = lists.len();
             lists.push(Some(list));
@@ -11337,6 +11404,11 @@ impl HostList {
             let fronts = fronts_of(&deferred.copies);
             deferred.fronts = Some(Box::new(fronts));
         }
+        // After everything else the list records: the textures of the layer's own back to their resting state
+        // (`LEONIDA_EVENT_MEMORY`; none without).
+        if crate::event_memory::on() {
+            self.own_back();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -11466,6 +11538,8 @@ impl HostList {
         *self.deferred() = Deferred::default();
         crate::query::on_host::reset(self);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_away.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -11552,6 +11626,24 @@ impl HostList {
         self.transition_queued(resource, wanted, None)
     }
 
+    /// A command of the title's about to be recorded uses title texture `resource` in a way that needs host state
+    /// `wanted` (a target, a depth target read or written, a shader's read or unordered access, a copy's or resolve's
+    /// side). Noted, with `LEONIDA_EVENT_MEMORY`: a write for the copy back (`crate::copyback`), as the model's
+    /// `HostList::uses`. Its host copy is moved to that state in this list ([`HostList::transition`]; the model's host
+    /// has the title's layouts and records no change at a use).
+    pub(crate) fn uses(&self, resource: crate::object::This, wanted: u32) -> Option<(&'static ID3D12Resource, u32)> {
+        let copy = crate::resource::host_copy(resource)?;
+        let legal = legal_for(copy.flags(), wanted);
+        if crate::event_memory::on() && crate::copyback::writes(legal) {
+            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            // Diagnostics: a GPU writer of a texture whose lock writes go
+            // into its host copy (`crate::texevents` `lock_written`).
+            #[cfg(feature = "diagnostics")]
+            copy.note_list_write();
+        }
+        self.move_copy(copy, wanted, None)
+    }
+
     /// [`HostList::transition`], with the aliasing work of a shared copy's first use put in `queue` instead of
     /// recorded at once: a title's batch of barriers is recorded as a whole after this returns, and that work
     /// must come after the batch (the copy it follows may still change state in it), see
@@ -11563,12 +11655,25 @@ impl HostList {
         queue: Option<&mut Vec<AliasWork<ID3D12Resource>>>,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        self.move_copy(copy, wanted, queue)
+    }
+
+    /// [`HostList::transition_queued`] of a title texture's host copy `copy`.
+    fn move_copy(
+        &self,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+        queue: Option<&mut Vec<AliasWork<ID3D12Resource>>>,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
-        if crate::event_memory::on() && crate::copyback::writes(wanted) {
-            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+        // A texture of the layer's own (an object at a loaded handle, `LEONIDA_EVENT_MEMORY`) is moved for the use in
+        // the list itself, not by the list's states and prelude.
+        if crate::event_memory::on() && copy.rest().is_some() {
+            self.own_use(&copy, wanted);
+            return None;
         }
         let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -11637,6 +11742,10 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if crate::event_memory::on() && copy.rest().is_some() {
+            self.own_use(copy, wanted);
+            return;
+        }
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -12007,13 +12116,6 @@ impl HostList {
                     let real = copy.state.load(Ordering::Relaxed);
                     discards.push((copy.texture.clone(), real, state));
                 }
-            }
-        }
-        // A texture of the layer's own (an object at a loaded handle) a list leaves out of its resting state is taken
-        // back to it at the head of the next submission (`texsend`).
-        for (_, last, copy) in states.values() {
-            if copy.rest().is_some_and(|rest| rest != *last) {
-                texsend::rest_texture(copy);
             }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
@@ -17953,6 +18055,52 @@ impl Host {
             Ok(()) => buffer,
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
+                None
+            }
+        }
+    }
+
+    /// Title memory synchronized with enhanced barriers. Creating the buffer
+    /// with an initial layout keeps copies and shader accesses in the same
+    /// barrier model, including when a copy destination becomes a source in
+    /// one ExecuteCommandLists scope.
+    pub(crate) fn owned_title_buffer(&self, size: u64, placement: Option<(&ID3D12Heap, u64)>) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer, with a live heap for a placed allocation.
+        let made = unsafe {
+            if let Some((heap, offset)) = placement {
+                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            } else {
+                crate::made::at("card buffer", size);
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                device
+                    .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut buffer)
+                    .map(|()| {
+                        if let Some(buffer) = &buffer {
+                            crate::hostmem::committed(crate::hostmem::Pool::Copies, &heap, buffer);
+                            note_buffer("unordered access", buffer, size);
+                        }
+                    })
+            }
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
                 None
             }
         }

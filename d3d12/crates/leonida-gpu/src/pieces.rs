@@ -51,7 +51,7 @@
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
 //!   to the copy queue ahead of the next host submission, which runs behind
-//!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
+//!   them (`Host::small_and_heap_send`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
@@ -852,7 +852,7 @@ fn release_room(len: u64) {
     }
 }
 
-/// The copies waiting for the submission about to start (`Host::pieces_send`,
+/// The copies waiting for the submission about to start (`Host::small_and_heap_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     if !HAS_COPIES.load(Ordering::Acquire)
@@ -1226,7 +1226,7 @@ pub(crate) fn rects_gone() {
     add(RECTS_GONE, 1);
 }
 
-/// The copies a submission sent up (`Host::pieces_send`).
+/// The copies a submission sent up (`Host::small_and_heap_send`).
 pub(crate) fn sent(copies: &[crate::host::CopyUp]) {
     add(UPLOADED, copies.len() as u64);
     add(UPLOADED_BYTES, copies.iter().map(|c| c.len).sum());

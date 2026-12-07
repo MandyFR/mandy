@@ -40,7 +40,17 @@ fn asked() -> Asked {
 
 /// Whether the switch is on (`1` or `check`).
 pub fn on() -> bool {
+    #[cfg(test)]
+    if ON_IN_TEST.get() {
+        return true;
+    }
     asked() != Asked::Off
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The switch on for this thread's calls, in a test.
+    pub(crate) static ON_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the switch asks for the check (`check`).

@@ -843,7 +843,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
+    let before = list.uses(source, COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(texture, COPY_SOURCE);
         let barrier = crate::host::transition(
             texture,
@@ -862,7 +862,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     #[cfg(test)]
     TEST_ALIAS_COPIES.set(TEST_ALIAS_COPIES.get() + 1);
     card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    crate::list::uses(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1147,12 +1147,16 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
-/// A host copy or resolve writes `resource`.
+/// A host copy or resolve writes `resource`: its contents are on the host,
+/// not in title memory, which stays as it was (a flag on the resource,
+/// `crate::resource::host_wrote`, and the set of them, [`HOST_WRITTEN`]).
 pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
+    let new = crate::resource::note_host_written(resource);
+    HOST_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(resource as usize);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -6099,5 +6103,37 @@ mod partial_tests {
         assert!(!partial_due(Some(100), 101, false));
         assert!(!partial_due(Some(100), 129, false));
         assert!(partial_due(Some(100), 130, false));
+    }
+}
+
+#[cfg(test)]
+mod host_written_tests {
+    use super::{HOST_WRITTEN, forget, host_written};
+
+    /// The read Map's check of whether the host wrote a texture (`crate::copyback::mapped`) loads the resource's own
+    /// flag (`crate::resource::host_wrote`, the model's): it is answered while another thread holds the set of the
+    /// textures the host wrote ([`HOST_WRITTEN`]), which it does not wait for.
+    #[test]
+    fn whether_the_host_wrote_a_texture_is_answered_without_the_sets_lock() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        assert!(!crate::resource::host_wrote(texture), "not written yet");
+        host_written(texture);
+        let held = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = texture as usize;
+        let asker = std::thread::spawn(move || {
+            let _ = tx.send(crate::resource::host_wrote(asked as crate::object::This));
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        asker.join().unwrap();
+        forget(texture as usize);
+        assert_eq!(answer, Ok(true), "answered with the set's lock held elsewhere");
     }
 }

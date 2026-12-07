@@ -21,9 +21,11 @@
 //! - The resource map entries hand the map's chunks out of the arena and back (`leonida-gpu` `pager`).
 //! - The span encoding answers 0 for every read: a read then names its destination by address.
 //! - The read-back destination sizes the item and says where the CPU reads the texture, as the title's does with
-//!   two differences: the copy into a block of the general heap is made whenever the title's own test says so (the
-//!   test that window A is not window B is gone: the card's memory is apart from the processor's here, always), and
-//!   the texture's address is taken as it is (the title moves one in window B into window A; the arena is both).
+//!   three differences: the copy into a block of the general heap is made whenever the title's own test says so (the
+//!   test that window A is not window B is gone: the card's memory is apart from the processor's here, always), the
+//!   texture's address is taken as it is (the title moves one in window B into window A; the arena is both), and an
+//!   item over a texture the card writes reads a block of the layer's when the copies back are placed
+//!   (`crate::event_copyback`, which replaces the item's copy and free around it).
 
 use std::sync::OnceLock;
 
@@ -279,6 +281,18 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
         let depth = if item.add(0xE).read() == 3 { u32::from(item.add(0xC).cast::<u16>().read_unaligned()) } else { 1 };
         item.add(0x24).cast::<u32>().write_unaligned(depth.wrapping_mul(height).wrapping_mul(pitch >> shift));
         item.add(0x50).cast::<u64>().write_unaligned(0);
+        // A texture the card writes: the console's reader read its memory in place, through a layout of the
+        // texture's. Here the item reads a block of the layer's holding the item's level, rows in order at the item's
+        // pitch (`crate::event_copyback::item_block`), through the layout of the item's description (its level the
+        // first) in the plain layout (`crate::event_copyback::plain_block`). Only with the copies back placed: the
+        // item's copy and free are the title's otherwise, which know no block (`crate::event_copyback::card_written`).
+        let resource = texture.add(0x20).cast::<usize>().read_unaligned();
+        if crate::event_copyback::card_written(resource) {
+            let mut block = crate::event_copyback::plain_block(item, texture);
+            let layout = getter(block.as_mut_ptr().cast::<u8>());
+            set_getter(item, layout);
+            return crate::event_copyback::item_block(item as usize, resource, layout);
+        }
         // The getter's block: the texture's descriptor (its first 14 bytes), the memory flags' low two bits, the
         // item's mip (eight bytes), the bind flags, the kind. The title leaves byte 15 and the last three as its
         // stack held them; here they are 0.

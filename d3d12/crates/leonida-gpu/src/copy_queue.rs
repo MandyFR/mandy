@@ -26,14 +26,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// A copy: `len` bytes from `offset` of upload buffer `from` to `at` of buffer `to`.
-pub(crate) struct Copy<'a> {
-    pub(crate) to: &'a ID3D12Resource,
-    pub(crate) from: &'a ID3D12Resource,
-    pub(crate) offset: u64,
-    pub(crate) at: u64,
-    pub(crate) len: u64,
-}
+use crate::host::{COPY_CLASSES, CopyRef};
 
 /// The queue, its fence and what was said to it.
 struct Queue {
@@ -41,9 +34,10 @@ struct Queue {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, moved under the submission lock.
     sent: AtomicU64,
-    /// The value the lists' queue was told to wait for last (held across the wait, so that nothing is sent to
-    /// the queue after a thread found it behind a value before that thread's wait is on the queue).
-    waited: Mutex<u64>,
+    /// By host queue, the value it was told to wait for last (held across the wait, so that nothing is sent to
+    /// the queue after a thread found it behind a value before that thread's wait is on the queue). The model's
+    /// `copy_waited`, by its queues' numbers; ours numbers none, so each queue is held with its value.
+    waited: Mutex<Vec<(ID3D12CommandQueue, u64)>>,
     /// Copies were sent that the fence is not signalled behind yet ([`signal`]).
     unsignalled: AtomicBool,
     /// Values signalled and when, until seen reached ([`observe`]).
@@ -80,7 +74,7 @@ fn queue(device: &ID3D12Device) -> Option<&'static Queue> {
                         queue,
                         fence,
                         sent: AtomicU64::new(0),
-                        waited: Mutex::new(0),
+                        waited: Mutex::new(Vec::new()),
                         unsignalled: AtomicBool::new(false),
                         pending: Mutex::new(VecDeque::new()),
                     })
@@ -127,6 +121,10 @@ const LEFT_OUT: usize = 11;
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
+
+/// Since the last line: per [`crate::host::CopyClass`], the copies the copy queue was sent and their bytes (the
+/// model's `COPY_COUNTS` by class).
+static CLASS_COUNTS: [AtomicU64; 2 * COPY_CLASSES] = [const { AtomicU64::new(0) }; 2 * COPY_CLASSES];
 
 /// Disjoint ranges `[from, to)` by their start, those that touch joined.
 #[derive(Default)]
@@ -203,9 +201,9 @@ fn runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     runs
 }
 
-/// The copies of one run, joined: sorted by their upload buffer and place, those whose upload buffer is the same
-/// and whose bytes follow each other in it and in the destination are one. `(first copy, length)` of each.
-fn joined(copies: &[Copy<'_>], run: &mut [usize]) -> Vec<(usize, u64)> {
+/// The copies of one run, joined: sorted by their upload buffer and place, those of one class whose upload buffer is
+/// the same and whose bytes follow each other in it and in the destination are one. `(first copy, length)` of each.
+fn joined(copies: &[CopyRef<'_>], run: &mut [usize]) -> Vec<(usize, u64)> {
     if run.len() > 2 {
         run.sort_unstable_by_key(|&i| (copies[i].to.as_raw() as usize, copies[i].from.as_raw() as usize, copies[i].at));
     }
@@ -217,7 +215,12 @@ fn joined(copies: &[Copy<'_>], run: &mut [usize]) -> Vec<(usize, u64)> {
         let mut len = first.len;
         while i + 1 < run.len() {
             let next = &copies[run[i + 1]];
-            if next.to.as_raw() == first.to.as_raw() && next.from.as_raw() == first.from.as_raw() && first.at + len == next.at && first.offset + len == next.offset {
+            if next.class == first.class
+                && next.to.as_raw() == first.to.as_raw()
+                && next.from.as_raw() == first.from.as_raw()
+                && first.at + len == next.at
+                && first.offset + len == next.offset
+            {
                 len += next.len;
                 i += 1;
             } else {
@@ -251,10 +254,11 @@ fn recorder(device: &ID3D12Device, recorders: &mut Vec<Recorder>, finished: u64)
 }
 
 /// Ahead of host submission `number`'s lists, under the submission lock: `copies`, on the copy queue,
-/// in the order given. Not signalled: the fence is signalled behind everything sent since its last signal where
+/// in the order given (the model's `copy_send_refs`: one call a submission, `Host::small_and_heap_send`, for the
+/// copies of every class). Not signalled: the fence is signalled behind everything sent since its last signal where
 /// the submission's lists are prepared ([`signal`]). The upload buffers and the destinations are the caller's to keep until
 /// `number` has finished (its queue goes behind the copies). False if nothing went to the queue.
-pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[Copy<'_>]) -> bool {
+pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>]) -> bool {
     let Some(q) = queue(device) else { return false };
     count(QUEUED, copies.len() as u64);
     let mut all = runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>());
@@ -270,6 +274,7 @@ pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[Copy<'_>]) -> b
         let mut at = recorder(device, &mut recorders, finished)?;
         let mut barrier = recorders[at].list.cast::<ID3D12GraphicsCommandList7>().ok();
         let (mut lists, mut sends, mut bytes, mut copied) = (0u64, 0u64, 0u64, 0u64);
+        let mut local = [0u64; 2 * COPY_CLASSES];
         let group = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COPY,
             SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -303,6 +308,8 @@ pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[Copy<'_>]) -> b
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
                 copied += 1;
                 bytes += len;
+                local[2 * c.class as usize] += 1;
+                local[2 * c.class as usize + 1] += len;
             }
             // The list goes where the next run cannot follow in it (no barrier on this list), or at the end.
             if r + 1 == runs_n || barrier.is_none() {
@@ -320,6 +327,11 @@ pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[Copy<'_>]) -> b
         count(BYTES, bytes);
         count(LISTS, lists);
         count(SENDS, sends);
+        for (at, n) in local.into_iter().enumerate() {
+            if n != 0 {
+                CLASS_COUNTS[at].fetch_add(n, Ordering::Relaxed);
+            }
+        }
         Ok(())
     })();
     drop(recorders);
@@ -328,11 +340,7 @@ pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[Copy<'_>]) -> b
             q.unsignalled.store(true, Ordering::Release);
             true
         }
-        Err(e) => {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!("the fed graphics heap: copies could not go to the copy queue ({e}); they did not go up (said once)"));
-            false
-        }
+        Err(e) => crate::host::fail(format_args!("copies could not be sent on the copy queue ({e})")),
     }
 }
 
@@ -375,14 +383,22 @@ fn observe(q: &Queue) {
 }
 
 /// Host queue `queue` runs nothing sent to it from here on before the copy queue has run what it was sent up to
-/// `value` ([`signal`]): a wait on the queue for that value, unless it was told to wait for that much before or
-/// the fence has reached it. Called by the thread that sends a submission's lists, before them.
+/// `value` ([`signal`]): a wait on the queue for that value, unless that queue was told to wait for that much before
+/// or the fence has reached it. Called by the thread that sends a submission's lists, before them.
 pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     if value == 0 {
         return;
     }
     let Some(Some(q)) = QUEUE.get() else { return };
-    let mut waited = q.waited.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = q.waited.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match table.iter().position(|(held, _)| held.as_raw() == queue.as_raw()) {
+        Some(at) => at,
+        None => {
+            table.push((queue.clone(), 0));
+            table.len() - 1
+        }
+    };
+    let waited = &mut table[at].1;
     if value <= *waited {
         return;
     }
@@ -408,6 +424,7 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
 /// PC: the time from the signal is what the copy queue took to run what it was sent.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) || !crate::event_memory::on() {
         return;
     }
@@ -421,14 +438,27 @@ pub(crate) fn line(frames: f64) {
     LAST.store(now, Ordering::Relaxed);
     let n = |v: u64| v as f64 / frames;
     let seen = c[SEEN].max(1) as f64;
+    let mb = |v: u64| v as f64 / 1e6 / frames;
+    let class = |at: usize| (n(k[2 * at]), mb(k[2 * at + 1]));
+    let [h, o, t, w] = [0, 1, 2, 3].map(class);
     tracing::info!(
         "the fed graphics heap's copy queue per frame: copies queued {:.0}, sent {:.0} ({:.2} MB; {:.0} covered by later \
-         copies left out), {:.1} lists, {:.1} sends, {:.1} fence signals; submissions put behind it {:.1}, of them {:.1} \
-         with the copies not run yet; fence signal to seen done {:.2} ms on average, {:.2} ms longest ({} seen)",
+         copies left out; sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} ({:.2}), of taken \
+         buffers {:.1} ({:.2}), of pieces {:.1} ({:.2})), {:.1} lists, {:.1} sends, {:.1} fence signals; submissions put \
+         behind it {:.1}, of them {:.1} with the copies not run yet; fence signal to seen done {:.2} ms on average, \
+         {:.2} ms longest ({} seen)",
         n(c[QUEUED]),
         n(c[COPIES]),
         c[BYTES] as f64 / 1e6 / frames,
         n(c[LEFT_OUT]),
+        h.0,
+        h.1,
+        o.0,
+        o.1,
+        t.0,
+        t.1,
+        w.0,
+        w.1,
         n(c[LISTS]),
         n(c[SENDS]),
         n(c[SIGNALS]),
@@ -504,7 +534,7 @@ pub(crate) fn behind_tiles(device: &ID3D12Device) {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The runs by the straightforward rule: later copies cover earlier ones, a copy that meets its run begins
@@ -547,6 +577,187 @@ mod tests {
         assert_eq!(runs(&[(1, 5, 10), (1, 0, 10), (1, 10, 10)]), vec![vec![1, 2]]);
         assert_eq!(runs(&[(1, 0, 10), (1, 5, 10)]), vec![vec![0], vec![1]]);
         assert_eq!(runs(&[(1, 0, 10), (1, 10, 10), (1, 5, 10)]), vec![vec![0, 1], vec![2]]);
+    }
+
+    /// The `ExecuteCommandLists` calls and lists of the copy queue since its last line ([`COUNTS`]).
+    pub(crate) fn sends_and_lists() -> (u64, u64) {
+        (COUNTS[SENDS].load(Ordering::Relaxed), COUNTS[LISTS].load(Ordering::Relaxed))
+    }
+
+    /// The copies and bytes sent by class since the last line ([`CLASS_COUNTS`]).
+    pub(crate) fn classes() -> [u64; 2 * COPY_CLASSES] {
+        std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed))
+    }
+
+    /// Signals the copy queue and waits until it has run what it was sent.
+    pub(crate) fn run_all() {
+        let value = signal();
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { q.fence.GetCompletedValue() } < value {
+            assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A buffer of `bytes` in heap `heap`, in state `state`, on the software adapter.
+    pub(crate) fn warp_buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain descriptions that outlive the call.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: bytes,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut made,
+                )
+                .expect("a buffer on the software adapter");
+        }
+        made.expect("a buffer")
+    }
+
+    /// The model's one send per submission (`small_and_heap_send` into `copy_send_refs`): the copies of the fed heap,
+    /// of buffer objects, of taken buffers and of pieces go to the copy queue in one call, one list and one
+    /// `ExecuteCommandLists`, counted by class.
+    #[test]
+    fn copies_of_every_class_go_in_one_send_counted_by_class() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 4096, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let cards: Vec<ID3D12Resource> =
+            (0..4).map(|_| warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_STATE_COMMON)).collect();
+        let copy = |class, to: usize, offset, at, len| CopyRef { class, to: &cards[to], from: &upload, offset, at, len };
+        let copies = [
+            copy(CopyClass::Pieces, 0, 0, 0, 256),
+            copy(CopyClass::Object, 1, 256, 0, 512),
+            copy(CopyClass::Taken, 2, 768, 0, 128),
+            copy(CopyClass::Heap, 3, 1024, 1024, 64),
+            copy(CopyClass::Heap, 3, 1088, 2048, 32),
+        ];
+        let sends = COUNTS[SENDS].load(Ordering::Relaxed);
+        let lists = COUNTS[LISTS].load(Ordering::Relaxed);
+        let classes: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed));
+        assert!(send(&device, u64::MAX, &copies));
+        assert_eq!(COUNTS[SENDS].load(Ordering::Relaxed) - sends, 1, "one ExecuteCommandLists");
+        assert_eq!(COUNTS[LISTS].load(Ordering::Relaxed) - lists, 1, "one list");
+        let by_class: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed) - classes[i]);
+        // (Copies, bytes) of the heap, objects, taken buffers and pieces.
+        assert_eq!(by_class, [2, 96, 1, 512, 1, 128, 1, 256]);
+        // The card is done with the buffers before they go.
+        let value = signal();
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { q.fence.GetCompletedValue() } < value {
+            assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The model's `copy_send_refs`: copies in two runs (the second writes a byte the first writes) go in one list,
+    /// a barrier between the runs, and one `ExecuteCommandLists`, where the list takes the barrier.
+    #[test]
+    fn two_runs_go_in_one_list() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copies = [
+            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 0, len: 64 },
+            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 128, at: 32, len: 64 },
+        ];
+        assert_eq!(runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>()).len(), 2);
+        // Whether a list of the copy queue's type takes a global barrier here.
+        // SAFETY: plain creation.
+        let probe: ID3D12GraphicsCommandList = unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).expect("an allocator");
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).expect("a list")
+        };
+        let barrier = probe.cast::<ID3D12GraphicsCommandList7>().is_ok();
+        let (sends, lists) = sends_and_lists();
+        assert!(send(&device, u64::MAX, &copies));
+        let (sends_now, lists_now) = sends_and_lists();
+        let one = if barrier { 1 } else { 2 };
+        assert_eq!((sends_now - sends, lists_now - lists), (one, one), "barrier between runs: {barrier}");
+        run_all();
+    }
+
+    /// The model's `copy_send_refs`: copies that follow each other in their upload buffer and their destination are
+    /// joined only within one class, so that each class's count stays its own.
+    #[test]
+    fn copies_of_two_classes_are_not_joined() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copies = [
+            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 0, len: 64 },
+            CopyRef { class: CopyClass::Taken, to: &card, from: &upload, offset: 64, at: 64, len: 64 },
+            CopyRef { class: CopyClass::Taken, to: &card, from: &upload, offset: 128, at: 128, len: 64 },
+        ];
+        let copied = COUNTS[COPIES].load(Ordering::Relaxed);
+        let classes: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed));
+        assert!(send(&device, u64::MAX, &copies));
+        assert_eq!(COUNTS[COPIES].load(Ordering::Relaxed) - copied, 2, "the taken pair joined, not the heap's");
+        let by_class: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed) - classes[i]);
+        assert_eq!(by_class, [1, 64, 0, 0, 1, 128, 0, 0]);
+        let value = signal();
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { q.fence.GetCompletedValue() } < value {
+            assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The model's `behind_copies`: the value waited for is kept by queue, so a second host queue is put behind the
+    /// copies too, and a queue told to wait for a value is not told again.
+    #[test]
+    fn each_host_queue_is_put_behind_the_copies_once() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 0, len: 256 };
+        assert!(send(&device, u64::MAX, &[copy]));
+        let value = signal();
+        assert_ne!(value, 0);
+        let direct = || -> ID3D12CommandQueue {
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }
+                .expect("a queue on the software adapter")
+        };
+        let (one, two) = (direct(), direct());
+        let before = COUNTS[BEHIND].load(Ordering::Relaxed);
+        behind(&one, value);
+        behind(&two, value);
+        behind(&one, value);
+        assert_eq!(COUNTS[BEHIND].load(Ordering::Relaxed) - before, 2, "each queue once");
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { q.fence.GetCompletedValue() } < value {
+            assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
+            std::thread::yield_now();
+        }
     }
 
     #[test]
