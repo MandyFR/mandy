@@ -1080,51 +1080,109 @@ of the heap's copy (a host typed view begins a whole number of elements into its
 made as the model makes it (its `buffer_srv_on`): on a buffer of the same bytes on the element's grid
 (`Shadow::on_element`: a buffer placed in the copy's host heap from another 64 KiB line, from the `LEAD` lines below the
 copy for a view in its first lines), from the element `on_element` gives, with that buffer's bytes as its width, and the
-slot keeps that buffer. A view no grid has on an element (a power-of-two element: a 64 KiB line keeps the residue) is
-null, the model's answer (`OFF_ELEMENT_NO_ALIAS`); an unordered typed view off its element is null, as the model's
-(`buffer_uav`, `OFF_ELEMENT`). The grid branch is in `buffer_srv`, under `make`, which makes both the title's slots and the
-staged views (`stage::make_kept`, `Mine::frame`), so both take the same answer, as in the model.
+slot keeps that buffer. A view no grid has on an element is null, the model's answer (`OFF_ELEMENT_NO_ALIAS`): one of a
+power-of-two element, which a 64 KiB line keeps off it (in practice 8 and 16 bytes: a view of 1, 2 or 4-byte elements
+that begins on 4 bytes is on its element), and one of 12-byte elements whose first byte is not on 4 bytes. An unordered
+typed view off its element is null, as the model's (`buffer_uav`, `OFF_ELEMENT`). The grid branch is in `buffer_srv`,
+under `make`, which makes both the title's slots and the staged views (`stage::make_kept`, `Mine::frame`), so both take
+the same answer, as in the model. It is taken by typed views only (no stride, not raw), as `view_home`'s gate: see
+"Where ours differs".
 
 - The gate: only the fed heap's copy has grids (`Shadow::fed_copy`, made by `heapfeed::fed_for` with the switch on). For
   any other copy nothing changes: `view_home` runs as before, and `on_element` answers none at once where the null was
   before. Without the switch no copy has grids.
+- What changes with the switch on. Before the port, each of these views was made on a copy of its own bytes
+  (`view_home`, `shadow::exact`), filled from title memory at its first refresh: right for bytes the CPU wrote before the
+  view was made (the constants the title writes at a new ring place each frame), stale for bytes it wrote after and for
+  everything shaders wrote in the card buffer (below). Now, as the model:
+  - a typed shader view of 12-byte elements off its element reads the card buffer's bytes, on the grid;
+  - a typed shader view of 8- or 16-byte elements off its element has no grid: it is null and reads zeros, where its
+    copy was right for the CPU's bytes;
+  - every typed unordered view off its element is null and its writes are dropped. Its copy was an unordered buffer
+    that took them; they went back into title memory and reached the card buffer through the feed one submission
+    late, and a typed shader view of the same bytes read them in that copy.
+
+  Both nulls can change pictures. Before the port the warnings "buffer view not on an element of its host copy" and
+  "unordered buffer view not on an element of its host copy" could not fire for the fed heap's typed views; now they
+  can, and the frame line counts these views (below), so that a picture difference in a run can be put on the nulls or
+  on the grid.
 - Where ours differs:
   - Ours makes a buffer view off its copy's elements on a copy of its own bytes (`view_home`, `shadow::exact`, ours alone,
     for every copy; `LEONIDA_VIEW_BYTES`); the model has no such copy. A typed view of the fed heap no longer takes one:
     `view_home` answers the fed heap's copy for it, and so does `buffer_copy_by`, so the copy a list refreshes and keeps
     and the copy a staged view resolves is the fed heap's, which nothing copies. That copy of its own bytes was a mirror
-    of title memory that nothing brought up to date (`watch::writes` says nothing written in the fed part) and that held
-    nothing shaders wrote in the card buffer: before this port, with the switch on, such a shader view read stale title
-    memory, and such an unordered view wrote a copy whose writes reached the fed heap only through title memory. Now the
-    shader view reads the card buffer's bytes and the unordered view is null (the model's). Every other copy keeps ours'
-    copies of a view's own bytes.
-  - Raw and structured views of the fed heap still go through `view_home` in a title slot: a raw view off 16 bytes, and on
-    a host without raw twins a structured one off 16 bytes and off its stride, get that same stale mirror. The lists read
-    such views by their place in the heap view (`BYTES_IN_HEAP`, `stage::carry`); a pick from the view heap that names a
-    title slot reads the mirror. Not changed here: the model's answer for them is its `raw_window`'s shift, which ours
-    carries with the raw twins, and hosts without twins have none.
+    of title memory that nothing brought up to date after its first fill (`watch::writes` says nothing written in the
+    fed part) and that held nothing shaders wrote in the card buffer. Every other copy keeps ours' copies of a view's own
+    bytes.
+  - The grid branch is limited to typed views (`buffer_srv` asks the title's view for no stride and no raw flag, as
+    `view_home`'s gate does). The model takes it for any view its `raw_window` does not make raw: a typed view, or an
+    untyped one whose bytes do not begin on 4 bytes, which no grid of an element on 4 bytes has on an element. Ours'
+    `raw_window` takes structured views on 16 bytes only, so a structured view off 16 bytes that `view_home` leaves on the
+    fed heap's copy (with `LEONIDA_VIEW_BYTES=0`, or where no copy of its own bytes is made: over 64 MiB or not on 4
+    bytes) would reach the branch and be made structured on a grid's buffer, which the model never does. It is null
+    instead, as before the port.
+  - Raw and structured views of the fed heap still go through `view_home`, on every host: a raw view off 16 bytes (the
+    raw branch of `off_elements` does not ask about raw twins), and a structured one off 16 bytes and off its stride
+    (with the default settings `view_home` takes the host for one with raw twins, unless `LEONIDA_STRUCTURED_BYTES=1`),
+    get a copy of their own bytes: the same stale mirror, wrong where a slot shows the same bytes while the title
+    rewrites them, and always for bytes shaders wrote in the fed heap. The tables' views read such bytes by their place
+    in the heap view (`BYTES_IN_HEAP`, `stage::carry`, `fed_bytes`); a pick from the view heap that names a title slot, a
+    single slot of a list (`Got::Direct`) and a kept view whose record carries no bytes read the mirror. Not changed here.
+    The model has no such copy: its `buffer_srv_on` makes every untyped view that begins on 4 bytes a raw view of the fed
+    heap's copy from the 16 bytes at or below (`raw_window`), with the bytes it begins early by in the heap's table of
+    shifts, which its programs add (`shifted`). Ours' raw twins do not carry that for the fed heap (a raw view off 16
+    bytes takes the mirror on a host with twins too). Porting it means these views made raw on the fed heap's copy with
+    the shift in the slot's word (`with_twin_bias`, `write_shift`), and on a host without twins (the 3090) the translator
+    adding it for raw reads through a pick's main slot (the model's `shifted`), which changes the shader cache.
   - Where the heap has raw twins (2^22 views; not the 3090), the twin of a view on the grid is made on the grid's buffer,
     from the 16 bytes at or below the view's first byte (`twin_window`, `settle_twin`, its bias in `TWIN_BIAS`): the model
     has no twins.
   - The model's clamp of a view's elements to its buffer (`elements_inside`) and its float view of a typeless typed view
     (`typeless_as_float`) are not ported: a view past its buffer's end is refused (`buffer_view_ok`), as before.
-  - The model's diagnostics counts at this place (`nullviews::BUFFER_MADE`'s `MADE_ON_GRID`, `left_null`, `null_buffer`)
-    are not made: nothing here reports `nullviews`' lines.
+  - The model's diagnostics counts at this place are three plain counters here, in every build (`shadow::GRID_VIEWS`),
+    printed per frame on the line of views off their copy's elements (`shadow::exact_line`, with the frame line) when one
+    is not zero: typed shader views of the fed heap made on the element's grid (counted once made; the model's
+    `MADE_ON_GRID` counts the grid's answer, before the view's check), those left null for want of a grid
+    (`OFF_ELEMENT_NO_ALIAS`), and typed unordered views of the fed heap left null off their element (`OFF_ELEMENT`).
+    `MADE_ON_GRID_12`, `left_null`'s records and the other reasons of `null_buffer` are not made: nothing here reports
+    `nullviews`' lines.
+  - In diagnostics builds, the heap pass's count of title slots that show another host buffer than the copy it brings up
+    to date for them (`draw::HEAP_VIEWS_ELSEWHERE`, `HostHeap::shows`) takes a buffer on the copy's grid for the copy
+    (`Shadow::is_shown_by`). The model's `shows` compares with the copy's own buffer only, so with the switch on it
+    counts every typed view made on a grid there, a false alarm; ours keeps the count at 0 while the pass and the slots
+    agree, as its note says.
 - Device safety: the view is checked against the grid's buffer (`buffer_view_ok`, its width `LEAD` plus the copy's bytes
   on 64 KiB, less the heap byte the buffer starts at), so it lies inside that buffer, and the buffer inside the copy's
   host heap (the fed part is 0xae0_0000 bytes, a multiple of 64 KiB; a placement past the heap's end would be refused by
   the runtime, `uav_buffer_from` answering none: a null view). The view's first byte is a whole number of elements into
   the grid's buffer (`grid_start`). No aliasing barrier is recorded between the card buffer and a grid's buffer, as in the
   model (the bytes are read where they lie).
-- Tests (`descriptor::host::fed_grid_tests`, and `descriptor::stage`
-  `a_typed_view_off_its_element_in_the_fed_heap_is_staged_as_it_is_made_fresh`; each alone in a child process, with the
-  switch on over a fed heap of the test's made by the run's path, `heapfeed::fed_alone`, or off): a typed view of 12-byte
-  elements 8 bytes past an element is made on the buffer from the line below the copy, with the descriptor of that view
-  made by hand at the model's element; one of 8-byte elements 4 bytes past is null; an unordered one is null; its twin is
-  the raw view of the grid's buffer from the 16 bytes at or below; a dispatch on the card reads the card buffer's bytes at
-  the view's place, not title memory's; its staged view keeps the grid's buffer, resolves the fed heap's copy and holds
-  the descriptor of a fresh making (all red before: made on a copy of the view's own bytes); with the switch off, such a
-  view still gets a copy of its own bytes (a guard: it fails when the gate is dropped).
+- Tests (`descriptor::host::fed_grid_tests`, and in `descriptor::stage`
+  `a_typed_view_off_its_element_in_the_fed_heap_is_staged_as_it_is_made_fresh` and
+  `a_typed_view_off_its_element_in_the_fed_heap_carried_at_its_making_is_framed_on_the_grid`; each alone in a child
+  process, with the switch on over a fed heap of the test's made by the run's path, `heapfeed::fed_alone` or
+  `heapfeed::fed_over`, or off):
+  - a typed view of 12-byte elements 8 bytes past an element is made on the buffer from the line below the copy, with the
+    descriptor of that view made by hand at the model's element; one of 8-byte elements 4 bytes past is null; an
+    unordered one is null; its twin is the raw view of the grid's buffer from the 16 bytes at or below; a dispatch on the
+    card reads the card buffer's bytes at the view's place, not title memory's; its staged view keeps the grid's buffer,
+    resolves the fed heap's copy and holds the descriptor of a fresh making (all red before: made on a copy of the
+    view's own bytes);
+  - made at the title's making in the graphics heap (`stage::carry`, `Mine::frame`, the run's path for a view of
+    per-frame memory), it is made in a slot of the thread's set, which keeps the grid's buffer, its record carries the
+    slot, a take finds it with the fed heap's copy resolved, and the slot holds the descriptor of a fresh making (it fails
+    where the set keeps another buffer than the view is made on);
+  - a view on a grid from a line above the copy's start (a buffer shorter than the copy's) that ends at the copy's end is
+    made on it, and one an element longer is refused, not made past the buffer's end;
+  - raw and structured views off 16 bytes keep their copies of their own bytes (they fail where `view_home`'s gate takes
+    either), and a structured view left on the fed heap's copy (`LEONIDA_VIEW_BYTES=0`) is null, not made on a grid (red
+    before);
+  - the frame line's counts: a view made on a grid, one null for want of a grid and an unordered one null are counted, a
+    view on the copy's own element is not (red before); in diagnostics builds, a slot made on the grid shows the fed
+    heap's copy for `HEAP_VIEWS_ELSEWHERE`, and one made on a copy of its own bytes does not (red before);
+  - with the switch off, such a view still gets a copy of its own bytes (a guard: it fails when the gate is dropped);
+  - the tests' other fed heap (`heapfeed::fed_for_test`, of `draw::lists`' tests) lies `LEAD` up a heap of its own, as
+    in a run, so a grid's buffer can be placed below it (red before: the copy lay at its heap's first byte).
 - Not tested: a translated program's typed read of such a view through a list (the dispatch reads it through a table of
   its own), a host with raw twins (the twin is checked by its descriptor only), and no game run.
 
