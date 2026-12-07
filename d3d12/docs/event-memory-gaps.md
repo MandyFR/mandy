@@ -1073,17 +1073,22 @@ no caller, and the module keeps its `allow(dead_code)`).
     Carved only with the event memory on and the draw's binds in (`stage::bound`, false until the binds take the
     staged views: until then the lists of the draws still take dynamic slots for every fresh table, and nothing would
     read the region), and only by the view heap that gives it (`stage::region_given`: a later heap keeps its dynamic
-    slots whole). With the event memory off the dynamic slots are as before. Decided against taking the region from
+    slots whole; two heaps made at once after the binds are in could both carve, and the one `use_region` refuses
+    loses those slots, said by its warning). With the event memory off the dynamic slots are as before. Decided against taking the region from
     the title's slots on a host capped at 1,000,000 views (as `LEONIDA_DYNAMIC_SLOTS` takes dynamic slots there):
     the title's slots reach about 720,000 of the 999,999 there (`DYNAMIC`'s note) and the dynamic slots take 262,144
     of the rest, so about 17,800 are left, not the model's 2^18 nor 2^17. Once the binds name staged views, a table
     no longer takes dynamic slots at every draw, and the 2^17 left to the lists are the model's single slots. (A run
     of the earlier carving, 43c683eb8, diagnostics, `check`, 180 s on that host, refused no table at up to 181 tables
-    a frame; 2^18 had run out there before at 12,000 to 16,600 tables a frame, `dynamic_slots`' note.) A staging
+    a frame; 2^18 had run out there before at 12,000 to 16,600 tables a frame, `dynamic_slots`' note: that run does
+    not show that 2^17 is enough where a scene takes that many, which stays open until the binds are in and a run
+    with them measures it.) A staging
     slot's raw twin is heap slot `base + slot + raw` (`stage::twin`, where the heap has twins: not on a host capped
     at 1,000,000 views): the making writes it for a buffer's or a constant view, and a slot made of any other view
     (a texture's, the title's null view) gets a null raw view there (`host::twin_settled`, `null_twin`), as a dynamic
-    slot's twin is cleared (`clear_twin`); the model has no twins (its `Heap` keeps `shifts`, ours `raw` beside
+    slot's twin is cleared (`clear_twin`; on a host capped at 1,000,000 views the region has no twins, so no device
+    test here reaches those calls through `make_kept` or `Mine::frame`: `twin_settled` is tested alone); the model has
+    no twins (its `Heap` keeps `shifts`, ours `raw` beside
     them). `Heap::new` is the model's `use_region` body taken out for the tests. `Shifts` is our view
     heap's strides table (`SLOT_STRIDES`) for the region's slots, not a table of shifts of its own (below).
   - `host::make` → `(resource, shift)` (done, the model's signature and answer). Its making is ours,
@@ -1112,12 +1117,18 @@ no caller, and the module keeps its `allow(dead_code)`).
       the one `alias_of` finds; a host copy is castable to R9G9B9E5 alone (`castable_r9g9b9e5`, ours has no list of
       casts per copy), the one format the pair table names. It holds the written texture it answers with (`Held`,
       pinned under the targets' lock as `alias_of` pins), and the making keeps it while it makes the view: imposed,
-      ours's title threads release a texture once its last use is recorded, while another thread may still be making
+      our title threads release a texture once its last use is recorded, while another thread may still be making
       a view of it (the model uses it unheld after the lock). For the same reason only a making asks for the cast
-      (`placed_texture_with(view, true)`): `placed_texture` for a use, and so `texture_use`, takes no cast (the view of
-      the texture made for the memory; `TextureSide::cast` is then never set), where the model's uses ask too; this
-      also spares a use the targets' lock.
-    - `TextureSide::alias`: ours's `alias_of` holds the texture it finds while its answer lives (`Held`); the side
+      (`placed_texture_with(view, true)`, and `texture_use(view, true)` from `make_kept`, which keeps the hold while
+      it finds the side: a staged cast view keeps the model's `TextureUse`, the written texture, said cast): a use
+      (`placed_texture`, `texture_use(view, false)`) takes no cast and sees the texture made for the memory, where the
+      model's uses ask too; this also spares a use the targets' lock. So `draw`'s `readable` for a title slot the
+      host heap made by a cast sees the texture made for the memory, and asks for the written texture in a
+      shader-read state only through `cast_alias_of` of that texture, which finds the same written texture by
+      default but not with `LEONIDA_ALIAS_COPY=0` or `=1`, in a `LEONIDA_AB` turn with `LEONIDA_ALIAS_CAST` off, or in
+      a draw that writes that texture (`draw_writes_texture`): with the event memory on those are not supported (the
+      slot then reads the written texture in the state its writer left it in).
+    - `TextureSide::alias`: our `alias_of` holds the texture it finds while its answer lives (`Held`); the side
       keeps its address alone, as the model's unheld answer.
     - The model's `texture_check` (diagnostics: a kept `TextureUse` compared at every use) comes with the draw's binds,
       which are its only caller.
@@ -1167,7 +1178,7 @@ no caller, and the module keeps its `allow(dead_code)`).
       lock as the model's): a buffer's registration (and the taken entries it replaces), its release, a taken
       buffer let go, a window made (three places in `loose`), and a buffer object leaving its class
       (`event_bufobj::leave`, the model's `bufobj` leave). Ours also tells it where it lets go what lay in place
-      (`shadow::in_place_let_go`). Not mapped: the model's replacement of an entry's stale copy in `lookup` (ours makes
+      (`shadow::in_place_let_go`; the one call no test reaches: it needs a copy in place). Not mapped: the model's replacement of an entry's stale copy in `lookup` (ours makes
       an entry's copy once; what replaces one is `in_place_let_go`, above) and its letting go of a buffer object's
       entries (`let_go_object`: ours keeps no buffer objects in the copies' table, their copies are `objfeed`'s).
       `carry` is the model's: with the event memory on, a view of the fed heap's bytes carries their place and a view

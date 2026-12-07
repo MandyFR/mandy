@@ -1405,8 +1405,9 @@ impl Views {
     }
 
     /// `resource` was released: the entries naming it are free for reuse,
-    /// each under a new generation, which `freed` is told with the entry.
-    fn forget(&mut self, resource: usize, mut freed: impl FnMut(u32, u32)) {
+    /// each under a new generation, which `freed` is told with the entry and
+    /// the generation that ended.
+    fn forget(&mut self, resource: usize, mut freed: impl FnMut(u32, u32, u32)) {
         let Some(entries) = self.by_resource.remove(&resource) else {
             return;
         };
@@ -1420,7 +1421,7 @@ impl Views {
             self.index.remove(&view);
             // (Below the bits that say a record is no table entry.)
             self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-            freed(i, self.list[i as usize].1);
+            freed(i, generation, self.list[i as usize].1);
             // The view's other resource (a counter) keeps a stale entry, which
             // `forget` of that resource skips.
             self.free.push(i);
@@ -1496,13 +1497,14 @@ impl ViewsWrite {
 
     /// [`Views::forget`]; every entry it frees is published as free.
     fn forget(&mut self, resource: usize) {
-        self.0.forget(resource, |i, generation| {
+        self.0.forget(resource, |i, ended, generation| {
             view_generation_set(i, generation);
             PUBLISHED.entry_freed(i, generation);
             // Under the lock: a staged view made of the entry after this asks
-            // for its generation and finds the new one. (Only with the event memory on: views are staged only then.)
+            // for its generation and finds the new one; the one of the generation that ended answers no more, as
+            // the model's. (Only with the event memory on: views are staged only then.)
             if crate::event_memory::on() {
-                stage::forgot(i, generation);
+                stage::forgot(i, ended);
             }
         });
     }
@@ -4081,7 +4083,7 @@ mod tests {
             })
         };
         let forget = |views: &mut Views, resource: usize| {
-            views.forget(resource, |i, generation| {
+            views.forget(resource, |i, _, generation| {
                 told.set((told.get().0, told.get().1 + 1));
                 published.entry_freed(i, generation);
             });

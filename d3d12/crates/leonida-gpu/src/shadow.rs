@@ -8154,10 +8154,6 @@ pub(crate) enum Registered {
     Taken(bool),
 }
 
-/// A title buffer exists at `start` (`len` bytes). Inside the title's creation of a buffer the write-combined heap
-/// gives to the GPU (`crate::wcheap::registering`), it is taken here, before anything can ask for its copy: a copy
-/// of another title buffer still registered over its bytes (the buffer that had the address before, kept past its
-/// release) is let go first.
 /// The host copy that answers for `[start, end)` may be another from now on: told to the staged views
 /// (`crate::descriptor::stage::changed`, which makes those it meets again), with the event memory on (the views are
 /// staged only then). Under the copies' table lock where the model tells it so: no find sees the new table with the
@@ -8168,6 +8164,10 @@ fn answer_changed(start: u64, end: u64) {
     }
 }
 
+/// A title buffer exists at `start` (`len` bytes). Inside the title's creation of a buffer the write-combined heap
+/// gives to the GPU (`crate::wcheap::registering`), it is taken here, before anything can ask for its copy: a copy
+/// of another title buffer still registered over its bytes (the buffer that had the address before, kept past its
+/// release) is let go first.
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let class = crate::wcheap::registering(start as usize, len as usize);
     insert(resource, start, len, class);
@@ -10497,6 +10497,36 @@ mod stage_change_tests {
         super::register(0x5150, start + 0x10_0000, 0x1000);
         super::unregister(0x5150, start + 0x10_0000);
         assert!(!told_since(before).iter().any(|c| c.0 == start + 0x10_0000), "nothing told with the switch off");
+    }
+
+    /// With the event memory on, a taken buffer registered over another takes over its entry (the other's range told
+    /// as it goes, its own as it comes), and its letting go is told.
+    #[test]
+    fn a_taken_buffers_takeover_and_its_letting_go_are_told_with_the_switch_on() {
+        // An address no other test uses.
+        let start = 0x7410_0000_0000u64;
+        crate::event_memory::ON_IN_TEST.set(true);
+        let before = crate::descriptor::stage::seq();
+        super::insert(0x5151, start, 0x2000, super::Registered::Taken(false));
+        super::insert(0x5152, start + 0x1000, 0x1000, super::Registered::Taken(false));
+        assert!(super::let_go_taken(start + 0x1000), "the second was there");
+        crate::event_memory::ON_IN_TEST.set(false);
+        let told = told_since(before);
+        let times = |c: (u64, u64)| told.iter().filter(|&&t| t == c).count();
+        assert_eq!(times((start, start + 0x2000)), 2, "the first registered, then taken over: {told:x?}");
+        assert_eq!(times((start + 0x1000, start + 0x2000)), 2, "the second registered, then let go: {told:x?}");
+    }
+
+    /// A buffer object leaving its class is told to the staged views (objects exist only with the event memory on).
+    #[test]
+    fn a_buffer_object_leaving_its_class_is_told() {
+        // An address no other test uses.
+        let start = 0x7420_0000_0000usize;
+        let object = crate::event_bufobj::Object::new(start, 0x1000, 0, 0, crate::event_bufobj::Heap::WcHeap, false);
+        let before = crate::descriptor::stage::seq();
+        object.leave(crate::event_bufobj::Leave::LayerWrite);
+        let told = told_since(before);
+        assert!(told.contains(&(start as u64, start as u64 + 0x1000)), "{told:x?}");
     }
 
     /// With the event memory on, a window of memory outside buffers made for an ask is told to the staged views.
