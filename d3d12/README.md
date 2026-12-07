@@ -742,8 +742,10 @@ commits taken from elsewhere name the commit and its author.
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (GPL-3.0-or-later), by gamingwithhomie and cnf:
   the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue,
   with the owner's written agreement to credit them here and in no file header.
-- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
+- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) by ivall and the XCL team: its decoder of the console
+  CPU's instructions (`insn.rs`, unchanged as `leonida-loader/src/console_insn_decode.rs`) and its emulation of
+  those a PC's CPU lacks (`eh.rs` `emulate_console_only`, in `console_insn.rs`) are ported here; it was also read
+  for how the same title behaves under another layer.
 - **[D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator)** by AMD (MIT, v3.3.0 as
   released): vendored unchanged in `crates/leonida-gpu/d3d12ma/` with its `LICENSE.txt` and `NOTICES.txt`, for the
   placement of textures in heaps (`texheap`, with the layer's C functions over it in `shim.cpp`).
