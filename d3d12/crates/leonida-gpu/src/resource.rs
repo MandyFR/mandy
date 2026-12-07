@@ -1332,7 +1332,7 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 #[cfg(windows)]
-type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
+pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
@@ -2043,6 +2043,107 @@ fn fills(desc: &ResourceDesc) -> bool {
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
+}
+
+/// Whether `d` describes a texture of a counted level chain and layers
+/// and one sample (a level count of 0 asks for a full chain: not counted
+/// here).
+#[cfg(windows)]
+fn one_texture(d: &ResourceDesc) -> bool {
+    d.dimension != BUFFER && d.mip_levels >= 1 && d.depth_or_array_size >= 1 && d.sample_count <= 1
+}
+
+/// Whether a texture the host writes, described by `written`, and a view's
+/// texture placed in its memory, described by `read`, have the same
+/// dimension, size, levels and layers and uncompressed texels of one width
+/// ([`alias_of`], [`cast_at`]).
+#[cfg(windows)]
+fn same_shape(written: &ResourceDesc, read: &ResourceDesc) -> bool {
+    const DEPTH: u32 = 0x2;
+    one_texture(written)
+        && written.dimension == read.dimension
+        && written.width == read.width
+        && written.height == read.height
+        && written.mip_levels == read.mip_levels
+        && written.depth_or_array_size == read.depth_or_array_size
+        && written.flags & DEPTH == 0
+        && target_format(written.format) == written.format
+        && element(written.format).is_some_and(|e| e.1 == 1 && Some(e) == element(read.format))
+}
+
+/// Why a shader view placed in the memory of a texture the host writes, in
+/// a format the pair table casts that texture's format to
+/// (`crate::formatviews`), is left to the copy ([`cast_at`]).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// A shape [`alias_of`] would not take either.
+    Shape,
+    /// The texture's host copy is not castable to the format (made before
+    /// the rule, without the host's answer, or refused).
+    NotCastable,
+}
+
+/// For a shader view placed at `address` with the resource description
+/// `desc` (words), in `format` (the view's): the title texture the host
+/// writes there, if the pair table casts its format to `format`
+/// (`crate::formatviews`). `Ok`: that texture and its host copy (made now
+/// if it is not: whether it is castable is known only once it is made),
+/// castable to `format`, of the shape [`alias_of`] takes: the view is a
+/// view of it. `Err`: why the view is left to the copy. `None`: no such
+/// pair at that address.
+///
+/// Ours keeps every texture made at an address ([`TARGETS_AT`]): the one
+/// made last is the one [`alias_of`] finds there, and this takes it too. A
+/// host copy is castable to R9G9B9E5 alone (`HostTexture::castable_r9g9b9e5`),
+/// the one format of the pair table.
+#[cfg(windows)]
+pub(crate) fn cast_at(
+    address: u64,
+    desc: &[u32; 14],
+    format: u32,
+) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+    const R9G9B9E5: u32 = 67;
+    // SAFETY: 56 bytes in the description's layout.
+    let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let written = {
+        // Under the table's lock: a texture leaves it before it is freed.
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let written = *targets.get(&address)?.last()? as This;
+        let w = &resource(written).desc;
+        if !crate::formatviews::pair(w.format, format) {
+            return None;
+        }
+        if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
+            return Some(Err(Left::Shape));
+        }
+        written
+    };
+    // shortcut: as for `alias_of`'s answer, the texture is used after the
+    // table's lock is let go: the title releases a texture only after the
+    // lists that name it ran, and rewrites the views placed at it.
+    match hosted(written, true) {
+        Some((copy, _)) if format == R9G9B9E5 && copy.castable_r9g9b9e5 => Some(Ok((written, copy))),
+        _ => Some(Err(Left::NotCastable)),
+    }
+}
+
+/// Whether `this` is a texture [`texture_at`] made for views placed in
+/// memory (not a title object).
+#[cfg(windows)]
+pub(crate) fn made_for_views(this: This) -> bool {
+    !this.is_null() && resource(this).host.placed.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A title texture's host copy and twin, made now if this is its first use,
+/// in one ask ([`hosted`]): what a use passes down to the steps that need
+/// either. Asking is a use.
+#[cfg(windows)]
+pub(crate) fn host_side(this: This) -> Option<Made> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, true)
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -5467,6 +5568,25 @@ pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
 
 #[cfg(test)]
 mod tests {
+    /// No resource has no host side and was made for no views; a view placed where no texture the host writes lies
+    /// is no cast ([`super::cast_at`]); the shapes a cast takes are the alias's ([`super::same_shape`]).
+    #[test]
+    fn a_cast_needs_a_written_texture_of_the_same_shape_at_the_address() {
+        assert!(super::host_side(std::ptr::null_mut()).is_none());
+        assert!(!super::made_for_views(std::ptr::null_mut()));
+        let texture = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, 67, 1, 0, 0, 0, 0];
+        // An address no test places a texture at.
+        assert!(super::cast_at(0x7e00_0000_0000, &texture, 67).is_none());
+        // SAFETY: 56 bytes in the description's layout.
+        let desc = |words: [u32; 14]| unsafe { words.as_ptr().cast::<super::ResourceDesc>().read_unaligned() };
+        let written = desc([3, 0, 0, 0, 8, 0, 8, 0x1_0001, 42, 1, 0, 0, 0x4, 0]);
+        let read = desc(texture);
+        assert!(super::one_texture(&read));
+        assert!(super::same_shape(&written, &read));
+        let wider = desc([3, 0, 0, 0, 16, 0, 8, 0x1_0001, 67, 1, 0, 0, 0, 0]);
+        assert!(!super::same_shape(&written, &wider));
+    }
+
     /// A first level's base level is worked out once and kept; level 0 and those past 16 are not kept.
     #[test]
     fn a_base_level_is_worked_out_once() {

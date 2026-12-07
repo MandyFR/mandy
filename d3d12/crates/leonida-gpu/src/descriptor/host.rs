@@ -6803,7 +6803,10 @@ fn make_twinned_info(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, false, desc.as_mut().map(|d| &mut d.Format), false) {
+                // (A view the event memory cast over a texture the host writes, `placed_texture_with`: in the format its
+                // copy was made castable to.)
+                let castable = copy.castable_r9g9b9e5 && crate::event_memory::on();
+                if !fits(texture, castable, desc.as_mut().map(|d| &mut d.Format), false) {
                     return (None, cast_candidate);
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -6945,7 +6948,7 @@ fn make_twinned_info(
             if crate::event_memory::on() && crate::texevents::takes(view) {
                 return (make_event(view, at).map(|(kept, _)| kept), None);
             }
-            if let Some(view) = placed_texture(view) {
+            if let Some(view) = placed_texture_with(view, true) {
                 return make_twinned_info(&view, at, twin);
             }
             const BUFFER: u32 = 1;
@@ -7541,19 +7544,200 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
+    placed_texture_with(view, false)
+}
+
+/// [`placed_texture`]; `making`: for the making of a slot, counted. With `LEONIDA_EVENT_MEMORY`, a view in another
+/// format of the memory of a texture the host writes, that the pair table casts (`crate::formatviews`), is a view of
+/// that texture (`crate::resource::cast_at`), as the model's; without, ours casts such views where they are made
+/// (`crate::resource::cast_alias_of`).
+fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     const BUFFER: u32 = 1;
+    use crate::formatviews::{N, add};
     let View::Placed(false, resource, desc) = view else {
         return None;
     };
     // The registry's views lie where no texture the host writes does (`crate::texevents::takes`): none of them is
-    // a view of a texture made for placed memory (`LEONIDA_EVENT_MEMORY`).
-    if resource[0] == BUFFER || (crate::event_memory::on() && crate::texevents::takes(view)) {
+    // a view of a texture made for placed memory (`LEONIDA_EVENT_MEMORY`), nor a cast view.
+    let events = crate::event_memory::on();
+    if resource[0] == BUFFER || (events && crate::texevents::takes(view)) {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let words: Option<[u32; 10]> = desc[..10].try_into().ok();
+    // The view's format, or the description's if it names none.
+    let format = if desc[0] != 0 { desc[0] } else { resource[8] };
+    match crate::resource::cast_at(address, resource, format).filter(|_| events) {
+        Some(Ok((written, _copy))) => {
+            // (The model also notes the copy viewed in its format, for the count of castable textures alive, which
+            // ours does not keep.)
+            if making {
+                add(N::Views, 1);
+            }
+            return Some(View::Shader(written as usize, words));
+        }
+        Some(Err(why)) if making => add(
+            match why {
+                crate::resource::Left::Shape => N::LeftShape,
+                crate::resource::Left::NotCastable => N::LeftNotCastable,
+            },
+            1,
+        ),
+        _ => {}
+    }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    Some(View::Shader(texture as usize, words))
+}
+
+/// What a use of a texture view finds the view to be (`crate::draw`'s
+/// `readable`): the view a placed one stands for, and that view's texture on
+/// the host. A staged view of a texture keeps it from its making
+/// (`super::stage`'s `Kept`), and a use of it does only what belongs to the
+/// list. It is a property of the view while the staged view answers:
+/// - a placed view's answer, a cast, an alias and whether the title's
+///   events take the view are found by what lies at the view's address (a
+///   texture the host writes, a texture object), and each change there is
+///   told (`crate::resource`'s `object_changed`), which makes the staged
+///   views of that address again (`super::stage::changed`);
+/// - a host copy is made once, with its twin, before the staged view's own
+///   host view is made of it, and is kept until the title releases the
+///   texture, which ends the views of it (`super::stage::forgot`; the
+///   textures made for placed views are kept for the run).
+#[allow(dead_code)] // kept by the staged views (`super::stage`, a later step of the port)
+pub(crate) struct TextureUse {
+    /// A view the title placed, as a view of the texture made for its
+    /// memory or cast over it ([`placed_texture`]); none for any other view.
+    pub(crate) placed: Option<View>,
+    /// The host side of the view (as placed).
+    pub(crate) side: TextureSide,
+}
+
+/// A texture view's host side, as a use asks for it ([`TextureUse`]).
+#[allow(dead_code)] // as `TextureUse`
+#[derive(Default)]
+pub(crate) struct TextureSide {
+    /// A view the title placed in another format that is a view of the
+    /// texture the host writes there (`crate::formatviews`).
+    pub(crate) cast: bool,
+    /// The texture's host copy.
+    pub(crate) copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    /// Of an unordered view of a depth texture: its colour twin, which the
+    /// writes go to (`crate::resource::Twin`).
+    pub(crate) twin: Option<std::sync::Arc<crate::resource::Twin>>,
+    /// Of a shader view of a texture made for a placed view: the texture the
+    /// host writes in the same memory, whose texels it shows
+    /// (`crate::resource::alias_of`).
+    pub(crate) alias: Option<usize>,
+}
+
+impl TextureSide {
+    /// Of `view`, a view as [`placed_texture`] leaves it (`placed`: one it
+    /// gave), found as a use finds it: the host copy is made if it is not
+    /// yet. Empty for a view of neither kind.
+    pub(crate) fn of(view: &View, placed: bool) -> Self {
+        match view {
+            View::Shader(resource, _) => {
+                let this = *resource as crate::object::This;
+                TextureSide {
+                    cast: placed && !crate::resource::made_for_views(this),
+                    copy: crate::resource::host_side(this).map(|(copy, _)| copy),
+                    twin: None,
+                    // (Ours holds what it finds while its answer lives: the address alone is kept, as the model's.)
+                    alias: crate::resource::alias_of(this).map(|source| source.get() as usize),
+                }
+            }
+            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
+                Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
+                None => TextureSide::default(),
+            },
+            _ => TextureSide::default(),
+        }
+    }
+}
+
+/// What a use of `view` finds it to be ([`TextureUse`]), asked as a use asks,
+/// if it is a view of a texture: a shader or unordered view of one, or a
+/// view the title placed in a texture's memory. None for a view of a buffer
+/// and of nothing.
+#[allow(dead_code)] // as `TextureUse`
+pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
+    const BUFFER: u32 = 1;
+    let placed = placed_texture(view);
+    let shown = placed.as_ref().unwrap_or(view);
+    let texture = match shown {
+        View::Shader(r, _) | View::Unordered(r, ..) => {
+            *r != 0 && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
+        }
+        View::Placed(false, resource, _) => resource[0] != BUFFER,
+        _ => false,
+    };
+    if !texture {
+        return None;
+    }
+    let side = TextureSide::of(shown, placed.is_some());
+    Some(TextureUse { placed, side })
+}
+
+/// Why a placed shader view of a buffer has no [`fed_bytes`].
+#[allow(dead_code)] // told by the staged views' `carry` (`super::stage`, a later step of the port)
+pub(super) enum NotFed {
+    /// Typed: the title gave it a format.
+    Typed,
+    /// The buffer it is of, or the bytes it reads, not wholly in the fed
+    /// heap (or no heap fed, or before its card buffer is made);
+    /// or it reads no bytes.
+    Outside,
+}
+
+/// The bytes the view `resource`, `desc` reads (a placed shader view of a
+/// buffer), their address and length, if the title describes it as raw or
+/// structured and its buffer and they lie in the graphics heap fed in the
+/// card's memory (`crate::heapfeed`).
+///
+/// Every title buffer that lies in the fed heap answers with the fed heap's
+/// one copy (`crate::shadow`'s lookup: a buffer of the heap shares it,
+/// `crate::heapfeed::holding`), made once and kept for the run. The other
+/// classes a lookup answers first lie in other reservations of the title's
+/// (buffer objects and taken buffers in the write-combined and coherent
+/// heaps, the alias pool, the pager's window), and the heap's own title
+/// buffer, registered over all of it, holds the view's buffer. So the bytes
+/// such a view reads are that copy's, at their place in it, whatever the
+/// title registers or releases meanwhile: a list names them by their place
+/// in the heap view (`leonida_shader::emit::BYTES_IN_HEAP`, `crate::draw`)
+/// with no view made and no lookup, and no change can meet them.
+///
+/// Typed views are left to [`make`]: a shader reads them through a typed
+/// handle. The views the title makes at every draw are the raw ones of a
+/// table's fill; its
+/// address binders' are raw, structured or typed as their caller says.
+#[allow(dead_code)] // as `NotFed`
+pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
+    let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+    let desc_host = srv_desc(words);
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc_host.Anonymous.Buffer };
+    // As `buffer_srv` tells the untyped views it makes raw (`raw_window`).
+    let raw = desc_host.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    let structured = desc_host.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0;
+    if !raw && !structured {
+        return Err(NotFed::Typed);
+    }
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    let element = element_size(&desc_host);
+    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
+    let bytes = u64::from(b.NumElements) * element;
+    match u32::try_from(bytes) {
+        Ok(len)
+            if len > 0
+                && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
+                && crate::heapfeed::holds(read, bytes) =>
+        {
+            Ok((read, len))
+        }
+        _ => Err(NotFed::Outside),
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -7837,6 +8021,47 @@ mod tests {
         let view = View::Placed(false, resource, desc);
         assert_eq!(shift_word(&view, 8), with_twin_bias(view_stride_word(&view), 8));
         assert_eq!(shift_word(&view, 8) & leonida_shader::emit::VIEW_BIAS_MASK, 8 << leonida_shader::emit::VIEW_BIAS_SHIFT);
+    }
+
+    /// What a use finds a view to be (`TextureUse`): none for a buffer's view and for the title's null views; for a
+    /// view placed in a texture's memory where the host writes no texture, a view of the texture made for that memory
+    /// (`placed_texture`), no cast, no twin, no alias.
+    #[test]
+    fn a_texture_use_is_found_for_texture_views_alone() {
+        let mut buffer = [0u32; 14];
+        buffer[0] = 1;
+        assert!(texture_use(&View::Placed(false, buffer, [0; 16])).is_none(), "a buffer's view");
+        assert!(texture_use(&View::Shader(0, None)).is_none(), "the title's null view");
+        assert!(texture_use(&View::Unordered(0, 0, None)).is_none());
+        assert!(texture_use(&View::Constant(0x1000, 256)).is_none());
+        // A 2D texture placed where no texture lies (an address no test places one at).
+        let texture = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0x7d00_0000, 0x7d00, 0, 0, 0, 0];
+        let found = texture_use(&View::Placed(false, texture, desc)).expect("a texture's view");
+        if let Some(View::Shader(made, _)) = found.placed {
+            assert!(crate::resource::made_for_views(made as crate::object::This), "made for the placed memory");
+        }
+        assert!(!found.side.cast && found.side.twin.is_none() && found.side.alias.is_none());
+    }
+
+    /// A placed shader view of a buffer reads bytes of the fed heap only if the title describes it as raw or
+    /// structured and its buffer and bytes lie in the fed heap (`fed_bytes`).
+    #[test]
+    fn only_untyped_views_inside_the_fed_heap_read_its_bytes() {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 4096;
+        let mut desc = [0u32; 16];
+        // A typed view (R32_UINT, 42), 16 elements.
+        desc[..9].copy_from_slice(&[42, 1, 5768, 0, 0, 0, 16, 0, 0]);
+        (desc[10], desc[11]) = (0x7c00_0000, 0x7c00);
+        assert!(matches!(fed_bytes(&resource, &desc), Err(NotFed::Typed)));
+        // Raw (R32_TYPELESS, 39, with the raw flag), outside any fed heap.
+        desc[..9].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 16, 0, 1]);
+        assert!(matches!(fed_bytes(&resource, &desc), Err(NotFed::Outside)));
+        // Structured, 8 bytes an element, outside any fed heap.
+        desc[..9].copy_from_slice(&[0, 1, 5768, 0, 0, 0, 16, 8, 0]);
+        assert!(matches!(fed_bytes(&resource, &desc), Err(NotFed::Outside)));
     }
 
     /// A failed making of the gray texture is tried again, but not twice within a second, and a made one is kept.

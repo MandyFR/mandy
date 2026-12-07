@@ -1222,12 +1222,15 @@ pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// them as one 64-bit key per slot). The top two bits of `generation` say
 /// what the other 62 bits are: 0, entry `i` of the table at that
 /// generation; [`CONSTANT`], a constant buffer view, whole; [`PLACED`], a
-/// view of placed memory: its address and the number of its shape.
+/// view of placed memory: its address and the number of its shape; [`MIP`],
+/// a view of a mip handle (`crate::mips`): the handle's bits where a placed
+/// view has its address, and the number of its shape.
 const KIND_SHIFT: u32 = 30;
 /// Table generations stay below the kind bits (and above 0).
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
+const MIP: u32 = 3;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
@@ -1317,6 +1320,28 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// The record words that name the view of the mip handle `handle` with
+/// shape number `shape`: the handle's [`crate::mips::RECORD_BITS`] bits
+/// where a placed view has its address.
+fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
+    const _: () = assert!(crate::mips::RECORD_BITS == PLACED_ADDRESS_BITS);
+    kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
+}
+
+/// The address a placed view's record words name ([`placed_words`]); none for
+/// any other record.
+#[allow(dead_code)] // read by the staged views (`stage`, a later step of the port)
+pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
+    (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
+}
+
+/// The address of the view a placed or mip handle's record names: the bits a
+/// placed view has its address in, read as the handle they carry for a view of
+/// a mip handle ([`mip_words`]).
+fn placed_bits(generation: u32, bits: u64) -> u64 {
+    if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits }
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet (`made` is
     /// then told it); `None` when the shapes are full (the view is then a
@@ -1335,10 +1360,11 @@ impl Views {
         Some(at)
     }
 
-    /// The view of placed memory [`placed_words`] named.
+    /// The view of placed memory [`placed_words`] named, or of a mip handle
+    /// [`mip_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+        let address = placed_bits(generation, payload & ((1 << PLACED_ADDRESS_BITS) - 1));
         let shape = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
         Some(placed_whole(shape, address))
     }
@@ -1417,11 +1443,15 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
+                let handle = crate::mips::is_handle(address);
+                if handle || address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
                     let known = views_read().shape_index.get(&shape).copied();
                     let shape = known.or_else(|| views_write().shape(shape));
                     if let Some(shape) = shape {
+                        if handle {
+                            return mip_words(shape, address);
+                        }
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
@@ -1786,7 +1816,7 @@ impl<const S: usize, const E: usize> Published<S, E> {
         let View::Placed(unordered, resource, mut desc) = slot.held(head)? else {
             return None;
         };
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+        let address = placed_bits(generation, payload & ((1 << PLACED_ADDRESS_BITS) - 1));
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
         Some(View::Placed(unordered, resource, desc))
     }
@@ -1929,7 +1959,7 @@ fn view_remember(i: u32, generation: u32, view: &View) {
 /// [`SHAPES_SEEN`] once read.
 fn placed_at(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
-    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let address = placed_bits(generation, payload & ((1 << PLACED_ADDRESS_BITS) - 1));
     let number = (payload >> PLACED_ADDRESS_BITS) as usize;
     let seen = SHAPES_SEEN.with_borrow(|s| s.get(number).copied().flatten());
     let shape = match seen {
@@ -2323,9 +2353,6 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// compares with must be of one time. Every making holds the slot's lock from its read of the record to the end of its
 /// judgement ([`host::HostHeap::mirror`]); the record and its note are written under that lock
 /// ([`apart_from_makings`]).
-///
-/// Differs from the model: its record kind for a mip handle's view is a table entry here (`words_for`: the handle's
-/// address does not fit a placed view's record).
 fn event_record(handle: u64, view: View) {
     let host = view.clone();
     let [i, generation] = words_for(view);
@@ -2469,7 +2496,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     if list_lock_fast() {
         match generation >> KIND_SHIFT {
             0 => return entry_at(&PUBLISHED, i, generation, false),
-            PLACED => return PUBLISHED.placed(i, generation, false),
+            PLACED | MIP => return PUBLISHED.placed(i, generation, false),
             _ => {}
         }
     }
@@ -2494,8 +2521,8 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             found
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED if cache => placed_at(i, generation),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED | MIP if cache => placed_at(i, generation),
+        PLACED | MIP => views_read().placed_of(i, generation),
         _ => None,
     }
 }
@@ -3013,6 +3040,32 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// A view of a mip handle is named whole in its record (kind [`MIP`]: its shape and the handle's bits where a
+    /// placed view has its address) and read back as the view of that handle; [`placed_address`] answers a view of
+    /// placed memory and no other.
+    #[test]
+    fn a_mip_handles_view_is_named_whole_and_read_back() {
+        // A handle of generation 7, index 0x123 (`crate::mips`).
+        let handle = crate::mips::HANDLE | 7 << 24 | 0x123;
+        let texture = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, handle as u32, (handle >> 32) as u32, 0, 0, 0, 0];
+        let [i, generation] = words_for(View::Placed(false, texture, desc));
+        assert_eq!(generation >> KIND_SHIFT, MIP);
+        let Some(View::Placed(false, resource, read)) = view_at(i, generation) else {
+            panic!("the record names a view of placed memory");
+        };
+        assert_eq!(resource, texture);
+        assert_eq!(u64::from(read[10]) | u64::from(read[11]) << 32, handle, "the handle is read back");
+        assert_eq!(placed_address(i, generation), None, "a handle is no address");
+        let mut placed = desc;
+        (placed[10], placed[11]) = (0x10_0000, 0);
+        let [i, generation] = words_for(View::Placed(false, texture, placed));
+        if generation >> KIND_SHIFT == PLACED {
+            assert_eq!(placed_address(i, generation), Some(0x10_0000));
+        }
+        assert_eq!(placed_address(5, 7), None, "a table entry has no address");
+    }
 
     #[test]
     fn a_record_is_three_words_or_eight_with_what_it_carries() {

@@ -893,9 +893,27 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     region's slots (`Shifts::held`, one word a staging slot, where the model keeps one byte a heap slot), and a slot
     outside the region is not written. The model's table of shifts read by the translator (`t<SLOT_SHIFTS>`) is the
     binds' step.
-  - The texture side of a kept view (`TextureUse`, `TextureSide`, `placed_texture`, `resource::{HostTexture, Twin,
-    host_side, made_for_views, alias_of}`), `shadow::Found`, `Shadow::on_element` (for `fed_bytes`),
-    `regions::{told, graphics_heap}`: none is in the tree. `heapfeed::copy_holding` is (`heapfeed.rs`, the fed heap's
+  - The texture side of a kept view (done): `TextureUse`, `TextureSide` (`of`), `texture_use`, `placed_texture` with
+    `placed_texture_with` (the making counts), `resource::{host_side, made_for_views, Left, cast_at, one_texture,
+    same_shape}`, `NotFed` and `fed_bytes`, the model's. Where ours differs:
+    - `placed_texture_with` takes the model's cast (`cast_at`, the pair table of `formatviews`) with the event memory
+      on only (imposed fork: with it off ours casts placed R9G9B9E5 views where it makes them, `cast_alias_of`,
+      `LEONIDA_ALIAS_CAST`, and placed views are as before); it keeps our `want_level` (levels on demand). The making
+      of a cast view accepts the format its copy was made castable to (`fits` with `castable_r9g9b9e5`, event memory
+      on). The model's `note_cast_view` (the count of castable textures alive with a cast view) is not made: ours keeps
+      no such count (`formatviews`' counts of host textures are not fed).
+    - `cast_at`: ours keeps every texture made at an address (`TARGETS_AT` holds a list), and takes the last one made,
+      the one `alias_of` finds; a host copy is castable to R9G9B9E5 alone (`castable_r9g9b9e5`, ours has no list of
+      casts per copy), the one format the pair table names.
+    - `TextureSide::alias`: ours's `alias_of` holds the texture it finds while its answer lives (`Held`); the side
+      keeps its address alone, as the model's unheld answer.
+    - The model's `texture_check` (diagnostics: a kept `TextureUse` compared at every use) comes with the draw's binds,
+      which are its only caller.
+  - The `MIP` record kind (done): `mip_words`, and `words_for` names a view of a mip handle whole by its shape and the
+    handle's record bits, as the model's (before, a table entry each); `view_at` reads it through our three readers of
+    placed records (the published shapes, the thread's shapes, the table: `placed_bits`, where the model has one
+    `placed_of`). `placed_address` is the model's. Not gated by the event memory: no handle exists without it.
+  - `shadow::Found`, `Shadow::on_element`, `regions::{told, graphics_heap}`: not in the tree. `heapfeed::copy_holding` is (`heapfeed.rs`, the fed heap's
     one copy from `FED`, asked by `shadow::lookup`'s kept answer; see "The one Shadow, step 2"); its callers in
     `descriptor::host` and `draw` are not.
   - The model's per-thread set of views of per-frame memory is a `thread_local!` of an `Arc` (a destructor): it has to
