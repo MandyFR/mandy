@@ -10487,7 +10487,9 @@ mod found_table_tests {
     fn a_thread_finds_its_own_answer_while_nothing_changed() {
         let mut bytes = vec![0u8; 256];
         let shadow = Shadow::unbacked(0x7400_0000_0000, bytes.as_mut_ptr(), 256, false);
-        let thread = 0x6100_0001;
+        // Another table than _table_keeps_the_answers_of_sixteen_threads (0x6200_0000 and up, table 0): that
+        // test fills its table and the smallest id goes, which was this one when both ran at once.
+        let thread = 0x6100_0004;
         table_remember(thread, 0x7400_0000_0000, 64, 5, &shadow);
         assert!(table_found(thread, 0x7400_0000_0000, 64, 5).is_some_and(|s| Arc::ptr_eq(&s, &shadow)));
         assert!(table_found(thread, 0x7400_0000_0000, 64, 6).is_none(), "the table changed since");
