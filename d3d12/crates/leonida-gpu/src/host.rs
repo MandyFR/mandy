@@ -2558,6 +2558,12 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// The textures of the layer's own that the list has out of their resting state now, each with the state it is
+    /// in ([`HostList::own_use`]): back there before the list closes.
+    away: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>>,
+    /// True when `away` may be non-empty, so `own_back` skips locking `away` on lists that never moved an owned
+    /// texture.
+    has_away: std::sync::atomic::AtomicBool,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<ByCopy<TwinUse>>,
@@ -8021,6 +8027,8 @@ impl Host {
                 queries: Default::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                away: Mutex::default(),
+                has_away: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 prelude,
                 behind: OnceLock::new(),
@@ -11338,6 +11346,11 @@ impl HostList {
             let fronts = fronts_of(&deferred.copies);
             deferred.fronts = Some(Box::new(fronts));
         }
+        // After everything else the list records: the textures of the layer's own back to their resting state
+        // (`LEONIDA_EVENT_MEMORY`; none without).
+        if crate::event_memory::on() {
+            self.own_back();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -11467,6 +11480,8 @@ impl HostList {
         *self.deferred() = Deferred::default();
         crate::query::on_host::reset(self);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_away.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -11571,6 +11586,12 @@ impl HostList {
         if crate::event_memory::on() && crate::copyback::writes(wanted) {
             self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
         }
+        // A texture of the layer's own (an object at a loaded handle, `LEONIDA_EVENT_MEMORY`) is moved for the use in
+        // the list itself, not by the list's states and prelude.
+        if crate::event_memory::on() && copy.rest().is_some() {
+            self.own_use(&copy, wanted);
+            return None;
+        }
         let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The shared copies this list used before, for the first use of one (`alias_in_list`).
@@ -11638,6 +11659,10 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if crate::event_memory::on() && copy.rest().is_some() {
+            self.own_use(copy, wanted);
+            return;
+        }
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -12008,13 +12033,6 @@ impl HostList {
                     let real = copy.state.load(Ordering::Relaxed);
                     discards.push((copy.texture.clone(), real, state));
                 }
-            }
-        }
-        // A texture of the layer's own (an object at a loaded handle) a list leaves out of its resting state is taken
-        // back to it at the head of the next submission (`texsend`).
-        for (_, last, copy) in states.values() {
-            if copy.rest().is_some_and(|rest| rest != *last) {
-                texsend::rest_texture(copy);
             }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {

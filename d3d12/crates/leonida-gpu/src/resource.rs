@@ -1313,7 +1313,7 @@ pub(crate) struct HostTexture {
     /// Its contents go up at the title's events (`crate::texevents`) from the moment it was fed.
     fed: std::sync::atomic::AtomicBool,
     /// A texture of the layer's own (an object at a loaded handle, `crate::mips`): the legacy state it rests in between the
-    /// lists that use it ([`crate::host::rest_texture`]).
+    /// lists that use it (`crate::host::HostList::own_use`).
     rest: Option<u32>,
     /// Diagnostics: a list recorded it in a write state since the last ask ([`HostTexture::take_list_write`]).
     #[cfg(feature = "diagnostics")]
@@ -4431,9 +4431,8 @@ pub(crate) extern "system" fn create_at_address(
 /// A loaded handle: a resource object whose host copy is the handle's own texture, so the title's lists use it
 /// (copies, barriers, the states its uses need) as any object's. It has no memory: nothing reads or uploads one for
 /// it ([`texture_memory`] has none, and it is in no table of the textures the host fills), and its GPU address is the
-/// handle. The handle's texture is the layer's own ([`HostTexture::rest`]): a list that leaves it out of its resting
-/// state has it taken back before the next submission's lists ([`crate::host::rest_texture`]), so every drain finds
-/// it resting.
+/// handle. The handle's texture is the layer's own ([`HostTexture::rest`]): a list moves it for its uses and back to
+/// its resting state before it closes (`crate::host::HostList::own_use`, `own_back`), so every drain finds it resting.
 #[cfg(windows)]
 fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: 56 bytes in the description's layout.

@@ -1,6 +1,7 @@
-//! What the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`): the textures taken back to their
-//! resting state, the mip handles' copies (`crate::mips`) and the texture events' uploads (`crate::texevents`); and,
-//! later in the submission, the copies of every class to the copy queue ([`Host::small_and_heap_send`]).
+//! What the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`): the mip handles' copies
+//! (`crate::mips`) and the texture events' uploads (`crate::texevents`); and, later in the submission, the copies of
+//! every class to the copy queue ([`Host::small_and_heap_send`]). A list moves a texture of the layer's own for its
+//! uses and back to its resting state before it closes ([`HostList::own_use`], [`HostList::own_back`]).
 //!
 //! The same path as the model's: the pieces' bytes go to the copy queue (`crate::copy_queue`, behind the tile mappings,
 //! the host queue going behind them by the submission's own wait) in one send with the buffer objects', the taken
@@ -13,7 +14,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::{CopyClass, CopyRef, Host, retire, transition};
+use super::{CopyClass, CopyRef, Host, HostList, legal_for, retire, transition};
 
 /// A list that records, and the submission that last carried it.
 struct Recorder {
@@ -26,19 +27,6 @@ struct Recorder {
 unsafe impl Send for Recorder {}
 
 static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
-
-/// Textures of the layer's own (objects at loaded handles) a list left out of their resting state: taken back to it
-/// at the head of the next submission ([`Host::event_lists`]).
-static AWAY: Mutex<Vec<std::sync::Arc<crate::resource::HostTexture>>> = Mutex::new(Vec::new());
-
-/// A list of this submission moved `copy` (a texture of the layer's own, [`crate::resource::HostTexture::rest`]) out of
-/// its resting state: the next submission takes it back before its lists.
-pub(crate) fn rest_texture(copy: &std::sync::Arc<crate::resource::HostTexture>) {
-    let mut away = AWAY.lock().unwrap_or_else(|e| e.into_inner());
-    if !away.iter().any(|c| std::sync::Arc::ptr_eq(c, copy)) {
-        away.push(copy.clone());
-    }
-}
 
 /// Records one list for submission `number` with `record` (open list in, closed after) and gives it back to be
 /// sent first.
@@ -86,11 +74,10 @@ fn record(device: &ID3D12Device, number: u64, what: &str, record: impl FnOnce(&I
 
 impl Host {
     /// Ahead of submission `number`'s lists, under the submission lock, before the lists' states are prepared: what
-    /// the texture block queued, sent in this order, each on its own: the textures back to rest, the mip handles'
-    /// copies, the texture events' uploads. None is among the submission's lists. (The pieces' bytes go with the
-    /// other copies of the copy queue, [`Host::small_and_heap_send`].)
+    /// the texture block queued, sent in this order, each on its own: the mip handles' copies, the texture events'
+    /// uploads. None is among the submission's lists. (The pieces' bytes go with the other copies of the copy queue,
+    /// [`Host::small_and_heap_send`].)
     pub(crate) fn event_sends(&self, number: u64) {
-        self.send_now(self.rest_send(number));
         self.send_now(self.mips_send(number));
         self.texture_send(number);
     }
@@ -180,33 +167,6 @@ impl Host {
         if !retired_up.is_empty() {
             retire(retired_up);
         }
-    }
-
-    /// The textures of the layer's own that lists left out of their resting state: taken back to it.
-    fn rest_send(&self, number: u64) -> Option<ID3D12CommandList> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let away = std::mem::take(&mut *AWAY.lock().unwrap_or_else(|e| e.into_inner()));
-        if away.is_empty() {
-            return None;
-        }
-        let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
-            .iter()
-            .filter_map(|c| {
-                let rest = c.rest()?;
-                let real = c.state.swap(rest, Relaxed);
-                (real != rest).then(|| transition(&c.texture, state(real), state(rest)))
-            })
-            .collect();
-        if barriers.is_empty() {
-            return None;
-        }
-        let list = record(&self.device, number, "textures back to their resting state", |list| {
-            // SAFETY: an open list and live textures (`away`, kept below).
-            unsafe { list.ResourceBarrier(&barriers) };
-        });
-        retire(away);
-        list
     }
 
     /// The mip handles' queued uploads and card copies (`crate::mips`): one list makes them in the order they were
@@ -527,10 +487,98 @@ pub(super) fn open_uses_once(
     }
 }
 
+/// The model's `own_use`, its choice: a texture of the layer's own resting in `rest`, about to be used in a way that
+/// needs legal state `wanted`, at `at` in `away` (the list's textures out of their resting state, each with the state
+/// it is in) or not there: the states it moves from and to, if it moves, and `away` as it is after the move (`copy`
+/// makes the entry of one that leaves its resting state).
+fn own_move<T>(away: &mut Vec<(T, u32)>, at: Option<usize>, copy: impl FnOnce() -> T, rest: u32, wanted: u32) -> Option<(u32, u32)> {
+    let to = if wanted & !rest == 0 { rest } else { wanted };
+    let from = at.map_or(rest, |at| away[at].1);
+    match at {
+        _ if from == to => return None,
+        Some(at) if to == rest => drop(away.swap_remove(at)),
+        Some(at) => away[at].1 = to,
+        None => away.push((copy(), to)),
+    }
+    Some((from, to))
+}
+
+impl HostList {
+    /// A texture of the layer's own (`crate::resource::HostTexture::rest`) is about to be used in this list in a way
+    /// that needs legacy state `wanted`: moved there from the state the list has it in, its resting state where that
+    /// holds the use. [`HostList::own_back`] brings it back before the list closes, so every list finds it resting.
+    /// The list keeps the texture until it is reset (ours: the list's states, which kept it, do not hold it).
+    pub(super) fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        use std::sync::atomic::Ordering;
+        let Some(rest) = copy.rest() else { return };
+        self.keep_once(&copy.texture);
+        let wanted = legal_for(copy.flags(), wanted);
+        let (from, to) = {
+            let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
+            let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
+            let Some(moved) = own_move(&mut away, at, || copy.clone(), rest, wanted) else { return };
+            if at.is_none() {
+                self.has_away.store(true, Ordering::Relaxed);
+            }
+            moved
+        };
+        let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        // SAFETY: an open list and a live texture.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// Before the close: every texture of the layer's own the list has out of its resting state goes back to it
+    /// ([`HostList::own_use`]).
+    pub(super) fn own_back(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.has_away.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
+            .iter()
+            .filter_map(|(copy, state)| {
+                let rest = copy.rest()?;
+                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
+            })
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live textures (`away`).
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// The model's `own_use`: a use its resting state holds moves nothing; another moves the texture there from where
+    /// the list has it (its resting state at first) and notes it away; a use its resting state holds again takes it
+    /// back and the note goes.
+    #[test]
+    fn a_texture_of_the_layers_own_moves_from_where_the_list_has_it() {
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        const PIXEL_READ: u32 = 0x80;
+        const TARGET: u32 = 0x4;
+        const COPY_SOURCE: u32 = 0x800;
+        let rest = SHADER_READ;
+        let mut away: Vec<(u8, u32)> = Vec::new();
+        let step = |away: &mut Vec<(u8, u32)>, wanted| {
+            let at = away.iter().position(|(c, _)| *c == 7);
+            own_move(away, at, || 7, rest, wanted)
+        };
+        assert_eq!(step(&mut away, PIXEL_READ), None);
+        assert!(away.is_empty());
+        assert_eq!(step(&mut away, TARGET), Some((rest, TARGET)));
+        assert_eq!(away, [(7, TARGET)]);
+        assert_eq!(step(&mut away, TARGET), None);
+        assert_eq!(step(&mut away, COPY_SOURCE), Some((TARGET, COPY_SOURCE)));
+        assert_eq!(away, [(7, COPY_SOURCE)]);
+        assert_eq!(step(&mut away, PIXEL_READ), Some((COPY_SOURCE, rest)));
+        assert!(away.is_empty());
+    }
 
     /// The model's `sent_objects`: an object k lists of one submission used under an open write lock goes up once,
     /// as every upload lands ahead of all of them and reads the same title memory; another object goes up once too.

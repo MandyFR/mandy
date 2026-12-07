@@ -508,10 +508,9 @@ objects the title creates are told to `texevents` (the host copy of one it fills
   with the pieces' front end.
 - A **loaded handle's object is an ordinary resource of ours** with a host copy that is the handle's own texture
   (`HostTexture::at_handle`, `rest`): ours moves a texture by the states its uses need (legacy states, no layouts), so
-  the title's barriers on it are translated as for any texture. The model passes none to it. A list that leaves it out
-  of its resting state is told to `host::texsend::rest_texture` (in `prepare_prelude`), and the next submission takes it
-  back to rest in a list of its own ahead of the drains, so `mips`' and `texevents`' drains find it resting as in the
-  model. It is in no table of textures the host fills (`textures()`, `copied()`): no sweep or idle release takes it.
+  the title's barriers on it are translated as for any texture. The model passes none to it. A list moves it for each
+  use and back to its resting state before it closes, as the model's (`HostList::own_use`, `own_back`), so `mips`' and
+  `texevents`' drains find it resting (see "The copy queue's sends as the model's"). It is in no table of textures the host fills (`textures()`, `copied()`): no sweep or idle release takes it.
 - `host/texsend.rs` is the model's `small_and_heap_send`, `texture_send`, `texture_drain` and `mips_send`, on the
   model's path: the pieces' bytes go to the copy queue with the other classes' copies (`copy_queue::send`, after
   `copy_queue::behind_tiles` and the tile mappings' send; the host queue goes behind them by the submission's own
@@ -731,8 +730,8 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
   `heapfeed::send` and `objfeed::send` are now the model's `take_for_send` (see "The copy queue's sends as the model's"). The
   host-queue upload of readback objects (`objfeed::record` for `graphics` copies) is now sent apart, UAV barrier first and no
   transition, as the model's (see "Readback objects").
-- Audit of the maintainer (in this order; the first done, see "The copy queue's sends as the model's"): `objfeed` readback
-  uploads in a send of their own; `make_card`, one heap
+- Audit of the maintainer (in this order; the first and third done, see "The copy queue's sends as the model's"):
+  `objfeed` readback uploads in a send of their own; `make_card`, one heap
   per object, for the model's `owned_title_buffer` copies; `AWAY`/`rest_send` for the model's `own_use`/`own_back` in the
   list before it closes; `retire((buffers, textures))` in `texsend` for the buffers alone; the pager's hooks
   (`pieces::released`, `texevents::unmapped`), `watch::our_write` at the landing of readbacks, `object_send`, `take_open_uses`.
@@ -768,6 +767,16 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     `submit_for`, so that a test reaches it (ours has no host to test `submit_for` with). The model's
     `bufobj::lock_event` call in that loop (a count of events on the object, which its check's generations read) is not
     ported: ours has no such check (`event_bufobj::Object` has no `events`).
+  - Textures of the layer's own (objects at loaded handles) are moved by the model's `own_use` and `own_back` in the
+    list itself (`host::texsend`): before, a list that left one out of its resting state put it in `AWAY`
+    (`rest_texture`, from `prepare_prelude`) and the next submission took it back in a send of its own (`rest_send`).
+    Where ours differs, glue: our lists move textures by their states and prelude (`HostList::transition_queued`,
+    `settle`), so a texture of the layer's own is taken out of that path at both entries (only with the switch on;
+    without it, no texture is one) and its `own_use` returns no transition for the caller to record; the list keeps
+    the texture until its reset (`keep_once`), which the list's states did and the model's `named` table does. The
+    choice of `own_use` (`own_move`) is its own function, so that a test reaches it. `own_back` runs at the close
+    after everything the list records, only with the switch on, and always looks at `has_away` (the model does with
+    its list-reuse switch on, its default).
   - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
     such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
 
