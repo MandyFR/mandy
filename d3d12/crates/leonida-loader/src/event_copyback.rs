@@ -1093,11 +1093,17 @@ mod tests {
     /// A synthetic image standing for the title's (no game file): zeros as long as the table's addresses, with the
     /// table's own bytes written at the seven functions' entries and at the call site when asked.
     fn image(functions: bool, call_site: bool) -> Vec<u8> {
+        // The check's read points, which the placement compares in diagnostics builds.
+        #[cfg(feature = "diagnostics")]
+        let read_points = [TABLE.region_sample, TABLE.set_b_sample, TABLE.set_a_sample];
+        #[cfg(not(feature = "diagnostics"))]
+        let read_points: [Function; 0] = [];
         let end = entries()
             .iter()
             .map(|(_, rva, bytes)| rva + bytes.len())
             .chain(calls().iter().map(|rva| rva + 14))
             .chain(globals().iter().map(|(rva, len)| rva + len))
+            .chain(read_points.iter().map(|f| f.rva + f.entry.len()))
             .max()
             .expect("rows");
         let mut image = vec![0u8; end + 16];
@@ -1227,7 +1233,7 @@ mod tests {
         assert!(!placed());
         assert_eq!(crate::event_hooks::recorded(crate::event_hooks::Group::CopyBack), None);
         assert!(image == before, "nothing written");
-        assert!(!sink_given(), "nothing gave the sink");
+        // The sink's gate on the switch is leonida-hle's (xmem's test of `set_copyback_sink`).
     }
 
     // ----- The four replacements by address, on the synthetic image -----

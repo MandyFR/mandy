@@ -3954,10 +3954,8 @@ mod tests {
         }
         let out = child.output().expect("the child process runs");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("1 passed"), "the child did not run exactly 1 test:
-{stdout}");
-        assert!(out.status.success(), "{stdout}
-{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("1 passed"), "the child did not run exactly 1 test:\n{stdout}");
+        assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     }
 
     /// The copies back's entries are given to the loader with `LEONIDA_EVENT_MEMORY` (its replacements take them at
