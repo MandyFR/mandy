@@ -381,3 +381,29 @@ fn a_structured_view_off_its_stride_in_the_fed_heap_still_gets_a_copy_of_its_own
     let own = crate::shadow::exact(base, 192).expect("the view's own bytes' copy");
     assert!(matches!(&made, Some((Some(k), _)) if k.as_raw() == own.buffer.as_raw()), "made on its own bytes' copy, {made:?}");
 }
+
+/// A structured view off 16 bytes and off its stride in the fed heap that `view_home` leaves on the fed heap's copy
+/// (`LEONIDA_VIEW_BYTES=0` here; also where no copy of its own bytes is made) is null, as before the grid: the grid is
+/// for typed views, as the model's, which makes every untyped view that begins on 4 bytes raw from the 16 bytes at or
+/// below (its `raw_window`) and so takes the grid for none. Red before: it was made structured on the buffer from the
+/// line below the copy's, which has its first byte on one of its 12-byte elements.
+#[test]
+fn a_structured_view_off_its_stride_on_the_fed_heaps_copy_is_null_not_made_on_a_grid() {
+    const NAME: &str = "descriptor::host::fed_grid_tests::a_structured_view_off_its_stride_on_the_fed_heaps_copy_is_null_not_made_on_a_grid";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1"), ("LEONIDA_VIEW_BYTES", "0")]);
+    }
+    let Some((start, fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    let base = start + BASE;
+    assert!(fed.on_element(base, 12).is_some(), "a grid has its first byte on an element");
+    // No format, 16 elements of 12 bytes.
+    let mut view = typed(false, base, 0, 0, 16);
+    if let View::Placed(_, _, desc) = &mut view {
+        desc[7] = 12;
+    }
+    let (_heap, cpu, _, _) = slots(false, 1);
+    let made = make(&view, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
+    assert!(made.is_none(), "null, not made on {made:?}");
+}

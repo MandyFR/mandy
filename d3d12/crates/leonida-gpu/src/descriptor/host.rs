@@ -6281,12 +6281,15 @@ fn buffer_srv(
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     // The host buffer the view is made on: the copy, or for a typed view not on an element of it, a buffer of the same
     // bytes on the element's grid where the copy has one (`Shadow::on_element`: the fed heap), with its bytes (the
-    // model's). Any other copy has no grid: such a view is left null, as before.
+    // model's). Any other copy has no grid, and a raw or structured view takes none (the model makes every untyped view
+    // that begins on 4 bytes raw, its `raw_window`, and so never takes the grid with one; ours' `raw_window` takes
+    // those on 16 bytes only): such a view is left null, as before.
+    let typed = kind.0 == 0 && !kind.1;
     let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
-            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+            let grid = (typed && element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 once!(
                     offset,

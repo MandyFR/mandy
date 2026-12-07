@@ -735,7 +735,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_VALUE_BOOK_LAZY` | off unless set and not `0` | yes |  |  | `leonida-gpu/list/values.rs` | With `LEONIDA_VALUE_BOOK_LAZY=1` (off unless asked for) nothing is written down before a wait was first passed unmet: the book is only read then, and until then each write of every list took its one lock from all recordi... |
 | `LEONIDA_VIDEO_HOT_FRAMES` | see the code |  |  |  | `leonida-gpu/texture.rs` | LOCAL (wt5 build38, bodnjenie14 12457b43 "Bink video flickering"): after the hash finds a change the guard did not see, the texture stays hot this many frames (`LEONIDA_VIDEO_HOT_FRAMES`, 1,024 unless said; 64 before). |
 | `LEONIDA_VIDEO_PLANES` | see the code |  |  |  | `leonida-gpu/texture.rs` | Those are hashed at every check. `LEONIDA_VIDEO_PLANES=0`: as before. |
-| `LEONIDA_VIEW_BYTES` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_VIEW_BYTES=0` leaves them null, as before. |
+| `LEONIDA_VIEW_BYTES` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` +1 | `LEONIDA_VIEW_BYTES=0` leaves them null, as before. |
 | `LEONIDA_VIEW_CACHE` | off unless set and not `0` | yes |  | yes | `leonida-gpu/descriptor.rs` | Off unless `LEONIDA_VIEW_CACHE=1`; by turns under A/B. |
 | `LEONIDA_VIEW_COPY` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_VIEW_COPY=0`: made in place, as before. |
 | `LEONIDA_VIEW_EXTENT` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` +1 | `LEONIDA_VIEW_EXTENT=0` looks the copy up by the view's range alone, as before. |
