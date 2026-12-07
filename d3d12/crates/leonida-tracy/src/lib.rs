@@ -158,6 +158,79 @@ pub fn thread_name(name: &str) {
     let _ = name;
 }
 
+/// A row of zones timed by the card's clock, for the profiler's GPU timeline.
+/// Made by the GPU layer's card zones; nothing without the `tracy` feature.
+pub struct CardRow {
+    #[cfg(feature = "tracy")]
+    context: tracy_client::GpuContext,
+    #[cfg(feature = "tracy")]
+    next: std::sync::atomic::AtomicU16,
+}
+
+impl CardRow {
+    /// A row named `name` for a clock that reads `now` at this call and
+    /// ticks every `tick_ns` nanoseconds. None without the feature or
+    /// without a running client.
+    pub fn new(name: &str, now: i64, tick_ns: f32) -> Option<CardRow> {
+        #[cfg(feature = "tracy")]
+        {
+            let client = tracy_client::Client::running()?;
+            let context = client
+                .new_gpu_context(Some(name), tracy_client::GpuContextType::Direct3D12, now, tick_ns)
+                .ok()?;
+            Some(CardRow { context, next: std::sync::atomic::AtomicU16::new(0) })
+        }
+        #[cfg(not(feature = "tracy"))]
+        {
+            let _ = (name, now, tick_ns);
+            None
+        }
+    }
+
+    /// Tells the profiler the clock reads `now` at this call: the two
+    /// clocks drift apart otherwise.
+    #[inline(always)]
+    pub fn sync(&self, now: i64) {
+        #[cfg(feature = "tracy")]
+        self.context.sync_gpu_time(now);
+        #[cfg(not(feature = "tracy"))]
+        let _ = now;
+    }
+
+    /// The profiler's name for one end of a zone: taken up by the time
+    /// given right after it, so none is ever open.
+    #[cfg(feature = "tracy")]
+    fn id(&self) -> u16 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A zone named `name` that the card began at `at` by its clock.
+    #[inline(always)]
+    pub fn begin(&self, name: &str, at: i64) {
+        #[cfg(feature = "tracy")]
+        {
+            let id = self.id();
+            self.context.begin_span_alloc(name, "", "", 0, id);
+            self.context.upload_gpu_timestamp(id, at);
+        }
+        #[cfg(not(feature = "tracy"))]
+        let _ = (name, at);
+    }
+
+    /// The zone begun last and not ended ended at `at`.
+    #[inline(always)]
+    pub fn end(&self, at: i64) {
+        #[cfg(feature = "tracy")]
+        {
+            let id = self.id();
+            self.context.end_span(id);
+            self.context.upload_gpu_timestamp(id, at);
+        }
+        #[cfg(not(feature = "tracy"))]
+        let _ = at;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

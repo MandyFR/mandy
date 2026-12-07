@@ -10555,8 +10555,9 @@ mod found_table_tests {
         assert!(FOUND.with(|f| f.borrow().is_empty()), "the thread_local is not used");
     }
 
-    /// The thread id [`a_thread_finds_its_own_answer_while_nothing_changed`] remembers as, alone in its table.
-    const FINDS_ITS_OWN: u32 = 0x6100_0001;
+    /// The thread id [`a_thread_finds_its_own_answer_while_nothing_changed`] remembers as, alone in its table (table 1:
+    /// [`a_table_keeps_the_answers_of_sixteen_threads`] fills table 0, where the smallest id goes for a new one).
+    const FINDS_ITS_OWN: u32 = 0x6100_0004;
 
     /// An answer a thread remembers is found by that thread while the table is as it was, and by no other thread.
     #[test]
@@ -10588,7 +10589,7 @@ mod found_table_tests {
         // Ids of one table that no other test's id takes: the smallest id goes for a new one, and these lie above any
         // other test's, so a table shared with another test let that test's answer go (its test failed now and then,
         // and so did this one when the other remembered after these).
-        let first = 0x6200_0004u32;
+        let first = 0x6200_0000u32;
         let ids: Vec<u32> = (0..=FOUND_THREADS as u32).map(|k| first + k * 4 * FOUND_SHARDS as u32).collect();
         assert!(ids.iter().all(|&id| found_shard(id) == found_shard(first)));
         assert_ne!(found_shard(first), found_shard(FINDS_ITS_OWN), "a table of its own");

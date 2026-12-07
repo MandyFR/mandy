@@ -920,6 +920,9 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
+    /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
+    /// first mark and kept for the run.
+    pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1191,6 +1194,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                card_name: std::sync::OnceLock::new(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1283,6 +1287,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                card_name: std::sync::OnceLock::new(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1411,6 +1416,7 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
+            card_name: std::sync::OnceLock::new(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
