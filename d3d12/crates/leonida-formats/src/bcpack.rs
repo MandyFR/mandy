@@ -302,10 +302,43 @@ impl Tables {
     }
 }
 
+/// Buffers a decode works in, kept by the caller and given back on the
+/// next [`decode_with`]: the unpacked records (one and a half to two
+/// times the destination for BC7) and one history per block kind. Nothing
+/// in them is read across calls — each decode fills what it reads — so a
+/// scratch warmed by a big texture serves a small one, and the thousandth
+/// decode allocates nothing the first did not. One scratch serves one
+/// decode at a time: a caller decoding on several threads keeps one each.
+#[derive(Default)]
+pub struct Scratch {
+    records: Vec<u8>,
+    plain_history: Vec<Plain>,
+    bc7_history: Vec<(Bc7Ep, Bc7Ix)>,
+    bc6_history: Vec<(Bc6Ep, Bc6Ix)>,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, src, dst, tables, &mut Scratch::new())
+}
+
+/// [`decode`] in a [`Scratch`] the caller keeps: the same unpacking, with
+/// the working buffers reused instead of made on every call.
+pub fn decode_with(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    scratch: &mut Scratch,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -324,19 +357,22 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    // Cleared first, so every byte the lanes leave is zero, as a fresh
+    // buffer's would be; the capacity stays for the next call.
+    scratch.records.clear();
+    scratch.records.resize(blocks * stride, 0);
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
+    lanes(tables, widths, per, blocks, |_| next.next(), &mut scratch.records)?;
+    let records = scratch.records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
     match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack, &mut scratch.plain_history),
+        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack, &mut scratch.plain_history),
+        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack, &mut scratch.plain_history),
+        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack, &mut scratch.plain_history),
+        6 => bc6(records, out, &t.bc6, &mut scratch.bc6_history),
+        _ => bc7(records, out, t, &mut scratch.bc7_history),
     }
 }
 
@@ -648,8 +684,10 @@ fn plain<'a>(
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
+    history: &mut Vec<Plain>,
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    history.clear();
+    history.resize_with(HISTORY, Plain::default);
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
@@ -982,8 +1020,10 @@ fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
+    history: &mut Vec<(Bc7Ep, Bc7Ix)>,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    history.clear();
+    history.resize_with(HISTORY, Default::default);
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1339,8 +1379,10 @@ fn bc6<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
+    history: &mut Vec<(Bc6Ep, Bc6Ix)>,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    history.clear();
+    history.resize_with(HISTORY, Default::default);
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1563,6 +1605,43 @@ mod tests {
         };
         assert_eq!(dst[..8], block(138, 125, &|p| p & 7));
         assert_eq!(dst[8..], block(139, 126, &|p| (p + 1) & 7));
+    }
+
+    #[test]
+    fn a_kept_scratch_decodes_the_same_and_allocates_once() {
+        let t = Tables::parse(&tables()).unwrap();
+        let mut b0 = vec![0, 0, zigzag(10), zigzag(-3)];
+        b0.extend((0..8).map(|k| ((2 * k) & 7) | ((2 * k + 1) & 7) << 3));
+        let mut b1 = vec![0, 1, zigzag(1), zigzag(1)];
+        b1.extend((0..8).map(|_| 1 | 1 << 3));
+        let src = stream(&t, &BC4_LANES, 1, &[b0.clone(), b1.clone()]);
+        let mut want = [0u8; 16];
+        decode(4, &src, &mut want, &t).unwrap();
+
+        let mut scratch = Scratch::new();
+        let mut dst = [0u8; 16];
+        decode_with(4, &src, &mut dst, &t, &mut scratch).unwrap();
+        assert_eq!(dst, want);
+        let caps = (
+            scratch.records.capacity(),
+            scratch.plain_history.capacity(),
+        );
+        assert!(caps.0 > 0 && caps.1 >= HISTORY);
+        // Again, and a smaller decode after a bigger one: same answers, and
+        // no buffer grows past what the first call made.
+        decode_with(4, &src, &mut dst, &t, &mut scratch).unwrap();
+        assert_eq!(dst, want);
+        let small = stream(&t, &BC4_LANES, 1, &[b0]);
+        let mut one = [0u8; 8];
+        decode_with(4, &small, &mut one, &t, &mut scratch).unwrap();
+        let mut want_one = [0u8; 8];
+        decode(4, &small, &mut want_one, &t).unwrap();
+        assert_eq!(one, want_one);
+        assert_eq!(
+            (scratch.records.capacity(), scratch.plain_history.capacity()),
+            caps,
+            "the second and third decodes allocate nothing new"
+        );
     }
 
     #[test]
@@ -2061,11 +2140,12 @@ mod tests {
         let (stride, block) = post_sizes(bc);
         let records = records.chunks_exact(stride);
         let out = out.chunks_exact_mut(block);
+        let mut history = Vec::new();
         match bc {
-            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-            _ => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack, &mut history),
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack, &mut history),
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack, &mut history),
+            _ => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack, &mut history),
         }
     }
 
@@ -2522,7 +2602,7 @@ mod tests {
             let records = random_bc7_records(&mut rng, blocks);
             let mut got = vec![0u8; blocks * 16];
             let mut want = vec![0u8; blocks * 16];
-            let a = bc7(records.chunks_exact(32), got.chunks_exact_mut(16), &t);
+            let a = bc7(records.chunks_exact(32), got.chunks_exact_mut(16), &t, &mut Vec::new());
             let b = reference::bc7(records.chunks_exact(32), want.chunks_exact_mut(16), &t);
             assert_eq!(a, b, "round {round}");
             assert!(got == want, "round {round}");
@@ -2541,7 +2621,7 @@ mod tests {
         t.ctrl7[code(&records[200 * 32..])] = 0;
         let mut got = vec![0xa5u8; blocks * 16];
         let mut want = vec![0xa5u8; blocks * 16];
-        let a = bc7(records.chunks_exact(32), got.chunks_exact_mut(16), &t);
+        let a = bc7(records.chunks_exact(32), got.chunks_exact_mut(16), &t, &mut Vec::new());
         let b = reference::bc7(records.chunks_exact(32), want.chunks_exact_mut(16), &t);
         assert!(a.is_err());
         assert_eq!(a, b);
@@ -2562,7 +2642,7 @@ mod tests {
         let mut want = vec![0u8; blocks * 16];
         let mut run = |name: String, records: &[u8]| {
             reference::bc7(records.chunks_exact(32), want.chunks_exact_mut(16), &t).unwrap();
-            bc7(records.chunks_exact(32), dst.chunks_exact_mut(16), &t).unwrap();
+            bc7(records.chunks_exact(32), dst.chunks_exact_mut(16), &t, &mut Vec::new()).unwrap();
             assert!(dst == want, "{name}");
             // Alternating batches, the fastest of each (the machine is not ours alone).
             let (mut old, mut new) = (f64::MAX, f64::MAX);
@@ -2583,6 +2663,7 @@ mod tests {
                         std::hint::black_box(records).chunks_exact(32),
                         dst.chunks_exact_mut(16),
                         &t,
+                        &mut Vec::new(),
                     )
                     .unwrap();
                 }
