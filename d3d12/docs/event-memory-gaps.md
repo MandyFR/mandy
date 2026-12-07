@@ -882,9 +882,17 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     so the region has its twins as every dynamic slot does; the model has no twins (its `Heap` keeps `shifts`, ours
     `raw` beside them). `Heap::new` is the model's `use_region` body taken out for the tests. `Shifts` is our view
     heap's strides table (`SLOT_STRIDES`) for the region's slots, not a table of shifts of its own (below).
-  - `host::make` that returns the view's resource and the bytes its raw view begins early by: ours is
-    `make_twinned_info` with a twin handle and a bias in the strides word (`take_twin_bias`), not a raw view moved in
-    its slot, so the model's `Shifts` table and `write_shift` have no writer yet.
+  - `host::make` → `(resource, shift)` (done, the model's signature and answer). Its making is ours,
+    `make_twinned_info`: the view at its slot and, given a twin handle, its raw twin from the 16 bytes at or below the
+    view's bytes; the shift is what the twin begins early by (`take_twin_bias`), not a raw view moved in its own slot
+    as the model's `raw_window` makes it (imposed: our views keep their slot's kind for the reads that are not raw,
+    and the twins carry the raw reads). So `make` takes the twin's handle as a third argument (`None` where the heap
+    has no twins: shift 0). `write_shift` writes the slot's word in our strides table (`SLOT_STRIDES`, the shift in its
+    bias bits, `shift_word`: the model's shift and our stride word together), as `make_at` writes a dynamic slot's,
+    not a table of shifts of its own; it keeps the model's rule of storing a dword only where it changes, for the
+    region's slots (`Shifts::held`, one word a staging slot, where the model keeps one byte a heap slot), and a slot
+    outside the region is not written. The model's table of shifts read by the translator (`t<SLOT_SHIFTS>`) is the
+    binds' step.
   - The texture side of a kept view (`TextureUse`, `TextureSide`, `placed_texture`, `resource::{HostTexture, Twin,
     host_side, made_for_views, alias_of}`), `shadow::Found`, `Shadow::on_element` (for `fed_bytes`),
     `regions::{told, graphics_heap}`: none is in the tree. `heapfeed::copy_holding` is (`heapfeed.rs`, the fed heap's

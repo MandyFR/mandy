@@ -2515,7 +2515,6 @@ fn staged_slots(dynamic: u32) -> u32 {
 /// buffer, and the next locked instruction waits until that buffer has gone out: the unlock of the lock its maker
 /// holds, at every view made. So a dword is stored only when its slot's word changes, and the table is never read
 /// back.
-#[allow(dead_code)] // written by `write_shift`, the next step of the port
 pub(crate) struct Shifts {
     card: *mut u32,
     /// The heap slot of `held[0]`: the region's first.
@@ -6652,9 +6651,45 @@ fn constant_twinned(
     true
 }
 
-#[cfg(test)]
-fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned_info(view, at, None).0
+/// Makes the host descriptor for `view` at `at`, and its raw twin at `twin` where the heap has twins
+/// ([`make_twinned_info`]): the host resource it views, and the bytes by which its raw twin begins before the
+/// title's view ([`take_twin_bias`]; 0 for any other view and without a twin), which the slot's word in its heap's
+/// table of strides must say ([`write_shift`], [`shift_word`]); or `None` if it cannot.
+#[allow(dead_code)] // called by the staged views' making (`super::stage`, a later step of the port)
+pub(super) fn make(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, u32)> {
+    let kept = make_twinned_info(view, at, twin).0;
+    // (Taken whether or not it was made: the next making begins with none.)
+    let shift = take_twin_bias();
+    kept.map(|kept| (kept, shift))
+}
+
+/// The word of the strides table (`leonida_shader::emit::SLOT_STRIDES`) for a slot made from `view` whose raw twin
+/// begins `shift` bytes early ([`make`]): its stride and format kind, with the shift in the bias bits.
+#[allow(dead_code)] // called by the staged views' making (`super::stage`, a later step of the port)
+pub(super) fn shift_word(view: &View, shift: u32) -> u32 {
+    with_twin_bias(view_stride_word(view), shift)
+}
+
+/// Host slot `index` of the heap whose region's table is `shifts` (none: no table) holds a view whose word is `word`
+/// ([`shift_word`]; 0 for a null view). By the slot's one maker at a time: the thread a staging slot is with. A slot
+/// outside the region is not the table's here.
+#[allow(dead_code)] // called by the staged views' making (`super::stage`, a later step of the port)
+pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, word: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index.checked_sub(s.base)? as usize)?))) else {
+        return;
+    };
+    if held.load(Relaxed) == word {
+        return;
+    }
+    held.store(word, Relaxed);
+    // SAFETY: inside the mapping (the region's slots lie below `SLOT_STRIDES_COUNT`, `Shifts::new`); shaders read it
+    // while we write (a dword, written with the slot's descriptor, which they read at the same time likewise).
+    unsafe { shifts.card.add(index as usize).write_volatile(word) };
 }
 
 /// Makes `view` at `at` (and `twin` when needed), plus the cast-source serial
@@ -7745,6 +7780,65 @@ mod tests {
         assert!(super::super::stage::region_in(&heap.heap));
     }
 
+    /// `make` gives the model's pair: the host resource the view shows, and the bytes by which its raw twin begins
+    /// before the title's view (a structured view of 8-byte elements from element 1 of memory on 64 KiB: its twin
+    /// begins on the 16 bytes below, 8 early); 0 without a twin; `None` for a view the host refuses.
+    #[test]
+    fn make_gives_the_resource_and_the_bytes_its_raw_twin_begins_early_by() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let memory = vec![0u8; 3 << 16];
+        let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // a buffer
+        resource[4] = 4096;
+        let mut desc = [0u32; 16];
+        // Format unknown, a buffer view, the default mapping, first element 1, 64 elements of 8 bytes.
+        desc[..9].copy_from_slice(&[0, 1, 5768, 0, 1, 0, 64, 8, 0]);
+        desc[10] = at as u32;
+        desc[11] = (at >> 32) as u32;
+        let view = View::Placed(false, resource, desc);
+        let twinned = make(&view, heap.cpu(1), Some(heap.cpu(2))).expect("made");
+        assert!(twinned.0.is_some(), "it shows the memory's host copy");
+        assert_eq!(twinned.1, 8, "its twin begins 8 bytes early");
+        let lone = make(&view, heap.cpu(1), None).expect("made");
+        assert_eq!(lone.1, 0, "no twin, nothing begins early");
+        // No format and no stride: no element to view, refused.
+        desc[7] = 0;
+        assert!(make(&View::Placed(false, resource, desc), heap.cpu(1), Some(heap.cpu(2))).is_none());
+    }
+
+    /// A staging slot's word in the strides table says its view's stride and the bytes its twin begins early by
+    /// (`shift_word`), and is stored only where it changes; a slot outside the region has none here.
+    #[test]
+    fn a_staging_slots_word_is_stored_once_and_only_in_the_region() {
+        let mut card = vec![0u32; 64];
+        let shifts = Shifts::new(card.as_mut_ptr(), 10, 4);
+        write_shift(Some(&shifts), 11, 0x0800_0008);
+        assert_eq!(card[11], 0x0800_0008);
+        // (Written behind its back: the same word is not stored again.)
+        card[11] = 0;
+        write_shift(Some(&shifts), 11, 0x0800_0008);
+        assert_eq!(card[11], 0, "the same word is not stored");
+        write_shift(Some(&shifts), 11, 4);
+        assert_eq!(card[11], 4);
+        write_shift(Some(&shifts), 14, 4);
+        write_shift(Some(&shifts), 9, 4);
+        assert_eq!((card[14], card[9]), (0, 0), "outside the region");
+        write_shift(None, 12, 4);
+        assert_eq!(card[12], 0);
+        let mut words = [0u32; 10];
+        words[..9].copy_from_slice(&[0, 1, 5768, 0, 1, 0, 64, 8, 0]);
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&words);
+        let view = View::Placed(false, resource, desc);
+        assert_eq!(shift_word(&view, 8), with_twin_bias(view_stride_word(&view), 8));
+        assert_eq!(shift_word(&view, 8) & leonida_shader::emit::VIEW_BIAS_MASK, 8 << leonida_shader::emit::VIEW_BIAS_SHIFT);
+    }
+
     /// A failed making of the gray texture is tried again, but not twice within a second, and a made one is kept.
     #[test]
     fn gray_texture_failure_is_retried_at_most_once_a_second() {
@@ -8329,7 +8423,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let memory = vec![0u8; 2 << 20];
         let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
         for size in [969_472u32, 896_256] {
-            assert!(make(&View::Constant(at, size), heap.cpu(0)).is_some());
+            assert!(make(&View::Constant(at, size), heap.cpu(0), None).is_some());
             assert!(alive(), "a view of {size} bytes");
         }
         // SAFETY: a live upload buffer.
@@ -8750,7 +8844,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             View::Placed(false, resource, desc)
         };
         let width = |v: &View| {
-            let made = make(v, at).expect("a view").expect("a buffer");
+            let made = make(v, at, None).expect("a view").0.expect("a buffer");
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
