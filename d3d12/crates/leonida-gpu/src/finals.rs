@@ -28,10 +28,24 @@ pub const STREAMED_FINALS_ENV: &str = "LEONIDA_STREAMED_FINALS";
 /// `LEONIDA_STREAMED_FINALS_CHECK=1`: the title's statement is checked.
 pub const CHECK_ENV: &str = "LEONIDA_STREAMED_FINALS_CHECK";
 
-/// Whether the switch is on (read once).
+/// Whether the switch is on (read once): with `LEONIDA_STREAMED_FINALS=1` or event memory, unless the bisection cut
+/// says otherwise ([`cut`]).
 pub(crate) fn asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on(STREAMED_FINALS_ENV) || crate::event_memory::on())
+    *ON.get_or_init(|| asked_with(crate::switch::on(STREAMED_FINALS_ENV), crate::event_memory::on(), cut()))
+}
+
+/// Bisection only (`LEONIDA_EVM_CUT=finals`, diagnostics builds, `crate::event_memory::cut`): no range is made final,
+/// whatever asks for it (the streamed chunks' placements, the buffer objects' unlocks), so host copies ask the write
+/// watch about those bytes as they do without final ranges. The events that make ranges are still heard (their hooks
+/// serve the pieces and the video planes too); only the making is left out ([`make_chunk`]).
+fn cut() -> bool {
+    crate::event_memory::cut("finals")
+}
+
+/// [`asked`] of the switch, event memory and the bisection cut.
+fn asked_with(switch: bool, event_memory: bool, cut: bool) -> bool {
+    !cut && (switch || event_memory)
 }
 
 /// A final range: title addresses `[start, end)` (for a streamed chunk, the address the GPU is given).
@@ -209,6 +223,16 @@ pub(crate) fn make(start: usize, end: usize, _origin: usize) -> u64 {
 /// `make` of the whole pages of a placed chunk: `chunk` is the chunk's bytes and its first byte's offset in its
 /// page, for the check to say.
 pub(crate) fn make_chunk(start: usize, end: usize, chunk: (usize, usize)) -> u64 {
+    make_chunk_unless(cut(), start, end, chunk)
+}
+
+/// [`make_chunk`], or with `cut` ([`cut`]) nothing made: 0, a generation no range has (the first refusal is said).
+fn make_chunk_unless(cut: bool, start: usize, end: usize, chunk: (usize, usize)) -> u64 {
+    if cut {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("final ranges: none is made (LEONIDA_EVM_CUT=finals, bisection cut)"));
+        return 0;
+    }
     let generation = GENERATION.fetch_add(1, Relaxed);
     let mut map = finals_mut();
     // A placement over a final range replaces it (the tiny slab handing a range to another resource).
@@ -683,6 +707,24 @@ mod tests {
 
     // Addresses far from any real memory the other tests' registry could hold.
     const A: usize = 0x7000_0000_0000;
+
+    /// With the bisection cut (`LEONIDA_EVM_CUT=finals`) the switch is off whatever asks for it, and a range the
+    /// title would make final is not made: nothing is final there, and the generation given is 0, none's.
+    /// Red before: the cut was not heard.
+    #[test]
+    fn with_the_cut_nothing_is_made_final() {
+        let _t = fresh();
+        for (switch, event_memory) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(asked_with(switch, event_memory, false), switch || event_memory);
+            assert!(!asked_with(switch, event_memory, true), "cut: {switch} {event_memory}");
+        }
+        assert_eq!(make_chunk_unless(true, A, A + 0x4000, (0x4000, 0)), 0);
+        assert!(!covers(A, A + 0x4000));
+        assert!(!touches(A, A + 0x4000), "nothing widened the span");
+        assert_eq!(stats().ranges, 0);
+        assert_ne!(make_chunk_unless(false, A, A + 0x4000, (0x4000, 0)), 0);
+        assert!(covers(A, A + 0x4000));
+    }
 
     #[test]
     fn nothing_is_final_until_the_title_says_so() {

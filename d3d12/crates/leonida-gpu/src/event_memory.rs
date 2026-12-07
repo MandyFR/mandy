@@ -62,8 +62,10 @@ pub(crate) fn checking() -> bool {
 /// family back to the path without it while the rest stays on. Parts: `pieces` (no piece is made: buffer objects in
 /// the arena are served from title memory), `kept` (the mips store answers nothing and keeps nothing: every change
 /// reads its own levels), `remake_creation` (the title slots made null from a mip handle's creation view are made
-/// again when a texture of the handle is sent, with the slots showing the handle: `Host::mips_send`). Diagnostics
-/// builds only; release builds ignore it.
+/// again when a texture of the handle is sent, with the slots showing the handle: `Host::mips_send`), `finals` (no
+/// range of title memory is made final, `crate::finals::cut`: `crate::finals::asked` is false, and host copies ask the
+/// write watch about the streamed chunks' bytes as without final ranges; the loader's pager hooks stay, as they also
+/// serve the pieces' vertex fills and the video planes). Diagnostics builds only; release builds ignore it.
 pub(crate) fn cut(part: &str) -> bool {
     #[cfg(feature = "diagnostics")]
     {
