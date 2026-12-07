@@ -2,7 +2,8 @@
 //! `emit::constants_raw` and the raw twins this layer already has (`LEONIDA_RAW_VIEWS`).
 //!
 //! Renderer port #5: the title's constant buffers read by the card where the
-//! title has them (`LEONIDA_PORT_CBV=1`, off by default; read in [`on`]).
+//! title has them (`LEONIDA_PORT_CBV=1`; refused, off whatever it says, while a
+//! table's constants are read through the lists: [`on`], [`refused_warning`]).
 //!
 //! What the console allows: a constant buffer anywhere on 16 bytes. What
 //! D3D12 asks: a constant buffer view on 256. So the layer made every
