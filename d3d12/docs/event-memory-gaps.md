@@ -829,6 +829,16 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
 - With `LEONIDA_EVENT_MEMORY` unset nothing changes: `placed_host_texture` has no caller outside the block, the
   allocator is never made (so `texheap::bytes`, the account and the budget's look read as before), and `may_place`
   says yes before reading anything.
+- Not done, on purpose: a texture the host had no memory for is not asked for again. `texevents::Hosted::texture`
+  keeps the failed making as the model's does (`made: OnceLock<Option<..>>`, "has none at any later ask"), and ours'
+  wait-and-ask-again of the title's own textures (`resource` `NoTexture::ForNow`, `NO_ROOM_AGAIN_MS`) is not carried
+  over to it. The model answers the case by room, not by asking again: the heap's allocator makes a heap all the same
+  where no heap has room, and the kept textures are dropped for the reserve. A making asked again later would also
+  find what the failure dropped gone: the texture thread settles the read as none and takes the entry out of the
+  registry (`texevents` `Late`; the title's next placement at the address is a new entry, made again from the
+  start, which is the model's way of asking again), and the mip handles' drain skips the uploads and copies of a
+  texture it could not make (`host::texsend` `mips_send`), so a texture made at a later ask would show what its heap
+  piece held before for the levels whose uploads were skipped.
 
 ## Texture block: the kept mip store's ceiling (`leonida-gpu` `mips`), from two later commits of the model
 
