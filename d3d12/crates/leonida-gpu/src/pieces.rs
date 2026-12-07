@@ -235,6 +235,10 @@ struct Piece {
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
+    /// Diagnostics (bisection build, [`premise`]): the hash of its system bytes when they last went up whole (at its
+    /// making), or none (a fill of a vertex copy since: taken again at its next check).
+    #[cfg(feature = "diagnostics")]
+    hash: Option<u64>,
 }
 
 impl Piece {
@@ -737,6 +741,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
+                #[cfg(feature = "diagnostics")]
+                hash: None,
             },
         );
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
@@ -804,11 +810,22 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    let read = crate::host::read_title(system as *const u8, into);
+    if !read {
         add(UNREADABLE, 1);
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
+    // Diagnostics: the hash of the piece's bytes as they go up whole (its making), for its premise's check.
+    #[cfg(feature = "diagnostics")]
+    if read
+        && at == 0
+        && let Some(p) = s.pieces.get_mut(&address).filter(|p| p.id == id && p.used == len)
+    {
+        p.hash = Some(premise::hash(into));
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = read;
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         s.bytes = s.bytes.saturating_sub(len as u64);
@@ -893,6 +910,11 @@ pub(crate) fn filled(system: usize, len: usize) {
             .into_iter()
             .filter_map(|address| {
                 let p = s.pieces.get_mut(&address)?;
+                // Diagnostics: its bytes change by the fill; its premise's check takes them anew.
+                #[cfg(feature = "diagnostics")]
+                {
+                    p.hash = None;
+                }
                 #[cfg(feature = "diagnostics")]
                 if p.bound {
                     add(FILLED_BOUND, 1);
@@ -1547,6 +1569,213 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+/// Diagnostics (bisection build): the pieces' premise, "the title's CPU code writes no placed buffer's bytes after the
+/// load", checked. A piece's system bytes are hashed when they go up whole at its making ([`go_up`]); at each periodic
+/// line a rotating sample of the live pieces no program was declared to write is read and hashed again ([`line`]), and
+/// a change is counted by the piece's bind bits (the constant-view bit, `0x4`, first) and named. A vertex copy's fill
+/// takes its hash ([`filled`]); its next check takes it anew (counted apart).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod premise {
+    use super::*;
+
+    /// Pieces checked at a line at most, and their bytes.
+    pub(super) const SAMPLE: usize = 128;
+    pub(super) const SAMPLE_BYTES: usize = 8 << 20;
+    /// Changed pieces named since the start at most.
+    const NAMED: usize = 16;
+
+    /// A piece to check: its address, making, system copy and bytes, bind, kind and hash.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Pick {
+        pub(super) address: u64,
+        pub(super) id: u64,
+        pub(super) system: usize,
+        pub(super) used: usize,
+        pub(super) bind: u16,
+        pub(super) kind: Kind,
+        pub(super) hash: Option<u64>,
+    }
+
+    /// FNV-1a of `bytes`.
+    pub(super) fn hash(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+    }
+
+    /// The pieces to check from address `cursor` on, going round once: those no program was declared to write, at
+    /// most [`SAMPLE`] and [`SAMPLE_BYTES`] (a piece larger than that alone is passed over, counted); with the cursor
+    /// after the last one taken, and the pieces passed over for their size.
+    pub(super) fn pick(pieces: &BTreeMap<u64, Piece>, cursor: u64) -> (Vec<Pick>, u64, u64) {
+        let (mut picked, mut bytes, mut large, mut next) = (Vec::new(), 0usize, 0u64, cursor);
+        for (&address, p) in pieces.range(cursor..).chain(pieces.range(..cursor)) {
+            if picked.len() >= SAMPLE {
+                break;
+            }
+            if p.written {
+                continue;
+            }
+            if p.used > SAMPLE_BYTES {
+                large += 1;
+                continue;
+            }
+            if bytes + p.used > SAMPLE_BYTES {
+                break;
+            }
+            bytes += p.used;
+            picked.push(Pick { address, id: p.id, system: p.system, used: p.used, bind: p.bind, kind: p.kind, hash: p.hash });
+            next = address + 1;
+        }
+        (picked, next, large)
+    }
+
+    /// Where the next line's sample begins.
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    /// Since the start: pieces checked, changed, changed with the constant-view bit.
+    static TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static FIRST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// At the periodic line (event memory, diagnostics): a sample of the live pieces checked, on one info line.
+    pub(crate) fn line(frames: f64) {
+        if RANGE[1].load(Relaxed) == 0 || frames <= 0.0 {
+            return;
+        }
+        let (picks, next, large) = {
+            let g = state();
+            let Some(s) = g.as_ref() else { return };
+            pick(&s.pieces, CURSOR.load(Relaxed))
+        };
+        CURSOR.store(next, Relaxed);
+        // Read with no lock held; judged under it, of the pieces still there from the same making.
+        let mut buf = Vec::new();
+        let mut read = Vec::with_capacity(picks.len());
+        let mut lost = 0u64;
+        for p in &picks {
+            buf.clear();
+            buf.resize(p.used, 0);
+            if crate::host::read_title(p.system as *const u8, &mut buf) {
+                read.push((p, hash(&buf)));
+            } else {
+                lost += 1;
+            }
+        }
+        let (mut checked, mut bytes, mut changed, mut constant, mut rebased) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut by_bit = [0u64; 16];
+        let mut named = Vec::new();
+        {
+            let mut g = state();
+            let Some(s) = g.as_mut() else { return };
+            for (p, now) in read {
+                let Some(live) = s.pieces.get_mut(&p.address).filter(|l| l.id == p.id) else {
+                    lost += 1;
+                    continue;
+                };
+                checked += 1;
+                bytes += p.used as u64;
+                match live.hash {
+                    None => rebased += 1,
+                    Some(then) if then != now => {
+                        changed += 1;
+                        constant += u64::from(p.bind & 0x4 != 0);
+                        for (bit, n) in by_bit.iter_mut().enumerate() {
+                            *n += u64::from(p.bind & (1 << bit) != 0);
+                        }
+                        named.push(format!("bind {:#x} {} {:#x} bytes", p.bind, KINDS[p.kind as usize], p.used));
+                    }
+                    Some(_) => {}
+                }
+                live.hash = Some(now);
+            }
+        }
+        TOTAL[0].fetch_add(checked, Relaxed);
+        TOTAL[1].fetch_add(changed, Relaxed);
+        TOTAL[2].fetch_add(constant, Relaxed);
+        let first = {
+            let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+            for n in named {
+                if first.len() < NAMED {
+                    first.push(n);
+                }
+            }
+            first.join(", ")
+        };
+        let per = |n: u64| n as f64 / frames;
+        let bits: Vec<String> = by_bit
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(bit, n)| format!("{:#x} {:.2}", 1u32 << bit, per(*n)))
+            .collect();
+        tracing::info!(
+            "pieces' premise (a placed buffer's system bytes final after its making) per frame: checked {:.1} pieces \
+             ({:.2} MB), changed since their last look {:.2} (with the constant-view bit 0x4 {:.2}; by bind bit: {}), \
+             taken anew after a vertex copy's fill {:.2}, gone or not readable meanwhile {:.2}, too large to look at \
+             {:.2}; since the start: checked {}, changed {}, with the constant-view bit {}; first changed: [{first}]",
+            per(checked),
+            bytes as f64 / 1e6 / frames,
+            per(changed),
+            per(constant),
+            if bits.is_empty() { "none".to_owned() } else { bits.join(", ") },
+            per(rebased),
+            per(lost),
+            per(large),
+            TOTAL[0].load(Relaxed),
+            TOTAL[1].load(Relaxed),
+            TOTAL[2].load(Relaxed),
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn piece(id: u64, used: usize, written: bool) -> Piece {
+            Piece {
+                id,
+                slot: 0,
+                offset: 0,
+                len: (used as u64).next_multiple_of(UNIT),
+                system: 0x1000 * id as usize,
+                used,
+                object: 0,
+                bind: 0x4,
+                kind: Kind::Placed,
+                written,
+                span: None,
+                bound: false,
+                hash: Some(id),
+            }
+        }
+
+        /// The sample goes round from the cursor, passes over pieces a program writes and those too large to read,
+        /// keeps to its bytes, and leaves the cursor after the last piece taken.
+        /// Red before: nothing was picked.
+        #[test]
+        fn the_sample_goes_round_from_the_cursor_over_unwritten_pieces() {
+            let mut pieces = BTreeMap::new();
+            pieces.insert(0x100, piece(1, 0x40, false));
+            pieces.insert(0x200, piece(2, 0x40, true));
+            pieces.insert(0x300, piece(3, 0x40, false));
+            pieces.insert(0x400, piece(4, SAMPLE_BYTES + 1, false));
+            let (picked, next, large) = pick(&pieces, 0x300);
+            let ids: Vec<u64> = picked.iter().map(|p| p.id).collect();
+            assert_eq!(ids, [3, 1], "from the cursor, round to the start, the written one passed over");
+            assert_eq!(next, 0x101);
+            assert_eq!(large, 1);
+            assert_eq!(picked[0], Pick { address: 0x300, id: 3, system: 0x3000, used: 0x40, bind: 0x4, kind: Kind::Placed, hash: Some(3) });
+            // Bytes: two halves fill the sample, the third waits for the next line.
+            let mut big = BTreeMap::new();
+            for k in 1..=3u64 {
+                big.insert(k << 20, piece(k, SAMPLE_BYTES / 2, false));
+            }
+            let (picked, next, _) = pick(&big, 0);
+            assert_eq!(picked.len(), 2);
+            assert_eq!(next, (2 << 20) + 1);
+            assert!(pick(&BTreeMap::new(), 5).0.is_empty());
+            assert_ne!(hash(b"abc"), hash(b"abd"));
+            assert_eq!(hash(b"abc"), hash(b"abc"));
         }
     }
 }
