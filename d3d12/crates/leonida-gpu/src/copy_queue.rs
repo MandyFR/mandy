@@ -727,6 +727,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// Two copies of the fed heap whose lengths are not multiples of 16 (its pieces are cut exactly,
+    /// `crate::staging::Staging::exact`): one copy where they follow each other in the card buffer and in their
+    /// upload buffer, two where there is a gap in either (where a staging that rounds to 16 puts the second piece,
+    /// for one).
+    #[test]
+    fn heap_copies_of_odd_lengths_that_touch_on_both_sides_are_one() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let pair = |offset, at| {
+            [
+                CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 100, len: 20 },
+                CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset, at, len: 12 },
+            ]
+        };
+        assert_eq!(joined(&pair(20, 120), &mut [0, 1]), [(0, 32)], "touching on both sides");
+        assert_eq!(joined(&pair(21, 120), &mut [0, 1]), [(0, 20), (1, 12)], "a gap in the upload buffer");
+        assert_eq!(joined(&pair(32, 120), &mut [0, 1]), [(0, 20), (1, 12)], "the second piece on 16");
+        assert_eq!(joined(&pair(20, 121), &mut [0, 1]), [(0, 20), (1, 12)], "a gap in the card buffer");
+    }
+
     /// The model's `behind_copies`: the value waited for is kept by queue, so a second host queue is put behind the
     /// copies too, and a queue told to wait for a value is not told again.
     #[test]

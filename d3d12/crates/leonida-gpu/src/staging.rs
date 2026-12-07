@@ -23,6 +23,9 @@
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
+//!
+//! A piece takes its bytes rounded up to 16 of its arena, or exactly its
+//! bytes in an exact staging ([`Staging::exact`], the fed heap's).
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -67,6 +70,9 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// Whether a piece takes exactly its bytes ([`Staging::exact`]); else
+    /// they are rounded up to 16.
+    exact: bool,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -78,7 +84,16 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, exact: false }
+    }
+
+    /// As [`Staging::new`], but a piece takes exactly its bytes of its arena
+    /// (one byte for none): pieces cut one after the other from an arena
+    /// touch, so their copies are one where their places touch too
+    /// (`crate::copy_queue`). For pieces only a copy between buffers reads
+    /// (`CopyBufferRegion`, which takes any offset and length).
+    pub(crate) const fn exact(name: &'static str, made: fn(bool, u64)) -> Staging {
+        Staging { arenas: Vec::new(), current: None, name, made, exact: true }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -91,7 +106,7 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
-        let piece = len.max(1).next_multiple_of(16);
+        let piece = self.piece(len);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             let finished = crate::host::finished_submission();
             let current = self.current;
@@ -128,7 +143,7 @@ impl Staging {
             return Err(made);
         }
         self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
-        let piece = len.max(1).next_multiple_of(16);
+        let piece = self.piece(len);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             self.current = Some(self.arenas.len() - 1);
         }
@@ -149,8 +164,15 @@ impl Staging {
         }
     }
 
-    /// A piece of `piece` bytes (on 16) from the current arena, which has
-    /// room for it.
+    /// The bytes of its arena a piece of `len` bytes takes: `len` (one for
+    /// none) in an exact staging, else that rounded up to 16.
+    fn piece(&self, len: u64) -> u64 {
+        let len = len.max(1);
+        if self.exact { len } else { len.next_multiple_of(16) }
+    }
+
+    /// A piece of `piece` bytes ([`Staging::piece`]) from the current arena,
+    /// which has room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
         let a = &mut self.arenas[i];
@@ -204,4 +226,78 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// An arena of upload memory made on the software adapter, mapped, as [`Want::make`] makes one; and where the CPU
+    /// writes it.
+    pub(crate) fn warp_arena(device: &ID3D12Device) -> (Made, *mut u8) {
+        let buffer =
+            crate::copy_queue::tests::warp_buffer(device, D3D12_HEAP_TYPE_UPLOAD, ARENA, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer, mapped whole for as long as it lives.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.expect("an upload buffer maps");
+        let data = data.cast::<u8>();
+        (Made { buffer, data, own: false, len: ARENA }, data)
+    }
+
+    fn none(_: bool, _: u64) {}
+
+    /// Two consecutive cuts of 20 bytes: an exact staging (the fed heap's) cuts the second where the first ends, so
+    /// that their copies can be one; a rounding one (the buffer objects') on 16 bytes, as before.
+    #[test]
+    fn an_exact_staging_cuts_a_piece_where_the_one_before_ends_and_a_rounding_one_on_16() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        for (mut staging, second) in [(Staging::exact("test", none), 20), (Staging::new("test", none), 32)] {
+            let Ok(first) = staging.cut_with(20, warp_arena(&device).0) else { panic!("cut from the arena made") };
+            let Ok(next) = staging.cut(20) else { panic!("cut from the current arena") };
+            assert!(first.buffer == next.buffer && first.arena == next.arena, "one arena");
+            assert_eq!((first.offset, next.offset), (0, second));
+        }
+    }
+
+    /// With odd lengths an exact staging's arena is cut to its last byte and never twice over: each piece begins
+    /// where the one before ends, a piece that would pass the arena's end is not cut from it, and an arena whose
+    /// pieces wait, or were taken by a submission that has not finished, is not cut from again.
+    #[test]
+    fn an_exact_arena_takes_odd_pieces_to_its_last_byte_and_is_not_used_again_while_taken() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let mut staging = Staging::exact("test", none);
+        let odd = ARENA_PIECE_MOST - 1;
+        let cut = |staging: &mut Staging, len| staging.cut(len).unwrap_or_else(|_| panic!("room for {len} bytes"));
+        let Ok(piece) = staging.cut_with(odd, warp_arena(&device).0) else { panic!("cut from the arena made") };
+        let mut first = vec![piece];
+        for _ in 0..3 {
+            first.push(cut(&mut staging, odd));
+        }
+        for w in first.windows(2) {
+            assert_eq!(w[1].offset, w[0].offset + odd, "no overlap, no gap");
+        }
+        // Four bytes are left: a piece of four ends at the arena's last byte, and there is no room after it.
+        first.push(cut(&mut staging, 4));
+        assert_eq!(first[4].offset, ARENA - 4);
+        assert!(staging.cut(1).is_err(), "full: more upload memory is wanted");
+        // A second arena takes the pieces from there, to its own last byte.
+        let Ok(piece) = staging.cut_with(3, warp_arena(&device).0) else { panic!("cut from the arena made") };
+        assert_eq!((piece.arena, piece.offset), (Some(1), 0));
+        let mut second = vec![piece];
+        for _ in 0..3 {
+            second.push(cut(&mut staging, odd));
+        }
+        second.push(cut(&mut staging, ARENA_PIECE_MOST));
+        assert_eq!(second[4].offset + ARENA_PIECE_MOST, ARENA);
+        // The first arena's pieces wait: it is not cut from again.
+        assert!(staging.cut(1).is_err(), "the first arena's pieces wait");
+        // Taken by a submission that has not finished: still not.
+        for p in &first {
+            staging.taken(p.arena, u64::MAX);
+        }
+        assert!(staging.cut(1).is_err(), "the first arena's submission has not finished");
+    }
 }
