@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::{AcqRel, Acq
 pub(crate) mod host;
 /// Host views made once per record (the staged views), and the per-list maps' hasher.
 #[cfg(windows)]
-#[allow(dead_code)] // the binds of `crate::draw` that take and find the staged views are the next step of the port
 pub(crate) mod stage;
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -2366,7 +2365,6 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// without a lookup; zero for any other view. The title's table fill copies a slot's 32 bytes whole and its device
 /// calls copy slots whole ([`copy_simple`]); bytes 12 to 32 are the layer's alone.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // read by the staged views, which come with the next steps of the views' port
 pub(crate) struct Record {
     pub(crate) i: u32,
     pub(crate) generation: u32,

@@ -5738,6 +5738,11 @@ impl Shadow {
         self.place.is_some() && !self.fed && crate::event_bufobj::any()
     }
 
+    /// Whether this is the fed heap's copy (`crate::heapfeed`). The model's.
+    pub(crate) fn fed(&self) -> bool {
+        self.fed
+    }
+
     /// Whether what shaders write stays in the host buffer with nothing to declare, compare or copy back: the fed
     /// heap (its card buffer holds the card's writes alone). The model's.
     pub(crate) fn writes_stay(&self) -> bool {

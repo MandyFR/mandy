@@ -598,7 +598,6 @@ mod root_srv_direct_tests {
 /// our bind has its own for each (`State::bind`: `root_srvs` holding
 /// `SLOT_MEMORY`, `Stage::root_srv_biased`, the hardware ray tracing
 /// structures, `crate::draw::TablePlan` for the sampler tables).
-#[allow(dead_code)] // read by the binds of the lists (`crate::draw`), the last step of the port
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
@@ -608,7 +607,6 @@ pub(crate) struct Plan {
 }
 
 /// One table of a [`Plan`].
-#[allow(dead_code)] // read by the binds of the lists (`crate::draw`), the last step of the port
 pub(crate) struct TablePlan {
     pub(crate) slot: u8,
     /// Its used-resource entries.
@@ -635,6 +633,7 @@ pub(crate) struct TablePlan {
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
+    #[allow(dead_code)] // the model's check of reads past a constant view's size (`constcheck`) is not ported
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
@@ -851,7 +850,6 @@ pub(crate) struct Stage {
     /// `LEONIDA_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// What a bind reads of the stage's program ([`Plan`]).
-    #[allow(dead_code)] // read by the binds of the lists (`crate::draw`), the last step of the port
     pub(crate) plan: Plan,
 }
 

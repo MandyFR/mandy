@@ -4878,7 +4878,6 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know. The model's.
-    #[allow(dead_code)] // asked by the entries of the lists, the next step of the port
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
         self.heap_view_of(address, size, crate::heapfeed::card_buffer)
     }
@@ -4911,7 +4910,8 @@ impl HostHeap {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
-                    "heap view: none in a view heap whose slot for it {slot} is not the slot shaders read it at ({}),                      its tables' constants are read through views made at each bind",
+                    "heap view: none in a view heap whose slot for it {slot} is not the slot shaders read it at ({}), \
+                     its tables' constants are read through views made at each bind",
                     leonida_shader::emit::heap_view_slot()
                 );
             });
@@ -4931,7 +4931,8 @@ impl HostHeap {
         let len = len.min(leonida_shader::emit::CONSTANTS_REACH);
         self.raw_at(slot, &buffer, 0, len);
         tracing::debug!(
-            "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at              view heap slot {slot}; tables' constants there are read through it by offset"
+            "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
+             view heap slot {slot}; tables' constants there are read through it by offset"
         );
         range[0].store(from, Release);
         range[1].store(from + len, Release);
@@ -7843,7 +7844,6 @@ fn placed_texture_with(view: &View, making: bool) -> Option<(View, Option<crate:
 ///   host view is made of it, and is kept until the title releases the
 ///   texture, which ends the views of it (`super::stage::forgot`; the
 ///   textures made for placed views are kept for the run).
-#[allow(dead_code)] // read at a use of the staged view (the draw's binds, the next step of the port)
 pub(crate) struct TextureUse {
     /// A view the title placed, as a view of the texture made for its
     /// memory or, for a making, cast over it ([`placed_texture_with`]); none
@@ -7854,16 +7854,17 @@ pub(crate) struct TextureUse {
 }
 
 /// A texture view's host side, as a use asks for it ([`TextureUse`]).
-#[allow(dead_code)] // read at a use of the staged view (the draw's binds, the next step of the port)
 #[derive(Default)]
 pub(crate) struct TextureSide {
     /// A view the title placed in another format that is a view of the
     /// texture the host writes there (`crate::formatviews`).
+    #[allow(dead_code)] // ours asks its cast at each use (`crate::draw`'s `texture_readable`)
     pub(crate) cast: bool,
     /// The texture's host copy.
     pub(crate) copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
     /// Of an unordered view of a depth texture: its colour twin, which the
     /// writes go to (`crate::resource::Twin`).
+    #[allow(dead_code)] // ours asks the twin at each use (`HostList::twin_use`)
     pub(crate) twin: Option<std::sync::Arc<crate::resource::Twin>>,
     /// Of a shader view of a texture made for a placed view: the texture the
     /// host writes in the same memory, whose texels it shows
@@ -8508,18 +8509,29 @@ mod tests {
         twin_settled(&texture, None);
     }
 
-    /// With the event memory on, a view heap leaves its dynamic slots whole while nothing binds the staged views
-    /// (`super::super::stage::bound`): the region is carved with the binds.
+    /// With the event memory on, the first view heap carves the staged region at the end of its dynamic slots, which
+    /// the binds take the staged views in (`super::super::stage::bound`, on a host without raw twins); a later one
+    /// keeps its dynamic slots whole. Alone in a child process with the switch on: the region is one heap's for the
+    /// process.
     #[test]
-    fn no_region_is_carved_while_nothing_binds_the_staged_views() {
-        crate::event_memory::ON_IN_TEST.set(true);
-        let heap = HostHeap::new(false, 4);
-        crate::event_memory::ON_IN_TEST.set(false);
-        let Some(heap) = heap else {
+    fn with_the_event_memory_the_first_view_heap_carves_the_region() {
+        const NAME: &str = "descriptor::host::tests::with_the_event_memory_the_first_view_heap_carves_the_region";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1")]);
+        }
+        let (Some(first), Some(later)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
             return; // no host GPU
         };
-        assert!(!super::super::stage::bound());
-        assert_eq!(heap.dynamic, dynamic_slots(4, leonida_shader::emit::view_heap_limit()));
+        let whole = dynamic_slots(4, leonida_shader::emit::view_heap_limit());
+        assert_eq!(later.dynamic, whole, "a later heap keeps its dynamic slots whole");
+        if leonida_shader::emit::raw_views() != 0 {
+            assert!(!super::super::stage::bound(), "not bound on a host with raw twins");
+            assert_eq!(first.dynamic, whole);
+            return;
+        }
+        assert!(super::super::stage::bound());
+        assert_eq!(first.dynamic, whole - staged_slots(whole), "the region at the end of the dynamic slots");
+        assert!(super::super::stage::region_in(&first.heap));
     }
 
     /// With the event memory off, a view heap is as before: all its dynamic slots for the lists, and no staged region.

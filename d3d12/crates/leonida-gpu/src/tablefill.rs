@@ -28,14 +28,15 @@
 //! described: there is no derivation from title memory to fall back on.
 //!
 //! Where ours differs from the model: the counts are kept in diagnostics
-//! builds only (ours has no report of the card's time, the model's
-//! `cardzones::times` and `report`), and their line is among the frame lines
-//! with the event memory on ([`line`]).
+//! builds only (ours has no report of the card's time yet, the model's
+//! `cardzones::times`, which [`add`] also counts with and which calls
+//! [`report`]: both come with its port), their line is among the frame lines
+//! with the event memory on ([`line`]), and the model's counts of root
+//! arguments sent are not made (ours keeps its own, `crate::rootcache`).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-#[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 /// What describes a table bound by address.
@@ -358,34 +359,34 @@ static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// A thread's counts not yet in [`TOTAL`], and how many were added since
 /// they last went there.
-#[cfg(feature = "diagnostics")]
 struct Local {
     counts: [Cell<u64>; COUNTS],
     adds: Cell<u32>,
 }
 
-#[cfg(feature = "diagnostics")]
 thread_local! {
     /// (Plain data: no destructor.)
     static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTS], adds: Cell::new(0) } };
 }
 
 /// A thread's counts go to the total after this many additions.
-#[cfg(feature = "diagnostics")]
 const TOGETHER: u32 = 256;
 
 /// Counts `by` of `n`. The recording threads count at every bind of every
 /// table, so each counts for itself and adds to the total [`TOGETHER`] at a
 /// time (a report is short of what its threads still hold: under that many
 /// additions each); and only where a report is printed (a diagnostics
-/// build). What is rare and says a premise is wrong is counted at once,
-/// always.
+/// build; the model's also with the card's time, `cardzones::times`, which
+/// comes with its port). What is rare and says a premise is wrong is counted
+/// at once, always.
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    #[cfg(feature = "diagnostics")]
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     LOCAL.with(|l| {
         let c = &l.counts[n as usize];
         c.set(c.get() + by);
@@ -411,7 +412,6 @@ pub(crate) fn total(n: N) -> u64 {
 }
 
 /// The counts since the last call with `seen`, per frame.
-#[cfg(feature = "diagnostics")]
 fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     std::array::from_fn(|i| {
@@ -423,7 +423,6 @@ fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
 }
 
 /// The counts as a report's text.
-#[cfg(feature = "diagnostics")]
 fn text(v: &[f64; COUNTS]) -> String {
     let at = |n: N| v[n as usize];
     format!(
@@ -436,8 +435,7 @@ fn text(v: &[f64; COUNTS]) -> String {
          entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
-         from it, {:.0} of those lists in its place (no word changed); check: {:.0} carried words compared with the word \
-         a build finds, {:.3} different, {:.3} more a slot of an ended set of views of per-frame memory",
+         from it, {:.0} of those lists in its place (no word changed){}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -458,10 +456,26 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::Carries),
         at(N::Carried),
         at(N::CarriesInPlace),
-        at(N::CarryCompared),
-        at(N::CarryDifferent),
-        at(N::CarrySetEnded),
+        carry_check_text(v),
     )
+}
+
+/// The check's counts, for [`text`] (diagnostics builds).
+#[cfg(feature = "diagnostics")]
+fn carry_check_text(v: &[f64; COUNTS]) -> String {
+    format!(
+        "; check: {:.0} carried words compared with the word a build finds, {:.3} different, {:.3} more a slot of \
+         an ended set of views of per-frame memory",
+        v[N::CarryCompared as usize],
+        v[N::CarryDifferent as usize],
+        v[N::CarrySetEnded as usize],
+    )
+}
+
+/// The check's counts, for [`text`]: none without diagnostics.
+#[cfg(not(feature = "diagnostics"))]
+fn carry_check_text(_v: &[f64; COUNTS]) -> String {
+    String::new()
 }
 
 /// The diagnostics report's line, among the frame lines with the event memory on.
@@ -469,6 +483,17 @@ fn text(v: &[f64; COUNTS]) -> String {
 pub(crate) fn line(frames: f64) {
     static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
     tracing::debug!("  descriptor tables from the title's fills per frame: {}", text(&since(&SEEN, frames)));
+}
+
+/// Behind the report of the card's time (the model's `cardzones`): the
+/// counts since the last report, `frames` being the frames of that time.
+#[allow(dead_code)] // called by the report of the card's time, which comes with the port of the model's `cardzones`
+pub(crate) fn report(frames: f64) {
+    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+    tracing::info!(
+        "descriptor tables from the title's fills (the card's time), per frame over {frames:.0} frames: {}",
+        text(&since(&SEEN, frames))
+    );
 }
 
 #[cfg(test)]

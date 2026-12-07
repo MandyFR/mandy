@@ -256,6 +256,50 @@ fn a_list_counts_the_writes_of_its_textures() {
     assert!(crate::host::writes_texture(0x4) && crate::host::writes_texture(0x400) && !crate::host::writes_texture(READ));
 }
 
+/// A texture of the title's (16x16, R8G8B8A8, unordered access allowed) in memory of the test's.
+fn title_texture() -> crate::object::This {
+    let at = Box::leak(vec![0u8; 1 << 16].into_boxed_slice()).as_ptr() as u64;
+    #[repr(C, align(8))]
+    struct Words([u32; 14]);
+    let words = Words([3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 28, 1, 0, 0x105, 4, 0]);
+    let iid = [0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad];
+    let mut texture: crate::object::This = std::ptr::null();
+    let made = crate::resource::create_at_address(std::ptr::null(), at, words.0.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut texture);
+    assert_eq!(made, 0, "a texture");
+    texture
+}
+
+/// A use of a staged texture view reads the host side its staged view kept (`TextureUse::side`), not one asked
+/// again: its host copy is what the list moves and what says the read stands. A side kept with no copy moves nothing
+/// and stands not, though the texture has a copy now; the side as a use finds it moves the copy and stands.
+#[test]
+fn a_staged_texture_views_use_reads_the_side_it_kept() {
+    use crate::descriptor::host::TextureSide;
+    let Some(host) = crate::host::host() else {
+        return; // no host GPU
+    };
+    let texture = title_texture();
+    let list = host.new_list().expect("a host list");
+    const READ: u32 = 0x40 | 0x80;
+    let read = crate::descriptor::View::Shader(texture as usize, None);
+    let write = crate::descriptor::View::Unordered(texture as usize, 0, None);
+    let found = TextureSide::of(&read, false);
+    assert!(found.copy.is_some(), "a host copy");
+    let none = TextureSide::default();
+    crate::list::uses(&list, texture, READ);
+    let writes = list.texture_writes();
+    super::super::texture_readable(&list, ResourceType::Uav, &write, false, true, Some(&none));
+    assert_eq!(list.texture_writes(), writes, "a side with no copy: nothing moved");
+    let stands = super::super::texture_readable(&list, ResourceType::Srv, &read, false, true, Some(&none)).1;
+    assert!(!stands, "a side with no copy: the read stands not");
+    let found_write = TextureSide::of(&write, false);
+    super::super::texture_readable(&list, ResourceType::Uav, &write, false, true, Some(&found_write));
+    assert_eq!(list.texture_writes(), writes + 1, "the kept copy moved to a write");
+    let stands = super::super::texture_readable(&list, ResourceType::Srv, &read, false, true, Some(&found)).1;
+    assert!(stands, "the kept copy: the read stands until a texture of the list is written");
+    list.close();
+}
+
 /// With the event memory on, a root slot takes what describes the table bound there: a fill noted on the thread is
 /// a new transient table (whether a list stood there before is kept for a build from it); the same table bound again
 /// with no fill stays what it was; another table with no fill is what the persistent tables say (here nothing). With
@@ -484,6 +528,65 @@ fn a_tables_constants_are_read_at_a_place_of_the_lists_own() {
     list.close();
 }
 
+/// A table's constants are read in the heap view exactly where the model reads them there. The model's test is
+/// `heapfeed::holds`, then its `Memo::find` (whose answer for bytes the fed heap holds is `heapfeed::copy_holding`,
+/// with no lookup; else `shadow::find`), then `Shadow::fed`, then an offset in the heap view; ours' finds the copy by
+/// `copy_holding` alone. Before the fed heap's copy is made (if no test of the run made it first) and after, at its
+/// start, inside it, at its last 16 bytes, across its end, before it and off 16 bytes: ours' reads the constants in the
+/// heap view at their offset (`Constants::InHeap`) exactly where the model's test finds the fed copy and an offset.
+#[test]
+fn a_tables_constants_are_read_in_the_heap_view_where_the_models_test_finds_them() {
+    use crate::heapfeed;
+    const K64: u64 = 1 << 16;
+    let Some(device) = crate::host::host() else {
+        return; // no host GPU
+    };
+    let h = crate::descriptor::test_heap(0, 4, true);
+    let Some(host) = crate::descriptor::heap(h).host() else {
+        return;
+    };
+    let key = h as usize;
+    let list = device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    let single = state.single(key, host).expect("a single slot");
+    let model = |address: u64, size: u32| {
+        let len = u64::from(size);
+        heapfeed::holds(address, len)
+            && heapfeed::copy_holding(address, len)
+                .cloned()
+                .or_else(|| crate::shadow::find(address, len))
+                .is_some_and(|copy| copy.fed())
+            && host.heap_view(address, size).is_some()
+    };
+    let ours = |address: u64, size: u32| match super::table_constants(&list, host, address, size, (key, single)) {
+        Some(super::Constants::InHeap(units)) => Some(units),
+        _ => None,
+    };
+    let places = |start: u64| [(start, 16), (start + 0x120, 64), (start + K64 - 16, 16), (start + K64 - 16, 32), (start - 16, 16), (start + 8, 16)];
+    // Title memory of the test's: the fed part 64 KiB of it, with bytes before and after.
+    let memory = vec![7u8; 4 * K64 as usize].leak();
+    let start = (memory.as_ptr() as u64).next_multiple_of(K64) + K64;
+    if heapfeed::card_buffer().is_none() {
+        let _range = heapfeed::RangeForTest::new(start, start + K64);
+        for (address, size) in places(start) {
+            assert!(!model(address, size), "no fed copy yet: the model's test finds none at {:#x}", address - start);
+            assert_eq!(ours(address, size), None, "no fed copy yet: ours' reads none in the heap view");
+        }
+    }
+    let Some((fed, _range)) = heapfeed::fed_for_test(start, K64) else {
+        return; // no card buffer
+    };
+    let start = fed.span().0;
+    let found: Vec<_> = places(start).into_iter().map(|(address, size)| (model(address, size), ours(address, size))).collect();
+    let want = [Some(0), Some(0x12), Some(((K64 - 16) / 16) as u32), None, None, None];
+    for (((model, ours), want), (address, size)) in found.iter().zip(want).zip(places(start)) {
+        assert_eq!(*ours, want, "ours' answer at {:#x}+{size}", address - start);
+        assert_eq!(*model, want.is_some(), "the model's test at {:#x}+{size}", address - start);
+    }
+    state.tables_done();
+    list.close();
+}
+
 /// The places a shader moves halves through whose view has an unsigned twin: each entry once, its view and its twin;
 /// none for a view of 32-bit floats, nor past the heap.
 #[test]
@@ -505,4 +608,177 @@ fn the_twins_of_half_views_are_found_once_an_entry() {
     assert_eq!(shown, &view(10));
     assert_eq!(Some(twin.clone()), crate::descriptor::host::half_view(&view(10)));
     live.end();
+}
+
+/// A stand-in for a translated program that reads a view table through its list (`leonida_shader::emit`'s contract:
+/// the table's user-data dword, shifted right by 5 and with the entry added, is the word of `t<SLOT_TABLES>` that holds
+/// the entry's host slot; a table's constants are raw bytes at the slot their word names): it reads two words of
+/// entry 2's raw buffer view, two of entry 3's constants, and writes them with the two words to its root UAV of title
+/// root parameter 2. The translator's own reads are checked in `leonida-shader` (`lists_tests`); this checks what the
+/// binds give such a program.
+const LISTED_PROGRAM: &str = r#"
+cbuffer User : register(b0, space0) { uint table_dword; };
+ByteAddressBuffer lists : register(t249, space1);
+RWByteAddressBuffer result : register(u2, space1);
+[numthreads(1, 1, 1)]
+void main() {
+    uint first = table_dword >> 5;
+    uint view_word = lists.Load((first + 2) * 4);
+    uint constant_word = lists.Load((first + 3) * 4);
+    ByteAddressBuffer data = ResourceDescriptorHeap[view_word];
+    ByteAddressBuffer constants = ResourceDescriptorHeap[constant_word];
+    result.Store4(0, uint4(data.Load(0), data.Load(4), constants.Load(0), constants.Load(4)));
+    result.Store2(16, uint2(view_word, constant_word));
+}
+"#;
+
+/// Compiles `source`'s `main` for compute, shader model 6.6, with the Windows SDK's dxc, if there is one.
+fn dxc(source: &str) -> Option<Vec<u8>> {
+    let kits = std::fs::read_dir("C:/Program Files (x86)/Windows Kits/10/bin").ok()?;
+    let exe = kits.flatten().map(|e| e.path().join("x64/dxc.exe")).filter(|p| p.exists()).max()?;
+    let dir = tempfile::tempdir().ok()?;
+    let (from, to) = (dir.path().join("a.hlsl"), dir.path().join("a.dxil"));
+    std::fs::write(&from, source).ok()?;
+    let out = std::process::Command::new(exe).args(["-T", "cs_6_6", "-E", "main", "-Fo"]).arg(&to).arg(&from).output().ok()?;
+    if !out.status.success() {
+        eprintln!("dxc: {}", String::from_utf8_lossy(&out.stderr));
+        return None;
+    }
+    std::fs::read(&to).ok()
+}
+
+/// Memory of the test's on 64 KiB, `bytes` of it, kept for the run (title memory).
+fn title_memory(bytes: usize) -> u64 {
+    let memory: &'static [u8] = vec![0u8; bytes + (64 << 10)].leak();
+    (memory.as_ptr() as u64).next_multiple_of(64 << 10)
+}
+
+/// End to end, with the event memory on: a dispatch whose program reads a table's buffer view and constants through
+/// its list (`LISTED_PROGRAM`), bound by `State::bind` on a view heap of the title's with the staged region, reads the
+/// title's bytes through them: the view's staged slot and the constants' single slot are what its list names, at the
+/// user-data dword the bind gives. The list is built at the first bind from the thread's fill of the table, stands at
+/// a later one (nothing rebuilt, where it lies), and is taken again once the view's slot may have moved (a change of
+/// its memory told), naming the view made again. Alone in a child process with `LEONIDA_EVENT_MEMORY=1` (the region is the first view
+/// heap's); skipped without a host GPU, on a host with raw twins (not bound there) and without dxc.
+#[test]
+fn a_dispatch_reads_a_tables_view_and_constants_through_its_list() {
+    use leonida_shader::emit::{HostShader, SLOT_SHIFTS, SLOT_TABLES, UserData};
+    use leonida_shader::{RootType, UsedResource};
+    const NAME: &str = "draw::lists::tests::a_dispatch_reads_a_tables_view_and_constants_through_its_list";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1")]);
+    }
+    assert!(crate::event_memory::on());
+    let Some(device) = crate::host::host() else {
+        return; // no host GPU
+    };
+    if !super::bound() {
+        eprintln!("a host with raw twins: the lists are not bound, skipped");
+        return;
+    }
+    let Some(dxil) = dxc(LISTED_PROGRAM) else {
+        eprintln!("no dxc to compile the stand-in: skipped");
+        return;
+    };
+    // The title's view heap; its host heap is the process's first, which carves the staged region.
+    let h = crate::descriptor::test_heap(0, 16, true);
+    let heap = crate::descriptor::heap(h);
+    let host = heap.host().expect("a host view heap");
+    assert!(crate::descriptor::stage::region_in(&host.heap), "the staged region in the view heap");
+    // Title memory: the words entry 2's raw view reads, the constants of entry 3, the place the dispatch writes.
+    let data = title_memory(4096);
+    let constants = title_memory(256);
+    let out = title_memory(256);
+    // SAFETY: the memory above, ours.
+    unsafe {
+        (data as *mut [u32; 2]).write([0x1111_2222, 0x3333_4444]);
+        (constants as *mut [u32; 4]).write([0x5555_6666, 0x7777_8888, 9, 10]);
+    }
+    let mut resource = [0u32; 14];
+    (resource[0], resource[4]) = (1, 4096);
+    let mut desc = [0u32; 16];
+    // R32_TYPELESS, a buffer, the default mapping, from element 0, 1,024 dwords, raw.
+    desc[..9].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 1024, 0, 1]);
+    (desc[10], desc[11]) = (data as u32, (data >> 32) as u32);
+    let table = heap.handle(0).expect("slot 0");
+    crate::descriptor::record_for_test(table + 2 * 32, crate::descriptor::View::Placed(false, resource, desc));
+    crate::descriptor::record_for_test(table + 3 * 32, crate::descriptor::View::Constant(constants, 16));
+    // The table's layout as the title's fill has it: four slots, a shader resource view at 2, a constant view at 3.
+    let layout = {
+        let mut bytes = vec![0u8; 32];
+        bytes[8] = 4;
+        bytes[11] = 1;
+        bytes[15] = 1;
+        bytes[24..28].copy_from_slice(&(2u32 << 16).to_le_bytes());
+        bytes[28..32].copy_from_slice(&(3u32 << 16).to_le_bytes());
+        Box::leak(bytes.into_boxed_slice()).as_ptr() as u64
+    };
+    let shader = crate::pipeline::Shader::translated_for_test_with(
+        "compute",
+        HostShader {
+            stage: leonida_shader::HwStage::Cs,
+            dxil,
+            user_data: vec![UserData { index: 0, slot: 1, root: RootType::Table, dword: 0 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: vec![2],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
+            mesh_out: None,
+            ray_queries: Default::default(),
+        },
+        [(ResourceType::Srv, 16), (ResourceType::Cbv, 24)]
+            .map(|(kind, dword)| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: dword,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 1,
+            })
+            .to_vec(),
+        true,
+    );
+    let p = crate::pipeline::host::HostPipeline::new(&[shader], None).expect("a host pipeline");
+    assert!(p.stages[0].plan.lists, "a stage that reads its tables through lists");
+    let list = device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    state.set_heaps(&[h]);
+    crate::tablefill::filled(table, layout);
+    state.set_table(true, 1, table);
+    state.set_view(true, 2, out, 256);
+    assert!(state.bind(&list, &p, true), "the first bind: the list built");
+    assert!(state.table_slots[1][1].built.made);
+    // (The view's first take, its host copy made while it was made, is used once and taken again at the next bind:
+    // the making of the copy met it, the model's `MetWhileMade`.)
+    assert!(state.bind(&list, &p, true), "the list taken again once");
+    let built = &state.table_slots[1][1].built;
+    let (words, offset) = (built.words.clone(), built.offset);
+    assert!(state.bind(&list, &p, true), "a second bind");
+    let built = &state.table_slots[1][1].built;
+    assert_eq!((&built.words, built.offset), (&words, offset), "the list stands where it lies");
+    // The view's memory changed (a change told): its slot may have moved, the list is taken again at the next bind.
+    crate::descriptor::stage::changed(data, data + 4096);
+    assert!(state.bind(&list, &p, true), "a third bind");
+    let words_after = state.table_slots[1][1].built.words.clone();
+    assert_ne!(words_after[2], words[2], "the view made again at another slot");
+    assert_eq!(words_after[3], words[3], "the constants' place kept");
+    // SAFETY: an open list with the pipeline and roots bound.
+    unsafe { list.list.Dispatch(1, 1, 1) };
+    list.close();
+    device.execute(&[&list]);
+    // SAFETY: the memory the dispatch's writes went back to.
+    let got = unsafe { (out as *const [u32; 6]).read_volatile() };
+    assert_eq!(&got[..4], &[0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888], "read through the list: {got:x?}");
+    assert_eq!(got[4], words_after[2], "the view's word, a staged slot");
+    assert!(crate::descriptor::stage::numbered(got[4]).is_some());
+    assert_eq!(got[5], words_after[3], "the constants' word, a single slot of the list's own");
+    assert!(got[5] >= host.count() && crate::descriptor::stage::numbered(got[5]).is_none());
+    state.tables_done();
 }

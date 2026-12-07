@@ -249,11 +249,29 @@ pub(crate) fn use_region(
     }
 }
 
-/// Whether the draw's binds take and find the staged views (`crate::draw`, the next step of the port). Until they
-/// do, no view heap carves the region (`super::host::HostHeap::new`): its slots would come out of the dynamic slots
-/// the lists of the draws take now, and nothing would read it; and with no region `carry` stages no view.
+/// Whether the draw's binds take and find the staged views (`crate::draw`'s lists, with the event memory on, which
+/// its callers ask): on every host but one with raw twins (heaps of 2^22 views), where a staged untyped view off 16
+/// bytes keeps its structured kind in its slot and a list's raw read of it would read it wrong, until a list names the
+/// twin with its bias (a translation change; said once). Without it no view heap carves the region
+/// (`super::host::HostHeap::new`), the draws make their tables themselves, and with no region `carry` stages no view.
 pub(crate) fn bound() -> bool {
-    false
+    // (Whether the host has twins is known once its view heaps' size is picked.)
+    super::host::probe_view_limit();
+    bound_for(leonida_shader::emit::raw_views() != 0)
+}
+
+/// [`bound`] on a host with raw twins (`twins`) or without.
+fn bound_for(twins: bool) -> bool {
+    if twins {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "staged views: not bound on a host with raw twins of its views (heaps of 2^22 views): the draws make \
+                 their tables themselves, read through the same list for every table"
+            )
+        });
+    }
+    !twins
 }
 
 /// Whether a view heap gave the region already ([`use_region`]).
@@ -2974,5 +2992,13 @@ pub(crate) mod tests {
         assert_eq!(h(0x1000), h(0x1000));
         let all: std::collections::BTreeSet<u64> = (0..4096u64).map(|i| h(0x7ff0_0000_0000 + i * 16)).collect();
         assert_eq!(all.len(), 4096);
+    }
+
+    /// The binds take the staged views on a host without raw twins, not on one with them (a list's raw read of a
+    /// staged untyped view off 16 bytes would read it wrong there).
+    #[test]
+    fn the_binds_take_staged_views_but_on_a_host_with_raw_twins() {
+        assert!(bound_for(false));
+        assert!(!bound_for(true));
     }
 }

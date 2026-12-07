@@ -11643,6 +11643,17 @@ impl HostList {
     /// has the title's layouts and records no change at a use).
     pub(crate) fn uses(&self, resource: crate::object::This, wanted: u32) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        self.uses_copy(resource, copy, wanted)
+    }
+
+    /// [`HostList::uses`] of `resource`'s host copy `copy`, found already (a staged view's kept side, the model's
+    /// `uses(this, copy, wanted)`).
+    pub(crate) fn uses_copy(
+        &self,
+        resource: crate::object::This,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
         let legal = legal_for(copy.flags(), wanted);
         if crate::event_memory::on() && crate::copyback::writes(legal) {
             self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());

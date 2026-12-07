@@ -184,7 +184,6 @@ mod heapfeed;
 /// Descriptor tables as the title describes them (its fills and its persistent tables), for the lists of staged views
 /// (`LEONIDA_EVENT_MEMORY`).
 #[cfg(windows)]
-#[allow(dead_code)] // what describes a table is read by the binds of the lists, the last step of the port
 pub mod tablefill;
 mod askwhy;
 mod fresh_stats;

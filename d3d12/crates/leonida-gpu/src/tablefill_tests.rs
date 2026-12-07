@@ -136,3 +136,16 @@ fn persistent_tables_are_read_once_made_and_count_the_writes_that_meet_them() {
     // SAFETY: the table's memory above.
     assert_eq!(unsafe { ((a + 32) as *const u8).read() }, 7, "the copy was made");
 }
+
+/// A report's counts are those since the last report with the same record, per frame, in every build (the report of
+/// the card's time prints them without diagnostics); the check's counts are in its text in diagnostics builds only.
+#[test]
+fn a_report_gives_the_counts_since_the_last_per_frame() {
+    let seen = std::sync::Mutex::new([0; super::COUNTS]);
+    let _ = super::since(&seen, 1.0);
+    super::add(super::N::OddLayouts, 6);
+    let v = super::since(&seen, 2.0);
+    assert!(v[super::N::OddLayouts as usize] >= 3.0, "6 over 2 frames, and what other tests added meanwhile");
+    assert!(super::since(&seen, 1.0)[super::N::OddLayouts as usize] < 6.0, "since the last report");
+    assert_eq!(super::text(&v).contains("check:"), cfg!(feature = "diagnostics"));
+}

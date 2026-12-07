@@ -309,6 +309,18 @@ impl Shader {
     /// For the tests: a shader of `stage` whose translation is `host`, with no container and nothing it stores.
     #[cfg(test)]
     pub(crate) fn translated_for_test(stage: &'static str, host: leonida_shader::emit::HostShader) -> Arc<Shader> {
+        Shader::translated_for_test_with(stage, host, Vec::new(), false)
+    }
+
+    /// For the tests: as [`Shader::translated_for_test`], with the used-resource entries `used` and whether its code
+    /// can store to buffers (`stores`).
+    #[cfg(test)]
+    pub(crate) fn translated_for_test_with(
+        stage: &'static str,
+        host: leonida_shader::emit::HostShader,
+        used: Vec<leonida_shader::UsedResource>,
+        stores: bool,
+    ) -> Arc<Shader> {
         Arc::new(Shader {
             stage,
             hash: format!("test.{stage}"),
@@ -317,9 +329,9 @@ impl Shader {
             translated: OnceLock::from(Some(Translated {
                 host,
                 threads: None,
-                used: Vec::new(),
-                tables: crate::draw::TablePlan::new(&[], &[]),
-                stores: false,
+                tables: crate::draw::TablePlan::new(&used, &[]),
+                used,
+                stores,
                 stores_by_address: false,
                 stores_past_views: false,
                 writes: false,

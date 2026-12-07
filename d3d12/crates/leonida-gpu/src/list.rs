@@ -1619,6 +1619,17 @@ pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     record_move(list, list.uses(resource, state), state);
 }
 
+/// [`uses`] of `resource`'s host copy `copy`, found already (a staged view's kept side).
+#[cfg(windows)]
+pub(crate) fn uses_copy(
+    list: &crate::host::HostList,
+    resource: This,
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    state: u32,
+) {
+    record_move(list, list.uses_copy(resource, copy, state), state);
+}
+
 /// The barrier of a move of [`ensure_state`] or [`uses`] to `state`, if there is one, recorded into the list.
 #[cfg(windows)]
 fn record_move(

@@ -1737,7 +1737,6 @@ pub(crate) struct State {
     /// run or is reset, so the staged slots its lists name stay what they show meanwhile, with nothing held for them.
     live: crate::descriptor::stage::Live,
     /// The staged slots the host list's tables named and made readable ([`lists::Seen`]).
-    #[allow(dead_code)] // read by the binds of the lists, the last step of the port
     seen: lists::Seen,
     /// Graphics, compute: by root parameter, the view table the title bound there last, what describes it, and the
     /// list of a transient one ([`lists::SlotTable`]). Kept with the event memory on only ([`State::set_table`]).
@@ -1747,7 +1746,6 @@ pub(crate) struct State {
     persistent: Vec<Box<lists::Built>>,
     /// What stands in a list's place while `State::stand` has it: a list is taken out and put back by its pointer, at
     /// every bind of a table.
-    #[allow(dead_code)] // read by the binds of the lists, the last step of the port
     lent: Option<Box<lists::Built>>,
     /// The host lists the recording was continued on (cuts at waits, [`State::replay`]): a list stands in the part it
     /// was built in.
@@ -1760,6 +1758,8 @@ pub(crate) struct State {
     /// The raw view of each scratch chunk that holds lists, by the title heap and the chunk's buffer: its dynamic slot;
     /// under chunk 0, the slot that reads zeros for null constant views (`State::null_constants`).
     list_views: std::collections::HashMap<(usize, usize), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The vectors a bind of lists fills and empties again ([`lists::Scratch`]).
+    lists_scratch: lists::Scratch,
 }
 
 /// A buffer of 256 zeros on the card, for the empty indirect executions of `LEONIDA_EXP_EMPTY_INDIRECT`
@@ -2335,7 +2335,6 @@ mod heap_sweep;
 #[cfg(test)]
 mod heap_sweep_tests;
 /// The model's lists of the staged views (the binds' second part of the port of the views made once per record).
-#[allow(dead_code)] // the binds take the lists in the last step of the port
 mod lists;
 
 /// The lists' line among the frame lines (diagnostics, the event memory on).
@@ -3350,7 +3349,6 @@ impl State {
     }
 
     /// The side of [`State::table_slots`] a bind of `compute` reads: the title's, as [`State::roots_ref`] has it.
-    #[allow(dead_code)] // read by the binds of the lists, the last step of the port
     fn table_side(&self, compute: bool) -> usize {
         usize::from(compute && !self.title_side_graphics)
     }
@@ -4068,15 +4066,43 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+            // With the event memory on (and the staged region carved), a stage that reads a view descriptor through a
+            // table reads its view tables through the model's lists of staged views ([`lists`]): each table's
+            // user-data dword its list's byte offset in the scratch chunk times 8, `t<SLOT_TABLES>` the chunk's raw
+            // view. Otherwise ours makes the tables' views itself, read through the same list for every table.
+            let listed = stage.plan.lists && lists::bound();
+            let (made, list_view) = if listed {
+                let mut out = std::mem::take(&mut self.lists_scratch.made);
+                out.clear();
+                let view = self.table_lists(list, t, &stage.plan, compute, &mut out);
+                let mut made: Few<(u8, u32), 16> = Few::default();
+                match view {
+                    Some(_) => out.iter().for_each(|&m| made.push(m)),
+                    None => made.push((0, u32::MAX)),
+                }
+                self.lists_scratch.made = out;
+                (made, view)
+            } else {
+                (self.tables(list, &t.tables, &t.host.half_views, compute), None)
+            };
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
-                once!("a draw whose descriptor table could not be made afresh (no free slots, or a table with a constant view) is dropped");
+                if listed {
+                    once!(
+                        "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
+                         no free slot)"
+                    );
+                } else {
+                    once!("a draw whose descriptor table could not be made afresh (no free slots, or a table with a constant view) is dropped");
+                }
                 return false;
             }
+            // (Through lists, the stand-in reads each view at the slot its table's list names, `State::ambient`.)
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
-                self.ambient_tables.extend(made.iter().copied());
+                if !listed {
+                    self.ambient_tables.extend(made.iter().copied());
+                }
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -4157,11 +4183,14 @@ impl State {
                     }
                     if srv && slot == leonida_shader::emit::SLOT_TABLES {
                         // Ours: the stage's lists of view slots, a one-view
-                        // table of the raw view of them in the bound view heap
-                        // (`crate::descriptor::host::ListTables`).
-                        let handle = match self.heaps[0] {
-                            0 => None,
-                            h => crate::descriptor::heap(h as This).host().and_then(|host| host.lists_handle()),
+                        // table: through the model's lists, the raw view of the
+                        // scratch chunk that holds them (`lists`); else the raw
+                        // view of the lists the same for every table in the bound
+                        // view heap (`crate::descriptor::host::ListTables`).
+                        let handle = match (list_view, self.heaps[0]) {
+                            (Some(view), _) => Some(view),
+                            (None, 0) => None,
+                            (None, h) => crate::descriptor::heap(h as This).host().and_then(|host| host.lists_handle()),
                         };
                         let Some(handle) = handle else {
                             once!("a stage reads its tables through lists without a view heap that has them: the draw is dropped");
@@ -6040,14 +6069,20 @@ impl State {
                 (ResourceType::Uav, View::Unordered(r, ..)) => r,
                 _ => return None,
             };
-            let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
-                Some(m) => m.1,
-                None => self.user_value(true, slot, RootType::Table, 0),
+            // Through the lists of staged views, the slot the table's list names (`lists`).
+            let index = if p.stages.first().is_some_and(|s| s.plan.lists) && lists::bound() {
+                self.listed_slot(true, slot, offset / 8)?
+            } else {
+                let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+                    Some(m) => m.1,
+                    None => self.user_value(true, slot, RootType::Table, 0),
+                };
+                (start + offset * 4) / 32
             };
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            Some((desc, heap.gpu_handle(index)))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -9384,7 +9419,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         buffer_readable(list, kind, &shadow, address, len);
     }
-    texture_readable(list, kind, view, placed.is_some(), false).0
+    texture_readable(list, kind, view, placed.is_some(), false, None).0
 }
 
 /// [`readable`]'s work for a buffer view's copy `shadow`, of `len` bytes at `address` read as `kind`: the range
@@ -9412,8 +9447,35 @@ fn buffer_readable(list: &HostList, kind: ResourceType, shadow: &std::sync::Arc<
 /// it; `placed`: one it gave): whether it shows an aliased texture, and with `steady_wanted`, whether a later read of it
 /// in the list needs nothing until a texture of the list is written (`lists::texture_steady`, the model's
 /// `Steady::Texture`; false when not wanted, and the host copy is not asked for it then).
-fn texture_readable(list: &HostList, kind: ResourceType, view: &View, placed: bool, steady_wanted: bool) -> (bool, bool) {
+///
+/// `side`: the view's host side its staged view kept (`crate::descriptor::host::TextureUse::side`, the lists'
+/// binds): its host copy is the one used and its alias says whether there is one to ask for, as the model's
+/// `readable` reads them, instead of asking for both again at each use. (What ours asks beside, which the model has
+/// not, is still asked at each use: a cast's source, `crate::resource::cast_alias_of`, and a depth texture's twin,
+/// `HostList::twin_use`.) None: all of it asked here, as before.
+fn texture_readable(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    placed: bool,
+    steady_wanted: bool,
+    side: Option<&crate::descriptor::host::TextureSide>,
+) -> (bool, bool) {
     const UNORDERED_ACCESS: u32 = 0x8;
+    // The texture's host copy: the kept side's, else asked now.
+    let copy_of = |resource: usize| match side {
+        Some(side) => side.copy.clone(),
+        None => crate::resource::host_copy(resource as This),
+    };
+    // The list's use of it: of the kept side's copy (none: nothing to move), else of the one asked now.
+    let uses = |resource: usize, state: u32| match side {
+        Some(side) => {
+            if let Some(copy) = &side.copy {
+                crate::list::uses_copy(list, resource as This, copy.clone(), state);
+            }
+        }
+        None => crate::list::uses(list, resource as This, state),
+    };
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             if let Some((held_source, _)) = crate::resource::cast_alias_of(*resource as This) {
@@ -9435,13 +9497,17 @@ fn texture_readable(list: &HostList, kind: ResourceType, view: &View, placed: bo
             // the host (title memory does not have them).
             // (Held while the copy is recorded: the title may release the
             // source meanwhile. The list's states hold its host copy after.)
-            let source = crate::resource::alias_of(*resource as This);
+            // (A kept side with no alias: none to ask for.)
+            let source = match side {
+                Some(side) if side.alias.is_none() => None,
+                _ => crate::resource::alias_of(*resource as This),
+            };
             let alias = source.is_some();
             let aliased =
                 source.as_ref().is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             drop(source);
             if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && let Some(t) = copy_of(*resource)
                 && t.flags() & 0x7 == 0
             {
                 // (A texture the title writes: no target, depth or unordered
@@ -9464,7 +9530,7 @@ fn texture_readable(list: &HostList, kind: ResourceType, view: &View, placed: bo
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::uses(list, *resource as This, state);
+            uses(*resource, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -9482,7 +9548,7 @@ fn texture_readable(list: &HostList, kind: ResourceType, view: &View, placed: bo
             // (A depth texture: its copy's flags allow depth.)
             const DEPTH_STENCIL: u32 = 0x2;
             let steady = steady_wanted && {
-                let copy = crate::resource::host_copy(*resource as This);
+                let copy = copy_of(*resource);
                 lists::texture_steady(copy.is_some(), placed, alias, copy.is_some_and(|t| t.flags() & DEPTH_STENCIL != 0))
             };
             (alias, steady)
@@ -9494,7 +9560,7 @@ fn texture_readable(list: &HostList, kind: ResourceType, view: &View, placed: bo
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
-                crate::list::uses(list, *resource as This, UNORDERED_ACCESS);
+                uses(*resource, UNORDERED_ACCESS);
             }
             (false, false)
         }

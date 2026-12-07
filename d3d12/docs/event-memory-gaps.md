@@ -1028,9 +1028,8 @@ those slots through a raw buffer of host view slots (`t<SLOT_TABLES>`), with a s
 a raw view begins early (`t<SLOT_SHIFTS>`). Ours makes a draw's table views itself, at the draw. This port is in three
 steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `draw.rs`). The first is done
 (`descriptor/stage.rs` whole, below); the translator is back with the first part of the binds (below); the binds' second
-part, the lists of the staged views, is in progress (below) and not bound yet, so nothing takes or finds a staged view
-yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, and the module keeps its
-`allow(dead_code)`).
+part, the lists of the staged views, binds them with the event memory on (below): `stage::bound` is true on every host
+but one with raw twins, where the first part stays.
 
 - **The binds, first part (done): every table read through lists, in both modes.** The translator reads a view
   table's descriptor `i` (byte `32 i` past the table's user-data dword) as the host slot in word `i` of
@@ -1070,9 +1069,9 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
     the replay), so that every translation reads the same slots; the shader cache keys on that end as well as on the
     null slot (`shader_cache::key`, the model's).
 
-- **The binds, second part (in progress): the model's lists of the staged views, with the event memory on.** Ported
-  piece by piece, each unused until the binds take them (the last piece); with the event memory off nothing of it
-  runs and the first part's identity lists stay.
+- **The binds, second part: the model's lists of the staged views, with the event memory on.** Ported piece by
+  piece, then bound (the last piece, below); with the event memory off nothing of it runs and the first part's
+  identity lists stay.
   - The model's `Plan` and `TablePlan` (`pipeline::host`), made with each host pipeline beside what ours laid out
     before (`Stage::plan`). Not made, ours having its own: `memory` and `structures` (our bind asks the translation's
     root views: `draw.rs` `State::bind_all`, `t.host.root_srvs.contains(&SLOT_MEMORY)`), `biased`
@@ -1087,10 +1086,15 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
     (`Taken::answer`, the copy; `Taken::texture`, the view a placed one stands for) in place of resolving it again.
     Its work is ours' `readable`'s, the same calls (`draw::buffer_readable`, `draw::texture_readable`, taken out of it;
     ours' callers keep `readable` and its answer, whether the view shows an aliased texture, unchanged), with the
-    model's diagnostics at its start (`texevents::picked`, `drawn_object`). Where ours differs: a texture's host side
-    (cast, alias, host copy) is asked at each use, as ours did, where the model takes the side its staged view kept
-    (`TextureUse::side`): a perf debt, a lookup or three per texture entry made readable, to close when the binds read
-    the kept side (the binds' last step); the model's `Shadow::{only_held, uploaded, writes_stay,
+    model's diagnostics at its start (`texevents::picked`, `drawn_object`). A texture's host copy and alias are the
+    side its staged view kept (`TextureUse::side`, given to `draw::texture_readable`), as the model's: the list moves
+    the kept copy (`list::uses_copy`, the model's `uses(this, copy, wanted)`) and asks for no alias where the kept side
+    has none. Where ours differs: what ours asks beside, which the model has not, is still asked at each use (a cast's
+    source, `resource::cast_alias_of`; a depth texture's twin, `HostList::twin_use`), and a kept side with an alias
+    asks ours' `alias_of` again, which holds the source while its copy is recorded (the model keeps the address
+    alone); the model's `owned_use` on the only-held path is ours' `Shadow::refresh` (a pieces buffer kept once by the
+    list, any other only-held copy's refresh step at the submission, which ours' placed copies need: what ours' fresh
+    tables did for the same copies); the model's `Shadow::{only_held, uploaded, writes_stay,
     used_again}` are ours over our copies: only held is a buffer of pieces, memory the GPU owns or a placed copy (the
     fed heap, title memory in place, a buffer object's copy: nothing of them is copied at a submission), and a
     buffer object's copy is any placed copy but the fed heap's while the class has objects (ours tells an object's copy
@@ -1105,9 +1109,11 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
     `descriptor::copy_simple` telling the writes of view descriptors (`tablefill::written`, after the slots are
     mirrored, as the model's). All three with the event memory on only (imposed fork): off, no detour is placed and
     the copy tells nothing. Where ours differs: the counts are kept in diagnostics builds only (ours has no report of
-    the card's time: the model's `cardzones::times` and `report`), their line is among the frame lines beside
-    `stage::line`; the model's counts of root arguments sent (`RootTables` .. `RootConstantsSame`, its `Sent`) are not
-    made, ours keeps its own (`crate::rootcache`); `noted` is public, for the front end's test of its detours. The
+    the card's time yet: the model's `cardzones::times`, which its `add` also counts with, comes with the port of
+    `cardzones`), their line is among the frame lines beside `stage::line`; the model's `report` is ported (with its
+    `since`, `text` and `carry_check_text`, in every build) and has no caller until that port; the model's counts of
+    root arguments sent (`RootTables` .. `RootConstantsSame`, its `Sent`) are not made, ours keeps its own
+    (`crate::rootcache`), and they are not in the text; `noted` is public, for the front end's test of its detours. The
     model's detour of the title's binds of the global blocks' shared tables (its `GlobalTables`: one thread rewrites
     a block's table a frame and no other records from it meanwhile) is not ported: not part of the lists, and our
     runtime reads those tables at record time as before. A layout and a table object are title data read where the
@@ -1144,8 +1150,12 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
     view of its kind; no view or an entry past the heap the null slot; a constant view's constants in the heap view
     (`CONSTANTS_IN_HEAP`) where the fed heap holds them, else a raw view of them at a single slot; bytes of the fed
     heap a record carries by their place (`BYTES_IN_HEAP`). Where ours differs:
-    - `table_constants` keeps the model's first answer (the fed heap, read where it lies through the heap view) and
-      then reads the constants as ours made a fresh table's constant view: inside a piece on 256 bytes of its buffer
+    - `table_constants` keeps the model's first answer (the fed heap, read where it lies through the heap view: its
+      test `heapfeed::holds`, the copy, `Shadow::fed`, an offset in the heap view), the copy found by
+      `heapfeed::copy_holding`, which is the model's `Memo::find`'s answer for bytes the fed heap holds (its memo is
+      not ported); a test shows ours reads the constants in the heap view exactly where the model's test finds them,
+      before the fed heap's copy is made and after (`draw::lists` tests); then it reads the constants as ours made a
+      fresh table's constant view: inside a piece on 256 bytes of its buffer
       where they lie, else the piece's system copy where no program writes the piece, else title memory, filled into
       the list's upload memory at its submission (`HostList::constants`, told the single slot that shows the fill,
       for the card steps), the slot a raw view of them (`HostHeap::constant_at`). Not ported, ours having no part of
@@ -1161,13 +1171,33 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
       (`draw::lists_line`).
     - The very first take of a view whose host copy is made while it is made (a window of memory) is used once and
       made again at the next take: the copy's making is a change that meets it (the model's `MetWhileMade`).
-- **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
-  reads the constants of a table's constant view in place when they lie in the fed graphics heap
-  (`table_constants`: `heapfeed::holds`, then `Constants::InHeap`, an offset in the heap view the list names), and
-  resolves a buffer view's copy there with no lookup (`Memo::find`: `heapfeed::copy_holding`). Ours calls neither:
-  a fresh table's constant view is made in a dynamic slot over the constants' host copy (`HostHeap::constant_at`),
-  and every copy is found through `shadow::find`. Both belong to the binds' second part (the heap view, `heap_view_slot`); a possible saving
-  of the draw's CPU time, to be measured then.
+  - The binds, the model's (`draw::lists`: `bound`, `Scratch`, `table_lists`, `stage_lists`, `stand`, `past_host`,
+    `built_mut`/`built_ref`, and `carry_checked` in diagnostics builds): a table's list built at the first bind that
+    reads it (from the list of the fill before where that one would stand), found at later ones, taken again when a
+    staged slot may have moved, its owed work done for the entries the stage reads; a stage's own list where it is
+    shown a twin, reads an entry by its bytes' place as a slot, or reads past the table; all of a stage's lists in one
+    scratch chunk read through one raw view. `State::bind_all` binds them where the stage's plan reads its tables
+    through lists (`Plan::lists`) and `lists::bound()`: each table's user-data dword its list's byte offset in the chunk
+    times 8, `t<SLOT_TABLES>` the chunk's raw view; a stage whose lists cannot be made is dropped (said once); any other
+    stage, and every stage with the event memory off, gets the first part's tables. Where ours differs:
+    - `stage::bound` is false on a host with raw twins (heaps of 2^22 views; not the 3090), said once: a staged untyped
+      view off 16 bytes keeps its structured kind in its slot there, and a list's raw read of it would read it wrong
+      until a list names the twin with its bias, which needs the translator (not part of this step). Those hosts keep
+      the first part (fresh tables, identity lists) and carve no staged region. `t<SLOT_SHIFTS>` stays the first part's
+      zeros (no twins on the hosts that bind lists).
+    - The stand-in of the indirect light (`LEONIDA_AMBIENT`, ours) reads a view at the slot its table's list names
+      (`State::listed_slot`), where it read the fresh table's first slot. Not adapted: the listing's description of a
+      draw (`op_text`) still names the slot at the table's place in the heap, not the slot its list names.
+    - Not ported, ours having neither: the model's check of constant reads past a view's size (`constcheck`;
+      `TablePlan::constant_reads` is made and unread) and its note of slots that show a destroyed object (`shows`).
+    - Tested end to end: a dispatch bound by `State::bind` whose program (a stand-in for a translated one, compiled by
+      the Windows SDK's dxc for shader model 6.6) reads a table's buffer view and constants through its list.
+- **A table's constants read where the fed heap holds them: ported with the binds' second part.** With the lists
+  bound, a table's constant view whose constants lie in the fed graphics heap is read in place (`table_constants`:
+  `heapfeed::holds`, `Constants::InHeap`, an offset in the heap view the list names); off, and on a host with raw
+  twins, a fresh table's constant view is made over the constants' host copy as before (`HostHeap::constant_at`).
+  Not ported: the model's `Memo` (a buffer view's copy found in the fed heap with no lookup); ours finds it through
+  `shadow::find`. The saving of the draw's CPU time is to be measured.
 
 - **Slot numbers (imposed).** The model's `SLOT_TABLES` is 252 and its `SLOT_SHIFTS` 253. Here 252 is
   `SLOT_TABLE_STRIDES`, read by the translator already, so changing it would change its output for every shader: only

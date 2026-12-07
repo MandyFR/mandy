@@ -443,7 +443,6 @@ fn fill(card: &'static Card) -> bool {
 static FED: std::sync::OnceLock<std::sync::Arc<crate::shadow::Shadow>> = std::sync::OnceLock::new();
 
 /// [`FED`], if title memory `[at, at + len)` lies in the fed heap.
-#[allow(dead_code)] // asked by the model's `descriptor::host` and `draw`, whose callers are not ported yet
 pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static std::sync::Arc<crate::shadow::Shadow>> {
     if !holds(at, len) {
         return None;
@@ -453,7 +452,6 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static std::sync::Arc<
 
 /// The fed heap's card buffer, the title address of its first byte and its bytes, once it is made (the model's
 /// `card_buffer`): the buffer of [`FED`]'s copy, placed from the fed part's start (`fed_for`).
-#[allow(dead_code)] // asked by the heap view (`crate::descriptor::host::HostHeap::heap_view`), the next step of the port
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     let fed = FED.get()?;
     let (start, len) = fed.span();
@@ -1694,6 +1692,61 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     }
 }
 
+/// For a test: the range the feed holds set to `[start, end)` until the guard is dropped, then none; one test at a time
+/// (the range is the process's).
+#[cfg(test)]
+pub(crate) struct RangeForTest(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl RangeForTest {
+    pub(crate) fn new(start: u64, end: u64) -> RangeForTest {
+        static HELD: Mutex<()> = Mutex::new(());
+        let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        RANGE[0].store(start, Ordering::Release);
+        RANGE[1].store(end, Ordering::Release);
+        RangeForTest(held)
+    }
+}
+
+#[cfg(test)]
+impl Drop for RangeForTest {
+    fn drop(&mut self) {
+        RANGE[1].store(0, Ordering::Release);
+        RANGE[0].store(0, Ordering::Release);
+    }
+}
+
+/// For a test: the fed heap's copy ([`FED`]), made as [`fed_for`] makes it over title memory `[start, start + len)`
+/// (`len` on 64 KiB) with a card buffer of the test's, unless a test of the run made it first (it is made once); and
+/// the range the feed holds set to its span until the guard is dropped.
+#[cfg(test)]
+pub(crate) fn fed_for_test(start: u64, len: u64) -> Option<(&'static std::sync::Arc<crate::shadow::Shadow>, RangeForTest)> {
+    let host = crate::host::host()?;
+    let fed = match FED.get() {
+        Some(fed) => fed,
+        None => {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: len,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            unsafe { host.device.CreateHeap(&desc, &mut heap) }.ok()?;
+            let heap = heap?;
+            let buffer = host.owned_title_buffer(len, Some((&heap, 0)))?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let placed = crate::inplace::Placed { buffer, heap, gpu, bias: 0 };
+            let _ = FED.set(std::sync::Arc::new(crate::shadow::Shadow::fed_copy(placed, start, len)));
+            FED.get()?
+        }
+    };
+    let (from, bytes) = fed.span();
+    Some((fed, RangeForTest::new(from, from + bytes)))
+}
+
 /// Held while the heap's one copy is made ([`fed_for`]): two threads would each make a card buffer of the heap's size.
 static MAKING: Mutex<()> = Mutex::new(());
 
@@ -1919,8 +1972,7 @@ mod tests {
 
     #[test]
     fn a_range_asked_for_is_the_first_askers_and_names_the_program_whose_stage_binds() {
-        RANGE[0].store(0x1000, Ordering::Release);
-        RANGE[1].store(0x9000, Ordering::Release);
+        let range = RangeForTest::new(0x1000, 0x9000);
         let mut reads = Reads::default();
         let ask = |who| crate::askwhy::Ask::sized(who, 64);
         {
@@ -1936,7 +1988,6 @@ mod tests {
         assert_eq!(reads.ranges[0].2.0, "root CBV");
         assert_eq!(reads.ranges[1].2.0, "index buffer");
         assert!(reads.ranges[1].2.1.is_none());
-        RANGE[0].store(0, Ordering::Release);
-        RANGE[1].store(0, Ordering::Release);
+        drop(range);
     }
 }
