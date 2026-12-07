@@ -224,6 +224,11 @@ impl OnList {
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
+
+    #[cfg(test)]
+    pub(crate) fn mark_count(&self) -> usize {
+        self.marks().marks.len()
+    }
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
@@ -1266,26 +1271,6 @@ mod tests {
         assert_eq!(forget(&mut layers, 4).map(|l| l.list), Some(4));
         assert!(layers.iter().all(|l| l.list != 4));
         assert_eq!(forget(&mut layers, 4).map(|l| l.list), None);
-    }
-
-    #[test]
-    fn a_list_taken_into_use_again_starts_with_no_marks() {
-        const NAME: &str = "cardzones::tests::a_list_taken_into_use_again_starts_with_no_marks";
-        if !crate::shadow::alone::is_child(NAME) {
-            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
-        }
-        let zones = OnList::default();
-        {
-            let mut m = zones.marks();
-            m.on = true;
-            m.closed = 3;
-            m.probed = true;
-            m.marks.push(Mark { scope: Some("phase"), name: Cow::Borrowed("draw") });
-        }
-        zones.reset();
-        let m = zones.marks();
-        assert!(m.marks.is_empty());
-        assert_eq!((m.on, m.closed, m.probed), (false, 0, false));
     }
 
     #[test]

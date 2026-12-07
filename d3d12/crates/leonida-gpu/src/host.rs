@@ -11597,8 +11597,8 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         crate::query::on_host::reset(self);
-        // The marks of the recording just landed are read at the landing; a list taken into use again starts with
-        // none (the model's `clear` resets `zones` too). Without this, every reuse adds the old marks to the new
+        // The marks a recording took are read at its landing (when it has one); a list taken into use again starts
+        // with none (the model's `clear` resets `zones` too). Without this, every reuse adds the old marks to the new
         // recording: the sums grow without bound and a long run fills the list's marks.
         self.zones.reset();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13572,6 +13572,32 @@ mod read_back_pool_tests {
         let fourth = host.read_back_buffer(size).unwrap();
         assert_ne!(fourth.as_raw() as usize, first);
         drop((other, third, fourth, named));
+    }
+}
+
+#[cfg(test)]
+mod card_mark_reset_tests {
+    use super::*;
+
+    /// The marks a host list recorded are read at its landing; a list reset
+    /// for another recording starts with none (the 3090 run's sums grew
+    /// because this reset was missing).
+    #[test]
+    fn a_reset_host_list_drops_its_card_marks() {
+        const NAME: &str = "host::card_mark_reset_tests::a_reset_host_list_drops_its_card_marks";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
+        }
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; a host list's card marks not tested");
+            return;
+        };
+        let list = host.new_list().unwrap();
+        crate::cardzones::own(&list, "test mark");
+        assert!(list.zones.mark_count() > 0);
+        list.close();
+        list.reset();
+        assert_eq!(list.zones.mark_count(), 0);
     }
 }
 
