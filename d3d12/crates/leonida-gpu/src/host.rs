@@ -10699,8 +10699,9 @@ impl Host {
         // without).
         crate::sparse::send(self);
         // The copy queue's fence signalled behind the copies sent so far, which the lists go behind where
-        // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
-        let copies = crate::copy_queue::signal();
+        // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without, and 0 for a host of another device than the one the
+        // copy queue was made on: in the tests, the card's beside a copy queue made on the software adapter).
+        let copies = crate::copy_queue::signal(&self.device);
         let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
             let at = lists.len();
             lists.push(Some(list));

@@ -30,18 +30,31 @@ use crate::host::{COPY_CLASSES, CopyRef};
 
 /// The queue, its fence and what was said to it.
 struct Queue {
+    /// The device the queue was made on. A host of another device gets no value to wait for ([`signal`]) and its
+    /// queue is not put behind the copies ([`behind`]): a wait across two devices is refused. The game has one
+    /// device; the tests have the card's host beside a copy queue a test made on the software adapter.
+    device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, moved under the submission lock.
     sent: AtomicU64,
     /// By host queue, the value it was told to wait for last (held across the wait, so that nothing is sent to
-    /// the queue after a thread found it behind a value before that thread's wait is on the queue). The model's
-    /// `copy_waited`, by its queues' numbers; ours numbers none, so each queue is held with its value.
-    waited: Mutex<Vec<(ID3D12CommandQueue, u64)>>,
+    /// the queue after a thread found it behind a value before that thread's wait is on the queue), and whether
+    /// the queue is of `device`. The model's `copy_waited`, by its queues' numbers; ours numbers none, so each
+    /// queue is held with its value.
+    waited: Mutex<Vec<(ID3D12CommandQueue, u64, bool)>>,
     /// Copies were sent that the fence is not signalled behind yet ([`signal`]).
     unsignalled: AtomicBool,
     /// Values signalled and when, until seen reached ([`observe`]).
     pending: Mutex<VecDeque<(u64, Instant)>>,
+}
+
+impl Queue {
+    /// Whether `device` is the one the queue was made on: the same interface, or the same object behind another.
+    fn made_on(&self, device: &ID3D12Device) -> bool {
+        let object = |d: &ID3D12Device| d.cast::<windows::core::IUnknown>().map(|u| u.as_raw()).ok();
+        self.device.as_raw() == device.as_raw() || object(&self.device).is_some_and(|o| object(device) == Some(o))
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -71,6 +84,7 @@ fn queue(device: &ID3D12Device) -> Option<&'static Queue> {
                     crate::host::name(&queue, || "the fed graphics heap's copy queue".to_string());
                     tracing::info!("the fed graphics heap's copies go to a copy queue of their own (LEONIDA_EVENT_MEMORY)");
                     Some(Queue {
+                        device: device.clone(),
                         queue,
                         fence,
                         sent: AtomicU64::new(0),
@@ -346,9 +360,13 @@ pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>]) -
 
 /// Under the submission lock, once a submission's copies are sent: the copy queue's fence signalled behind what
 /// it was sent since its last signal, and the last value signalled (0 while the queue is not made), which the
-/// submission's lists go behind ([`behind`]). So one submission's sends take one signal.
-pub(crate) fn signal() -> u64 {
+/// submission's lists go behind ([`behind`]). So one submission's sends take one signal. For a host of another
+/// device than the queue's, `device`, 0 and no signal ([`Queue::device`]).
+pub(crate) fn signal(device: &ID3D12Device) -> u64 {
     let Some(Some(q)) = QUEUE.get() else { return 0 };
+    if !q.made_on(device) {
+        return 0;
+    }
     if q.unsignalled.swap(false, Ordering::AcqRel) {
         let value = q.sent.load(Ordering::Acquire) + 1;
         // SAFETY: our queue and its fence.
@@ -384,22 +402,26 @@ fn observe(q: &Queue) {
 
 /// Host queue `queue` runs nothing sent to it from here on before the copy queue has run what it was sent up to
 /// `value` ([`signal`]): a wait on the queue for that value, unless that queue was told to wait for that much before
-/// or the fence has reached it. Called by the thread that sends a submission's lists, before them.
+/// or the fence has reached it, or the queue is of another device than the copy queue's ([`Queue::device`]).
+/// Called by the thread that sends a submission's lists, before them.
 pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     if value == 0 {
         return;
     }
     let Some(Some(q)) = QUEUE.get() else { return };
     let mut table = q.waited.lock().unwrap_or_else(|e| e.into_inner());
-    let at = match table.iter().position(|(held, _)| held.as_raw() == queue.as_raw()) {
+    let at = match table.iter().position(|(held, ..)| held.as_raw() == queue.as_raw()) {
         Some(at) => at,
         None => {
-            table.push((queue.clone(), 0));
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: a plain query on a live queue.
+            let ours = unsafe { queue.GetDevice(&mut device) }.is_ok() && device.is_some_and(|d| q.made_on(&d));
+            table.push((queue.clone(), 0, ours));
             table.len() - 1
         }
     };
-    let waited = &mut table[at].1;
-    if value <= *waited {
+    let (_, waited, ours) = &mut table[at];
+    if !*ours || value <= *waited {
         return;
     }
     *waited = value;
@@ -591,8 +613,8 @@ pub(crate) mod tests {
 
     /// Signals the copy queue and waits until it has run what it was sent.
     pub(crate) fn run_all() {
-        let value = signal();
         let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let value = signal(&q.device);
         let began = Instant::now();
         // SAFETY: a plain query.
         while unsafe { q.fence.GetCompletedValue() } < value {
@@ -688,7 +710,7 @@ pub(crate) mod tests {
         // (Copies, bytes) of the heap, objects, taken buffers and pieces.
         assert_eq!(by_class, [2, 96, 1, 512, 1, 128, 1, 256]);
         // The card is done with the buffers before they go.
-        let value = signal();
+        let value = signal(&device);
         let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
         let began = Instant::now();
         // SAFETY: a plain query.
@@ -747,7 +769,7 @@ pub(crate) mod tests {
         assert_eq!(COUNTS[COPIES].load(Ordering::Relaxed) - copied, 2, "the taken pair joined, not the heap's");
         let by_class: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed) - classes[i]);
         assert_eq!(by_class, [1, 64, 0, 0, 1, 128, 0, 0]);
-        let value = signal();
+        let value = signal(&device);
         let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
         let began = Instant::now();
         // SAFETY: a plain query.
@@ -791,7 +813,7 @@ pub(crate) mod tests {
         let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
         let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 0, len: 256 };
         assert!(send(&device, u64::MAX, &[copy]));
-        let value = signal();
+        let value = signal(&device);
         assert_ne!(value, 0);
         let direct = || -> ID3D12CommandQueue {
             // SAFETY: plain creation.
@@ -830,5 +852,143 @@ pub(crate) mod tests {
                 (0..n).map(|_| ((next() % bufs) as usize, next() % max_at, if next() % 20 == 0 { 0 } else { 1 + next() % 16 })).collect();
             assert_eq!(runs(&case), reference(&case), "{case:?}");
         }
+    }
+
+    /// Set in the child run of a test, which does the work ([`in_a_child`]).
+    const CHILD: &str = "LEONIDA_COPY_QUEUE_TEST_CHILD";
+
+    /// Whether this is the child run of `test` (its name in the harness), which does the work. The parent runs the
+    /// test in a test process of its own, where the copy queue is made by the test on the software adapter, and a
+    /// host failure (which ends the process) fails the parent with the child's output instead of ending the run of
+    /// every test.
+    fn in_a_child(test: &str) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("the child test run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the child run of {test} failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// A device on the card (the default adapter) that is not the software adapter's `warp`, or none: a host of
+    /// another device than the copy queue's cannot be made here.
+    fn other_device(warp: &ID3D12Device) -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
+        let device = device?;
+        let object = |d: &ID3D12Device| d.cast::<windows::core::IUnknown>().map(|u| u.as_raw());
+        (object(&device).ok()? != object(warp).ok()?).then_some(device)
+    }
+
+    /// A direct queue on `device`, as a host's.
+    fn direct_queue(device: &ID3D12Device) -> ID3D12CommandQueue {
+        // SAFETY: plain creation.
+        unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }
+            .expect("a direct queue")
+    }
+
+    /// The copy queue made on the software adapter `device` and held back by a fence of the test's own (the gate)
+    /// that nothing has signalled, then sent one copy and signalled. The value returned is one the copy queue's
+    /// fence does not reach before the gate is opened (`Signal(1)` on it); the buffers live until the copy has run.
+    fn held_back_copies(device: &ID3D12Device) -> (ID3D12Fence, u64, [ID3D12Resource; 2]) {
+        use crate::host::CopyClass;
+        let Some(q) = queue(device) else { panic!("the copy queue was made") };
+        // SAFETY: plain creation.
+        let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        // SAFETY: the copy queue and a fence of the same device.
+        unsafe { q.queue.Wait(&gate, 1) }.expect("the copy queue waits for the gate");
+        let upload = warp_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 0, len: 256 };
+        assert!(send(device, u64::MAX, &[copy]));
+        let value = signal(device);
+        assert_ne!(value, 0);
+        // SAFETY: a plain query.
+        assert!(unsafe { q.fence.GetCompletedValue() } < value, "the copy queue is held back");
+        (gate, value, [upload, card])
+    }
+
+    /// A host of another device than the one the copy queue was made on (in the tests, the card's host beside the
+    /// copy queue a test made on the software adapter) gets no value to wait for; the copies stay to be signalled
+    /// for a host of the queue's own device.
+    #[test]
+    fn a_host_of_another_device_gets_no_value_to_wait_for() {
+        use crate::host::CopyClass;
+        if !in_a_child("copy_queue::tests::a_host_of_another_device_gets_no_value_to_wait_for") {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(card) = other_device(&warp) else {
+            eprintln!("no device on a card beside the software adapter's: not tested");
+            return;
+        };
+        let upload = warp_buffer(&warp, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let target = warp_buffer(&warp, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copy = CopyRef { class: CopyClass::Heap, to: &target, from: &upload, offset: 0, at: 0, len: 256 };
+        assert!(send(&warp, u64::MAX, &[copy]));
+        assert_eq!(signal(&card), 0, "a host of another device waits for nothing");
+        assert_ne!(signal(&warp), 0, "the copies are signalled for a host of the queue's own device");
+        run_all();
+    }
+
+    /// A queue of another device than the copy queue's is not put behind its copies, while the copy queue has not
+    /// run them: a wait across two devices is refused (`E_INVALIDARG`), and the host failure that followed ended
+    /// the process of every test (seen now and then in full runs of the crate's tests).
+    #[test]
+    fn a_queue_of_another_device_is_not_put_behind_the_copies() {
+        if !in_a_child("copy_queue::tests::a_queue_of_another_device_is_not_put_behind_the_copies") {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(card) = other_device(&warp) else {
+            eprintln!("no device on a card beside the software adapter's: not tested");
+            return;
+        };
+        let (gate, value, _buffers) = held_back_copies(&warp);
+        behind(&direct_queue(&card), value);
+        // SAFETY: the test's own fence.
+        unsafe { gate.Signal(1) }.expect("the gate opens");
+        run_all();
+    }
+
+    /// A queue of the copy queue's own device is still put behind its copies: what is sent to it after does not
+    /// run before the copy queue has run them.
+    #[test]
+    fn a_queue_of_the_copy_queues_device_waits_for_its_copies() {
+        if !in_a_child("copy_queue::tests::a_queue_of_the_copy_queues_device_waits_for_its_copies") {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let (gate, value, _buffers) = held_back_copies(&warp);
+        let direct = direct_queue(&warp);
+        behind(&direct, value);
+        // SAFETY: plain creation.
+        let probe: ID3D12Fence = unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        // SAFETY: the queue and a fence of the same device.
+        unsafe { direct.Signal(&probe, 1) }.expect("signalled");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // SAFETY: a plain query.
+        assert_eq!(unsafe { probe.GetCompletedValue() }, 0, "the queue waits for the copies");
+        // SAFETY: the test's own fence.
+        unsafe { gate.Signal(1) }.expect("the gate opens");
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { probe.GetCompletedValue() } < 1 {
+            assert!(began.elapsed().as_secs() < 30, "the queue runs once the copies have");
+            std::thread::yield_now();
+        }
+        run_all();
     }
 }
