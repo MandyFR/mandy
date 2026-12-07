@@ -388,6 +388,7 @@ pub(crate) fn record(device: &ID3D12Device, queued: &[Queued], number: u64) -> w
         }
     };
     let list = recorders[at].list.clone();
+    crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
     // SAFETY: the list is open; both buffers of each copy live (kept until `number` has finished); a card side is
     // promoted to COPY_DEST by its first copy (a buffer in COMMON).
     unsafe {
@@ -395,7 +396,12 @@ pub(crate) fn record(device: &ID3D12Device, queued: &[Queued], number: u64) -> w
         for q in queued {
             list.CopyBufferRegion(&q.dst, 0, &q.buffer, q.offset, q.len);
         }
-        list.Close()?;
+        crate::cardzones::layer_close(&list);
+        if let Err(e) = list.Close() {
+            // The list is not sent: its marks must not land with another flight.
+            crate::cardzones::layer_forget(&list);
+            return Err(e);
+        }
     }
     recorders[at].sent_in = number;
     list.cast()
