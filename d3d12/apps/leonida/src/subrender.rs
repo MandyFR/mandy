@@ -427,7 +427,13 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    // The title's render phases are one named scope for the card-time report: the marks of the lists recorded here
+    // go inside it (the model's application names each phase; this build's hooks are not ported, so the runner is
+    // the finest name available).
+    let before = leonida_gpu::title_records(Some("render phases"));
+    let result = original(list, b, c, d);
+    leonida_gpu::title_records(before);
+    result
 }
 
 /// The function of `reset` as it was.

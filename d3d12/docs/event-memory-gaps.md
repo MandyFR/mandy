@@ -262,9 +262,28 @@ without the switch nothing is placed). Where ours differs from the model followe
     rings' members are mirrored).
   - `cardzones` (profiler zones, 41 KB): the module and its `CardRow` are ported in `leonida-gpu` / `leonida-tracy`,
     with tests in `cardzones.rs`; the frame, list close, draw replay/bind (normal draws marked by their target set),
-    per-second report and the landing of title lists' marks are wired. The layer calls (`layer`/`layer_close`), the
-    queue-wait marks (`behind`) and a few of the reference's other sites remain, so the card-time report is still
-    partial; nothing in `take` depends on it.
+    per-second report and the landing of title lists' marks are wired. The layer calls are made at every model site
+    this port has: the mip handles' copies, the texture events' uploads and the uploads into texture
+    objects (`host/texsend`), the readback objects' bytes (`objfeed`), the card copies brought up to date, the copies
+    between card copies and the compare (`Host::card_before`), the state preludes, the copies back behind the lists
+    and the present's copy. `behind` is put for the graphics queue's wait for the copy queue (`WAIT_COPY`,
+    `copy_queue::behind`); the submission's `Sending` is taken by the thread that queues its lists, just before
+    its `ExecuteCommandLists` (`dispatch_late_lists`; a `SendingAt` cell carries it to a flight sent by the sender),
+    so the wait is the submission's own; the wait bits are per sending thread, as a thread prepares and sends one
+    submission at a time. `layers_before` is called after each run's prelude, and `layers_unread` at
+    the end of a submission waited for at once.
+
+    Still partial, by what this port has: the model's `sync_list` (the title's waits recorded again) has no list here
+    (the host never records those waits again), nor has the model's card-fill prelude (its card fills are not
+    ported); `WAIT_OTHER` and `WAIT_FETCH` are not put, as this host has one host queue and a copy queue whose lists
+    carry no timestamps, not the model's other and compute host queues. The model names each title phase from its
+    application's hooks; those are not ported, so `apps/leonida` gives the title's phase runner one scope, "render
+    phases" (`leonida_gpu::title_records`), on the thread that runs it: lists recorded on the other recording threads
+    are outside it. A prelude recorded by the async preludes' worker (`LEONIDA_ASYNC_PRELUDES`) and a compare
+    recorded by the submit sender (`compare_on_sender`) are not timed: the layer's own lists are kept on the thread
+    that prepares the submission, and those two record on other threads. A present whose composite does not record
+    gives its layer back (`layer_forget`) instead of landing it with another flight. Nothing in `take` depends on
+    any of it.
     `writers` (the write-fault chains, 20 KB, diagnostics), `bufobj::rings` and `bufobj::seen` (the ring watch and
     the per-creation table, diagnostics) are still not ported.
 - No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,

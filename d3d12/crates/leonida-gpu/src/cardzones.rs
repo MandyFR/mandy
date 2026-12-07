@@ -481,6 +481,29 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
+/// A layer list that will not be submitted (its recording failed): its marks are not read, and it goes back
+/// for the next layer. The model stops the run on a recording failure; this host has a fallback (a present
+/// whose composite did not record), so the list is given back instead of landing its marks with another flight.
+pub(crate) fn layer_forget(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    let layer: Option<Layer> = LAYERS.with(|layers| forget(&mut layers.borrow_mut(), at));
+    if let Some(layer) = layer {
+        SPARE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(layer);
+    }
+}
+
+/// [`layer_forget`]'s removal, apart from the thread's list and the switch (for a test).
+fn forget(layers: &mut Vec<Layer>, at: usize) -> Option<Layer> {
+    let i = layers.iter().rposition(|x| x.list == at)?;
+    Some(layers.remove(i))
+}
+
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
@@ -515,15 +538,18 @@ pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
 
-/// The waits (`WAIT_`) put on each host queue since a submission's first
-/// lists were last sent to it.
-static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+thread_local! {
+    /// The waits (`WAIT_`) put on each host queue since the submission this thread sends began
+    /// ([`behind`]). Per thread: the waits are put and taken by the thread that sends, and with the
+    /// submission sender another thread may be preparing its own submission meanwhile.
+    static WAITS: [Cell<u8>; 2] = const { [Cell::new(0), Cell::new(0)] };
+}
 
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
     if times() {
-        WAITS[queue].fetch_or(what, Ordering::Relaxed);
+        WAITS.with(|waits| waits[queue].set(waits[queue].get() | what));
     }
 }
 
@@ -557,7 +583,42 @@ impl Sending {
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
-            behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            behind: WAITS.with(|waits| waits[queue].replace(0)),
+        }
+    }
+}
+
+/// A flight's [`Sending`], filled by the thread that sends it: with the submission sender
+/// (`LEONIDA_SUBMIT_SENDER`) the thread that prepared the lists is not the one that queues them, so the clock and
+/// the waits are taken at the call that sends, not at the start of the preparation.
+#[derive(Clone, Default)]
+pub(crate) struct SendingAt(std::sync::Arc<SendingAtInner>);
+
+#[derive(Default)]
+struct SendingAtInner {
+    submission: AtomicU64,
+    clock: AtomicU64,
+    behind: AtomicU8,
+}
+
+impl SendingAt {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The submission is about to be sent: what [`sent_at`] took, for its flight (which lands after the call).
+    pub(crate) fn set(&self, sending: Sending) {
+        self.0.submission.store(sending.submission, Ordering::Release);
+        self.0.clock.store(sending.clock, Ordering::Release);
+        self.0.behind.store(sending.behind, Ordering::Release);
+    }
+
+    /// How the flight was sent, at its landing.
+    pub(crate) fn get(&self) -> Sending {
+        Sending {
+            submission: self.0.submission.load(Ordering::Acquire),
+            clock: self.0.clock.load(Ordering::Acquire),
+            behind: self.0.behind.load(Ordering::Acquire),
         }
     }
 }
@@ -580,7 +641,7 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
     } else {
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
-        WAITS[queue].store(0, Ordering::Relaxed);
+        WAITS.with(|waits| waits[queue].set(0));
     }
 }
 
@@ -597,15 +658,14 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
     if !on() {
         return;
     }
-    LAYERS.with(|layers| {
-        for layer in layers
-            .borrow_mut()
-            .iter_mut()
-            .filter(|x| !x.ahead && x.at.is_none())
-        {
-            (layer.at, layer.queue) = (Some(run), queue);
-        }
-    });
+    LAYERS.with(|layers| place(&mut layers.borrow_mut(), run, queue));
+}
+
+/// [`layers_before`]'s placement, apart from the thread's list and the switch (for a test).
+fn place(layers: &mut [Layer], run: usize, queue: usize) {
+    for layer in layers.iter_mut().filter(|x| !x.ahead && x.at.is_none()) {
+        (layer.at, layer.queue) = (Some(run), queue);
+    }
 }
 
 /// At the end of a submission's preparing on host queue `queue`, with
@@ -1160,6 +1220,52 @@ mod tests {
     fn a_submission_with_no_layers_of_its_own_sends_none() {
         assert!(layers_sent(1, crate::queues::GRAPHICS).is_empty());
         layers_unread();
+    }
+
+    #[test]
+    fn a_run_places_only_the_layers_not_ahead_nor_already_placed() {
+        let layer = |ahead, at| Layer {
+            list: 0,
+            zones: OnList::default(),
+            queue: 0,
+            ahead,
+            at,
+            sent: Sending::default(),
+        };
+        let mut layers = vec![layer(false, None), layer(true, None), layer(false, Some(5))];
+        place(&mut layers, 3, 7);
+        assert_eq!((layers[0].at, layers[0].queue), (Some(3), 7));
+        assert_eq!(layers[1].at, None);
+        assert_eq!((layers[2].at, layers[2].queue), (Some(5), 0));
+    }
+
+    #[test]
+    fn a_flights_sending_cell_carries_the_send_time_and_waits() {
+        let cell = SendingAt::new();
+        assert_eq!(cell.get().submission, 0);
+        cell.set(Sending {
+            submission: 9,
+            clock: 1234,
+            behind: WAIT_COPY,
+        });
+        let got = cell.get();
+        assert_eq!((got.submission, got.clock, got.behind), (9, 1234, WAIT_COPY));
+    }
+
+    #[test]
+    fn a_forgotten_layer_is_taken_out_of_the_flight_it_would_have_landed_with() {
+        let layer = |list| Layer {
+            list,
+            zones: OnList::default(),
+            queue: 0,
+            ahead: false,
+            at: None,
+            sent: Sending::default(),
+        };
+        let mut layers = vec![layer(4), layer(9)];
+        assert_eq!(forget(&mut layers, 4).map(|l| l.list), Some(4));
+        assert!(layers.iter().all(|l| l.list != 4));
+        assert_eq!(forget(&mut layers, 4).map(|l| l.list), None);
     }
 
     #[test]

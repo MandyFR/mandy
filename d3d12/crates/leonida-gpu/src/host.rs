@@ -2809,7 +2809,9 @@ fn prelude_worker() -> &'static preludes::Worker<PreludeJob, Option<ID3D12Comman
                 jobs.iter()
                     .map(|job| {
                         // SAFETY: see `PreludeJob`.
-                        unsafe { (*job.list).record_prelude(&job.plan) }
+                        // (The layer's marks are the submitting thread's: a prelude recorded here is not timed,
+                        // `HostList::record_prelude`.)
+                        unsafe { (*job.list).record_prelude(&job.plan, false) }
                     })
                     .collect()
             }
@@ -4952,6 +4954,8 @@ impl PendingCompare {
             (|| -> windows::core::Result<ID3D12CommandList> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
+                // (On the sender thread: the layer's own lists are kept on the thread that prepares the submission,
+                // so this compare's list is not timed. The submitting thread's compare is, `Host::card_before`.)
                 record_compare_passes(list, &self.root, &self.pso, self.differs, self.masks, &self.passes);
                 if let Some(fetch) = &self.fetch {
                     record_fetch_passes(list, fetch);
@@ -5774,8 +5778,8 @@ struct Sent {
     texture_back_ranges: Vec<(usize, usize)>,
     /// The marks of its lists of the layer's own (`crate::cardzones`).
     layers: Vec<crate::cardzones::Layer>,
-    /// How its lists were sent (`crate::cardzones::sent_at`).
-    sent_at: crate::cardzones::Sending,
+    /// How its lists were sent (`crate::cardzones::sent_at`), filled by the thread that sends them.
+    sent_at: crate::cardzones::SendingAt,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -5797,6 +5801,8 @@ struct Handoff {
     copies: u64,
     heaps_on: bool,
     heaps: crate::descriptor::SyncedHeaps,
+    /// How its lists are sent: filled by the sender, just before the call that sends them.
+    sending: crate::cardzones::SendingAt,
 }
 
 fn sender_ready() -> bool {
@@ -5902,7 +5908,7 @@ struct Flight {
     /// As `Sent`'s, landed with its lists.
     layers: Vec<crate::cardzones::Layer>,
     /// As `Sent`'s.
-    sent_at: crate::cardzones::Sending,
+    sent_at: crate::cardzones::SendingAt,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -8388,6 +8394,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::cardzones::layer(list, true, "layer: card copies brought up to date");
                     let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends);
                     stamps.extend(stamp);
                     // (`send::take`'s long copies run beside this recording,
@@ -8506,6 +8513,7 @@ impl Host {
                         own.settle();
                     }
                     ownstamps::end(self, list, stamp);
+                    crate::cardzones::layer_close(list);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -8527,10 +8535,12 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::cardzones::layer(list, true, "layer: copies between card copies");
                     let stamp = ownstamps::begin(self, list, ownstamps::Kind::Cross);
                     stamps.extend(stamp);
                     cross::record(list, cross);
                     ownstamps::end(self, list, stamp);
+                    crate::cardzones::layer_close(list);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -8714,6 +8724,7 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    crate::cardzones::layer(list, false, "layer: compare of card copies");
                     let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compare);
                     plan.stamps.extend(stamp);
                     let passes = plan.ranges.iter().filter(|r| r.compared).filter_map(|r| {
@@ -8744,6 +8755,7 @@ impl Host {
                         record_fetch_passes(list, fetch);
                     }
                     ownstamps::end(self, list, stamp);
+                    crate::cardzones::layer_close(list);
                     list.Close()?;
                     list.cast()
                 })()
@@ -9460,11 +9472,11 @@ impl Host {
                     last = flight.number;
                     if !early {
                         for (run, &i) in flight.order.iter().enumerate() {
-                            crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
+                            crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at.get());
                             read_backs(flight.lists[i].host());
-                            crate::cardzones::landed(crate::queues::GRAPHICS, flight.lists[i].host(), flight.sent_at);
+                            crate::cardzones::landed(crate::queues::GRAPHICS, flight.lists[i].host(), flight.sent_at.get());
                         }
-                        crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
+                        crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at.get());
                     }
                     let done_from = std::time::Instant::now();
                     if let Some(card) = flight.card {
@@ -9790,12 +9802,16 @@ impl Host {
 
     /// The separate ExecuteCommandLists for the compare is required for buffer-state decay.
     fn dispatch_late_lists(&self, lists: &[Option<ID3D12CommandList>], firsts: &[usize], parts: &[usize],
-        compare_at: Option<usize>, (gated, copies): (u64, u64), fence: u64) {
+        compare_at: Option<usize>, (gated, copies): (u64, u64), (fence, sending): (u64, &crate::cardzones::SendingAt)) {
         let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
         let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
         self.wait_at_gate(gated);
         // Behind the copies the copy queue was sent for the fed graphics heap, whichever thread queued them.
         crate::copy_queue::behind(&self.queue, copies);
+        // This is the thread that sends: the waits above and the clock now are the submission's, not the preparing
+        // thread's (which may be another with the submission sender).
+        crate::cardzones::sending(self, crate::queues::GRAPHICS);
+        sending.set(crate::cardzones::sent_at());
         // SAFETY: closed lists; the fence is ours.
         let signalled = unsafe {
             let mut from = 0;
@@ -9854,7 +9870,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let at = crate::timeline::ticks();
-        self.dispatch_late_lists(&h.lists, &h.firsts, &h.parts, h.compare_at, (h.gated, h.copies), h.fence);
+        self.dispatch_late_lists(&h.lists, &h.firsts, &h.parts, h.compare_at, (h.gated, h.copies), (h.fence, &h.sending));
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(at, h.fence, stamp);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -10200,11 +10216,11 @@ impl Host {
                     Late::Run(mut flight) => {
                         last = flight.number;
                         for (run, &i) in flight.order.iter().enumerate() {
-                            crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
+                            crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at.get());
                             read_backs(flight.lists[i].host());
-                            crate::cardzones::landed(crate::queues::GRAPHICS, flight.lists[i].host(), flight.sent_at);
+                            crate::cardzones::landed(crate::queues::GRAPHICS, flight.lists[i].host(), flight.sent_at.get());
                         }
-                        crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
+                        crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at.get());
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
@@ -10299,7 +10315,6 @@ impl Host {
         overlap: bool,
         own_list: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        crate::cardzones::sending(self, crate::queues::GRAPHICS);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10605,7 +10620,7 @@ impl Host {
         let overlapped_preludes = async_preludes_on();
         let mut prelude_slots: Vec<usize> = Vec::new();
         let mut prelude_jobs: Vec<PreludeJob> = Vec::new();
-        for list in runs {
+        for (run_at, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             let mut uploads = list.prelude_uploads(&mut batch);
             let key = std::ptr::from_ref::<HostList>(list) as usize;
@@ -10625,9 +10640,12 @@ impl Host {
                     lists.push(None);
                     prelude_jobs.push(PreludeJob { list: std::ptr::from_ref::<HostList>(list), plan });
                 } else {
-                    lists.push(list.record_prelude(&plan));
+                    lists.push(list.record_prelude(&plan, true));
                 }
             }
+            // The lists of the layer's own closed since the run before this place; those not placed yet run
+            // before this run's title list (the model's `layers_before`).
+            crate::cardzones::layers_before(run_at, crate::queues::GRAPHICS);
             // `None` when the cast fails, not nothing: `firsts` holds the position of each run's first
             // list, so a run that left no entry would shift every later run's range. The cast is the
             // upcast of a graphics list to its base interface, which always succeeds; a `None` would be
@@ -10752,12 +10770,14 @@ impl Host {
             }
             let writes = runs.iter().flat_map(|list| list.deferred().writes.clone()).collect();
             let compare = card.as_mut().and_then(|c| c.pending.take());
+            let sending_at = crate::cardzones::SendingAt::new();
             let handoff = Handoff {
                 lists, firsts, parts, compare_at, compare, gated, copies, heaps_on, heaps: heaps_synced, fence: *submitted,
+                sending: sending_at.clone(),
             };
             let layers = crate::cardzones::layers_sent(runs.len(), crate::queues::GRAPHICS);
             let sent = Sent { number: this_submission, card, back, own, texture_back_ranges,
-                layers, sent_at: crate::cardzones::sent_at(), writes,
+                layers, sent_at: sending_at, writes,
                 handoff: Some(Box::new(handoff)) };
             SUBMISSION_US[0].fetch_add(started.elapsed().saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
@@ -10809,7 +10829,8 @@ impl Host {
             } else {
                 compare_at
             };
-            self.dispatch_late_lists(&lists, &firsts, &parts, compare_at, (gated, copies), *submitted);
+            let sending_at = crate::cardzones::SendingAt::new();
+            self.dispatch_late_lists(&lists, &firsts, &parts, compare_at, (gated, copies), (*submitted, &sending_at));
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             stage.next("submit: noting what is in the air");
@@ -10834,7 +10855,7 @@ impl Host {
                 own,
                 texture_back_ranges,
                 layers,
-                sent_at: crate::cardzones::sent_at(),
+                sent_at: sending_at,
                 writes,
             };
             if kept {
@@ -10863,6 +10884,9 @@ impl Host {
         self.wait_at_gate(gated);
         // Behind the copies of the fed graphics heap, as in `dispatch_late_lists`.
         crate::copy_queue::behind(&self.queue, copies);
+        // The waits are on the queue now: note how this submission is sent (the layer's own lists of it are not
+        // landed: `layers_unread` at the end).
+        crate::cardzones::sending(self, crate::queues::GRAPHICS);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -10946,6 +10970,9 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        // A submission waited for at once lands nothing: the layer's own lists it carried are given back for the
+        // next recording, as its title lists are.
+        crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -12177,7 +12204,9 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
                 record(list);
+                crate::cardzones::layer_close(list);
                 list.Close()
             })
         };
@@ -12226,7 +12255,10 @@ impl HostList {
     }
 
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.
-    fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
+    /// `layered`: this recording is the submitting thread's, so its list takes the layer's marks; the async
+    /// prelude worker (`LEONIDA_ASYNC_PRELUDES`) records its preludes with `false`, as the marks are kept on the
+    /// thread that prepares the submission (`crate::cardzones` `LAYERS`).
+    fn record_prelude(&self, plan: &PreludePlan, layered: bool) -> Option<ID3D12CommandList> {
         let PreludePlan { syncs, aliasing, discards, to_copy, barriers, uploads } = plan;
         // (Made, if it is the list's first, and recorded: `SPLIT`.)
         #[cfg(feature = "diagnostics")]
@@ -12249,6 +12281,9 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                if layered {
+                    crate::cardzones::layer(list, false, "layer: preludes");
+                }
                 for step in prelude_steps(!aliasing.is_empty(), !discards.is_empty(), !to_copy.is_empty(), syncs.len(), uploads.len(), !barriers.is_empty()) {
                     match step {
                         PreludeStep::Aliasing => list.ResourceBarrier(aliasing),
@@ -12275,6 +12310,9 @@ impl HostList {
                         PreludeStep::Upload(n) => uploads[n].record(list),
                         PreludeStep::Barriers => list.ResourceBarrier(barriers),
                     }
+                }
+                if layered {
+                    crate::cardzones::layer_close(list);
                 }
                 list.Close()
             })
@@ -17158,6 +17196,8 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // The present's copy is a list of the layer's own; its card time is under its own name.
+            crate::cardzones::layer(list, false, "layer: the present's copy");
             // Leonida (`LEONIDA_FG_HUDLESS_PLANES=1`): the scene alone, composed as under the interface, for frame
             // generation's picture without the interface (`crate::fg::planes_hudless`).
             let mut scene_alone: Option<ID3D12Resource> = None;
@@ -17187,6 +17227,7 @@ impl Host {
                         ((placed.left, placed.top), (width, height)),
                         over_box,
                     ) {
+                        crate::cardzones::layer_forget(list);
                         copy.close();
                         drop(back);
                         drop(presenter);
@@ -17377,6 +17418,7 @@ impl Host {
             if let Some(l) = layer.as_ref().filter(|_| !ui_taken) {
                 p.ui_layer.lay_over(self, copy, l, &back, shown, format, D3D12_RESOURCE_STATE_PRESENT);
             }
+            crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
                 Some(i) => {
