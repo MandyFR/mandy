@@ -399,33 +399,80 @@ fn not_named(base: usize, functions: &[crate::event_tables::Function]) -> Option
 /// table's entries at record time too (`leonida_gpu`'s tables made afresh for a draw, `State::tables`: every table that
 /// holds a constant view), so the race is there as well: the lock without the switch is a change of its own, to
 /// measure (`docs/event-memory-gaps.md`). Ours places both or neither: both entries are compared first, as for the
-/// capacities' entries (a lock taken by one of the two binds would leave the other's rewrites unordered). Call before
-/// the title runs.
+/// capacities' entries (a lock taken by one of the two binds would leave the other's rewrites unordered), and a bind
+/// placed before the other's detour failed is undone. Call before the title runs.
 pub fn global_tables(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
     if !leonida_loader::heap_events::asked() {
         return;
     }
     let Some(tables) = crate::event_tables::global_tables(blake3_hex) else {
-        tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
+        tracing::warn!("hook: none for this build (global tables): {GLOBAL_WITHOUT}");
         return;
     };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+    unsafe { place_global_tables(tables, base) };
+}
+
+/// What a run without the global tables' lock risks, for its warnings.
+const GLOBAL_WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
+
+/// [`global_tables`]' placing of the binds `tables` names in the image at `base`: both entries compared, then each
+/// detoured, and the first undone if the second's detour fails. Whether both were placed (else neither is).
+///
+/// # Safety
+/// `tables` names two functions of the image mapped at `base` whose entries, where they are the bytes it names, are
+/// whole instructions that no branch targets; no thread runs them yet.
+unsafe fn place_global_tables(tables: &crate::event_tables::GlobalTables, base: usize) -> bool {
     let names = ["the graphics bind of a global table", "the compute bind of a global table"];
     if let Some(i) = not_named(base, &tables.binds) {
-        tracing::warn!("hook: {} at title+{:#x} is not the code the table names: {WITHOUT} (global tables)", names[i], tables.binds[i].rva);
-        return;
+        tracing::warn!(
+            "hook: {} at title+{:#x} is not the code the table names: {GLOBAL_WITHOUT} (global tables)",
+            names[i],
+            tables.binds[i].rva
+        );
+        return false;
     }
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
     let binds = [global_table_bound_gfx as *const () as usize, global_table_bound_compute as *const () as usize];
-    for (((name, hook), f), original) in names.into_iter().zip(binds).zip(&tables.binds).zip(&GLOBAL_TABLE_BINDS) {
-        // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entries compared above, and no
-        // title code runs yet.
+    let hooked = names.into_iter().zip(binds).zip(&tables.binds).zip(&GLOBAL_TABLE_BINDS);
+    for (k, (((name, hook), f), original)) in hooked.enumerate() {
+        // SAFETY: by this function's contract, the entries compared above.
         match unsafe { leonida_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
-            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {GLOBAL_WITHOUT} (global tables)", f.rva);
+                // Both or neither (ours): a bind placed before this one is given its bytes back, so that one bind
+                // alone does not take the lock while the other's rewrites go unordered.
+                for (name, f) in names.into_iter().zip(&tables.binds).take(k) {
+                    // SAFETY: detoured above over `f.entry`, and no title code runs yet.
+                    if unsafe { undo_detour(base + f.rva, f.entry) } {
+                        tracing::warn!("hook: {name} at title+{:#x} taken out again (global tables)", f.rva);
+                    } else {
+                        tracing::warn!(
+                            "hook: {name} at title+{:#x} could not be taken out again: it alone takes the lock (global \
+                             tables)",
+                            f.rva
+                        );
+                    }
+                }
+                return false;
+            }
         }
     }
+    true
+}
+
+/// Gives the function at `at` back its first bytes `entry`, over the jump and the traps its detour wrote there
+/// (`leonida_loader::detour::detour`); the detour's relay and copy stay, unused. Whether it could.
+///
+/// # Safety
+/// A detour was placed at `at` over the bytes `entry`, and no thread runs them.
+unsafe fn undo_detour(at: usize, entry: &[u8]) -> bool {
+    // SAFETY: by the contract, `entry.len()` bytes of mapped code.
+    let now = unsafe { std::slice::from_raw_parts(at as *const u8, entry.len()) }.to_vec();
+    // SAFETY: by the contract: the jump and traps are written over with the whole instructions they stood for.
+    unsafe { leonida_loader::detour::patch(at, &now, entry) }.is_ok()
 }
 
 /// The two fill functions as they were (graphics, async compute).
@@ -653,12 +700,176 @@ mod tests {
         thread.join().expect("the binding thread");
     }
 
+    /// Stand-ins of the title's two binds of a global block's table (graphics, compute): `(context, block)` gives
+    /// `context ^ block ^ tag`, and each begins with the four pushes the build's table names (r15, r14, r13, r12), so
+    /// that a test detours code of its own. A pair for each test that places detours, which stay.
+    macro_rules! bind_stand_in {
+        ($name:ident, $tag:literal) => {
+            #[unsafe(naked)]
+            extern "system" fn $name(_context: u64, _block: u64) -> u64 {
+                core::arch::naked_asm!(
+                    "push r15",
+                    "push r14",
+                    "push r13",
+                    "push r12",
+                    "mov rax, rcx",
+                    "xor rax, rdx",
+                    concat!("xor rax, ", $tag),
+                    "pop r12",
+                    "pop r13",
+                    "pop r14",
+                    "pop r15",
+                    "ret",
+                )
+            }
+        };
+    }
+    bind_stand_in!(placed_gfx, 0xA0);
+    bind_stand_in!(placed_compute, 0xB0);
+    bind_stand_in!(refused_gfx, 0xA1);
+    bind_stand_in!(refused_compute, 0xB1);
+    bind_stand_in!(undone_gfx, 0xA2);
+    bind_stand_in!(undone_compute, 0xB2);
+
+    /// The four pushes the build's table names at the entry of each bind.
+    fn pushes() -> &'static [u8] {
+        crate::event_tables::global_tables(BUILD).expect("the build's").binds[0].entry
+    }
+
+    /// A table naming the stand-ins `gfx` and `compute` in the image at 0 (their addresses), with the bytes `entries`
+    /// at their entries and their displacements `rip_relative`, and four blocks of the test's (none written).
+    fn stand_in_tables(
+        gfx: extern "system" fn(u64, u64) -> u64,
+        compute: extern "system" fn(u64, u64) -> u64,
+        entries: [&'static [u8]; 2],
+        rip_relative: [&'static [usize]; 2],
+    ) -> crate::event_tables::GlobalTables {
+        let written: &'static [std::sync::atomic::AtomicU8] =
+            Box::leak((0..4).map(|_| std::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
+        let function = |f: extern "system" fn(u64, u64) -> u64, k: usize| crate::event_tables::Function {
+            rva: f as *const () as usize,
+            entry: entries[k],
+            rip_relative: rip_relative[k],
+        };
+        crate::event_tables::GlobalTables {
+            blake3: "",
+            binds: [function(gfx, 0), function(compute, 1)],
+            written: written.as_ptr() as usize,
+            blocks: written.len(),
+        }
+    }
+
+    /// The first bytes of the function `f`, as many as the entry the table names.
+    fn entry_of(f: extern "system" fn(u64, u64) -> u64) -> Vec<u8> {
+        // SAFETY: code of the test binary's, at least as long as the pushes.
+        unsafe { std::slice::from_raw_parts(f as *const () as *const u8, pushes().len()) }.to_vec()
+    }
+
+    /// The build's hash (the build its tables are for).
+    const BUILD: &str = "B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93";
+
+    /// The binds are placed each with its own hook: the graphics bind runs the graphics function as it was through the
+    /// graphics detour, the compute bind the compute one, and a bind of a block not written takes a turn there.
+    #[test]
+    fn each_bind_is_placed_with_its_own_hook() {
+        let _held = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let tables = stand_in_tables(placed_gfx, placed_compute, [pushes(); 2], [&[]; 2]);
+        // SAFETY: the stand-ins, whole instructions at their entries; no thread runs them.
+        assert!(unsafe { super::place_global_tables(&tables, 0) }, "both placed");
+        assert_eq!((entry_of(placed_gfx)[0], entry_of(placed_compute)[0]), (0xE9, 0xE9), "a jump at each entry");
+        // A written block: each bind runs its own function, as it was.
+        // SAFETY: the test's bytes per block.
+        let block = unsafe { (tables.written as *const std::sync::atomic::AtomicU8).as_ref() }.expect("block 0");
+        block.store(1, Ordering::Release);
+        assert_eq!(placed_gfx(5, 0), 5 ^ 0xA0, "the graphics bind runs the graphics function");
+        assert_eq!(placed_compute(5, 0), 5 ^ 0xB0, "the compute bind runs the compute function");
+        // A block not written: a turn taken, through the placed entry.
+        let turn = super::GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(placed_gfx(7, 1)).expect("the test waits"));
+        assert!(wait.recv_timeout(NOT_EXPECTED).is_err(), "the placed bind waits for a turn");
+        drop(turn);
+        assert_eq!(wait.recv_timeout(EXPECTED), Ok(7 ^ 1 ^ 0xA0));
+    }
+
+    /// Both entries are compared before anything is placed: if either is not the code the table names, neither bind
+    /// is detoured, nor begun to be (no function as it was is kept).
+    #[test]
+    fn neither_bind_is_placed_unless_both_are_the_code_named() {
+        let _held = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let other: &'static [u8] = Box::leak(pushes().iter().map(|b| b ^ 1).collect::<Vec<_>>().into_boxed_slice());
+        for entries in [[other, pushes()], [pushes(), other]] {
+            super::GLOBAL_TABLE_BINDS.iter().for_each(|b| b.store(0, Ordering::Release));
+            let tables = stand_in_tables(refused_gfx, refused_compute, entries, [&[]; 2]);
+            // SAFETY: as in `each_bind_is_placed_with_its_own_hook`.
+            assert!(!unsafe { super::place_global_tables(&tables, 0) }, "{entries:x?}: refused");
+            let entries = (entry_of(refused_gfx), entry_of(refused_compute));
+            assert_eq!(entries, (pushes().to_vec(), pushes().to_vec()), "nothing written");
+            assert!(super::GLOBAL_TABLE_BINDS.iter().all(|b| b.load(Ordering::Acquire) == 0), "no detour begun");
+        }
+        assert_eq!(refused_gfx(5, 0), 5 ^ 0xA1);
+    }
+
+    /// Both or neither: when the second detour fails after the first was placed, the first is undone (its bytes
+    /// given back), and the graphics bind runs as it was, with no turn.
+    #[test]
+    fn a_bind_placed_before_the_other_failed_is_undone() {
+        let _held = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        // A displacement past the compute entry's bytes: its detour is refused, after the graphics one is placed.
+        let tables = stand_in_tables(undone_gfx, undone_compute, [pushes(); 2], [&[], &[100]]);
+        // SAFETY: as in `each_bind_is_placed_with_its_own_hook`.
+        assert!(!unsafe { super::place_global_tables(&tables, 0) }, "not placed");
+        let entries = (entry_of(undone_gfx), entry_of(undone_compute));
+        assert_eq!(entries, (pushes().to_vec(), pushes().to_vec()), "the bytes as they were");
+        let turn = super::GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(undone_gfx(7, 1)).expect("the test waits"));
+        assert_eq!(wait.recv_timeout(EXPECTED), Ok(7 ^ 1 ^ 0xA2), "no turn: the function as it was");
+        drop(turn);
+    }
+
+    /// With `LEONIDA_EVENT_MEMORY` off nothing is looked at or placed, even in an image whose entries are the code the
+    /// build's table names; with it on, both are placed there. Each in a child process (the switch is read once per
+    /// process), in memory of the test's with the two entries at the build's offsets.
+    #[test]
+    fn the_binds_are_placed_with_the_event_memory_only() {
+        const NAME: &str = "event_detours::tests::the_binds_are_placed_with_the_event_memory_only";
+        const CHILD: &str = "EVENT_DETOURS_TEST_CHILD";
+        let t = crate::event_tables::global_tables(BUILD).expect("the build's");
+        if let Ok(expected) = std::env::var(CHILD) {
+            let image: &'static mut [u8] = vec![0xCCu8; t.binds[0].rva.max(t.binds[1].rva) + 64].leak();
+            for f in &t.binds {
+                image[f.rva..f.rva + f.entry.len()].copy_from_slice(f.entry);
+            }
+            let base = image.as_ptr() as usize;
+            super::global_tables(BUILD, base);
+            let at = |f: &crate::event_tables::Function| {
+                // SAFETY: the image above, the entry's bytes inside it.
+                unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) }.to_vec()
+            };
+            let placed = t.binds.iter().map(|f| at(f) != f.entry).collect::<Vec<_>>();
+            assert_eq!(placed, [expected == "on"; 2], "placed, the event memory {expected}");
+            return;
+        }
+        for (memory, expected) in [(None, "off"), (Some("1"), "on")] {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+            child.args(["--exact", NAME, "--nocapture"]).env(CHILD, expected);
+            match memory {
+                Some(v) => child.env(leonida_loader::heap_events::EVENT_MEMORY_ENV, v),
+                None => child.env_remove(leonida_loader::heap_events::EVENT_MEMORY_ENV),
+            };
+            let out = child.output().expect("the child ran");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stdout.contains("1 passed"), "event memory {expected}: {stdout}{stderr}");
+        }
+    }
+
     /// The build's table names the two binds and the bytes per block; another build has none. The binds are placed
     /// only if both are the code the table names (none is placed otherwise).
     #[test]
     fn the_global_tables_are_the_builds_and_placed_whole() {
-        let t = crate::event_tables::global_tables("B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93")
-            .expect("the build's");
+        let t = crate::event_tables::global_tables(BUILD).expect("the build's");
         assert!(t.binds.iter().all(|f| f.entry.len() >= 5));
         assert!(t.blocks > 0);
         assert!(crate::event_tables::global_tables("00").is_none());

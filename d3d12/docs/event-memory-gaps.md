@@ -1263,8 +1263,10 @@ but one with raw twins, where the first part stays.
     `LEONIDA_TABLES_IN_PLACE` is off by default, and one with a half view, a cast conflict or a snapshot), so the same
     race is there: the lock with the event memory off is a change of its own, to measure (it puts the recording
     threads' first binds of each block in a frame one after another), not made here. Both binds are placed or
-    neither, both entries compared first (the model places each alone). A layout and a table object are
-    title data read where the title keeps them; the tests make their shapes in memory of their own.
+    neither: both entries are compared first, and if the second's detour fails after the first was placed (no page
+    near it, no reach, no write access), the first is given its bytes back (`undo_detour`). The model places each
+    alone, and a failure there leaves one bind locked and the other's rewrites unordered. A layout and a table
+    object are title data read where the title keeps them; the tests make their shapes in memory of their own.
   - The lists' bookkeeping, the model's (`draw::lists`: `Built`, `Counts`, `Reads`, `SlotTable`, `Own`, `OWED`,
     `Lasts::of`, `Entry`, `At`, `Placed`, `Source`, `Seen`, `Sight`, `Bits`, `SINGLES_AT_ONCE`, `LIST_MOST`,
     `entries_in`, `entry_kind`, `walked`, `Built::owe`/`owes`), `descriptor::Heap::end`, and the state's fields
