@@ -202,10 +202,49 @@ without the switch nothing is placed). Where ours differs from the model followe
     other buffer events are, not from `heap_layout`; each is optional as the object rings' is (without it, its
     rings' members are mirrored).
   - Not ported and needed by the model's other consumers: `cardzones` (profiler zones, 41 KB: nothing in `take`
-    depends on it), `writers` (the write-fault chains, 20 KB, diagnostics), `bufobj::rings` and `bufobj::seen`
-    (the ring watch and the per-creation table, diagnostics).
-- No writers diagnostics, no per-creation table, no ring watch, no check hashes; the frame lines (`event_bufobj::line`,
-  `wcheap::line`) count creations, uploads and leaves, and the buffers taken.
+    depends on it) and `writers` (the write-fault chains, 20 KB, diagnostics). `bufobj::rings` and `bufobj::seen`
+    (the ring watch and the per-creation table) are ported (below).
+- No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,
+  uploads and leaves, and the buffers taken.
+- **The per-creation table and the ring watch** (`event_bufobj::seen`, `event_bufobj::rings`, diagnostics builds
+  only, ported from the model's `bufobj::seen` and `bufobj::rings` as they are at 459db13). `seen` keeps every
+  creation in the two heaps with what became of it (registered in a heap, left out and why, a texture, not decided),
+  the creator's bind, mem_flags and ring membership (`wcheap::creation_under_way`) and its chain (the object's, kept
+  on `event_bufobj::Object` in diagnostics builds as the model's is): told by `wcheap::created` (the model's
+  `object_created`) and `wcheap::created_borrowed`, taken out by `wcheap::released` and `wcheap::buffer_releasing`.
+  Its `holding`, `meeting`, `pieces`, `Desc` and `Kind` are what the write-fault tables of `writers` read; nothing
+  calls them yet. Its misses come from the model's miss count, ported with it (`event_bufobj::{Miss, counts_miss,
+  missed}`, fed by `shadow::lookup` where no registered buffer holds an ask: `shadow::missed`, as the model's, with
+  `crossing_of` and `count_miss`). `rings` reads
+  the title's thread state at each open of the two watched rings' write lock (`wcheap::watch_rings`,
+  `wcheap::watched_ring_locked`, from the loader's detour of the ring lock) and at a list's first use of a member
+  under its open lock (`shadow::open_use_watched`, from `Shadow::refresh`); `rings::in_title` is what `writers` reads.
+  Lines (debug, once a second, with `LEONIDA_EVENT_MEMORY`, among the event memory lines of `host`'s frame lines,
+  which are made with the relay, on by default except on AMD cards, or `LEONIDA_LATE_WAIT`): `event_bufobj::report`
+  (the miss count's line, then `seen::report` and `rings::report`). Where ours differs:
+  - The modules are `event_bufobj::{seen, rings}`: our `bufobj` is the final ranges' class of
+    `LEONIDA_BUFOBJ_FINALS`, and `event_bufobj` is the model's `bufobj`.
+  - The miss count: an ask that a buffer object holds whole is not a miss, though no entry of the table holds it
+    (an object made at its creation's return, or on borrowed memory, is registered in `event_bufobj` only here; the
+    model registers every object in the table, `register_object`); one that begins inside such an object and ends
+    past it is a crossing miss, as the model counts it. The model's first line of each asker names the reservation
+    (`regions::describe`); ours keeps no table of reservations, so it does not. With `LEONIDA_QUICK_FIND_WINDOWS=1`
+    an ask that the thread's remembered windows answer (`found_window`) is not counted (off by default). `find`,
+    `find_any` and `lookup` follow their caller (`track_caller`) in diagnostics builds only, where the model does so
+    in all builds: a plain build is unchanged, and `pieces::arena_asked` names the caller of `find` too.
+  - The report: of the model's `bufobj::report`, only the miss count's line and the lines of `seen` and `rings`; the
+    others (the class's counts, the open-lock count by object, the check) are our frame line's or not ported. It is
+    called with the event memory lines in `host`, not from `finals::report`.
+  - The ring lock is detoured by `wcheap_events` (below), not by the front end; where the model passes the ring and
+    the lock to the layer from its detour, ours reads them there too (`ring_lock_at`).
+  - A list's first use of an object under an open lock: one site here (`Shadow::refresh`, where
+    `HostList::note_open_use` is asked), two in the model (`owned_use`, `used_by`).
+  - `event_bufobj::Out` has the model's `Api` and `ReadbackObject`. A creation on borrowed memory with a resource the
+    API registered inside it is left out as `Api` (before: as `Over`, the resource's entry being over it); a readback
+    object's creation is left out as `ReadbackObject`, kept from its take (before: `wcheap::created` decided again at
+    the return and counted it as a GPU-write bind, so the frame line's "left out by a GPU-write bind" no longer
+    counts readback objects). A taken buffer's creation keeps its take's answer the same way; no object is made for
+    either, as before.
 - The per-thread state is plain `Cell`s (no destructor), which is why the creation's object is not kept in a
   `RefCell<Option<Arc>>`; it is not needed without the registration inside the creation.
 - A class leave lets the copies placed over the object go (`shadow::in_place_let_go`); what shaders of a list that
@@ -370,12 +409,17 @@ watching. Where ours differs:
 - Placed from the same table of the 1.0.2.1 image (RVAs and first bytes as they are), with `LEONIDA_EVENT_MEMORY`.
   The creation and the lock are wrapped (the function runs, and its result is told), not replaced whole as the model
   replaces them with its own lines inside; the unlock, the two releases, the ring fill and the creation of the object
-  rings are wrapped the same way. The creations of the rings whose members the GPU owns are detoured (four, optional, `TAKEN_RINGS`); the lock of the ring watched by
-  the diagnostics is not (not ported).
+  rings are wrapped the same way. The creations of the rings whose members the GPU owns are detoured (four, optional, `TAKEN_RINGS`).
+- In diagnostics builds only, as the model: the ring lock of the open-lock watch (`RING_LOCK`, wrapped: a lock that
+  succeeded on one of the two watched rings is told with its member, the members' memory, their count and the ring's
+  counter), and the watched rings, the thread's flags byte and the two counters (`WATCHED_RINGS`, image offsets as
+  the model's table has them), with the title's TLS index. Placed after the five that must be in, optional (without
+  it the watched rings' line is empty), and not counted with the group's hooks (`event_hooks`).
 - Told only when the first five (release, unlock, ring fill, lock, creation) are all in; a failure there leaves the
   placed ones calling their functions and telling nothing. The release of a buffer on borrowed memory is optional.
 - The sink is given when the runtime's modules are made, after the image is loaded, so both the heap events' "all
-  hooks in" and the borrowed release are told to the layer when the second of hook and sink is there.
+  hooks in", the borrowed release and the watched rings' thread state are told to the layer when the second of hook
+  and sink is there.
 
 ## Root view sizes (`leonida-gpu` `event_rootsize`, `draw`, `list`; `leonida-loader` `rootsize_events`)
 
@@ -466,7 +510,8 @@ of every texture the title loaded), and they are placed together: `LEONIDA_EVENT
   differences are listed in "Texture block, steps 1b and 2" (`HostTexture`'s `fed`/`feed`, no layout table).
 - **Still missing:**
   - `writers` is the call-chain helper only (63 lines here, 469 in the model): its write-fault tables need
-    `bufobj::seen` and the rings' open-lock watch, not ported ("Buffer objects" above).
+    `bufobj::seen` and the rings' open-lock watch, ported (`event_bufobj::{seen, rings}`, "Buffer objects" above),
+    and `bufobj::Object::left_words`, `wcheap::states`, `regions::base_of` and the guard faults of `watch`, not.
   - `titleviews` is in the build and not fed (the views of the title's physical pages stay `inplace`'s), and the
     model's calls from `watch` into the block are not made ("Texture block, step 3 (end)").
   - `planes` (the model's drawing of the title's display planes into the window's back buffer at a present) is not in
@@ -562,7 +607,7 @@ writing}`, `resource::{evented, creation, addressed, shape, textures_at, lock_ex
 other way, from the title's creation and release paths in `resource` into the block (`object_created`, `object_made`,
 `object_released`, `object_mapped`/`unmapped`, `mips::{is_handle, object_asked, arena_texture, object_gone}`,
 `Backing::Handle`), which are the real integration. `writers` keeps only the call-chain helpers (its fault tables need
-`bufobj::seen` and the rings' watch: "no writers diagnostics" above).
+`bufobj::seen` and the rings' watch, now ported, and more: "no writers diagnostics" above).
 
 ## Texture block, steps 1b and 2: the block's files in the build, not yet called (`leonida-gpu`)
 
@@ -589,8 +634,8 @@ Where the files differ from the model, because our runtime is shaped otherwise:
   handle: the flag is set at its creation, the set never holds it.
   **`creation` has no handle case yet** (`Backing::Handle` comes with the loader's front-end, step 3), and the table
   `ADDRESSED` that `textures_at` and `object_at` read is not filled yet (`create_at_address` fills it in step 3), so
-  both answer "none" until then. `placed_host_texture` and `placed_host_desc` go through our `host_texture` and
-  `host_form`. Our host copy is moved by legacy states, not layouts, so the one log line that named "host layouts"
+  both answer "none" until then. `placed_host_desc` goes through our `host_form`; `placed_host_texture` cuts the
+  texture from the texture heap (see "Texture block: the texture heap and the card's budget" below). Our host copy is moved by legacy states, not layouts, so the one log line that named "host layouts"
   names the host copy's state.
 - `HostTexture`: `fed`/`feed` (the model's), `note_list_write`/`take_list_write` (diagnostics). The model's
   `layouts` and `stated` are not ported (ours has no layout table).
@@ -787,11 +832,104 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
   (the loader's thread-exit callback takes the shared CRT's only slot, the title then aborts with 0xC0000409 before its
   first frame); AGENTS.md forbids it in the runtime. The model has plain `thread_local!` for these. Same behaviour:
   a thread's notes are taken when its place ends; the read buffer is taken out for a read and put back.
-- The alias pool's sharing by the card's budget (`cardmem::share_pool`, `may_place`) has no caller yet and runs only
-  with `LEONIDA_EVENT_MEMORY`. The model reads its own switch for it; ours is `LEONIDA_EVENT_POOL_SHARE=1` or `0`, as
+- The alias pool's sharing by the card's budget (`cardmem::share_pool`) has no caller yet and runs only
+  with `LEONIDA_EVENT_MEMORY` (`may_place` has its callers since: "Texture block: the texture heap and the card's
+  budget" below). The model reads its own switch for it; ours is `LEONIDA_EVENT_POOL_SHARE=1` or `0`, as
   `LEONIDA_ALIAS_SHARE` already means the experimental sharing of `poolshare` and keeps that meaning.
 - `view_slot_return::freed` says once, at the warn level, that slots are deferred while the push of the title's pool
   (`slotfree`) is not placed: they stay held back. Not in the model.
+
+## Texture block: the texture heap and the card's budget (`leonida-gpu` `resource`, `texheap`, `cardmem`, `shadow`, `mips`)
+
+Until this step nothing called `texheap::texture`: the host textures of the textures the title places
+(`texevents::Hosted::texture`, `resource::placed_host_texture`) were made as the title's own textures are (a block of
+`crate::pool` or a committed texture), so the allocator was never made and `texheap::bytes` always answered none. With
+that, the budget's look counted no heaps, `cardmem::may_grow` was never asked, `mips` `Store::trim` returned before its
+reserve (`let Some([heaps, taken]) = crate::texheap::bytes() else { return }`) and dropped kept textures only when the
+system reported no budget, and the account's streamed pool read 0 (the figures "read now" in step 4 above stayed 0).
+
+- `resource::placed_host_texture` is the model's `host_texture` for a texture with no title object: the host's form of
+  the description (`host_form`, which counts the depth targets that lose their unordered access, as the model's
+  `host_desc` there), the copy destination state made legal for its flags, `texheap::texture` (whose `may_grow` lets a
+  heap be made while the card's use with it stays at or under the target, and past it places the texture in the free
+  space of the heaps there are, a heap made all the same where none has room, counted), the texture named. So the
+  card's budget sees these textures, `Store::trim` holds the heaps' free space at the reserve by dropping kept textures,
+  least recently kept first, and the account and the budget's line count the heaps.
+- `cardmem::may_place` (four fifths of the budget, the launch's where it is lower, counting what it allowed since the
+  frame's look) is asked where the model asks it, before a copy of title memory goes to the card's memory: the copies
+  of title buffers (`shadow::card_room_for`, the model's `card_for`) and windows in card memory the CPU maps
+  (`window_mapped_for`, the model's); and also for ours' windows with a side in the card's memory
+  (`window_room_for`, `LEONIDA_CARD_WINDOWS_MB`), which the model does not have: it puts windows on the card only
+  mapped. The cards' own figures (`card_room_for`'s 80 or 97 hundredths of the system's budget, the windows' lines)
+  are asked first and still decide alone without `LEONIDA_EVENT_MEMORY`: `may_place` says yes at once then (its
+  guard, there before this step). With the switch, a copy goes to the card only if both allow it. A title buffer's
+  copy the layer's budget turns down is counted and said as the others (`CARD_REFUSED`, which gives up the room the
+  texture queue kept for it), its line naming the layer's budget.
+- Differences, imposed:
+  - Where the allocator is not there (`texheap::present`: a build without `cfg(d3d12ma)`, or an allocator the host
+    refused), `placed_host_texture` makes the texture as before (`host_texture`). The model's build stops without the
+    C++ compiler and makes no such texture without its allocator; ours builds without it (`build.rs`) and would then
+    have no texture for any placed view.
+  - The model also notes the texture for its reports of host objects (`host::note_texture`); ours has none (`host`
+    has no `Gone`, the private data by which the model reports a destroyed object, as for `watch_shown` above).
+  - Each heap placed textures are cut from is waited for until it is mapped into the card's address space before a
+    texture in it is handed out (`texheap::mapped_once` calls `host::mapped`, as ours' blocks and committed textures
+    did on the old path; `LEONIDA_WAIT_RESIDENT=0`: not). The model does not wait. Ours' runtime has to: lists sent
+    before a heap is made read our view heaps as they are, so a slot made with a texture in the new heap is a page
+    fault for them until the heap is mapped (the device losses that `host::wait_resident` tells of). The decision is
+    the heap's own: the allocator shim also gives the heap a texture is placed in (`d3d12ma_texture`'s `heap`, an out
+    parameter of ours), and a heap with no mark of ours (its private data, a GUID) is waited for, then marked. So the
+    first placement in a heap waits, on whatever thread, and later ones do not; a heap made at the address of one
+    given back is a new object with no mark. A first version counted the heaps' bytes across a making and missed two
+    cases: a texture another thread placed in the new heap before its maker waited (the bytes had grown already for
+    it), and a heap given back between the two reads, which hid the growth. A texture whose heap's wait fails is let
+    go before the budget's counts and the made memory's note count it.
+  - Where there is no allocator, the line says the textures are made as the title's own are (info for a build
+    without it, warn where the host refused it): the model's line said none is made, which is its behaviour.
+- Tests: `resource` `a_placed_texture_is_cut_from_the_texture_heap` (on the card the test's host takes; red before:
+  `texheap::bytes` none; it also compares the made description with `placed_host_desc`, the invariant `texevents`
+  counts as made unlike), `a_texture_in_a_new_heap_is_handed_out_once_the_heap_is_mapped` (red before the wait),
+  `a_texture_in_a_heap_waited_for_already_is_handed_out_with_no_wait` (a guard; these three hold one test mutex, as
+  they read the allocator's counts for the whole process), `texheap` `a_heap_is_waited_for_once_until_it_is_mapped`
+  (red with a stub that did not wait), `a_heap_whose_wait_failed_is_not_marked_and_is_waited_for_again` (a wait made
+  to fail in the test; red against a version that marks the heap before its wait),
+  `the_line_without_an_allocator_says_the_textures_are_made_as_before`,
+  `shadow` `a_card_copy_asks_the_layers_budget_with_event_memory_only` (red before: the copy
+  was made past four fifths of the layer's budget), `cardmem` `tests` (the target, the reserve and the two words, as
+  `Figures::grows_within` and `places_within`; characterization, the code was the model's already) and `mips`
+  `store_tests` (the reserve's drops and no figures, through `Store::trim_by`, which takes the frame and the three
+  readings `trim` makes; characterization).
+- With `LEONIDA_EVENT_MEMORY` unset nothing changes: `placed_host_texture` has no caller outside the block, the
+  allocator is never made (so `texheap::bytes`, the account and the budget's look read as before), and `may_place`
+  says yes before reading anything.
+- Not done, on purpose: a texture the host had no memory for is not asked for again. `texevents::Hosted::texture`
+  keeps the failed making as the model's does (`made: OnceLock<Option<..>>`, "has none at any later ask"), and ours'
+  wait-and-ask-again of the title's own textures (`resource` `NoTexture::ForNow`, `NO_ROOM_AGAIN_MS`) is not carried
+  over to it. The model answers the case by room, not by asking again: the heap's allocator makes a heap all the same
+  where no heap has room, and the kept textures are dropped for the reserve. A making asked again later would also
+  find what the failure dropped gone: the texture thread settles the read as none and takes the entry out of the
+  registry (`texevents` `Late`; the title's next placement at the address is a new entry, made again from the
+  start, which is the model's way of asking again), and the mip handles' drain skips the uploads and copies of a
+  texture it could not make (`host::texsend` `mips_send`), so a texture made at a later ask would show what its heap
+  piece held before for the levels whose uploads were skipped.
+
+## Texture block: the kept mip store's ceiling (`leonida-gpu` `mips`), from two later commits of the model
+
+Not in the model's commit the rest of this page follows: its kept-mip cap came in a later commit (an opt-in variable),
+and a commit after that made a ceiling apply by default; this port is the second's code, in a commit of its own so
+that it can be kept or dropped apart from the rest. The kept store dropped textures only while the heaps' free space
+was under what the card's budget asks, and that free space counts every heap's holes, which a texture of another size
+may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB one.
+
+- `Store::trim` holds the kept side under a ceiling, least recently kept dropped first (`trim_to_limit`):
+  `kept_limit`, one twenty-fourth of the card's target between 128 and 512 MiB (320 MiB for a budget of 8 GiB, 512 MiB
+  on a 24 GB card), or `LEONIDA_KEPT_MIPS_MB` (MiB, read once; `0` keeps nothing; not a number: the default). The
+  figures are still asked once a frame; the ceiling found then holds at every keep of that frame. With no figures
+  nothing is kept, as before. The reserve is held after the ceiling, as before; the use and the reserve are added with
+  saturation, and the dropped bytes that may not be gone yet are aged before the figures are read.
+- Differences: the variable's name (ours' prefix); the module comment's "The limit" says the ceiling (the model's
+  did not change it).
+- Tests: `mips` `kept_cap_tests` (the model's two) and `store_tests`' two on the ceiling, red before.
 
 ## The one Shadow, step 2: `holding_span`, `Kept`, `Plan`, `Seen`, `copy_holding` (`leonida-gpu` `shadow`, `heapfeed`)
 

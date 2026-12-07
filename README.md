@@ -66,6 +66,12 @@ heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`
 
 ## Playing it
 
+> **Before you start.** By following these steps you agree to use only copies of
+> the program that you obtained lawfully, and you confirm that you own or are
+> otherwise authorised to use the copy you point this build at. The project does
+> not help you obtain it and does not support unlawfully obtained copies. If
+> that is not the case, do not continue.
+
 ### What you need
 
 - **Your own copy** of the Xbox Series package, version 1.0.2.1, with its files readable on disk (the folder that
@@ -241,6 +247,29 @@ The biggest open pieces:
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first: work is claimed before a pull request is opened. Never attach game
 files, extracted assets, generated shaders or logs that quote them to issues or pull requests.
 
+## Contributors
+
+Thank you to everyone who has contributed to Leonida Continued!
+
+<a href="https://github.com/ProjectLeonida/mandy/graphs/contributors">
+  <img
+    src="https://contrib.rocks/image?repo=ProjectLeonida/mandy&max=1000&columns=20"
+    alt="Leonida Continued contributors"
+  />
+</a>
+
+[View the contributor graph on GitHub](https://github.com/ProjectLeonida/mandy/graphs/contributors)
+
+## Repacks and third-party distributions
+
+This project does not collaborate with, endorse or support groups that
+repackage it with proprietary code, assets, keys or cracks. A package that
+bundles any of those is not this project, and problems caused by one are out of
+scope. Do not ask for, link to or distribute such packages here.
+
+If you share a build, share this repository's source and let each user supply
+their own copy. Do not put proprietary files in a release archive.
+
 ## Credits
 
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
@@ -260,6 +289,10 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
   the card budget and pool sharing, the card fetches behind the compare, pipeline warming and the input hold at the
   menu, the counted-loop and ray-guard shader rules, the BCPack cache, the entry hooks, the mouse look and the DSP
   ramp.
+- [XCL](https://github.com/xcl-dev/xcl) (GPL-2.0-only) by ivall and the XCL team: the decoder of the console
+  CPU's instructions and the emulation of those a PC's CPU lacks are ported from it
+  (`d3d12/crates/leonida-loader/src/console_insn.rs`, the decoder unchanged), and its Direct3D 12 work was read for
+  how the same title behaves under another layer.
 - Aki-Developer: `aki-gta6/aki-runtime` (GPL-3.0), a sister port shared with the project; what was taken from it is
   listed in [d3d12/README.md](d3d12/README.md) and each commit names the `aki-runtime` commit it is from.
 - [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) by breadbbbb: the RPF9 model, texture-pool and AWC

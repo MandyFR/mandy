@@ -953,11 +953,11 @@ if ($SeriesSOutput) {
 # 2026-12-02): frames generated, then about 5 minutes in the process passed the card's budget (13.0 GB of 12.95, up
 # to 14.2 GB), Streamline reported eWarnOutOfVRAM and frames over 100 ms went from 8-15 to 46-53 a minute. The 3090's
 # Series X run with the unlocker reached 18.6 GB (#3182). Hence 20 GB, just above it: 16 GB cards keep frame
-# generation with ray tracing on Series S, and on Series X only with LEONIDA_FG_WITH_RT=1. Two cards, one run each.
+# generation with ray tracing on Series S, and on Series X only while this script sets LEONIDA_FG_WITH_RT=1 (it
+# leaves it off under 20 GB unless -More says '1'; the runtime's own guard no longer needs the '1'). Two cards, one run each.
 # This start, Series S -HardwareRT -FrameGen 2 with no -More on this script (8 GB card, 300 s walking): 22-24
-# rendered and 45-48 shown, frames generated, no device lost. LEONIDA_FG_WITH_RT tells the runtime's own guard
-# (fg.rs) to start it with ray tracing: -More @{LEONIDA_FG_WITH_RT='1'} keeps it on the Series X profile under
-# 20 GB too, '0' leaves it off.
+# rendered and 45-48 shown, frames generated, no device lost. The runtime's own guard (fg.rs) starts frame
+# generation with ray tracing unless LEONIDA_FG_WITH_RT=0: -More @{LEONIDA_FG_WITH_RT='0'} leaves it off.
 $rayTracing = $settings.LEONIDA_BVH_BUILDER -eq '1' -or $settings.LEONIDA_HW_RT -eq '1'
 $fgWanted = $settings.LEONIDA_FRAME_GEN -or $settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto'
 if ($rayTracing -and $fgWanted) {
@@ -1258,7 +1258,8 @@ if (-not $NoPrecompile) {
             # A runtime that cannot be run at all (a file that is not an executable) throws PowerShell's own
             # ApplicationFailedException here, whatever the ErrorActionPreference: said and stepped over, so the
             # start below reports it in this script's words instead of ending on that error.
-            Write-Host '  The runtime could not be started: nothing was precompiled.'
+            Write-Host ("  The runtime could not be started ({0}, {1}): nothing was precompiled." -f
+                $_.Exception.GetType().Name, $leonida)
         }
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
@@ -1346,7 +1347,8 @@ if (-not $NoPrecompile) {
                 ForEach-Object { Write-Host "  $_" }
         } catch {
             # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.
-            Write-Host '  The runtime could not be started: no pipeline was warmed.'
+            Write-Host ("  The runtime could not be started ({0}, {1}): no pipeline was warmed." -f
+                $_.Exception.GetType().Name, $leonida)
         }
         if ($dxNoted -and (Test-Path $pipelineDir)) {
             # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left

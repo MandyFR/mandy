@@ -185,6 +185,9 @@ struct Memory {
     heaps: HashMap<usize, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
+    /// The frame in which [`Memory::another`] last failed, so thousands of
+    /// builder dispatches in that frame do not repeat failed kernel scans.
+    failed_arena_frame: Option<u64>,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     stats: Stats,
@@ -232,11 +235,19 @@ impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
-        // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        // Zeroed, and watched for writes as the title's memory is; placed
+        // out of [4 GiB, 2^37) first since no shader addresses `entries` by CPU pointer.
+        let entries = crate::upload::reserve_out_of_reach(bytes as usize)?;
+        let Some(directory) = crate::shadow::by_address(entries as u64, bytes) else {
+            crate::upload::release(entries);
+            return None;
+        };
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        let Some((faults, data)) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4) else {
+            drop(directory);
+            crate::upload::release(entries);
+            return None;
+        };
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
@@ -261,6 +272,7 @@ impl Memory {
             faulted: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
+            failed_arena_frame: None,
             refused: Default::default(),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
@@ -295,9 +307,7 @@ impl Memory {
         if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
             return false;
         }
-        let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let ours = page_is_title_memory(page);
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
@@ -307,24 +317,7 @@ impl Memory {
 
     /// Gives a copy a number, if one is left.
     fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
-        let key = Arc::as_ptr(&shadow) as usize;
-        if let Some(&n) = self.numbers.get(&key) {
-            return Some(n);
-        }
-        if self.copies.len() >= COPIES as usize {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
-            return None;
-        }
-        // SAFETY: a live buffer.
-        let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-        if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-            return None;
-        }
-        self.copies.push(shadow);
-        let n = self.copies.len() - 1;
-        self.numbers.insert(key, n);
-        Some(n)
+        number_into(&mut self.copies, &mut self.numbers, shadow)
     }
 
     /// Gives `page` a place, if it has none and the memory is the title's;
@@ -398,11 +391,42 @@ impl Memory {
     }
 
     /// Another arena's pages.
+    ///
+    /// After a failed attempt in `self.frame`, none is tried again before the
+    /// next frame: `ready` asks for an arena at every builder dispatch while
+    /// spares are low (thousands a frame), and repeating a failed search under
+    /// `MEMORY` stalled recording for seconds per frame (Kemerd/VIctory-NVIDIA-RT
+    /// `cbe02a6f9c` / `3e7e69cccf`, trustno1-coder/VIctory-NVIDIA `30b979ee48`,
+    /// GPL-3.0). A reservation whose host copy or number could not be made is
+    /// released immediately instead of leaked.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
-            return false;
-        };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let frame = self.frame;
+        let arenas = self.arenas.len();
+        let pages = self.pages.len();
+        let copies = &mut self.copies;
+        let numbers = &mut self.numbers;
+        let Some((n, at)) = another_from(
+            &mut self.failed_arena_frame,
+            frame,
+            || crate::upload::reserve_out_of_reach(ARENA as usize),
+            |at| crate::shadow::by_address(at as u64, ARENA).and_then(|s| number_into(copies, numbers, s)),
+            crate::upload::release,
+            |why| {
+                let count = WHY[why].fetch_add(1, Relaxed) + 1;
+                if count.is_power_of_two() {
+                    tracing::warn!(
+                        arenas,
+                        pages,
+                        times = count,
+                        error = if why == 0 { crate::upload::last_error() } else { 0 },
+                        "title memory by address: no other arena ({}); none tried again this frame",
+                        ["the address range has no room for one", "its copy could not be made"][why]
+                    );
+                }
+            },
+        ) else {
             return false;
         };
         self.arenas.push((n, at));
@@ -894,6 +918,77 @@ fn packed_len(header: u64) -> Option<u64> {
     (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED).then_some(len)
 }
 
+fn page_is_title_memory(page: u64) -> bool {
+    let at = (page * PAGE) as usize;
+    crate::texture::committed(at as *const u8, PAGE as usize)
+        && crate::watch::writes(at, at + PAGE as usize, true).is_some()
+}
+
+/// Whether `page` lies in the mappable directory range `[0x1_0000, MEMORY_PAGES - 1)`
+/// (strictly below the empty `MEMORY_PAGES - 1` clamp sentinel) and is committed
+/// write-watched/guarded memory.
+#[cfg(test)]
+pub(crate) fn mappable_page(page: u64) -> bool {
+    (0x1_0000..u64::from(MEMORY_PAGES) - 1).contains(&page) && page_is_title_memory(page)
+}
+
+fn number_into(
+    copies: &mut Vec<Arc<Shadow>>,
+    numbers: &mut HashMap<usize, usize>,
+    shadow: Arc<Shadow>,
+) -> Option<usize> {
+    let key = Arc::as_ptr(&shadow) as usize;
+    if let Some(&n) = numbers.get(&key) {
+        return Some(n);
+    }
+    if copies.len() >= COPIES as usize {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                COPIES,
+                "title memory by address: no number left for another copy; its pages read zeros"
+            );
+        });
+        return None;
+    }
+    // SAFETY: a live buffer.
+    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        return None;
+    }
+    copies.push(shadow);
+    let n = copies.len() - 1;
+    numbers.insert(key, n);
+    Some(n)
+}
+
+/// Allocates and numbers one arena for `frame`, skipping further tries in the
+/// same frame after a failure and releasing `at` if numbering/copy creation fails.
+fn another_from(
+    failed_arena_frame: &mut Option<u64>,
+    frame: u64,
+    reserve: impl FnOnce() -> Option<usize>,
+    number_copy: impl FnOnce(usize) -> Option<usize>,
+    release: impl FnOnce(usize),
+    on_fail: impl FnOnce(usize),
+) -> Option<(usize, usize)> {
+    if *failed_arena_frame == Some(frame) {
+        return None;
+    }
+    let Some(at) = reserve() else {
+        *failed_arena_frame = Some(frame);
+        on_fail(0);
+        return None;
+    };
+    let Some(n) = number_copy(at) else {
+        release(at);
+        *failed_arena_frame = Some(frame);
+        on_fail(1);
+        return None;
+    };
+    Some((n, at))
+}
+
 /// Puts what `title` holds into `ours` (what was last taken): the dwords that
 /// differ. How many.
 fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
@@ -1326,5 +1421,83 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn failed_arena_backs_off_for_the_frame_and_releases_unnumbered_reservations() {
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let _out_lock = crate::upload::tests::out_of_reach_test_lock();
+
+        let mut failed_frame = None;
+        let mut reserve_calls = 0usize;
+        let mut fail_reasons = Vec::new();
+        // 2,048 simulated builder dispatches in frame 7 when no room is left:
+        // only the first dispatch touches `reserve`.
+        for _ in 0..2_048 {
+            let got = another_from(
+                &mut failed_frame,
+                7,
+                || {
+                    reserve_calls += 1;
+                    None
+                },
+                |_| unreachable!("no reservation"),
+                |_| unreachable!("nothing to release"),
+                |why| fail_reasons.push(why),
+            );
+            assert!(got.is_none());
+        }
+        assert_eq!(reserve_calls, 1);
+        assert_eq!(fail_reasons, vec![0]);
+
+        // Next frame retries cleanly; if host-copy creation fails, the real
+        // write-watched reservation is released immediately instead of leaked.
+        let mut copy_calls = 0usize;
+        let mut leaked_check = 0usize;
+        for _ in 0..2_048 {
+            let got = another_from(
+                &mut failed_frame,
+                8,
+                || {
+                    let at = crate::upload::reserve_out_of_reach(PAGE as usize).expect("reservation");
+                    leaked_check = at;
+                    Some(at)
+                },
+                |_| {
+                    copy_calls += 1;
+                    None
+                },
+                crate::upload::release,
+                |why| fail_reasons.push(why),
+            );
+            assert!(got.is_none());
+        }
+        assert_eq!(copy_calls, 1);
+        assert_eq!(fail_reasons, vec![0, 1]);
+        assert_ne!(leaked_check, 0);
+        // SAFETY: plain query of the released address.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe { VirtualQuery(leaked_check as *const _, &mut mbi, size_of_val(&mbi)) };
+        assert_ne!(queried, 0);
+        assert_eq!(mbi.State, MEM_FREE);
+
+        // Frame 9 succeeds when both reservation and copy succeed.
+        let ok = another_from(&mut failed_frame, 9, || Some(0x20_0000_0000), |_| Some(3), |_| panic!("not released"), |_| panic!("no failure"));
+        assert_eq!(ok, Some((3, 0x20_0000_0000)));
+    }
+
+    #[test]
+    fn by_address_shadow_works_on_out_of_reach_reservation() {
+        let _out_lock = crate::upload::tests::out_of_reach_test_lock();
+        let len = 2 * PAGE;
+        let at = crate::upload::reserve_out_of_reach(len as usize).expect("out-of-reach reservation");
+        assert!((1usize << 37..1usize << 40).contains(&at), "expected [2^37, 2^40), got {at:#x}");
+        if let Some(shadow) = crate::shadow::by_address(at as u64, len) {
+            assert_eq!(shadow.span(), (at as u64, len));
+            assert_eq!(shadow.offset_in(at as u64 + PAGE), Some(PAGE));
+            assert_eq!(shadow.gpu(at as u64 + 64), shadow.gpu(at as u64) + 64);
+            drop(shadow);
+        }
+        crate::upload::release(at);
     }
 }

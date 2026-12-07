@@ -209,8 +209,7 @@ pub(super) fn frame_generation() -> Fg {
     }
     let dlss_asked = std::env::var("LEONIDA_FRAME_GEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|n| n > 1);
     let fsr_asked = std::env::var("LEONIDA_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1");
-    let rt = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1")
-        && std::env::var_os("LEONIDA_FG_WITH_RT").is_none_or(|v| v != "1");
+    let rt = crate::fg::left_off_with_rt();
     let off_reason = if dlss_asked && rt && !crate::fg::active() {
         Some("RT".to_owned())
     } else if dlss_asked && !crate::fg::active() {

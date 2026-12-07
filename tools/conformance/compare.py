@@ -1927,7 +1927,7 @@ def sanitized_traceback_text():
 
 def print_unexpected_traceback():
     """Print a traceback, sanitized by default and raw when explicitly requested."""
-    if os.environ.get("LEONIDA_COMPARE_RAW_TRACEBACK"):
+    if os.environ.get("LEONIDA_COMPARE_RAW_TRACEBACK") == "1":
         traceback.print_exc()
     else:
         print(sanitized_traceback_text(), end="", file=sys.stderr)

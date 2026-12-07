@@ -541,6 +541,26 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    /// A texture of no description that nothing made, for tests of what
+    /// holds textures (`crate::mips`' kept store).
+    #[cfg(test)]
+    pub(crate) fn unmade_for_tests() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
@@ -1474,7 +1494,8 @@ pub(crate) fn left(view: &View) {
 }
 
 /// The entry at `address` is another's, or none, from now on: a staged view
-/// of it (`crate::descriptor::stage`) is made again at its next use.
+/// of it (`crate::descriptor::stage`) is made again at its next use. (No
+/// slot that holds a view of a mip handle: see [`handle_shows`].)
 fn told(address: u64) {
     crate::descriptor::stage::changed(address, address + 1);
 }
@@ -2535,7 +2556,12 @@ pub(crate) fn handle_released(handle: u64) {
 /// at once, and those waiting before it are passed over; so does any
 /// texture at a handle with no entry yet (its first: no older texture to
 /// show; the records written before it are its creation view, null).
-/// Either way a staged view of the handle is made again at its next use.
+/// Either way a staged view of the handle is made again at its next use
+/// ([`told`]). That reaches no slot that holds a view of a mip handle,
+/// which has no span of memory (`crate::descriptor::host::is_handle_slot`):
+/// the drain that sends the texture makes again the slots that show the
+/// handle ([`slots_showing`]), and a slot made of nothing is made at the
+/// record's next making (a draw's, or the texture pass's look).
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();

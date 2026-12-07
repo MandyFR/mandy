@@ -1501,6 +1501,44 @@ fn stale_rule() -> Rule {
     })
 }
 
+/// `LEONIDA_EVENT_HANDLE_SLOTS` (on with the event memory; `0`: as before): a slot that holds a view of a mip handle
+/// (`crate::mips`) is made of the registry's texture wherever it is made, and its view names no title memory.
+/// Whether `view` is such a texture view, with the switch on.
+///
+/// A mip handle is no address: nothing is mapped at it, and handles are consecutive small values. With the switch at
+/// `0`, such a slot is left null by every making outside a draw (a placed view waits for a draw,
+/// [`HostHeap::mirror`]); the texture pass finds nothing mapped at the handle and passes it over, making it null
+/// after the away delay; and the handle is noted as the start of a span of memory ([`Spans`]), so each handle view
+/// the title writes makes the slots of the handles next to it stale (null). Characters and cars then sample null
+/// slots. With it on, [`HostHeap::mirror`] makes such a slot at once, the texture pass makes it through the registry
+/// ([`HostHeap::texture_slot_of_handle`]), and [`HostHeap::note_buffer`] notes no span for it. So a change of the
+/// handle's entry ([`levels_changed`], through `super::stage::changed`) finds none of its slots: the drain that sends
+/// the handle's texture makes again those that show it (`crate::texevents::slots_showing`), under
+/// `crate::texevents::hold`.
+pub(crate) fn is_handle_slot(view: &View) -> bool {
+    matches!(view, View::Placed(false, resource, desc)
+        if resource[0] != 1 && crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32))
+        && handle_slots_on()
+}
+
+/// Whether [`is_handle_slot`] takes views of mip handles: the event memory on, and `LEONIDA_EVENT_HANDLE_SLOTS`
+/// not `0` (read once).
+fn handle_slots_on() -> bool {
+    #[cfg(test)]
+    if HANDLE_SLOTS_OFF_IN_TEST.get() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::event_memory::on()
+        && *ON.get_or_init(|| std::env::var_os("LEONIDA_EVENT_HANDLE_SLOTS").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`is_handle_slot`] off for this thread's calls, in a test (`LEONIDA_EVENT_HANDLE_SLOTS=0`).
+    static HANDLE_SLOTS_OFF_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
 /// about to write it through the kernel (`crate::watch`): the placed
 /// textures there may have arrived, gone, or changed with no descriptor
@@ -3238,6 +3276,21 @@ impl HostHeap {
         textures.later(index, write, frame, most);
     }
 
+    /// The texture pass's look at title slot `index` (as handed out with `write`), whose record at `handle` is a
+    /// view of a mip handle ([`is_handle_slot`]): the slot is made of the registry's texture, as a draw makes it,
+    /// never judged by memory at the handle (there is none, and nothing is uploaded from it). Done with if it shows
+    /// the record's view; else (no texture yet, or held on what it showed) looked at again after 1, 2, 4, ...
+    /// frames, at most `most`. (A making that found no texture leaves the record out of the quick check, so this
+    /// one judges the slot again.)
+    pub(crate) fn texture_slot_of_handle(&self, index: u32, handle: u64, write: u64, frame: u64, most: u64) {
+        let _ = self.mirror(index, handle, true);
+        if self.texture_slot_made_from(index, handle) {
+            self.texture_slot_done(index, write, None);
+        } else {
+            self.texture_slot_later(index, write, frame, most);
+        }
+    }
+
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
@@ -4248,10 +4301,11 @@ impl HostHeap {
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
-        // slot shaders pick by index says what it says.
+        // slot shaders pick by index says what it says. Nor for a view of
+        // a mip handle, which describes no memory ([`is_handle_slot`]).
         let placed_view = match view {
-            Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
+            Some(v @ View::Placed(false, resource, desc))
+                if resource[0] != 1 && !is_handle_slot(v) && !self.tabled_lately(index, crate::frame::current()) =>
             {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
@@ -5366,7 +5420,10 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // A view of a mip handle the registry judged is made now, wherever it is made, as for a draw
+            // ([`is_handle_slot`]): it names no title memory for a draw to wait for or bring up to date.
+            let at_once = judged.is_some() && is_handle_slot(&view);
+            let later = !for_draw && !at_once && (view.is_buffer() || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -5484,7 +5541,9 @@ impl HostHeap {
             self.keep(index, kept.flatten());
             self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.note_cast_serial(index, cast_serial.filter(|&cs| is_made || cs != 0));
-            self.quick_is(index, if later || cast_serial.is_some() { 0 } else { key });
+            // (A view of a mip handle made at once of nothing, its texture not there yet, is judged again at the
+            // record's next making, as one left for later is: a draw's, the drain's at a rewrite, the pass's look.)
+            self.quick_is(index, if later || cast_serial.is_some() || (at_once && !is_made) { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         } else if !self.sampler
@@ -10590,6 +10649,314 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+    }
+}
+
+/// Title slots that hold a view of a mip handle (`crate::mips`) with the event memory on ([`is_handle_slot`]).
+#[cfg(test)]
+mod handle_slot_tests {
+    use super::*;
+    use windows::core::Interface;
+
+    /// The event memory on for this thread, and `LEONIDA_EVENT_HANDLE_SLOTS` as asked, until dropped.
+    struct Switches;
+
+    impl Switches {
+        fn on(handle_slots: bool) -> Self {
+            crate::event_memory::ON_IN_TEST.set(true);
+            HANDLE_SLOTS_OFF_IN_TEST.set(!handle_slots);
+            Switches
+        }
+    }
+
+    impl Drop for Switches {
+        fn drop(&mut self) {
+            crate::event_memory::ON_IN_TEST.set(false);
+            HANDLE_SLOTS_OFF_IN_TEST.set(false);
+        }
+    }
+
+    /// A title's 2D texture of one level, `width` texels wide (BC7, 64 high), and its shader view at `address`.
+    fn texture_view(address: u64, width: u32) -> View {
+        let mut desc = [0u32; 16];
+        desc[..6].copy_from_slice(&[98, 4, 5768, 0, 0, 1]);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(false, [3, 0, 0, 0, width, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+    }
+
+    /// A mip handle of these tests' own: no other test uses generation 0x7a5, nor such high indices.
+    fn mip_handle(index: u64) -> u64 {
+        crate::mips::HANDLE | 0x7a5 << 24 | 0x00f0_0000 | index
+    }
+
+    /// From now on the registry shows a host texture of `view`'s description at `handle`, its copy run ahead of
+    /// every list (no hold keeps a slot on what it showed); that texture.
+    fn registry_shows(handle: u64, view: &View) -> usize {
+        let View::Placed(_, resource, _) = view else { unreachable!("a placed view") };
+        let key = crate::resource::placed_desc_key(resource);
+        let shape = crate::texevents::handle_shape(&key, 0).expect("the texture's shape");
+        let hosted = crate::texevents::Hosted::for_handle(&shape).expect("described");
+        hosted.set_sent(1);
+        crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+        hosted.texture(crate::texevents::Maker::Slot).expect("made").as_raw() as usize
+    }
+
+    /// A title slot's record, never freed: the registry knows slots by their record's address, and a test's
+    /// stack may lie where another's did.
+    fn record() -> u64 {
+        #[repr(C, align(32))]
+        struct Record([u32; 8]);
+        Box::leak(Box::new(Record([0; 8]))).0.as_mut_ptr() as u64
+    }
+
+    /// The host texture host slot `slot` keeps; 0: none.
+    fn kept(heap: &HostHeap, slot: u32) -> usize {
+        heap.kept[slot as usize].lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |r| r.as_raw() as usize)
+    }
+
+    /// The slots whose placed texture view the heap holds a span of memory for.
+    fn spanned(heap: &HostHeap) -> Vec<u32> {
+        let mut slots: Vec<u32> = heap.placed.lock().unwrap_or_else(|e| e.into_inner()).by_slot.keys().copied().collect();
+        slots.sort_unstable();
+        slots
+    }
+
+    /// Only a texture view of a mip handle, only with the event memory on and the switch not off: a view at title
+    /// memory, a buffer's view and any view with the event memory off are what they were. What the texture pass
+    /// and the spans of memory ask. Red before: no view was one.
+    #[test]
+    fn only_a_texture_view_of_a_mip_handle_is_a_handle_slot() {
+        let handle = mip_handle(1);
+        let memory = 0x0000_7ff6_1234_0000u64;
+        let buffer = |address: u64| {
+            let View::Placed(_, mut resource, desc) = texture_view(address, 64) else { unreachable!() };
+            resource[0] = 1;
+            View::Placed(false, resource, desc)
+        };
+        for (event, switch, view, is) in [
+            (true, true, texture_view(handle, 64), true),
+            (true, true, texture_view(memory, 64), false),
+            (true, true, buffer(handle), false),
+            (true, false, texture_view(handle, 64), false),
+            (false, true, texture_view(handle, 64), false),
+        ] {
+            let _switches = Switches::on(switch);
+            crate::event_memory::ON_IN_TEST.set(event);
+            assert_eq!(is_handle_slot(&view), is, "event memory {event}, switch {switch}, {view:?}");
+        }
+    }
+
+    /// A title slot written with a view of a mip handle whose texture the registry has, made at the title's write
+    /// (not for a draw, as the drain's `mirror_now` makes it), shows that texture at once; written again with the
+    /// same view it is made no more (the slot's own record, `shown == key`): one making per change of what the
+    /// slot holds, not per write. With `LEONIDA_EVENT_HANDLE_SLOTS=0` it is left null for a draw to make, as before.
+    /// Red before: left null at the write either way.
+    #[test]
+    fn a_mip_handle_slot_is_made_at_the_titles_write_and_once() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        let handle = mip_handle(2);
+        let view = texture_view(handle, 64);
+        let _switches = Switches::on(true);
+        let texture = registry_shows(handle, &view);
+        for (slot, switch) in [(1u32, true), (2, false)] {
+            HANDLE_SLOTS_OFF_IN_TEST.set(!switch);
+            let at = record();
+            crate::descriptor::write_mip_view(at, view.clone());
+            assert_eq!(heap.mirror(slot, at, false), Some(view.clone()));
+            if !switch {
+                assert_eq!((heap.made.get(slot), kept(&heap, slot)), (Some(0), 0), "switch off: left null for a draw");
+                continue;
+            }
+            assert_eq!(heap.made.get(slot), Some(record_key(at)), "made from its record at the write");
+            assert_eq!(kept(&heap, slot), texture, "showing the registry's texture");
+            // The same view written again: no making. (What the slot keeps is let go here, so that a making,
+            // which keeps the texture again, would show.)
+            heap.keep(slot, None);
+            crate::descriptor::write_mip_view(at, view.clone());
+            assert_eq!(heap.mirror(slot, at, false), Some(view.clone()));
+            assert_eq!(heap.made.get(slot), Some(record_key(at)));
+            assert_eq!(kept(&heap, slot), 0, "the same record again is not made again");
+        }
+    }
+
+    /// Views of mip handles name no memory: noting one records no span, so the view of the next handle (handles
+    /// are consecutive values) makes no other slot stale and none is made again, and memory spans do not reach
+    /// them. A view of a placed texture in title memory still makes an older one stale as before. With
+    /// `LEONIDA_EVENT_HANDLE_SLOTS=0` the handle's value is a span's start, as before. Red before: the second
+    /// handle's view made the first's slot stale.
+    #[test]
+    fn views_of_mip_handles_note_no_memory_and_make_no_slot_stale() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let _switches = Switches::on(true);
+        let (first, next) = (mip_handle(3), mip_handle(4));
+        assert!(heap.note_buffer(1, Some(&texture_view(first, 64)), false).is_empty());
+        // (None for the first one either: the rewrite of slot 1 below would forget it.)
+        assert_eq!(spanned(&heap), [] as [u32; 0], "no span for the first mip handle's view");
+        assert!(heap.note_buffer(2, Some(&texture_view(next, 64)), false).is_empty(), "the next handle's view");
+        assert!(heap.note_buffer(1, Some(&texture_view(first, 128)), false).is_empty(), "another view of the first");
+        assert_eq!(spanned(&heap), [] as [u32; 0], "no span for a mip handle's view");
+        // Title memory, as before: a wider texture written at the same address makes the older view stale.
+        let at = 0x7fea_0000_0000u64;
+        assert!(heap.note_buffer(3, Some(&texture_view(at, 64)), false).is_empty());
+        assert_eq!(heap.note_buffer(4, Some(&texture_view(at, 128)), false), [(3, 0)]);
+        assert_eq!(spanned(&heap), [4]);
+        // Switch off: the handle's value noted as memory, as before.
+        HANDLE_SLOTS_OFF_IN_TEST.set(true);
+        assert!(heap.note_buffer(5, Some(&texture_view(mip_handle(5), 64)), false).is_empty());
+        assert_eq!(heap.note_buffer(6, Some(&texture_view(mip_handle(6), 64)), false), [(5, 0)]);
+    }
+
+    /// Two title slots showing consecutive mip handles: the first made for a draw (a table's), the second at the
+    /// title's write after it. The first still shows its texture from its record (no making needed again), and the
+    /// second shows its own. Red before: the second's view made the first null as stale, and the second was left
+    /// null for a draw.
+    #[test]
+    fn a_mip_handle_slot_stays_made_when_the_next_handle_is_written() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        let _switches = Switches::on(true);
+        let (first, next) = (mip_handle(7), mip_handle(8));
+        let (a, b) = (texture_view(first, 64), texture_view(next, 64));
+        let (shown_a, shown_b) = (registry_shows(first, &a), registry_shows(next, &b));
+        let (at_a, at_b) = (record(), record());
+        crate::descriptor::write_mip_view(at_a, a.clone());
+        crate::descriptor::write_mip_view(at_b, b.clone());
+        assert_eq!(heap.mirror(1, at_a, true), Some(a));
+        assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at_a)), shown_a), "made for a draw");
+        assert_eq!(heap.mirror(2, at_b, false), Some(b));
+        assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at_a)), shown_a), "not made stale");
+        assert_eq!((heap.made.get(2), kept(&heap, 2)), (Some(record_key(at_b)), shown_b), "made at the write");
+    }
+
+    /// A slot showing a mip handle's texture, made again when the handle's texture is exchanged
+    /// ([`HostHeap::remake`], as `crate::descriptor::remake` does for the drain's `crate::texevents::slots_showing`),
+    /// shows the new texture at once. Red before, and with views of mip handles made at once only in slots that
+    /// showed nothing: the remake left the slot null for a draw to make.
+    #[test]
+    fn a_mip_handle_slot_made_again_at_an_exchange_shows_the_new_texture() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        let _switches = Switches::on(true);
+        let handle = mip_handle(30);
+        let view = texture_view(handle, 64);
+        let first = registry_shows(handle, &view);
+        let at = record();
+        crate::descriptor::write_mip_view(at, view.clone());
+        assert_eq!(heap.mirror(1, at, true), Some(view.clone()));
+        assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at)), first), "made for a draw");
+        let second = registry_shows(handle, &view);
+        assert_ne!(first, second, "a new host texture");
+        heap.remake(1, at);
+        assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at)), second), "made again at the exchange");
+    }
+
+    /// The texture pass's look at a mip handle's slot, [`HostHeap::texture_slot_of_handle`] alone (the pass's call
+    /// of it: `the_texture_pass_makes_a_null_mip_handle_slot`): made through the registry, never judged by memory
+    /// at the handle. Without a texture yet the slot is looked at again a frame on; once the registry has one, it
+    /// is made of it and leaves the queue. Red before: the pass found nothing mapped at the handle, and the slot
+    /// stayed null and queued.
+    #[test]
+    fn the_pass_makes_a_mip_handle_slot_through_the_registry() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        let _switches = Switches::on(true);
+        let handle = mip_handle(9);
+        let view = texture_view(handle, 64);
+        let at = record();
+        crate::descriptor::write_mip_view(at, view.clone());
+        // Written before the registry has its texture: null, and queued for the pass.
+        assert_eq!(heap.mirror(1, at, false), Some(view.clone()));
+        assert_eq!(heap.made.get(1), Some(0));
+        let due = |frame: u64| heap.texture_slots_due(frame, 8).0;
+        let [(1, write)] = due(u64::MAX)[..] else { panic!("slot 1 queued: {:?}", due(u64::MAX)) };
+        heap.texture_slot_of_handle(1, at, write, 100, 16);
+        assert_eq!(heap.made.get(1), Some(0), "nothing to show yet");
+        assert_eq!(due(100), [], "looked at again later");
+        let [(1, write)] = due(101)[..] else { panic!("slot 1 due a frame on: {:?}", due(101)) };
+        let texture = registry_shows(handle, &view);
+        heap.texture_slot_of_handle(1, at, write, 101, 16);
+        assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at)), texture), "made of the registry's texture");
+        assert_eq!(due(u64::MAX), [], "out of the queue");
+    }
+
+    /// A slot the title's write made of nothing (its handle had no texture yet, as a handle's creation view has
+    /// none) is made by the first draw that reads it once the registry has one, as with the switch off; a draw
+    /// before the texture makes nothing and leaves it so too. A making that made nothing keeps the record's key
+    /// out of the quick check. Red before: the write's making kept it there, so every later making of the record
+    /// (a draw's, the drain's at a rewrite) passed the slot by, and a draw through a table takes it out of the
+    /// pass's queue: null until the title wrote another view.
+    #[test]
+    fn a_draw_makes_a_mip_handle_slot_the_titles_write_left_null() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        for (slot, switch) in [(1u32, false), (2, true)] {
+            let _switches = Switches::on(switch);
+            let handle = mip_handle(10 + u64::from(slot));
+            let view = texture_view(handle, 64);
+            let at = record();
+            crate::descriptor::write_mip_view(at, view.clone());
+            assert_eq!(heap.mirror(slot, at, false), Some(view.clone()));
+            assert_eq!(heap.made.get(slot), Some(0), "no texture yet, switch {switch}");
+            if switch {
+                // (With the switch off a draw that found nothing passes the slot by from then on, as before.)
+                assert_eq!(heap.mirror(slot, at, true), Some(view.clone()));
+                assert_eq!(heap.made.get(slot), Some(0), "a draw before the texture");
+            }
+            let texture = registry_shows(handle, &view);
+            assert_eq!(heap.mirror(slot, at, true), Some(view.clone()));
+            let made = (heap.made.get(slot), kept(&heap, slot));
+            assert_eq!(made, (Some(record_key(at)), texture), "made by the draw after the texture, switch {switch}");
+        }
+    }
+
+    /// One texture pass (`State::heap_textures`, through `crate::draw::test_heap_textures`) over a title heap whose
+    /// slot holds a view of a mip handle the title's write made of nothing: once the registry has the handle's
+    /// texture, the pass makes the slot of it, and the slot leaves the queue. Red without the pass's branch for
+    /// such views: it found nothing mapped at the handle, and the slot stayed null.
+    #[test]
+    fn the_texture_pass_makes_a_null_mip_handle_slot() {
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _switches = Switches::on(true);
+        // A shader-visible view heap of 4 slots in memory of its own, as `crate::descriptor::create_heap` is asked.
+        #[repr(C)]
+        struct Extended(super::super::HeapDesc, super::super::Placement);
+        let desc = Extended(
+            super::super::HeapDesc { kind: 0, count: 4, flags: 1, nodes: 1 },
+            super::super::Placement { address: 0, size: 0 },
+        );
+        let mut made: crate::object::This = std::ptr::null();
+        let hr = super::super::create_heap(std::ptr::null(), &desc.0, &super::super::HEAP_IIDS[0], &mut made);
+        assert_eq!(hr, crate::object::S_OK);
+        let title = super::super::heap(made);
+        let heap = title.host().expect("a host view heap");
+        let at = title.handle(1).expect("slot 1");
+        let handle = mip_handle(20);
+        let view = texture_view(handle, 64);
+        crate::descriptor::write_mip_view(at, view.clone());
+        assert_eq!(heap.mirror(1, at, false), Some(view.clone()));
+        assert_eq!(heap.made.get(1), Some(0), "no texture yet");
+        let texture = registry_shows(handle, &view);
+        let list = device.new_list().expect("a host list");
+        crate::draw::test_heap_textures(&list, title, heap);
+        list.close();
+        // (Read before the heap and its records go.)
+        let (made_now, key) = ((heap.made.get(1), kept(heap, 1)), record_key(at));
+        let queued = heap.texture_slots_due(u64::MAX, 8).0;
+        crate::texevents::not_shown(at);
+        super::super::release(made);
+        assert_ne!(key, 0, "the slot's record");
+        assert_eq!(made_now, (Some(key), texture), "made by the pass of the registry's texture");
+        assert_eq!(queued, [], "out of the queue");
     }
 }
 

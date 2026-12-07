@@ -993,9 +993,16 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
-    {
+    let figures = host.video_memory();
+    let over = figures.is_some_and(|[budget, used, ..]| used + size > budget / 100 * hundredths);
+    // With `LEONIDA_EVENT_MEMORY`, the layer's budget too, which every copy
+    // of title memory put on the card asks there: four fifths of the
+    // budget (the launch's where it is lower), with what it allowed since
+    // its look (`crate::cardmem::may_place`, which says yes at once without
+    // the switch). Asked once the card's own figures allow the copy, so that
+    // what it counts goes on.
+    if over || !crate::cardmem::may_place(size) {
+        let [budget, used, ..] = figures.unwrap_or_default();
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
@@ -1004,11 +1011,12 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         if n <= 64 || n.is_multiple_of(32) {
             tracing::info!(
                 "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
+                 {} MB{}; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
                 size >> 10,
                 used >> 20,
                 budget >> 20,
                 (budget / 100 * hundredths) >> 20,
+                if over { "" } else { " (by the layer's budget: four fifths of it)" },
                 CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
                 most >> 20,
                 n,
@@ -1195,6 +1203,10 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     {
         return None;
     }
+    // The layer's budget too, as for title buffers' copies (`card_room_for`).
+    if !crate::cardmem::may_place(size) {
+        return None;
+    }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -1229,6 +1241,11 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if let Some([budget, used, ..]) = host.video_memory()
         && used.saturating_add(size) > window_usage_limit(budget, reserve_card_budgets() && card_room_kept_on())
     {
+        window_made(3, size);
+        return None;
+    }
+    // The layer's budget too, as for title buffers' copies (`card_room_for`).
+    if !crate::cardmem::may_place(size) {
         window_made(3, size);
         return None;
     }
@@ -1695,6 +1712,48 @@ fn push_joined(out: &mut Vec<(usize, usize)>, from: usize, to: usize) {
 fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     let (lo, hi) = piece_at(start, size, piece);
     (lo & !15, hi.next_multiple_of(16))
+}
+
+#[cfg(test)]
+mod card_room_tests {
+    use super::{CARD_BYTES, card_limits, card_room_for, card_room_kept_on, cards, host};
+    use std::sync::atomic::Ordering;
+
+    /// With `LEONIDA_EVENT_MEMORY`, a title buffer's copy goes to the card
+    /// only while the layer's budget allows it (`crate::cardmem::may_place`:
+    /// four fifths of the budget, counting what was placed since the look);
+    /// without, the card's own figures decide alone, as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_card_copy_asks_the_layers_budget_with_event_memory_only() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
+        if !cards() || !host.card_ready() {
+            return;
+        }
+        let (least, most) = card_limits();
+        let size = least.max(1 << 20);
+        let hundredths = if card_room_kept_on() { 97 } else { 80 };
+        let Some([budget, used, ..]) = host.video_memory() else { return };
+        if size > most || used + size > budget / 100 * hundredths {
+            return; // the card's own figures would turn it down
+        }
+        // The layer's budget, by the figures this thread's looks give: the
+        // card filled to four fifths.
+        let full = crate::cardmem::Figures { budget: 10_000 << 20, system: 10_000 << 20, used: 8_000 << 20 };
+        crate::cardmem::FIGURES_IN_TEST.set(Some(full));
+        crate::event_memory::ON_IN_TEST.set(true);
+        let on = card_room_for(size);
+        crate::event_memory::ON_IN_TEST.set(false);
+        let off = card_room_for(size);
+        crate::cardmem::FIGURES_IN_TEST.set(None);
+        let made = u64::from(on.is_some()) + u64::from(off.is_some());
+        CARD_BYTES[0].fetch_sub(made * size, Ordering::Relaxed);
+        assert!(on.is_none(), "past four fifths of the layer's budget the copy stays in the PC's memory");
+        assert!(off.is_some(), "without event memory the layer's budget is not asked");
+    }
 }
 
 #[cfg(test)]
@@ -5758,11 +5817,14 @@ impl Shadow {
             list.keep_once(&self.buffer);
             return;
         }
+        let asked = len;
         let len = len.min(self.start + self.len - address);
         // A buffer object's copy (`crate::objfeed`, placed): a list that uses it while a write lock on it is open is
-        // noted, and the object's bytes go up again at the list's submission (`HostList::note_open_use`).
+        // noted, and the object's bytes go up again at the list's submission (`HostList::note_open_use`); the list's
+        // first such use is told to the open-lock watch of the two rings (diagnostics).
         if let Some(object) = open_use(crate::event_bufobj::any(), || self.place.is_some(), address as usize, len as usize) {
-            list.note_open_use(&object);
+            let first = list.note_open_use(&object);
+            open_use_watched(first, &object, address, asked, len, ask);
         }
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
@@ -8387,6 +8449,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
@@ -8407,6 +8470,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// (and copied) anew. Run 71, on a 256 KiB grid: 350 MB copied per frame
 /// against 120 MB, 7,087 write-watch askings against 2,600, and 5,263
 /// windows (4.5 GB) let go in two minutes against 393 in a whole run.
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // With whole windows (the default) there is one window to a cell and
     // nothing to choose: exactly `find`.
@@ -8611,6 +8675,8 @@ fn planned(address: u64, end: u64) -> Option<Arc<Shadow>> {
     }
 }
 
+/// The asker of [`find`] is followed in diagnostics builds (the miss count, [`count_miss`]).
+#[cfg_attr(feature = "diagnostics", track_caller)]
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if crate::event_memory::on() {
         // A piece's address (`crate::pieces`): its buffer's host copy object.
@@ -8667,10 +8733,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 return Some(shadow.clone());
             }
             Some(_) => {}
-            None => {
-                drop(map);
-                return loose_remembered(address, len, end, any, counts);
-            }
+            None => return missed(map, address, len, end, any, counts),
         }
     }
     // Made with no lock of the table held where the copy needs the card's memory ([`Plan`], [`Seen`]): every recording
@@ -8680,8 +8743,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let mut map = buffers();
     let Some(key) = holding(&map, address, end) else {
-        drop(map);
-        return loose_remembered(address, len, end, any, counts);
+        return missed(map, address, len, end, any, counts);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -10298,6 +10360,66 @@ fn open_use(any: bool, placed: impl FnOnce() -> bool, address: usize, len: usize
     None
 }
 
+/// A list's use of the buffer object `object` under an open write lock was noted (`first`: its first such use in the
+/// list): the first is told to the open-lock watch of the two rings (`crate::event_bufobj::rings`, diagnostics), with
+/// the ask of `asked` bytes at `address`, `kept` of them inside the copy.
+#[inline]
+fn open_use_watched(first: bool, object: &crate::event_bufobj::Object, address: u64, asked: u64, kept: u64, ask: crate::askwhy::Ask) {
+    #[cfg(feature = "diagnostics")]
+    if first {
+        crate::event_bufobj::rings::used(object, address, asked, kept, ask.who_words());
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (first, object, address, asked, kept, ask);
+}
+
+/// An ask of `[address, end)` that no registered buffer holds (`map`, the table as the lookup read it, is let go
+/// first): the miss count (diagnostics), then the window outside buffers ([`loose_remembered`]).
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn missed<M: std::ops::Deref<Target = Buffers>>(
+    map: M,
+    address: u64,
+    len: u64,
+    end: u64,
+    any: bool,
+    counts: Option<(u64, u64)>,
+) -> Option<Arc<Shadow>> {
+    #[cfg(feature = "diagnostics")]
+    let crossing = crossing_of(&map, address);
+    drop(map);
+    #[cfg(feature = "diagnostics")]
+    count_miss(crossing, address, end);
+    loose_remembered(address, len, end, any, counts)
+}
+
+/// The miss count (`crate::event_bufobj::missed`, diagnostics), for an ask at `address` that no registered buffer
+/// holds, read under the lookup's lock of the table (`map`): `None` if the count does not take it (not in the two
+/// heaps), else whether it begins inside a registered buffer and ends beyond it.
+#[cfg(feature = "diagnostics")]
+fn crossing_of(map: &Buffers, address: u64) -> Option<bool> {
+    crate::event_bufobj::counts_miss(address as usize)
+        .then(|| map.range(..=(address, usize::MAX)).rev().take(64).any(|(k, e)| k.0 <= address && e.end > address))
+}
+
+/// Counts the miss of `[address, end)` [`crossing_of`] found (`Some(crossing)`), by who asked (the caller of [`find`];
+/// diagnostics), with the table's lock let go: unless a buffer object holds the ask whole (an object made at its
+/// creation's return, or on borrowed memory, has no entry in the table here, where the model's has one), and as
+/// crossing if it begins inside one and ends beyond it.
+#[cfg(feature = "diagnostics")]
+#[track_caller]
+fn count_miss(crossing: Option<bool>, address: u64, end: u64) {
+    use crate::event_bufobj::Miss;
+    let Some(mut crossing) = crossing else { return };
+    if let Some(object) = crate::event_bufobj::holding(address as usize) {
+        if end as usize <= object.start + object.len {
+            return;
+        }
+        crossing = true;
+    }
+    let what = if crossing { Miss::Crossing } else { Miss::Unknown };
+    crate::event_bufobj::missed(address as usize, (end - address) as usize, std::panic::Location::caller(), what);
+}
+
 #[cfg(test)]
 mod grid_start_tests {
     use super::{LEAD, grid_start};
@@ -10510,6 +10632,132 @@ mod open_use_tests {
         assert!(super::open_use(true, || false, start + 0x100, 0x40).is_none(), "a copy not placed");
         lock_closing(&object);
         released(start);
+    }
+
+    /// A list's first use of an object under an open lock is told to the ring watch; its later ones are not.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_lists_first_use_under_an_open_lock_is_told_to_the_ring_watch() {
+        use crate::event_bufobj::{Heap, Object, rings};
+        // Addresses and a ring name no other test uses; the ring object is read at +0x20 by the first uses said.
+        let start = 0x6800_0002_0000usize;
+        let name = 0x1_0004;
+        let ring = Box::new([0u64; 8]);
+        rings::opened(name, ring.as_ptr() as usize, Some(0), [start, start + 0x1000, 0], 2, 0);
+        let object = Object::new(start, 0x1000, 0x8, 0x4, Heap::WcHeap, false);
+        let ask = crate::askwhy::Ask::sizeless(crate::askwhy::Who::RootSrv);
+        super::open_use_watched(false, &object, start as u64, 0x10, 0x10, ask);
+        assert_eq!(rings::uses_of(name), 0, "not the list's first use");
+        super::open_use_watched(true, &object, start as u64 + 0x10, 0x20, 0x20, ask);
+        assert_eq!(rings::uses_of(name), 1);
+    }
+
+    /// An ask no registered buffer holds is a miss of the two heaps, crossing if it begins inside a buffer.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn an_ask_no_registered_buffer_holds_is_a_miss_in_the_two_heaps() {
+        use super::{Buffers, Entry, crossing_of};
+        // Addresses no other test uses.
+        let heap = 0x6900_0000_0000usize;
+        crate::regions::test_wc_heap(heap, 0x10_0000);
+        let at = heap as u64;
+        let mut map = Buffers::new();
+        map.insert((at + 0x1000, 0), Entry { end: at + 0x1100, shadow: None, taken: false, upload: false });
+        assert_eq!(crossing_of(&map, at + 0x1080), Some(true), "begun inside a buffer");
+        assert_eq!(crossing_of(&map, at + 0x2000), Some(false));
+        assert_eq!(crossing_of(&map, at + 0x10_0000), None, "past the heap");
+    }
+
+    /// A miss is counted by who asked, and as crossing or not; an ask that is not one, or that a buffer object holds
+    /// whole, is not counted; one that begins inside an object and ends past it is crossing.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_miss_is_counted_where_it_was_asked() {
+        use crate::event_bufobj::{Heap, Object, created, misses_at, released};
+        let at = 0x6900_0010_0000u64;
+        let line = line!() + 1;
+        super::count_miss(Some(true), at, at + 0x10);
+        assert_eq!(misses_at(file!(), line), [1, 0]);
+        let line = line!() + 1;
+        super::count_miss(Some(false), at, at + 0x10);
+        assert_eq!(misses_at(file!(), line), [0, 1]);
+        let line = line!() + 1;
+        super::count_miss(None, at, at + 0x10);
+        assert_eq!(misses_at(file!(), line), [0, 0]);
+        let object = Object::new(at as usize + 0x4000, 0x100, 0x8, 0x4, Heap::WcHeap, false);
+        assert!(created(&object).is_empty());
+        let line = line!() + 1;
+        super::count_miss(Some(false), at + 0x4010, at + 0x4020);
+        assert_eq!(misses_at(file!(), line), [0, 0], "an object holds it whole");
+        let line = line!() + 1;
+        super::count_miss(Some(false), at + 0x4080, at + 0x4200);
+        assert_eq!(misses_at(file!(), line), [1, 0], "begun inside an object, ending past it");
+        assert!(released(at as usize + 0x4000).is_some());
+    }
+
+    /// Through `find`: an ask in the two heaps that no registered buffer holds is counted where `find` was called, and
+    /// answered by the window outside buffers (one put there beforehand, so that nothing is made).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_find_no_registered_buffer_answers_is_counted_where_it_was_called() {
+        use super::{LOOSE, Shadow, find, loose_taking, window, window_of};
+        use std::sync::Arc;
+        // Addresses no other test uses.
+        let heap = 0x6a00_0000_0000usize;
+        crate::regions::test_wc_heap(heap, 0x100_0000);
+        let (address, len) = (heap as u64 + 0x1000, 0x40);
+        let key = window_of(address, address + len, window());
+        let made = Shadow::unbacked(key.0, std::ptr::null_mut(), key.1, false);
+        LOOSE.write().unwrap().insert(key, made.clone());
+        let line = line!() + 1;
+        let found = find(address, len);
+        loose_taking().remove(&key);
+        assert!(found.is_some_and(|s| Arc::ptr_eq(&s, &made)), "the window outside buffers");
+        assert_eq!(crate::event_bufobj::misses_at(file!(), line), [0, 1]);
+    }
+
+    /// Through `Shadow::refresh` (a list on the host device; skipped without one): a placed copy of an object of the
+    /// class whose write lock is open tells the list's first use to the ring watch, and not its second.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_refresh_tells_a_lists_first_use_under_an_open_lock_to_the_ring_watch() {
+        use super::Shadow;
+        use crate::event_bufobj::{Heap, Object, created, lock_closing, lock_opened, released, rings};
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host device; skipped");
+            return;
+        };
+        let list = host.new_list().expect("a host list");
+        // Addresses and a ring name no other test uses; the ring object is read at +0x20 by the first uses said.
+        let start = 0x6a80_0000_0000usize;
+        let name = 0x1_0005;
+        let ring = Box::new([0u64; 8]);
+        rings::opened(name, ring.as_ptr() as usize, Some(0), [start, start + 0x1000, 0], 2, 0);
+        let object = Object::new(start, 0x1000, 0x8, 0x4, Heap::WcHeap, false);
+        assert!(created(&object).is_empty());
+        lock_opened(&object);
+        // A copy placed over the object (an interface pointer nothing calls; the copy is never dropped).
+        let mut copy = Shadow::new(
+            // SAFETY: an interface pointer nothing calls.
+            unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) },
+            std::ptr::null_mut(),
+            0,
+            start as u64,
+            0x1000,
+        );
+        // SAFETY: as above.
+        copy.place = Some((unsafe { std::mem::transmute::<usize, ID3D12Heap>(8) }, 0));
+        let copy = Arc::new(copy);
+        std::mem::forget(copy.clone());
+        let ask = crate::askwhy::Ask::sizeless(crate::askwhy::Who::RootSrv);
+        copy.refresh(&list, start as u64 + 0x10, 0x20, ask);
+        copy.refresh(&list, start as u64 + 0x40, 0x20, ask);
+        assert_eq!(rings::uses_of(name), 1, "the list's first use only");
+        drop(list);
+        lock_closing(&object);
+        assert!(released(start).is_some());
     }
 }
 

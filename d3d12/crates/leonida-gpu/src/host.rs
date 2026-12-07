@@ -539,6 +539,13 @@ unsafe impl Send for Aside {}
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    #[cfg(test)]
+    {
+        MAPPED_ASKED.set(MAPPED_ASKED.get() + 1);
+        if MAPPED_FAILS.get() {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+    }
     if !wait_resident() {
         return Ok(());
     }
@@ -616,6 +623,14 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(test)]
+thread_local! {
+    /// The calls of [`mapped`] this thread made, in a test.
+    pub(crate) static MAPPED_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`mapped`] fails on this thread, in a test.
+    pub(crate) static MAPPED_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Whether memory the card writes every frame gets a high residency priority
 /// (`LEONIDA_RESIDENCY_PRIORITY=1`; off by default; `LEONIDA_AB` can name it,
@@ -7531,6 +7546,9 @@ fn late_line(frames: f64) {
         crate::slotfree::line(frames);
         crate::event_bilan::line();
         crate::made::log(frames);
+        // The buffer objects' miss count, the creations seen in the two heaps and the watched rings.
+        #[cfg(feature = "diagnostics")]
+        crate::event_bufobj::report(frames);
     }
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);
@@ -8165,27 +8183,17 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        unsafe {
-            D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+        // SAFETY: literal names are NUL-terminated.
+        let code = unsafe {
+            crate::compiler::compile_named(
+                CARD_COMPARE,
                 windows::core::s!("card compare"),
-                None,
-                None,
                 windows::core::s!("main"),
                 windows::core::s!("cs_5_1"),
                 0,
-                0,
-                &mut code,
-                None,
-            )?;
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+            )?
+        };
+        let bytes = code.bytes()?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
@@ -8201,10 +8209,9 @@ impl Host {
         } else {
             (differs.clone(), data)
         };
-        // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader.
+        // SAFETY: `code` owns `bytes` through root-signature and PSO creation;
+        // the root signature is inside the shader.
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -8235,27 +8242,18 @@ impl Host {
     /// [`CardInflight`] for `results` bytes of the compare's results; `None` (and the old fetch) if the shader
     /// or the memory cannot be had.
     fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
-            let mut code: Option<ID3DBlob> = None;
-            // SAFETY: the source and names live through the call; the out pointer is ours.
-            unsafe {
-                D3DCompile(
-                    cardfetch::CARD_FETCH.as_ptr().cast(),
-                    cardfetch::CARD_FETCH.len(),
+            // SAFETY: literal names are NUL-terminated.
+            let code = unsafe {
+                crate::compiler::compile_named(
+                    cardfetch::CARD_FETCH,
                     windows::core::s!("card fetch in flight"),
-                    None,
-                    None,
                     windows::core::s!("main"),
                     windows::core::s!("cs_5_1"),
                     0,
-                    0,
-                    &mut code,
-                    None,
-                )?;
-            }
-            let code = code.ok_or_else(windows::core::Error::empty)?;
+                )?
+            };
+            let bytes = code.bytes()?;
             let slots = cardfetch::slots_for(cardfetch::asked_bytes(std::env::var("LEONIDA_CARD_FETCH_MB").ok().as_deref()));
             let (table, table_data) = self.shared_buffer(4 + results).ok_or_else(windows::core::Error::empty)?;
             name(&table, || "card fetch in flight: tickets".into());
@@ -8264,9 +8262,9 @@ impl Host {
             name(&fetched, || "card fetch in flight: pieces".into());
             // SAFETY: the mapping holds the counter; nothing of ours ran on the card with it yet.
             unsafe { table_data.cast::<u32>().write_volatile(0) };
-            // SAFETY: the blob's own bytes; the root signature is inside the shader.
+            // SAFETY: `code` owns `bytes` through root-signature and PSO creation;
+            // the root signature is inside the shader.
             unsafe {
-                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
                 let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
                 let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
@@ -10717,8 +10715,9 @@ impl Host {
         // without).
         crate::sparse::send(self);
         // The copy queue's fence signalled behind the copies sent so far, which the lists go behind where
-        // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without).
-        let copies = crate::copy_queue::signal();
+        // they are sent (`LEONIDA_EVENT_MEMORY`; 0 without, and 0 for a host of another device than the one the
+        // copy queue was made on: in the tests, the card's beside a copy queue made on the software adapter).
+        let copies = crate::copy_queue::signal(&self.device);
         let compare_at = card.as_ref().and_then(|c| c.check.clone()).map(|list| {
             let at = lists.len();
             lists.push(Some(list));
@@ -17584,8 +17583,36 @@ fn client_size(hwnd: HWND) -> (u32, u32) {
     }
 }
 
+/// The property our hook of the title's window procedure puts on the
+/// windows the title makes (`TITLE_PROC` in `leonida_hle::modules::lifecycle`).
+const TITLE_HOOK: PCWSTR = w!("leonida.wndproc");
+
+/// A visible top-level window of this process, as [`title_window`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    hwnd: usize,
+    /// Carries [`TITLE_HOOK`]: a window the title made.
+    hooked: bool,
+    /// Its client area is not empty.
+    sized: bool,
+}
+
+/// Which of `candidates` (in z-order, topmost first) is the title's: the
+/// one our hook marked, else the first with a client area. Pure, for testing.
+fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .find(|c| c.hooked)
+        .or_else(|| candidates.iter().find(|c| c.sized))
+        .map(|c| c.hwnd)
+}
+
 /// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// it made one. Not simply the first visible one: started under a
+/// pseudoconsole (from Windows Terminal, or by a process that has one), this
+/// process also owns a visible `PseudoConsoleWindow` of 0x0 pixels. When
+/// that one was above the title's window in z-order, the swap chain was made
+/// for it, and the title's window stayed white with no frame ever shown.
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -17595,16 +17622,59 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let mut area = RECT::default();
+                let sized = GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top;
+                let hooked = !GetPropW(hwnd, TITLE_HOOK).0.is_null();
+                (*(found.0 as *mut Vec<Candidate>)).push(Candidate { hwnd: hwnd.0 as usize, hooked, sized });
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
+    let mut found: Vec<Candidate> = Vec::new();
+    // SAFETY: the callback only adds to `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let picked = pick_title_window(&found);
+    if !found.iter().any(|c| c.hooked) {
+        tracing::info!(
+            windows = found.len(),
+            "no window of the title's among ours: presenting to the first with a client area, if any"
+        );
+    }
+    picked.map(|hwnd| HWND(hwnd as *mut _))
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::{Candidate, pick_title_window};
+
+    fn window(hwnd: usize, hooked: bool, sized: bool) -> Candidate {
+        Candidate { hwnd, hooked, sized }
+    }
+
+    /// A pseudoconsole's 0x0 window above the title's in z-order.
+    #[test]
+    fn the_titles_window_wins_over_a_pseudo_console_above_it() {
+        let found = [window(1, false, false), window(2, true, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn the_titles_window_counts_even_while_its_client_area_is_empty() {
+        let found = [window(1, false, true), window(2, true, false)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn without_one_of_the_titles_the_first_with_a_client_area() {
+        let found = [window(1, false, false), window(2, false, true), window(3, false, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn a_pseudo_console_alone_is_no_window_to_present_to() {
+        assert_eq!(pick_title_window(&[window(1, false, false)]), None);
+        assert_eq!(pick_title_window(&[]), None);
+    }
 }
 
 /// `state` without the bits the host texture's flags forbid: the console
@@ -19681,5 +19751,27 @@ mod alias_order_tests {
         // Unknown to the list: left as it was queued.
         settle_alias_work(&mut work, |_| None);
         assert_eq!(work[0].wanted, SRV);
+    }
+}
+
+/// The frame lines' event memory part (diagnostics).
+#[cfg(all(test, feature = "diagnostics"))]
+mod event_lines_tests {
+    /// With `LEONIDA_EVENT_MEMORY` and the frame lines that hold its lines (`LEONIDA_LATE_WAIT`), the buffer objects'
+    /// report (`crate::event_bufobj::report`) is made with them: the misses counted are reported. Alone in a child
+    /// process, the switches being read once per process.
+    #[test]
+    fn the_buffer_objects_report_is_made_with_the_event_memory_lines() {
+        const NAME: &str = "host::event_lines_tests::the_buffer_objects_report_is_made_with_the_event_memory_lines";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1"), ("LEONIDA_LATE_WAIT", "1")]);
+        }
+        assert!(super::late() && crate::event_memory::on());
+        let here = std::panic::Location::caller();
+        crate::event_bufobj::missed(0x6b00_0000_0000, 8, here, crate::event_bufobj::Miss::Unknown);
+        let (ever, reported) = crate::event_bufobj::misses_reported();
+        assert_ne!(ever, reported, "a miss not reported yet");
+        super::late_line(1.0);
+        assert_eq!(crate::event_bufobj::misses_reported().1, ever, "reported with the frame lines");
     }
 }

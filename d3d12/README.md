@@ -4,6 +4,17 @@ This is Leonida's Direct3D 12 runtime: it builds as `leonida.exe`, takes `LEONID
 still work) and is launched by Leonida's `scripts/play-d3d12.ps1` on Windows and `scripts/play-linux.sh` on Linux
 (with VKD3D-Proton bundled, `docs/linux.md`).
 
+**Runtime shaders on Wine.** Put the matching x64 `dxcompiler.dll` and `dxil.dll` from one
+[Microsoft DirectX Shader Compiler release](https://github.com/microsoft/DirectXShaderCompiler/releases)
+next to the Windows executable actually launched (`leonida.exe`, or the file selected by `LEONIDA_RUNTIME`;
+for Rust tests, next to their `.exe` in `target/.../deps/`). The Linux launcher installs VKD3D-Proton into
+its prefix separately; do not put the DXC pair in the prefix's System32 directory. If the prefix overrides
+either DLL to builtin-only, prefer the native pair (`WINEDLLOVERRIDES='dxcompiler,dxil=n'`).
+Wine's built-in FXC can compile a shader without preserving its embedded root signature. When the app-local
+DXC pair is absent or cannot be loaded, the runtime warns once and falls back to FXC (affected passes may
+still fail); once DXC is loaded, shader compile errors are reported directly without retrying FXC.
+Native Windows continues to use the system FXC and does not require either DLL.
+
 It grew from the VIctory runtime: Marvisak/VIctory, through trustno1-coder/VIctory-NVIDIA (merged into Leonida at
 `bafb0e25b`) and the forks credited below. Like them it is GPL-3.0-or-later (`LICENSE`). Leonida renamed it and adds
 its own work on top; everything below this section is trustno1-coder/VIctory-NVIDIA's README as it came, with the
@@ -68,6 +79,7 @@ measurements and what is still wrong in the picture are in the [top-level README
 | No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR FRAME GEN in the F1 menu from the next start, off and on again while it runs; `=4`: FSR 4's generator 4.0.2 where the card is offered it (RDNA 4), else FSR 3.1's; `=auto`: FSR 4 on AMD cards, after TrustNo1/Darner `5b835457d`/`a48bcd47a`) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
 | The title's upscale on AMD cards is a plain stretch (its own FidelityFX passes are slow translated) | `LEONIDA_UPSCALE=fsr4` (off; AMD cards only, an experiment that needs AMD testers: [FSR 4 on AMD cards](#fsr-4-on-amd-cards-experimental)): AMD's signed PC `amd_fidelityfx_upscaler_dx12.dll` (FidelityFX SDK v2.4.0, `scripts\get-amd-fidelityfx.ps1 -Upscaler`) makes the output from the title's colour, depth, motion vectors and jitter, with the newest FSR 4 its DLL offers for the card (FP8 on RDNA 4, INT8 on RDNA 2 and 3), else FSR 3.1. On any other card, or without the DLL, its signature or a context, the upscale stays a stretch with one line in the log | `crates/leonida-gpu/src/fsr4.rs`, `crates/leonida-gpu/src/list.rs`, `crates/leonida-hle/src/modules/ffx.rs` | TrustNo1/Darner `5345be7` by ggwp (`crates/darner-hle/src/modules/fidelityfx/pc.rs`, GPL-3.0-or-later), itself adapted from Marvisak/VIctory PR #2751 |
 | Exits while loading or entering the world when Windows committed memory hits its limit (32 GB RAM without paging, or 48 GB RAM on Series X with Windows' ~5 GB automatic page file), or black cutscenes under 8 GB VRAM pressure | [docs/windows-memory.md](docs/windows-memory.md): checking Windows' committed-memory counter and Event Viewer event 2004 (`Resource-Exhaustion-Detector`), enabling paging (`Win32_PageFileUsage`) or setting a fixed 32 GB page file on 48 GB hosts so the `residency.rs` commit throttle stays in charge above the ~58.8 GB Series X commit, and a measured Series S starting profile for 8 GB GPUs (`LEONIDA_FPS_CAP`, `LEONIDA_PIPELINE_WORKERS`, `LEONIDA_CARD_ROOM_FOR_TARGETS_MB`, `LEONIDA_THIN`, `LEONIDA_JOIN_PARTS`) | [docs/windows-memory.md](docs/windows-memory.md), `crates/leonida-gpu/src/residency.rs` | mattiolocoding, trustno1-coder/VIctory-NVIDIA `f8eab8b0`, `19cc6f0c`, `7448ece3`, `1db4ceac`; Series X page-file measurements from [#3109](https://github.com/ProjectLeonida/mandy/issues/3109) (AquariusD0312) |
+| A white window under Windows Terminal | Nothing to set: the picture goes to the title's own window (the one our window procedure hook marked, `leonida.wndproc`), not to the first visible window of the process. Started under a pseudoconsole, the process also owns a visible 0x0 `PseudoConsoleWindow`; when it sat above the title's window in z-order, the swap chain was made for it and the title's window stayed white. Test `the_titles_window_wins_over_a_pseudo_console_above_it` | `crates/leonida-gpu/src/host.rs` | trustno1-coder/VIctory-NVIDIA `3f054e46`, by JRamos1993 |
 
 
 ## Shaders and pipelines are made before the title starts
@@ -730,8 +742,10 @@ commits taken from elsewhere name the commit and its author.
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (GPL-3.0-or-later), by gamingwithhomie and cnf:
   the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue,
   with the owner's written agreement to credit them here and in no file header.
-- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
+- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) by ivall and the XCL team: its decoder of the console
+  CPU's instructions (`insn.rs`, unchanged as `leonida-loader/src/console_insn_decode.rs`) and its emulation of
+  those a PC's CPU lacks (`eh.rs` `emulate_console_only`, in `console_insn.rs`) are ported here; it was also read
+  for how the same title behaves under another layer.
 - **[D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator)** by AMD (MIT, v3.3.0 as
   released): vendored unchanged in `crates/leonida-gpu/d3d12ma/` with its `LICENSE.txt` and `NOTICES.txt`, for the
   placement of textures in heaps (`texheap`, with the layer's C functions over it in `shim.cpp`).

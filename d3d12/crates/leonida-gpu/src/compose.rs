@@ -2,8 +2,6 @@
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! Grand Theft Auto VI presents so on Series S.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{PCSTR, s};
@@ -308,7 +306,7 @@ pub(crate) struct Composer {
     pq: bool,
     /// Leonida: what a variant with the interface centred is made from (`LEONIDA_OUTPUT_ASPECT`, [`overlay_box`]):
     /// the vertex program, the swap chain's format and the paper white the PQ program was made with.
-    vs: ID3DBlob,
+    vs: Vec<u8>,
     format: DXGI_FORMAT,
     paper_white: f32,
     /// The pixel programs with the interface centred, by its place, made at the first present that needs one; `None`
@@ -327,7 +325,7 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
     compile_source(&source(sharpen(), clean(), None), entry, target)
 }
 
@@ -335,15 +333,15 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 fn pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
-    vs: &ID3DBlob,
-    ps: &ID3DBlob,
+    vs: &[u8],
+    ps: &[u8],
     format: DXGI_FORMAT,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    // SAFETY: the blobs and the root signature live through the call.
+    // SAFETY: `vs` and `ps` stay alive through the call; the root signature too.
     unsafe {
-        let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-            pShaderBytecode: b.GetBufferPointer(),
-            BytecodeLength: b.GetBufferSize(),
+        let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: b.as_ptr().cast(),
+            BytecodeLength: b.len(),
         };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(root),
@@ -370,26 +368,10 @@ fn pipeline(
     }
 }
 
-fn compile_source(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out pointer is
-    // ours.
-    unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("compose"),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            None,
-        )?;
-    }
-    code.ok_or_else(windows::core::Error::empty)
+fn compile_source(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
+    // SAFETY: callers pass static NUL-terminated HLSL names from `s!`.
+    let code = unsafe { crate::compiler::compile_named(source, s!("compose"), entry, target, 0)? };
+    Ok(code.bytes()?.to_vec())
 }
 
 impl Composer {
@@ -404,11 +386,8 @@ impl Composer {
             (compile(s!("vs"), s!("vs_5_1"))?, compile(s!("ps"), s!("ps_5_1"))?)
         };
         let device = &host.device;
-        // SAFETY: the blob's own bytes, alive through the call.
-        let root: ID3D12RootSignature = unsafe {
-            let bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
-            device.CreateRootSignature(0, bytes)?
-        };
+        // SAFETY: `vs` stays alive through the call.
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &vs)? };
         let pso = pipeline(device, &root, &vs, &ps, format)?;
         Ok(Composer {
             root,
@@ -703,11 +682,8 @@ mod source_tests {
     /// are different code (the bit test is not folded away).
     #[test]
     fn the_composer_compiles_with_and_without_the_nan_clamp() {
-        let bytes = |source: &str| {
-            let blob = compile_source(source, s!("ps"), s!("ps_5_1")).expect("the composer's pixel program compiles");
-            // SAFETY: the blob's own bytes, copied while it lives.
-            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec() }
-        };
+        let bytes =
+            |source: &str| compile_source(source, s!("ps"), s!("ps_5_1")).expect("the composer's pixel program compiles");
         for sharpen in [0.0, 0.6] {
             let (with, without) = (bytes(&source(sharpen, true, None)), bytes(&source(sharpen, false, None)));
             assert_ne!(with, without, "the clamp changed nothing at sharpen {sharpen}");
@@ -715,6 +691,22 @@ mod source_tests {
         compile_source(&source(0.6, true, None), s!("vs"), s!("vs_5_1")).expect("the vertex program compiles");
         assert!(source(0.25, true, None).starts_with("#define SHARPEN 0.250\n#define CLEAN 1\n"));
         assert!(source(0.0, false, None).contains("#define CLEAN 0\n"));
+
+        let src = source(0.6, true, None);
+        if let Some(vs) = crate::compiler::test_dxc_compile(&src, "vs", windows::core::w!("vs_6_0")) {
+            let vs = vs.expect("DXC compiles composer vs_6_0");
+            let ps = crate::compiler::test_dxc_compile(&src, "ps", windows::core::w!("ps_6_0"))
+                .unwrap()
+                .expect("DXC compiles composer ps_6_0");
+            assert!(!ps.is_empty());
+            if let Some(host) = crate::host::host() {
+                // SAFETY: signed DXIL blob with embedded root signature.
+                unsafe {
+                    let _root: ID3D12RootSignature =
+                        host.device.CreateRootSignature(0, &vs).expect("DXC composer root signature");
+                }
+            }
+        }
     }
 
     /// The HDR10 entry point compiles (sharpened or not, either clamp), and the SDR program is the one it was:
@@ -732,9 +724,7 @@ mod source_tests {
         // Leonida (`LEONIDA_FG_HUDLESS_PLANES`): the scene alone compiles in both, and is other code than with the
         // interface over it.
         let bytes = |source: &str, entry: PCSTR| {
-            let blob = compile_source(source, entry, s!("ps_5_1")).expect("the scene-alone program compiles");
-            // SAFETY: the blob's own bytes, copied while it lives.
-            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec() }
+            compile_source(source, entry, s!("ps_5_1")).expect("the scene-alone program compiles")
         };
         for (plain, entry) in [(source(0.6, true, None), s!("ps")), (pq_source(0.6, true, None, 150.0), s!("ps_pq"))] {
             let alone = format!("#define SCENE_ONLY 1\n{plain}");
@@ -749,9 +739,7 @@ mod source_tests {
     #[test]
     fn the_centred_interface_is_a_variant_and_the_stock_program_stays() {
         let bytes = |source: &str, entry: PCSTR| {
-            let blob = compile_source(source, entry, s!("ps_5_1")).expect("the composer's pixel program compiles");
-            // SAFETY: the blob's own bytes, copied while it lives.
-            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec() }
+            compile_source(source, entry, s!("ps_5_1")).expect("the composer's pixel program compiles")
         };
         // The sample as it was written before OVER_AT.
         let stock = |source: String| source.replace("OVER_AT(v.uv)", "over.SampleLevel(smooth_, v.uv, 0)");

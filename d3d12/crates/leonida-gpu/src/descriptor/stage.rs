@@ -646,6 +646,9 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 pub(crate) fn changed(start: u64, end: u64) {
     // Ours makes the title's slots that show a placed texture at `start` again at the next texture pass of its
     // heaps (`super::host::levels_changed`), the slots of a view of a single address.
+    // A mip handle (`crate::mips`) is no such start: its slots have no span of memory
+    // ([`super::host::is_handle_slot`]), and the drain that sends the handle's texture makes again those that show it
+    // (`crate::texevents::slots_showing`).
     if end == start.wrapping_add(1) {
         super::host::levels_changed(start);
     }

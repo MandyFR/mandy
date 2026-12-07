@@ -151,9 +151,13 @@
 //! slots, their holds and lingers) is the registry's, by handle.
 //!
 //! **The limit.** The kept textures are a cache of the card's budget
-//! (`crate::cardmem`): they may hold what the target leaves. While the
-//! card's use is far under the target nothing is dropped, and the host
-//! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
+//! (`crate::cardmem`): they may hold what the target leaves, and never more
+//! than a ceiling (one twenty-fourth of the target, between 128 and 512
+//! MiB, or the launch's own: [`kept_limit`]), which the heaps' free
+//! space does not measure: it counts every heap's holes, which a texture of
+//! another size may not fit. While the card's use is far under the target
+//! nothing else is dropped, and the host textures' heaps grow as they fill
+//! (`crate::texheap`). Near it they stop
 //! growing, and the kept side is dropped least recently kept first until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
@@ -1590,7 +1594,9 @@ struct Store {
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: u64,
+    looked: Option<u64>,
+    /// The kept-side ceiling at that look (zero without a budget).
+    limit: u64,
 }
 
 impl Store {
@@ -1669,34 +1675,58 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// is kept. The card is queried once a frame. The ceiling is enforced
+    /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        self.trim_by(crate::frame::current(), crate::host::finished, crate::cardmem::figures, crate::texheap::bytes);
+    }
+
+    /// [`Store::trim`] with what it reads given: the frame, and where the
+    /// submissions finished, the card's figures and the heaps' bytes are
+    /// read from (each read where `trim` reads it; tests give their own).
+    fn trim_by(
+        &mut self,
+        frame: u64,
+        finished: impl FnOnce() -> u64,
+        figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
+        heaps: impl FnOnce() -> Option<[u64; 2]>,
+    ) {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
-        if self.looked == frame {
+        if self.looked == Some(frame) {
+            self.trim_to_limit(frame);
             return;
         }
-        self.looked = frame;
-        let Some(f) = crate::cardmem::figures() else {
+        self.looked = Some(frame);
+        let finished = finished();
+        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        let Some(f) = figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
+            self.limit = 0;
+            self.trim_to_limit(frame);
             return;
         };
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.limit = kept_limit(f.target(), kept_cap());
+        self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let Some([heaps, taken]) = heaps() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+    }
+
+    fn trim_to_limit(&mut self, frame: u64) {
+        while self.limit == 0 || self.kept_bytes > self.limit {
+            if self.drop_oldest(frame).is_none() {
+                break;
+            }
         }
     }
 
@@ -1712,6 +1742,145 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+/// An explicit launch limit takes precedence over the target-based ceiling.
+fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+/// `LEONIDA_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+fn kept_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_kept_cap(std::env::var("LEONIDA_KEPT_MIPS_MB").ok().as_deref());
+        if let Some(bytes) = cap {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LEONIDA_KEPT_MIPS_MB)");
+        }
+        cap
+    })
+}
+
+fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod kept_cap_tests {
+    use super::{kept_limit, parse_kept_cap};
+
+    #[test]
+    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
+        assert_eq!(kept_limit(0, None), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
+        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
+        assert_eq!(parse_kept_cap(None), None);
+        assert_eq!(parse_kept_cap(Some("")), None);
+        assert_eq!(parse_kept_cap(Some("lots")), None);
+        assert_eq!(parse_kept_cap(Some("-1")), None);
+        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
+        assert_eq!(parse_kept_cap(Some("0")), Some(0));
+        // Never overflows.
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::{Name, Store, Stored};
+    use crate::cardmem::Figures;
+
+    const MB: u64 = 1 << 20;
+
+    /// A card with a budget of 8,192 MB: its target is 7,680 MB, its
+    /// reserve 512 MB, and the kept store's ceiling one twenty-fourth of
+    /// the target, 320 MB.
+    fn card(used: u64) -> Figures {
+        Figures { budget: 8192 * MB, system: 8192 * MB, used }
+    }
+
+    /// A texture of `bytes` that no handle shows any more: the most
+    /// recently kept.
+    fn keep(store: &mut Store, path: u32, bytes: u64) {
+        let name = Name { path, index: 0, first: 0 };
+        store.tick += 1;
+        let hosted = crate::texevents::Hosted::unmade_for_tests();
+        store.by_name.insert(name, Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, hashes: None });
+        store.kept.insert(store.tick, name);
+        store.kept_bytes += bytes;
+    }
+
+    /// The kept textures, least recently kept first.
+    fn kept(store: &Store) -> Vec<u32> {
+        store.kept.values().map(|name| name.path).collect()
+    }
+
+    #[test]
+    fn the_kept_store_is_held_under_its_ceiling_while_the_card_is_under_its_target() {
+        let mut store = Store::default();
+        for path in 1..=4 {
+            keep(&mut store, path, 128 * MB);
+        }
+        // Far under the target: the heaps' free space is not asked for.
+        store.trim_by(1, || 0, || Some(card(1024 * MB)), || panic!("the heaps are asked only near the target"));
+        assert_eq!(kept(&store), [3, 4], "the least recently kept leave first, down to the ceiling");
+        assert_eq!(store.kept_bytes, 256 * MB);
+        assert!(store.by_name.len() == 2, "the dropped leave the store");
+    }
+
+    #[test]
+    fn the_ceiling_holds_at_every_keep_of_a_frame_and_the_card_is_asked_once() {
+        let mut store = Store::default();
+        keep(&mut store, 1, 128 * MB);
+        store.trim_by(1, || 0, || Some(card(1024 * MB)), || None);
+        for path in 2..=4 {
+            keep(&mut store, path, 128 * MB);
+            store.trim_by(1, || 0, || panic!("the card is asked once a frame"), || None);
+        }
+        assert_eq!(kept(&store), [3, 4]);
+        assert_eq!(store.kept_bytes, 256 * MB);
+    }
+
+    #[test]
+    fn with_no_figures_nothing_is_kept() {
+        let mut store = Store::default();
+        keep(&mut store, 1, MB);
+        keep(&mut store, 2, MB);
+        store.trim_by(1, || 0, || None, || panic!("no figures: the heaps are not asked"));
+        assert!(kept(&store).is_empty());
+        assert_eq!(store.kept_bytes, 0);
+    }
+
+    #[test]
+    fn near_the_target_the_heaps_keep_the_reserve_free_by_dropping_the_least_recently_kept() {
+        let mut store = Store::default();
+        for path in 1..=3 {
+            keep(&mut store, path, 100 * MB);
+        }
+        // 7,500 MB in use: with the reserve, 332 MB more than the target,
+        // which the heaps' free space must hold. 150 MB is free: two drops
+        // make 350 MB.
+        store.trim_by(1, || 0, || Some(card(7500 * MB)), || Some([1000 * MB, 850 * MB]));
+        assert_eq!(kept(&store), [3]);
+        assert_eq!(store.kept_bytes, 100 * MB);
+    }
+
+    #[test]
+    fn without_the_heaps_figures_the_reserve_drops_nothing() {
+        let mut store = Store::default();
+        for path in 1..=2 {
+            keep(&mut store, path, 100 * MB);
+        }
+        store.trim_by(1, || 0, || Some(card(7500 * MB)), || None);
+        assert_eq!(kept(&store), [1, 2]);
     }
 }
 

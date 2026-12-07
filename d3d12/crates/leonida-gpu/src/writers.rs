@@ -5,8 +5,8 @@
 //! base=..." lines turn them into offsets in the title's image.
 //!
 //! Only the chain is here. The write-fault tables the rest of this module's model keeps (by chain and reservation,
-//! with the creations of `crate::bufobj::seen` and the rings' open-lock watch) are not ported: see
-//! `docs/event-memory-gaps.md`.
+//! with the creations of `crate::event_bufobj::seen` and the rings' open-lock watch, `crate::event_bufobj::rings`)
+//! are not ported: see `docs/event-memory-gaps.md`.
 
 use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::System::LibraryLoader::{

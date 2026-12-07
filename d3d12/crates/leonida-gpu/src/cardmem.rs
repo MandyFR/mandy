@@ -127,6 +127,19 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// [`may_grow`]'s word: whether the use, with `grown` bytes the heaps
+    /// grew by since the look and `bytes` more, stays at or under the target.
+    fn grows_within(&self, grown: u64, bytes: u64) -> bool {
+        self.used + grown + bytes <= self.target()
+    }
+
+    /// [`may_place`]'s word: whether the use, with `placed` bytes allowed
+    /// since the look and `bytes` more, stays under four fifths of the
+    /// budget.
+    fn places_within(&self, placed: u64, bytes: u64) -> bool {
+        self.used + placed + bytes <= self.budget / 10 * 8
+    }
 }
 
 /// The least margin between the budget and the target.
@@ -153,6 +166,10 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
+    #[cfg(test)]
+    if let Some(figures) = FIGURES_IN_TEST.get() {
+        return (Some(figures), 0);
+    }
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
@@ -172,6 +189,12 @@ fn look() -> (Option<Figures>, u64) {
         add(LOOKS_OVER, 1);
     }
     (l.figures, l.heaps)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The figures this thread's looks give, in a test (none: the system's).
+    pub(crate) static FIGURES_IN_TEST: std::cell::Cell<Option<Figures>> = const { std::cell::Cell::new(None) };
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -230,7 +253,7 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    f.grows_within(grown, bytes)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -244,7 +267,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         return true;
     }
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.places_within(PLACED_SINCE.load(Relaxed), bytes);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -358,4 +381,74 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    fn card(budget: u64, used: u64) -> Figures {
+        Figures { budget, system: budget, used }
+    }
+
+    #[test]
+    fn the_target_is_the_budget_less_a_sixteenth_and_at_least_256_mb() {
+        assert_eq!(card(8192 * MB, 0).target(), 7680 * MB);
+        assert_eq!(card(2048 * MB, 0).target(), 1792 * MB);
+    }
+
+    #[test]
+    fn the_reserve_is_a_sixteenth_of_the_budget_between_256_mb_and_1_gb() {
+        assert_eq!(card(8192 * MB, 0).reserve(), 512 * MB);
+        assert_eq!(card(2048 * MB, 0).reserve(), 256 * MB);
+        assert_eq!(card(24576 * MB, 0).reserve(), 1024 * MB);
+    }
+
+    #[test]
+    fn the_heaps_may_grow_up_to_the_target_and_not_a_byte_past_it() {
+        let f = card(8192 * MB, 7000 * MB);
+        assert!(f.grows_within(0, 680 * MB));
+        assert!(!f.grows_within(0, 680 * MB + 1));
+        assert!(!f.grows_within(1, 680 * MB), "what the heaps grew by since the look counts");
+    }
+
+    #[test]
+    fn copies_go_to_the_card_up_to_four_fifths_of_the_budget() {
+        let f = card(10_000 * MB, 7000 * MB);
+        assert!(f.places_within(0, 1000 * MB));
+        assert!(!f.places_within(0, 1000 * MB + 1));
+        assert!(!f.places_within(1, 1000 * MB), "what was placed since the look counts");
+        // The launch's budget, where lower than the system's, is the one.
+        let asked = Figures { budget: 9000 * MB, system: 10_000 * MB, used: 7000 * MB };
+        assert!(asked.places_within(0, 200 * MB));
+        assert!(!asked.places_within(0, 200 * MB + 1));
+    }
+
+    #[test]
+    fn with_event_memory_off_every_copy_may_be_placed_and_nothing_is_counted() {
+        crate::event_memory::ON_IN_TEST.set(false);
+        FIGURES_IN_TEST.set(Some(card(8192 * MB, 8192 * MB)));
+        let before = PLACED_SINCE.load(Relaxed);
+        let may = may_place(MB);
+        FIGURES_IN_TEST.set(None);
+        assert!(may || crate::event_memory::on(), "off, the card's figures decide nothing");
+        if !crate::event_memory::on() {
+            assert_eq!(PLACED_SINCE.load(Relaxed), before);
+        }
+    }
+
+    #[test]
+    fn with_event_memory_a_copy_past_four_fifths_is_kept_in_the_pc() {
+        crate::event_memory::ON_IN_TEST.set(true);
+        FIGURES_IN_TEST.set(Some(card(10_000 * MB, 8000 * MB)));
+        let full = may_place(1);
+        FIGURES_IN_TEST.set(Some(card(10_000 * MB, 0)));
+        let room = may_place(MB);
+        FIGURES_IN_TEST.set(None);
+        crate::event_memory::ON_IN_TEST.set(false);
+        assert!(!full);
+        assert!(room);
+    }
 }
