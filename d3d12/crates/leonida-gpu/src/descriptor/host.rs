@@ -2468,6 +2468,9 @@ pub(crate) fn probe_view_limit() {
         if let Some(warning) = crate::port_cbv::twinless_warning(crate::port_cbv::on(), twins) {
             tracing::warn!(raw_views_asked = raw_twins(), "{warning}");
         }
+        if let Some(warning) = crate::port_cbv::refused_warning(leonida_shader::emit::constants_raw_asked()) {
+            tracing::warn!("{warning}");
+        }
         // (The twins lie past the null slot.)
         let views = if twins {
             RAW_TWINS

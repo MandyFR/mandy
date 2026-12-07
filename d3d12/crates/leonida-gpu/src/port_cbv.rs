@@ -35,7 +35,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Whether renderer port #5 is on: the shaders' side
 /// (`leonida_shader::emit::constants_raw`) and the host's views follow the
-/// same switch.
+/// same switch. Off in this build whatever the switch says, while a table's
+/// constants are read through the lists ([`refused_warning`]).
 pub(crate) fn on() -> bool {
     leonida_shader::emit::constants_raw()
 }
@@ -86,6 +87,16 @@ impl Copied {
 pub(crate) fn twinless_warning(port_on: bool, twins: bool) -> Option<&'static str> {
     (port_on && !twins).then_some(
         "renderer port 5 (LEONIDA_PORT_CBV=1) without raw twins: the host takes no view heap of 2^22 views, so no          constant buffer is read in place and tables in place (E1) leave every table fresh",
+    )
+}
+
+/// The start-up warning when renderer port 5 is asked for (`asked`, `LEONIDA_PORT_CBV=1`), which this build refuses
+/// ([`on`]). `None` otherwise.
+pub(crate) fn refused_warning(asked: bool) -> Option<&'static str> {
+    asked.then_some(
+        "renderer port 5 (LEONIDA_PORT_CBV=1) is refused and stays off, and tables in place (LEONIDA_TABLES_IN_PLACE) \
+         with it: a table's constants are read through the lists, at the slot the list names, where the port would \
+         put a constant buffer view",
     )
 }
 
@@ -255,6 +266,31 @@ mod tests {
         assert!(twinless_warning(true, false).is_some_and(|w| w.contains("tables in place")));
         assert_eq!(twinless_warning(true, true), None);
         assert_eq!(twinless_warning(false, false), None);
+    }
+
+    /// Port 5 is refused while a table's constants are read through the lists (`leonida_shader::emit::SLOT_TABLES`):
+    /// asked for, it stays off on both sides, the host's views and the shaders' reads (one switch), and tables in
+    /// place with it. On, a table's constants were read as raw bytes at the slot its list names, where the port puts
+    /// a constant buffer view.
+    #[test]
+    fn port_five_asked_for_stays_off() {
+        const NAME: &str = "port_cbv::tests::port_five_asked_for_stays_off";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_PORT_CBV", "1"), ("LEONIDA_TABLES_IN_PLACE", "1")]);
+        }
+        assert!(!on(), "port 5 is off");
+        assert!(!tables_in_place(), "and tables in place with it");
+        assert!(leonida_shader::emit::constants_raw_asked(), "asked for, which the start says it refuses");
+    }
+
+    #[test]
+    fn port_five_asked_for_is_refused_at_start() {
+        assert!(
+            refused_warning(true).is_some_and(|w| w.contains("LEONIDA_PORT_CBV=1") && w.contains("off")),
+            "{:?}",
+            refused_warning(true)
+        );
+        assert_eq!(refused_warning(false), None);
     }
 
     #[test]

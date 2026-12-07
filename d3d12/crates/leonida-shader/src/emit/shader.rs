@@ -562,13 +562,24 @@ thread_local! {
 /// constant buffer view cannot take) instead of a copy made at every submission. The host's
 /// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
 /// the translation: the shader cache keys on the switch.
+///
+/// Refused while a table's constants are read through the lists ([`SLOT_TABLES`]): off whatever
+/// the switch says ([`constants_raw_asked`]). On, a table's constants were read as raw bytes at
+/// the slot its list names, where the port puts a constant buffer view. (Tests still translate
+/// with it on: `CONSTANTS_RAW_HERE`.)
 pub fn constants_raw() -> bool {
     #[cfg(test)]
     if let Some(on) = CONSTANTS_RAW_HERE.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+    false
+}
+
+/// Whether `LEONIDA_PORT_CBV=1` asks for [`constants_raw`], which refuses it (the host says so at
+/// start).
+pub fn constants_raw_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LEONIDA_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).

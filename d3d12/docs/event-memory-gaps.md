@@ -1049,9 +1049,11 @@ part, the lists of the staged views, is not done, so nothing takes or finds a st
   - The shifts are all zero (`ListTables::shifts`): no view a list names begins before the console's (our raw twins,
     which do, are not named). On a host with raw twins (2^22 views a heap: not the 3090), a table's raw reads now
     read the slot's own view, as on a host without twins, and no longer its twin; not measured there.
-  - Not adapted: `LEONIDA_PORT_CBV` and `LEONIDA_TABLES_IN_PLACE` (off by default), whose constant views in the
-    title's slots are read through their twins; and a constant view a table holds at an entry its plan does not name
-    (the table is then not made fresh, and its title slot holds a constant buffer view).
+  - Refused: `LEONIDA_PORT_CBV=1` (renderer port 5) stays off on both sides, and `LEONIDA_TABLES_IN_PLACE` with it
+    (it needs the port), with a warning at start (`port_cbv::refused_warning`). With the port, a table's constant
+    view is a constant buffer view in the slot the list names, which the shader would read as raw bytes. Not
+    adapted: a constant view a table holds at an entry its plan does not name (the table is then not made fresh,
+    and its title slot holds a constant buffer view).
   - A table with a constant view that cannot be made afresh drops the draw, as one that finds no free slots does
     (`draw.rs` `tables`): no table in its root parameter, no view heap or no host heap for it, a sampler heap, a
     table not on a slot, or entries past the heap or past the dynamic slots. With the title's own offsets its
