@@ -1886,6 +1886,18 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// Diagnostics builds, since the copy queue's last frame line: the fed heap's copies taken by submissions
+/// ([`take_for_send`]), and the pieces they hold, one a range an announcement queued (more than the copies where
+/// adjacent ones were joined, [`Feed::push_queued`]).
+#[cfg(feature = "diagnostics")]
+static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`TAKEN`] since the last call (copies, pieces), for the copy queue's frame line (`crate::copy_queue::line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn taken_since() -> [u64; 2] {
+    TAKEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
 /// Drains queued fed-heap copies for submission `number` (the staging pieces taken by `number`), so that
 /// `Host::small_and_heap_send` can batch them with the other classes' copies in one send to the copy queue
 /// (`crate::copy_queue::send`); the submission's queue goes behind them where its lists are sent
@@ -1904,6 +1916,11 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         let heap = feed.heap.as_ref()?;
         (queued, heap.card.buffer.clone())
     };
+    #[cfg(feature = "diagnostics")]
+    {
+        TAKEN[0].fetch_add(queued.len() as u64, Ordering::Relaxed);
+        TAKEN[1].fetch_add(queued.iter().map(|q| u64::from(q.pieces)).sum(), Ordering::Relaxed);
+    }
     if crate::event_memory::checking() {
         lie(&queued);
     }
@@ -2037,6 +2054,62 @@ mod staging_tests {
         queue(&mut feed, 50, 60);
         assert!(queued(), "stored when the queue turns non-empty again");
         QUEUED.store(false, Ordering::Release);
+    }
+
+    /// The tests' feed ([`FEED`]) is never filled ([`fill`]): a test that takes its copies as a submission does gives it
+    /// a heap whose card buffer is made on the software adapter, once a test process.
+    fn give_the_feed_a_heap(feed: &mut Feed, device: &ID3D12Device) {
+        if feed.heap.is_some() {
+            return;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: 64 << 10,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a plain description that outlives the call.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.expect("a heap on the software adapter");
+        let buffer =
+            crate::copy_queue::tests::warp_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let card = Box::leak(Box::new(Card { heap: heap.expect("a heap"), buffer, start: 0, end: 256 }));
+        feed.heap = Some(Heap { start: 0, end: 256, card });
+    }
+
+    /// A submission's take of the feed's copies ([`take_for_send`]) answers them with the card buffer: two copies of four
+    /// announced ranges here, three of them joined; an empty queue is taken as nothing. In diagnostics builds the take
+    /// is counted, with the pieces the copies hold, for the copy queue's frame line (`taken_since`), and an empty one is
+    /// not.
+    #[test]
+    fn a_take_answers_the_copies_and_counts_them_with_the_pieces_they_hold() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title = [9u8; 256];
+        let start = title.as_ptr() as usize;
+        let card = {
+            let mut feed = feed();
+            give_the_feed_a_heap(&mut feed, &device);
+            let mut made = Some(crate::staging::tests::warp_arena(&device).0);
+            for (from, to) in [(0, 10), (10, 30), (30, 31), (40, 50)] {
+                assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the arena made");
+            }
+            feed.heap.as_ref().expect("the feed's heap").card.buffer.clone()
+        };
+        #[cfg(feature = "diagnostics")]
+        let counts = || TAKEN.each_ref().map(|c| c.load(Ordering::Relaxed));
+        #[cfg(feature = "diagnostics")]
+        let before = counts();
+        let Some((queued, buffer)) = take_for_send(1) else { panic!("the copies queued are taken") };
+        assert!(buffer == card, "with the card buffer");
+        assert_eq!(queued.iter().map(|q| (q.at, q.len, q.pieces)).collect::<Vec<_>>(), [(0, 31, 3), (40, 10, 1)]);
+        #[cfg(feature = "diagnostics")]
+        let counted = counts();
+        #[cfg(feature = "diagnostics")]
+        assert_eq!([counted[0] - before[0], counted[1] - before[1]], [2, 4], "copies, pieces");
+        assert!(take_for_send(2).is_none(), "nothing queued since");
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(counts(), counted, "an empty take counts nothing");
     }
 
     /// With `LEONIDA_EVENT_MEMORY` off, the hooks in, announcements of the heap do not reach the feed (nothing is

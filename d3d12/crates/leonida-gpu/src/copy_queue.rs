@@ -463,15 +463,19 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
 }
 
 /// The frame line of the copy queue: at most one a second, at the info level, when the heap's copies went to it
-/// ([`wanted`]): per frame, the copies queued by the title's announcements, those sent (after the covered ones
-/// are left out and neighbours joined) and their megabytes, the lists and `ExecuteCommandLists` calls, the
-/// fence signals; the submissions put behind the copies and of them those it had not reached when the wait was
-/// put (the lists' queue then waits on the card); and how long the fence took, from its signal to being seen
-/// reached at the next submission, on average and the longest. (The render's wait itself is not told apart on the
-/// PC: the time from the signal is what the copy queue took to run what it was sent.)
+/// ([`wanted`]): per frame, the copies queued by the title's announcements (in diagnostics builds, of the fed graphics
+/// heap's: the ranges announced, the copies queued once the feed joined adjacent ones, `crate::heapfeed::taken_since`,
+/// and the copies recorded once the copy queue joined them too), those sent
+/// (after the covered ones are left out and neighbours joined) and their megabytes, the lists and
+/// `ExecuteCommandLists` calls, the fence signals; the submissions put behind the copies and of them those it had not
+/// reached when the wait was put (the lists' queue then waits on the card); and how long the fence took, from its
+/// signal to being seen reached at the next submission, on average and the longest. (The render's wait itself is not
+/// told apart on the PC: the time from the signal is what the copy queue took to run what it was sent.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
+    #[cfg(feature = "diagnostics")]
+    let [heap_queued, heap_ranges] = crate::heapfeed::taken_since();
     if c.iter().all(|&v| v == 0) || !crate::event_memory::on() {
         return;
     }
@@ -488,8 +492,19 @@ pub(crate) fn line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |at: usize| (n(k[2 * at]), mb(k[2 * at + 1]));
     let [h, o, t, w] = [0, 1, 2, 3].map(class);
+    // Diagnostics builds: the fed heap's copies asked (one an announced range), queued (adjacent ones joined by the
+    // feed) and recorded (joined by the copy queue too).
+    #[cfg(feature = "diagnostics")]
+    let heap = format!(
+        " (of the fed graphics heap: {:.0} ranges announced, {:.0} copies once adjacent ones were joined, {:.0} recorded)",
+        n(heap_ranges),
+        n(heap_queued),
+        h.0
+    );
+    #[cfg(not(feature = "diagnostics"))]
+    let heap = "";
     tracing::info!(
-        "the fed graphics heap's copy queue per frame: copies queued {:.0}, sent {:.0} ({:.2} MB; {:.0} covered by later \
+        "the fed graphics heap's copy queue per frame: copies queued {:.0}{heap}, sent {:.0} ({:.2} MB; {:.0} covered by later \
          copies left out; sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} ({:.2}), of taken \
          buffers {:.1} ({:.2}), of pieces {:.1} ({:.2})), {:.1} lists, {:.1} sends, {:.1} fence signals; submissions put \
          behind it {:.1}, of them {:.1} with the copies not run yet; fence signal to seen done {:.2} ms on average, \
