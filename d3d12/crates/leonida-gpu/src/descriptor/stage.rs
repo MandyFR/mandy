@@ -3085,4 +3085,93 @@ pub(crate) mod tests {
         assert_eq!(bytes(cpu(region, kept.staged.slot).ptr), bytes(at.ptr), "the staged slot holds the fresh making's descriptor");
         live.end();
     }
+
+    /// A typed view of 12-byte elements off its copy's elements in the fed heap, at the title's making of it in the
+    /// graphics heap (per-frame memory, its record naming it whole), is made in a slot of the thread's set as a fresh
+    /// making makes it (`carry`, `Mine::frame`: `super::super::host::make`, the model's one maker of both): the set
+    /// keeps the buffer on the element's grid (`crate::shadow::Shadow::on_element`), the record carries the slot, a take
+    /// finds it there with the fed heap's copy resolved, and the slot holds the descriptor a fresh making writes. Alone
+    /// in a child process with the event memory on, over a fed heap of the test's below 1 TiB (where a placed view's
+    /// record holds its address, `super::super::words_for`), told as the graphics heap. (It fails where the set keeps
+    /// another buffer than the view is made on.)
+    #[test]
+    fn a_typed_view_off_its_element_in_the_fed_heap_carried_at_its_making_is_framed_on_the_grid() {
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory as mem;
+        const NAME: &str =
+            "descriptor::stage::tests::a_typed_view_off_its_element_in_the_fed_heap_carried_at_its_making_is_framed_on_the_grid";
+        const LEN: usize = 4 << 16;
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
+        }
+        let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_heap) = super::super::host::staged_test_heap() else {
+            return; // no host GPU
+        };
+        let region = heap().expect("a staged region");
+        let host = crate::host::host().expect("a host");
+        // Memory of ours below 1 TiB, kept for the run (a child process of its own: these places are free).
+        let low = [0x00A5_0000_0000usize, 0x00A6_0000_0000, 0x00B5_0000_0000].into_iter().find_map(|at| {
+            // SAFETY: a fresh reservation of ours.
+            let got = unsafe { mem::VirtualAlloc(at as *const _, LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+            (!got.is_null()).then_some(got.cast::<u8>())
+        });
+        let low = low.expect("memory of ours below 1 TiB");
+        // SAFETY: the bytes just committed, kept for the run.
+        let title = unsafe { std::slice::from_raw_parts_mut(low, LEN) };
+        let (start, fed) = crate::heapfeed::fed_over(title, |_| ()).expect("the fed heap");
+        // The graphics heap, as the title reserves it (XMem flags 0x27, `crate::regions::graphics_heap`).
+        crate::regions::reserved(start as usize, LEN, 0, 0x27, mem::PAGE_READWRITE);
+        // R32G32B32_FLOAT from element 2, 100 elements, of the title buffer of 4,096 bytes 65,540 bytes into the copy
+        // (8 bytes past one of its 12-byte elements).
+        let base = start + (64 << 10) + 4;
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (BUFFER, 4096);
+        let mut desc = [0u32; 16];
+        desc[..9].copy_from_slice(&[6, 1, 5768, 0, 2, 0, 100, 0, 0]);
+        (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+        let view = View::Placed(false, resource, desc);
+        let [i, generation] = super::super::words_for(view.clone());
+        assert_eq!(generation >> KIND_SHIFT, PLACED, "named whole");
+        let r = Record { i, generation, carried: carry(&view, i, generation) };
+        let c = carried(&r).expect("its record carries a slot of the thread's set");
+        let (grid, ..) = fed.on_element(base, 12).expect("a buffer on the element's grid");
+        assert!(
+            with_mine(|m| m.set.inner.lock().unwrap_or_else(|e| e.into_inner()).resources.iter().any(|k| k.as_raw() == grid.as_raw())),
+            "the thread's set keeps the grid's buffer"
+        );
+        let mut live = Live::default();
+        live.begin();
+        let Got::Staged(taken) = take(&r, &live) else {
+            panic!("staged");
+        };
+        assert!(matches!(taken.found, Found::Carried) && !taken.made, "found by what the record carries");
+        assert_eq!(taken.index(), c.index);
+        assert!(taken.answer().is_some_and(|((copy, ..), ..)| Arc::ptr_eq(copy, &fed)), "its resolved copy is the fed heap's");
+        // The same view made fresh in a slot of the CPU's.
+        // SAFETY: plain creation and queries of a live heap.
+        let (fresh, step) = unsafe {
+            let fresh: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .expect("a descriptor heap");
+            (fresh, host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize)
+        };
+        // SAFETY: a live heap.
+        let at = unsafe { fresh.GetCPUDescriptorHandleForHeapStart() };
+        let made = super::super::host::make(&view, at, None);
+        assert!(made.as_ref().is_some_and(|(k, _)| k.as_ref().map(Interface::as_raw) == Some(grid.as_raw())), "made fresh on the grid");
+        let bytes = |at: usize| {
+            let mut b = vec![0u8; step];
+            assert!(crate::host::read_into(at as *const u8, &mut b), "a slot's bytes read");
+            b
+        };
+        assert_eq!(bytes(cpu(region, c.slot).ptr), bytes(at.ptr), "the set's slot holds the fresh making's descriptor");
+        live.end();
+    }
 }
