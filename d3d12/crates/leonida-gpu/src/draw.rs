@@ -1219,8 +1219,12 @@ fn in_place_order() -> bool {
 /// submission that reads them, which waits for those copies (`crate::copy_queue::behind`), and the feeds assume the
 /// title does not rewrite bytes a list it submitted still reads; what shaders write into them is declared to the list
 /// before the copy's in-place return (`crate::shadow::Shadow::gpu_writes`), so a record a shader was bound to write
-/// since a batch's pass ends that batch by address, as in a host copy; the title's copies on the card into them end it
-/// in every setting ([`State::copied`]).
+/// since a batch's pass ends that batch by address, as in a host copy. Of the title's copies into them, those the list
+/// makes on the card (`crate::host::HostList::copy_on_card`, event memory's copies between card sides) end the batch
+/// in every setting ([`State::copied`]); the others are not placed in the list (`crate::host::HostList::place_copy`
+/// refuses a destination in place) but done on the CPU at submission (`crate::host::HostList::defer_copy`), before the
+/// copies that go up ahead of the list's submission, so the batch's pass and the execution both read what they wrote,
+/// and they end no batch.
 fn card_side_alone() -> bool {
     crate::asked!("LEONIDA_CLAMP_CARD_SIDE_ALONE")
 }
