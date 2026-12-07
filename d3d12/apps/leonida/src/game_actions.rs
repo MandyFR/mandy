@@ -216,6 +216,56 @@ const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
 /// the world's coordinates SET_ENTITY_COORDS takes: a place read at +0x70 and set through the native was elsewhere
 /// (run d195, the player in the bay far from the deck the numbers were read on).
 const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+/// The model natives a vehicle spawn waits through ([`SpawnWait`]), same database: REQUEST_MODEL (a model and a
+/// flag), HAS_MODEL_LOADED, SET_MODEL_AS_NO_LONGER_NEEDED, IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE (a model each).
+/// Not checked: that they take the same 64-bit key as the title's vehicle spawn.
+const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
+const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
+const SET_MODEL_AS_NO_LONGER_NEEDED: u64 = 0xD742_B065_B526_9106;
+const IS_MODEL_IN_CDIMAGE: u64 = 0x8E93_0071_290C_4928;
+const IS_MODEL_A_VEHICLE: u64 = 0xD218_24F5_CAB0_9D98;
+
+/// How many of the title's updates a spawn waits for its model before it spawns anyway (as it did before it waited:
+/// the title's spawn then waits for the model itself, on this thread).
+const SPAWN_MODEL_WAIT_UPDATES: u64 = 300;
+
+/// What a waiting spawn does at an update ([`SpawnWait::step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpawnStep {
+    /// Not yet: asked again next update.
+    Wait,
+    /// Spawn now; `loaded`: whether the title reported the model loaded.
+    Spawn { loaded: bool },
+}
+
+/// A spawn the title's thread has taken and that waits for its model, from the update it was asked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpawnWait {
+    key: u64,
+    asked_at: u64,
+    /// Whether REQUEST_MODEL was called for it; if not, it spawns at once, as before it waited.
+    requested: bool,
+}
+
+impl SpawnWait {
+    /// `loaded`: what HAS_MODEL_LOADED answered at update `frame`, `None` when it could not be asked.
+    fn step(&self, loaded: Option<bool>, frame: u64) -> SpawnStep {
+        match loaded {
+            Some(true) => SpawnStep::Spawn { loaded: true },
+            None => SpawnStep::Spawn { loaded: false },
+            Some(false) if self.waited(frame) >= SPAWN_MODEL_WAIT_UPDATES => SpawnStep::Spawn { loaded: false },
+            Some(false) => SpawnStep::Wait,
+        }
+    }
+
+    fn waited(&self, frame: u64) -> u64 {
+        frame.saturating_sub(self.asked_at)
+    }
+}
+
+/// The spawns waiting for their models, oldest first: only the first is looked at, so they spawn in the order asked
+/// (the last one made is the vehicle a script reads).
+static SPAWN_WAITS: Mutex<VecDeque<SpawnWait>> = Mutex::new(VecDeque::new());
 
 /// The most argument slots a native call passes.
 const NATIVE_SLOTS: usize = 32;
@@ -748,24 +798,22 @@ impl Game {
                 Ok(format!("ped at {here:?}: its position is written as {to:?} for {frames} frames"))
             }
             Request::Spawn(key) => {
-                // Taken now, done or not: the next vehicle read is this spawn's, or the one there was.
-                {
+                // The title's spawn waits on this thread until the model is loaded, which with a low streaming
+                // budget never came (a freeze): the model is asked for first and the spawn done once it is loaded,
+                // at a later update ([`Game::step_spawn_waits`]). Still pending for a script until then.
+                let checked = self.ped().ok_or("no player").map_err(String::from).and_then(|_| self.spawn_function());
+                if let Err(why) = checked {
+                    // Taken, not done: the next vehicle read is the one there was.
                     let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
                     spawned.pending = spawned.pending.saturating_sub(1);
+                    return Err(why);
                 }
-                self.ped().ok_or("no player")?;
-                let spawn = self.spawn_function()?;
-                let call: unsafe extern "win64" fn(u64) =
-                    // SAFETY: the function the title's vehicle cheats call, taken from their code.
-                    unsafe { std::mem::transmute(spawn) };
-                // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
-                unsafe { call(key) };
-                // The vehicle before is gone or going: the next one read is this spawn's.
-                let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
-                (spawned.id, spawned.reference) = (0, None);
-                // SAFETY: on the title's thread, from the deferred call.
-                unsafe { effects::spawned(self, frame) };
-                Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
+                // SAFETY: forwarded from this function's contract.
+                let (requested, asked) = unsafe { self.ask_for_model(key) };
+                SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner()).push_back(SpawnWait { key, asked_at: frame, requested });
+                // SAFETY: forwarded from this function's contract; it may spawn at once, the model there already.
+                unsafe { self.step_spawn_waits(frame) };
+                Ok(format!("vehicle {key:#018x}: {asked}"))
             }
             Request::God(on) => {
                 GOD.store(on, Ordering::Relaxed);
@@ -818,6 +866,95 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
         }
+    }
+
+    /// Asks the title to stream the model of `key` (REQUEST_MODEL); whether it was asked, and a line for the log.
+    /// IS_MODEL_IN_CDIMAGE and IS_MODEL_A_VEHICLE, when found, are looked at first: a key they do not know spawns at
+    /// once, as before (not refused: that they take the spawn's key is not checked).
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn ask_for_model(&self, key: u64) -> (bool, String) {
+        for (hash, name) in [(IS_MODEL_IN_CDIMAGE, "IS_MODEL_IN_CDIMAGE"), (IS_MODEL_A_VEHICLE, "IS_MODEL_A_VEHICLE")] {
+            if self.natives.find(hash).is_none() {
+                continue;
+            }
+            // SAFETY: forwarded from this function's contract; the native takes a model.
+            if let Ok(out) = unsafe { self.native(hash, &[key]) }
+                && out[0] as u32 == 0
+            {
+                return (false, format!("{name} says no: spawned at once, without waiting for the model"));
+            }
+        }
+        // SAFETY: as above; REQUEST_MODEL takes a model and a flag.
+        match unsafe { self.native(REQUEST_MODEL, &[key, 0]) } {
+            Ok(_) if self.natives.find(HAS_MODEL_LOADED).is_some() => {
+                (true, format!("model asked of the title; the spawn waits for it (at most {SPAWN_MODEL_WAIT_UPDATES} updates)"))
+            }
+            Ok(_) => (true, "model asked of the title; HAS_MODEL_LOADED not found: spawned at once".into()),
+            Err(why) => (false, format!("{why}: spawned at once, without waiting for the model")),
+        }
+    }
+
+    /// Spawns the waiting vehicles whose model is loaded, or that waited long enough, in the order asked; the first
+    /// one still waiting stops the rest until a later update.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn step_spawn_waits(&self, frame: u64) {
+        loop {
+            // Only this thread changes the list: the first one copied out, the lock not held across the title's code.
+            let Some(wait) = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner()).front().copied() else { return };
+            let loaded = if wait.requested {
+                // SAFETY: forwarded from this function's contract; HAS_MODEL_LOADED takes a model.
+                unsafe { self.native(HAS_MODEL_LOADED, &[wait.key]) }.ok().map(|out| out[0] as u32 != 0)
+            } else {
+                None
+            };
+            let SpawnStep::Spawn { loaded } = wait.step(loaded, frame) else { return };
+            SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            let waited = wait.waited(frame);
+            let how = match (wait.requested, loaded) {
+                (true, true) => format!("model reported loaded after {waited} updates"),
+                (true, false) => format!("model not reported loaded after {waited} updates: spawned anyway"),
+                (false, _) => "model not waited for".to_owned(),
+            };
+            // SAFETY: forwarded from this function's contract.
+            match unsafe { self.spawn_now(wait.key, frame) } {
+                Ok(line) => log(&format!("update {frame}: {line}; {how}")),
+                Err(why) => log(&format!("update {frame}: vehicle {:#018x} not spawned: {why}; {how}", wait.key)),
+            }
+            if wait.requested {
+                // SAFETY: as above; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
+                let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
+            }
+        }
+    }
+
+    /// The title's vehicle spawn with `key`, as its vehicle cheats call it.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn spawn_now(&self, key: u64, frame: u64) -> Result<String, String> {
+        // Taken now, done or not: the next vehicle read is this spawn's, or the one there was.
+        {
+            let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+            spawned.pending = spawned.pending.saturating_sub(1);
+        }
+        self.ped().ok_or("no player")?;
+        let spawn = self.spawn_function()?;
+        let call: unsafe extern "win64" fn(u64) =
+            // SAFETY: the function the title's vehicle cheats call, taken from their code.
+            unsafe { std::mem::transmute(spawn) };
+        // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
+        unsafe { call(key) };
+        // The vehicle before is gone or going: the next one read is this spawn's.
+        let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        (spawned.id, spawned.reference) = (0, None);
+        drop(spawned);
+        // SAFETY: on the title's thread, from the deferred call.
+        unsafe { effects::spawned(self, frame) };
+        Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
     }
 
     /// The player's place in the world ([`GET_ENTITY_COORDS`] on PLAYER_PED_ID's reference).
@@ -1064,6 +1201,11 @@ impl Game {
                 Err(why) => log(&format!("update {frame}: {request:?} not done: {why}")),
             }
         }
+        // Spawns waiting for their model: looked at every update while there are any.
+        if SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner()).front().is_some_and(|w| w.asked_at < frame) {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { self.step_spawn_waits(frame) };
+        }
         // SAFETY: forwarded from this function's contract.
         unsafe { self.keep_spawned() };
         if SAMPLE.swap(false, Ordering::Relaxed)
@@ -1127,6 +1269,8 @@ fn work_waits(frame: u64) -> bool {
     asked
         || SAMPLE.load(Ordering::Relaxed)
         || WARP.try_lock().is_ok_and(|w| w.is_some())
+        // A spawn waiting for its model: asked about every update (the list is only taken on the title's thread).
+        || SPAWN_WAITS.try_lock().is_ok_and(|w| !w.is_empty())
         // A script reads the spawned vehicle: kept up as the rest.
         || (frame.is_multiple_of(30) && SPAWNED.try_lock().is_ok_and(|s| s.wanted))
         // What is kept up is looked at twice a second or so.
@@ -1685,6 +1829,48 @@ mod spawn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Steps a wait asked at update 10 through `answers` (one per update from 11 on): the update it spawned at and
+    /// whether the model was loaded then.
+    fn run_wait(requested: bool, answers: impl Fn(u64) -> Option<bool>) -> (u64, bool) {
+        let wait = SpawnWait { key: 0x10d3, asked_at: 10, requested };
+        for frame in 11..10 + SPAWN_MODEL_WAIT_UPDATES * 2 {
+            if let SpawnStep::Spawn { loaded } = wait.step(answers(frame), frame) {
+                return (frame, loaded);
+            }
+        }
+        panic!("the wait never ended");
+    }
+
+    #[test]
+    fn a_spawn_waits_for_its_model_then_spawns() {
+        // Loaded at the fifth update after it was asked: spawned then, not before.
+        assert_eq!(run_wait(true, |frame| Some(frame >= 15)), (15, true));
+        let wait = SpawnWait { key: 1, asked_at: 10, requested: true };
+        assert_eq!(wait.step(Some(false), 14), SpawnStep::Wait);
+    }
+
+    #[test]
+    fn a_model_loaded_already_spawns_at_once() {
+        let wait = SpawnWait { key: 1, asked_at: 10, requested: true };
+        assert_eq!(wait.step(Some(true), 10), SpawnStep::Spawn { loaded: true });
+        assert_eq!(run_wait(true, |_| Some(true)), (11, true));
+    }
+
+    #[test]
+    fn a_model_never_loaded_spawns_anyway_at_the_timeout() {
+        assert_eq!(run_wait(true, |_| Some(false)), (10 + SPAWN_MODEL_WAIT_UPDATES, false));
+        let wait = SpawnWait { key: 1, asked_at: 10, requested: true };
+        assert_eq!(wait.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES - 1), SpawnStep::Wait);
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_asked_about_spawns_at_once() {
+        // HAS_MODEL_LOADED not callable, or REQUEST_MODEL not called: as before the wait.
+        let wait = SpawnWait { key: 1, asked_at: 10, requested: true };
+        assert_eq!(wait.step(None, 10), SpawnStep::Spawn { loaded: false });
+        assert_eq!(run_wait(false, |_| None), (11, false));
+    }
 
     #[test]
     fn a_scripts_results_go_to_it_alone_and_the_oldest_go_past_the_cap() {
