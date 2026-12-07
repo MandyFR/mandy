@@ -3786,6 +3786,9 @@ impl HostHeap {
             let stale = self.note_buffer(index, Some(&view), true);
             let (kept, cast_serial) = make_twinned_info(&view, self.at(index), None);
             if let Some(kept) = kept {
+                if let Some(mark) = structure_mark(&view, true, crate::hwrt::active()) {
+                    self.write_stride(index, mark);
+                }
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -5259,6 +5262,10 @@ impl HostHeap {
                 // (`note_buffer` wrote the word without it: write before publishing `put`/`twin_made`.)
                 self.write_stride(index, with_twin_bias(view_stride_word(&view), bias));
             }
+            // (After the descriptor, before `put`: a program traces the slot only where the mark is.)
+            if let Some(mark) = structure_mark(&view, is_made, crate::hwrt::active()) {
+                self.write_stride(index, mark);
+            }
             if !is_made && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -5283,6 +5290,9 @@ impl HostHeap {
                 null_for(&view, self.at(index));
             }
             let is_made = kept.is_some();
+            if let Some(mark) = structure_mark(&view, is_made, crate::hwrt::active()) {
+                self.write_stride(index, mark);
+            }
             self.put(index);
             self.twin_made(index, is_made && twinned(&view));
             self.keep(index, kept.flatten());
@@ -5343,6 +5353,8 @@ impl HostHeap {
             }
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            // (The slot may not have been made at its mirror: no host structure, no mark, then.)
+            self.write_stride(index, leonida_shader::emit::SLOT_STRIDE_STRUCTURE);
             self.put(index);
             self.keep(index, Some(kept.clone()));
         }
@@ -5643,6 +5655,16 @@ fn tlas_view_va(view: &View) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+/// The [`leonida_shader::emit::SLOT_STRIDES`] word of a slot whose descriptor is a host
+/// ray-tracing structure's ([`leonida_shader::emit::SLOT_STRIDE_STRUCTURE`]): `view` is a console
+/// structure's, the host made it (`made`) and hardware ray tracing is on (`hw_rt`). None for any
+/// other slot, which keeps the word [`HostHeap::note_buffer`] wrote: a lifted ray query that picks
+/// its structure from the heap traces a slot only where this mark is, never a buffer's or a
+/// texture's descriptor, nor a slot left null.
+fn structure_mark(view: &View, made: bool, hw_rt: bool) -> Option<u32> {
+    (made && hw_rt && tlas_view_va(view).is_some()).then_some(leonida_shader::emit::SLOT_STRIDE_STRUCTURE)
 }
 
 /// A view of the host structure at `host_va`.
@@ -10230,5 +10252,49 @@ mod bake_flip_tests {
         // A buffer view (dimension 1) is not a texture's.
         let mut v = srv(1, [9, 9, 9, 9]);
         assert!(view_in_range(1, 1, &mut v, 4, false) && v == srv(1, [9, 9, 9, 9]));
+    }
+}
+
+#[cfg(test)]
+mod structure_mark_tests {
+    use super::*;
+
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    const MARK: u32 = leonida_shader::emit::SLOT_STRIDE_STRUCTURE;
+
+    /// A shader view of no resource, of `dimension`, whose description holds `va`.
+    fn view(dimension: u32, va: u64) -> View {
+        let mut desc = [0u32; 10];
+        desc[1] = dimension;
+        desc[4] = va as u32;
+        desc[5] = (va >> 32) as u32;
+        View::Shader(0, Some(desc))
+    }
+
+    /// Only a slot whose descriptor is a host structure's has the mark a lifted ray query looks
+    /// for before it traces a slot it picked from the heap.
+    #[test]
+    fn only_a_slot_made_of_a_structure_s_view_has_the_mark() {
+        let structure = view(STRUCTURE, 0x12_3456_7000);
+        assert_eq!(structure_mark(&structure, true, true), Some(MARK));
+        assert_eq!(structure_mark(&structure, false, true), None, "not made: the slot is null");
+        assert_eq!(structure_mark(&structure, true, false), None, "without hardware ray tracing no slot is a structure's");
+        assert_eq!(structure_mark(&view(STRUCTURE, 0), true, true), None, "a structure's view of no address");
+        const BUFFER: u32 = 1;
+        assert_eq!(structure_mark(&view(BUFFER, 0x12_3456_7000), true, true), None, "a buffer's view");
+        assert_eq!(structure_mark(&View::Constant(0x12_3456_7000, 256), true, true), None);
+    }
+
+    /// The mark is the word of no other slot: a structure's view has no stride of its own (its word
+    /// was 0 before, an empty slot's), and the mark is no buffer's stride with or without kind and
+    /// bias bits, nor a constant buffer's mark.
+    #[test]
+    fn the_mark_is_no_other_slot_s_word() {
+        use leonida_shader::emit::{SLOT_STRIDE_CONSTANT, VIEW_BIAS_MASK, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        assert_eq!(view_stride(&view(STRUCTURE, 0x12_3456_7000)), None);
+        const { assert!(MARK != 0 && MARK != SLOT_STRIDE_CONSTANT) };
+        const { assert!(MARK & (VIEW_BIAS_MASK | VIEW_INTEGER | VIEW_SIGNED) == 0) };
+        // (A console buffer's stride field has 14 bits.)
+        const { assert!(MARK & VIEW_STRIDE_BITS > 1 << 14) };
     }
 }

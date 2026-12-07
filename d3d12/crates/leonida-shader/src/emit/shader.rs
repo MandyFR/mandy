@@ -95,6 +95,13 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// with the whole dword.)
 pub const SLOT_STRIDE_CONSTANT: u32 = VIEW_STRIDE_BITS;
 
+/// The [`SLOT_STRIDES`] dword of a slot that shows a ray-tracing structure of the host
+/// (`LEONIDA_HW_RT=1`): a stride no buffer has, no kind or bias bits, compared with the whole dword.
+/// The host writes it once the slot's descriptor is the structure's, and a lifted ray query whose
+/// structure the program picks from the heap traces only where it is
+/// (`rayquery.rs`, `slot_shows_structure`).
+pub const SLOT_STRIDE_STRUCTURE: u32 = VIEW_STRIDE_BITS - 1;
+
 /// Whether [`SLOT_STRIDE_CONSTANT`] is in use: read once, by the host and
 /// the translator alike.
 pub fn constant_marks() -> bool {

@@ -551,3 +551,87 @@ fn a_guarded_miss_keeps_tmax_and_zeroes_only_the_hit_and_barycentrics() {
     assert!(!zeroed(K::CommittedRayT), "t stays TMax");
     assert!(!zeroed(K::CommittedFrontFace) && !zeroed(K::IterOverflowZero));
 }
+
+/// What the host's table says of six slots, for [`slot_guard_program`]: nothing, a structure, a
+/// buffer of 16-byte elements, a constant buffer's mark, a structure's mark with a raw twin's bias
+/// bits (no such word is written: the whole dword is compared), a structure again.
+const SLOT_WORDS: [(u32, bool); 6] = [
+    (0, false),
+    (super::SLOT_STRIDE_STRUCTURE, true),
+    (16, false),
+    (super::SLOT_STRIDE_CONSTANT, false),
+    (super::SLOT_STRIDE_STRUCTURE | 4 << super::VIEW_BIAS_SHIFT, false),
+    (super::SLOT_STRIDE_STRUCTURE, true),
+];
+
+/// A compute program that asks of each slot of [`SLOT_WORDS`] whether it shows a structure, with the
+/// lifted query's own test, and stores 1 or 0. (The host's table has a word for every index the test
+/// clamps to; the one here has these alone, so no slot behind them is asked.)
+fn slot_guard_program() -> HostShader {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let entry = s.entry;
+    let uav = s.root_uav_handle(0);
+    let (i32t, void) = (s.t.i32, s.t.void);
+    let (mask4, align) = (s.m.i8(15), s.m.i32(4));
+    let (one, zero) = (s.m.i32(1), s.m.i32(0));
+    for n in 0..SLOT_WORDS.len() as u32 {
+        let slot = s.m.i32(n);
+        let shown = super::lower::rayquery::slot_shows_structure(&mut s, entry, slot);
+        let word = s.m.select(entry, shown, one, zero);
+        let at = s.m.i32(16 * n);
+        let undef = s.m.undef(i32t);
+        s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at, undef, word, word, word, word, mask4, align]);
+    }
+    s.m.terminate(entry, Term::Ret);
+    HostShader {
+        half_views: Vec::new(),
+        mesh_out: None,
+        stage: HwStage::Cs,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![super::SLOT_TABLE_STRIDES],
+        root_uavs: vec![0],
+        root_indexed_views: Vec::new(),
+        ray_queries: Default::default(),
+    }
+}
+
+/// A ray query whose structure the program picks from the heap traces a slot only where the host's
+/// word for it is a structure's mark: not a buffer's, a constant buffer's nor an empty slot's. Run on
+/// WARP (and the hardware adapter).
+#[test]
+fn the_slot_guard_tells_the_slots_that_show_a_structure() {
+    use super::host::{Dispatch, Host, Root};
+    let mut shader = slot_guard_program();
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(&mut shader.dxil).expect("dxil.dll accepts the guard's program"),
+        Err(e) => {
+            eprintln!("no dxil.dll ({e}): the guard's program is not signed, not run");
+            return;
+        }
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let words: Vec<u32> = SLOT_WORDS.iter().map(|&(word, _)| word).collect();
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let table = super::host::strides_root(&shader, words.clone()).expect("the program reads the table of the slots' words");
+        let roots = vec![(0, Root::Constants(vec![0])), (1, Root::Uav(4 * SLOT_WORDS.len() as u32)), table];
+        let out = host
+            .dispatch(&root, &pso, &Dispatch { roots, views: &[], samplers: &[], groups: [1, 1, 1] })
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        for (n, &(word, shown)) in SLOT_WORDS.iter().enumerate() {
+            assert_eq!(out[0][4 * n], u32::from(shown), "{label}: slot {n}, word {word:#x}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
