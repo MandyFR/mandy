@@ -32,6 +32,15 @@ dakisback2 ecc49d5b and 72f8316a), GPL-3.0, and fitted to this tree:
 - the log has, per ray-tracing program, "ray queries lifted N of M ..., fell back: <reason>", and every 5 s
   "ray queries: lifted shaders N, partly N, fell back N (software)" and "hardware RT: BLAS live ...".
 
+Barriers of the structure work (`hwrt.rs`, `uav_barriers_for`): a wave of bottom-level builds ends with a UAV
+barrier on each structure it built and on its scratch, a top-level build with one on the structure and its scratch
+(past 64 distinct buffers, one global barrier stands for them). Global barriers are left only where the writes
+before are the title's, through its shadows and title memory by address rather than resources known here
+(`title_writes_barrier`): before the instance remap of a top level, and before a batch of bottom levels only when
+one of its builds reads a title buffer as it is (packed vertices, a transform, boxes); a batch whose inputs are all
+copies made here (sanitised floats, clamped or decoded indices, quant24 positions) has none. The 5 s line "hardware
+RT inputs" counts both kinds.
+
 `LEONIDA_HW_RT_REFIT=0` builds dynamic bottom levels whole every time; `LEONIDA_HW_RT_WHY=1` (`=2`: more) logs why
 a loop is not lifted; `LEONIDA_HW_RT_LIFT=0` keeps the structure work and lifts no loop (every ray misses).
 `LEONIDA_HW_RT_COPY_BACK=1` copies every shader write back to title memory, as VIctory-NVIDIA does with it (there,

@@ -1523,6 +1523,92 @@ impl Drop for Feedback {
     }
 }
 
+// ---------------------------------------------------------------------------
+// UAV barriers on the buffers the structure work wrote
+// ---------------------------------------------------------------------------
+
+/// Past this many distinct buffers, one global UAV barrier stands for the
+/// barriers on each: a long list costs the driver more than the wait it
+/// saves.
+const TARGETED_BARRIERS_MOST: usize = 64;
+
+/// Which of `written` (raw resource pointers, in order) get a UAV barrier of
+/// their own: the first of each distinct one; `None` past `most` distinct
+/// ones (one global barrier instead). Empty when nothing was written.
+fn barrier_targets(written: &[*mut std::ffi::c_void], most: usize) -> Option<Vec<usize>> {
+    let mut picked: Vec<usize> = Vec::new();
+    for (i, &raw) in written.iter().enumerate() {
+        if raw.is_null() || picked.iter().any(|&j| written[j] == raw) {
+            continue;
+        }
+        if picked.len() == most {
+            return None;
+        }
+        picked.push(i);
+    }
+    Some(picked)
+}
+
+/// A UAV barrier on `resource` alone, or on every resource (`None`): the
+/// writes before it to that resource (an acceleration structure build into
+/// it, a dispatch writing it) are done before what follows reads or writes it.
+fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer (or none); the barrier never releases it.
+                pResource: resource.map_or(std::mem::ManuallyDrop::new(None), |r| unsafe {
+                    std::mem::transmute_copy(r)
+                }),
+            }),
+        },
+    }
+}
+
+/// The UAV barriers that complete the writes into `written` ([`barrier_targets`]):
+/// one per distinct buffer, or one global barrier past [`TARGETED_BARRIERS_MOST`].
+fn uav_barriers_for(written: &[&ID3D12Resource]) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let raws: Vec<*mut std::ffi::c_void> = written.iter().map(|r| r.as_raw()).collect();
+    match barrier_targets(&raws, TARGETED_BARRIERS_MOST) {
+        Some(picked) => picked.into_iter().map(|i| uav_barrier(Some(written[i]))).collect(),
+        None => {
+            BARRIERS[1].fetch_add(1, Ordering::Relaxed);
+            vec![uav_barrier(None)]
+        }
+    }
+}
+
+/// UAV barriers of the structure work since the start: 0 on one buffer each,
+/// 1 global ones (past [`TARGETED_BARRIERS_MOST`] buffers, or where the
+/// writes before are the title's, through resources not known here).
+static BARRIERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Records `barriers` (none: nothing) and counts those on one buffer.
+fn record_barriers(list4: &ID3D12GraphicsCommandList4, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    if barriers.is_empty() {
+        return;
+    }
+    // SAFETY: `Type` says which union member is set.
+    let targeted = barriers
+        .iter()
+        .filter(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && unsafe { b.Anonymous.UAV.pResource.is_some() })
+        .count();
+    BARRIERS[0].fetch_add(targeted as u64, Ordering::Relaxed);
+    // SAFETY: open list; the resources named are kept on it by the caller.
+    unsafe { list4.ResourceBarrier(barriers) };
+}
+
+/// The title's writes before the structure work (skinning, instance
+/// transforms) reach the buffers it reads through shadows and title memory
+/// by address, not through resources known here: one global UAV barrier.
+fn title_writes_barrier(list4: &ID3D12GraphicsCommandList4) {
+    BARRIERS[1].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: open list.
+    unsafe { list4.ResourceBarrier(&[uav_barrier(None)]) };
+}
+
 /// The sanitised copies of one BLAS batch: pieces of [`LeasePool`] filled in
 /// turn, 16-byte aligned.
 #[derive(Default)]
@@ -2049,7 +2135,14 @@ struct PreparedBlas<'a> {
     topology: Vec<u64>,
     patches: Vec<(usize, u8)>,
     postbuild: &'a [(u64, u32)],
+    /// A geometry's build reads a title buffer's shadow as it is (packed
+    /// vertices, a transform, boxes), not a copy made here.
+    reads_title: bool,
 }
+
+/// Bit of what `prepare_triangles` gives besides the staged addresses: the
+/// build reads a title buffer's shadow as it is.
+const READS_TITLE: u8 = 8;
 
 struct ReadyBlas<'a> {
     was_update_req: bool,
@@ -2380,7 +2473,8 @@ pub(crate) fn report_line(frames: f64) {
     tracing::info!(
         "hardware RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {}, geometries \
          given inactive in their place {}, with indices past their vertex count {}; build memory pieces made {} \
-         ({} MB), spare {} MB; readable_len: {} calls ({} probed), {} probes, {} VirtualQuery calls, {} us",
+         ({} MB), spare {} MB; UAV barriers on one buffer {}, global {}; readable_len: {} calls ({} probed), {} \
+         probes, {} VirtualQuery calls, {} us",
         z(0),
         z(1),
         z(2),
@@ -2388,6 +2482,8 @@ pub(crate) fn report_line(frames: f64) {
         z(4),
         z(5) >> 20,
         spare >> 20,
+        BARRIERS[0].load(Ordering::Relaxed),
+        BARRIERS[1].load(Ordering::Relaxed),
         r(0),
         r(1),
         r(2),
@@ -3148,13 +3244,9 @@ impl HwRtManager {
         }
         // The wave's own scratch: no other list, nor another execution of
         // this one in flight, builds in it.
-        let Some((_, scratch_base)) = self.lease(list, wave_scratch) else {
+        let Some((scratch, scratch_base)) = self.lease(list, wave_scratch) else {
             wave.clear();
             return;
-        };
-        let uav_barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            ..Default::default()
         };
 
         for r in wave.iter() {
@@ -3186,9 +3278,15 @@ impl HwRtManager {
                 );
             }
         }
-        // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
-        // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        // The wave's builds and refits are done before anything reads their
+        // structures (a refit or copy of the next wave, a postbuild answer,
+        // a TLAS build) or builds in their scratch again: a UAV barrier on
+        // each structure built and on the wave's scratch, nothing else (the
+        // title's buffers are not written here).
+        let mut written: Vec<&ID3D12Resource> = wave.iter().map(|r| &r.dest_as.buffer).collect();
+        written.push(&scratch);
+        record_barriers(list4, &uav_barriers_for(&written));
+        drop(written);
         STATS[11].fetch_add(1, Ordering::Relaxed);
         if refit_sources_built() {
             let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
@@ -3299,14 +3397,16 @@ impl HwRtManager {
             0
         };
 
-        let uav_barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            ..Default::default()
-        };
-        // Ensure prior skinning/compute writes to VBs/IBs and prior BLAS builds
-        // are visible to this batch.
-        // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        // A build that reads a title buffer's shadow as it is (packed
+        // vertices, a transform, boxes) must see the title's writes to it
+        // just before (skinning): those come through resources not known
+        // here, so one global barrier, only then. The copies made here are
+        // ready already (the sanitised ones by their transition in
+        // `flush_blas_batch`, the staged ones in upload memory), and the
+        // structures of earlier waves by the barriers at the end of each.
+        if prepared.iter().any(|p| p.reads_title) {
+            title_writes_barrier(list4);
+        }
 
         const ALLOW_UPDATE: i32 =
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
@@ -3701,6 +3801,7 @@ impl HwRtManager {
                 Vec::with_capacity(b.geometries.len());
             let mut topology: Vec<u64> = Vec::with_capacity(b.geometries.len());
             let mut patches: Vec<(usize, u8)> = Vec::new();
+            let mut reads_title = false;
 
             // Every geometry of the title's keeps its place (`GeometryIndex`):
             // one that cannot be given is given inactive.
@@ -3710,6 +3811,7 @@ impl HwRtManager {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
                         match self.prepare_triangles(list, &list4, bound, b, g, &mut stage, &mut work, was_update_req) {
                             Some((desc, staged)) => {
+                                reads_title |= staged & READS_TITLE != 0;
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -3727,9 +3829,13 @@ impl HwRtManager {
                         }
                     }
                     OwnedGeometry::Aabbs { flags: gflags, count, start_address, stride } => {
-                        let desc = self
-                            .prepare_aabbs(list, gflags, count, start_address, stride)
-                            .unwrap_or_else(|| self.inactive_geometry(false, gflags));
+                        let desc = match self.prepare_aabbs(list, gflags, count, start_address, stride) {
+                            Some(desc) => {
+                                reads_title = true;
+                                desc
+                            }
+                            None => self.inactive_geometry(false, gflags),
+                        };
                         host_geoms.push(desc);
                         topology.push(0);
                     }
@@ -3746,6 +3852,7 @@ impl HwRtManager {
                     topology,
                     patches,
                     postbuild: &b.postbuild,
+                    reads_title,
                 });
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
@@ -3795,7 +3902,8 @@ impl HwRtManager {
 
     /// A triangle geometry as the build is given it, and which of its
     /// addresses are offsets into `stage` (bits: 1 vertices, 2 indices, 4
-    /// transform); `None` if it cannot be given. Indices are in range of the
+    /// transform; [`READS_TITLE`]: the build reads a title shadow as it is);
+    /// `None` if it cannot be given. Indices are in range of the
     /// vertex count given and positions sane whatever the title's buffers
     /// hold: decoded on the CPU with [`sane_triangle`] / [`sane_position`],
     /// else copied on the card (`clamp_ib`, `copy_vb`) at every build and
@@ -4040,6 +4148,10 @@ impl HwRtManager {
         // Float positions from the title's buffer: copied on the card with
         // those not finite or farther than 1e10 made NaN (an inactive
         // triangle). Packed formats cannot hold such values.
+        if !vb_staged && !matches!(vfmt, DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT) {
+            // Packed positions are read from the title's shadow as they are.
+            staged |= READS_TITLE;
+        }
         if !vb_staged && matches!(vfmt, DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT) {
             if vcount_eff > SANITIZE_MOST {
                 return None;
@@ -4060,6 +4172,7 @@ impl HwRtManager {
                 list.keep(&sh.buffer);
                 let tx = sh.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
+                    staged |= READS_TITLE;
                     tx
                 } else if let Some(bytes) = transform_bytes(transform3x4) {
                     let tx_off = align_stage(stage);
@@ -4116,10 +4229,6 @@ impl HwRtManager {
         let started = std::time::Instant::now();
         let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
         let mut flags = pc_build_flags(b.flags, want_compaction);
-        let uav_barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            ..Default::default()
-        };
         {
             // --- TLAS BUILD ---
             // Always perform full TLAS rebuild (fast on RT cores, avoids stale
@@ -4222,9 +4331,14 @@ impl HwRtManager {
                         }),
                     },
                 };
+                // The title's instances (its transforms written just before)
+                // come through its shadow and title memory by address: one
+                // global barrier ([`title_writes_barrier`]). The remap's own
+                // outputs are pieces of this list's and the counts buffer,
+                // which its transitions order.
+                title_writes_barrier(&list4);
                 // SAFETY: open list, live buffers kept on list, the title's binding is set again after it (`bound`).
                 unsafe {
-                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
@@ -4266,7 +4380,7 @@ impl HwRtManager {
             let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
             // SAFETY: valid inputs and out pointer.
             unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-            let Some((_, scratch_va)) = self.lease(list, info.ScratchDataSizeInBytes) else {
+            let Some((scratch, scratch_va)) = self.lease(list, info.ScratchDataSizeInBytes) else {
                 return;
             };
             let Some(dest_as) = self.alloc_or_reuse_as(
@@ -4295,6 +4409,9 @@ impl HwRtManager {
                     },
                     None,
                 );
+                // The TLAS is built before a trace reads it or a postbuild
+                // answer is emitted: a barrier on it and on its scratch.
+                let mut after = uav_barriers_for(&[&dest_as.buffer, &scratch]);
                 if let Some(ref dst_inst_buf) = dst_inst_used {
                     let inst_to_uav = D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -4310,10 +4427,9 @@ impl HwRtManager {
                             ),
                         },
                     };
-                    list4.ResourceBarrier(&[uav_barrier, inst_to_uav]);
-                } else {
-                    list4.ResourceBarrier(&[uav_barrier]);
+                    after.push(inst_to_uav);
                 }
+                record_barriers(&list4, &after);
             }
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -5324,7 +5440,7 @@ mod tests {
         }
     }
 
-    use super::{FAR_BITS, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, sane_position, sane_triangle};
+    use super::{FAR_BITS, barrier_targets, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, sane_position, sane_triangle};
     use super::{Backlog, BlasJob, Budget, Caps, Remap, chunks, remap_lookup, table_entries};
     use std::collections::HashSet;
     use leonida_shader::emit::RayQueries;
@@ -5489,6 +5605,22 @@ mod tests {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
         }
+    }
+
+    #[test]
+    fn a_barrier_goes_on_each_written_buffer_once_and_past_the_most_one_global() {
+        let p = |n: usize| n as *mut std::ffi::c_void;
+        // Each distinct buffer once, in order; a null one never.
+        assert_eq!(barrier_targets(&[p(16), p(32), p(16), p(0), p(48), p(32)], 64), Some(vec![0, 1, 4]));
+        // Nothing written: no barrier at all.
+        assert_eq!(barrier_targets(&[], 64), Some(vec![]));
+        // As many as the most: each its own; one more: a global barrier.
+        let many: Vec<_> = (1..=4).map(|i| p(i * 16)).collect();
+        assert_eq!(barrier_targets(&many, 4), Some(vec![0, 1, 2, 3]));
+        let more: Vec<_> = (1..=5).map(|i| p(i * 16)).collect();
+        assert_eq!(barrier_targets(&more, 4), None);
+        // Repeats do not count towards the most.
+        assert_eq!(barrier_targets(&[p(16), p(16), p(16), p(32)], 2), Some(vec![0, 3]));
     }
 
     #[test]
