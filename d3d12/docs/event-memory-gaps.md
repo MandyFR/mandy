@@ -90,9 +90,16 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   the copy queued last whatever is announced after it, and its `copy_send_refs` leaves out covered copies after
   that), only less often, its pieces touching only after a length that is a multiple of 16; ours follows it (no way
   of not joining a copy that a later announcement will cover is known when it is joined). So an A/B of the join reads
-  the copy queue line's megabytes sent, copies left out, lists and sends, not only its copies. The model's tests are
+  the copy queue line's megabytes sent, copies left out, lists and sends, not only its copies. The check's line of
+  where copies lie (`lie`, `LEONIDA_EVENT_MEMORY=check`) counts the copies after the feed's join: its "at it, with
+  their upload pieces touching too" now counts only the pairs the feed could not join (another copy queued between
+  them), so it drops against a run before the join for the same title. Ours, not the model's: `push_queued` asks
+  `can_coalesce_span` before it compares the buffers, where the model compares them first; equal arenas mean one
+  buffer, whose interfaces compare by pointer, where two different buffers compare through `QueryInterface` on both
+  (the answer is the same). The model's tests are
   ported as they are
-  (`heapfeed::queue_tests`, their simulated cuts rounded to 16 as the model's staging rounds), with tests of ours on
+  (`heapfeed::queue_tests`, their simulated cuts rounded to 16 as the model's staging rounds; one comment line added
+  where a test names the model's `send`, which ours has not), with tests of ours on
   the feed itself (`staging_tests`: adjacent ranges as one copy, a range apart or before as its own; each piece of a
   joined copy taken by a submission's `take_for_send`, so that its arena is cut from again; those that use the
   process's feed or flag empty both before and after, `TestFeed`) and on the send (`host::texsend`: eight adjacent
@@ -110,7 +117,9 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
 - An announcement's range is cut around the card's own ranges (`outside`) into the model's stack-first list
   (`OutsidePieces`: four pieces in place, more in a `Vec`), not a `Vec` an announcement, with an answer at once for a
   range that ends before the first of the card's ranges or begins after the last; the reads' check (`compare`,
-  diagnostics) and the flip's (`check`) take the same list. Its test is the model's
+  diagnostics) and the flip's (`check`) take the same list. The model's comment that announcements then never
+  allocate is corrected in ours: one cut into more than four pieces (across four or more of the card's ranges) still
+  does. Its test is the model's
   (`outside_stack_first_matches_reference_and_avoids_heap_alloc`, against the former `outside` over 500 random cases),
   as is the benchmark beside it (ignored, a release run by hand; not run here).
 - The model's `holding` and `card_buffer` read `FED` and `RANGE` with no lock now, not the feed's lock: nothing to port

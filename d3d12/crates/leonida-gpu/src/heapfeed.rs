@@ -367,11 +367,16 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
+    ///
+    /// Ours: the spans are asked before the buffers are compared (the model
+    /// compares the buffers first). Equal arenas mean one buffer, whose
+    /// interfaces compare by pointer; two buffers of different arenas, or a
+    /// buffer of its own, would be compared through `QueryInterface` on both.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
         if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+            && prev.buffer == buffer
         {
             prev.len = merged_len;
             prev.pieces += 1;
@@ -510,7 +515,8 @@ const OUTSIDE_INLINE: usize = 4;
 
 /// Stack-first storage for the disjoint pieces returned by [`outside`].
 /// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
-/// announcements never heap-allocate under `FEED`.
+/// an announcement heap-allocates under `FEED` only when it is cut into more
+/// than four pieces (it spans four or more of those ranges).
 struct OutsidePieces {
     inline: [(usize, usize); OUTSIDE_INLINE],
     inline_len: usize,
@@ -1647,7 +1653,11 @@ const LIE_CLOSE: u64 = 4096;
 /// Counts how the copies of one send lie in the card buffer ([`LIE`]), for
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
-/// only by a copy that writes the gap too.
+/// only by a copy that writes the gap too. The copies are those the feed
+/// queued after its join ([`Feed::push_queued`]): adjacent pieces it joined
+/// are one copy here, so "at it, with their upload pieces touching too"
+/// counts only the pairs it could not join (another copy was queued between
+/// them).
 fn lie(queued: &[Queued]) {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
@@ -2337,6 +2347,7 @@ mod queue_tests {
         // Mirrors `Staging::cut_current` (+1 waiting per cut) and `Staging::taken`
         // (-1 waiting per call) across 2 arenas plus standalone (`arena: None`) cuts,
         // exercising the exact `take_queued_pieces` drain helper used by `take_for_send` and `send`.
+        // (Ours has no `heapfeed::send`, the model's path without its copy batching: `take_for_send` alone.)
         struct Entry {
             arena: Option<usize>,
             offset: u64,
