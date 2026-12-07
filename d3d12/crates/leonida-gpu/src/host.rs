@@ -2164,6 +2164,20 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// The card's clock on host queue `queue`: its reading and tick frequency.
+    pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
+        let queue = match queue {
+            crate::queues::GRAPHICS => &self.queue,
+            _ => return None,
+        };
+        let (mut card, mut ours) = (0, 0);
+        // SAFETY: plain queries of our queue.
+        unsafe {
+            queue.GetClockCalibration(&mut card, &mut ours).ok()?;
+            Some((card, queue.GetTimestampFrequency().ok()?))
+        }
+    }
+
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the queue ahead of the submission's lists: `send` puts
     /// them on the queue it is given. `unmaps` says mappings are taken out (the model's graphics queue then goes behind every
     /// compute flight in the air; the lists here are on one queue, whose order is that of the calls, so nothing is waited).
@@ -2585,6 +2599,8 @@ pub(crate) struct HostList {
     /// one anew at the list's reset.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The card's time marks recorded into this list (`crate::cardzones`).
+    pub(crate) zones: crate::cardzones::OnList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Host occlusion segments for the title's queries
@@ -5756,6 +5772,10 @@ struct Sent {
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
+    /// The marks of its lists of the layer's own (`crate::cardzones`).
+    layers: Vec<crate::cardzones::Layer>,
+    /// How its lists were sent (`crate::cardzones::sent_at`).
+    sent_at: crate::cardzones::Sending,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -5879,6 +5899,10 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// As `Sent`'s, landed with its lists.
+    layers: Vec<crate::cardzones::Layer>,
+    /// As `Sent`'s.
+    sent_at: crate::cardzones::Sending,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -8070,6 +8094,7 @@ impl Host {
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                zones: Default::default(),
                 deferred: Mutex::default(),
                 queries: Default::default(),
                 scratch: Mutex::default(),
@@ -9434,9 +9459,12 @@ impl Host {
                 Late::Run(mut flight) => {
                     last = flight.number;
                     if !early {
-                        for &i in &flight.order {
+                        for (run, &i) in flight.order.iter().enumerate() {
+                            crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                             read_backs(flight.lists[i].host());
+                            crate::cardzones::landed(crate::queues::GRAPHICS, flight.lists[i].host(), flight.sent_at);
                         }
+                        crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     }
                     let done_from = std::time::Instant::now();
                     if let Some(card) = flight.card {
@@ -9869,6 +9897,8 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                layers: sent.layers,
+                sent_at: sent.sent_at,
             })));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -10031,6 +10061,8 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                layers: sent.layers,
+                sent_at: sent.sent_at,
             })));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -10167,9 +10199,12 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        for &i in &flight.order {
+                        for (run, &i) in flight.order.iter().enumerate() {
+                            crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                             read_backs(flight.lists[i].host());
+                            crate::cardzones::landed(crate::queues::GRAPHICS, flight.lists[i].host(), flight.sent_at);
                         }
+                        crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
@@ -10264,6 +10299,7 @@ impl Host {
         overlap: bool,
         own_list: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        crate::cardzones::sending(self, crate::queues::GRAPHICS);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10719,7 +10755,9 @@ impl Host {
             let handoff = Handoff {
                 lists, firsts, parts, compare_at, compare, gated, copies, heaps_on, heaps: heaps_synced, fence: *submitted,
             };
-            let sent = Sent { number: this_submission, card, back, own, texture_back_ranges, writes,
+            let layers = crate::cardzones::layers_sent(runs.len(), crate::queues::GRAPHICS);
+            let sent = Sent { number: this_submission, card, back, own, texture_back_ranges,
+                layers, sent_at: crate::cardzones::sent_at(), writes,
                 handoff: Some(Box::new(handoff)) };
             SUBMISSION_US[0].fetch_add(started.elapsed().saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
@@ -10787,6 +10825,7 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            let layers = crate::cardzones::layers_sent(runs.len(), crate::queues::GRAPHICS);
             let sent = Sent {
                 handoff: None,
                 number: this_submission,
@@ -10794,6 +10833,8 @@ impl Host {
                 back,
                 own,
                 texture_back_ranges,
+                layers,
+                sent_at: crate::cardzones::sent_at(),
                 writes,
             };
             if kept {
@@ -11400,6 +11441,7 @@ impl HostList {
         if crate::event_memory::on() {
             self.own_back();
         }
+        crate::cardzones::close(self);
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -16353,6 +16395,7 @@ impl Meter {
         // A frame shown restarts the freeze report's clock (`LEONIDA_STALL_REPORT`).
         crate::stall::presented();
         self.frames += 1;
+        crate::cardzones::frame();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -16752,6 +16795,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            crate::cardzones::report();
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

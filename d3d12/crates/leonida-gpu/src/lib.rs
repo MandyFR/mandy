@@ -51,6 +51,15 @@ pub mod device;
 #[cfg(windows)]
 mod drivercache;
 #[cfg(windows)]
+mod cardzones;
+
+/// The host queue `cardzones` numbers: the graphics queue. The copy queue
+/// has no lists and carries no timestamps.
+#[cfg(windows)]
+pub(crate) mod queues {
+    pub(crate) const GRAPHICS: usize = 0;
+}
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 mod mesh_fallback;

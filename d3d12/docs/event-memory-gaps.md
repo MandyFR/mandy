@@ -260,9 +260,13 @@ without the switch nothing is placed). Where ours differs from the model followe
   - The four taken rings' creations are detoured by `wcheap_events` from its own table (`TAKEN_RINGS`), as the
     other buffer events are, not from `heap_layout`; each is optional as the object rings' is (without it, its
     rings' members are mirrored).
-  - Not ported and needed by the model's other consumers: `cardzones` (profiler zones, 41 KB: nothing in `take`
-    depends on it) and `writers` (the write-fault chains, 20 KB, diagnostics). `bufobj::rings` and `bufobj::seen`
-    (the ring watch and the per-creation table) are ported (below).
+  - `cardzones` (profiler zones, 41 KB): the module and its `CardRow` are ported in `leonida-gpu` / `leonida-tracy`,
+    with tests in `cardzones.rs`; the frame, list close, draw replay/bind (normal draws marked by their target set),
+    per-second report and the landing of title lists' marks are wired. The layer calls (`layer`/`layer_close`), the
+    queue-wait marks (`behind`) and a few of the reference's other sites remain, so the card-time report is still
+    partial; nothing in `take` depends on it.
+    `writers` (the write-fault chains, 20 KB, diagnostics), `bufobj::rings` and `bufobj::seen` (the ring watch and
+    the per-creation table, diagnostics) are still not ported.
 - No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,
   uploads and leaves, and the buffers taken.
 - **The per-creation table and the ring watch** (`event_bufobj::seen`, `event_bufobj::rings`, diagnostics builds
