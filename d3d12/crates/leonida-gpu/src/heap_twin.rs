@@ -993,31 +993,34 @@ mod tests {
         assert!(!covered(false, 0, 9));
     }
 
+    /// Write-watched private memory from [`watched`], its first byte at `.0`; let go when dropped.
+    struct Watched(usize);
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory as mem;
+            // SAFETY: the allocation `watched` made, which nothing uses once its owner is dropped.
+            unsafe { mem::VirtualFree(self.0 as *mut _, 0, mem::MEM_RELEASE) };
+        }
+    }
+
     /// Write-watched private memory of `len` bytes, as `xmem` makes the heap, at `at` if that is free (0:
     /// anywhere); `None` if there is none.
-    fn watched(at: usize, len: usize) -> Option<usize> {
+    fn watched(at: usize, len: usize) -> Option<Watched> {
         use windows_sys::Win32::System::Memory as mem;
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         // SAFETY: a plain allocation.
         let made = unsafe {
             mem::VirtualAlloc(at as *const _, len, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE)
         } as usize;
-        (made != 0).then_some(made)
-    }
-
-    /// Lets go of memory made by [`watched`].
-    fn let_go(at: usize) {
-        use windows_sys::Win32::System::Memory as mem;
-        // SAFETY: an allocation of the caller's, made by `watched`.
-        unsafe { mem::VirtualFree(at as *mut _, 0, mem::MEM_RELEASE) };
+        (made != 0).then_some(Watched(made))
     }
 
     /// Write-watched private memory, as `xmem` makes the heap: see [`only_the_parts_written_since`].
     #[test]
     fn a_sync_copies_only_the_parts_written_since() {
-        let at = watched(0, 4 * crate::watch::PAGE).expect("memory");
-        only_the_parts_written_since(at);
-        let_go(at);
+        let memory = watched(0, 4 * crate::watch::PAGE).expect("memory");
+        only_the_parts_written_since(memory.0);
     }
 
     /// The same where memory freed since was written and noted in the journal, as the placed descriptor
@@ -1028,33 +1031,29 @@ mod tests {
         let page = crate::watch::PAGE;
         let len = 4 * page;
         // (Another thread may take the address between the release and the allocation: then again.)
-        let at = (0..100)
+        let memory = (0..100)
             .find_map(|_| {
                 let old = watched(0, len).expect("memory");
+                let at = old.0;
                 // SAFETY: inside the memory just made.
                 unsafe {
-                    std::ptr::write_bytes((old + 80) as *mut u8, 0x5a, 16);
-                    std::ptr::write_bytes((old + page - 8) as *mut u8, 0x5a, 16);
+                    std::ptr::write_bytes((at + 80) as *mut u8, 0x5a, 16);
+                    std::ptr::write_bytes((at + page - 8) as *mut u8, 0x5a, 16);
                 }
                 // Noted in the journal, as the descriptor heaps' tracking notes them.
-                assert!(crate::watch::writes(old, old + len, false).is_some_and(|(_, pages)| !pages.is_empty()));
-                let_go(old);
-                match watched(old, len) {
-                    Some(at) if at == old => Some(at),
-                    Some(other) => {
-                        let_go(other);
-                        None
-                    }
-                    None => None,
-                }
+                assert!(crate::watch::writes(at, at + len, false).is_some_and(|(_, pages)| !pages.is_empty()));
+                drop(old);
+                // (Asked for at an address on the allocation grain, the kernel gives that address or none; the
+                // filter only makes sure.)
+                watched(at, len).filter(|again| again.0 == at)
             })
             .expect("fresh memory where memory was freed");
-        only_the_parts_written_since(at);
-        let_go(at);
+        only_the_parts_written_since(memory.0);
     }
 
     /// Only what the CPU wrote in the four pages from `at` after an asking reaches the twin at the next
-    /// sync, by 4 KiB parts, and a second sync with nothing written copies nothing.
+    /// sync, by 4 KiB parts, and a second sync with nothing written copies nothing. Last, a sync from 0
+    /// brings what was written into an empty twin.
     fn only_the_parts_written_since(at: usize) {
         let page = crate::watch::PAGE;
         let len = 4 * page;
@@ -1086,5 +1085,14 @@ mod tests {
         assert_eq!(copied, 0);
         assert!(third >= second);
         assert_eq!(twin[3 * page], 0x77, "nothing written since: nothing copied");
+        // A sync from 0, as a chunk's first: what was written here reaches a twin that has none of it, and the
+        // asking moves on. (It may copy more: notes of memory freed here before; so no exact count.)
+        let mut empty = vec![0u8; len];
+        // SAFETY: as above; `empty` has `len` bytes.
+        let (fourth, copied) = unsafe { sync_range(at, at + len, empty.as_mut_ptr() as usize, 0) }.expect("answered");
+        assert!(fourth > third);
+        assert!(copied >= 2);
+        assert_eq!(empty[page + 3 * 4096 + 17], 0xa5);
+        assert!(empty[2 * page..2 * page + 4096].iter().all(|&b| b == 0x3c));
     }
 }
