@@ -202,6 +202,11 @@ watching. Where ours differs:
 - `Out::Readback` (the class's reason) stands for the model's `Out::ReadbackObject`.
 - Not ported: the model's hardware test of the object (`readbacks/tests.rs`, needs `barriers` and a device); three
   tests of the registry and the close's hash stand in.
+- The buffer `title_hash` reads title memory into is a table under a lock indexed by the thread's id (`SCRATCH`, at
+  most 64 buffers), taken out for a hash and put back after it, as the texture block's read buffer (`texevents`
+  `READ`); the model's is a `thread_local!` with a destructor. `title_hash` runs on the title's threads (a creation, a
+  lock's close), where a thread-exit callback of ours makes the title abort with `0xC0000409`. Same bytes read and
+  hashed.
 - **The textures' readback buffers** (`copyback::buffers`, `mapped`, `writes`, the textures' half of
   `copyback::behind`, `list::copy_into_block`, `barriers::bracket` / `record_textures`) are ported, with
   `LEONIDA_EVENT_MEMORY`. Where ours differs:
@@ -481,6 +486,11 @@ Where the files differ from the model, because our runtime is shaped otherwise:
   `leonida_menu::i18n::tr`), with the four translations of the model's catalog added to it.
 - The model's two calls from the block into the ray-tracing side (`window_opened`, `released`) are not in the files
   (the copy left them out): nothing replaces them, ours has no `rt`.
+- `texheap`'s four `d3d12ma_*` entry points are declared only with `cfg(d3d12ma)`, which `build.rs` sets when the
+  vendored allocator compiles; without it they are stand-ins that refuse (the making answers `E_NOTIMPL`, so
+  `allocator` keeps none and `texture`, `bytes` and `blocks` answer `None`), and a build with no C++ compiler links,
+  with the texture heap off. The model's `build.rs` compiles the allocator with `cc`'s `compile`, which stops the
+  build without a C++ compiler.
 - Four lints of our configuration were met in the copied code and fixed as the lint asks (`contains_key` then
   `insert`, a collapsible `if`, `is_multiple_of`, `sort_by_key`): same behaviour.
 

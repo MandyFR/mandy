@@ -44,6 +44,7 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_S
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
+#[cfg(d3d12ma)]
 unsafe extern "C" {
     fn d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
     fn d3d12ma_texture(
@@ -60,6 +61,41 @@ unsafe extern "C" {
     fn d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
+
+/// The allocator's four entry points in a build without it (`build.rs` found no C++ compiler: no `cfg(d3d12ma)`).
+/// Its making is refused, so [`allocator`] keeps none: no texture is placed in a heap ([`texture`] answers `None`)
+/// and [`bytes`] and [`blocks`] answer `None`; the other three are never reached.
+#[cfg(not(d3d12ma))]
+mod absent {
+    use windows::Win32::Foundation::E_NOTIMPL;
+
+    use super::{D3D12_RESOURCE_DESC, HRESULT, c_void};
+
+    pub(super) unsafe fn d3d12ma_create(_: *mut c_void, _: *mut c_void, _: u64, _: *mut *mut c_void) -> HRESULT {
+        E_NOTIMPL
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn d3d12ma_texture(
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *const D3D12_RESOURCE_DESC,
+        _: i32,
+        _: i32,
+        _: *mut *mut c_void,
+        _: *mut u64,
+        _: *mut u32,
+        _: *mut u64,
+    ) -> HRESULT {
+        E_NOTIMPL
+    }
+
+    pub(super) unsafe fn d3d12ma_bytes(_: *mut c_void, _: *mut u64, _: *mut u64) {}
+
+    pub(super) unsafe fn d3d12ma_blocks(_: *mut c_void, _: *mut u64, _: *mut u64) {}
+}
+#[cfg(not(d3d12ma))]
+use absent::{d3d12ma_blocks, d3d12ma_bytes, d3d12ma_create, d3d12ma_texture};
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
