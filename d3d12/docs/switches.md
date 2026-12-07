@@ -424,6 +424,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_KEEP_SNAPSHOTS_MB` | see the code |  |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_KEEP_SNAPSHOTS_MB`, 256 unless set (it was 768: run 80, with kept snapshots beside copies in the card's memory, ran the PC out of memory in 27 s; kept snapshots are the PC's memory, all of it resident). |
 | `LEONIDA_KEEP_VIEWS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_KEEP_VIEWS=0` makes it null at once, as before. |
 | `LEONIDA_KEPT_CHECK` | see the code |  |  |  | `leonida-gpu/mips.rs` | That is a premise, checked by `LEONIDA_KEPT_CHECK` ([`kept_check`]). |
+| `LEONIDA_KEPT_MIPS_MB` | see the code |  |  |  | `leonida-gpu/mips.rs` | `LEONIDA_KEPT_MIPS_MB=&lt;n&gt;`: an optional override of [`kept_limit`], in MiB. |
 | `LEONIDA_KNOWN_HOLES` | see the code |  |  |  | `leonida-gpu/watch.rs` | Whether placeholders are known for what they are (`LEONIDA_KNOWN_HOLES=0`: every hole is looked at at every asking, as before). |
 | `LEONIDA_LAND` | see the code |  |  |  | `leonida-gpu/host.rs` +2 | What shaders wrote goes into title memory on a few threads (`LEONIDA_LAND`, on by default; `=0` merges piece by piece on the thread that lands flights, as before). |
 | `LEONIDA_LANDED_EXACT` | see the code | yes |  |  | `leonida-gpu/host.rs` | Whether a shader's write went into `[at, at + len)` lately: into a 4 KiB page of them in the last 600 frames, or with `LEONIDA_LANDED_EXACT=1` into those bytes, by cells of 8 (`crate::watch::landed_lately_exact`: this sp... |

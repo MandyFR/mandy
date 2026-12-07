@@ -830,6 +830,24 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
   allocator is never made (so `texheap::bytes`, the account and the budget's look read as before), and `may_place`
   says yes before reading anything.
 
+## Texture block: the kept mip store's ceiling (`leonida-gpu` `mips`), from two later commits of the model
+
+Not in the model's commit the rest of this page follows: its kept-mip cap came in a later commit (an opt-in variable),
+and a commit after that made a ceiling apply by default; this port is the second's code, in a commit of its own so
+that it can be kept or dropped apart from the rest. The kept store dropped textures only while the heaps' free space
+was under what the card's budget asks, and that free space counts every heap's holes, which a texture of another size
+may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB one.
+
+- `Store::trim` holds the kept side under a ceiling, least recently kept dropped first (`trim_to_limit`):
+  `kept_limit`, one twenty-fourth of the card's target between 128 and 512 MiB (320 MiB for a budget of 8 GiB, 512 MiB
+  on a 24 GB card), or `LEONIDA_KEPT_MIPS_MB` (MiB, read once; `0` keeps nothing; not a number: the default). The
+  figures are still asked once a frame; the ceiling found then holds at every keep of that frame. With no figures
+  nothing is kept, as before. The reserve is held after the ceiling, as before; the use and the reserve are added with
+  saturation, and the dropped bytes that may not be gone yet are aged before the figures are read.
+- Differences: the variable's name (ours' prefix); the module comment's "The limit" says the ceiling (the model's
+  did not change it).
+- Tests: `mips` `kept_cap_tests` (the model's two) and `store_tests`' two on the ceiling, red before.
+
 ## The one Shadow, step 2: `holding_span`, `Kept`, `Plan`, `Seen`, `copy_holding` (`leonida-gpu` `shadow`, `heapfeed`)
 
 - `holding_span`, `Kept` (and its `KEPT` of 4), `Plan`, `Seen` and `copy_holding` are the model's, in `shadow::lookup` (our `planned`
