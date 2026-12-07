@@ -150,6 +150,14 @@ pub(crate) fn holding(address: usize) -> Option<Desc> {
     innermost(&map, address)
 }
 
+/// [`holding`] for the write-fault handler: if another thread holds the
+/// table, this says none rather than waiting in the handler.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn holding_at_fault(address: usize) -> Option<Desc> {
+    let map = CREATIONS.try_lock().ok()?;
+    innermost(&map, address)
+}
+
 fn innermost(map: &BTreeMap<(usize, u64), Creation>, address: usize) -> Option<Desc> {
     map.range(..=(address, u64::MAX))
         .rev()
@@ -163,7 +171,15 @@ fn innermost(map: &BTreeMap<(usize, u64), Creation>, address: usize) -> Option<D
 /// `most`; the count of all of them).
 #[allow(dead_code)] // Read by the write-fault tables of `crate::writers`.
 pub(crate) fn meeting(from: usize, to: usize, most: usize) -> (Vec<Desc>, usize) {
-    let map = creations();
+    meeting_in(&creations(), from, to, most)
+}
+
+fn meeting_in(
+    map: &BTreeMap<(usize, u64), Creation>,
+    from: usize,
+    to: usize,
+    most: usize,
+) -> (Vec<Desc>, usize) {
     let mut v: Vec<Desc> = Vec::new();
     let mut n = 0;
     let mut before = 0;
@@ -184,6 +200,14 @@ pub(crate) fn meeting(from: usize, to: usize, most: usize) -> (Vec<Desc>, usize)
     }
     v.reverse();
     (v, n)
+}
+
+/// [`meeting`] for the write-fault handler: if another thread holds the
+/// table, none are named rather than waiting in the handler.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn meeting_at_fault(from: usize, to: usize, most: usize) -> (Vec<Desc>, usize) {
+    let Ok(map) = CREATIONS.try_lock() else { return (Vec::new(), 0) };
+    meeting_in(&map, from, to, most)
 }
 
 /// Bytes of `[from, to)` by the innermost creation holding each (`None`:

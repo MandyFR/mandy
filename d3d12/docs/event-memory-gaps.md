@@ -650,7 +650,7 @@ of every texture the title loaded), and they are placed together: `LEONIDA_EVENT
   sets `cfg(d3d12ma)` when the C++ code compiles.
 - **Our `texture.rs`** (6,103 lines against the model's 549) was matched for the calls `texevents` makes; the
   differences are listed in "Texture block, steps 1b and 2" (`HostTexture`'s `fed`/`feed`, no layout table).
-- **Still missing:**
+- **Still missing or deliberately different:**
   - `writers` is ported, including its fault tables, its root-view binder table, `bufobj::Object::left_words`,
     `wcheap::lock_open_at`, `regions::base_of` and the guard faults of `watch`. The model's final ranges are not:
     a write there is told as inside an open lock or outside any, and `AT_FINAL`/`AT_OURS` stay zero (module header).
@@ -752,11 +752,12 @@ other way, from the title's creation and release paths in `resource` into the bl
 `Backing::Handle`), which are the real integration. `writers` is ported too; its final-range states stay out, as its
 module header says.
 
-## Texture block, steps 1b and 2: the block's files in the build, not yet called (`leonida-gpu`)
+## Texture block, steps 1b and 2: the block's files in the build (`leonida-gpu`)
 
 The thirteen files are in the build (`mips`, `texevents`, `cardmem`, `texheap`, `pieces`, `slotfree`, `shows`,
-`titleviews`, `formatviews`, `wcdemand` and, in diagnostics builds only, `texlevels`, `nullviews`, `writers`), and
-nothing calls them yet (step 3): the build with `LEONIDA_EVENT_MEMORY` unset behaves as before, and no fix of the
+`titleviews`, `formatviews`, `wcdemand` and, in diagnostics builds only, `texlevels`, `nullviews`, `writers`). The
+diagnostics `writers` path is wired through `watch`, `list`, `host`, `shadow` and `wcheap`; the other files still
+wait for step 3. The build with `LEONIDA_EVENT_MEMORY` unset behaves as before, and no fix of the
 VRAM line (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view finish guard, `LEONIDA_SCREEN_EARLY`,
 `LEONIDA_COPY_RANGE_SEARCH`, `LEONIDA_TEXTURE_BUDGET_MB`) is touched or turned off by anything here.
 
@@ -798,8 +799,8 @@ Where the files differ from the model, because our runtime is shaped otherwise:
 - `host::watch_shown` does nothing: ours has no private data on the host's objects (no `Gone`), so `shows` keeps
   its record and never tells a destroyed object's end (diagnostics only).
 - `finals::Class` has the model's two values, but every final range of ours is a streamed chunk, so
-  `finals::in_class(Class::WcHeap, _)` is false. `regions::is_wc_heap` is the model's; `regions::base_of` is not
-  ported (nothing in the files asks it; ours keeps no table of reservations).
+  `finals::in_class(Class::WcHeap, _)` is false. `regions::is_wc_heap` is the model's; `regions::base_of` is
+  ported too (the writers' diagnostics name the taken buffer at a fault).
 - `titleviews` is the model's table of the title's views of its physical pages and stands beside our `inplace` (both
   keep views; `title_memory_view` is still `inplace`'s). It is not fed yet: step 3 decides which of the two the
   runtime tells with `LEONIDA_EVENT_MEMORY`, and does not touch `inplace` with it off. Its call into the write

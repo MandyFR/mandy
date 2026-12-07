@@ -331,6 +331,17 @@ pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
     map.range(..=address).next_back().map(|(_, o)| o).filter(|o| address < o.start + o.len).cloned()
 }
 
+/// [`holding`] for the write-fault handler: if another thread holds the
+/// object table, this says none rather than waiting in the handler.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn holding_at_fault(address: usize) -> Option<Arc<Object>> {
+    if !ANY.load(Relaxed) {
+        return None;
+    }
+    let map = OBJECTS.try_read().ok()?;
+    map.range(..=address).next_back().map(|(_, o)| o).filter(|o| address < o.start + o.len).cloned()
+}
+
 /// The object of the class that holds all of `[at, at + len)`, if there is one.
 pub(crate) fn class_holding(at: usize, len: usize) -> Option<Arc<Object>> {
     holding(at).filter(|o| o.in_class() && at.saturating_add(len.max(1)) <= o.start + o.len)

@@ -185,9 +185,10 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
     // it go first), as the hooks take them. These tables are leaf locks
     // here: the hooks hold them only while reading or updating their own
     // state, never while writing title memory, so a fault cannot re-enter
-    // this handler still holding one of them.
-    let desc = crate::event_bufobj::seen::holding(at);
-    let object = crate::event_bufobj::holding(at);
+    // this handler still holding one of them. The lookups also try-lock, so
+    // a busy table in another thread is skipped instead of waited on.
+    let desc = crate::event_bufobj::seen::holding_at_fault(at);
+    let object = crate::event_bufobj::holding_at_fault(at);
     // An object in the class counts its own write locks; one that left it
     // is a mirrored buffer again, whose locks only the write-combined
     // heap's hooks follow (`crate::wcheap`). The write-combined heap's
@@ -201,7 +202,7 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
         _ => AT_UNTRACKED,
     };
     let block = at & !(BLOCK - 1);
-    let shared = crate::event_bufobj::seen::meeting(block, block + BLOCK, 0).1 > 1;
+    let shared = crate::event_bufobj::seen::meeting_at_fault(block, block + BLOCK, 0).1 > 1;
     let state = object.as_ref().map(|o| o.left_words());
     let key = (chain, crate::regions::base_of(at));
     let mut map = FAULTS.lock().unwrap_or_else(|e| e.into_inner());

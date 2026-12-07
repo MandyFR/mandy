@@ -373,7 +373,9 @@ fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
 /// writers report asks.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn lock_open_at(at: usize) -> bool {
-    let open = open();
+    // Called from the write-fault handler: if another thread holds the
+    // table, say no open lock rather than waiting in the handler.
+    let Ok(open) = OPEN.try_lock() else { return false };
     open.range(..=at).next_back().is_some_and(|(_, o)| at < o.end)
 }
 
@@ -872,6 +874,14 @@ mod tests {
         let ring = Box::new([0u64; 8]);
         watched_ring_locked(name, ring.as_ptr() as usize, Some(0), [0x6800_0000_0000, 0x6800_0001_0000, 0], 2, 0);
         assert_eq!(crate::event_bufobj::rings::opens_of(name), 1);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn lock_open_at_does_not_wait_for_a_held_table() {
+        let held = open();
+        assert!(!lock_open_at(0));
+        drop(held);
     }
 
     #[test]
