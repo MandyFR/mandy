@@ -2176,6 +2176,144 @@ struct HostAs {
     /// source. An `Arc` of its own, so that the submission step does not
     /// count as a holder of the entry (`Arc::strong_count` decides reuse).
     built: Arc<std::sync::atomic::AtomicBool>,
+    /// Built with `ALLOW_COMPACTION` and not itself the result of a
+    /// compaction: its compacted size may be asked of the card.
+    compactable: bool,
+    /// Its compacted size as the card measured it ([`CompactInfo`]). An `Arc`
+    /// of its own, as `built`.
+    compact: Arc<CompactInfo>,
+}
+
+/// A structure's compacted size as the card measured it after a build, for a
+/// real compaction when the title copies it in the compacting mode
+/// (`execute_copy`). Each build or refit recorded into the structure starts a
+/// new generation; a size measured for an older one is never used, so a copy
+/// never compacts a structure to the size of an earlier state of it.
+#[derive(Default)]
+struct CompactInfo {
+    /// Builds and refits recorded into the structure so far.
+    generation: AtomicU64,
+    /// The newest generation whose size came back, and that size.
+    landed: Mutex<(u64, u64)>,
+}
+
+impl CompactInfo {
+    /// A build or refit into the structure is recorded: its generation.
+    fn rebuilt(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The card measured `bytes` for `generation` (kept unless a newer one
+    /// came back first).
+    fn land(&self, generation: u64, bytes: u64) {
+        let mut l = self.landed.lock().unwrap_or_else(|e| e.into_inner());
+        if generation >= l.0 {
+            *l = (generation, bytes);
+        }
+    }
+
+    /// The compacted size of the structure as its last recorded build or
+    /// refit leaves it, once the card's measure of that one came back.
+    fn size_now(&self) -> Option<u64> {
+        let (g, bytes) = *self.landed.lock().unwrap_or_else(|e| e.into_inner());
+        (g != 0 && g == self.generation.load(Ordering::Acquire) && bytes != 0).then_some(bytes)
+    }
+}
+
+/// `LEONIDA_HW_RT_COMPACT=0`: a copy in the compacting mode shares the
+/// source's structure, as before. Unset or `1`: it compacts when the size is
+/// known ([`compaction_plan`]).
+fn compaction_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_HW_RT_COMPACT").is_none_or(|v| v != "0"))
+}
+
+/// What a structure copy of the title's becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyPlan {
+    /// A real `COMPACT` copy into a new structure of this many bytes.
+    Compact(u64),
+    /// The destination names the source's structure (no card work), and why
+    /// it is not compacted: index into [`COMPACT`] (3..).
+    Share(usize),
+}
+
+/// The plan for a copy of `mode` (D3D12's: 0 clone, 1 compact) of a source
+/// of `kind` and `size` bytes that is `compactable`, whose compacted size
+/// came back as `landed` for its current state, with compaction `enabled`.
+///
+/// A clone shares: both name the same bytes, and the source's structure is
+/// never written while shared (`alloc_or_reuse_as` gives a build a new
+/// buffer then), so a `CLONE` copy would only spend card time and memory. A
+/// compaction is real only for a bottom level whose size for its current
+/// state is known and no larger than it; else it shares, as before.
+fn compaction_plan(mode: u32, kind: AsKind, size: u64, compactable: bool, landed: Option<u64>, enabled: bool) -> CopyPlan {
+    if mode != 1 || kind != AsKind::Blas {
+        return CopyPlan::Share(5);
+    }
+    if !enabled {
+        return CopyPlan::Share(6);
+    }
+    if !compactable {
+        return CopyPlan::Share(4);
+    }
+    match landed {
+        Some(bytes) if bytes <= size => CopyPlan::Compact(as_sizes(AsKind::Blas, bytes).1),
+        _ => CopyPlan::Share(3),
+    }
+}
+
+/// Structure copies since the start: 0 compacted, 1 their sources' bytes,
+/// 2 their bytes, and copies that share the source: 3 in the compacting mode
+/// with the size not back yet (or of an older state), 4 of a source not
+/// compactable, 5 clones and top levels, 6 with `LEONIDA_HW_RT_COMPACT=0`.
+static COMPACT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The compacted sizes one list asked the card for
+/// (`EmitRaytracingAccelerationStructurePostbuildInfo`, a qword each),
+/// copied into `readback`. Held by the list ([`HostList::hold`]): read when it
+/// is reset after its last execution, if it was submitted.
+struct CompactedSizes {
+    readback: Option<ID3D12Resource>,
+    bucket: u64,
+    /// Each structure measured and the generation measured, in order.
+    measured: Vec<(Arc<CompactInfo>, u64)>,
+    /// Set when the list is submitted: the readback holds the card's sizes
+    /// only then.
+    submitted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for CompactedSizes {}
+
+impl Drop for CompactedSizes {
+    fn drop(&mut self) {
+        let Some(rb) = self.readback.take() else { return };
+        if self.submitted.load(Ordering::Acquire) {
+            let n = self.measured.len();
+            let mut ptr = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: n * 8 };
+            // SAFETY: a readback buffer of at least `n` qwords, the list that
+            // copied into it reset after its last execution.
+            if unsafe { rb.Map(0, Some(&range), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
+                for (i, (info, generation)) in self.measured.iter().enumerate() {
+                    // SAFETY: mapped above, `n` qwords.
+                    let bytes = unsafe { ptr.cast::<u64>().add(i).read_unaligned() };
+                    info.land(*generation, bytes);
+                }
+                // SAFETY: mapped above; nothing written.
+                unsafe { rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+            }
+        }
+        match manager() {
+            Some(mgr) => {
+                if let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb) {
+                    retire_resource(over);
+                }
+            }
+            None => retire_resource(rb),
+        }
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2547,6 +2685,17 @@ pub(crate) fn report_line(frames: f64) {
         l(5),
         l(6),
     );
+    let c = |i: usize| COMPACT[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT copies: compacted {} ({} MB to {} MB); shared: size not back {}, not compactable {}, clones and          TLASes {}, LEONIDA_HW_RT_COMPACT=0 {}",
+        c(0),
+        c(1) >> 20,
+        c(2) >> 20,
+        c(3),
+        c(4),
+        c(5),
+        c(6),
+    );
 }
 
 fn create_default_buffer(
@@ -2817,6 +2966,8 @@ impl HwRtManager {
             memory: None,
             // Built above, and waited for.
             built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            compactable: false,
+            compact: Arc::default(),
         }))
     }
 
@@ -3093,6 +3244,9 @@ impl HwRtManager {
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
             built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            compactable: kind == AsKind::Blas
+                && base_flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 != 0,
+            compact: Arc::default(),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3248,8 +3402,22 @@ impl HwRtManager {
             wave.clear();
             return;
         };
+        // The structures whose compacted size the title asks: measured by the
+        // card right after the wave, for a real compaction when the title
+        // copies them (`execute_copy`).
+        let mut measured: Vec<(Arc<CompactInfo>, u64, u64)> = Vec::new();
 
         for r in wave.iter() {
+            let generation = r.dest_as.compact.rebuilt();
+            // An update of a compacted structure is not measured: its result
+            // is no compaction source.
+            let from_compacted = r.src_as.as_ref().is_some_and(|src| !src.compactable);
+            if r.dest_as.compactable
+                && !from_compacted
+                && r.postbuild.iter().any(|&(at, kind)| at != 0 && kind == 0)
+            {
+                measured.push((r.dest_as.compact.clone(), generation, r.dest_as.gpu_va));
+            }
             list.keep(&r.dest_as.buffer);
             if let Some(ref src) = r.src_as {
                 list.keep(&src.buffer);
@@ -3287,6 +3455,9 @@ impl HwRtManager {
         written.push(&scratch);
         record_barriers(list4, &uav_barriers_for(&written));
         drop(written);
+        if compaction_enabled() {
+            self.measure_compacted(list, list4, measured);
+        }
         STATS[11].fetch_add(1, Ordering::Relaxed);
         if refit_sources_built() {
             let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
@@ -4520,6 +4691,118 @@ impl HwRtManager {
         }
     }
 
+    /// Asks the card the compacted size of each of `measured` (structure,
+    /// generation, address; built, and behind their barrier), in one
+    /// `EmitRaytracingAccelerationStructurePostbuildInfo`, copied into a
+    /// readback buffer read when the list is reset ([`CompactedSizes`]).
+    fn measure_compacted(
+        &self,
+        list: &HostList,
+        list4: &ID3D12GraphicsCommandList4,
+        measured: Vec<(Arc<CompactInfo>, u64, u64)>,
+    ) {
+        if measured.is_empty() {
+            return;
+        }
+        let bytes = measured.len() as u64 * 8;
+        let Some((sizes, sizes_va)) = self.lease(list, bytes) else { return };
+        let Some((readback, bucket)) = self.readback(bytes) else { return };
+        list.keep(&readback);
+        let at: Vec<u64> = measured.iter().map(|m| m.2).collect();
+        let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = submitted.clone();
+        list.defer_host(move || flag.store(true, Ordering::Release));
+        // SAFETY: open list; the structures and both buffers are kept on it;
+        // the lease is in unordered access, as the emit needs, and back in it
+        // after the copy.
+        unsafe {
+            list4.EmitRaytracingAccelerationStructurePostbuildInfo(
+                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: sizes_va,
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                },
+                &at,
+            );
+            list4.ResourceBarrier(&[crate::host::transition(
+                &sizes,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list4.CopyBufferRegion(&readback, 0, &sizes, 0, bytes);
+            list4.ResourceBarrier(&[crate::host::transition(
+                &sizes,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        list.hold(Box::new(CompactedSizes {
+            readback: Some(readback),
+            bucket,
+            measured: measured.into_iter().map(|(info, generation, _)| (info, generation)).collect(),
+            submitted,
+        }));
+    }
+
+    /// A real compaction of `from` into a new structure of `bytes` for
+    /// `dest`: `CopyRaytracingAccelerationStructure(..., COMPACT)` on `list`,
+    /// between UAV barriers on the source and on the copy. The copy takes
+    /// updates as its source (D3D12 keeps what an update needs through a
+    /// compaction), is not compacted again, and has its own place in the
+    /// BLAS budget; the source stays until the title frees it. `None` when
+    /// it cannot be made (the caller shares instead).
+    fn compact_copy(&self, list: &HostList, dest: u64, from: &Arc<HostAs>, bytes: u64) -> Option<Arc<HostAs>> {
+        let list4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+        let buffer = create_default_buffer(
+            &self.device,
+            bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        )
+        .ok()?;
+        // SAFETY: live resource.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        STATS[14].fetch_add(bytes, Ordering::Relaxed);
+        let copy = Arc::new(HostAs {
+            kind: AsKind::Blas,
+            buffer,
+            gpu_va,
+            size: bytes,
+            allow_update: from.allow_update,
+            base_flags: from.base_flags,
+            update_scratch: from.update_scratch,
+            geom_keys: from.geom_keys.clone(),
+            num_descs: from.num_descs,
+            refs: Mutex::new(None),
+            memory: Some(Arc::new(BlasMemory::new(bytes, &LEDGER))),
+            built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            compactable: false,
+            compact: Arc::default(),
+        });
+        list.keep(&from.buffer);
+        list.keep(&copy.buffer);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("hardware RT: BLAS compaction {:#x} -> {dest:#x}, {} -> {bytes} bytes", from.gpu_va, from.size));
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = dest;
+        record_barriers(&list4, &uav_barriers_for(&[&from.buffer]));
+        // SAFETY: open list; both structures kept on it; the destination
+        // holds the compacted size the card measured for the source's
+        // current state.
+        unsafe {
+            list4.CopyRaytracingAccelerationStructure(
+                copy.gpu_va,
+                from.gpu_va,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+        }
+        record_barriers(&list4, &uav_barriers_for(&[&copy.buffer]));
+        if refit_sources_built() {
+            let built = copy.built.clone();
+            list.defer_host(move || built.store(true, Ordering::Release));
+        }
+        Some(copy)
+    }
+
     fn emit_postbuild(
         &self,
         list: &HostList,
@@ -4627,34 +4910,58 @@ impl HwRtManager {
         }
     }
 
-    fn execute_copy(&self, dest: u64, src: u64, _mode: u32) {
+    /// A structure copy of the title's ([`compaction_plan`]): a real
+    /// compaction into a structure of its own, or the destination named the
+    /// source's structure.
+    fn execute_copy(&self, list: &HostList, dest: u64, src: u64, mode: u32) {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
-        let mut is_blas = false;
-        let mut tlas = None;
-        {
-            let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(&src).cloned() {
-                is_blas = existing.kind == AsKind::Blas;
-                if !is_blas {
-                    tlas = Some(existing.clone());
+        let Some(existing) = self.as_map.read().unwrap_or_else(|e| e.into_inner()).get(&src).cloned() else {
+            return;
+        };
+        let is_blas = existing.kind == AsKind::Blas;
+        let plan = compaction_plan(
+            mode,
+            existing.kind,
+            existing.size,
+            existing.compactable,
+            existing.compact.size_now(),
+            compaction_enabled(),
+        );
+        let entry = match plan {
+            CopyPlan::Compact(bytes) => match self.compact_copy(list, dest, &existing, bytes) {
+                Some(copy) => {
+                    COMPACT[0].fetch_add(1, Ordering::Relaxed);
+                    COMPACT[1].fetch_add(existing.size, Ordering::Relaxed);
+                    COMPACT[2].fetch_add(bytes, Ordering::Relaxed);
+                    copy
                 }
-                // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
-                // so a future build/update at `src` allocates a fresh buffer without
-                // mutating `dest`!
-                map.insert(dest, existing);
-                STATS[4].fetch_add(1, Ordering::Relaxed);
+                None => {
+                    COMPACT[3].fetch_add(1, Ordering::Relaxed);
+                    existing.clone()
+                }
+            },
+            CopyPlan::Share(why) => {
+                COMPACT[why].fetch_add(1, Ordering::Relaxed);
+                // The same structure under both keys; `alloc_or_reuse_as`
+                // checks `Arc::strong_count`, so a later build at either
+                // makes a buffer of its own and never writes the other's.
+                existing.clone()
             }
-        }
+        };
+        let tlas = (!is_blas).then(|| (entry.gpu_va, entry.buffer.clone()));
+        let replaced = self.as_map.write().unwrap_or_else(|e| e.into_inner()).insert(dest, entry);
+        STATS[4].fetch_add(1, Ordering::Relaxed);
         if is_blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
-        }
-        if is_blas {
             self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
         }
-        if let Some(t) = tlas {
-            crate::descriptor::refresh_tlas_views(dest, t.gpu_va, &t.buffer);
+        // (Dropped out of the lock: retired past the fences.)
+        drop(replaced);
+        drop(existing);
+        if let Some((gpu_va, buffer)) = tlas {
+            crate::descriptor::refresh_tlas_views(dest, gpu_va, &buffer);
         }
     }
 }
@@ -4839,8 +5146,9 @@ fn aabb_span(count: u64, stride: u64) -> Option<u64> {
 }
 
 /// A `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE` this path does: clone
-/// (0) and compact (1), both of which it does by sharing the source's
-/// structure. Visualization decode (2), serialize (3) and deserialize (4) are
+/// (0), by sharing the source's structure, and compact (1), by a real
+/// compaction when the card's size for it is known, else by sharing
+/// ([`compaction_plan`]). Visualization decode (2), serialize (3) and deserialize (4) are
 /// not done (`copy_as` says so once and leaves the destination as it was).
 fn copy_mode_done(mode: u32) -> bool {
     matches!(mode, 0 | 1)
@@ -5088,7 +5396,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
         }
         HwRtOp::Copy { dest, src, mode } => {
             mgr.copy_waiting(list, &mut bound, dest, src);
-            mgr.execute_copy(dest, src, mode);
+            mgr.execute_copy(list, dest, src, mode);
         }
     }
     bound
@@ -5440,7 +5748,7 @@ mod tests {
         }
     }
 
-    use super::{FAR_BITS, barrier_targets, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, sane_position, sane_triangle};
+    use super::{CompactInfo, CopyPlan, FAR_BITS, barrier_targets, compaction_plan, LEASE_MIN, LEASE_SPARE, LeasePool, NAN_BITS, SANITIZE_HLSL, lift_class, sane_position, sane_triangle};
     use super::{Backlog, BlasJob, Budget, Caps, Remap, chunks, remap_lookup, table_entries};
     use std::collections::HashSet;
     use leonida_shader::emit::RayQueries;
@@ -5605,6 +5913,44 @@ mod tests {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
         }
+    }
+
+    #[test]
+    fn a_compacted_size_is_used_only_for_the_state_it_was_measured_for() {
+        let c = CompactInfo::default();
+        assert_eq!(c.size_now(), None, "nothing measured");
+        let g1 = c.rebuilt();
+        assert_eq!(c.size_now(), None, "built, its size not back yet");
+        c.land(g1, 4096);
+        assert_eq!(c.size_now(), Some(4096));
+        // Refitted or built again: the size of the state before is not used.
+        let g2 = c.rebuilt();
+        assert_eq!(c.size_now(), None);
+        // A late measure of an older state does not replace a newer one.
+        c.land(g2, 8192);
+        c.land(g1, 1024);
+        assert_eq!(c.size_now(), Some(8192));
+        // A size the card left 0 is never used.
+        let g3 = c.rebuilt();
+        c.land(g3, 0);
+        assert_eq!(c.size_now(), None);
+    }
+
+    #[test]
+    fn a_copy_compacts_only_a_measured_bottom_level_and_otherwise_shares() {
+        use super::AsKind::{Blas, Tlas};
+        // Compacting mode, compactable, size back and smaller: a copy of that size on 256 bytes.
+        assert_eq!(compaction_plan(1, Blas, 65536, true, Some(20000), true), CopyPlan::Compact(20224));
+        assert_eq!(compaction_plan(1, Blas, 65536, true, Some(65536), true), CopyPlan::Compact(65536));
+        // Size not back (or of an older state), or larger than the source: shared.
+        assert_eq!(compaction_plan(1, Blas, 65536, true, None, true), CopyPlan::Share(3));
+        assert_eq!(compaction_plan(1, Blas, 65536, true, Some(70000), true), CopyPlan::Share(3));
+        // Not built with ALLOW_COMPACTION (or a compaction's result): shared.
+        assert_eq!(compaction_plan(1, Blas, 65536, false, Some(20000), true), CopyPlan::Share(4));
+        // Clones and top levels share; the switch off shares.
+        assert_eq!(compaction_plan(0, Blas, 65536, true, Some(20000), true), CopyPlan::Share(5));
+        assert_eq!(compaction_plan(1, Tlas, 65536, true, Some(20000), true), CopyPlan::Share(5));
+        assert_eq!(compaction_plan(1, Blas, 65536, true, Some(20000), false), CopyPlan::Share(6));
     }
 
     #[test]

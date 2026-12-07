@@ -41,6 +41,21 @@ one of its builds reads a title buffer as it is (packed vertices, a transform, b
 copies made here (sanitised floats, clamped or decoded indices, quant24 positions) has none. The 5 s line "hardware
 RT inputs" counts both kinds.
 
+Compaction (`hwrt.rs`, `compaction_plan`, `measure_compacted`, `compact_copy`): when the title asks a bottom level's
+compacted size, it is still told the size it was told at prebuild (its placement does not change), and the card is
+asked its own: one `EmitRaytracingAccelerationStructurePostbuildInfo` (`COMPACTED_SIZE`) for the structures of a
+wave, copied into a readback buffer read when the list is reset after its last execution. When the title then copies
+the structure in the compacting mode, and the size for the structure's current state has come back (each build or
+refit recorded into it starts a new generation; a size of an older one is never used), the copy is a real
+`CopyRaytracingAccelerationStructure(..., COMPACT)` into a new buffer of that size, between UAV barriers on the
+source and the copy. The copy has its own bytes in the BLAS budget and ledger, takes refits as its source did, and is
+not compacted again; the source keeps its bytes until the title frees it (before, both names shared one structure and
+nothing was saved). A size not back yet (a copy in the same frames as the build), a source built without
+`ALLOW_COMPACTION`, or `LEONIDA_HW_RT_COMPACT=0` keep the sharing. A clone shares, as before: the shared structure is
+never written while shared (`alloc_or_reuse_as` gives a later build a buffer of its own), so a `CLONE` copy would only
+cost card time and memory. The 5 s line "hardware RT copies" counts compactions, their megabytes before and after, and
+the copies shared by reason. Not measured in the game yet.
+
 `LEONIDA_HW_RT_REFIT=0` builds dynamic bottom levels whole every time; `LEONIDA_HW_RT_WHY=1` (`=2`: more) logs why
 a loop is not lifted; `LEONIDA_HW_RT_LIFT=0` keeps the structure work and lifts no loop (every ray misses).
 `LEONIDA_HW_RT_COPY_BACK=1` copies every shader write back to title memory, as VIctory-NVIDIA does with it (there,
