@@ -4379,6 +4379,34 @@ mod tests {
         assert_eq!(refused.copied.get() + from_object.copied.get(), 0);
     }
 
+    /// A copy from one buffer object of the class that the card makes is counted as recorded there, not stepped; a
+    /// buffer object of the class as a copy's destination leaves the class before the copy is routed (as the model's
+    /// `copy_owned`: the copy then finds its mirrored copy).
+    /// Red before: no shared routing for the buffer copies.
+    #[test]
+    fn a_title_copy_from_an_object_is_counted_and_an_object_destination_leaves_the_class() {
+        // Addresses no other test uses.
+        let start = 0x7e40_0000_0000usize;
+        let into = 0x7e60_0000_0000usize;
+        let title = 0x7e70_0000_0000usize;
+        let from_object = Recorder::new(true);
+        let into_object = Recorder::new(true);
+        let (before, after) = {
+            let _source = InClass::new(start, 0x1000);
+            let _destination = InClass::new(into, 0x1000);
+            super::title_copy(&from_object, title, start + 0x20, 0x100);
+            let before = crate::event_bufobj::class_holding(into + 0x20, 0x100).is_some();
+            super::title_copy(&into_object, into + 0x20, title, 0x100);
+            (before, crate::event_bufobj::class_holding(into + 0x20, 0x100).is_some())
+        };
+        assert_eq!(*from_object.tried.borrow(), [(title, start + 0x20, 0x100)]);
+        assert_eq!(from_object.copied.get(), 1);
+        assert!(from_object.steps.borrow().is_empty());
+        assert!(before, "the destination object is in the class before the copy");
+        assert!(!after, "the destination object left the class");
+        assert_eq!(*into_object.steps.borrow(), [(into + 0x20, title, 0x100)]);
+    }
+
     /// `CopyBufferRegion`'s body ([`super::region_copy`]) takes the title copy's routing: its ranges (buffer address
     /// plus offset, destination first) from a source the GPU owns are recorded on the card; between title buffers, a
     /// buffer copy's step of the same ranges; a range past its buffer, nothing.
