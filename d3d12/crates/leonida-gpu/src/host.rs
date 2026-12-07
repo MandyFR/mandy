@@ -7539,7 +7539,6 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     crate::barriers::stats::report(frames);
     if crate::event_memory::on() {
-        crate::draw::lists_fails_line(frames);
         crate::hostmem::second();
         crate::pager::line(frames);
         crate::mips::line(frames);
@@ -16512,6 +16511,8 @@ impl Meter {
         crate::tables_unchanged::line(frames);
         crate::descriptor::sync_line(frames);
         crate::port_descriptors::line(frames);
+        // What the binds of lists failed on, whatever says the late lines: a missing line reads as nothing failed.
+        crate::draw::lists_fails_line(frames);
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         constants_line(frames);
@@ -19751,6 +19752,35 @@ mod alias_order_tests {
         // Unknown to the list: left as it was queued.
         settle_alias_work(&mut work, |_| None);
         assert_eq!(work[0].wanted, SRV);
+    }
+}
+
+/// The line of what the binds of lists failed on (`crate::draw::lists_fails_line`).
+#[cfg(test)]
+mod fails_line_tests {
+    /// It is said with the frame meter's lines of each second whatever says the late lines ([`super::late`]): here
+    /// with `LEONIDA_LATE_WAIT=0`, as with `LEONIDA_GPU_TIMING`, `LEONIDA_RELAY=0` or on an AMD card. A run that
+    /// drops draws says so (a missing line reads as nothing failed). Alone in a child process with the event memory
+    /// on, the switches being read once per process.
+    #[test]
+    fn the_fails_line_is_said_without_the_late_lines() {
+        const NAME: &str = "host::fails_line_tests::the_fails_line_is_said_without_the_late_lines";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1"), ("LEONIDA_LATE_WAIT", "0")]);
+        }
+        assert!(!super::late() && crate::event_memory::on());
+        crate::draw::lists_dropped_for_test();
+        let output = tempfile::NamedTempFile::new().expect("a file for the lines");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(output.reopen().expect("the file again"))
+            .finish();
+        let due = super::MeterDue { frames: 1.0, fps: 1.0, ms: 1000.0, draws: 0.0, copies: 0.0, five: false };
+        tracing::subscriber::with_default(subscriber, || super::Meter::lines(due));
+        let said = std::fs::read_to_string(output.path()).expect("the lines");
+        assert!(said.contains("lists of staged views over 1 frames: 1 draws or dispatches dropped"), "{said}");
     }
 }
 

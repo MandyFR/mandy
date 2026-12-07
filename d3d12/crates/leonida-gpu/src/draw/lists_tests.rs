@@ -1136,6 +1136,22 @@ fn a_fill_whose_records_all_stay_keeps_the_list_before_where_it_lies() {
     state.tables_done();
 }
 
+/// The frame line of what the binds of lists failed on takes the counts it says: they start again from zero. Alone in
+/// a child process (the counts are the process's).
+#[test]
+fn the_fails_line_takes_the_counts_it_says() {
+    const NAME: &str = "draw::lists::tests::the_fails_line_takes_the_counts_it_says";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[]);
+    }
+    let counts = || super::FAILS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    super::failed(super::Fail::Dropped);
+    super::failed(super::Fail::NoScratch);
+    assert_eq!(counts(), [1, 0, 0, 1]);
+    super::fails_line(1.0);
+    assert_eq!(counts(), [0; 4], "taken by the line");
+}
+
 /// What the binds of lists failed on has a frame line only when something failed, with each count.
 #[test]
 fn the_fails_line_says_each_count_and_nothing_without_one() {

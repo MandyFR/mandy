@@ -1354,7 +1354,9 @@ but one with raw twins, where the first part stays.
       (`host::table_slots`), and the staged region takes 2^17 of the dynamic slots. For measured runs, what the binds
       of lists failed on is counted in every build and said in a frame line when something failed (`draw::lists`
       `Fail`, `fails_line`, at the info level: draws dropped, tables nothing described, single slots not taken, lists
-      with no scratch memory). Ours: the model counts its drops among its draw's diagnostics counts.
+      with no scratch memory), with the frame meter's lines of each second whatever says the late lines
+      (`LEONIDA_GPU_TIMING`, `LEONIDA_LATE_WAIT=0`, `LEONIDA_RELAY=0` and an AMD card turn those off). Ours: the
+      model counts its drops among its draw's diagnostics counts.
     - Tested end to end: a dispatch bound by `State::bind` whose program (a stand-in for a translated one, compiled by
       the Windows SDK's dxc for shader model 6.6) reads a table's buffer view and constants through its list; with
       the same stand-in, a dispatch right after the first bind, a drop for a table nothing described, a stage's own

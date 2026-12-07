@@ -2360,10 +2360,16 @@ pub(crate) fn lists_line(frames: f64) {
     lists::line(frames);
 }
 
-/// The line of what the binds of lists failed on, among the frame lines (every build, the event memory on; said only
-/// when something failed).
+/// The line of what the binds of lists failed on, with the frame meter's lines of each second (every build, whatever
+/// says the late lines; said only when something failed).
 pub(crate) fn lists_fails_line(frames: f64) {
     lists::fails_line(frames);
+}
+
+/// For a test: a draw the binds of lists dropped, counted for [`lists_fails_line`].
+#[cfg(test)]
+pub(crate) fn lists_dropped_for_test() {
+    lists::failed(lists::Fail::Dropped);
 }
 
 /// The selected backend owns the observed slots for a descriptor heap.
