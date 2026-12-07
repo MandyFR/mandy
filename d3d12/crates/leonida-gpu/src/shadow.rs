@@ -8604,14 +8604,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 return Some(shadow.clone());
             }
             Some(_) => {}
-            None => {
-                #[cfg(feature = "diagnostics")]
-                let crossing = crossing_of(&map, address);
-                drop(map);
-                #[cfg(feature = "diagnostics")]
-                count_miss(crossing, address, end);
-                return loose_remembered(address, len, end, any, counts);
-            }
+            None => return missed(map, address, len, end, any, counts),
         }
     }
     // Made with no lock of the table held where the copy needs the card's memory ([`Plan`], [`Seen`]): every recording
@@ -8621,12 +8614,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let mut map = buffers();
     let Some(key) = holding(&map, address, end) else {
-        #[cfg(feature = "diagnostics")]
-        let crossing = crossing_of(&map, address);
-        drop(map);
-        #[cfg(feature = "diagnostics")]
-        count_miss(crossing, address, end);
-        return loose_remembered(address, len, end, any, counts);
+        return missed(map, address, len, end, any, counts);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -10253,6 +10241,25 @@ fn open_use_watched(first: bool, object: &crate::event_bufobj::Object, address: 
     let _ = (first, object, address, asked, kept, ask);
 }
 
+/// An ask of `[address, end)` that no registered buffer holds (`map`, the table as the lookup read it, is let go
+/// first): the miss count (diagnostics), then the window outside buffers ([`loose_remembered`]).
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn missed<M: std::ops::Deref<Target = Buffers>>(
+    map: M,
+    address: u64,
+    len: u64,
+    end: u64,
+    any: bool,
+    counts: Option<(u64, u64)>,
+) -> Option<Arc<Shadow>> {
+    #[cfg(feature = "diagnostics")]
+    let crossing = crossing_of(&map, address);
+    drop(map);
+    #[cfg(feature = "diagnostics")]
+    count_miss(crossing, address, end);
+    loose_remembered(address, len, end, any, counts)
+}
+
 /// The miss count (`crate::event_bufobj::missed`, diagnostics), for an ask at `address` that no registered buffer
 /// holds, read under the lookup's lock of the table (`map`): `None` if the count does not take it (not in the two
 /// heaps), else whether it begins inside a registered buffer and ends beyond it.
@@ -10554,5 +10561,70 @@ mod open_use_tests {
         super::count_miss(Some(false), at + 0x4080, at + 0x4200);
         assert_eq!(misses_at(file!(), line), [1, 0], "begun inside an object, ending past it");
         assert!(released(at as usize + 0x4000).is_some());
+    }
+
+    /// Through `find`: an ask in the two heaps that no registered buffer holds is counted where `find` was called, and
+    /// answered by the window outside buffers (one put there beforehand, so that nothing is made).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_find_no_registered_buffer_answers_is_counted_where_it_was_called() {
+        use super::{LOOSE, Shadow, find, loose_taking, window, window_of};
+        use std::sync::Arc;
+        // Addresses no other test uses.
+        let heap = 0x6a00_0000_0000usize;
+        crate::regions::test_wc_heap(heap, 0x100_0000);
+        let (address, len) = (heap as u64 + 0x1000, 0x40);
+        let key = window_of(address, address + len, window());
+        let made = Shadow::unbacked(key.0, std::ptr::null_mut(), key.1, false);
+        LOOSE.write().unwrap().insert(key, made.clone());
+        let line = line!() + 1;
+        let found = find(address, len);
+        loose_taking().remove(&key);
+        assert!(found.is_some_and(|s| Arc::ptr_eq(&s, &made)), "the window outside buffers");
+        assert_eq!(crate::event_bufobj::misses_at(file!(), line), [0, 1]);
+    }
+
+    /// Through `Shadow::refresh` (a list on the host device; skipped without one): a placed copy of an object of the
+    /// class whose write lock is open tells the list's first use to the ring watch, and not its second.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_refresh_tells_a_lists_first_use_under_an_open_lock_to_the_ring_watch() {
+        use super::Shadow;
+        use crate::event_bufobj::{Heap, Object, created, lock_closing, lock_opened, released, rings};
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host device; skipped");
+            return;
+        };
+        let list = host.new_list().expect("a host list");
+        // Addresses and a ring name no other test uses; the ring object is read at +0x20 by the first uses said.
+        let start = 0x6a80_0000_0000usize;
+        let name = 0x1_0005;
+        let ring = Box::new([0u64; 8]);
+        rings::opened(name, ring.as_ptr() as usize, Some(0), [start, start + 0x1000, 0], 2, 0);
+        let object = Object::new(start, 0x1000, 0x8, 0x4, Heap::WcHeap, false);
+        assert!(created(&object).is_empty());
+        lock_opened(&object);
+        // A copy placed over the object (an interface pointer nothing calls; the copy is never dropped).
+        let mut copy = Shadow::new(
+            // SAFETY: an interface pointer nothing calls.
+            unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) },
+            std::ptr::null_mut(),
+            0,
+            start as u64,
+            0x1000,
+        );
+        // SAFETY: as above.
+        copy.place = Some((unsafe { std::mem::transmute::<usize, ID3D12Heap>(8) }, 0));
+        let copy = Arc::new(copy);
+        std::mem::forget(copy.clone());
+        let ask = crate::askwhy::Ask::sizeless(crate::askwhy::Who::RootSrv);
+        copy.refresh(&list, start as u64 + 0x10, 0x20, ask);
+        copy.refresh(&list, start as u64 + 0x40, 0x20, ask);
+        assert_eq!(rings::uses_of(name), 1, "the list's first use only");
+        drop(list);
+        lock_closing(&object);
+        assert!(released(start).is_some());
     }
 }

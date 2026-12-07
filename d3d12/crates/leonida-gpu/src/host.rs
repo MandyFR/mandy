@@ -19669,3 +19669,25 @@ mod alias_order_tests {
         assert_eq!(work[0].wanted, SRV);
     }
 }
+
+/// The frame lines' event memory part (diagnostics).
+#[cfg(all(test, feature = "diagnostics"))]
+mod event_lines_tests {
+    /// With `LEONIDA_EVENT_MEMORY` and the frame lines that hold its lines (`LEONIDA_LATE_WAIT`), the buffer objects'
+    /// report (`crate::event_bufobj::report`) is made with them: the misses counted are reported. Alone in a child
+    /// process, the switches being read once per process.
+    #[test]
+    fn the_buffer_objects_report_is_made_with_the_event_memory_lines() {
+        const NAME: &str = "host::event_lines_tests::the_buffer_objects_report_is_made_with_the_event_memory_lines";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1"), ("LEONIDA_LATE_WAIT", "1")]);
+        }
+        assert!(super::late() && crate::event_memory::on());
+        let here = std::panic::Location::caller();
+        crate::event_bufobj::missed(0x6b00_0000_0000, 8, here, crate::event_bufobj::Miss::Unknown);
+        let (ever, reported) = crate::event_bufobj::misses_reported();
+        assert_ne!(ever, reported, "a miss not reported yet");
+        super::late_line(1.0);
+        assert_eq!(crate::event_bufobj::misses_reported().1, ever, "reported with the frame lines");
+    }
+}

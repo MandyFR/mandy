@@ -546,7 +546,24 @@ mod tests {
     }
 
     #[test]
-    fn the_report_reads_the_tables() {
-        report();
+    fn the_report_says_the_creations_and_the_misses_named_by_them() {
+        let at = BASE + 0x60_0000;
+        // A verdict and a size no other test gives, so that its rows are this test's.
+        let verdict = Verdict::Out(Out::Api);
+        seen(at, 0x123, false, verdict, None);
+        for _ in 0..3 {
+            missed(at + 0x100, at + 0x140);
+        }
+        let log = crate::event_bufobj::captured(report);
+        assert!(log.contains("buffer objects, creations seen in the two heaps and not released: "), "{log}");
+        assert!(log.contains("an API resource made for it "), "{log}");
+        assert!(
+            log.contains(&format!(
+                "3 asks (3 ending past its end, by up to 29 B): an API resource made for it, 291 B at {at:#x}, created by "
+            )),
+            "{log}"
+        );
+        assert!(log.contains("the misses inside no creation since the start by 64 KiB page"), "{log}");
+        gone(at, false);
     }
 }

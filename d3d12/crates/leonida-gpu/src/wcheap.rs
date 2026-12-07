@@ -800,12 +800,14 @@ mod tests {
         created(resource(heap + 0x2000, 0x80, 4), false);
         create_ended(true);
         assert_eq!(holding(heap + 0x2000).map(|d| d.verdict), Some(Verdict::Out(Out::GpuWrite)));
+        assert!(crate::event_bufobj::at(heap + 0x2000).is_none(), "no object for a taken buffer");
         // A readback object: left out as such, not for its bind.
         creating(0x80, 4 | (2 << 3), true, false);
         assert!(matches!(take_rule(heap + 0x4000, 0x1000), Registered::Taken(true)));
         created(resource(heap + 0x4000, 0x80, 4 | (2 << 3)), false);
         create_ended(true);
         assert_eq!(holding(heap + 0x4000).map(|d| d.verdict), Some(Verdict::Out(Out::ReadbackObject)));
+        assert!(crate::event_bufobj::at(heap + 0x4000).is_none(), "no object for a readback object");
         // A texture.
         creating(0x8, 4 | 0x980, true, false);
         created(resource(heap + 0x6000, 0x8, 4 | 0x980), false);

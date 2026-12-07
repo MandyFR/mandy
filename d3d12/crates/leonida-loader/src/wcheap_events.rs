@@ -465,6 +465,22 @@ static WATCH: OnceLock<RingWatch> = OnceLock::new();
 /// As [`place`]'s.
 #[cfg(feature = "diagnostics")]
 unsafe fn place_ring_watch(base: usize) {
+    note_ring_watch(base);
+    let f = &RING_LOCK;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+    match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, ring_locked as *const () as usize, &RING_LOCK_ORIGINAL) } {
+        Ok(()) => tracing::debug!("hook: the ring lock at title+{:#x} (buffer objects, diagnostics)", f.rva),
+        Err(e) => tracing::debug!(
+            "hook: the ring lock at title+{:#x} not placed: {e}; the watched rings' line is empty (buffer objects, diagnostics)",
+            f.rva
+        ),
+    }
+}
+
+/// Diagnostics: where the watched rings' globals are in the image at `base`, with their names (their offsets), and
+/// where their thread state is read.
+#[cfg(feature = "diagnostics")]
+fn note_ring_watch(base: usize) {
     for ((global, name), &rva) in WATCHED.iter().zip(&WATCHED_RINGS.rings) {
         global.store(base + rva, Ordering::Relaxed);
         name.store(rva, Ordering::Relaxed);
@@ -476,15 +492,6 @@ unsafe fn place_ring_watch(base: usize) {
         live_counter: base + WATCHED_RINGS.live_counter,
         snapshot_counter: base + WATCHED_RINGS.snapshot_counter,
     });
-    let f = &RING_LOCK;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
-    match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, ring_locked as *const () as usize, &RING_LOCK_ORIGINAL) } {
-        Ok(()) => tracing::debug!("hook: the ring lock at title+{:#x} (buffer objects, diagnostics)", f.rva),
-        Err(e) => tracing::debug!(
-            "hook: the ring lock at title+{:#x} not placed: {e}; the watched rings' line is empty (buffer objects, diagnostics)",
-            f.rva
-        ),
-    }
 }
 
 /// Diagnostics: tells the layer where the watched rings' thread state is, once both it and the sink are there.
@@ -505,9 +512,20 @@ fn told_watch() {
 extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
     // SAFETY: the function as it was, stored before its detour was written; two arguments.
     let f: extern "system" fn(usize, *mut u8) -> u64 = unsafe { std::mem::transmute(RING_LOCK_ORIGINAL.load(Ordering::Acquire)) };
+    // SAFETY: the ring and the lock the title passed, alive for this call, and the ring lock as it was.
+    unsafe { ring_locked_with(f, sink(), ring, lock) }
+}
+
+/// Diagnostics: [`ring_locked`] with the ring lock as it was, `f`, and the layer's entries, `s` (`None`: not told).
+///
+/// # Safety
+/// `f` is the ring lock (or does what it does), and `ring` and `lock` are a ring and a lock as [`ring_lock_at`] reads
+/// them, alive for the call; the watched rings' globals are readable.
+#[cfg(feature = "diagnostics")]
+unsafe fn ring_locked_with(f: extern "system" fn(usize, *mut u8) -> u64, s: Option<&Sink>, ring: usize, lock: *mut u8) -> u64 {
     let result = f(ring, lock);
     if result & 0xFF != 0
-        && let Some(s) = sink()
+        && let Some(s) = s
     {
         let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
         for (global, name) in &WATCHED {
@@ -671,6 +689,109 @@ mod tests {
         // SAFETY: as above, the second member null.
         let (member, members, _, _) = unsafe { ring_lock_at(ring.as_ptr(), lock.as_ptr()) };
         assert_eq!((member, members), (None, [0xA000, 0, 0xC000]));
+    }
+
+    /// What the test sink was told of the ring watch: the watches, and the locks of watched rings (name, ring,
+    /// member, members, count, counter).
+    #[cfg(feature = "diagnostics")]
+    type Told = (Vec<RingWatch>, Vec<(usize, usize, Option<u8>, [usize; 3], u8, u64)>);
+    #[cfg(feature = "diagnostics")]
+    static TOLD: std::sync::Mutex<Told> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+    /// Entries that tell the ring watch's to [`TOLD`] and do nothing else.
+    #[cfg(feature = "diagnostics")]
+    fn test_sink() -> Sink {
+        Sink {
+            creating: |_, _, _, _| {},
+            created: |_, _| {},
+            created_borrowed: |_| {},
+            create_ended: |_| {},
+            locked: |_| {},
+            unlocking: |_| {},
+            unlock_mode: |_| {},
+            released: |_, _| {},
+            buffer_releasing: |_, _| {},
+            ring_filling: |_| {},
+            object_rings_making: |_| {},
+            taken_rings_making: |_| {},
+            borrowed_releases_seen: || {},
+            watch_rings: |w| TOLD.lock().unwrap().0.push(w),
+            watched_ring_locked: |name, ring, member, members, count, counter| {
+                TOLD.lock().unwrap().1.push((name, ring, member, members, count, counter))
+            },
+        }
+    }
+
+    /// The test's first watched ring's global: holds the ring the tests lock.
+    #[cfg(feature = "diagnostics")]
+    static RING_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+
+    /// The image base at which the first watched ring's global is [`RING_GLOBAL`] (every test that places the watch
+    /// gives this one, the watch being placed once per process).
+    #[cfg(feature = "diagnostics")]
+    fn test_base() -> usize {
+        &RING_GLOBAL as *const AtomicUsize as usize - WATCHED_RINGS.rings[0]
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_watch_is_placed_from_the_table_at_the_images_base() {
+        let base = test_base();
+        note_ring_watch(base);
+        let globals: Vec<(usize, usize)> =
+            WATCHED.iter().map(|(g, n)| (g.load(Ordering::Relaxed), n.load(Ordering::Relaxed))).collect();
+        assert_eq!(globals, vec![(base + 0x7BE_0328, 0x7BE_0328), (base + 0xAB5_6208, 0xAB5_6208)]);
+        let w = WATCH.get().expect("the watch");
+        assert_eq!(
+            (w.tls_index, w.flags_at, w.flags_mask, w.live_counter, w.snapshot_counter),
+            (crate::title_tls_index(), 0x12D8, 6, base + 0xABC_E29C, base + 0xABC_E2A8)
+        );
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_watched_rings_lock_that_succeeded_is_told_with_its_member() {
+        extern "system" fn succeeded(_: usize, _: *mut u8) -> u64 {
+            0x101
+        }
+        extern "system" fn failed(_: usize, _: *mut u8) -> u64 {
+            0x100
+        }
+        note_ring_watch(test_base());
+        let first = buffer(4, 16, 0x8, 0x4, 0xA000);
+        let second = buffer(4, 16, 0x8, 0x4, 0xB000);
+        let mut ring = [0u8; 0x28];
+        ring[0..8].copy_from_slice(&(first.as_ptr() as u64).to_le_bytes());
+        ring[8..0x10].copy_from_slice(&(second.as_ptr() as u64).to_le_bytes());
+        ring[0x20..0x28].copy_from_slice(&7u64.to_le_bytes());
+        let mut lock = [0u8; 0x40];
+        lock[0x30..0x38].copy_from_slice(&(second.as_ptr() as u64).to_le_bytes());
+        let at = ring.as_ptr() as usize;
+        RING_GLOBAL.store(at, Ordering::Relaxed);
+        let sink = test_sink();
+        let told = || TOLD.lock().unwrap().1.iter().filter(|t| t.1 == at).count();
+        // SAFETY: a ring whose members are the buffers above, a lock on the second, the watched rings' first global
+        // holding the ring (the second is not read: the first matches).
+        unsafe {
+            assert_eq!(ring_locked_with(failed, Some(&sink), at, lock.as_mut_ptr()), 0x100);
+            assert_eq!(told(), 0, "a lock that failed");
+            assert_eq!(ring_locked_with(succeeded, None, at, lock.as_mut_ptr()), 0x101);
+            assert_eq!(told(), 0, "no entries yet");
+            assert_eq!(ring_locked_with(succeeded, Some(&sink), at, lock.as_mut_ptr()), 0x101);
+        }
+        let mine: Vec<_> = TOLD.lock().unwrap().1.iter().filter(|t| t.1 == at).copied().collect();
+        assert_eq!(mine, vec![(0x7BE_0328, at, Some(1), [0xA000, 0xB000, 0], 2, 7)]);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_watch_is_told_once_when_the_sink_comes_after_it() {
+        note_ring_watch(test_base());
+        set_sink(test_sink());
+        let watches = || TOLD.lock().unwrap().0.iter().map(|w| w.live_counter).collect::<Vec<usize>>();
+        assert_eq!(watches(), vec![test_base() + 0xABC_E29C], "told when the sink came");
+        told_watch();
+        assert_eq!(watches(), vec![test_base() + 0xABC_E29C], "and only once");
     }
 
     #[test]

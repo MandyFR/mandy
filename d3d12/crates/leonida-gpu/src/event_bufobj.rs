@@ -567,14 +567,23 @@ pub(crate) fn misses_at(file: &str, line: u32) -> [u64; MISSES] {
     missed.iter().filter(|e| e.0.file() == file && e.0.line() == line).fold([0; MISSES], |n, e| [n[0] + e.1[0], n[1] + e.1[1]])
 }
 
+/// The misses by [`Miss`] as of the last [`report`].
+#[cfg(feature = "diagnostics")]
+static REPORTED: std::sync::Mutex<[u64; MISSES]> = std::sync::Mutex::new([0; MISSES]);
+
+/// The misses by [`Miss`] since the start, and as of the last [`report`] (tests).
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn misses_reported() -> ([u64; MISSES], [u64; MISSES]) {
+    (std::array::from_fn(|i| EVER[MISS + i].load(Relaxed)), *REPORTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The frame lines of the miss count, the creations seen in the two heaps ([`seen`]) and the watched rings
 /// ([`rings`]) (diagnostics, `LEONIDA_EVENT_MEMORY`). The other counts of the objects are [`line`]'s.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    static LAST: std::sync::Mutex<[u64; MISSES]> = std::sync::Mutex::new([0; MISSES]);
     let ever: [u64; MISSES] = std::array::from_fn(|i| EVER[MISS + i].load(Relaxed));
     let d: [u64; MISSES] = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::array::from_fn(|i| ever[i] - last[i]);
         *last = ever;
         d
@@ -596,6 +605,20 @@ pub(crate) fn report(frames: f64) {
     );
     seen::report();
     rings::report();
+}
+
+/// What `f` logs, at debug level and above (tests).
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn captured(f: impl FnOnce()) -> String {
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(output.reopen().unwrap())
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    std::fs::read_to_string(output.path()).unwrap()
 }
 
 #[cfg(test)]
@@ -659,7 +682,10 @@ mod tests {
         assert!(EVER[MISS + Miss::Crossing as usize].load(Relaxed) > crossing);
         let row = MISSED.lock().unwrap().iter().find(|e| std::ptr::eq(e.0, here)).map(|e| e.1);
         assert_eq!(row, Some([1, 2]));
-        report(1.0);
+        // The report's line says them by who asked.
+        let log = captured(|| report(1.0));
+        assert!(log.contains("buffer objects, the miss count (asks in the two heaps that found no registered object)"), "{log}");
+        assert!(log.contains(&format!("{here} ")), "{log}");
     }
 
     #[test]

@@ -368,7 +368,11 @@ mod tests {
         assert_eq!(opens_of(name), 2);
         used(&object(BASE + 0x1000), (BASE + 0x1000) as u64, 0x10, 0x10, "test");
         assert_eq!(use_rows(name).iter().filter(|u| u.0.is_none()).map(|u| u.1).sum::<u64>(), 2);
-        report();
+        // The report's line says the opens and the uses by ring.
+        let log = crate::event_bufobj::captured(report);
+        assert!(log.contains("buffer objects, the watched rings since the start: write locks opened by"), "{log}");
+        assert!(log.contains("title+0x10001 no title TLS block"), "{log}");
+        assert!(log.contains("title+0x10001 opened (no open seen) used no title TLS block"), "{log}");
     }
 
     #[test]

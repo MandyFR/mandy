@@ -206,12 +206,14 @@ without the switch nothing is placed). Where ours differs from the model followe
   `object_created`) and `wcheap::created_borrowed`, taken out by `wcheap::released` and `wcheap::buffer_releasing`.
   Its `holding`, `meeting`, `pieces`, `Desc` and `Kind` are what the write-fault tables of `writers` read; nothing
   calls them yet. Its misses come from the model's miss count, ported with it (`event_bufobj::{Miss, counts_miss,
-  missed}`, fed by `shadow::lookup` where no registered buffer holds an ask: `miss_of`, `count_miss`). `rings` reads
+  missed}`, fed by `shadow::lookup` where no registered buffer holds an ask: `shadow::missed`, as the model's, with
+  `crossing_of` and `count_miss`). `rings` reads
   the title's thread state at each open of the two watched rings' write lock (`wcheap::watch_rings`,
   `wcheap::watched_ring_locked`, from the loader's detour of the ring lock) and at a list's first use of a member
   under its open lock (`shadow::open_use_watched`, from `Shadow::refresh`); `rings::in_title` is what `writers` reads.
-  Lines (debug, once a second, with `LEONIDA_EVENT_MEMORY`): `event_bufobj::report` (the miss count's line, then
-  `seen::report` and `rings::report`). Where ours differs:
+  Lines (debug, once a second, with `LEONIDA_EVENT_MEMORY`, among the event memory lines of `host`'s frame lines,
+  which are made with the relay, on by default except on AMD cards, or `LEONIDA_LATE_WAIT`): `event_bufobj::report`
+  (the miss count's line, then `seen::report` and `rings::report`). Where ours differs:
   - The modules are `event_bufobj::{seen, rings}`: our `bufobj` is the final ranges' class of
     `LEONIDA_BUFOBJ_FINALS`, and `event_bufobj` is the model's `bufobj`.
   - The miss count: an ask that a buffer object holds whole is not a miss, though no entry of the table holds it
