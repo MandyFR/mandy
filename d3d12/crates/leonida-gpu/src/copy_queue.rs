@@ -631,6 +631,11 @@ pub(crate) mod tests {
         (COUNTS[SENDS].load(Ordering::Relaxed), COUNTS[LISTS].load(Ordering::Relaxed))
     }
 
+    /// The copies handed to [`send`] since the last line, before the covered ones are left out and neighbours joined.
+    pub(crate) fn copies_queued() -> u64 {
+        COUNTS[QUEUED].load(Ordering::Relaxed)
+    }
+
     /// The copies and bytes sent by class since the last line ([`CLASS_COUNTS`]).
     pub(crate) fn classes() -> [u64; 2 * COPY_CLASSES] {
         std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed))

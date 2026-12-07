@@ -61,6 +61,22 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   `used` count bytes, `Staging::taken` counts pieces, and `lie` (the check's line of where copies lie) compares
   offsets, not alignment. A test on the software adapter (`host::texsend`) sends two adjacent pieces of the feed as
   one copy from an upload offset not on 16 and reads the card buffer back; the copy engine of a card is not tested.
+- The feed joins such copies where they are queued, as the model's (`Feed::push_queued`, `can_coalesce_span`): a copy
+  cut from the same arena right after the copy queued last, whose piece begins where that one's ends in the upload
+  buffer and whose place begins where that one's ends in the card buffer, makes that copy longer, and `Queued::pieces`
+  counts the pieces it holds, so that the submission that takes it takes each of them from its arena
+  (`take_queued_pieces`, `Staging::taken` once a piece). A piece of a buffer of its own is never joined, nor two
+  copies with a gap between them in either buffer. Where ours differs: `pieces` is `pub(crate)`, the model's is private,
+  because a test of the send (`host::texsend`) makes a `Queued` itself; `can_coalesce_span` lets clippy's
+  `too_many_arguments` through (its nine arguments are the model's; our clippy denies warnings). In effect, with the
+  exact pieces above, every two adjacent announcements cut one after the other join, where the model's join only
+  where the first piece's length is a multiple of 16. The copy queue's own join (above) stays: what it sends was
+  already one copy for such a run; the feed's join hands it one copy instead of one an announcement, so its runs,
+  sorts and joins go over fewer copies. The model's tests are ported as they are
+  (`heapfeed::queue_tests`, their simulated cuts rounded to 16 as the model's staging rounds), with tests of ours on
+  the feed itself (`staging_tests`: adjacent ranges as one copy, a range apart or before as its own; each piece of a
+  joined copy taken, so that its arena is cut from again) and on the send (`host::texsend`: eight adjacent
+  announcements are one copy handed to the copy queue and one sent).
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
