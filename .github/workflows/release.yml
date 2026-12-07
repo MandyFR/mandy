@@ -11,6 +11,10 @@
 #
 # PyInstaller is a build tool used only here, pinned: the repository's Python tools stay standard library only
 # (the icon comes from tools/mandy_deps.py's png_to_ico).
+#
+# Two jobs, so the step that runs pip and PyInstaller never holds a write token: `build` only reads the repository and
+# hands the installer over as an artifact with its SHA-256, and `draft` is the only job that may write, verifies that
+# checksum before it uploads, and creates the draft.
 name: Release
 
 on:
@@ -31,14 +35,16 @@ concurrency:
 
 jobs:
   build:
-    name: release (windows-latest)
+    name: build (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       PYINSTALLER_VERSION: "6.22.3"
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
     defaults:
       run:
         shell: bash
@@ -54,7 +60,8 @@ jobs:
           ref: ${{ env.TAG }}
           persist-credentials: false
       - name: Commit of the tag
-        run: echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+        id: tag
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -136,11 +143,50 @@ jobs:
       # The installer and every file of the frozen launcher: no game data, no SDK library.
       - name: Check the assets
         run: python -I packaging/windows/check_release_assets.py release dist/Mandy
+      - name: SHA-256 of the installer
+        run: |
+          cd release
+          sha256sum "Mandy-Setup-${TAG}.exe" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Hand the installer to the draft job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mandy-setup
+          path: |
+            release/Mandy-Setup-${{ env.TAG }}.exe
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  draft:
+    name: draft release (windows-latest)
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Take the installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mandy-setup
+          path: release
+      # What arrived is what the read-only job built and checked, or nothing is published.
+      - name: Check the installer's SHA-256
+        run: |
+          cd release
+          sha256sum --check SHA256SUMS.txt
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          # No checkout here: gh needs the repository named, or it runs git to find it and fails.
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$TAG" --draft --verify-tag \
             --title "Mandy $TAG" \
-            --notes "Draft built from ${COMMIT}. Read packaging/windows/README.md before publishing: the installer is unsigned (SmartScreen: More info, Run anyway); it installs Git, Rust and the C++ Build Tools when missing, and Mandy builds its runtime on the PC (DLSS on NVIDIA cards)." \
+            --notes "Draft built from ${{ needs.build.outputs.commit }}. Read packaging/windows/README.md before publishing: the installer is unsigned (SmartScreen: More info, Run anyway); it installs Git, Rust and the C++ Build Tools when missing, and Mandy builds its runtime on the PC (DLSS on NVIDIA cards)." \
             "release/Mandy-Setup-${TAG}.exe"

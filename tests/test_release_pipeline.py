@@ -77,6 +77,21 @@ class Workflow(unittest.TestCase):
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read$")
         self.assertEqual(self.text.count("contents: write"), 1)
 
+    def test_the_build_job_cannot_write_and_hands_over_a_checksum(self):
+        build = self.text[self.text.index("  build:"):self.text.index("  draft:")]
+        self.assertIn("contents: read", build)
+        self.assertNotIn("contents: write", build)
+        self.assertIn('sha256sum "Mandy-Setup-${TAG}.exe" > SHA256SUMS.txt', build)
+        self.assertIn("actions/upload-artifact@", build)
+        self.assertIn("if-no-files-found: error", build)
+
+    def test_the_draft_job_verifies_the_checksum_before_it_publishes(self):
+        draft = self.text[self.text.index("  draft:"):]
+        self.assertIn("actions/download-artifact@", draft)
+        self.assertIn("sha256sum --check SHA256SUMS.txt", draft)
+        self.assertLess(draft.index("sha256sum --check"), draft.index("gh release create"))
+        self.assertIn("contents: write", draft)
+
     def test_launcher_is_frozen_onedir_windowed_with_mandys_icon(self):
         freeze = self.text[self.text.index("python -m PyInstaller"):]
         freeze = freeze[:freeze.index("tools/leonida_launcher.py") + 1]

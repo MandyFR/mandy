@@ -1,7 +1,9 @@
 # Mandy release for Windows
 
 `.github/workflows/release.yml` builds a release when a tag `v*` is pushed, or when it is run by hand with an
-existing tag. It always creates a **draft** release: a maintainer reads it and publishes it.
+existing tag. It always creates a **draft** release: a maintainer reads it and publishes it. The job that installs
+PyInstaller only reads the repository; it hands the installer over as an artifact with its SHA-256, and a second job,
+the only one allowed to write, checks that checksum before it creates the draft.
 
 ## What a release holds
 
