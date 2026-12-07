@@ -1125,7 +1125,7 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
 }
 # End of the NVIDIA shader cache size block.
 # Begin of the NVIDIA shader heap block.
-# Leonida: NVIDIA's shader heap of 512 MiB fills up at some 2,100-2,700 pipelines and the device is lost
+# Leonida: NVIDIA's shader heap of 512 MiB fills up (at some 2,100-2,700 pipelines with ray tracing) and the device is lost
 # (0x887A0005, Darner's finding); ray tracing gets there first, a long session without it too. On every start on an
 # NVIDIA card whose heap is not raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to
 # raise it in a driver profile of Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it

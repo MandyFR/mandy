@@ -8139,9 +8139,9 @@ def run_gui() -> int:
             size = "2 GB" if (card.get("vram") or 0) > 8 * 1024 ** 3 else "1 GB"
             yes = messagebox.askyesno(
                 t("NVIDIA shader memory"),
-                t("NVIDIA's driver keeps the game's compiled shaders in a shader memory of 512 MB by default. The "
-                  "game fills it after some 2,000 shaders: sooner with ray tracing, but also in a long session "
-                  "without it. Once it is full, the game stops with a lost device (0x887A0005).\n\nThis is why Mandy "
+                t("NVIDIA's driver keeps the game's compiled shaders in a shader memory of 512 MB by default. Ray "
+                  "tracing fills it above all, and a long session without it can fill it too. Once it is full, the "
+                  "game stops with a lost device (0x887A0005).\n\nThis is why Mandy "
                   "now asks on every NVIDIA card, not only with ray tracing: it can raise this memory to {size} for "
                   "this game, in a driver profile of its own. Windows asks for administrator rights once; nothing "
                   "else changes, and it stays until `leonida nv-profile --remove`.\n\nRaise it now?", size=size))
