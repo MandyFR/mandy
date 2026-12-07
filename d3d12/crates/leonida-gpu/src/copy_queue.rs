@@ -34,9 +34,10 @@ struct Queue {
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, moved under the submission lock.
     sent: AtomicU64,
-    /// The value the lists' queue was told to wait for last (held across the wait, so that nothing is sent to
-    /// the queue after a thread found it behind a value before that thread's wait is on the queue).
-    waited: Mutex<u64>,
+    /// By host queue, the value it was told to wait for last (held across the wait, so that nothing is sent to
+    /// the queue after a thread found it behind a value before that thread's wait is on the queue). The model's
+    /// `copy_waited`, by its queues' numbers; ours numbers none, so each queue is held with its value.
+    waited: Mutex<Vec<(ID3D12CommandQueue, u64)>>,
     /// Copies were sent that the fence is not signalled behind yet ([`signal`]).
     unsignalled: AtomicBool,
     /// Values signalled and when, until seen reached ([`observe`]).
@@ -73,7 +74,7 @@ fn queue(device: &ID3D12Device) -> Option<&'static Queue> {
                         queue,
                         fence,
                         sent: AtomicU64::new(0),
-                        waited: Mutex::new(0),
+                        waited: Mutex::new(Vec::new()),
                         unsignalled: AtomicBool::new(false),
                         pending: Mutex::new(VecDeque::new()),
                     })
@@ -382,14 +383,22 @@ fn observe(q: &Queue) {
 }
 
 /// Host queue `queue` runs nothing sent to it from here on before the copy queue has run what it was sent up to
-/// `value` ([`signal`]): a wait on the queue for that value, unless it was told to wait for that much before or
-/// the fence has reached it. Called by the thread that sends a submission's lists, before them.
+/// `value` ([`signal`]): a wait on the queue for that value, unless that queue was told to wait for that much before
+/// or the fence has reached it. Called by the thread that sends a submission's lists, before them.
 pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     if value == 0 {
         return;
     }
     let Some(Some(q)) = QUEUE.get() else { return };
-    let mut waited = q.waited.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = q.waited.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match table.iter().position(|(held, _)| held.as_raw() == queue.as_raw()) {
+        Some(at) => at,
+        None => {
+            table.push((queue.clone(), 0));
+            table.len() - 1
+        }
+    };
+    let waited = &mut table[at].1;
     if value <= *waited {
         return;
     }
@@ -628,6 +637,39 @@ mod tests {
         assert_eq!(by_class, [2, 96, 1, 512, 1, 128, 1, 256]);
         // The card is done with the buffers before they go.
         let value = signal();
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { q.fence.GetCompletedValue() } < value {
+            assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The model's `behind_copies`: the value waited for is kept by queue, so a second host queue is put behind the
+    /// copies too, and a queue told to wait for a value is not told again.
+    #[test]
+    fn each_host_queue_is_put_behind_the_copies_once() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 0, len: 256 };
+        assert!(send(&device, u64::MAX, &[copy]));
+        let value = signal();
+        assert_ne!(value, 0);
+        let direct = || -> ID3D12CommandQueue {
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }
+                .expect("a queue on the software adapter")
+        };
+        let (one, two) = (direct(), direct());
+        let before = COUNTS[BEHIND].load(Ordering::Relaxed);
+        behind(&one, value);
+        behind(&two, value);
+        behind(&one, value);
+        assert_eq!(COUNTS[BEHIND].load(Ordering::Relaxed) - before, 2, "each queue once");
         let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
         let began = Instant::now();
         // SAFETY: a plain query.

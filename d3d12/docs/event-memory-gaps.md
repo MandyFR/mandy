@@ -717,9 +717,11 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     (`Lines`, `on_element`) and `copy_holding`'s callers in `descriptor::host` and `draw` are not ported yet.
 - Not closed: `fed_copy` with `Lines` and `on_element` (typed views of a copy placed over a heap of the layer's on the
   element grid); `Found`; the flag `fed` on `Shadow`.
-- Seen in ours, not in the model (to remove or justify): `copy_queue::behind` keeps one `waited` value for all host queues
-  (the model's `copy_waited` is by queue, `host.rs` `behind_copies`): ours waits less, and a second host queue is not made to
-  wait. The two designs of the wait are the same otherwise (one signal per submission, wait unless the fence is reached).
+- Closed: `copy_queue::behind` keeps the value waited for by host queue, as the model's `copy_waited` (`behind_copies`), so
+  a second host queue is made to wait too. Ours numbers no queues: each queue is held in the table with its value (a
+  clone of it, so that its address is not given to another queue while its value is kept). The model's
+  `behind_copies` also signals the fence; ours signals under the submission lock (`signal`) and waits on the thread
+  that sends the lists (forced, see the copy queue above).
 - Texture block, review fixes (B): `texevents::READ` keeps at most 64 buffers (`READ_MOST`: the table was never let go of a
   thread that ended); the child process of `event_textures::tests` is checked to have run 1 test.
 - Closed: the fallbacks without the copy queue (`heapfeed::record`, the rest of `objfeed::send`, `texsend::pieces_send` without the
@@ -734,8 +736,8 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
   per object, for the model's `owned_title_buffer` copies; `AWAY`/`rest_send` for the model's `own_use`/`own_back` in the
   list before it closes; `retire((buffers, textures))` in `texsend` for the buffers alone; the pager's hooks
   (`pieces::released`, `texevents::unmapped`), `watch::our_write` at the landing of readbacks, `object_send`, `take_open_uses`.
-- Levers of the copy volume, against the model: `behind_copies` is `copy_queue::behind` (one `waited` for all queues, the
-  model's is by queue); `copy_runs`/`copy_runs_core`/`Spans` is `copy_queue::runs` (present); one list and one signal per
+- Levers of the copy volume, against the model: `behind_copies` is `copy_queue::signal` + `behind` (the value waited for
+  by queue, as the model's); `copy_runs`/`copy_runs_core`/`Spans` is `copy_queue::runs` (present); one list and one signal per
   submission is `copy_queue::send` + `signal` (present); `small_and_heap_send` (one `copy_send_refs` for heap, objects,
   taken and pieces) is present (`Host::small_and_heap_send`); heapfeed `written`/`outside`/`cards_own` are present and as the model's.
   `heap_feed.rs` (`LEONIDA_HEAP_FEED`, own ring and drain thread, `u64` ranges) duplicates `heapfeed.rs` in `cards_own`,
