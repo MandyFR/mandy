@@ -5718,11 +5718,14 @@ impl Shadow {
             list.keep_once(&self.buffer);
             return;
         }
+        let asked = len;
         let len = len.min(self.start + self.len - address);
         // A buffer object's copy (`crate::objfeed`, placed): a list that uses it while a write lock on it is open is
-        // noted, and the object's bytes go up again at the list's submission (`HostList::note_open_use`).
+        // noted, and the object's bytes go up again at the list's submission (`HostList::note_open_use`); the list's
+        // first such use is told to the open-lock watch of the two rings (diagnostics).
         if let Some(object) = open_use(crate::event_bufobj::any(), || self.place.is_some(), address as usize, len as usize) {
-            list.note_open_use(&object);
+            let first = list.note_open_use(&object);
+            open_use_watched(first, &object, address, asked, len, ask);
         }
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
@@ -8317,6 +8320,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
@@ -8337,6 +8341,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// (and copied) anew. Run 71, on a 256 KiB grid: 350 MB copied per frame
 /// against 120 MB, 7,087 write-watch askings against 2,600, and 5,263
 /// windows (4.5 GB) let go in two minutes against 393 in a whole run.
+#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // With whole windows (the default) there is one window to a cell and
     // nothing to choose: exactly `find`.
@@ -8541,6 +8546,8 @@ fn planned(address: u64, end: u64) -> Option<Arc<Shadow>> {
     }
 }
 
+/// The asker of [`find`] is followed in diagnostics builds (the miss count, [`count_miss`]).
+#[cfg_attr(feature = "diagnostics", track_caller)]
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if crate::event_memory::on() {
         // A piece's address (`crate::pieces`): its buffer's host copy object.
@@ -8598,7 +8605,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
             Some(_) => {}
             None => {
+                #[cfg(feature = "diagnostics")]
+                let crossing = crossing_of(&map, address);
                 drop(map);
+                #[cfg(feature = "diagnostics")]
+                count_miss(crossing, address, end);
                 return loose_remembered(address, len, end, any, counts);
             }
         }
@@ -8610,7 +8621,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let mut map = buffers();
     let Some(key) = holding(&map, address, end) else {
+        #[cfg(feature = "diagnostics")]
+        let crossing = crossing_of(&map, address);
         drop(map);
+        #[cfg(feature = "diagnostics")]
+        count_miss(crossing, address, end);
         return loose_remembered(address, len, end, any, counts);
     };
     let entry = map.get_mut(&key)?;
@@ -10225,6 +10240,47 @@ fn open_use(any: bool, placed: impl FnOnce() -> bool, address: usize, len: usize
     None
 }
 
+/// A list's use of the buffer object `object` under an open write lock was noted (`first`: its first such use in the
+/// list): the first is told to the open-lock watch of the two rings (`crate::event_bufobj::rings`, diagnostics), with
+/// the ask of `asked` bytes at `address`, `kept` of them inside the copy.
+#[inline]
+fn open_use_watched(first: bool, object: &crate::event_bufobj::Object, address: u64, asked: u64, kept: u64, ask: crate::askwhy::Ask) {
+    #[cfg(feature = "diagnostics")]
+    if first {
+        crate::event_bufobj::rings::used(object, address, asked, kept, ask.who_words());
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (first, object, address, asked, kept, ask);
+}
+
+/// The miss count (`crate::event_bufobj::missed`, diagnostics), for an ask at `address` that no registered buffer
+/// holds, read under the lookup's lock of the table (`map`): `None` if the count does not take it (not in the two
+/// heaps), else whether it begins inside a registered buffer and ends beyond it.
+#[cfg(feature = "diagnostics")]
+fn crossing_of(map: &Buffers, address: u64) -> Option<bool> {
+    crate::event_bufobj::counts_miss(address as usize)
+        .then(|| map.range(..=(address, usize::MAX)).rev().take(64).any(|(k, e)| k.0 <= address && e.end > address))
+}
+
+/// Counts the miss of `[address, end)` [`crossing_of`] found (`Some(crossing)`), by who asked (the caller of [`find`];
+/// diagnostics), with the table's lock let go: unless a buffer object holds the ask whole (an object made at its
+/// creation's return, or on borrowed memory, has no entry in the table here, where the model's has one), and as
+/// crossing if it begins inside one and ends beyond it.
+#[cfg(feature = "diagnostics")]
+#[track_caller]
+fn count_miss(crossing: Option<bool>, address: u64, end: u64) {
+    use crate::event_bufobj::Miss;
+    let Some(mut crossing) = crossing else { return };
+    if let Some(object) = crate::event_bufobj::holding(address as usize) {
+        if end as usize <= object.start + object.len {
+            return;
+        }
+        crossing = true;
+    }
+    let what = if crossing { Miss::Crossing } else { Miss::Unknown };
+    crate::event_bufobj::missed(address as usize, (end - address) as usize, std::panic::Location::caller(), what);
+}
+
 #[cfg(test)]
 mod grid_start_tests {
     use super::{LEAD, grid_start};
@@ -10437,5 +10493,66 @@ mod open_use_tests {
         assert!(super::open_use(true, || false, start + 0x100, 0x40).is_none(), "a copy not placed");
         lock_closing(&object);
         released(start);
+    }
+
+    /// A list's first use of an object under an open lock is told to the ring watch; its later ones are not.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_lists_first_use_under_an_open_lock_is_told_to_the_ring_watch() {
+        use crate::event_bufobj::{Heap, Object, rings};
+        // Addresses and a ring name no other test uses; the ring object is read at +0x20 by the first uses said.
+        let start = 0x6800_0002_0000usize;
+        let name = 0x1_0004;
+        let ring = Box::new([0u64; 8]);
+        rings::opened(name, ring.as_ptr() as usize, Some(0), [start, start + 0x1000, 0], 2, 0);
+        let object = Object::new(start, 0x1000, 0x8, 0x4, Heap::WcHeap, false);
+        let ask = crate::askwhy::Ask::sizeless(crate::askwhy::Who::RootSrv);
+        super::open_use_watched(false, &object, start as u64, 0x10, 0x10, ask);
+        assert_eq!(rings::uses_of(name), 0, "not the list's first use");
+        super::open_use_watched(true, &object, start as u64 + 0x10, 0x20, 0x20, ask);
+        assert_eq!(rings::uses_of(name), 1);
+    }
+
+    /// An ask no registered buffer holds is a miss of the two heaps, crossing if it begins inside a buffer.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn an_ask_no_registered_buffer_holds_is_a_miss_in_the_two_heaps() {
+        use super::{Buffers, Entry, crossing_of};
+        // Addresses no other test uses.
+        let heap = 0x6900_0000_0000usize;
+        crate::regions::test_wc_heap(heap, 0x10_0000);
+        let at = heap as u64;
+        let mut map = Buffers::new();
+        map.insert((at + 0x1000, 0), Entry { end: at + 0x1100, shadow: None, taken: false, upload: false });
+        assert_eq!(crossing_of(&map, at + 0x1080), Some(true), "begun inside a buffer");
+        assert_eq!(crossing_of(&map, at + 0x2000), Some(false));
+        assert_eq!(crossing_of(&map, at + 0x10_0000), None, "past the heap");
+    }
+
+    /// A miss is counted by who asked, and as crossing or not; an ask that is not one, or that a buffer object holds
+    /// whole, is not counted; one that begins inside an object and ends past it is crossing.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_miss_is_counted_where_it_was_asked() {
+        use crate::event_bufobj::{Heap, Object, created, misses_at, released};
+        let at = 0x6900_0010_0000u64;
+        let line = line!() + 1;
+        super::count_miss(Some(true), at, at + 0x10);
+        assert_eq!(misses_at(file!(), line), [1, 0]);
+        let line = line!() + 1;
+        super::count_miss(Some(false), at, at + 0x10);
+        assert_eq!(misses_at(file!(), line), [0, 1]);
+        let line = line!() + 1;
+        super::count_miss(None, at, at + 0x10);
+        assert_eq!(misses_at(file!(), line), [0, 0]);
+        let object = Object::new(at as usize + 0x4000, 0x100, 0x8, 0x4, Heap::WcHeap, false);
+        assert!(created(&object).is_empty());
+        let line = line!() + 1;
+        super::count_miss(Some(false), at + 0x4010, at + 0x4020);
+        assert_eq!(misses_at(file!(), line), [0, 0], "an object holds it whole");
+        let line = line!() + 1;
+        super::count_miss(Some(false), at + 0x4080, at + 0x4200);
+        assert_eq!(misses_at(file!(), line), [1, 0], "begun inside an object, ending past it");
+        assert!(released(at as usize + 0x4000).is_some());
     }
 }

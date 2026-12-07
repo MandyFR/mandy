@@ -20,11 +20,21 @@
 //! title's into it, a write of the layer's into its title memory. The object is mirrored from then on: its card
 //! side is let go and the next ask for its copy makes one the way it did before (`crate::shadow`).
 //!
-//! **Counts** ([`line`]): objects made and released, the bytes that went up, objects that left by reason.
+//! **Counts** ([`line`]): objects made and released, the bytes that went up, objects that left by reason. In
+//! diagnostics builds `report` adds the miss count (asks in the two heaps that find no registered object, by who
+//! asked and what the address is), every creation seen in the two heaps (`seen`) and the open-lock watch of the two
+//! rings locked across the render frame (`rings`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
+
+/// Every creation seen in the two heaps and the misses named by them.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod seen;
+/// The open-lock diagnostic of the two rings locked across the render frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod rings;
 
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -48,9 +58,25 @@ pub(crate) enum Out {
     /// Borrowed memory another registered buffer or object holds (an alias: the bytes are that one's, its events
     /// say when they change).
     Over = 3,
+    /// Borrowed memory the API made a resource for inside the creation (registered as a mirrored buffer, as
+    /// before).
+    Api = 4,
+    /// A readback object (`crate::copyback::readbacks`): the readback mark and a GPU-write bind, the GPU's from its
+    /// creation.
+    ReadbackObject = 5,
 }
 
-const OUTS: usize = 4;
+const OUTS: usize = 6;
+
+#[cfg(feature = "diagnostics")]
+const OUT_WORDS: [&str; OUTS] = [
+    "a GPU-write bind",
+    "the readback mark",
+    "memory partly outside the two heaps",
+    "over memory another registered buffer holds",
+    "an API resource made for it",
+    "a readback object (the GPU's, copied back behind its writers)",
+];
 
 /// Why an object left the class.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,13 +111,27 @@ pub(crate) struct Object {
     /// Its memory is the caller's (the creation's memory field), not allocated by the creation: its release is
     /// seen at the buffer's own release, which names it, not at the release of the memory.
     borrowed: bool,
+    /// The title's frames above the creation.
+    #[cfg(feature = "diagnostics")]
+    chain: [u64; crate::writers::DEPTH],
 }
 
 impl Object {
     /// A new object over `[start, start + len)` of `heap`, with the creator's bind and mem_flags; `borrowed`: its
     /// memory is the caller's.
     pub(crate) fn new(start: usize, len: usize, bind: u16, mem_flags: u16, heap: Heap, borrowed: bool) -> Arc<Object> {
-        Arc::new(Object { start, len, bind, mem_flags, heap, left: AtomicU8::new(0), open: AtomicU32::new(0), borrowed })
+        Arc::new(Object {
+            start,
+            len,
+            bind,
+            mem_flags,
+            heap,
+            left: AtomicU8::new(0),
+            open: AtomicU32::new(0),
+            borrowed,
+            #[cfg(feature = "diagnostics")]
+            chain: crate::writers::title_chain(),
+        })
     }
 
     /// Whether a write lock on it is open now.
@@ -400,7 +440,9 @@ const BORROWED_OUT: usize = BORROWED_IN_BYTES + 2;
 const BORROWED_RELEASED: usize = BORROWED_OUT + OUTS;
 const AT_SUBMIT: usize = BORROWED_RELEASED + 1;
 const AT_SUBMIT_BYTES: usize = AT_SUBMIT + 1;
-const N: usize = AT_SUBMIT_BYTES + 1;
+/// By [`Miss`] ([`MISSES`]).
+const MISS: usize = AT_SUBMIT_BYTES + 1;
+const N: usize = MISS + MISSES;
 
 /// Since the start.
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -456,6 +498,106 @@ pub(crate) fn line(frames: f64) {
     }
 }
 
+// ----- The miss count -----
+
+/// What an address the miss count found is.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Miss {
+    /// Begun inside a registered buffer and ending beyond it.
+    Crossing = 0,
+    /// Nothing known.
+    Unknown = 1,
+}
+
+const MISSES: usize = 2;
+
+#[cfg(feature = "diagnostics")]
+const MISS_WORDS: [&str; MISSES] = ["begun inside a registered buffer and ending beyond it", "nothing known"];
+
+/// The misses since the start by who asked and what the address was.
+#[cfg(feature = "diagnostics")]
+static MISSED: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, [u64; MISSES])>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether `[address, address + len)` is an ask the miss count takes: the address in one of the two heaps.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn counts_miss(address: usize) -> bool {
+    crate::regions::in_wc_heap(address, 0) || crate::regions::in_coherent(address, 0)
+}
+
+/// An ask for `[address, address + len)` made at `who` found no registered object; `what` the address is.
+/// Counted; the first of each pair said with its address.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn missed(address: usize, len: usize, who: &'static std::panic::Location<'static>, what: Miss) {
+    add(MISS + what as usize, 1);
+    seen::missed(address, address.saturating_add(len.max(1)));
+    let first = {
+        let mut by = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        match by.iter_mut().find(|e| std::ptr::eq(e.0, who)) {
+            Some(e) => {
+                e.1[what as usize] += 1;
+                e.1[what as usize] == 1
+            }
+            None => {
+                let mut n = [0; MISSES];
+                n[what as usize] = 1;
+                by.push((who, n));
+                true
+            }
+        }
+    };
+    if first {
+        tracing::debug!(
+            address = format_args!("{address:#x}"),
+            len,
+            asked_at = %who,
+            "buffer objects: an ask in the two heaps found no registered object ({}; said once per asker and kind; \
+             counted)",
+            MISS_WORDS[what as usize]
+        );
+    }
+}
+
+/// The misses counted as asked at `file` and `line`, by [`Miss`] (tests).
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn misses_at(file: &str, line: u32) -> [u64; MISSES] {
+    let missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+    missed.iter().filter(|e| e.0.file() == file && e.0.line() == line).fold([0; MISSES], |n, e| [n[0] + e.1[0], n[1] + e.1[1]])
+}
+
+/// The frame lines of the miss count, the creations seen in the two heaps ([`seen`]) and the watched rings
+/// ([`rings`]) (diagnostics, `LEONIDA_EVENT_MEMORY`). The other counts of the objects are [`line`]'s.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frames: f64) {
+    static LAST: std::sync::Mutex<[u64; MISSES]> = std::sync::Mutex::new([0; MISSES]);
+    let ever: [u64; MISSES] = std::array::from_fn(|i| EVER[MISS + i].load(Relaxed));
+    let d: [u64; MISSES] = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::array::from_fn(|i| ever[i] - last[i]);
+        *last = ever;
+        d
+    };
+    let misses: Vec<String> = (0..MISSES)
+        .map(|i| format!("{} {:.1} ({} since the start)", MISS_WORDS[i], d[i] as f64 / frames, ever[i]))
+        .collect();
+    let by: Vec<String> = {
+        let missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<(&'static std::panic::Location<'static>, [u64; MISSES])> = missed.clone();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1.iter().sum::<u64>()));
+        rows.iter().take(12).map(|(at, n)| format!("{at} {}/{}", n[0], n[1])).collect()
+    };
+    tracing::debug!(
+        "  buffer objects, the miss count (asks in the two heaps that found no registered object) per frame: {}; by who \
+         asked since the start (crossing/unknown): {}",
+        misses.join(", "),
+        if by.is_empty() { "none".to_owned() } else { by.join(", ") },
+    );
+    seen::report();
+    rings::report();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,6 +642,24 @@ mod tests {
         assert!(released(base + 0x2000).is_some());
         assert!(released(base + 0x800).is_some());
         assert!(!meets(base, 0x4000));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_miss_in_the_two_heaps_is_counted_by_who_asked_and_what_it_is() {
+        let heap = 0x6500_0000_0000usize;
+        crate::regions::test_wc_heap(heap, 0x10_0000);
+        assert!(counts_miss(heap + 0x10));
+        assert!(!counts_miss(heap + 0x10_0000), "past the heap");
+        let here = std::panic::Location::caller();
+        let crossing = EVER[MISS + Miss::Crossing as usize].load(Relaxed);
+        missed(heap + 0x10, 0x20, here, Miss::Crossing);
+        missed(heap + 0x40, 0x20, here, Miss::Unknown);
+        missed(heap + 0x80, 0, here, Miss::Unknown);
+        assert!(EVER[MISS + Miss::Crossing as usize].load(Relaxed) > crossing);
+        let row = MISSED.lock().unwrap().iter().find(|e| std::ptr::eq(e.0, here)).map(|e| e.1);
+        assert_eq!(row, Some([1, 2]));
+        report(1.0);
     }
 
     #[test]

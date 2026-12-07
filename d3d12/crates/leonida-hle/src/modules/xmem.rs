@@ -3786,6 +3786,18 @@ fn set_buffer_object_sink() {
         object_rings_making: gpu::object_rings_making,
         taken_rings_making: gpu::taken_rings_making,
         borrowed_releases_seen: gpu::borrowed_releases_seen,
+        #[cfg(feature = "diagnostics")]
+        watch_rings: |w| {
+            gpu::watch_rings(gpu::RingWatch {
+                tls_index: w.tls_index,
+                flags_at: w.flags_at,
+                flags_mask: w.flags_mask,
+                live_counter: w.live_counter,
+                snapshot_counter: w.snapshot_counter,
+            })
+        },
+        #[cfg(feature = "diagnostics")]
+        watched_ring_locked: gpu::watched_ring_locked,
     });
 }
 

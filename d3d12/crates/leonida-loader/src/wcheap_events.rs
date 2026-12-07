@@ -35,6 +35,23 @@ pub struct Lock {
     pub resource: Option<Resource>,
 }
 
+/// Diagnostics: where the title keeps what the ring functions read of the calling thread, for the open-lock watch of
+/// the two rings whose write lock stays open while the render side records and submits (`leonida_gpu` `wcheap`'s
+/// `RingWatch`).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug)]
+pub struct RingWatch {
+    /// The slot of the thread's TLS array holding the title's static TLS block ([`crate::title_tls_index`]).
+    pub tls_index: Option<u32>,
+    /// The thread's flags byte in that block and the bits the ring functions test (set: the snapshot count, else
+    /// the live one).
+    pub flags_at: usize,
+    pub flags_mask: u8,
+    /// The live game tick count (a dword), and the pointer to the snapshot count, as addresses.
+    pub live_counter: usize,
+    pub snapshot_counter: usize,
+}
+
 /// The GPU layer's entries.
 #[derive(Clone, Copy)]
 pub struct Sink {
@@ -54,6 +71,13 @@ pub struct Sink {
     pub object_rings_making: fn(bool),
     pub taken_rings_making: fn(bool),
     pub borrowed_releases_seen: fn(),
+    /// Diagnostics: where the watched rings' thread state is read (told once).
+    #[cfg(feature = "diagnostics")]
+    pub watch_rings: fn(RingWatch),
+    /// Diagnostics: a write lock on a watched ring opened: the image offset of its global, the ring, the member locked
+    /// (`None`: not one of the members), the members' memory, their count and the ring's counter after the lock.
+    #[cfg(feature = "diagnostics")]
+    pub watched_ring_locked: fn(usize, usize, Option<u8>, [usize; 3], u8, u64),
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
@@ -64,6 +88,8 @@ static READY: AtomicBool = AtomicBool::new(false);
 pub fn set_sink(sink: Sink) {
     let _ = SINK.set(sink);
     told_borrowed();
+    #[cfg(feature = "diagnostics")]
+    told_watch();
 }
 
 /// Whether the write-combined heap's events are told: every detour they go with is in (the release, the unlock, the
@@ -268,6 +294,36 @@ const TAKEN_RINGS: [Function; 4] = [
     Function { rva: 0xCB_C970, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
 ];
 
+/// Diagnostics: the build 1.0.2.1 ring lock `(ring, lock) -> byte` (it sets the lock's resource to the ring's member
+/// for this frame and mode 2, then goes on into the title's lock), detoured for the open-lock watch of the rings below.
+#[cfg(feature = "diagnostics")]
+const RING_LOCK: Function = Function { rva: 0x512_1550, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] };
+
+/// Diagnostics: the build 1.0.2.1 rings whose write lock stays open while the render side records and submits, and
+/// what the ring functions read of the calling thread to choose a member (image offsets).
+#[cfg(feature = "diagnostics")]
+struct WatchedRings {
+    /// The globals that hold them (a ring: members +0, flags +0x18, counter +0x20).
+    rings: [usize; 2],
+    /// The thread's flags byte in the title's static TLS block, and the bits tested: set, the snapshot count is used,
+    /// else the live one.
+    thread_flags: usize,
+    thread_mask: u8,
+    /// The live game tick count (a dword) and the pointer to the snapshot count.
+    live_counter: usize,
+    snapshot_counter: usize,
+}
+
+/// Diagnostics: the per-entity slots' ring and the fire voxel records' ring, and the frame counters.
+#[cfg(feature = "diagnostics")]
+const WATCHED_RINGS: WatchedRings = WatchedRings {
+    rings: [0x7BE_0328, 0xAB5_6208],
+    thread_flags: 0x12D8,
+    thread_mask: 6,
+    live_counter: 0xABC_E29C,
+    snapshot_counter: 0xABC_E2A8,
+};
+
 /// The build 1.0.2.1 functions: RVA and first bytes, as the table of the heap events (`heap_layout`) keeps its own.
 const TABLE: [(&str, Function, usize); 7] = [
     (
@@ -378,11 +434,124 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
         }
     }
     crate::event_hooks::record(crate::event_hooks::Group::BufferObjects, placed, missing);
+    // SAFETY: as above.
+    #[cfg(feature = "diagnostics")]
+    unsafe {
+        place_ring_watch(base)
+    };
     READY.store(true, Ordering::Release);
     tracing::info!("LEONIDA_EVENT_MEMORY: the title's creations, locks and releases of buffers are heard (buffer objects)");
     // The sink is given when the runtime's modules are made, after the image is loaded: told then if not yet.
     told_borrowed();
+    #[cfg(feature = "diagnostics")]
+    told_watch();
     true
+}
+
+/// Diagnostics: the ring lock as it was.
+#[cfg(feature = "diagnostics")]
+static RING_LOCK_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Diagnostics: the watched rings, where their globals are and their offsets in the image (their names).
+#[cfg(feature = "diagnostics")]
+static WATCHED: [(AtomicUsize, AtomicUsize); 2] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 2];
+/// Diagnostics: where the watched rings' thread state is read, once the detours are placed.
+#[cfg(feature = "diagnostics")]
+static WATCH: OnceLock<RingWatch> = OnceLock::new();
+
+/// Diagnostics: the open-lock watch's rings and thread state in the image at `base`, and its detour of the ring lock
+/// (not needed: without it the watched rings' line is empty).
+///
+/// # Safety
+/// As [`place`]'s.
+#[cfg(feature = "diagnostics")]
+unsafe fn place_ring_watch(base: usize) {
+    for ((global, name), &rva) in WATCHED.iter().zip(&WATCHED_RINGS.rings) {
+        global.store(base + rva, Ordering::Relaxed);
+        name.store(rva, Ordering::Relaxed);
+    }
+    let _ = WATCH.set(RingWatch {
+        tls_index: crate::title_tls_index(),
+        flags_at: WATCHED_RINGS.thread_flags,
+        flags_mask: WATCHED_RINGS.thread_mask,
+        live_counter: base + WATCHED_RINGS.live_counter,
+        snapshot_counter: base + WATCHED_RINGS.snapshot_counter,
+    });
+    let f = &RING_LOCK;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+    match unsafe { crate::detour::detour(base + f.rva, f.entry, f.rip_relative, ring_locked as *const () as usize, &RING_LOCK_ORIGINAL) } {
+        Ok(()) => tracing::debug!("hook: the ring lock at title+{:#x} (buffer objects, diagnostics)", f.rva),
+        Err(e) => tracing::debug!(
+            "hook: the ring lock at title+{:#x} not placed: {e}; the watched rings' line is empty (buffer objects, diagnostics)",
+            f.rva
+        ),
+    }
+}
+
+/// Diagnostics: tells the layer where the watched rings' thread state is, once both it and the sink are there.
+#[cfg(feature = "diagnostics")]
+fn told_watch() {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if let Some(watch) = WATCH.get()
+        && let Some(s) = SINK.get()
+        && !TOLD.swap(true, Ordering::AcqRel)
+    {
+        (s.watch_rings)(*watch);
+    }
+}
+
+/// Diagnostics: in place of the ring lock `(ring, lock) -> byte`: the function (which goes on into the title's lock,
+/// detoured above), then a lock of a watched ring that succeeded is told to the open-lock watch.
+#[cfg(feature = "diagnostics")]
+extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
+    // SAFETY: the function as it was, stored before its detour was written; two arguments.
+    let f: extern "system" fn(usize, *mut u8) -> u64 = unsafe { std::mem::transmute(RING_LOCK_ORIGINAL.load(Ordering::Acquire)) };
+    let result = f(ring, lock);
+    if result & 0xFF != 0
+        && let Some(s) = sink()
+    {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
+        for (global, name) in &WATCHED {
+            let global = global.load(Ordering::Relaxed);
+            // SAFETY: the title's global, eight bytes in its mapped image.
+            if global == 0 || unsafe { (global as *const usize).read_volatile() } != ring {
+                continue;
+            }
+            // SAFETY: the ring the title locked and the lock it passed, alive for this call.
+            let (member, members, count, counter) = unsafe { ring_lock_at(ring as *const u8, lock) };
+            (s.watched_ring_locked)(name.load(Ordering::Relaxed), ring, member, members, count, counter);
+            break;
+        }
+    }
+    result
+}
+
+/// Diagnostics: a ring and a lock of it that succeeded, as the open-lock watch needs them: the member locked (`None`:
+/// the lock's resource is none of them), the members' memory, their count (three with bit 1 of the ring's flags, else
+/// two) and the ring's counter.
+///
+/// # Safety
+/// `ring` is a ring object (members +0, +8, +0x10; flags +0x18; counter +0x20) whose non-null members are buffers
+/// (memory +0x18), and `lock` a lock (resource +0x30), all alive for the call.
+#[cfg(feature = "diagnostics")]
+unsafe fn ring_lock_at(ring: *const u8, lock: *const u8) -> (Option<u8>, [usize; 3], u8, u64) {
+    // SAFETY: by the contract, the ring's members, flags and counter, the lock's resource and each member's memory.
+    unsafe {
+        let count: u8 = if ring.add(0x18).cast::<u32>().read_unaligned() & 2 != 0 { 3 } else { 2 };
+        let resource = lock.add(0x30).cast::<usize>().read_unaligned();
+        let mut members = [0usize; 3];
+        let mut member = None;
+        for i in 0..count as usize {
+            let buffer = ring.add(8 * i).cast::<usize>().read_unaligned();
+            if buffer != 0 {
+                members[i] = (buffer as *const u8).add(0x18).cast::<usize>().read_unaligned();
+            }
+            if buffer == resource {
+                member = Some(i as u8);
+            }
+        }
+        let counter = ring.add(0x20).cast::<u64>().read_unaligned();
+        (member, members, count, counter)
+    }
 }
 
 /// What the pieces' replacement of the buffer's creation tells (it is not detoured with the texture block placed): the
@@ -471,6 +640,37 @@ mod tests {
         lock[0x30..0x38].fill(0);
         // SAFETY: as above, with no resource.
         assert!(unsafe { lock_at(lock.as_ptr()) }.resource.is_none());
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_ring_lock_names_the_member_locked_its_members_and_the_counter() {
+        let first = buffer(4, 16, 0x8, 0x4, 0xA000);
+        let second = buffer(4, 16, 0x8, 0x4, 0xB000);
+        let third = buffer(4, 16, 0x8, 0x4, 0xC000);
+        let mut ring = [0u8; 0x28];
+        ring[0..8].copy_from_slice(&(first.as_ptr() as u64).to_le_bytes());
+        ring[8..0x10].copy_from_slice(&(second.as_ptr() as u64).to_le_bytes());
+        ring[0x10..0x18].copy_from_slice(&(third.as_ptr() as u64).to_le_bytes());
+        ring[0x20..0x28].copy_from_slice(&((9u64 << 32) | 3).to_le_bytes());
+        let mut lock = [0u8; 0x40];
+        lock[0x30..0x38].copy_from_slice(&(second.as_ptr() as u64).to_le_bytes());
+        // Two members (bit 1 of the flags clear): the third is not read.
+        // SAFETY: a ring whose members are the buffers above, and a lock on the second.
+        let (member, members, count, counter) = unsafe { ring_lock_at(ring.as_ptr(), lock.as_ptr()) };
+        assert_eq!((member, members, count, counter), (Some(1), [0xA000, 0xB000, 0], 2, (9 << 32) | 3));
+        // Three members.
+        ring[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+        lock[0x30..0x38].copy_from_slice(&(third.as_ptr() as u64).to_le_bytes());
+        // SAFETY: as above.
+        let (member, members, count, _) = unsafe { ring_lock_at(ring.as_ptr(), lock.as_ptr()) };
+        assert_eq!((member, members, count), (Some(2), [0xA000, 0xB000, 0xC000], 3));
+        // A lock whose resource is no member, and a null member.
+        lock[0x30..0x38].fill(0xEE);
+        ring[8..0x10].fill(0);
+        // SAFETY: as above, the second member null.
+        let (member, members, _, _) = unsafe { ring_lock_at(ring.as_ptr(), lock.as_ptr()) };
+        assert_eq!((member, members), (None, [0xA000, 0, 0xC000]));
     }
 
     #[test]
