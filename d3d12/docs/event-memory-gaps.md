@@ -1052,6 +1052,10 @@ part, the lists of the staged views, is not done, so nothing takes or finds a st
   - Not adapted: `LEONIDA_PORT_CBV` and `LEONIDA_TABLES_IN_PLACE` (off by default), whose constant views in the
     title's slots are read through their twins; and a constant view a table holds at an entry its plan does not name
     (the table is then not made fresh, and its title slot holds a constant buffer view).
+  - A table with a constant view that cannot be made afresh drops the draw, as one that finds no free slots does
+    (`draw.rs` `tables`): no table in its root parameter, no view heap or no host heap for it, a sampler heap, a
+    table not on a slot, or entries past the heap or past the dynamic slots. With the title's own offsets its
+    constants would be read as raw bytes through the title's slot, which holds a constant buffer view. Said once.
   - **Slots of ours (imposed: no free slot there).** The model's heap view is the slot after the null slot that ends
     the title's slots; ours has its dynamic slots right after the title's, and the title's count is known only when
     its heap is made, after its first shaders are translated. So three fixed slots at the heap's end, before the

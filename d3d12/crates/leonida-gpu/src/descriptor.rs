@@ -3284,6 +3284,52 @@ mod tests {
         );
     }
 
+    /// A table with a constant view that cannot be made afresh drops the draw: with the title's own offsets the
+    /// shader would read the constants as raw bytes through the title's slot (`leonida_shader::emit::SLOT_TABLES`),
+    /// which holds a constant buffer view. Here its entries run past the heap's two slots, or the table does not lie
+    /// on a slot.
+    #[cfg(windows)]
+    #[test]
+    fn a_table_with_constants_that_cannot_be_made_afresh_drops_the_draw() {
+        use leonida_shader::{ResourceType, RootType, UsedResource};
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let list = device.new_list().expect("a host list");
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 2,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let none = Placement {
+            address: 0,
+            size: 0,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, none, &mut h), S_OK);
+        let first = heap(h).handle(0).unwrap();
+        let constants = |dword| UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            table_offset_dwords: dword,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        for (why, table, dword) in [("entries past the heap", first, 8 * 4), ("a table not on a slot", first + 16, 0)] {
+            state.set_table(true, 1, table);
+            let made = state.tables(&list, &crate::draw::TablePlan::new(&[constants(dword)], &[]), &[], true);
+            assert_eq!(made[..], [(1, u32::MAX)], "{why}: the draw is dropped");
+        }
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
     /// The list of ours ahead of a frame (`crate::draw::passes_ahead`) is
     /// recorded for the view heap a draw had set while the title has it, and
     /// a heap the title lets go of is no longer looked at.

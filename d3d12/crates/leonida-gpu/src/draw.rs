@@ -3987,7 +3987,7 @@ impl State {
             let made = self.tables(list, &t.tables, &t.host.half_views, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
-                once!("a draw whose descriptor table found no free slots is dropped");
+                once!("a draw whose descriptor table could not be made afresh (no free slots, or a table with a constant view) is dropped");
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -6878,21 +6878,34 @@ impl State {
                 continue;
             }
             let untold = group.has_uav && storing;
+            // A table with a constant view that cannot be made afresh drops the draw (`bind`), as one that finds no
+            // free slots does: with the title's own offsets the shader would read its constants as raw bytes through
+            // the title's slot (`leonida_shader::emit::SLOT_TABLES`), which holds a constant buffer view.
+            let unmade = |made: &mut Few<(u8, u32), 16>| {
+                if group.has_cbv {
+                    once!(slot, "a table with a constant view could not be made afresh: the draw is dropped");
+                    made.push((slot, u32::MAX));
+                }
+            };
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 self.views_untold |= untold;
+                unmade(&mut made);
                 continue;
             };
             let entries = &group.entries;
             let Some(heap) = self.heap_of(table) else {
                 self.views_untold |= untold;
+                unmade(&mut made);
                 continue;
             };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
                 self.views_untold |= untold;
+                unmade(&mut made);
                 continue;
             }
             let Some(host) = heap.host() else {
                 self.views_untold |= untold;
+                unmade(&mut made);
                 continue;
             };
             // (On the stack, no allocation
@@ -6926,6 +6939,7 @@ impl State {
                     crate::fresh_stats::overflow();
                 }
                 self.views_untold |= untold;
+                unmade(&mut made);
                 continue;
             }
             // The table and what its entries hold (record words); with [`content_tables`] the heap in place of the
