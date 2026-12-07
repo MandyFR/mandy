@@ -1418,14 +1418,14 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
 }
 # End of the NVIDIA shader cache size block.
 # Begin of the NVIDIA shader heap block.
-# Leonida: with ray tracing on (LEONIDA_BVH_BUILDER=1: the launcher's ray tracing box, -RayTracing or -HardwareRT,
-# the F1 menu's file or the launcher's Advanced variables), NVIDIA's shader heap of 512 MiB fills up at some 2,100-
-# 2,700 pipelines and the device is lost (0x887A0005, Darner's finding). On such a start, when the heap is not
-# raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to raise it in a driver profile of
-# Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it comes out of the textures'
-# memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes again at the next such
-# start. A start without ray tracing takes the profile this script set away again (one more prompt); a profile
-# made by other means (NVIDIA Profile Inspector) is never touched. LEONIDA_NV_PROFILE=0: never asked.
+# Leonida: NVIDIA's shader heap of 512 MiB fills up at some 2,100-2,700 pipelines and the device is lost
+# (0x887A0005, Darner's finding); ray tracing gets there first, a long session without it too. On every start on an
+# NVIDIA card whose heap is not raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to
+# raise it in a driver profile of Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it
+# comes out of the textures' memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes
+# again at the next start. The profile stays until `leonida nv-profile --remove`; a profile made by other means
+# (NVIDIA Profile Inspector) is never touched. Other cards: `--check` answers 2 (no NVIDIA driver) and nothing is
+# asked. LEONIDA_NV_PROFILE=0: never asked.
 $nvMark = Join-Path $env:LOCALAPPDATA 'Leonida\nv-profile-set.txt'
 if ($null -eq $nvElevate) {
     # The profile is written by leonida.exe itself, elevated: its exit code, or $null when the prompt was declined.
@@ -1438,30 +1438,23 @@ if ($null -eq $nvElevate) {
     }
 }
 if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
-    if ("$($settings['LEONIDA_BVH_BUILDER'])" -eq '1') {
-        # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
-        $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $nvCheckCode = 0
-        try { $null = & $leonida nv-profile --check 2>$null; $nvCheckCode = $LASTEXITCODE } catch {
-            # As above: the start below says that the runtime could not be started.
-        } finally { $ErrorActionPreference = $stopWas }
-        if ($nvCheckCode -eq 1) {
-            $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
-            Write-Host "Ray tracing: NVIDIA's shader heap is 512 MiB, and ray tracing fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
-            $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
-            if ($nvCode -eq 0) {
-                New-Item -ItemType Directory -Force (Split-Path $nvMark) | Out-Null
-                Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
-                Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (a start without ray tracing takes it away)."
-            } else {
-                Write-Host "  Not raised (declined or refused): the game starts as before."
-            }
+    # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
+    $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $nvCheckCode = 0
+    try { $null = & $leonida nv-profile --check 2>$null; $nvCheckCode = $LASTEXITCODE } catch {
+        # As above: the start below says that the runtime could not be started.
+    } finally { $ErrorActionPreference = $stopWas }
+    if ($nvCheckCode -eq 1) {
+        $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
+        Write-Host "NVIDIA's shader heap is 512 MiB, and the game fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
+        $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
+        if ($nvCode -eq 0) {
+            New-Item -ItemType Directory -Force (Split-Path $nvMark) | Out-Null
+            Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
+            Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (``leonida nv-profile --remove`` takes it away)."
+        } else {
+            Write-Host "  Not raised (declined or refused): the game starts as before."
         }
-    } elseif (Test-Path $nvMark) {
-        Write-Host "No ray tracing: Windows asks to take Mandy's NVIDIA shader heap profile away again ..."
-        $nvCode = & $nvElevate @('nv-profile', '--remove')
-        if ($nvCode -eq 0) { Remove-Item -LiteralPath $nvMark -Force -ErrorAction SilentlyContinue; Write-Host "  Taken away: the driver's own settings apply." }
-        else { Write-Host "  Left as it is (declined or refused)." }
     }
 }
 # End of the NVIDIA shader heap block.
