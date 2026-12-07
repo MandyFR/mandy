@@ -1204,8 +1204,18 @@ but one with raw twins, where the first part stays.
       and a batch of clamps may stay open past such a stage. Not set: ours' switch alone, off by default.
     - The stand-in of the indirect light reads a table's list (`State::listed_slot`), not the stage's own list where
       the stage has one (a twin, a view made of bytes): the stand-in's view there is the table's.
+    - A list's single slots come from the view heap's dynamic slots (`HostHeap::dynamic`), as the model's do: with no
+      reclaim of the slots of finished flights and no wait for them, which ours' fresh tables have
+      (`host::table_slots`), and the staged region takes 2^17 of the dynamic slots. For measured runs, what the binds
+      of lists failed on is counted in every build and said in a frame line when something failed (`draw::lists`
+      `Fail`, `fails_line`, at the info level: draws dropped, tables nothing described, single slots not taken, lists
+      with no scratch memory). Ours: the model counts its drops among its draw's diagnostics counts.
     - Tested end to end: a dispatch bound by `State::bind` whose program (a stand-in for a translated one, compiled by
-      the Windows SDK's dxc for shader model 6.6) reads a table's buffer view and constants through its list.
+      the Windows SDK's dxc for shader model 6.6) reads a table's buffer view and constants through its list; with
+      the same stand-in, a dispatch right after the first bind, a drop for a table nothing described, a stage's own
+      list past its table, the copy forward into one chunk and the carry from the fill before. Not tested end to end:
+      `CONSTANTS_IN_HEAP`/`BYTES_IN_HEAP` words (the heap view is tested by `table_constants`' equivalence), typed and
+      texture views, `t<SLOT_SHIFTS>`.
 - **A table's constants read where the fed heap holds them: ported with the binds' second part.** With the lists
   bound, a table's constant view whose constants lie in the fed graphics heap is read in place (`table_constants`:
   `heapfeed::holds`, `Constants::InHeap`, an offset in the heap view the list names); off, and on a host with raw

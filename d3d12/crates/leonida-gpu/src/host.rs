@@ -7524,6 +7524,7 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     crate::barriers::stats::report(frames);
     if crate::event_memory::on() {
+        crate::draw::lists_fails_line(frames);
         crate::hostmem::second();
         crate::pager::line(frames);
         crate::mips::line(frames);

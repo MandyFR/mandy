@@ -632,6 +632,7 @@ impl super::State {
         use windows::core::Interface;
         let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
+            failed(Fail::NoScratch);
             return None;
         };
         let chunk = buffer.as_raw() as usize;
@@ -687,7 +688,14 @@ impl super::State {
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => match host.dynamic(1) {
+                Some(first) => (first, 1),
+                None => {
+                    once!("draw: dropped, no free dynamic slot in the view heap for a single slot of a stage's table lists");
+                    failed(Fail::NoSingle);
+                    return None;
+                }
+            },
         };
         self.dynamic.push((heap_key, host.id(), first, n));
         self.singles.1.extend((first + 1..first + n).rev());
@@ -1107,6 +1115,52 @@ impl super::State {
     }
 }
 
+/// What a bind of lists failed on, counted in every build for the frame line with the event memory on ([`fails_line`]):
+/// draws and dispatches dropped because a stage's lists could not be made, and what was met where they failed (a
+/// dropped draw may meet none of these: its view heap unbound, its lists in no one chunk): a table nothing described,
+/// no free dynamic slot for a single slot (`State::single`; a list's single slots come from the view heap's dynamic
+/// slots as the model's do, with no reclaim of finished flights' slots and no wait for them as ours' fresh tables
+/// have), no scratch memory (`State::place`). Ours: the model counts drops among its draw's diagnostics counts.
+#[derive(Clone, Copy)]
+pub(super) enum Fail {
+    Dropped,
+    Undescribed,
+    NoSingle,
+    NoScratch,
+}
+
+/// The counts of [`Fail`] since the last frame line.
+static FAILS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Counts one `fail` (an atomic add where a bind fails, nothing on the way that works).
+pub(super) fn failed(fail: Fail) {
+    FAILS[fail as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame line's text for the counts `c` of [`Fail`] over `frames` frames; none when nothing failed.
+fn fails_text(c: [u64; 4], frames: f64) -> Option<String> {
+    (c != [0; 4]).then(|| {
+        format!(
+            "lists of staged views over {frames:.0} frames: {} draws or dispatches dropped; met {} tables nothing \
+             described, {} single slots not taken (no free dynamic slot in the view heap), {} lists with no scratch \
+             memory",
+            c[Fail::Dropped as usize],
+            c[Fail::Undescribed as usize],
+            c[Fail::NoSingle as usize],
+            c[Fail::NoScratch as usize],
+        )
+    })
+}
+
+/// The frame line of [`Fail`]'s counts since the last one, said only when something failed (in every build, at the
+/// info level: a measured run reads it).
+pub(super) fn fails_line(frames: f64) {
+    let c: [u64; 4] = std::array::from_fn(|i| FAILS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if let Some(text) = fails_text(c, frames) {
+        tracing::info!("{text}");
+    }
+}
+
 /// Whether the binds read a stage's view tables through the model's lists of staged views: with the event memory on
 /// and the staged region carved (`crate::descriptor::stage::bound`).
 pub(super) fn bound() -> bool {
@@ -1264,6 +1318,7 @@ impl super::State {
                          thread's last fill, not a persistent table), it is dropped"
                     );
                     crate::tablefill::add(crate::tablefill::N::Dropped, 1);
+                    failed(Fail::Undescribed);
                     return None;
                 }
                 Described::Transient(_) => At::Slot(slot),

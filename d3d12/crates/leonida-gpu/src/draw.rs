@@ -2345,6 +2345,12 @@ pub(crate) fn lists_line(frames: f64) {
     lists::line(frames);
 }
 
+/// The line of what the binds of lists failed on, among the frame lines (every build, the event memory on; said only
+/// when something failed).
+pub(crate) fn lists_fails_line(frames: f64) {
+    lists::fails_line(frames);
+}
+
 /// The selected backend owns the observed slots for a descriptor heap.
 enum SweepState<T> {
     Legacy(SweepRanges<T>),
@@ -4080,7 +4086,10 @@ impl State {
                 let mut made: Few<(u8, u32), 16> = Few::default();
                 match view {
                     Some(_) => out.iter().for_each(|&m| made.push(m)),
-                    None => made.push((0, u32::MAX)),
+                    None => {
+                        lists::failed(lists::Fail::Dropped);
+                        made.push((0, u32::MAX));
+                    }
                 }
                 self.lists_scratch.made = out;
                 (made, view)

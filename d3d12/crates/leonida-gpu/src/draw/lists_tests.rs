@@ -958,8 +958,12 @@ fn a_dispatch_whose_table_nothing_describes_is_dropped() {
     state.set_table(true, 1, s.table);
     state.set_view(true, 2, s.out, 256);
     let dropped = crate::tablefill::total(crate::tablefill::N::Dropped);
+    let fails = |f: super::Fail| super::FAILS[f as usize].load(std::sync::atomic::Ordering::Relaxed);
+    let (fails_dropped, fails_undescribed) = (fails(super::Fail::Dropped), fails(super::Fail::Undescribed));
     assert!(!state.bind(&list, &p, true), "dropped");
     assert_eq!(crate::tablefill::total(crate::tablefill::N::Dropped), dropped + 1, "counted");
+    assert_eq!(fails(super::Fail::Dropped), fails_dropped + 1, "counted for the frame line");
+    assert_eq!(fails(super::Fail::Undescribed), fails_undescribed + 1, "what it met, counted for the frame line");
     list.close();
     state.tables_done();
 }
@@ -1076,4 +1080,16 @@ fn a_fill_at_the_same_root_slot_carries_the_words_of_records_that_stay() {
     assert_ne!(after[2], before[2], "another record: found anew");
     list.close();
     state.tables_done();
+}
+
+/// What the binds of lists failed on has a frame line only when something failed, with each count.
+#[test]
+fn the_fails_line_says_each_count_and_nothing_without_one() {
+    assert_eq!(super::fails_text([0; 4], 60.0), None);
+    let text = super::fails_text([3, 1, 2, 4], 60.0).expect("a line");
+    assert!(
+        text.contains("over 60 frames: 3 draws or dispatches dropped; met 1 tables nothing described, 2 single slots not taken")
+            && text.contains("4 lists with no scratch memory"),
+        "{text}"
+    );
 }
