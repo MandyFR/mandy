@@ -509,12 +509,13 @@ mod tests {
 
     /// `dxil.dll` is asked only of what [`check`] took, which is a container.
     /// What it makes of one whose code is nothing: refused, not a fault.
-    /// Without a `dxil.dll` to ask, left out.
+    /// Without a `dxil.dll` to ask, left out, and said so in the test's output.
     #[cfg(windows)]
     #[test]
     fn dxil_dll_refuses_a_container_whose_code_is_nothing() {
         use crate::emit::validator::Validator;
         let Ok(mut validator) = Validator::load(Validator::default_path().as_deref()) else {
+            eprintln!("no dxil.dll; check skipped");
             return;
         };
         let mut wrapper = 0x0B17_C0DEu32.to_le_bytes().to_vec();
