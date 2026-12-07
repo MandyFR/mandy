@@ -232,6 +232,23 @@ fn validated(bytes: &mut [u8]) -> Result<(), String> {
     }
 }
 
+/// The PC's `dxc.exe` for the tests of this crate that need a program
+/// `dxil.dll` takes.
+#[cfg(test)]
+pub(crate) mod dxc {
+    use super::*;
+
+    /// `LEONIDA_PC_DXC`, else the one beside the `dxil.dll` the tests load.
+    /// None where there is not one; the tests that need it are then left out.
+    pub(crate) fn for_tests() -> Option<PathBuf> {
+        let dxc = match std::env::var_os("LEONIDA_PC_DXC") {
+            Some(path) => PathBuf::from(path),
+            None => Validator::default_path()?.with_file_name("dxc.exe"),
+        };
+        dxc.exists().then_some(dxc)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,20 +272,10 @@ void main(uint3 t : SV_GroupThreadID) {
         color_ps([0.25, 0.5, 0.75, 1.0])
     }
 
-    /// What the PC's `dxc.exe` (`LEONIDA_PC_DXC`, else the newest Windows
-    /// SDK's) makes of `source`; left out without one to ask.
+    /// What the PC's `dxc.exe` ([`super::dxc::for_tests`]) makes of `source`;
+    /// left out without one to ask.
     fn made(dir: &Path, source: &str) -> Option<Vec<u8>> {
-        let dxc = match std::env::var_os("LEONIDA_PC_DXC") {
-            Some(path) => PathBuf::from(path),
-            None => Validator::default_path()?.with_file_name("dxc.exe"),
-        };
-        Some(dxc_made(
-            &dxc.exists().then_some(dxc)?,
-            dir,
-            source,
-            "cs_6_0",
-            &[],
-        ))
+        Some(dxc_made(&dxc::for_tests()?, dir, source, "cs_6_0", &[]))
     }
 
     /// What `take` makes of the folder `dir` for a compute program of
@@ -454,10 +461,25 @@ void main(uint3 t : SV_GroupThreadID) {
         assert_eq!(said.matches("name one folder").count(), 1, "{said}");
     }
 
+    /// A compute program's file made by hand, so that no `dxc.exe` is needed
+    /// to have one: a container as `dxc.exe` leaves it (its digest is the one
+    /// D3D12 checks) of a `DXIL` part that is seven bytes of no program, and
+    /// of the `PSV0` of a program of [`GROUP`]: 52 bytes of runtime info, the
+    /// kind at its 24th byte and the group from its 36th.
+    const SEALED: [u8; 119] = [
+        0x44, 0x58, 0x42, 0x43, 0x2b, 0xa6, 0xf5, 0xc1, 0xd0, 0x91, 0xcb, 0xbb, 0xff, 0xb1, 0x53,
+        0x51, 0xe6, 0x80, 0xe0, 0xed, 0x01, 0x00, 0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x37, 0x00, 0x00, 0x00, 0x44, 0x58, 0x49, 0x4c, 0x07,
+        0x00, 0x00, 0x00, 0x6e, 0x6f, 0x74, 0x68, 0x69, 0x6e, 0x67, 0x50, 0x53, 0x56, 0x30, 0x38,
+        0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
     /// The validator is loaded once a process, so this runs a child of its
-    /// own, told of a `dxil.dll` that is not there, and given the folder: the
-    /// file is made and put here, since there `dxc.exe` is not looked for
-    /// beside that `dxil.dll`.
+    /// own, told of a `dxil.dll` that is not there: a file that fits is
+    /// still not used, and the refusal says where one is named.
     #[test]
     fn without_a_dxil_dll_no_file_is_used() {
         const FOLDER: &str = "LEONIDA_SHADER_REPLACE_TEST_FOLDER";
@@ -471,11 +493,19 @@ void main(uint3 t : SV_GroupThreadID) {
             assert_eq!(host, translation(), "the translation is used");
             return;
         }
+        // It fits, as the loader itself asks; so nothing else keeps it from the validator.
+        assert_eq!(
+            replace::check(
+                &SEALED,
+                Program {
+                    kind: Kind::Compute,
+                    group: Some(GROUP)
+                }
+            ),
+            Ok(())
+        );
         let dir = tempfile::tempdir().unwrap();
-        let Some(file) = made(dir.path(), COMPUTE) else {
-            return;
-        };
-        put(dir.path(), &file);
+        put(dir.path(), &SEALED);
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

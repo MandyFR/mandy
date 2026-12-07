@@ -1599,16 +1599,9 @@ void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {
 }";
         let group = [64, 2, 1];
         let dir = tempfile::tempdir().unwrap();
-        let dxc = match std::env::var_os("LEONIDA_PC_DXC") {
-            Some(path) => std::path::PathBuf::from(path),
-            None => match leonida_shader::emit::validator::Validator::default_path() {
-                Some(dll) => dll.with_file_name("dxc.exe"),
-                None => return,
-            },
-        };
-        if !dxc.exists() {
+        let Some(dxc) = crate::shader_replace::dxc::for_tests() else {
             return;
-        }
+        };
         let file = dxc_made(&dxc, dir.path(), COMPUTE, "cs_6_0", &[]);
         let shader = shader_named("compute", "0123456789abcdef");
         // As `LEONIDA_SHADER_SAVE` leaves it: `<hash>.<stage>.dxil`.
