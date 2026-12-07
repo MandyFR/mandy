@@ -823,6 +823,10 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`LEONIDA_INPLACE_PROBE`).
     crate::inplace::tick();
+    // Staged views, every few frames (`crate::descriptor::stage`; `LEONIDA_EVENT_MEMORY`).
+    if crate::event_memory::on() {
+        crate::descriptor::stage::sweep();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("LEONIDA_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -7456,6 +7460,10 @@ fn late_line(frames: f64) {
     crate::copy_queue::line(frames);
     crate::event_bufobj::line(frames);
     crate::wcheap::line(frames);
+    #[cfg(feature = "diagnostics")]
+    if crate::event_memory::on() {
+        crate::descriptor::stage::line(frames);
+    }
     crate::copyback::readbacks::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::copyback::report(frames);

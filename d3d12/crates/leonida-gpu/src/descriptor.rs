@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::{AcqRel, Acq
 
 #[cfg(windows)]
 pub(crate) mod host;
-/// The texture events' and the pieces' word to the descriptor layer, and the per-list maps' hasher.
+/// Host views made once per record (the staged views), and the per-list maps' hasher.
 #[cfg(windows)]
-#[allow(dead_code)] // used by the texture block, not wired yet
+#[allow(dead_code)] // the binds of `crate::draw` that take and find the staged views are the next step of the port
 pub(crate) mod stage;
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -1330,7 +1330,6 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 
 /// The address a placed view's record words name ([`placed_words`]); none for
 /// any other record.
-#[allow(dead_code)] // read by the staged views (`stage`, a later step of the port)
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
     (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
@@ -1499,6 +1498,9 @@ impl ViewsWrite {
         self.0.forget(resource, |i, generation| {
             view_generation_set(i, generation);
             PUBLISHED.entry_freed(i, generation);
+            // Under the lock: a staged view made of the entry after this asks
+            // for its generation and finds the new one.
+            stage::forgot(i, generation);
         });
     }
 }

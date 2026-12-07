@@ -444,10 +444,9 @@ existing fix (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view fin
   model's `Taken` is not ported), `CopyUp`, `FastMap`/`FastSet`, `note_buffer` (the log line only; the model also notes
   the object's end for fault reports, which ours has none of). **`reap_now` drops at once**: the model hands a settled
   object to a reaper thread within a byte budget, ours has no such path for single objects.
-- `descriptor::stage`: only `KeyHasher` (as the model's), `changed` and `left`. The model keeps a table of staged
-  views by address; ours keeps none (a placed view's record names its shape and address by words), so both tell the
-  next texture pass of the slots about a single address (`host::levels_changed`) and ignore longer ranges, which
-  only the pieces of buffers name (host copies are looked up by address at every draw).
+- `descriptor::stage`: only `KeyHasher` (as the model's), `changed` and `left` at first; the whole module since
+  ("Views made once per record" below), and `changed` and `left` still tell the next texture pass of the title's
+  slots about a single address (`host::levels_changed`).
 - `descriptor`: `mirror_now` is `mirror` (one way of making a slot); `view_slot_returning` is `view_slot_return`;
   `write_mip_view` writes the record and tells the table writes, without making the slot (the next drain does,
   `mirror_now`) and without the model's note of "the slot's own record"; `writing` tells the table writes on drop.
@@ -835,7 +834,10 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
 The model keeps a host view per record in a staged region of the shader-visible view heap, and a draw's tables name
 those slots through a raw buffer of host view slots (`t<SLOT_TABLES>`), with a second raw buffer for the bytes by which
 a raw view begins early (`t<SLOT_SHIFTS>`). Ours makes a draw's table views itself, at the draw. This port is in three
-steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `draw.rs`); the first is not done yet.
+steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `draw.rs`). The first is done
+(`descriptor/stage.rs` whole, below); the translator is on its own branch, reverted from beta2 until the binds are in;
+the binds of `draw.rs` are not done, so nothing takes or finds a staged view yet (`take`, `find`, `quick`, `Live` have
+no caller, and the module keeps its `allow(dead_code)`).
 
 - **Slot numbers (imposed).** The model's `SLOT_TABLES` is 252 and its `SLOT_SHIFTS` 253. Here 252 is
   `SLOT_TABLE_STRIDES`, read by the translator already, so changing it would change its output for every shader: only
@@ -851,7 +853,7 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
   - `Record` and its five carried words (done): `descriptor::write_words` writes the model's eight words
     (`[tag, i, generation, carried..]`, `tablewrites::written(handle, 32)`) for a view's record when on, and the three
     words as before (`written(handle, 12)`) when off; `record` writes zero carried words, `event_record` and
-    `placed_record` the words `stage::carry` gives (zero until the staged views come). The readers of the first three
+    `placed_record` the words `stage::carry` gives (the model's, below). The readers of the first three
     words (`record_at`, `record_copied`, the reads of `PUBLISHED`, `view`) read what both write and are unchanged; the
     model's `staged_record` (all eight) is added. The copies of slots (`copy_simple`, `titlewrite::put`) already move a
     slot's 32 bytes whole, so the carried words go with them with no second path.
@@ -891,7 +893,9 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     bias bits, `shift_word`: the model's shift and our stride word together), as `make_at` writes a dynamic slot's,
     not a table of shifts of its own; it keeps the model's rule of storing a dword only where it changes, for the
     region's slots (`Shifts::held`, one word a staging slot, where the model keeps one byte a heap slot), and a slot
-    outside the region is not written. The model's table of shifts read by the translator (`t<SLOT_SHIFTS>`) is the
+    outside the region is not written. `Shifts` holds the table's buffer as well as its mapping (the model's holds the
+    mapping alone, its view heap holding the buffer): the region is the first view heap's for the run, and a heap
+    let go before it (the tests make and drop several) would leave the mapping written after its buffer was released. The model's table of shifts read by the translator (`t<SLOT_SHIFTS>`) is the
     binds' step.
   - The texture side of a kept view (done): `TextureUse`, `TextureSide` (`of`), `texture_use`, `placed_texture` with
     `placed_texture_with` (the making counts), `resource::{host_side, made_for_views, Left, cast_at, one_texture,
@@ -921,7 +925,36 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
   - `shadow::Found`, `Shadow::on_element`: not in the tree. `heapfeed::copy_holding` is (`heapfeed.rs`, the fed heap's
     one copy from `FED`, asked by `shadow::lookup`'s kept answer; see "The one Shadow, step 2"); its callers in
     `descriptor::host` and `draw` are not.
-  - The model's per-thread set of views of per-frame memory is a `thread_local!` of an `Arc` (a destructor): it has to
-    be a table under a lock indexed by the thread's id, as the other thread notes of the block are, because a
-    `thread_local` with a destructor is a measured runtime trap (the loader's thread-exit callback takes the shared
-    CRT's only slot, the title then aborts with 0xC0000409 before its first frame); AGENTS.md forbids it in the runtime.
+  - `descriptor/stage.rs` whole (done): the model's file, copied, with these differences:
+    - The thread's own (`Mine`: its spare staging slots, its set of views of per-frame memory, its views made at a
+      bind) is a table under a lock by `host::thread_id()` (`MINES`, `mine`, `with_mine`), not the model's
+      `thread_local!` of an `Arc`, because a `thread_local` with a destructor is a measured runtime trap (the loader's
+      thread-exit callback takes the shared CRT's only slot, the title then aborts with 0xC0000409 before its first
+      frame); AGENTS.md forbids it in the runtime. The model's list of every thread's own, for the sweep, is that
+      table. A thread that ended leaves its own there and the next thread given its id takes it over (the model's
+      list keeps a dead thread's own too). The counts of `ways` stay a `thread_local!` of plain `Cell`s (no destructor),
+      as the model's.
+    - The region's `Heap` has `raw` (our twins) beside `shifts`; a staged view is made with its twin
+      (`super::host::make(view, at, twin)`), and its word in our strides table is `shift_word(view, shift)` (step 2).
+    - `retire_release(0, r)` is our `host::retire_resource(r)` (the same wait for the submissions running); the
+      model's `shown_after_let_go` and `drawstat` counts (diagnostics) are not made, ours has neither.
+    - `changed` and `left` also tell our texture pass of the title's slots about a single address
+      (`host::levels_changed`), which ours keeps beside the staged views (the model has no such pass).
+    - `buffer_copy_by` gives our copy (`Arc<Shadow>`), not the model's `Found` (ours has no `Found`), so the making
+      keeps it as it is (`.shared()` is not needed).
+    - `ways`: counted in diagnostics builds only (ours has no report of the card's time, the model's
+      `cardzones::times`), and its `report` behind that report is not ported.
+    - `line` (diagnostics, with the event memory on): the model's `shifts_line`, `shapes_line` and `records_line` are
+      not called (ours has none of the three), and the views kept by address are not counted as windows of memory
+      outside buffers (ours does not tell those copies apart); the fed heap's copy is `heapfeed::copy_holding`'s
+      (`fed`), the model's `Shadow::fed` flag. `regions::in_execute_read` (the transient pool, for the diagnostics'
+      classes) is ported with the protection kept in our table of reservations.
+    - Wired as the model's: `forgot` at a release of a table entry's resource (`Views::forget`), `sweep` before a
+      submission (ours: with the event memory on only, from `host::sweep`), `line` among the frame lines. `carry` is
+      the model's now: with the event memory on, a placed buffer view of the graphics heap is made at the title's
+      making in the thread's set (and its record carries the slot), a view of the fed heap's bytes carries their
+      place, and a view of a placed texture, a mip handle or a piece carries its entry. Until the binds read them,
+      those views are made and let go for nothing (a cost with the event memory on only).
+    - Two lints: `make_kept` and `Mine::frame` return the model's `Result<_, Got>` whole, with
+      `allow(clippy::result_large_err)`; `fed_bytes` uses `saturating_add` where the model's `checked_add` falls back
+      to the most (same value).

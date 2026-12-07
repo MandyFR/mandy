@@ -2516,6 +2516,8 @@ fn staged_slots(dynamic: u32) -> u32 {
 /// holds, at every view made. So a dword is stored only when its slot's word changes, and the table is never read
 /// back.
 pub(crate) struct Shifts {
+    /// The table's buffer, held while its mapping is written (the region outlives a view heap the tests drop).
+    _buffer: Option<ID3D12Resource>,
     card: *mut u32,
     /// The heap slot of `held[0]`: the region's first.
     base: u32,
@@ -2528,11 +2530,17 @@ unsafe impl Send for Shifts {}
 unsafe impl Sync for Shifts {}
 
 impl Shifts {
-    /// Over the table mapped at `card`, for the region of `slots` staging slots from heap slot `base` (each
-    /// dword 0, as the table was made).
-    fn new(card: *mut u32, base: u32, slots: u32) -> Self {
+    /// Over the table `buffer` mapped at `card` (none: memory the caller keeps), for the region of `slots` staging
+    /// slots from heap slot `base` (each dword 0, as the table was made).
+    fn new(buffer: Option<ID3D12Resource>, card: *mut u32, base: u32, slots: u32) -> Self {
         let slots = slots.min(leonida_shader::emit::SLOT_STRIDES_COUNT.saturating_sub(base));
-        Self { card, base, held: (0..slots).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+        Self { _buffer: buffer, card, base, held: (0..slots).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+    }
+
+    /// The word heap slot `index` holds, if it is the region's.
+    #[cfg(test)]
+    pub(super) fn held(&self, index: u32) -> Option<u32> {
+        Some(self.held.get(index.checked_sub(self.base)? as usize)?.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -2659,7 +2667,7 @@ impl HostHeap {
     /// A host heap; `staged` (a view heap with `LEONIDA_EVENT_MEMORY`): the end of its dynamic slots is the staged
     /// region (`super::stage::use_region`, [`staged_slots`]), with the raw twins of its slots where the heap has
     /// them, and the lists' dynamic slots are the rest.
-    fn new_with(sampler: bool, count: u32, staged: bool) -> Option<Self> {
+    pub(super) fn new_with(sampler: bool, count: u32, staged: bool) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
@@ -2764,7 +2772,11 @@ impl HostHeap {
         // The staged region: the last of the dynamic slots, which the lists' dynamic slots leave out.
         let region = if staged && !sampler { staged_slots(extra) } else { 0 };
         let shifts = (region > 0)
-            .then(|| strides.as_ref().map(|s| std::sync::Arc::new(Shifts::new(s.2 as *mut u32, count + extra - region, region))))
+            .then(|| {
+                strides
+                    .as_ref()
+                    .map(|s| std::sync::Arc::new(Shifts::new(Some(s.0.clone()), s.2 as *mut u32, count + extra - region, region)))
+            })
             .flatten();
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
@@ -5735,6 +5747,13 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_copy_by(view).map(|(copy, _)| copy)
+}
+
+/// [`buffer_copy`], with the title range (address, bytes) the copy was
+/// found by: the whole buffer, or the range the view reads.
+#[allow(clippy::type_complexity)]
+pub(crate) fn buffer_copy_by(view: &View) -> Option<((std::sync::Arc<crate::shadow::Shadow>, u64, u64), (u64, u64))> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -5746,10 +5765,10 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::find(base, width)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
+        return Some(((view_home(shadow, address, len, view_elements(view)?), address, len), (base, width)));
     }
     let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+    Some(((view_home(shadow, address, len, view_elements(view)?), address, len), (address, len)))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -6655,7 +6674,6 @@ fn constant_twinned(
 /// ([`make_twinned_info`]): the host resource it views, and the bytes by which its raw twin begins before the
 /// title's view ([`take_twin_bias`]; 0 for any other view and without a twin), which the slot's word in its heap's
 /// table of strides must say ([`write_shift`], [`shift_word`]); or `None` if it cannot.
-#[allow(dead_code)] // called by the staged views' making (`super::stage`, a later step of the port)
 pub(super) fn make(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -6669,7 +6687,6 @@ pub(super) fn make(
 
 /// The word of the strides table (`leonida_shader::emit::SLOT_STRIDES`) for a slot made from `view` whose raw twin
 /// begins `shift` bytes early ([`make`]): its stride and format kind, with the shift in the bias bits.
-#[allow(dead_code)] // called by the staged views' making (`super::stage`, a later step of the port)
 pub(super) fn shift_word(view: &View, shift: u32) -> u32 {
     with_twin_bias(view_stride_word(view), shift)
 }
@@ -6677,7 +6694,6 @@ pub(super) fn shift_word(view: &View, shift: u32) -> u32 {
 /// Host slot `index` of the heap whose region's table is `shifts` (none: no table) holds a view whose word is `word`
 /// ([`shift_word`]; 0 for a null view). By the slot's one maker at a time: the thread a staging slot is with. A slot
 /// outside the region is not the table's here.
-#[allow(dead_code)] // called by the staged views' making (`super::stage`, a later step of the port)
 pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, word: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index.checked_sub(s.base)? as usize)?))) else {
@@ -7604,7 +7620,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 ///   host view is made of it, and is kept until the title releases the
 ///   texture, which ends the views of it (`super::stage::forgot`; the
 ///   textures made for placed views are kept for the run).
-#[allow(dead_code)] // kept by the staged views (`super::stage`, a later step of the port)
+#[allow(dead_code)] // read at a use of the staged view (the draw's binds, the next step of the port)
 pub(crate) struct TextureUse {
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.
@@ -7614,7 +7630,7 @@ pub(crate) struct TextureUse {
 }
 
 /// A texture view's host side, as a use asks for it ([`TextureUse`]).
-#[allow(dead_code)] // as `TextureUse`
+#[allow(dead_code)] // read at a use of the staged view (the draw's binds, the next step of the port)
 #[derive(Default)]
 pub(crate) struct TextureSide {
     /// A view the title placed in another format that is a view of the
@@ -7660,7 +7676,6 @@ impl TextureSide {
 /// if it is a view of a texture: a shader or unordered view of one, or a
 /// view the title placed in a texture's memory. None for a view of a buffer
 /// and of nothing.
-#[allow(dead_code)] // as `TextureUse`
 pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
     const BUFFER: u32 = 1;
     let placed = placed_texture(view);
@@ -7680,7 +7695,6 @@ pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
-#[allow(dead_code)] // told by the staged views' `carry` (`super::stage`, a later step of the port)
 pub(super) enum NotFed {
     /// Typed: the title gave it a format.
     Typed,
@@ -7711,7 +7725,6 @@ pub(super) enum NotFed {
 /// handle. The views the title makes at every draw are the raw ones of a
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
-#[allow(dead_code)] // as `NotFed`
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
     let desc_host = srv_desc(words);
@@ -7726,7 +7739,7 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
     let element = element_size(&desc_host);
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
+    let read = base.saturating_add(b.FirstElement.saturating_mul(element));
     let bytes = u64::from(b.NumElements) * element;
     match u32::try_from(bytes) {
         Ok(len)
@@ -7743,7 +7756,7 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
-fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
@@ -7961,7 +7974,7 @@ mod tests {
         assert_eq!(super::super::stage::numbered(base + slots - 1), Some(slots as usize - 1));
         assert_eq!(super::super::stage::numbered(base - 1), None);
         assert_eq!(super::super::stage::numbered(base + slots), None);
-        assert!(super::super::stage::region_in(&heap.heap));
+        // (The region is the first staged heap's: another test's heap of the same layout may have given it.)
     }
 
     /// `make` gives the model's pair: the host resource the view shows, and the bytes by which its raw twin begins
@@ -7998,7 +8011,7 @@ mod tests {
     #[test]
     fn a_staging_slots_word_is_stored_once_and_only_in_the_region() {
         let mut card = vec![0u32; 64];
-        let shifts = Shifts::new(card.as_mut_ptr(), 10, 4);
+        let shifts = Shifts::new(None, card.as_mut_ptr(), 10, 4);
         write_shift(Some(&shifts), 11, 0x0800_0008);
         assert_eq!(card[11], 0x0800_0008);
         // (Written behind its back: the same word is not stored again.)

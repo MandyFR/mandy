@@ -223,25 +223,53 @@ pub(crate) fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: 
     if len == 0 || !crate::event_memory::on() {
         return;
     }
-    noted(base, len, flags);
+    noted(base, len, flags, protect);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
 }
 
-/// The title's reservations, as (base, bytes, XMem flags) ([`noted`]). The model keeps every reservation with its
-/// counts in one table; ours keeps the flags the graphics heap is found by and no counts.
-static REGIONS: RwLock<Vec<(usize, usize, u64)>> = RwLock::new(Vec::new());
+/// The title's reservations, as (base, bytes, XMem flags, protection) ([`noted`]). The model keeps every reservation
+/// with its counts in one table; ours keeps the labels the graphics heap and its transient pool are found by, and no
+/// counts.
+static REGIONS: RwLock<Vec<(usize, usize, u64, u32)>> = RwLock::new(Vec::new());
 
-/// A reservation of `[base, base + len)` with these XMem flags, for [`with_flags`] (the same one told again is kept
-/// once, with its flags as told last); and one more told ([`told`]).
-fn noted(base: usize, len: usize, flags: u64) {
+/// A reservation of `[base, base + len)` with these XMem flags and protection, for [`with_flags`] (the same one told
+/// again is kept once, with its labels as told last); and one more told ([`told`]).
+fn noted(base: usize, len: usize, flags: u64, protect: u32) {
     RESERVED.fetch_add(1, Relaxed);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.0 == base && r.1 == len) {
-        r.2 = flags;
+        (r.2, r.3) = (flags, protect);
         return;
     }
-    regions.push((base, len, flags));
+    regions.push((base, len, flags, protect));
+}
+
+/// The console's "GPU execute-read" label in a reservation's protection:
+/// on the graphics heap only the transient pool carries it. The GPU never
+/// writes such memory.
+#[cfg(feature = "diagnostics")]
+const GPU_EXECUTE_READ: u32 = 0x8000;
+
+/// Whether all of `[at, at + len)` lies in one reservation labelled GPU
+/// execute-read that is the smallest holding each of its bytes (no
+/// reservation with labels of its own inside it meets the range).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(holder) = smallest(&regions, at) else {
+        return false;
+    };
+    holder.3 & GPU_EXECUTE_READ != 0
+        && end <= holder.0 + holder.1
+        && !regions.iter().any(|r| r.0 > at && r.0 < end && r.1 < holder.1)
+}
+
+/// The smallest reservation that holds `at`.
+#[cfg(feature = "diagnostics")]
+fn smallest(regions: &[(usize, usize, u64, u32)], at: usize) -> Option<&(usize, usize, u64, u32)> {
+    regions.iter().filter(|r| r.0 <= at && at - r.0 < r.1).min_by_key(|r| r.1)
 }
 
 /// Reservations told since the start ([`reserved`]): what a list taken
@@ -249,7 +277,6 @@ fn noted(base: usize, len: usize, flags: u64) {
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 /// The count of reservations told so far.
-#[allow(dead_code)] // read by the staged views (`crate::descriptor::stage`, a later step of the port)
 pub(crate) fn told() -> u64 {
     RESERVED.load(Relaxed)
 }
@@ -268,7 +295,6 @@ const GRAPHICS_HEAP: u64 = 0x27;
 /// heaps, with the pools and record regions beside them.
 /// The title hands memory there out anew
 /// every frame; the reservations themselves stand for the run.
-#[allow(dead_code)] // read by the staged views (`crate::descriptor::stage`, a later step of the port)
 pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
     let mut regions = with_flags(GRAPHICS_HEAP);
     regions.sort_unstable();
@@ -316,12 +342,12 @@ mod tests {
         // Addresses no other test uses.
         let at = 0x7300_0000_0000usize;
         let before = told();
-        noted(at + 0x3000, 0x1000, GRAPHICS_HEAP);
-        noted(at, 0x1000, GRAPHICS_HEAP);
-        noted(at + 0x1000, 0x1000, GRAPHICS_HEAP);
-        noted(at + 0x8000, 0x1000, 0x183);
+        noted(at + 0x3000, 0x1000, GRAPHICS_HEAP, 0x404);
+        noted(at, 0x1000, GRAPHICS_HEAP, 0x8404);
+        noted(at + 0x1000, 0x1000, GRAPHICS_HEAP, 0x404);
+        noted(at + 0x8000, 0x1000, 0x183, 0x22004);
         // The same reservation again: one entry.
-        noted(at, 0x1000, GRAPHICS_HEAP);
+        noted(at, 0x1000, GRAPHICS_HEAP, 0x8404);
         assert_eq!(told(), before + 5);
         let runs: Vec<(u64, u64)> = graphics_heap()
             .into_iter()
@@ -329,6 +355,14 @@ mod tests {
             .collect();
         let at = at as u64;
         assert_eq!(runs, vec![(at, at + 0x2000), (at + 0x3000, at + 0x4000)]);
+        // The transient pool: the reservation labelled GPU execute-read (diagnostics builds).
+        #[cfg(feature = "diagnostics")]
+        {
+            let at = at as usize;
+            assert!(in_execute_read(at + 0x10, 0x100));
+            assert!(!in_execute_read(at + 0x1000, 0x100));
+            assert!(!in_execute_read(at + 0xff0, 0x20), "past the labelled reservation");
+        }
     }
 
     #[test]
