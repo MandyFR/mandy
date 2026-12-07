@@ -80,8 +80,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 /// ([`vram_cap_mb`]) counts it: while freed memory is kept
 /// ([`crate::host::keep_freed`]) and nothing is pressured.
 fn spare_limit(memory: Option<[u64; 4]>, cap_mb: Option<u64>) -> usize {
-    let pressure = crate::residency::pressured();
-    spares(capped(memory, cap_mb), crate::host::keep_freed() && !pressure)
+    let keep = crate::host::keep_freed() && !crate::residency::pressured();
+    spare_limit_by(memory, cap_mb, keep)
+}
+
+/// [`spare_limit`] for a card whose memory is `memory`, with its freed
+/// memory kept (`keep`) or not: asked with the state of the PC given, as the
+/// tests do.
+fn spare_limit_by(memory: Option<[u64; 4]>, cap_mb: Option<u64>, keep: bool) -> usize {
+    spares(capped(memory, cap_mb), keep)
 }
 
 pub(crate) mod small;
@@ -1113,17 +1120,25 @@ mod tests {
     }
 
     /// The limit [`room`] sets counts the cap: with the card at 6,000 MB of
-    /// 7,381 MB in use, two empty blocks by a 6,400 MB cap; a cap above what
-    /// the system gives changes nothing.
+    /// 7,381 MB in use and freed memory kept, two empty blocks by a 6,400 MB
+    /// cap, where 9,000 MB or none leaves the kept number; with nothing kept,
+    /// the cap changes nothing. The state of the PC is given, so this holds
+    /// on any machine.
     #[test]
     fn the_limit_room_sets_counts_the_cap() {
         let system = Some([7381 << 20, 6000 << 20, 100 << 20, 200 << 20]);
-        assert_eq!(spare_limit(system, Some(6400)), SPARE);
+        assert_eq!(spare_limit_by(system, Some(6400), true), SPARE);
         assert_eq!(
-            spare_limit(system, Some(9000)),
-            spare_limit(system, None),
-            "a higher cap changes nothing"
+            spare_limit_by(system, Some(9000), true),
+            SPARE_KEPT,
+            "a cap above what the system gives: its budget, and the card under 85 % of it"
         );
+        assert_eq!(
+            spare_limit_by(system, Some(6400), false),
+            SPARE,
+            "nothing kept: the cap changes nothing"
+        );
+        assert_eq!(spare_limit_by(system, None, false), SPARE);
     }
 
     #[test]
