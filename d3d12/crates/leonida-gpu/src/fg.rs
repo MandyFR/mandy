@@ -72,6 +72,14 @@ fn wanted_for(asked: u32, rt: bool, fg_with_rt: Option<&str>) -> u32 {
     }
 }
 
+/// Whether ray tracing is on and `LEONIDA_FG_WITH_RT=0` keeps frame generation off with it: the one
+/// reading of the two variables, shared with the HUD's "off" reason.
+pub(crate) fn left_off_with_rt() -> bool {
+    let rt = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
+    let fg_with_rt = std::env::var("LEONIDA_FG_WITH_RT").ok();
+    wanted_for(1, rt, fg_with_rt.as_deref()) == 0
+}
+
 /// [`asked_now`] at the start: whether Streamline is started at all (its proxy swap chain is
 /// made once; with it, the amount and off/on change while running).
 pub(crate) fn wanted() -> u32 {
