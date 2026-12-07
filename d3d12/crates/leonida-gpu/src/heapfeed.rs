@@ -1887,8 +1887,8 @@ fn take_queued_pieces<T>(
 }
 
 /// Diagnostics builds, since the copy queue's last frame line: the fed heap's copies taken by submissions
-/// ([`take_for_send`]), and the pieces they hold, one a range an announcement queued (more than the copies where
-/// adjacent ones were joined, [`Feed::push_queued`]).
+/// ([`take_for_send`]), and the pieces they hold, one a piece queued: a range of an announcement cut around the card's
+/// own ranges, or the first fill (more than the copies where adjacent ones were joined, [`Feed::push_queued`]).
 #[cfg(feature = "diagnostics")]
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 

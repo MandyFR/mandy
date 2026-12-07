@@ -44,9 +44,11 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
   finished, as in the port. The
   frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued (in
-  diagnostics builds, of the fed heap's: the ranges announced, the copies once the feed joined adjacent ones and
-  those recorded once the copy queue joined them too; ours, not the model's, `heapfeed::taken_since`, so that a run
-  shows how many could be joined and were) and
+  diagnostics builds, of the fed heap's, "N pieces queued, H copies once adjacent ones were joined, X recorded": the
+  pieces its feed queued, one a range of an announcement cut around the card's own ranges or the first fill, the
+  copies they made once the feed joined adjacent ones, and those recorded once the copy queue joined them too; ours,
+  not the model's, `heapfeed::taken_since` and `copy_queue::heap_words`, so that a run shows how many could be
+  joined and were) and
   sent, megabytes, the copies and megabytes sent of each class (heap, objects, taken, pieces, the model's
   `COPY_COUNTS`), lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
   time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.

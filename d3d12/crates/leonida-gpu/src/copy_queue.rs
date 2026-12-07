@@ -463,9 +463,8 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
 }
 
 /// The frame line of the copy queue: at most one a second, at the info level, when the heap's copies went to it
-/// ([`wanted`]): per frame, the copies queued by the title's announcements (in diagnostics builds, of the fed graphics
-/// heap's: the ranges announced, the copies queued once the feed joined adjacent ones, `crate::heapfeed::taken_since`,
-/// and the copies recorded once the copy queue joined them too), those sent
+/// ([`wanted`]): per frame, the copies queued by the title's announcements (in diagnostics builds, the fed graphics
+/// heap's part, `heap_words`), those sent
 /// (after the covered ones are left out and neighbours joined) and their megabytes, the lists and
 /// `ExecuteCommandLists` calls, the fence signals; the submissions put behind the copies and of them those it had not
 /// reached when the wait was put (the lists' queue then waits on the card); and how long the fence took, from its
@@ -475,7 +474,7 @@ pub(crate) fn line(frames: f64) {
     let c: [u64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
-    let [heap_queued, heap_ranges] = crate::heapfeed::taken_since();
+    let taken = crate::heapfeed::taken_since();
     if c.iter().all(|&v| v == 0) || !crate::event_memory::on() {
         return;
     }
@@ -492,15 +491,8 @@ pub(crate) fn line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |at: usize| (n(k[2 * at]), mb(k[2 * at + 1]));
     let [h, o, t, w] = [0, 1, 2, 3].map(class);
-    // Diagnostics builds: the fed heap's copies asked (one an announced range), queued (adjacent ones joined by the
-    // feed) and recorded (joined by the copy queue too).
     #[cfg(feature = "diagnostics")]
-    let heap = format!(
-        " (of the fed graphics heap: {:.0} ranges announced, {:.0} copies once adjacent ones were joined, {:.0} recorded)",
-        n(heap_ranges),
-        n(heap_queued),
-        h.0
-    );
+    let heap = heap_words(taken, h.0, frames);
     #[cfg(not(feature = "diagnostics"))]
     let heap = "";
     tracing::info!(
@@ -532,6 +524,20 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+
+/// Diagnostics builds: the fed graphics heap's part of the frame line ([`line`]), per frame: the pieces its feed queued
+/// (one a range of an announcement cut around the card's own ranges, the first fill's included), the copies they made
+/// once the feed joined adjacent ones (`crate::heapfeed::Feed::push_queued`), and the copies recorded once the copy
+/// queue joined them too ([`joined`]). `taken`: `crate::heapfeed::taken_since`'s (copies, pieces) over `frames`;
+/// `recorded`: per frame already.
+#[cfg(feature = "diagnostics")]
+fn heap_words(taken: [u64; 2], recorded: f64, frames: f64) -> String {
+    let [copies, pieces] = taken.map(|v| v as f64 / frames);
+    format!(
+        " (of the fed graphics heap: {pieces:.0} pieces queued, {copies:.0} copies once adjacent ones were joined, \
+         {recorded:.0} recorded)"
+    )
+}
 
 /// The tile mappings of the pieces' buffers (`crate::sparse`), for the copy queue: the copies into a piece run with its
 /// chunks mapped, and the mappings are made on the host's queue, which nothing orders against the copy queue. A fence
@@ -659,6 +665,18 @@ pub(crate) mod tests {
     /// The runs [`send`] makes of `copies` (a barrier, or a list of its own, between two).
     pub(crate) fn runs_of(copies: &[CopyRef<'_>]) -> usize {
         runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>()).len()
+    }
+
+    /// The fed heap's part of the frame line says, per frame and in this order, the pieces queued (before the feed's
+    /// join), the copies once joined, and those recorded (after the copy queue's join too): 6 copies holding 10 pieces
+    /// over 2 frames, 2 recorded a frame.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_lines_heap_part_says_the_pieces_queued_then_the_copies_joined_then_those_recorded() {
+        assert_eq!(
+            heap_words([6, 10], 2.0, 2.0),
+            " (of the fed graphics heap: 5 pieces queued, 3 copies once adjacent ones were joined, 2 recorded)"
+        );
     }
 
     /// The copies and bytes sent by class since the last line ([`CLASS_COUNTS`]).
