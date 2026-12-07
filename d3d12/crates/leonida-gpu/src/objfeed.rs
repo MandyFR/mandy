@@ -367,18 +367,11 @@ pub(crate) fn send(device: &ID3D12Device, number: u64) -> Vec<ID3D12CommandList>
     let mut out = Vec::new();
     let mut failed: Option<windows::core::Error> = None;
     if !rest.is_empty() {
-        if crate::copy_queue::available(device) {
-            let copies: Vec<crate::copy_queue::Copy<'_>> = rest
-                .iter()
-                .map(|q| crate::copy_queue::Copy { to: &q.dst, from: &q.buffer, offset: q.offset, at: 0, len: q.len })
-                .collect();
-            crate::copy_queue::send(device, number, &copies);
-        } else {
-            match record(device, &rest, number) {
-                Ok(list) => out.push(list),
-                Err(e) => failed = Some(e),
-            }
-        }
+        let copies: Vec<crate::copy_queue::Copy<'_>> = rest
+            .iter()
+            .map(|q| crate::copy_queue::Copy { to: &q.dst, from: &q.buffer, offset: q.offset, at: 0, len: q.len })
+            .collect();
+        crate::copy_queue::send(device, number, &copies);
     }
     if !on_host.is_empty() {
         match record(device, &on_host, number) {

@@ -26,13 +26,6 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Whether the heap's copies go to the copy queue (on unless `LEONIDA_EVENT_COPY_QUEUE=0`: they are recorded in
-/// a list at the head of the submission, as before; `LEONIDA_AB` can name it). Only read with
-/// `LEONIDA_EVENT_MEMORY`.
-pub(crate) fn wanted() -> bool {
-    crate::toggled!("LEONIDA_EVENT_COPY_QUEUE")
-}
-
 /// A copy: `len` bytes from `offset` of upload buffer `from` to `at` of buffer `to`.
 pub(crate) struct Copy<'a> {
     pub(crate) to: &'a ID3D12Resource,
@@ -93,17 +86,12 @@ fn queue(device: &ID3D12Device) -> Option<&'static Queue> {
                     })
                 }
                 Err(e) => {
-                    tracing::warn!("no copy queue ({e}); the fed graphics heap's copies go first in the submission's lists");
+                    tracing::warn!("no copy queue ({e}); the fed graphics heap's copies do not go up");
                     None
                 }
             }
         })
         .as_ref()
-}
-
-/// Whether the copy queue is there (made at the first call that asks with a device).
-pub(crate) fn available(device: &ID3D12Device) -> bool {
-    wanted() && queue(device).is_some()
 }
 
 /// A list that records copies, and the submission that last carried it.

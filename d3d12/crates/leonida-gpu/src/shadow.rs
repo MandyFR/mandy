@@ -77,7 +77,7 @@ struct CopiedState {
 /// What [`CopiedState::plan_stale`] plans: the coalesced byte runs
 /// `(from, to, known)`, and `(page, taken)` of the pages taken before and
 /// written since.
-type Plan = (Vec<(usize, usize, bool)>, Vec<(usize, u64)>);
+type StalePlan = (Vec<(usize, usize, bool)>, Vec<(usize, u64)>);
 
 impl CopiedState {
     fn new(pages: usize) -> Self {
@@ -243,7 +243,7 @@ impl CopiedState {
     /// the pages taken before and written since; the pages the range holds
     /// whole are noted copied at `now`. Metadata only.
     #[allow(clippy::too_many_arguments)]
-    fn plan_stale(&mut self, base: usize, start: usize, end: usize, from: usize, to: usize, now: u64, ranged: u64, written: &[(usize, u64)]) -> Plan {
+    fn plan_stale(&mut self, base: usize, start: usize, end: usize, from: usize, to: usize, now: u64, ranged: u64, written: &[(usize, u64)]) -> StalePlan {
         let (mut runs, mut again_at) = (Vec::new(), Vec::new());
         if from >= to {
             return (runs, again_at);
@@ -5601,6 +5601,15 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
+        // A buffer object's copy (`crate::objfeed`, placed): a list that uses it while a write lock on it is open is
+        // noted, and the object's bytes go up again at the list's submission (`HostList::note_open_use`).
+        if self.place.is_some()
+            && crate::event_bufobj::any()
+            && let Some(object) = crate::event_bufobj::class_holding(address as usize, len as usize)
+            && object.lock_open()
+        {
+            list.note_open_use(&object);
+        }
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
@@ -8178,6 +8187,194 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     holding(&map, address, end).and_then(|key| map[&key].shadow.clone())
 }
 
+/// The first buffer of the table that holds `[address, end)` ([`holding`]), with the span of addresses whose asks ending
+/// at or below the holder's end find the same holder while the table is as it is ([`Kept`]): from the start of the
+/// first buffer at or below `address`, or the furthest end of the buffers passed over if that is higher, up to the
+/// start of the next buffer above `address`.
+fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+    let mut from = None;
+    let mut passed = 0;
+    for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+        let from = *from.get_or_insert(k.0);
+        if e.end >= end {
+            let until = map
+                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+                .next()
+                .map_or(u64::MAX, |(k, _)| k.0);
+            return Some((*k, from.max(passed), until));
+        }
+        passed = passed.max(e.end);
+    }
+    None
+}
+
+/// An answer of [`lookup`] a thread keeps: while the table is as it was (`opened`, the count of [`BUFFERS_CHANGED`]),
+/// every ask `[address, end)` with `from <= address < until` and `end <= self.end` finds the same buffer, whose copy is
+/// `copy`, the fed heap's.
+///
+/// Why the span answers alike ([`holding_span`]): the buffer that holds an ask is the first, going down from the ask's
+/// address among the buffers that start at or below it, that ends at or past the ask's end. From `from` to `until` the
+/// buffers that start at or below the address are the same ones in the same order, and those passed over before the
+/// holder end at or below `from`, so they hold no ask that begins there.
+struct Kept {
+    opened: u64,
+    from: u64,
+    until: u64,
+    end: u64,
+    copy: Arc<Shadow>,
+}
+
+/// Answers a thread keeps at a time.
+const KEPT: usize = 4;
+
+/// Threads' kept answers: the thread's answers and the place of the next one, in a table under a lock by the thread's
+/// id ([`crate::host::thread_id`]), in [`KEPT_SHARDS`] tables so that threads take their lock alone. Not a
+/// `thread_local` with a destructor: this runs on the title's threads, where a thread-exit callback of ours would be
+/// one too many. A thread that ended leaves its answers: a table keeps at most [`KEPT_THREADS`] threads' (the oldest
+/// ids go), and the table's change ends them all with their copies at the next ask of any thread of the table.
+const KEPT_SHARDS: usize = 16;
+const KEPT_THREADS: usize = 16;
+type KeptTable = BTreeMap<u32, (Vec<Kept>, usize)>;
+static KEPT_ANSWERS: [Mutex<KeptTable>; KEPT_SHARDS] = [const { Mutex::new(BTreeMap::new()) }; KEPT_SHARDS];
+
+fn kept_table() -> (u32, std::sync::MutexGuard<'static, KeptTable>) {
+    let thread = crate::host::thread_id();
+    (thread, KEPT_ANSWERS[thread as usize % KEPT_SHARDS].lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The copy a kept answer of the calling thread gives for `[address, end)`, if one does.
+fn kept(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let opened = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let (thread, table) = kept_table();
+    table
+        .get(&thread)?
+        .0
+        .iter()
+        .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
+        .map(|k| k.copy.clone())
+}
+
+/// The calling thread keeps `answer`, and lets go the answers the table's change has ended, with their copies; with
+/// none ended and no place free, in the place of the oldest.
+fn keep(answer: Kept) {
+    let (thread, mut table) = kept_table();
+    if !table.contains_key(&thread) {
+        while table.len() >= KEPT_THREADS {
+            let Some(first) = table.keys().next().copied() else { break };
+            table.remove(&first);
+        }
+    }
+    let (kept, next) = table.entry(thread).or_default();
+    kept.retain(|k| k.opened == answer.opened);
+    if kept.len() < KEPT {
+        kept.push(answer);
+    } else {
+        *next %= KEPT;
+        kept[*next] = answer;
+        *next = (*next + 1) % KEPT;
+    }
+}
+
+/// Not answered by a kept answer: the answers the table's change has ended go, with their copies, whatever this ask
+/// finds.
+fn drop_ended_answers() {
+    let opened = BUFFERS_CHANGED.load(Ordering::Acquire);
+    let (thread, mut table) = kept_table();
+    if let Some((kept, _)) = table.get_mut(&thread)
+        && kept.iter().any(|k| k.opened != opened)
+    {
+        kept.retain(|k| k.opened == opened);
+    }
+}
+
+/// How [`lookup`] makes a title buffer's copy: decided under the table's read lock, made with no lock held.
+enum Plan {
+    /// Memory the GPU owns (`crate::regions::owned`): a copy in the card's memory and nothing else
+    /// ([`Shadow::owned_copy`]).
+    Owned,
+    /// The title's graphics heap while it is fed (`crate::heapfeed`): the fed heap's copy ([`crate::heapfeed::fed_for`]),
+    /// made and filled if it is not yet; any other copy where it is not fed.
+    Fed,
+    /// Any other title memory: made under the write lock, as before (see the gaps document).
+    Mirrored,
+}
+
+/// What [`lookup`] read of a table entry when it decided its [`Plan`]: the copy made is stored only in an entry that
+/// is still so.
+struct Seen {
+    end: u64,
+    taken: bool,
+}
+
+impl Seen {
+    fn of(entry: &Entry) -> Seen {
+        Seen { end: entry.end, taken: entry.taken }
+    }
+
+    fn holds(&self, entry: &Entry) -> bool {
+        entry.end == self.end && entry.taken == self.taken
+    }
+}
+
+/// [`lookup`] for an ask whose buffer has no copy and needs one of the card's memory: the plan is decided under the read
+/// lock and the copy made with none held; it is stored under the write lock with the entry looked up again: if the
+/// buffer that holds the ask, its end or its class changed meanwhile it starts over, and if another thread stored a
+/// copy first that one is the answer. A copy made and not stored is dropped with the table let go; no submission named
+/// it, so it is not retired. `None` where the copy is another kind ([`Plan::Mirrored`]), which `lookup` goes on with.
+fn planned(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    'ask: loop {
+        let (key, seen, plan) = {
+            let map = buffers_read();
+            let key = holding(&map, address, end)?;
+            let entry = &map[&key];
+            if let Some(shadow) = &entry.shadow {
+                return Some(shadow.clone());
+            }
+            let bytes = entry.end - key.0;
+            let plan = if crate::regions::owned(key.0 as usize, bytes as usize) {
+                Plan::Owned
+            } else if crate::event_memory::on() {
+                Plan::Fed
+            } else {
+                Plan::Mirrored
+            };
+            (key, Seen::of(entry), plan)
+        };
+        let bytes = seen.end - key.0;
+        let copy = match plan {
+            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+            Plan::Fed => crate::heapfeed::fed_for(key.0, bytes)?,
+            Plan::Mirrored => return None,
+        };
+        let mut map = buffers();
+        let entry = match holding(&map, address, end) {
+            Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
+            _ => None,
+        };
+        let Some(entry) = entry else {
+            drop(map);
+            drop(copy);
+            continue 'ask;
+        };
+        if let Some(shadow) = &entry.shadow {
+            let shadow = shadow.clone();
+            drop(map);
+            drop(copy);
+            return Some(shadow);
+        }
+        if let Some(rb) = copy.readback() {
+            rb.copy_made(&copy);
+        }
+        // A taken buffer's bytes the CPU wrote before its copy was made go up now, with the table held: no other thread
+        // finds the copy before they are queued.
+        if matches!(plan, Plan::Owned) && std::mem::take(&mut entry.upload) && copy.taken {
+            crate::objfeed::owned_up(&copy);
+        }
+        entry.shadow = Some(copy.clone());
+        return Some(copy);
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if crate::event_memory::on() {
         // A piece's address (`crate::pieces`): its buffer's host copy object.
@@ -8190,6 +8387,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if crate::pager::in_arena(address as usize, 1) {
             crate::pieces::arena_asked(address, std::panic::Location::caller());
         }
+    }
+    // The fed heap, asked about by the thread before, the table as it was then: the same copy, with no lock of the table
+    // taken. Not answered: the answers the table's change has ended go, with their copies, whatever this ask finds.
+    if let Some(end) = address.checked_add(len.max(1)) {
+        if let Some(copy) = kept(address, end) {
+            return Some(copy);
+        }
+        drop_ended_answers();
     }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -8205,9 +8410,20 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match holding(&map, address, end).map(|key| &map[&key]) {
+        match holding_span(&map, address, end).map(|(key, from, until)| (&map[&key], from, until)) {
             // The copy is made already (nearly always).
-            Some(Entry { shadow: Some(shadow), .. }) => {
+            Some((Entry { shadow: Some(shadow), end: held, .. }, from, until)) => {
+                // The fed heap's, which is no buffer's but its own: its copy stands until the table is opened, and the
+                // thread keeps the answer (under the read lock: the count is the table's as read).
+                if crate::heapfeed::copy_holding(address, len).is_some_and(|fed| Arc::ptr_eq(fed, shadow)) {
+                    keep(Kept {
+                        opened: BUFFERS_CHANGED.load(Ordering::Acquire),
+                        from,
+                        until,
+                        end: *held,
+                        copy: shadow.clone(),
+                    });
+                }
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -8220,6 +8436,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 return loose_remembered(address, len, end, any, counts);
             }
         }
+    }
+    // Made with no lock of the table held where the copy needs the card's memory ([`Plan`], [`Seen`]): every recording
+    // thread's find waits for the write lock, and the fed heap's card buffer is made here the first time.
+    if let Some(copy) = planned(address, end) {
+        return Some(copy);
     }
     let mut map = buffers();
     let Some(key) = holding(&map, address, end) else {
@@ -8253,12 +8474,6 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 crate::objfeed::owned_up(&owned);
             }
             entry.shadow = Some(owned);
-            return entry.shadow.clone();
-        }
-        // The title's graphics heap while it is fed (`crate::heapfeed`): its one copy, shared by every title buffer in
-        // it ([`heapfeed::fed_for`](crate::heapfeed::fed_for)).
-        if let Some(fed) = crate::heapfeed::fed_for(key.0, len) {
-            entry.shadow = Some(fed);
             return entry.shadow.clone();
         }
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -9151,7 +9366,7 @@ mod refresh_dirty_tests {
         now: u64,
         ranged: u64,
         written: &[(usize, u64)],
-    ) -> Plan {
+    ) -> StalePlan {
         let (mut runs, mut again_at) = (Vec::new(), Vec::new());
         if from >= to {
             return (runs, again_at);

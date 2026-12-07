@@ -450,7 +450,16 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 mb(used),
                 mb(size),
                 mb(largest),
-                ", committed whole".to_owned()
+                match crate::wcdemand::figures() {
+                    Some(([now, most, outside, refused], [commits, commit_ms, decommits, decommit_ms])) => format!(
+                        ", committed for it {} (at most {}), {outside} pages committed for an access outside an \
+                         allocation, {refused} commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
+                         {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",
+                        mb(now),
+                        mb(most)
+                    ),
+                    None => ", committed whole".to_owned(),
+                }
             ),
             _ => String::new(),
         },
@@ -458,7 +467,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        String::new()
+        crate::cardmem::line(&a, kept)
     );
 }
 

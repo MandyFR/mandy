@@ -35,6 +35,8 @@
 //! the creation.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What the title's creation of a buffer under way on this thread says ([`creating`]), and what was taken inside it.
@@ -344,6 +346,19 @@ pub struct Lock {
     pub resource: Option<Resource>,
 }
 
+/// A write lock seen open, by its pointer.
+struct Open {
+    end: usize,
+    /// Locks opened on the range and not yet unlocked.
+    openers: u32,
+}
+
+static OPEN: Mutex<BTreeMap<usize, Open>> = Mutex::new(BTreeMap::new());
+
+fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The title's creation returned true for `resource`, having allocated its memory: the object of
 /// `crate::event_bufobj`'s class, if the rule holds, goes into the registry, and objects still registered over its memory
 /// whose release was not seen are let go.
@@ -453,7 +468,8 @@ fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::event_bufobj::Object
 }
 
 /// The title's lock returned true for `lock`: on a buffer object, a read lock takes it out of the class (the CPU
-/// reads GPU output there) and any other lock is noted open on it.
+/// reads GPU output there) and any other lock is noted open on it; any other lock that may write over the heap is
+/// noted open ([`unlocking`] counts its openers).
 pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 || !crate::event_memory::on() {
         return;
@@ -474,22 +490,34 @@ pub fn locked(lock: Lock) {
     }
     // A read lock on a buffer the GPU owns: the title reads GPU output there, which title memory does not hold
     // (must be 0).
-    if lock.mode == 1
-        && let Some(resource) = lock.resource
-        && is_taken(&resource)
-        && READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0
-    {
-        tracing::warn!(
-            memory = format_args!("{:#x}", resource.memory),
-            len = resource.len,
-            bind = format_args!("{:#x}", resource.bind),
-            "a read lock on a buffer the GPU owns: the title reads GPU output that title memory does not hold (said once; counted)"
-        );
+    if lock.mode == 1 {
+        if let Some(resource) = lock.resource
+            && is_taken(&resource)
+            && READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0
+        {
+            tracing::warn!(
+                memory = format_args!("{:#x}", resource.memory),
+                len = resource.len,
+                bind = format_args!("{:#x}", resource.bind),
+                "a read lock on a buffer the GPU owns: the title reads GPU output that title memory does not hold (said once; counted)"
+            );
+        }
+        return;
     }
+    let Some(end) = lock.ptr.checked_add(lock.size) else { return };
+    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
+        return;
+    }
+    let mut open = open();
+    let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
+    entry.end = entry.end.max(end);
+    entry.openers += 1;
 }
 
 /// The title's unlock is about to run for `lock`, the end of a write window: on a buffer object the whole object
-/// goes up from title memory, whether the lock's opening was seen or not; before its first use nothing does.
+/// goes up from title memory, whether the lock's opening was seen or not; before its first use nothing does. On a
+/// taken buffer the whole buffer goes up only when the close matches a lock seen open ([`locked`] counts its
+/// openers).
 pub fn unlocking(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 || !crate::event_memory::on() {
         return;
@@ -507,11 +535,27 @@ pub fn unlocking(lock: Lock) {
         crate::event_bufobj::closed(how, bytes);
         return;
     }
-    // A taken buffer: the whole buffer goes up from title memory to its copy ahead of the next submission.
-    if lock.mode != 1
-        && let Some(resource) = lock.resource
-        && is_taken(&resource)
-    {
+    let Some(resource) = lock.resource else { return };
+    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
+        return;
+    }
+    let seen = {
+        let mut open = open();
+        match open.get_mut(&lock.ptr) {
+            None => None,
+            Some(entry) => {
+                entry.openers -= 1;
+                let last = entry.openers == 0;
+                if last {
+                    open.remove(&lock.ptr);
+                }
+                Some(last)
+            }
+        }
+    };
+    // A taken buffer: the whole buffer goes up from title memory to its copy ahead of the next submission, when the
+    // close matches a lock seen open.
+    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
         crate::shadow::taken_written(resource.memory as u64);
     }
 }

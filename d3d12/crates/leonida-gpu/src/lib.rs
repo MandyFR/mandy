@@ -133,7 +133,7 @@ pub mod mips;
 pub mod texevents;
 #[cfg(windows)]
 #[allow(dead_code)]
-mod cardmem;
+pub mod cardmem;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod texheap;
@@ -154,7 +154,9 @@ mod titleviews;
 mod formatviews;
 #[cfg(windows)]
 #[allow(dead_code)]
-mod wcdemand;
+pub mod wcdemand;
+#[cfg(windows)]
+pub use hostmem::title_wc_heap;
 #[cfg(all(windows, feature = "diagnostics"))]
 #[allow(dead_code)]
 mod texlevels;

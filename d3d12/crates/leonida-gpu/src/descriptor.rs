@@ -2216,13 +2216,60 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    // A view's slot is 32 bytes: with the event memory on, its record is eight words, the five after the first three
+    // zero for a view that carries nothing ([`Record::carried`]); a sampler's slot is 16 bytes.
+    let carried = (crate::event_memory::on() && !matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
-    #[cfg(windows)]
-    crate::tablewrites::written(handle, 12);
+    write_words(handle, i, generation, carried);
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// Writes the record words of view entry `i` of `generation` at `handle` (not 0), and tells the table writes: the
+/// three words of a record, or, in a view's slot (32 bytes) with the event memory on, with the five words `carried`
+/// after them ([`Record::carried`]). Differs from the model, which writes the eight words always (imposed: with the
+/// switch off the record stays three words, as before it).
+fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    match carried {
+        Some([a, b, c, d, e]) => {
+            // SAFETY: the handle is a view's descriptor slot, 32 bytes.
+            unsafe { (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, a, b, c, d, e]) };
+            #[cfg(windows)]
+            crate::tablewrites::written(handle, 32);
+        }
+        None => {
+            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+            unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+            #[cfg(windows)]
+            crate::tablewrites::written(handle, 12);
+        }
+    }
+}
+
+/// A view's record as [`write_words`] wrote it into its 32-byte slot (the event memory on): the words `i` and
+/// `generation`, and the five after them. Those carry the staging slot of the host view of a view of per-frame memory,
+/// made when the title made the view, or the address and length of the bytes of the fed heap such a view reads (no host
+/// view made), or the entry of a shader view of a placed texture or a mip handle (`stage::carry`), for a bind to name
+/// without a lookup; zero for any other view. The title's table fill copies a slot's 32 bytes whole and its device
+/// calls copy slots whole ([`copy_simple`]); bytes 12 to 32 are the layer's alone.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // read by the staged views, which come with the next steps of the views' port
+pub(crate) struct Record {
+    pub(crate) i: u32,
+    pub(crate) generation: u32,
+    pub(crate) carried: [u32; 5],
+}
+
+/// The record at `handle` (a slot of a view heap), if it names a view that is no constant buffer view (those name host
+/// memory of the draw's own): what a staged view is found by (`stage`).
+#[allow(dead_code)] // as [`Record`]
+pub(crate) fn staged_record(handle: u64) -> Option<Record> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: the handle is a view's descriptor slot the title passes back, 32 bytes.
+    let [tag, i, generation, a, b, c, d, e] = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
 /// Makes the host slot for the record at `handle` now, inside a submission's drain (`crate::texevents`: after the
@@ -2280,15 +2327,28 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// Differs from the model: its record kind for a mip handle's view is a table entry here (`words_for`: the handle's
 /// address does not fit a placed view's record).
 fn event_record(handle: u64, view: View) {
+    let host = view.clone();
     let [i, generation] = words_for(view);
+    let carried = crate::event_memory::on().then(|| stage::carry(&host, i, generation));
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
-        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
-        #[cfg(windows)]
-        crate::tablewrites::written(handle, 12);
+        write_words(handle, i, generation, carried);
     });
     crate::texevents::slot_written(handle);
+}
+
+/// [`record`] of a view of placed memory with the event memory on: the record carries what a bind names without a
+/// lookup (`stage::carry`), and the slot is made now.
+fn placed_record(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
+    let host = view.clone();
+    let [i, generation] = words_for(view);
+    let carried = stage::carry(&host, i, generation);
+    write_words(handle, i, generation, Some(carried));
+    #[cfg(windows)]
+    mirror(handle);
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot runs: under its host heap's lock over the slot
@@ -2549,7 +2609,7 @@ pub(crate) extern "system" fn create_placed_srv(
                 return;
             }
             crate::texevents::left(&view);
-            record(handle, view);
+            placed_record(handle, view);
             return;
         }
         record(handle, View::Placed(false, resource, desc));
@@ -2564,6 +2624,10 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = if placed_normal() { normal_placed(true, resource, desc) } else { (resource, desc) };
+        if crate::event_memory::on() {
+            placed_record(handle, View::Placed(true, resource, desc));
+            return;
+        }
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -2863,6 +2927,17 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn a_record_is_three_words_or_eight_with_what_it_carries() {
+        let mut slot = [0xAAAA_AAAAu32; 8];
+        write_words(slot.as_mut_ptr() as u64, 5, 7, None);
+        assert_eq!(slot, [VIEW_TAG, 5, 7, 0xAAAA_AAAA, 0xAAAA_AAAA, 0xAAAA_AAAA, 0xAAAA_AAAA, 0xAAAA_AAAA]);
+        write_words(slot.as_mut_ptr() as u64, 5, 7, Some([1, 2, 3, 4, 5]));
+        assert_eq!(slot, [VIEW_TAG, 5, 7, 1, 2, 3, 4, 5]);
+        let r = staged_record(slot.as_ptr() as u64).expect("a view's record");
+        assert_eq!((r.i, r.generation, r.carried), (5, 7, [1, 2, 3, 4, 5]));
+    }
 
     /// A round asked for ends one round, or with the switch every round asked for when it began.
     #[test]

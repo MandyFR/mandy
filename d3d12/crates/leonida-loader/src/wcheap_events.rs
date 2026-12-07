@@ -44,8 +44,12 @@ pub struct Sink {
     pub create_ended: fn(bool),
     pub locked: fn(Lock),
     pub unlocking: fn(Lock),
+    /// The calling thread enters the title's unlock with a lock of that mode, or (`None`) has left it: the texture
+    /// events take the mode at the Unmap the function makes.
+    pub unlock_mode: fn(Option<u8>),
     pub released: fn(memory: usize, cpu_kind: u8),
-    pub buffer_releasing: fn(Resource),
+    /// The buffer object at that address is released, with its resource as it is then.
+    pub buffer_releasing: fn(usize, Resource),
     pub ring_filling: fn(bool),
     pub object_rings_making: fn(bool),
     pub taken_rings_making: fn(bool),
@@ -60,6 +64,12 @@ static READY: AtomicBool = AtomicBool::new(false);
 pub fn set_sink(sink: Sink) {
     let _ = SINK.set(sink);
     told_borrowed();
+}
+
+/// Whether the write-combined heap's events are told: every detour they go with is in (the release, the unlock, the
+/// ring fill, the lock and the creation are placed all or none, so a lock's event and a creation's are told together).
+pub fn heard() -> bool {
+    READY.load(Ordering::Acquire)
 }
 
 fn sink() -> Option<&'static Sink> {
@@ -164,15 +174,22 @@ extern "system" fn lock(lock: *mut u8) -> u64 {
     result
 }
 
-/// In place of the title's unlock `(lock)`: the end of the write window is told, then the function runs.
+/// In place of the title's unlock `(lock)`: the end of the write window is told, then the function runs with the
+/// lock's mode left for the Unmap it makes (the texture events take it there: the lock never passes the mode to the
+/// API), and the mode is taken back after it.
 extern "system" fn unlock(lock: *mut u8) -> u64 {
-    if let Some(s) = sink() {
-        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
-        // SAFETY: the lock the title passed, alive for this call.
-        (s.unlocking)(unsafe { lock_at(lock) });
-    }
     let f: extern "system" fn(*mut u8) -> u64 = original(UNLOCK);
-    f(lock)
+    let Some(s) = sink() else { return f(lock) };
+    // SAFETY: the lock the title passed, alive for this call.
+    let l = unsafe { lock_at(lock) };
+    {
+        let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
+        (s.unlocking)(l);
+        (s.unlock_mode)(Some(l.mode));
+    }
+    let result = f(lock);
+    (s.unlock_mode)(None);
+    result
 }
 
 /// In place of the release of a buffer's memory `(parts)`: the memory is told released, then the function gives it
@@ -189,12 +206,14 @@ extern "system" fn release_parts(parts: *const u8) -> u64 {
 }
 
 /// In place of the title's buffer release `(buffer)`: a buffer on borrowed memory is told released (one that owns
-/// its memory is told by the release of the parts, which this calls); then the function runs.
+/// its memory is told by the release of the parts, which this calls) and a buffer over streamed memory ended, its
+/// piece with it (`leonida_gpu::pieces`: this is where the title ends a buffer object's resource, from every class's
+/// destructor and for an object it makes again); then the function runs.
 extern "system" fn buffer_release(buffer: *const u8) -> u64 {
     if let Some(s) = sink() {
         let _ours = leonida_core::title_stats::enter(leonida_core::title_stats::Cat::Detour);
         // SAFETY: the buffer the title passed, alive for this call.
-        (s.buffer_releasing)(unsafe { resource_at(buffer) });
+        (s.buffer_releasing)(buffer as usize, unsafe { resource_at(buffer) });
     }
     let f: extern "system" fn(*const u8) -> u64 = original(BUFFER_RELEASE);
     f(buffer)

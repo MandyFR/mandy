@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use leonida_formats::bcpack::{self, Tables};
+use leonida_gpu::mips::Destination;
 
 mod destinations;
 
@@ -715,6 +716,8 @@ struct Job {
     seq: u64,
     request: Request,
     note: Note,
+    /// Its destination ([`Read`]), taken when it has run.
+    into: Option<Destination>,
     staging: u64,
 }
 
@@ -1001,7 +1004,7 @@ fn worker_count(setting: Option<&str>, processors: usize) -> (usize, &'static st
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -1009,8 +1012,17 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = leonida_gpu::timeline::span("streaming: a request");
-        let result = caught(|| execute(&job.request));
+        let result = caught(|| execute(&job.request, job.into.as_ref()));
         reading.end();
+        // A read into a mip handle's transient buffer: its bytes are in
+        // (or failed), and the buffer it completes is detiled and its copy
+        // queued here, before the status entry after it is written
+        // (`Lanes::finish`): a view the title writes after the status never
+        // names a level whose copy is not queued. Its hold on the buffer's
+        // memory goes with it.
+        if let Some(into) = job.into.take() {
+            leonida_gpu::mips::landed(into, result.is_ok());
+        }
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -1072,14 +1084,13 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, into }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -1092,6 +1103,7 @@ impl Lanes {
             seq,
             request,
             note,
+            into,
             staging,
         })
     }
@@ -1335,10 +1347,15 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    /// Where its address destination lies, asked at its enqueue
+    /// (`leonida_gpu::mips::destination`; none for page destinations): from
+    /// then on the request names that memory, and one in a mip handle's
+    /// transient buffer holds the buffer's memory until the request has run
+    /// (`leonida_gpu::mips::landed`) or is dropped unrun (a queue closed).
+    into: Option<Destination>,
 }
 
 /// The streaming trace (`LEONIDA_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1565,7 +1582,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    let into = address_destination(&request).map(|(at, len)| leonida_gpu::mips::destination(at, len));
+    queue(this, Command::Read(Read { request, note, into }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1901,12 +1919,18 @@ fn caught(run: impl FnOnce() -> Result<(), HRESULT>) -> Result<(), HRESULT> {
     })
 }
 
-fn execute(request: &Request) -> Result<(), HRESULT> {
-    execute_with(request, super::bcpack_cache::global())
+/// Reads, inflates and/or unpacks, and writes one request into `into`, its
+/// destination ([`Read`]).
+fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT> {
+    execute_with(request, into, super::bcpack_cache::global())
 }
 
 /// [`execute`] with the BCPack cache it uses (none: off).
-fn execute_with(request: &Request, cache: Option<&super::bcpack_cache::Cache>) -> Result<(), HRESULT> {
+fn execute_with(
+    request: &Request,
+    into: Option<&Destination>,
+    cache: Option<&super::bcpack_cache::Cache>,
+) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1934,7 +1958,7 @@ fn execute_with(request: &Request, cache: Option<&super::bcpack_cache::Cache>) -
     if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
         && let Some(movie) = glyph_movie(request)
     {
-        return into_destination(request, size, |out| {
+        return into_destination(request, into, size, |out| {
             let n = movie.len().min(out.len());
             out[..n].copy_from_slice(&movie[..n]);
             out[n..].fill(0);
@@ -1946,7 +1970,10 @@ fn execute_with(request: &Request, cache: Option<&super::bcpack_cache::Cache>) -
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        if request.options & PAGE_DESTINATION == 0 && !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
+            return Err(fail(E_INVALIDARG, "copying"));
+        }
+        return into_destination(request, into, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -1973,7 +2000,7 @@ fn execute_with(request: &Request, cache: Option<&super::bcpack_cache::Cache>) -
     let mut scratch: Vec<u8> = Vec::new();
     // The console's order: zlib first, then BCPack. (Only when the cache has no answer.)
     let mut unpacked: Option<Vec<u8>> = None;
-    into_destination(request, size, |out| match tables {
+    into_destination(request, into, size, |out| match tables {
         Some(tables) => {
             let cached = cache.zip(cache_key.as_ref());
             if let Some((cache, key)) = cached {
@@ -2219,13 +2246,27 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
 /// physical pages are too when they are consecutive pages of one
-/// allocation, and otherwise go through a buffer.
+/// allocation, and otherwise go through a buffer. An address destination
+/// is written where `into` says ([`Read`]): title memory, or a mip handle's
+/// transient buffer.
 fn into_destination(
     request: &Request,
+    into: Option<&Destination>,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        match into {
+            Some(Destination::Title) => {}
+            Some(Destination::Buffer(_)) => {
+                // SAFETY: the buffer holds the request's `destination_size`
+                // bytes, at least `len`, and the request's hold keeps them until
+                // it has run.
+                let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+                return fill(out).map(drop);
+            }
+            Some(Destination::Refused) | None => return Err(E_INVALIDARG),
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -2818,7 +2859,7 @@ mod tests {
             let len = PAGE + 100;
             let r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
             let mut runs = 0;
-            let written = into_destination(&r, len, |out| {
+            let written = into_destination(&r, None, len, |out| {
                 runs += 1;
                 out.fill(0xa5);
                 // SAFETY: our own list.
@@ -2864,7 +2905,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, Some(&Destination::Title)), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2975,7 +3016,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, note, into: None }));
     }
 
     #[test]
@@ -3145,7 +3186,7 @@ mod tests {
             let mut run = |cache: Option<&super::super::bcpack_cache::Cache>| {
                 let mut out = [0u8; 16];
                 r.destination = out.as_mut_ptr().cast();
-                execute_with(&r, cache).unwrap();
+                execute_with(&r, Some(&Destination::Title), cache).unwrap();
                 out
             };
             let plain = run(None);
@@ -3163,7 +3204,7 @@ mod tests {
         let (_dir, file) = file_with(&BC4_STREAM);
         let mut out = [0u8; 16];
         let r = request(4 << 1, out.as_mut_ptr().cast(), 16, file, 0, BC4_STREAM.len());
-        execute_with(&r, Some(&cache)).unwrap();
+        execute_with(&r, Some(&Destination::Title), Some(&cache)).unwrap();
         assert_eq!(out, bc4_blocks());
     }
 
