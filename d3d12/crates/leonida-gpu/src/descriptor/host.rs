@@ -7583,7 +7583,9 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     let words: Option<[u32; 10]> = desc[..10].try_into().ok();
     // The view's format, or the description's if it names none.
     let format = if desc[0] != 0 { desc[0] } else { resource[8] };
-    match crate::resource::cast_at(address, resource, format).filter(|_| events) {
+    // (Not asked with the event memory off: the ask makes the written texture's host copy.)
+    let cast = if events { crate::resource::cast_at(address, resource, format) } else { None };
+    match cast {
         Some(Ok((written, _copy))) => {
             // (The model also notes the copy viewed in its format, for the count of castable textures alive, which
             // ours does not keep.)
