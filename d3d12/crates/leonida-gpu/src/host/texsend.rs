@@ -30,12 +30,7 @@ static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
 
 /// Records one list for submission `number` with `record` (open list in, closed after) and gives it back to be
 /// sent first.
-fn record(
-    device: &ID3D12Device,
-    number: u64,
-    what: &'static str,
-    record: impl FnOnce(&ID3D12GraphicsCommandList),
-) -> Option<ID3D12CommandList> {
+fn record(device: &ID3D12Device, number: u64, what: &str, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
     let finished = super::finished_submission();
     let mut recorders = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
     let made = (|| -> windows::core::Result<ID3D12CommandList> {
@@ -61,15 +56,9 @@ fn record(
         };
         let list = recorders[at].list.clone();
         super::name(&list, || what.to_string());
-        crate::cardzones::layer(&list, true, what);
         record(&list);
-        crate::cardzones::layer_close(&list);
         // SAFETY: the list is open and recorded.
-        if let Err(e) = unsafe { list.Close() } {
-            // The list is not sent: its marks must not land with another flight.
-            crate::cardzones::layer_forget(&list);
-            return Err(e);
-        }
+        unsafe { list.Close()? };
         recorders[at].sent_in = number;
         list.cast()
     })();

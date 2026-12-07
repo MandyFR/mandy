@@ -459,8 +459,6 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
         crate::host::fail(format_args!("the host's queue could not be told to wait for the copy queue ({e})"));
     }
-    // For the card-time report: the graphics queue's next submission stands behind the copy queue.
-    crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_COPY);
     count(NOT_REACHED, 1);
 }
 
