@@ -981,6 +981,21 @@ pub(crate) fn test_record_passes_ahead(heap: Option<(usize, u32)>, list: &HostLi
     (recorded, AHEAD_HEAP.lock().unwrap_or_else(|e| e.into_inner()).0)
 }
 
+/// For a test: one texture pass of a list's own ([`State::heap_textures`]) over `heap`'s slots, with a budget of its
+/// own (as an early pass has: not the frame's time, which other tests' passes share); whether it served all that
+/// was due.
+#[cfg(test)]
+pub(crate) fn test_heap_textures(
+    list: &HostList,
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+) -> bool {
+    PASS_BUDGET.set(Some((250, 64 << 20, false)));
+    let served = State::default().heap_textures(list, heap, host, None);
+    PASS_BUDGET.set(None);
+    served
+}
+
 /// Frames ahead the pass before a bake takes slots from that are due only
 /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
