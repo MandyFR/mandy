@@ -560,9 +560,13 @@ Where the files differ from the model, because our runtime is shaped otherwise:
   names the host copy's state.
 - `HostTexture`: `fed`/`feed` (the model's), `note_list_write`/`take_list_write` (diagnostics). The model's
   `layouts` and `stated` are not ported (ours has no layout table).
-- `Shadow::of_pieces` is the model's `Shadow::pieces` (the name is taken by the compare's own method here), and
-  `Shadow` has the `pieces` flag only: the model's `owned`, `taken` and `fed` flags, and the branches that read
-  them in the compare, the landing and the copies' count, come with the pieces' integration (step 3).
+- `Shadow::of_pieces` is the model's `Shadow::pieces` (the name is taken by the compare's own method here). As the
+  model's, it sets `owned` with `pieces` (memory the GPU owns: nothing is copied into it, put back from it or compared),
+  and `Drop` returns at once for it (never counted). Before, ours set `pieces` alone: a buffer of pieces has no host
+  copy (`data` is null), and a refresh that did not go through `Shadow::refresh` (the heap pass aside,
+  `HostList::refreshes_coming`, puts its refreshes among a list's steps directly) reached `Shadow::update`, which
+  copied the range whole into the null pointer (a crash in game at a write to address 0; test
+  `a_buffer_of_pieces_is_never_copied_into`); its drop also took counts it never added.
 - `Host::{upload_buffer_in, read_back_buffer_in, uav_buffer_in}` take the model's `Pool` and drop it: our buffers
   are those of `upload_buffer`, `read_back_buffer` and `uav_buffer` (no pool is counted apart, no piece of a heap of
   ours, `crate::heaps`, serves them), and ours keep their signatures. The files call the `_in` names.
