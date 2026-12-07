@@ -8517,7 +8517,7 @@ mod tests {
     fn with_the_event_memory_the_first_view_heap_carves_the_region() {
         const NAME: &str = "descriptor::host::tests::with_the_event_memory_the_first_view_heap_carves_the_region";
         if !crate::shadow::alone::is_child(NAME) {
-            return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1")]);
+            return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
         }
         let (Some(first), Some(later)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
             return; // no host GPU

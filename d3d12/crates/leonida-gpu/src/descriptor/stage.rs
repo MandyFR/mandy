@@ -758,6 +758,7 @@ pub(crate) fn moved() -> u64 {
 /// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
 /// `find` taken while it was this count is what `find` gives while it still
 /// is.
+#[allow(dead_code)] // asked by the model's draw (its memo of copies found, its check of picks), not ported
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
@@ -766,6 +767,7 @@ pub(crate) fn seq() -> u64 {
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
 /// of later counts.
+#[allow(dead_code)] // asked by the model's draw (its check of picks), not ported
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());

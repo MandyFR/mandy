@@ -109,7 +109,7 @@ fn persistent_tables_are_read_once_made_and_count_the_writes_that_meet_them() {
     assert_eq!(unfilled(0x7ff0_0000_2000), Described::None, "no layout");
     let mut out = Vec::new();
     assert_eq!(entries(Described::Persistent(0), &mut out), Some(4));
-    assert_eq!(out, [0 | SRV << CLASS_SHIFT, 1 | SRV << CLASS_SHIFT, 2 | UAV << CLASS_SHIFT, 3 | CBV << CLASS_SHIFT]);
+    assert_eq!(out, [SRV << CLASS_SHIFT, 1 | SRV << CLASS_SHIFT, 2 | UAV << CLASS_SHIFT, 3 | CBV << CLASS_SHIFT]);
     out.clear();
     assert_eq!(entries(Described::Persistent(1), &mut out), None, "a null object");
     let (wa, wb) = (writes(0), writes(2));

@@ -822,10 +822,10 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
     Where it answers `None` the copy is the mirrored one.
   - The model's span-keeping answers only the fed heap (`entry.object.is_none() && shadow.fed`): ours reads `shadow.fed`
     alone (our table's entries have no buffer object). Before `fed` existed here, the answer was the fed copy of
-    `heapfeed::copy_holding` (`Arc::ptr_eq`), which now has no caller until the model's in `descriptor::host` and `draw`
-    are ported.
+    `heapfeed::copy_holding` (`Arc::ptr_eq`), which the draw's lists now ask (`draw::lists`: `table_constants`,
+    `bytes_word`) as the model's do.
   - The comments' addresses of the title's functions (in `view_extent`) are not copied, and `view_extent` and the callers
-    of `copy_holding` and of `fed_copy`'s grids (`Lines`, `on_element`) in `descriptor::host` and `draw` are not ported yet.
+    of `fed_copy`'s grids (`Lines`, `on_element`) in `descriptor::host` are not ported yet.
 - Not closed: `Found`. (`fed_copy` with `Lines`, `on_element` and the flag `fed` on `Shadow` are in, see "The copy queue's
   sends as the model's".)
 - Closed: `copy_queue::behind` keeps the value waited for by host queue, as the model's `copy_waited` (`behind_copies`), so

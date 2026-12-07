@@ -666,7 +666,7 @@ fn a_dispatch_reads_a_tables_view_and_constants_through_its_list() {
     use leonida_shader::{RootType, UsedResource};
     const NAME: &str = "draw::lists::tests::a_dispatch_reads_a_tables_view_and_constants_through_its_list";
     if !crate::shadow::alone::is_child(NAME) {
-        return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1")]);
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
     }
     assert!(crate::event_memory::on());
     let Some(device) = crate::host::host() else {

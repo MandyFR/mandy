@@ -779,7 +779,7 @@ pub(super) fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHe
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
-    copy.refresh(list, at, u64::from(len), crate::askwhy::Ask::sizeless(crate::askwhy::Who::TableSrv));
+    copy.refresh(list, at, u64::from(len), crate::askwhy::Ask::sized(crate::askwhy::Who::TableSrv, u64::from(len)));
     Some(leonida_shader::emit::BYTES_IN_HEAP | units)
 }
 
