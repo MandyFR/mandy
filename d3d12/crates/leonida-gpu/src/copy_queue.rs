@@ -55,6 +55,25 @@ impl Queue {
         let object = |d: &ID3D12Device| d.cast::<windows::core::IUnknown>().map(|u| u.as_raw()).ok();
         self.device.as_raw() == device.as_raw() || object(&self.device).is_some_and(|o| object(device) == Some(o))
     }
+
+    /// Whether a host queue whose device is `asked` (`None`: `GetDevice` failed or gave none) is put behind the
+    /// copies ([`behind`]): unless it is known to be of another device, it waits, as before its device was asked.
+    fn waits_for(&self, asked: Option<&ID3D12Device>) -> bool {
+        asked.is_none_or(|d| self.made_on(d))
+    }
+}
+
+/// A host or a host queue of another device than the copy queue's was turned away ([`signal`], [`behind`]): a
+/// warning the first time. The game has one device and never writes it; a host on a second device would see its
+/// lists no longer wait for the copies.
+fn turned_away(what: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.load(Ordering::Relaxed) && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "{what} of another device than the copy queue's: its lists do not wait for the fed graphics heap's \
+             copies (said once)"
+        );
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -361,10 +380,11 @@ pub(crate) fn send(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>]) -
 /// Under the submission lock, once a submission's copies are sent: the copy queue's fence signalled behind what
 /// it was sent since its last signal, and the last value signalled (0 while the queue is not made), which the
 /// submission's lists go behind ([`behind`]). So one submission's sends take one signal. For a host of another
-/// device than the queue's, `device`, 0 and no signal ([`Queue::device`]).
+/// device than the queue's, `device`, 0 and no signal ([`Queue::device`]; a warning the first time, [`turned_away`]).
 pub(crate) fn signal(device: &ID3D12Device) -> u64 {
     let Some(Some(q)) = QUEUE.get() else { return 0 };
     if !q.made_on(device) {
+        turned_away("a host");
         return 0;
     }
     if q.unsignalled.swap(false, Ordering::AcqRel) {
@@ -402,8 +422,9 @@ fn observe(q: &Queue) {
 
 /// Host queue `queue` runs nothing sent to it from here on before the copy queue has run what it was sent up to
 /// `value` ([`signal`]): a wait on the queue for that value, unless that queue was told to wait for that much before
-/// or the fence has reached it, or the queue is of another device than the copy queue's ([`Queue::device`]).
-/// Called by the thread that sends a submission's lists, before them.
+/// or the fence has reached it, or the queue is of another device than the copy queue's ([`Queue::device`]; a queue
+/// whose device cannot be asked waits, [`Queue::waits_for`]). Called by the thread that sends a submission's lists,
+/// before them.
 pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
     if value == 0 {
         return;
@@ -415,13 +436,17 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
         None => {
             let mut device: Option<ID3D12Device> = None;
             // SAFETY: a plain query on a live queue.
-            let ours = unsafe { queue.GetDevice(&mut device) }.is_ok() && device.is_some_and(|d| q.made_on(&d));
-            table.push((queue.clone(), 0, ours));
+            let asked = unsafe { queue.GetDevice(&mut device) }.ok().and(device);
+            table.push((queue.clone(), 0, q.waits_for(asked.as_ref())));
             table.len() - 1
         }
     };
     let (_, waited, ours) = &mut table[at];
-    if !*ours || value <= *waited {
+    if !*ours {
+        turned_away("a host queue");
+        return;
+    }
+    if value <= *waited {
         return;
     }
     *waited = value;
@@ -860,7 +885,8 @@ pub(crate) mod tests {
     /// Whether this is the child run of `test` (its name in the harness), which does the work. The parent runs the
     /// test in a test process of its own, where the copy queue is made by the test on the software adapter, and a
     /// host failure (which ends the process) fails the parent with the child's output instead of ending the run of
-    /// every test.
+    /// every test. A child that passed has its error output shown by the parent (with `--nocapture`), so that a test
+    /// that could not run here is seen to.
     fn in_a_child(test: &str) -> bool {
         if std::env::var_os(CHILD).is_some() {
             return true;
@@ -877,6 +903,8 @@ pub(crate) mod tests {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
+        // What the child said on its way (a test that could not run says so) is the parent's to show.
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
         false
     }
 
@@ -989,6 +1017,115 @@ pub(crate) mod tests {
             assert!(began.elapsed().as_secs() < 30, "the queue runs once the copies have");
             std::thread::yield_now();
         }
+        run_all();
+    }
+
+    /// A host queue whose device cannot be asked (`GetDevice` failed or gave none) is still put behind the copies:
+    /// only a queue known to be of another device is not.
+    #[test]
+    fn a_queue_whose_device_is_not_known_waits_for_the_copies() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(q) = queue(&device) else { panic!("the copy queue was made") };
+        assert!(q.waits_for(None), "a queue whose device is not known waits");
+        assert!(q.waits_for(Some(&q.device)), "a queue of the copy queue's device waits");
+        if let Some(card) = other_device(&q.device) {
+            assert!(!q.waits_for(Some(&card)), "a queue of another device does not wait");
+        }
+    }
+
+    /// Words of the warning written when a host of another device is turned away ([`turned_away`]).
+    const TURNED_AWAY: &str = "another device than the copy queue's";
+
+    /// What `work` writes to the log on this thread, warnings and above.
+    fn logged(work: impl FnOnce()) -> String {
+        let output = tempfile::NamedTempFile::new().expect("a log file");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(output.reopen().expect("the log file opens again"))
+            .finish();
+        tracing::subscriber::with_default(subscriber, work);
+        std::fs::read_to_string(output.path()).expect("the log reads")
+    }
+
+    /// The first host of another device turned away is written to the log as a warning, and only the first: the
+    /// game has one device, and a second would see its lists no longer wait for the copies.
+    #[test]
+    fn turning_another_device_away_is_written_to_the_log_once() {
+        use crate::host::CopyClass;
+        if !in_a_child("copy_queue::tests::turning_another_device_away_is_written_to_the_log_once") {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(card) = other_device(&warp) else {
+            eprintln!("no device on a card beside the software adapter's: not tested");
+            return;
+        };
+        let upload = warp_buffer(&warp, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let target = warp_buffer(&warp, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copy = CopyRef { class: CopyClass::Heap, to: &target, from: &upload, offset: 0, at: 0, len: 256 };
+        assert!(send(&warp, u64::MAX, &[copy]));
+        let card_queue = direct_queue(&card);
+        let first = logged(|| {
+            assert_eq!(signal(&card), 0);
+            assert_eq!(signal(&card), 0);
+        });
+        assert_eq!(first.lines().filter(|l| l.contains(TURNED_AWAY)).count(), 1, "one warning:\n{first}");
+        assert!(first.lines().any(|l| l.contains(TURNED_AWAY) && l.contains("WARN")), "at the warning level:\n{first}");
+        let later = logged(|| {
+            let value = signal(&warp);
+            assert_ne!(value, 0);
+            behind(&card_queue, value);
+        });
+        assert!(!later.contains(TURNED_AWAY), "no second warning:\n{later}");
+        run_all();
+    }
+
+    /// A queue of another device turned away by [`behind`] first is written to the log as well.
+    #[test]
+    fn a_queue_of_another_device_turned_away_is_written_to_the_log() {
+        if !in_a_child("copy_queue::tests::a_queue_of_another_device_turned_away_is_written_to_the_log") {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(card) = other_device(&warp) else {
+            eprintln!("no device on a card beside the software adapter's: not tested");
+            return;
+        };
+        let (gate, value, _buffers) = held_back_copies(&warp);
+        let card_queue = direct_queue(&card);
+        let log = logged(|| behind(&card_queue, value));
+        assert_eq!(log.lines().filter(|l| l.contains(TURNED_AWAY)).count(), 1, "one warning:\n{log}");
+        // SAFETY: the test's own fence.
+        unsafe { gate.Signal(1) }.expect("the gate opens");
+        run_all();
+    }
+
+    /// A queue of another device stays turned away for a later value too: the device it was found of is kept with
+    /// it, and a wait across two devices is refused.
+    #[test]
+    fn a_queue_of_another_device_is_not_put_behind_a_later_value_either() {
+        use crate::host::CopyClass;
+        if !in_a_child("copy_queue::tests::a_queue_of_another_device_is_not_put_behind_a_later_value_either") {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(card) = other_device(&warp) else {
+            eprintln!("no device on a card beside the software adapter's: not tested");
+            return;
+        };
+        let (gate, first, buffers) = held_back_copies(&warp);
+        let copy = CopyRef { class: CopyClass::Heap, to: &buffers[1], from: &buffers[0], offset: 0, at: 0, len: 256 };
+        assert!(send(&warp, u64::MAX, &[copy]));
+        let second = signal(&warp);
+        assert!(second > first, "a later value: {first}, then {second}");
+        let card_queue = direct_queue(&card);
+        behind(&card_queue, first);
+        behind(&card_queue, second);
+        // SAFETY: the test's own fence.
+        unsafe { gate.Signal(1) }.expect("the gate opens");
         run_all();
     }
 }
