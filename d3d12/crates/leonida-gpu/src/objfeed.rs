@@ -135,8 +135,9 @@ impl Feed {
     }
 }
 
-/// Makes `object`'s card side: a default heap of its bytes (64 KiB aligned) and a buffer over all of it.
-fn make_card(device: &ID3D12Device, object: &Object) -> Result<Card, String> {
+/// Makes `object`'s card side: a default heap of its bytes (64 KiB aligned) and a buffer over all of it, made as the
+/// model makes the GPU's copies of title memory (`Host::owned_title_buffer`).
+fn make_card(host: &crate::host::Host, object: &Object) -> Result<Card, String> {
     let bytes = (object.len as u64).next_multiple_of(64 << 10);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: bytes,
@@ -146,24 +147,9 @@ fn make_card(device: &ID3D12Device, object: &Object) -> Result<Card, String> {
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no default heap of {bytes} bytes: {e}"))?;
+    unsafe { host.device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no default heap of {bytes} bytes: {e}"))?;
     let heap = heap.ok_or("no heap")?;
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: bytes,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_NONE,
-        ..Default::default()
-    };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation in a live heap.
-    unsafe { device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
-        .map_err(|e| format!("no buffer: {e}"))?;
-    let buffer = made.ok_or("no buffer")?;
+    let buffer = host.owned_title_buffer(bytes, Some((&heap, 0))).ok_or("no buffer")?;
     let start = object.start;
     crate::host::name(&buffer, || format!("buffer object {start:#x}+{:#x}", object.len));
     Ok(Card { heap, buffer })
@@ -178,7 +164,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     }
     let object = crate::event_bufobj::class_holding(start as usize, len as usize)?;
     let host = crate::host::host()?;
-    let card = card_of(&host.device, &object)?;
+    let card = card_of(host, &object)?;
     let bias = start - object.start as u64;
     // SAFETY: a live buffer.
     let gpu = unsafe { card.buffer.GetGPUVirtualAddress() } + bias;
@@ -188,7 +174,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
 
 /// The card side of `object`, made if it has none: its whole range goes up with the feed's lock held, so an
 /// unlock is either before it, and inside it, or after it, and queued.
-fn card_of(device: &ID3D12Device, object: &Arc<Object>) -> Option<Arc<Card>> {
+fn card_of(host: &crate::host::Host, object: &Arc<Object>) -> Option<Arc<Card>> {
     let mut made: Option<Made> = None;
     let mut new: Option<Arc<Card>> = None;
     loop {
@@ -204,7 +190,7 @@ fn card_of(device: &ID3D12Device, object: &Arc<Object>) -> Option<Arc<Card>> {
         }
         if new.is_none() {
             // Made under the lock: the host's call is a plain creation and does not wait on a submission.
-            match make_card(device, object) {
+            match make_card(host, object) {
                 Ok(card) => new = Some(Arc::new(card)),
                 Err(why) => {
                     static SAID: std::sync::Once = std::sync::Once::new();

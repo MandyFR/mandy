@@ -18,15 +18,14 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   copy: that list, the model's none, is gone). The copy is now the model's one `Shadow` for the fed heap (`heapfeed::fed_for`, as the model's, made once under a lock of its own
   and answered to every title buffer of the fed part by `shadow::lookup`, after the owned-memory case and before any other
   placement; `holding` finds the buffer that holds an ask, as theirs). Where ours differs: the one `Shadow` is the
-  placed shape (`Shadow::fed_heap`, the card buffer in its heap at offset 0, `in_place()` true, nothing copied either way), not the model's
-  `fed_copy` with `owned` and `fed` flags and its element-grid buffers (`Lines`, `on_element`), which the typed views
-  of the next line would need. Still not ported: `holding_span`, `Kept` and the thread's kept answers (the model keeps them
+  placed shape (`Shadow::fed_copy`, see "The copy queue's sends as the model's" below: `in_place()` true, nothing copied
+  either way), with the model's `fed` flag and element-grid buffers (`Lines`, `on_element`) but not its `owned` shape. Still not ported: `holding_span`, `Kept` and the thread's kept answers (the model keeps them
   in a `thread_local` with a destructor, which this tree does not allow; ours keeps `FOUND`, weak answers by hash, as before),
   `Plan` and `Seen` (ours makes the other copies of `lookup` with the table's write lock held, where the model decides
   under the read lock, makes with none and stores under the write lock), and `copy_holding`. A raw view with no length
-  now reaches to the end of the heap (`Shadow::left`, as in the model), not to the end of its buffer. No typed-view grid
-  (`on_element`, `Lines`) is made, on the reading (not measured in game) that the descriptors here read a typed view off its element through the raw view
-  (`byteviews`, `listed_raw`). The buffer objects' copy queue sends lost
+  now reaches to the end of the heap (`Shadow::left`, as in the model), not to the end of its buffer. The typed-view grid
+  (`on_element`, `Lines`) is there but nothing asks it yet: the descriptors here read a typed view off its element through
+  the raw view (`byteviews`, `listed_raw`; a reading not measured in game). The buffer objects' copy queue sends lost
   their aliasing barrier for the same reason (each object's card side is one buffer in a heap of its own).
 - The copy queue is the port's: the fed heap's copies go to a copy-type queue of their own (`copy_queue`, made at
   the first send), beside the host's queue that runs the lists, and the lists' queue goes behind them by a fence
@@ -716,10 +715,10 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     Where it answers `None` the copy is the mirrored one.
   - The model's span-keeping answers only the fed heap (`shadow.fed`): ours has no such flag, so the answer is the fed copy
     of `heapfeed::copy_holding` (`Arc::ptr_eq`).
-  - The comments' addresses of the title's functions (in `view_extent`) are not copied, and `view_extent`, `fed_copy`'s grids
-    (`Lines`, `on_element`) and `copy_holding`'s callers in `descriptor::host` and `draw` are not ported yet.
-- Not closed: `fed_copy` with `Lines` and `on_element` (typed views of a copy placed over a heap of the layer's on the
-  element grid); `Found`; the flag `fed` on `Shadow`.
+  - The comments' addresses of the title's functions (in `view_extent`) are not copied, and `view_extent` and the callers
+    of `copy_holding` and of `fed_copy`'s grids (`Lines`, `on_element`) in `descriptor::host` and `draw` are not ported yet.
+- Not closed: `Found`. (`fed_copy` with `Lines`, `on_element` and the flag `fed` on `Shadow` are in, see "The copy queue's
+  sends as the model's".)
 - Closed: `copy_queue::behind` keeps the value waited for by host queue, as the model's `copy_waited` (`behind_copies`), so
   a second host queue is made to wait too. Ours numbers no queues: each queue is held in the table with its value (a
   clone of it, so that its address is not given to another queue while its value is kept). The model's
@@ -734,7 +733,7 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
   `heapfeed::send` and `objfeed::send` are now the model's `take_for_send` (see "The copy queue's sends as the model's"). The
   host-queue upload of readback objects (`objfeed::record` for `graphics` copies) is now sent apart, UAV barrier first and no
   transition, as the model's (see "Readback objects").
-- Audit of the maintainer (in this order; the first and third done, see "The copy queue's sends as the model's"):
+- Audit of the maintainer (in this order; the first three done, see "The copy queue's sends as the model's"):
   `objfeed` readback uploads in a send of their own; `make_card`, one heap
   per object, for the model's `owned_title_buffer` copies; `AWAY`/`rest_send` for the model's `own_use`/`own_back` in the
   list before it closes; `retire((buffers, textures))` in `texsend` for the buffers alone; the pager's hooks
@@ -781,6 +780,23 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     choice of `own_use` (`own_move`) is its own function, so that a test reaches it. `own_back` runs at the close
     after everything the list records, only with the switch on, and always looks at `has_away` (the model does with
     its list-reuse switch on, its default).
+  - A buffer object's card side (`objfeed::make_card`) is made by the model's `Host::owned_title_buffer` (ported as it
+    is: enhanced-barrier creation, layout undefined, unordered access allowed), placed at 0 of the object's own heap.
+    Where ours differs, forced: the heap stays (one per object), because our objects' copies are the placed shape
+    (`inplace::Placed` and `Shadow::place` carry the heap, and every title buffer in an object is placed over its
+    buffer, `objfeed::place_for`); the model makes an object's copy as a committed buffer (`Shadow::uploaded_copy`,
+    `uav_buffer` in its copies' pool) and uses `owned_title_buffer` for the copies of memory the GPU owns
+    (`owned_copy`), which ours still makes with `uav_buffer`. Before, ours placed a plain buffer (no unordered
+    access, legacy creation in the common state).
+  - `Shadow::fed_copy`, `Lines`, `LEAD`, `grid_start` (with the model's five tests), `has_grids` and `on_element` are the
+    model's; the fed heap's card buffer is made `LEAD` bytes up a host heap of its own (`heapfeed::make_card`), as the
+    model's `fed_copy` makes it. Where ours differs, forced: the buffer is made by `heapfeed` (`make_card`), not by
+    `fed_copy`, because every title buffer of the fed part is placed over that buffer (`heapfeed::place_for`) before or
+    without the copy; and the copy keeps the placed shape (`Shadow::placed`: `data` is title memory, `in_place()` true)
+    instead of the model's `owned` shape (`data` null), because ours reads an in-place copy's bytes at title memory and
+    tells in-place copies apart in `draw`, `card_steps`, `cross` and `place` (`in_place()`): the owned shape would send
+    those readers to a null pointer (the class of crash `Shadow::of_pieces` had, see above). `has_grids` and `on_element`
+    have no caller yet (the typed views of the fed heap in `descriptor::host` are not ported).
   - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
     such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
 

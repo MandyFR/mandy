@@ -1615,9 +1615,11 @@ fn make_card(host: &crate::host::Host) -> Result<Card, String> {
         return Err("no heap".into());
     }
     let len = end - start;
-    // One default heap in its own pool of the memory account (`crate::hostmem::Pool::FedHeap`), the buffer over all of it.
+    // One default heap in its own pool of the memory account (`crate::hostmem::Pool::FedHeap`), the buffer over all of it
+    // from `shadow::LEAD` up (the model's `fed_copy`: the lines below are for buffers on another element grid,
+    // `Shadow::on_element`).
     let (buffer, heap) = host
-        .uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, len, 0)
+        .uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, len, crate::shadow::LEAD)
         .ok_or_else(|| format!("no default heap of {} MB with a buffer over it", len >> 20))?;
     crate::host::name(&buffer, || format!("fed graphics heap {start:#x}+{len:#x}"));
     Ok(Card { heap, buffer, start: start as usize, end: end as usize })
@@ -1713,7 +1715,7 @@ pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shad
             let whole = (c.end - c.start) as u64;
             crate::inplace::counted(false, whole);
             let placed = crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias: 0 };
-            let fed = std::sync::Arc::new(crate::shadow::Shadow::fed_heap(placed, c.start as u64, whole));
+            let fed = std::sync::Arc::new(crate::shadow::Shadow::fed_copy(placed, c.start as u64, whole));
             let _ = FED.set(fed.clone());
             Some(fed)
         }
