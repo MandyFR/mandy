@@ -265,18 +265,23 @@ without the switch nothing is placed). Where ours differs from the model followe
     other buffer events are, not from `heap_layout`; each is optional as the object rings' is (without it, its
     rings' members are mirrored).
   - Not ported and needed by the model's other consumers: `cardzones` (profiler zones, 41 KB: nothing in `take`
-    depends on it) and `writers` (the write-fault chains, 20 KB, diagnostics). `bufobj::rings` and `bufobj::seen`
-    (the ring watch and the per-creation table) are ported (below).
-- No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,
-  uploads and leaves, and the buffers taken.
+    depends on it). `writers` (the write-fault chains, diagnostics) is ported (below), and `bufobj::rings` and
+    `bufobj::seen` (the ring watch and the per-creation table) are ported (below).
+- **The writers diagnostics** (`crate::writers`, diagnostics builds only): the model's write-fault tables, its
+  root-view binder table, `bufobj::Object::left_words`, `wcheap::lock_open_at`, `regions::base_of` and the guard
+  faults of `watch`. With `LEONIDA_WRITERS=1`, blocks of write-watched title memory are made read-only after a
+  refresh so their first writer faults and is named; binders of root views are walked at every bind. Its final
+  ranges are not ported: a write is told as inside an open lock or outside any, and `AT_FINAL`/`AT_OURS` stay zero.
+  The check hashes that need those final ranges are still not here; the frame lines (`event_bufobj::line`,
+  `wcheap::line`) count creations, uploads and leaves, and the buffers taken.
 - **The per-creation table and the ring watch** (`event_bufobj::seen`, `event_bufobj::rings`, diagnostics builds
   only, ported from the model's `bufobj::seen` and `bufobj::rings` as they are at 459db13). `seen` keeps every
   creation in the two heaps with what became of it (registered in a heap, left out and why, a texture, not decided),
   the creator's bind, mem_flags and ring membership (`wcheap::creation_under_way`) and its chain (the object's, kept
   on `event_bufobj::Object` in diagnostics builds as the model's is): told by `wcheap::created` (the model's
   `object_created`) and `wcheap::created_borrowed`, taken out by `wcheap::released` and `wcheap::buffer_releasing`.
-  Its `holding`, `meeting`, `pieces`, `Desc` and `Kind` are what the write-fault tables of `writers` read; nothing
-  calls them yet. Its misses come from the model's miss count, ported with it (`event_bufobj::{Miss, counts_miss,
+  Its `holding` and `meeting` are what the faults of `writers` read; its `pieces` and the rest of the model's
+  consumers are still unwired. Its misses come from the model's miss count, ported with it (`event_bufobj::{Miss, counts_miss,
   missed}`, fed by `shadow::lookup` where no registered buffer holds an ask: `shadow::missed`, as the model's, with
   `crossing_of` and `count_miss`). `rings` reads
   the title's thread state at each open of the two watched rings' write lock (`wcheap::watch_rings`,
@@ -572,9 +577,9 @@ of every texture the title loaded), and they are placed together: `LEONIDA_EVENT
 - **Our `texture.rs`** (6,103 lines against the model's 549) was matched for the calls `texevents` makes; the
   differences are listed in "Texture block, steps 1b and 2" (`HostTexture`'s `fed`/`feed`, no layout table).
 - **Still missing:**
-  - `writers` is the call-chain helper only (63 lines here, 469 in the model): its write-fault tables need
-    `bufobj::seen` and the rings' open-lock watch, ported (`event_bufobj::{seen, rings}`, "Buffer objects" above),
-    and `bufobj::Object::left_words`, `wcheap::states`, `regions::base_of` and the guard faults of `watch`, not.
+  - `writers` is ported, including its fault tables, its root-view binder table, `bufobj::Object::left_words`,
+    `wcheap::lock_open_at`, `regions::base_of` and the guard faults of `watch`. The model's final ranges are not:
+    a write there is told as inside an open lock or outside any, and `AT_FINAL`/`AT_OURS` stay zero (module header).
   - `titleviews` is in the build and not fed (the views of the title's physical pages stay `inplace`'s), and the
     model's calls from `watch` into the block are not made ("Texture block, step 3 (end)").
   - `planes` (the model's drawing of the title's display planes into the window's back buffer at a present) is not in
@@ -670,8 +675,8 @@ writing}`, `resource::{evented, creation, addressed, shape, textures_at, lock_ex
 (diagnostics-only in ours), `wcheap::states`, `bufobj::{holding, rings, seen}`, `leonida_core::i18n`), and calls the
 other way, from the title's creation and release paths in `resource` into the block (`object_created`, `object_made`,
 `object_released`, `object_mapped`/`unmapped`, `mips::{is_handle, object_asked, arena_texture, object_gone}`,
-`Backing::Handle`), which are the real integration. `writers` keeps only the call-chain helpers (its fault tables need
-`bufobj::seen` and the rings' watch, now ported, and more: "no writers diagnostics" above).
+`Backing::Handle`), which are the real integration. `writers` is ported too; its final-range states stay out, as its
+module header says.
 
 ## Texture block, steps 1b and 2: the block's files in the build, not yet called (`leonida-gpu`)
 

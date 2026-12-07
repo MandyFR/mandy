@@ -6835,6 +6835,8 @@ impl Shadow {
                 crate::watch::writes(from, to, true)
             };
             if let Some((now, written)) = watched {
+                #[cfg(feature = "diagnostics")]
+                crate::watch::observe(from, to);
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);

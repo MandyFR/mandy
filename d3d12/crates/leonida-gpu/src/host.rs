@@ -7533,6 +7533,8 @@ fn late_line(frames: f64) {
         // The buffer objects' miss count, the creations seen in the two heaps and the watched rings.
         #[cfg(feature = "diagnostics")]
         crate::event_bufobj::report(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::writers::report();
     }
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);
