@@ -3348,6 +3348,31 @@ mod tests {
         assert_eq!(words_shape(again), words_shape(before), "one shape, one number");
     }
 
+    #[test]
+    fn shape_number_from_the_cache_matches_the_table() {
+        let View::Placed(unordered, resource, desc) = placed_view(0x7f, 0x7a30_0000) else { unreachable!() };
+        let (shape, _) = shape_of(unordered, &resource, &desc);
+        let (uncached, populated, cached, locked, slot_value) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    SHAPE_CACHE_TEST.set(Some(false));
+                    let uncached = shape_number(shape).expect("room for a shape");
+                    SHAPE_CACHE_TEST.set(Some(true));
+                    let populated = shape_number(shape).expect("room for a shape");
+                    let slot_value = SHAPES_WRITTEN.with_borrow(|written| written[shape_slot(&shape)]);
+                    let cached = shape_number(shape).expect("room for a shape");
+                    let locked = shape_number_locked(shape).expect("room for a shape");
+                    (uncached, populated, cached, locked, slot_value)
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(slot_value, Some((shape, uncached)));
+        assert_eq!(populated, uncached);
+        assert_eq!(cached, uncached);
+        assert_eq!(cached, locked);
+    }
+
     fn words_kind(words: [u32; 2]) -> u32 {
         words[1] >> KIND_SHIFT
     }
