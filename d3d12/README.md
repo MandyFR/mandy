@@ -684,8 +684,10 @@ commits taken from elsewhere name the commit and its author.
   textures' answers (242d0c6) and a list keeping its dynamic slots' resources once (1641cb6).
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
   known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
-- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
+- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) by ivall and the XCL team: its decoder of the console
+  CPU's instructions (`insn.rs`, unchanged as `leonida-loader/src/console_insn_decode.rs`) and its emulation of
+  those a PC's CPU lacks (`eh.rs` `emulate_console_only`, in `console_insn.rs`) are ported here; it was also read
+  for how the same title behaves under another layer.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
 ## License
