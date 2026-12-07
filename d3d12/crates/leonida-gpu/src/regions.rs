@@ -38,6 +38,19 @@ fn owned_map() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, (usize, Ow
     OWNED.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The base of the reservation holding `address` (the taken buffer there),
+/// or 0 when it lies in none.
+pub(crate) fn base_of(address: usize) -> usize {
+    if !ANY_OWNED.load(Relaxed) {
+        return 0;
+    }
+    owned_map()
+        .range(..=address)
+        .next_back()
+        .filter(|(_, (end, _))| address < *end)
+        .map_or(0, |(&start, _)| start)
+}
+
 /// The ranges of `map` sharing a byte with `[at, end)`, highest first.
 fn meeting(
     map: &BTreeMap<usize, (usize, Owner)>,

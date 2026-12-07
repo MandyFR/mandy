@@ -144,6 +144,13 @@ impl Object {
         self.left.load(Relaxed) == 0
     }
 
+    /// Its state for the writer log: in the class, or the reason it left.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn left_words(&self) -> Option<&'static str> {
+        let left = self.left.load(Relaxed);
+        (left != 0).then(|| LEAVE_WORDS[left as usize - 1])
+    }
+
     /// It leaves the class for `why` (the first reason only): counted, said once per reason, and its card side
     /// and the copies placed over it are let go, so that the next ask makes the mirrored copy of before.
     pub(crate) fn leave(self: &Arc<Self>, why: Leave) {

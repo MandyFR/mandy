@@ -50,7 +50,7 @@ pub fn hooked() {
     HOOKED.store(true, Relaxed);
 }
 
-fn is_hooked() -> bool {
+pub(crate) fn is_hooked() -> bool {
     HOOKED.load(Relaxed)
 }
 

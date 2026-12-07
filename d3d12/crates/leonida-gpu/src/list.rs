@@ -3164,9 +3164,13 @@ mod state {
     /// Root constant buffer, shader resource and unordered access views.
     /// The engine's size for the view is taken here, on the title's thread (`crate::rootsize::bound`).
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::writers::view(true, slot, address, false);
         compute_view_sized(this, slot, address, crate::rootsize::bound(true, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::writers::view(false, slot, address, false);
         graphics_view_sized(this, slot, address, crate::rootsize::bound(false, address));
     }
     /// A root view with the engine's `size` for it, taken on the title's thread (0: none).
@@ -3195,10 +3199,16 @@ mod state {
     }
     /// A root shader resource view: bound as the views above, with the size of [`srv_size`].
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
-        compute_view_sized(this, slot, address, srv_size(true, address));
+        let size = srv_size(true, address);
+        #[cfg(feature = "diagnostics")]
+        crate::writers::view(true, slot, address, crate::rootsize::is_hooked() && address != 0 && size == 0);
+        compute_view_sized(this, slot, address, size);
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
-        graphics_view_sized(this, slot, address, srv_size(false, address));
+        let size = srv_size(false, address);
+        #[cfg(feature = "diagnostics")]
+        crate::writers::view(false, slot, address, crate::rootsize::is_hooked() && address != 0 && size == 0);
+        graphics_view_sized(this, slot, address, size);
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
