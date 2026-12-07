@@ -2591,7 +2591,9 @@ fn memory_sides(dst: usize, src: usize, len: usize) -> MemorySides {
     if len == 0 {
         return MemorySides::Title;
     }
-    // Bytes that only the card holds: a range the GPU owns, or a piece's address.
+    // Bytes that only the card holds: a range the GPU owns, or a piece's address. (With such a source and a
+    // destination in the fed graphics heap, the copy lands in the heap's card buffer only, not in title memory: a
+    // later announcement over the range writes over it. Still better than a copy title memory cannot make.)
     let on_card_only = |at: usize| crate::regions::owned(at, len) || crate::pieces::holds(at as u64, len as u64);
     if on_card_only(dst) || on_card_only(src) {
         return MemorySides::Card;
@@ -4127,9 +4129,14 @@ mod tests {
         let base = 0x7b00_0000_0000usize;
         crate::pieces::open(base, crate::pieces::LARGE as usize);
         let title = 0x7b80_0000_0000usize;
-        assert_eq!(memory_sides(base + 0x100, title, 0x40), MemorySides::Card);
-        assert_eq!(memory_sides(title, base + 0x100, 0x40), MemorySides::Card);
-        assert_eq!(memory_sides(title, title + 0x1000, 0x40), MemorySides::Title);
+        let sides = [
+            memory_sides(base + 0x100, title, 0x40),
+            memory_sides(title, base + 0x100, 0x40),
+            memory_sides(title, title + 0x1000, 0x40),
+        ];
+        // The range is the process's: closed again before anything is asserted.
+        crate::pieces::open(0, 0);
+        assert_eq!(sides, [MemorySides::Card, MemorySides::Card, MemorySides::Title]);
     }
 
     /// A copy from memory the GPU owns (a taken buffer of the write-combined heap, `crate::regions`) is done on the
