@@ -44,8 +44,7 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// one it names.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let counted = capped(memory, vram_cap_mb());
-    let limit = spares(counted, crate::host::keep_freed() && !pressure);
+    let limit = spare_limit(memory, vram_cap_mb());
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -75,6 +74,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             small::KEPT
         },
     );
+}
+
+/// How many empty blocks stay ([`spares`]) by the card's memory as the cap
+/// ([`vram_cap_mb`]) counts it: while freed memory is kept
+/// ([`crate::host::keep_freed`]) and nothing is pressured.
+fn spare_limit(memory: Option<[u64; 4]>, cap_mb: Option<u64>) -> usize {
+    let pressure = crate::residency::pressured();
+    spares(capped(memory, cap_mb), crate::host::keep_freed() && !pressure)
 }
 
 pub(crate) mod small;
@@ -1103,6 +1110,20 @@ mod tests {
         let set = cap_set();
         unsafe { std::env::remove_var("LEONIDA_VRAM_BUDGET_MB") };
         assert_eq!(set, Some(6000));
+    }
+
+    /// The limit [`room`] sets counts the cap: with the card at 6,000 MB of
+    /// 7,381 MB in use, two empty blocks by a 6,400 MB cap; a cap above what
+    /// the system gives changes nothing.
+    #[test]
+    fn the_limit_room_sets_counts_the_cap() {
+        let system = Some([7381 << 20, 6000 << 20, 100 << 20, 200 << 20]);
+        assert_eq!(spare_limit(system, Some(6400)), SPARE);
+        assert_eq!(
+            spare_limit(system, Some(9000)),
+            spare_limit(system, None),
+            "a higher cap changes nothing"
+        );
     }
 
     #[test]
