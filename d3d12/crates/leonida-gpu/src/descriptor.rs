@@ -2316,6 +2316,12 @@ pub(crate) fn make_waiting() {
     }
 }
 
+/// For the tests: the record of `view` written at `handle`, as the device's makings write it.
+#[cfg(test)]
+pub(crate) fn record_for_test(handle: u64, view: View) {
+    record(handle, view);
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;

@@ -2633,7 +2633,7 @@ fn fed(copy: &Arc<crate::shadow::Shadow>) -> bool {
 // (`SLOT_MESH_IN` 250 to `SLOT_STRIDES` 255; 242..=247 stay free): `docs/event-memory-gaps.md`.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::hash::{BuildHasher, BuildHasherDefault};
 
@@ -2686,7 +2686,8 @@ mod tests {
     }
 
     /// The tests that make lists live (`Live`) one at a time: what ended waits for every list live before its end.
-    static ONE_LIVE: Mutex<()> = Mutex::new(());
+    /// (The binds' tests too, `crate::draw::lists`.)
+    pub(crate) static ONE_LIVE: Mutex<()> = Mutex::new(());
 
     /// A structured view of 8-byte elements from element 1 of memory on 64 KiB (`memory` holds it), placed.
     fn placed_buffer_view(memory: &[u8]) -> View {

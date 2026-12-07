@@ -702,6 +702,415 @@ impl super::State {
     }
 }
 
+/// Where a draw reads the constants of a table's constant view
+/// (`table_constants`).
+pub(super) enum Constants {
+    /// In the heap view (`HostHeap::heap_view`), at this offset in units of
+    /// 16 bytes: the card reads the fed heap's bytes where they are.
+    InHeap(u32),
+    /// At this GPU address of a buffer of the host's: a raw view is made of
+    /// them at a slot of the list's own (`HostHeap::constant_at`). Ours: the
+    /// address, where the model gives the offset in the buffer.
+    At(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64),
+}
+
+/// Where a table's constant view of `size` bytes at `address` reads its
+/// constants for a draw of `list`, at the single slot `slot` of the list's
+/// own in the title heap `heap_key` (what a fill of the list's upload memory
+/// is told it is for, `HostList::constants`): in the heap view of `host`,
+/// the title's graphics heap fed in the card's memory (the model's); else as
+/// ours made a fresh table's constant view (`State::tables`): inside a
+/// piece on 256 bytes of its buffer, read where it is; else the bytes the
+/// piece's system copy has where no program was declared to write it, or
+/// title memory's, filled into the list's upload memory when it is
+/// submitted. None where nothing reads them (a piece a program writes off
+/// 256 bytes, or no upload memory).
+///
+/// Not ported (ours keeps its own way of reading those constants, the
+/// fill): the model's reads on the card of memory flights write
+/// (`host::flights_write`), of memory the GPU owns and of pieces off 256
+/// bytes (`HostList::card_constants_at`), and its `Memo` of the copies found
+/// (ours finds the fed heap's copy with no lookup, `heapfeed::copy_holding`,
+/// as the memo does first, and a piece's by `shadow::find` as ours did).
+pub(super) fn table_constants(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    address: u64,
+    size: u32,
+    slot: (usize, u32),
+) -> Option<Constants> {
+    // Fed in the card's memory (`crate::heapfeed`): read where it is, at its
+    // offset in the heap view. Its bytes are complete before the list is
+    // closed (announced before, and the list's submission goes behind their
+    // copies). The ask for its refresh moves no bytes: the submission reads
+    // it as the list's read of that memory.
+    if crate::heapfeed::holds(address, u64::from(size))
+        && let Some(shadow) = crate::heapfeed::copy_holding(address, u64::from(size))
+        && let Some(units) = host.heap_view(address, size)
+    {
+        shadow.refresh(list, address, u64::from(size), crate::askwhy::Ask::sizeless(crate::askwhy::Who::TableCbv));
+        return Some(Constants::InHeap(units));
+    }
+    let mut src = address as *const u8;
+    // A view inside a piece (`crate::pieces`): on 256 bytes of its buffer it reads the card's bytes where they are;
+    // else, where no program was declared to write the piece, its system copy is read into the list's upload memory
+    // (the piece's bytes are final while it lives); where one was, nothing reads it.
+    if crate::pieces::holds(address, u64::from(size)) {
+        if let Some(shadow) = crate::shadow::find(address, u64::from(size)) {
+            let gpu = shadow.gpu(address);
+            if gpu % 256 == 0 {
+                list.keep_once(&shadow.buffer);
+                return Some(Constants::At(shadow.buffer.clone(), gpu));
+            }
+        }
+        src = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants)? as *const u8;
+    }
+    let (buffer, gpu) = list.constants(src, size as usize, slot)?;
+    Some(Constants::At(buffer, gpu))
+}
+
+/// The word of the table entry at `handle` if its record carries bytes of
+/// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
+/// the heap view (`leonida_shader::emit::BYTES_IN_HEAP`), and the list's
+/// read of them noted, as for a table's constants ([`table_constants`]):
+/// they are complete before the list is closed, and its submission goes
+/// behind their copies. No view is made and nothing is held; the word
+/// stands while the list does. None for any other record, and for bytes the
+/// heap view does not show on 16 bytes (or with no heap view): that entry
+/// is a view like any other. The model's.
+pub(super) fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+    let r = crate::descriptor::staged_record(handle)?;
+    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    let units = host.heap_view(at, len)?;
+    let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
+    copy.refresh(list, at, u64::from(len), crate::askwhy::Ask::sizeless(crate::askwhy::Who::TableSrv));
+    Some(leonida_shader::emit::BYTES_IN_HEAP | units)
+}
+
+/// For the table at `table`, the entries among the shader's half places
+/// there (`halves`, their dwords, `HostShader::half_views`) whose view has
+/// an unsigned twin (ours: `crate::descriptor::host::half_view`, the model's
+/// `halves::looked`, which also counts each by its format): (entry, view,
+/// twin).
+pub(super) fn half_twins(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    table: u64,
+    halves: &[u32],
+) -> Vec<(u32, View, View)> {
+    let mut twins = Vec::new();
+    for &dword in halves {
+        let k = dword / 8;
+        let handle = table + u64::from(k) * 32;
+        // (An entry past the heap's end has no record: the list names the null slot.)
+        let view = if heap.index(handle).is_none() {
+            None
+        } else if let Some(r) = crate::descriptor::staged_record(handle)
+            && let Some(taken) = crate::descriptor::stage::find(&r, live)
+        {
+            Some(taken.view().clone())
+        } else {
+            crate::descriptor::view(handle)
+        };
+        if let Some(twin) = view.as_ref().and_then(crate::descriptor::host::half_view)
+            && let Some(view) = view
+            && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
+        {
+            twins.push((k, view, twin));
+        }
+    }
+    twins
+}
+
+impl super::State {
+    /// The memory of a list's entry made readable for a stage that reads
+    /// it, at a bind after the one that took its slot: `word` is the list's
+    /// word for the record at `handle`, an entry its layout names as `kind`,
+    /// and stands ([`Built`]). Whether nothing is owed at its next read, and
+    /// for how long: the list's bits say its staged slot is ready
+    /// ([`Seen`]), or `readable` gave a steady answer. The view is the one
+    /// the record names, found with nothing taken or made: a staged view at
+    /// the slot the record gives with one load (`stage::quick`), else the
+    /// record's own view. `title`: as for [`State::list_entry`]. The model's.
+    pub(super) fn read_entry(
+        &mut self,
+        list: &HostList,
+        title: Option<u32>,
+        word: u32,
+        handle: u64,
+        kind: ResourceType,
+    ) -> Option<Lasts> {
+        use crate::descriptor::stage;
+        if title.is_none() {
+            return Some(Lasts::List);
+        }
+        if let Some(r) = crate::descriptor::staged_record(handle)
+            && let Some(q) = stage::quick(&r)
+            && q.index == word
+            && let Some(n) = stage::numbered(word)
+        {
+            if self.seen.named.test(n)
+                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+            {
+                count_view(Sight::Repeat);
+                return Some(lasts);
+            }
+            if let Some(taken) = stage::find(&r, &self.live)
+                && taken.index() == word
+            {
+                return match readable_staged(list, kind, taken.view(), Some(&taken)) {
+                    Some(steady) if self.seen.named.test(n) => {
+                        self.seen.made_ready(list, n, steady);
+                        Some(steady.lasts())
+                    }
+                    _ => None,
+                };
+            }
+        }
+        match crate::descriptor::view(handle) {
+            Some(View::Constant(..)) | None => Some(Lasts::List),
+            Some(view) => readable_staged(list, kind, &view, None).map(Steady::lasts),
+        }
+    }
+
+    /// The word a table's list holds for the record at `handle`, an entry
+    /// its layout names as `kind`: the host view slot of its staged view; a
+    /// single slot of the list's own for a view not staged here; the null
+    /// slot for no view. For a constant view, where its constants lie: their
+    /// offset in the heap view, or a single slot of the list's own made a
+    /// raw view of them ([`table_constants`]). `read`: the binding stage
+    /// reads the entry, and the view's memory is made readable for `kind`.
+    /// The entry says whether that work is owed at its next read by a
+    /// stage: unless the list's bits say its staged slot is ready
+    /// ([`Seen`]), or `readable` gave a steady answer for a view at a slot
+    /// of the list's own; and how long the work done stands ([`Lasts`]). A
+    /// constant view's place owes nothing while the list stands: its bytes
+    /// were asked for when it was made. None if a single slot is needed and
+    /// none is free. `title`: the index of the record's descriptor in its
+    /// heap, none past the heap's end (the caller's [`entries_in`]).
+    ///
+    /// `kept`: at a walk again of a list, the entry's word as built when it
+    /// is the list's own ([`Own`]): taken again where the record still asks
+    /// for that kind of word, with its view's memory made readable again and
+    /// nothing made.
+    ///
+    /// A staged slot the list named already whose view the list made
+    /// readable with nothing left to do ([`Seen`]) is named with no more
+    /// work: its record's slot is found with one load
+    /// (`crate::descriptor::stage::quick`). Otherwise the view is taken
+    /// (found, or made now; nothing is held for it, `State::live`) and
+    /// made readable. The model's (its diagnostics counts but `Sight` are
+    /// not made: ours has no `drawstat`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn list_entry(
+        &mut self,
+        list: &HostList,
+        title: Option<u32>,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: bool,
+        handle: u64,
+        kind: ResourceType,
+        read: bool,
+        kept: Option<(Own, u32)>,
+    ) -> Option<Entry> {
+        use crate::descriptor::stage::{self, Found, Got};
+        // The word kept for the entry, if it was of this kind.
+        let kept_as = |own: Own| kept.and_then(|(was, word)| (was == own).then_some(word));
+        if title.is_none() {
+            return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
+        }
+        let record = crate::descriptor::staged_record(handle);
+        // Named by the list already, with nothing left to make readable (or
+        // nothing to make readable now: the stage does not read it).
+        if staged_here
+            && let Some(r) = &record
+            && let Some(q) = stage::quick(r)
+            && let Some(n) = stage::numbered(q.index)
+            && self.seen.named.test(n)
+        {
+            let ready = self.seen.ready(list, n, kind, q.texture);
+            if ready.is_some() || !read {
+                count_view(if q.carried { Sight::Carried } else { Sight::Table });
+                count_view(Sight::Repeat);
+                let lasts = ready.unwrap_or(Lasts::Counts);
+                return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+            }
+        }
+        // What follows a view's slot: its memory made readable if the stage
+        // reads the entry.
+        let after = |view: &View, staged: Option<&stage::Taken>| {
+            if read { readable_staged(list, kind, view, staged) } else { None }
+        };
+        let view = match record {
+            Some(r) if staged_here => match stage::take(&r, &self.live) {
+                Got::Staged(taken) => {
+                    // What its making noted (a structured view read raw).
+                    #[cfg(feature = "diagnostics")]
+                    let why = taken.why();
+                    #[cfg(not(feature = "diagnostics"))]
+                    let why = 0;
+                    let index = taken.index();
+                    let n = stage::numbered(index);
+                    count_view(match (taken.made, taken.found) {
+                        (true, _) => Sight::Made,
+                        (false, Found::Table) => Sight::Table,
+                        (false, Found::Carried) => Sight::Carried,
+                        (false, Found::Fallback) => Sight::Fallback,
+                    });
+                    match n {
+                        Some(n) if self.seen.named.test(n) => count_view(Sight::Repeat),
+                        _ => {
+                            count_view(Sight::First);
+                            if let Some(n) = n {
+                                self.seen.named.set(n);
+                            }
+                        }
+                    }
+                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    // (A view whose making noted something is made
+                    // readable at every use: the note is counted so.)
+                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                        && let Some(steady) = after(taken.view(), Some(&taken))
+                        && let Some(n) = n
+                        && why == 0
+                    {
+                        self.seen.made_ready(list, n, steady);
+                    }
+                    // Owed at its next read unless the list's bits say the
+                    // slot is ready for the kind.
+                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    let lasts = ready.unwrap_or(Lasts::Counts);
+                    return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
+                }
+                Got::Direct(view) | Got::Other(view) => Some(view),
+                Got::Refused(view) => {
+                    let index = match kept_as(Own::Refused) {
+                        Some(index) => index,
+                        None => {
+                            let index = self.single(heap_key, host)?;
+                            host.make_null_for(index, &view);
+                            index
+                        }
+                    };
+                    let steady = after(&view, None);
+                    return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
+                }
+                Got::Gone => None,
+            },
+            _ => crate::descriptor::view(handle),
+        };
+        let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
+        // A constant view's place, kept: its bytes were asked for when it was
+        // made.
+        if matches!(view, Some(View::Constant(..)))
+            && let Some(word) = kept_as(Own::Place)
+        {
+            return constants(word);
+        }
+        match view {
+            // The null constant view (no address, or no bytes): the
+            // console's view of no bytes reads zeros, so does the raw view
+            // the shader reads it through. (A raw view of its scratch would
+            // hold no fewer than four bytes, which no fill writes.)
+            Some(View::Constant(address, size)) if address == 0 || size == 0 => {
+                let index = self.null_constants(heap_key, host)?;
+                constants(index)
+            }
+            // A constant view: where its constants lie, for the shader's
+            // raw loads (`leonida_shader::emit::SLOT_TABLES`).
+            Some(View::Constant(address, size)) => {
+                // (The slot first: the fill of the list's upload memory is told the slot it is for.)
+                let index = self.single(heap_key, host)?;
+                match table_constants(list, host, address, size, (heap_key, index)) {
+                    Some(Constants::InHeap(units)) => {
+                        // (The single slot goes back unused to the list's.)
+                        self.singles.1.push(index);
+                        constants(leonida_shader::emit::CONSTANTS_IN_HEAP | units)
+                    }
+                    Some(Constants::At(buffer, gpu)) => {
+                        host.constant_at(index, &buffer, gpu, size);
+                        constants(index)
+                    }
+                    // Nothing reads them (a piece a program writes, off 256 bytes; no upload memory): ours reads zeros
+                    // through a raw view of nothing (the model names the null slot, a view of another kind).
+                    None => {
+                        host.null_raw_at(index);
+                        constants(index)
+                    }
+                }
+            }
+            Some(view) => {
+                let index = match kept_as(Own::View) {
+                    Some(index) => index,
+                    None => {
+                        let index = self.single(heap_key, host)?;
+                        if let Some(resource) = host.make_held(index, &view) {
+                            self.held.push(HeldResource(resource));
+                        }
+                        index
+                    }
+                };
+                let steady = after(&view, None);
+                Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
+            }
+            None => {
+                once!("table entry: one its layout names holds no view, it is given the null slot");
+                Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
+            }
+        }
+    }
+
+    /// A list's entry for the view whose record is at `handle`, made in a
+    /// single slot of the stage's own list, for a stage whose program takes
+    /// as a slot alone an entry named by its bytes' place ([`bytes_word`],
+    /// `slot_views`); the view's
+    /// memory made readable as `kind`, the layout's class of the entry. The
+    /// null slot where the record names no view; None if no single slot is
+    /// free. The model's.
+    pub(super) fn view_entry(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        handle: u64,
+        kind: ResourceType,
+    ) -> Option<u32> {
+        let Some(view) = crate::descriptor::view(handle) else {
+            return Some(host.title_null());
+        };
+        let index = self.single(heap_key, host)?;
+        if let Some(resource) = host.make_held(index, &view) {
+            self.held.push(HeldResource(resource));
+        }
+        readable_staged(list, kind, &view, None);
+        crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+        Some(index)
+    }
+
+    /// A list's entry for `view`, at a place the shader moves halves
+    /// through, shown as `twin`, its unsigned twin (`crate::descriptor::host::half_view`): a
+    /// single slot of the stage's own list; the view's memory made readable
+    /// as `kind`, the layout's class of the entry. None if no single slot is
+    /// free. The model's.
+    pub(super) fn twin_entry(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        view: &View,
+        twin: &View,
+        kind: ResourceType,
+    ) -> Option<u32> {
+        let index = self.single(heap_key, host)?;
+        if let Some(resource) = host.make_held(index, twin) {
+            self.held.push(HeldResource(resource));
+        }
+        readable_staged(list, kind, view, None);
+        Some(index)
+    }
+}
+
 /// What a later use of a buffer view needs, made readable as `kind` through a copy that is only held by a list
 /// (`only_held`: its card buffer is the layer's), may be a buffer object's (`uploaded`) and keeps what shaders write
 /// (`writes_stay`): the model's answer of `readable` for a buffer view's copy. Shaders' writes through a copy whose

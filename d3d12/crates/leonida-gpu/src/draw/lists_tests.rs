@@ -361,3 +361,148 @@ fn lists_lie_in_a_chunk_read_through_one_raw_view() {
     state.tables_done();
     list.close();
 }
+
+/// A structured buffer view of 8-byte elements, placed in memory of the test's on 64 KiB kept for the run (title memory
+/// past 1 TiB, as the host's: a record of it is a table entry).
+fn placed_buffer_view() -> crate::descriptor::View {
+    let memory: &'static [u8] = vec![0u8; 3 << 16].leak();
+    let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    resource[4] = 4096;
+    let mut desc = [0u32; 16];
+    desc[..9].copy_from_slice(&[0, 1, 5768, 0, 1, 0, 64, 8, 0]);
+    (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+    crate::descriptor::View::Placed(false, resource, desc)
+}
+
+/// A table of `n` slots of records in memory of the test's (32 bytes each, as a view heap's), kept for the run.
+fn records(n: usize) -> u64 {
+    Box::leak(vec![0u8; 32 * n].into_boxed_slice()).as_ptr() as u64
+}
+
+/// An entry past the heap's end names the null slot: nothing owed, standing while the list does; its read is none.
+#[test]
+fn an_entry_past_the_heap_names_the_null_slot() {
+    let Some(device) = crate::host::host() else {
+        return; // no host GPU
+    };
+    let Some(host) = crate::descriptor::host::staged_test_heap() else {
+        return;
+    };
+    let list = device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    let e = state.list_entry(&list, None, host, 1, true, 0, ResourceType::Srv, true, None).expect("an entry");
+    assert_eq!((e.word, e.owed, e.lasts, e.own), (host.title_null(), false, Lasts::List, super::Own::None));
+    assert_eq!(state.read_entry(&list, None, e.word, 0, ResourceType::Srv), Some(Lasts::List));
+    list.close();
+}
+
+/// A record staged here is taken at the list's first entry of it, its word the staged slot, named by the list; the
+/// next entry of it names the same slot with one load, its memory's work standing (a refresh stands until the list's
+/// refreshes are emptied); a read of the entry then has nothing owed. The same record where the heap is not the staged
+/// one gets a single slot of the list's own whose resource the list holds, and a walk again keeps it. (The very first
+/// take of a view whose host copy is made while it is made, a window of memory here, is used once and made again at
+/// the next: the making of the copy is a change that meets it, the model's `MetWhileMade`; the test takes it once
+/// before.)
+#[test]
+fn a_staged_record_is_taken_once_then_named_with_one_load() {
+    let _one = crate::descriptor::stage::tests::ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = crate::host::host() else {
+        return; // no host GPU
+    };
+    let Some(host) = crate::descriptor::host::staged_test_heap() else {
+        return;
+    };
+    crate::event_memory::ON_IN_TEST.set(true);
+    let table = records(1);
+    crate::descriptor::record_for_test(table, placed_buffer_view());
+    assert!(crate::descriptor::staged_record(table).is_some(), "a record of eight words");
+    let list = device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    let live = state.live.begin();
+    state.seen.begin(&list, live);
+    let kind = ResourceType::Srv;
+    let _settle = state.list_entry(&list, Some(0), host, 1, true, table, kind, true, None).expect("an entry");
+    let moved = crate::descriptor::stage::moved();
+    let first = state.list_entry(&list, Some(0), host, 1, true, table, kind, true, None).expect("an entry");
+    let n = crate::descriptor::stage::numbered(first.word).expect("a staged slot");
+    assert_eq!(first.own, super::Own::None);
+    assert!(state.seen.named.test(n), "named by the list");
+    assert!(!first.owed, "a refresh stands");
+    assert_eq!(first.lasts, Lasts::Counts);
+    let again = state.list_entry(&list, Some(0), host, 1, true, table, kind, true, None).expect("an entry");
+    assert_eq!((again.word, again.owed), (first.word, false), "the same slot, nothing owed");
+    assert_eq!(state.read_entry(&list, Some(0), first.word, table, kind), Some(Lasts::Counts));
+    assert_eq!(crate::descriptor::stage::moved(), moved, "nothing moved since");
+    // The heap is not the staged one here: a single slot of the list's own.
+    let held = state.held.len();
+    let single = state.list_entry(&list, Some(0), host, 1, false, table, kind, true, None).expect("an entry");
+    assert_eq!(single.own, super::Own::View);
+    assert!(crate::descriptor::stage::numbered(single.word).is_none(), "not a staged slot");
+    assert_eq!(state.held.len(), held + 1, "its resource held by the list");
+    let kept = state.list_entry(&list, Some(0), host, 1, false, table, kind, true, Some((super::Own::View, single.word)));
+    assert_eq!(kept.map(|e| e.word), Some(single.word), "a walk again keeps the slot");
+    assert_eq!(state.held.len(), held + 1, "nothing made again");
+    state.tables_done();
+    crate::event_memory::ON_IN_TEST.set(false);
+    list.close();
+}
+
+/// A table's null constant view reads zeros through the list's slot of nothing; a constant view's bytes are read
+/// through a raw view of them at a single slot of the list's own, filled when the list is submitted; both are the
+/// list's own place, standing while it does, and a walk again keeps the place.
+#[test]
+fn a_tables_constants_are_read_at_a_place_of_the_lists_own() {
+    let Some(device) = crate::host::host() else {
+        return; // no host GPU
+    };
+    let h = crate::descriptor::test_heap(0, 4, true);
+    let Some(host) = crate::descriptor::heap(h).host() else {
+        return;
+    };
+    let key = h as usize;
+    let table = records(2);
+    let constants: &'static [u8] = vec![5u8; 256].leak();
+    crate::descriptor::record_for_test(table, crate::descriptor::View::Constant(0, 0));
+    crate::descriptor::record_for_test(table + 32, crate::descriptor::View::Constant(constants.as_ptr() as u64, 64));
+    let list = device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    let kind = ResourceType::Cbv;
+    let null = state.list_entry(&list, Some(0), host, key, false, table, kind, true, None).expect("an entry");
+    assert_eq!(Some(null.word), state.null_constants(key, host), "the slot of nothing");
+    assert_eq!((null.own, null.lasts, null.owed), (super::Own::Place, Lasts::List, false));
+    assert!(!list.has_recorded_work());
+    let bytes = state.list_entry(&list, Some(1), host, key, false, table + 32, kind, true, None).expect("an entry");
+    assert_eq!((bytes.own, bytes.lasts, bytes.owed), (super::Own::Place, Lasts::List, false));
+    assert!(bytes.word >= host.count() && bytes.word != null.word, "a single slot of the list's own");
+    assert!(list.has_recorded_work(), "the bytes filled at the submission");
+    let kept = state.list_entry(&list, Some(1), host, key, false, table + 32, kind, true, Some((super::Own::Place, bytes.word)));
+    assert_eq!(kept.map(|e| e.word), Some(bytes.word));
+    assert_eq!(state.read_entry(&list, Some(1), bytes.word, table + 32, kind), Some(Lasts::List));
+    state.tables_done();
+    list.close();
+}
+
+/// The places a shader moves halves through whose view has an unsigned twin: each entry once, its view and its twin;
+/// none for a view of 32-bit floats, nor past the heap.
+#[test]
+fn the_twins_of_half_views_are_found_once_an_entry() {
+    let _one = crate::descriptor::stage::tests::ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let h = crate::descriptor::test_heap(0, 3, false);
+    let heap = crate::descriptor::heap(h);
+    let table = heap.handle(0).expect("slot 0");
+    // A buffer view of R16G16B16A16_FLOAT (10) at entry 1, of R32_FLOAT (41) at entry 2.
+    let view = |format: u32| crate::descriptor::View::Shader(0, Some([format, 1, 5768, 0, 0, 0, 0, 0, 0, 0]));
+    crate::descriptor::record_for_test(table + 32, view(10));
+    crate::descriptor::record_for_test(table + 64, view(41));
+    let mut live = crate::descriptor::stage::Live::default();
+    live.begin();
+    let twins = super::half_twins(heap, &live, table, &[8, 9, 16, 24]);
+    assert_eq!(twins.len(), 1);
+    let (k, shown, twin) = &twins[0];
+    assert_eq!(*k, 1);
+    assert_eq!(shown, &view(10));
+    assert_eq!(Some(twin.clone()), crate::descriptor::host::half_view(&view(10)));
+    live.end();
+}

@@ -1137,6 +1137,30 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
     `single`, `null_constants`, `place`, `put` (`draw::lists`), all given back at `tables_done`. `HostList::scratch_view`
     is the model's, its buffer counted where the model's is lent (a reference taken and given back at each place of
     lists, which the model spares the recording threads: a perf debt, small beside a list's build).
+  - The word of an entry, the model's (`draw::lists`: `list_entry`, `read_entry`, `view_entry`, `twin_entry`,
+    `half_twins`, `bytes_word`, `Constants`, `table_constants`): a staged view taken (found, or made now) and named, or
+    named again with one load once the list named it and made it readable; a view not staged (`Got::Direct`, a
+    constant view, a heap that is not the staged one) at a single slot of the list's own; a refused one as the null
+    view of its kind; no view or an entry past the heap the null slot; a constant view's constants in the heap view
+    (`CONSTANTS_IN_HEAP`) where the fed heap holds them, else a raw view of them at a single slot; bytes of the fed
+    heap a record carries by their place (`BYTES_IN_HEAP`). Where ours differs:
+    - `table_constants` keeps the model's first answer (the fed heap, read where it lies through the heap view) and
+      then reads the constants as ours made a fresh table's constant view: inside a piece on 256 bytes of its buffer
+      where they lie, else the piece's system copy where no program writes the piece, else title memory, filled into
+      the list's upload memory at its submission (`HostList::constants`, told the single slot that shows the fill,
+      for the card steps), the slot a raw view of them (`HostHeap::constant_at`). Not ported, ours having no part of
+      them: the model's reads on the card of memory flights write (`host::flights_write`), of memory the GPU owns and
+      of pieces off 256 bytes (`HostList::card_constants_at`), the fed heap's constants bound where they lie off the
+      heap view (`Shadow::room`), and its `Memo` of the copies found (ours finds the fed heap's copy with no lookup,
+      `heapfeed::copy_holding`, which is what the memo does first, and a piece's by `shadow::find` as ours did).
+    - The single slot of a constant view is taken before its constants are placed (the fill is told the slot it
+      shows), and goes back to the list's single slots when the heap view names them; constants nothing reads (a piece
+      a program writes, off 256 bytes, or no upload memory) are read through a raw view of nothing at it, where the
+      model names the null slot (a view of another kind than the raw view the shader reads through).
+    - The diagnostics counts of the model's `drawstat` are not made, ours has none; `Sight` is counted
+      (`draw::lists_line`).
+    - The very first take of a view whose host copy is made while it is made (a window of memory) is used once and
+      made again at the next take: the copy's making is a change that meets it (the model's `MetWhileMade`).
 - **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
   reads the constants of a table's constant view in place when they lie in the fed graphics heap
   (`table_constants`: `heapfeed::holds`, then `Constants::InHeap`, an offset in the heap view the list names), and
