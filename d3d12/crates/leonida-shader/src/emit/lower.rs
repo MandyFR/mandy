@@ -11074,6 +11074,12 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         match root {
             RootType::Table => {
+                // Inside the lists whatever the index, as `shift_at` and `slot_word`: past them the host's one-view
+                // table of them reads 0, the title's slot 0 (a live view of any kind), where the last word names
+                // the null slot.
+                let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+                let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+                self.s.m.tag(index, Tag::Clamp);
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
                 let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);

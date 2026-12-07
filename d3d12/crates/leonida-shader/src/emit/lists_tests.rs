@@ -162,6 +162,53 @@ fn accesses_through_the_lists_begin_where_the_view_does() {
     }
 }
 
+/// s[12:15] the table's raw UAV at entry 0; each of four lanes writes 5 at 4 * lane.
+const STORE: &[u32] = &[
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0xF408_0302,
+    0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0x0 (the UAV)
+    0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+    0x7E06_0285, // v_mov_b32 v3, 5
+    0xE070_1000,
+    0x8003_0304, // buffer_store_dword v3, v4, s[12:15], 0 offen
+    0xBF81_0000, // s_endpgm
+];
+
+/// A table descriptor past the lists (index 2^21 or more: a table's user-data dword made of
+/// wrong data) is the one the lists' last word names, which is the null slot on the host (there
+/// word `i` names slot `i`, and every index stops at the null slot). Not what a read past the
+/// lists gives: 0 from the host's one-view table of them, which is the title's slot 0, a live view
+/// of any kind.
+#[test]
+fn a_table_past_the_lists_takes_their_last_word() {
+    let l = lowered(&program(vec![table(crate::ResourceType::Uav, 0)], STORE, 4));
+    let cs = host_shader(&l);
+    let count = super::SLOT_STRIDES_COUNT as usize;
+    // The last word names slot 1; every other word, and the words past the lists, slot 0.
+    let mut tables = vec![0u32; count + 64];
+    tables[count - 1] = 1;
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap_or_else(|e| panic!("{backend}: {e}"));
+        let views = [View::RawUav(32), View::RawUav(32)];
+        // The table's user-data dword: descriptor 2^21, 32 bytes each.
+        let mut roots = vec![(0, Root::Constants(vec![0, 0, 0, 0, super::SLOT_STRIDES_COUNT * 32]))];
+        roots.extend(lists_root(&cs, tables.clone(), vec![0; 8]));
+        let out = host
+            .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] })
+            .unwrap_or_else(|e| panic!("{backend}: {e}"));
+        assert_eq!(out.len(), 2, "{backend}: two UAVs");
+        assert_eq!(out[0], vec![0; 32], "{backend}: slot 0, what a read past the lists names, is not written");
+        assert_eq!(out[1][..4], [5; 4], "{backend}: the slot the lists' last word names is");
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("no D3D12 device; the dispatch is skipped");
+    }
+}
+
 /// Two constant views of a table read by scalar loads: the first in the heap view (the list's
 /// dword has `CONSTANTS_IN_HEAP` and an offset in 16 bytes), the second at the start of a raw view
 /// at the slot the dword names.
