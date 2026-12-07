@@ -666,7 +666,7 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// (counted) when the card or the range has no room: the buffer is then
 /// served from title memory as any other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
-    if RANGE[1].load(Relaxed) == 0 {
+    if RANGE[1].load(Relaxed) == 0 || crate::event_memory::cut("pieces") {
         return None;
     }
     if !crate::pager::in_arena(system, len.max(1)) {

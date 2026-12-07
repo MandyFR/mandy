@@ -1598,6 +1598,10 @@ impl Store {
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        if crate::event_memory::cut("kept") {
+            add(NOT_FOUND, 1);
+            return None;
+        }
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             return None;
@@ -1631,6 +1635,10 @@ impl Store {
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
     fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+        if crate::event_memory::cut("kept") {
+            add(NOT_INDEXED, 1);
+            return false;
+        }
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);

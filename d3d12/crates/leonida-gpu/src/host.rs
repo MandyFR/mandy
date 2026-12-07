@@ -7515,6 +7515,12 @@ fn late_line(frames: f64) {
         crate::slotfree::line(frames);
         crate::event_bilan::line();
         crate::made::log(frames);
+        // Bisection build (test/evm-cut): the pager family's diagnostics reports, which had no caller.
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::texevents::report(frames);
+            crate::pieces::report(frames);
+        }
     }
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);

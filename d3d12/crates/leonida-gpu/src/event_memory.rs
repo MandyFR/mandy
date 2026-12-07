@@ -58,6 +58,35 @@ pub(crate) fn checking() -> bool {
     asked() == Asked::Check
 }
 
+/// Bisection only (test branch, not for merging): `LEONIDA_EVM_CUT=<part>[,<part>...]` sends one part of the pager
+/// family back to the path without it while the rest stays on. Parts: `pieces` (no piece is made: buffer objects in
+/// the arena are served from title memory), `kept` (the mips store answers nothing and keeps nothing: every change
+/// reads its own levels). Diagnostics builds only; release builds ignore it.
+pub(crate) fn cut(part: &str) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static CUT: OnceLock<Vec<String>> = OnceLock::new();
+        let parts = CUT.get_or_init(|| {
+            let parts: Vec<String> = std::env::var("LEONIDA_EVM_CUT")
+                .unwrap_or_default()
+                .split(',')
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                tracing::warn!(?parts, "LEONIDA_EVM_CUT: bisection cut of the event pager family (test build)");
+            }
+            parts
+        });
+        parts.iter().any(|p| p == part)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = part;
+        false
+    }
+}
+
 /// Whether `LEONIDA_HEAP_TWIN` keeps the graphics heap, which excludes feeding it (for the start's line).
 pub fn twin_keeps_heap() -> bool {
     crate::heap_twin::asked()
