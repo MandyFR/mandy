@@ -170,6 +170,102 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     );
 }
 
+/// The range allocator's slot ensure as it was.
+static SLOT_ENSURE: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's recursive critical section in the image: its object, its lock entry and its unlock entry.
+static ALLOCATOR_LOCK_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_LOCK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's capacity, watermark and two list heads in the image, and whether they were said.
+static RANGE_GLOBALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static RANGE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type LockFn = unsafe extern "system" fn(usize);
+
+/// Says once what the allocator's globals hold, to see on the running image that the two list heads are the node
+/// array's last two nodes, as the free-node patch assumes.
+fn range_globals_once() {
+    if RANGE_SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the title's four globals in its mapped image (a u32 and three u16), read as the title writes them; a
+    // diagnostic of values the allocator keeps for the run.
+    let (capacity, watermark, head_a, head_b) = unsafe {
+        (
+            (RANGE_GLOBALS[0].load(Ordering::Relaxed) as *const u32).read_volatile(),
+            (RANGE_GLOBALS[1].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[2].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[3].load(Ordering::Relaxed) as *const u16).read_volatile(),
+        )
+    };
+    let top_pair = u32::from(head_a) + 2 == capacity && head_a.wrapping_add(1) == head_b;
+    tracing::info!(
+        capacity,
+        watermark,
+        head_a,
+        head_b,
+        "hook: the range allocator's nodes, watermark and list heads (the heads are the array's last two nodes: {top_pair})"
+    );
+}
+
+/// In place of the range allocator's slot ensure(this, size, slot): the function as it was, its read of the slot's
+/// sizes, its helpers and its tail call as one step under the allocator's own lock. The lock is recursive and the
+/// helpers take the same object, so their own lock and unlock nest inside.
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    // SAFETY: all four are stored before the detour is placed and never change.
+    let (lock, unlock, original) = unsafe {
+        (
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_LOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_UNLOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, SlotEnsureFn>(SLOT_ENSURE.load(Ordering::Acquire)),
+        )
+    };
+    let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
+    range_globals_once();
+    // SAFETY: the allocator's own object and entries, and the function as it was with its own arguments.
+    unsafe {
+        lock(object);
+        let out = original(this, size, slot);
+        unlock(object);
+        out
+    }
+}
+
+/// Wraps the title's range allocator's slot ensure in the allocator's own lock and makes its free-node check reject
+/// the -1 link (`crate::event_tables::RangeAllocator`), in the image at `base`, if it is a build we have them for.
+/// Without the first, two workers can both pass a slot's size test and overwrite a live node: a free list takes a
+/// cycle a walker spins on for good, or a link becomes -1. Without the second, the free-node check takes -1 and the
+/// merge writes far outside the node array. A fix of the title for every run, with or without `LEONIDA_EVENT_MEMORY`.
+/// The model's (larpcity/larp 7c24b49, GPL-3.0-or-later), after Victory-xmem's `range_allocator.rs` (PR #466, by
+/// vMohammad24, GPL-3.0-or-later). Call before the title runs.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the allocator's race between workers (a thread spinning for good, a write outside its array) is not fixed";
+    let Some(r) = crate::event_tables::range_allocator(blake3_hex) else {
+        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+        return;
+    };
+    for (slot, rva) in RANGE_GLOBALS.iter().zip([r.capacity, r.watermark, r.head_a, r.head_b]) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
+    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
+    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
+    let f = &r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`; the entry bytes are whole instructions
+    // with no RIP-relative operand and no branch into them (compared by the detour), and no title code runs yet.
+    match unsafe { leonida_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, slot_ensure_locked as *const () as usize, &SLOT_ENSURE) } {
+        Ok(()) => tracing::info!("hook: the range allocator's slot ensure at title+{:#x} runs under the allocator's lock", f.rva),
+        Err(e) => tracing::warn!("hook: the range allocator's slot ensure at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+    let p = &r.is_free_node_head;
+    // SAFETY: as above; the patch replaces bytes it compares first with as many.
+    match unsafe { leonida_loader::detour::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: the range allocator's free-node check at title+{:#x} rejects the -1 link", p.rva),
+        Err(e) => tracing::warn!("hook: the range allocator's free-node check at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts (`leonida_gpu::texevents::mips`): add entry,
 /// eligible, lower caps, records' expiry, handle release, record init, owner band (the swap-in's count is taken by its
 /// replacement, `crate::event_mips`).
