@@ -43,7 +43,12 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
   for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
   finished, as in the port. The
-  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
+  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued (in
+  diagnostics builds, of the fed heap's, "N pieces queued, H copies once adjacent ones were joined, X recorded": the
+  pieces its feed queued, one a range of an announcement cut around the card's own ranges or the first fill, the
+  copies they made once the feed joined adjacent ones, and those recorded once the copy queue joined them too; ours,
+  not the model's, `heapfeed::taken_since` and `copy_queue::heap_words`, so that a run shows how many could be
+  joined and were) and
   sent, megabytes, the copies and megabytes sent of each class (heap, objects, taken, pieces, the model's
   `COPY_COUNTS`), lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
   time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
@@ -61,6 +66,68 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   `used` count bytes, `Staging::taken` counts pieces, and `lie` (the check's line of where copies lie) compares
   offsets, not alignment. A test on the software adapter (`host::texsend`) sends two adjacent pieces of the feed as
   one copy from an upload offset not on 16 and reads the card buffer back; the copy engine of a card is not tested.
+- The feed joins such copies where they are queued, as the model's (`Feed::push_queued`, `can_coalesce_span`): a copy
+  cut from the same arena right after the copy queued last, whose piece begins where that one's ends in the upload
+  buffer and whose place begins where that one's ends in the card buffer, makes that copy longer, and `Queued::pieces`
+  counts the pieces it holds, so that the submission that takes it takes each of them from its arena
+  (`take_queued_pieces`, `Staging::taken` once a piece). A piece of a buffer of its own is never joined, nor two
+  copies with a gap between them in either buffer. Where ours differs: `pieces` is `pub(crate)`, the model's is private,
+  because a test of the send (`host::texsend`) makes a `Queued` itself; `can_coalesce_span` lets clippy's
+  `too_many_arguments` through (its nine arguments are the model's; our clippy denies warnings). In effect, with the
+  exact pieces above, every two adjacent announcements cut one after the other join, where the model's join only
+  where the first piece's length is a multiple of 16. The copy queue's own join (above) stays. For a plain run of
+  adjacent announcements it sent one copy already: the feed's join sends the same copy and bytes, and hands the copy
+  queue one copy instead of one an announcement, so its runs, sorts and joins go over fewer copies. It is not the
+  same in every case: the feed joins before the copy queue leaves out the copies later ones cover. Where a later
+  announcement covers part of a joined copy (a range announced again before the submission), the whole joined copy is
+  sent, and the later copy, which meets it, begins a run of its own: A and B adjacent, then A again, are 2 copies of
+  30 bytes in 2 runs (a barrier between them in one list, or a second list where the list takes no barrier), where
+  they were 2 copies of 20 bytes in 1 run (`host::texsend`,
+  `a_joined_copy_that_a_later_announcement_covers_in_part_is_sent_whole_in_a_run_before_it`); A, B, C, then B again
+  are 2 copies of 40 bytes in 2 runs, where they were 3 copies of 30 bytes in 1. Where an earlier copy overlapping
+  the second of two adjacent pieces made the copy queue split them into two runs, the join makes one copy fewer. The
+  card holds the same bytes in every case. The model's feed and copy queue do the same (its `push_queued` joins onto
+  the copy queued last whatever is announced after it, and its `copy_send_refs` leaves out covered copies after
+  that), only less often, its pieces touching only after a length that is a multiple of 16; ours follows it (no way
+  of not joining a copy that a later announcement will cover is known when it is joined). So an A/B of the join reads
+  the copy queue line's megabytes sent, copies left out, lists and sends, not only its copies. The check's line of
+  where copies lie (`lie`, `LEONIDA_EVENT_MEMORY=check`) counts the copies after the feed's join: its "at it, with
+  their upload pieces touching too" now counts only the pairs the feed could not join (another copy queued between
+  them), so it drops against a run before the join for the same title. Ours, not the model's: `push_queued` asks
+  `can_coalesce_span` before it compares the buffers, where the model compares them first; equal arenas mean one
+  buffer, whose interfaces compare by pointer, where two different buffers compare through `QueryInterface` on both
+  (the answer is the same). The model's tests are
+  ported as they are
+  (`heapfeed::queue_tests`, their simulated cuts rounded to 16 as the model's staging rounds; one comment line added
+  where a test names the model's `send`, which ours has not), with tests of ours on
+  the feed itself (`staging_tests`: adjacent ranges as one copy, a range apart or before as its own; each piece of a
+  joined copy taken by a submission's `take_for_send`, so that its arena is cut from again; those that use the
+  process's feed or flag empty both before and after, `TestFeed`) and on the send (`host::texsend`: eight adjacent
+  announcements are one copy handed to the copy queue and one sent).
+- The flag a submission asks first (`heapfeed::queued`) is stored only when the feed's queue turns non-empty, not at
+  every copy queued, and `take_for_send` returns at once when the queue is empty, before it takes pieces or clones the
+  card buffer (the model's). Both happen under the feed's lock, which also clears the flag with the queue emptied, so
+  the flag is never false with copies queued. The model's test with threads
+  (`queued_mirror_concurrent_append_and_drain_never_hides_nonempty_queue`) is a mirror of that protocol, not the feed
+  itself; ours are on the feed: `the_queued_flag_is_stored_only_when_the_queue_turns_non_empty`, and
+  `under_threads_every_piece_queued_is_taken_and_the_flag_is_down_only_with_the_queue_empty` (four threads queue
+  16,000 pieces in the process's feed while a fifth takes them when the flag is up). Since the flag is raised only by
+  an empty queue's first copy, a take that lowered it after letting the feed's lock go would hide the copies queued
+  meanwhile for good, where before the next copy queued raised it again; that test fails on such a take.
+- An announcement's range is cut around the card's own ranges (`outside`) into the model's stack-first list
+  (`OutsidePieces`: four pieces in place, more in a `Vec`), not a `Vec` an announcement, with an answer at once for a
+  range that ends before the first of the card's ranges or begins after the last; the reads' check (`compare`,
+  diagnostics) and the flip's (`check`) take the same list. The model's comment that announcements then never
+  allocate is corrected in ours: one cut into more than four pieces (across four or more of the card's ranges) still
+  does. Its test is the model's
+  (`outside_stack_first_matches_reference_and_avoids_heap_alloc`, against the former `outside` over 500 random cases),
+  as is the benchmark beside it (ignored, a release run by hand; not run here).
+- The model's `holding` and `card_buffer` read `FED` and `RANGE` with no lock now, not the feed's lock: nothing to port
+  here. Our counterpart of `holding` is `fed_for`, which answers `FED` without the feed's lock already (`MAKING` is
+  taken only while the copy is made, once); `holds`, `made` and `copy_holding` take no lock either; and `card_buffer`'s
+  one caller in the model is the heap view, not ported (below). Where ours differs (before this too): `FED` is set by
+  `fed_for` once the fill has published `RANGE`, where the model's `fill` sets it first, so `copy_holding` (no caller
+  here yet) answers none for a range the heap holds until the first `fed_for` has returned.
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
@@ -1062,7 +1129,11 @@ may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB 
     destructor are still reached on the title's threads with the switch on (`shadow` `TITLE`, `MERGE_WAS`, `watch`
     `FOUND`, and `shadow` `FOUND_WINDOWS` with `LEONIDA_QUICK_FIND_WINDOWS=1`): not changed here.
   - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
-    such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
+    such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers. The model's `heapfeed::send`
+    since sends its copies borrowed (`copy_send_refs`, no clone of either buffer a copy) and takes its pieces with
+    `take_queued_pieces`, as its `take_for_send`: ours has only the one send, whose copies were borrowed already
+    (`texsend::copies_send`), and `take_for_send` takes the pieces with `take_queued_pieces` (see the feed's join, in
+    "Graphics heap" above).
 
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 

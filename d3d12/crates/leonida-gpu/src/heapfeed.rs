@@ -171,6 +171,9 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Number of [`Staging`] arena cuts coalesced into this copy, so
+    /// [`Staging::taken`] decrements `waiting` once per cut.
+    pub(crate) pieces: u32,
 }
 
 /// The card buffer and what it is of.
@@ -332,7 +335,60 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
+/// staging arena buffer can be coalesced into the previous entry `(prev_arena,
+/// prev_offset, prev_at, prev_len, prev_pieces)` without introducing any gap.
+#[allow(clippy::too_many_arguments)] // the model's signature; ours denies clippy's warnings
+#[inline]
+fn can_coalesce_span(
+    prev_arena: Option<usize>,
+    prev_offset: u64,
+    prev_at: u64,
+    prev_len: u64,
+    prev_pieces: u32,
+    arena: Option<usize>,
+    offset: u64,
+    at: u64,
+    len: u64,
+) -> Option<u64> {
+    if arena.is_some()
+        && prev_arena == arena
+        && prev_offset.checked_add(prev_len) == Some(offset)
+        && prev_at.checked_add(prev_len) == Some(at)
+        && prev_pieces < u32::MAX
+    {
+        prev_len.checked_add(len)
+    } else {
+        None
+    }
+}
+
 impl Feed {
+    /// Appends a queued copy, coalescing with the previous entry when both
+    /// come from the same staging arena and touch contiguously in both upload
+    /// offset and card-buffer destination.
+    ///
+    /// Ours: the spans are asked before the buffers are compared (the model
+    /// compares the buffers first). Equal arenas mean one buffer, whose
+    /// interfaces compare by pointer; two buffers of different arenas, or a
+    /// buffer of its own, would be compared through `QueryInterface` on both.
+    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        if let Some(prev) = self.queued.last_mut()
+            && let Some(merged_len) =
+                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+            && prev.buffer == buffer
+        {
+            prev.len = merged_len;
+            prev.pieces += 1;
+            return;
+        }
+        let was_empty = self.queued.is_empty();
+        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        if was_empty {
+            QUEUED.store(true, Ordering::Release);
+        }
+    }
+
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
@@ -351,13 +407,11 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-            QUEUED.store(true, Ordering::Release);
+            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-        QUEUED.store(true, Ordering::Release);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
 }
@@ -457,15 +511,102 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
 }
 
+const OUTSIDE_INLINE: usize = 4;
+
+/// Stack-first storage for the disjoint pieces returned by [`outside`].
+/// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
+/// an announcement heap-allocates under `FEED` only when it is cut into more
+/// than four pieces (it spans four or more of those ranges).
+struct OutsidePieces {
+    inline: [(usize, usize); OUTSIDE_INLINE],
+    inline_len: usize,
+    spilled: Vec<(usize, usize)>,
+}
+
+impl OutsidePieces {
+    #[inline]
+    fn new() -> Self {
+        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, piece: (usize, usize)) {
+        if self.inline_len < OUTSIDE_INLINE {
+            self.inline[self.inline_len] = piece;
+            self.inline_len += 1;
+        } else {
+            self.spilled.push(piece);
+        }
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.inline[..self.inline_len].iter().chain(self.spilled.iter())
+    }
+}
+
+struct OutsideIntoIter {
+    inline: [(usize, usize); OUTSIDE_INLINE],
+    inline_idx: usize,
+    inline_len: usize,
+    spilled: std::vec::IntoIter<(usize, usize)>,
+}
+
+impl Iterator for OutsideIntoIter {
+    type Item = (usize, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.inline_idx < self.inline_len {
+            let item = self.inline[self.inline_idx];
+            self.inline_idx += 1;
+            Some(item)
+        } else {
+            self.spilled.next()
+        }
+    }
+}
+
+impl IntoIterator for OutsidePieces {
+    type Item = (usize, usize);
+    type IntoIter = OutsideIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        OutsideIntoIter {
+            inline: self.inline,
+            inline_idx: 0,
+            inline_len: self.inline_len,
+            spilled: self.spilled.into_iter(),
+        }
+    }
+}
+
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
+    let mut out = OutsidePieces::new();
+    if from >= to {
+        return out;
+    }
+    if skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1 {
+        out.push((from, to));
+        return out;
+    }
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+    for &(a, b) in skip {
+        if b <= at {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
         if a > at {
             out.push((at, a));
         }
         at = at.max(b);
+        if at >= to {
+            break;
+        }
     }
     if at < to {
         out.push((at, to));
@@ -1512,7 +1653,11 @@ const LIE_CLOSE: u64 = 4096;
 /// Counts how the copies of one send lie in the card buffer ([`LIE`]), for
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
-/// only by a copy that writes the gap too.
+/// only by a copy that writes the gap too. The copies are those the feed
+/// queued after its join ([`Feed::push_queued`]): adjacent pieces it joined
+/// are one copy here, so "at it, with their upload pieces touching too"
+/// counts only the pairs it could not join (another copy was queued between
+/// them).
 fn lie(queued: &[Queued]) {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
@@ -1676,7 +1821,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
             // SAFETY: a live buffer.
             let gpu = unsafe { c.buffer.GetGPUVirtualAddress() } + bias;
             crate::inplace::counted(window, len);
-            Some(crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias })
+            Some(crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias, card_side: true })
         }
         Err(why) => {
             refused(start, len, why);
@@ -1723,7 +1868,7 @@ pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shad
             let gpu = unsafe { c.buffer.GetGPUVirtualAddress() };
             let whole = (c.end - c.start) as u64;
             crate::inplace::counted(false, whole);
-            let placed = crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias: 0 };
+            let placed = crate::inplace::Placed { buffer: c.buffer.clone(), heap: c.heap.clone(), gpu, bias: 0, card_side: true };
             let fed = std::sync::Arc::new(crate::shadow::Shadow::fed_copy(placed, c.start as u64, whole));
             let _ = FED.set(fed.clone());
             Some(fed)
@@ -1736,6 +1881,33 @@ pub(crate) fn fed_for(start: u64, len: u64) -> Option<std::sync::Arc<crate::shad
     }
 }
 
+/// Invokes `on_taken(arena)` once per original staging cut represented by
+/// `queued` (accounting for coalesced [`Queued::pieces`]).
+fn take_queued_pieces<T>(
+    queued: &[T],
+    mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
+    mut on_taken: impl FnMut(Option<usize>),
+) {
+    for q in queued {
+        let (arena, pieces) = arena_and_pieces(q);
+        for _ in 0..pieces {
+            on_taken(arena);
+        }
+    }
+}
+
+/// Diagnostics builds, since the copy queue's last frame line: the fed heap's copies taken by submissions
+/// ([`take_for_send`]), and the pieces they hold, one a piece queued: a range of an announcement cut around the card's
+/// own ranges, or the first fill (more than the copies where adjacent ones were joined, [`Feed::push_queued`]).
+#[cfg(feature = "diagnostics")]
+static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`TAKEN`] since the last call (copies, pieces), for the copy queue's frame line (`crate::copy_queue::line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn taken_since() -> [u64; 2] {
+    TAKEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
 /// Drains queued fed-heap copies for submission `number` (the staging pieces taken by `number`), so that
 /// `Host::small_and_heap_send` can batch them with the other classes' copies in one send to the copy queue
 /// (`crate::copy_queue::send`); the submission's queue goes behind them where its lists are sent
@@ -1746,15 +1918,18 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
+        if feed.queued.is_empty() {
+            return None;
         }
+        let queued = std::mem::take(&mut feed.queued);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
         (queued, heap.card.buffer.clone())
     };
-    if queued.is_empty() {
-        return None;
+    #[cfg(feature = "diagnostics")]
+    {
+        TAKEN[0].fetch_add(queued.len() as u64, Ordering::Relaxed);
+        TAKEN[1].fetch_add(queued.iter().map(|q| u64::from(q.pieces)).sum(), Ordering::Relaxed);
     }
     if crate::event_memory::checking() {
         lie(&queued);
@@ -1795,11 +1970,13 @@ pub(crate) fn queued_for_test(start: usize, ranges: &[(usize, usize)], arena: Ma
 mod staging_tests {
     use super::*;
 
-    /// The feed's upload pieces are cut exactly: two announcements of adjacent ranges queue copies whose pieces touch
-    /// in their upload buffer as their places do in the card buffer, so the copy queue joins them
-    /// (`crate::copy_queue::joined`), and each piece holds its range's bytes.
+    /// The feed's upload pieces are cut exactly: two announcements of adjacent ranges, cut one after the other from
+    /// one arena, touch in their upload buffer as their places do in the card buffer, whatever their lengths (20 and
+    /// 12 bytes here, not multiples of 16), so they are queued as one copy of both pieces, which holds the ranges'
+    /// bytes. A range whose place does not follow the copy before it in the card buffer (a byte apart, or before it)
+    /// is a copy of its own, though its piece follows in the upload buffer.
     #[test]
-    fn adjacent_announcements_queue_copies_whose_upload_pieces_touch() {
+    fn adjacent_announcements_are_queued_as_one_copy() {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
         let title: Vec<u8> = (0..=255).collect();
@@ -1809,14 +1986,224 @@ mod staging_tests {
         let mut feed = Feed::new();
         assert!(feed.queue(start, start + 100, start + 120, &mut made).is_ok(), "cut from the arena made");
         assert!(made.is_none(), "the arena made is the feed's");
-        assert!(feed.queue(start, start + 120, start + 132, &mut made).is_ok(), "cut from the same arena");
-        let [a, b] = &feed.queued[..] else { panic!("two copies queued") };
-        assert_eq!((a.at, a.len, b.at, b.len), (100, 20, 120, 12));
-        assert!(a.buffer == b.buffer && a.arena == b.arena, "one arena");
-        assert_eq!(b.offset, a.offset + a.len, "the second piece begins where the first ends");
-        // SAFETY: the arena's mapping, written by the two cuts above and by nothing since.
-        let up = unsafe { std::slice::from_raw_parts(data.add(a.offset as usize), 32) };
-        assert_eq!(up, &title[100..132]);
+        for (from, to) in [(120, 132), (133, 140), (90, 100)] {
+            assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the same arena");
+        }
+        let [a, apart, before] = &feed.queued[..] else { panic!("three copies queued, not {}", feed.queued.len()) };
+        assert_eq!((a.at, a.len), (100, 32), "the two adjacent ranges");
+        assert_eq!((apart.at, apart.len, apart.offset), (133, 7, a.offset + 32), "a byte apart in the card buffer");
+        assert_eq!((before.at, before.len, before.offset), (90, 10, apart.offset + 7), "before it in the card buffer");
+        assert_eq!((a.pieces, apart.pieces, before.pieces), (2, 1, 1), "the pieces each copy holds");
+        assert!([apart, before].iter().all(|q| q.buffer == a.buffer && q.arena == a.arena), "one arena");
+        // SAFETY: the arena's mapping, written by the cuts above and by nothing since.
+        let up = unsafe { std::slice::from_raw_parts(data.add(a.offset as usize), 49) };
+        assert_eq!(up[..32], title[100..132]);
+        assert_eq!(up[32..39], title[133..140]);
+        assert_eq!(up[39..], title[90..100]);
+    }
+
+    /// The process's feed ([`FEED`]) and flag ([`QUEUED`]) for a test that uses them: emptied, the flag down, when the
+    /// test begins and again when it ends (even by a panic), so that no other test of the process finds its heap,
+    /// arenas, copies or flag. Every test that queues copies holds the software adapter's turn, so none runs beside it.
+    /// What stays is the card a test gave the feed ([`TestFeed::with_a_heap`], leaked: `Heap` holds a `&'static Card`)
+    /// and, in diagnostics builds, the takes counted for the copy queue's line (`TAKEN`, read only by that line).
+    struct TestFeed;
+
+    impl TestFeed {
+        /// The feed and the flag emptied.
+        fn empty() -> TestFeed {
+            *feed() = Feed::new();
+            QUEUED.store(false, Ordering::Release);
+            TestFeed
+        }
+
+        /// The feed emptied and given a heap whose card buffer is made on the software adapter: the tests never fill
+        /// it ([`fill`]), and a submission's take ([`take_for_send`]) answers with the heap's card buffer.
+        fn with_a_heap(device: &ID3D12Device) -> TestFeed {
+            let reset = TestFeed::empty();
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: 64 << 10,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: a plain description that outlives the call.
+            unsafe { device.CreateHeap(&desc, &mut heap) }.expect("a heap on the software adapter");
+            let buffer =
+                crate::copy_queue::tests::warp_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+            let card = Box::leak(Box::new(Card { heap: heap.expect("a heap"), buffer, start: 0, end: 256 }));
+            feed().heap = Some(Heap { start: 0, end: 256, card });
+            reset
+        }
+    }
+
+    impl Drop for TestFeed {
+        fn drop(&mut self) {
+            *feed() = Feed::new();
+            QUEUED.store(false, Ordering::Release);
+        }
+    }
+
+    /// Each piece a joined copy holds is taken from its arena by the submission that takes the copy
+    /// ([`take_for_send`]: `take_queued_pieces`, `Staging::taken` once a piece): an arena filled by four adjacent
+    /// pieces, queued as one copy, waits for nothing once a submission took it, and is cut from again, from its first
+    /// byte, when the arena after it is full. Taken once for the copy, three of its pieces would wait in it for good:
+    /// it would never be cut from again, and every 16 MiB announced would want another arena.
+    #[test]
+    fn the_pieces_of_a_joined_copy_are_each_taken_so_their_arena_is_cut_from_again() {
+        use crate::staging::tests::{ARENA_BYTES, PIECE_MOST, warp_arena};
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let _feed = TestFeed::with_a_heap(&device);
+        let (arena, most) = (ARENA_BYTES as usize, PIECE_MOST as usize);
+        let title = vec![7u8; arena];
+        let start = title.as_ptr() as usize;
+        let first = {
+            let mut feed = feed();
+            let mut made = Some(warp_arena(&device).0);
+            for at in (0..arena).step_by(most) {
+                assert!(feed.queue(start, start + at, start + at + most, &mut made).is_ok(), "cut from the first arena");
+            }
+            let [joined] = &feed.queued[..] else { panic!("one copy queued, not {}", feed.queued.len()) };
+            assert_eq!((joined.offset, joined.at, joined.len), (0, 0, arena as u64));
+            assert_eq!(joined.pieces as usize, arena / most);
+            joined.arena
+        };
+        assert!(first.is_some(), "an arena's piece");
+        // A submission takes it (number 0: finished from the start).
+        assert!(take_for_send(0).is_some_and(|(queued, _)| queued.len() == 1), "the joined copy is taken");
+        let mut feed = feed();
+        // A second arena, filled by pieces that are not adjacent (each a copy of its own).
+        let mut made = Some(warp_arena(&device).0);
+        for _ in 0..arena / most {
+            assert!(feed.queue(start, start, start + most, &mut made).is_ok(), "cut from the second arena");
+        }
+        assert!(made.is_none(), "the second arena is the feed's");
+        assert_eq!(feed.queued.len(), arena / most);
+        // It is full: the next piece is cut from the first arena again, from its first byte.
+        assert!(feed.queue(start, start, start + 1, &mut made).is_ok(), "the first arena is free again");
+        let last = feed.queued.last().expect("a copy queued");
+        assert_eq!((last.arena, last.offset), (first, 0));
+    }
+
+    /// The flag a submission asks first ([`queued`]) is stored when a copy is queued onto an empty queue, and not again
+    /// while the queue holds copies, joined or not: one store a batch, not one an announcement. Seen by clearing the
+    /// flag behind the feed's back, which nothing else does (a submission clears it with the queue emptied,
+    /// [`take_for_send`]).
+    #[test]
+    fn the_queued_flag_is_stored_only_when_the_queue_turns_non_empty() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title = [7u8; 256];
+        let start = title.as_ptr() as usize;
+        let mut made = Some(crate::staging::tests::warp_arena(&device).0);
+        let mut feed = Feed::new();
+        let mut queue = |feed: &mut Feed, from: usize, to: usize| {
+            assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the arena made");
+        };
+        let _process = TestFeed::empty();
+        queue(&mut feed, 0, 10);
+        assert!(queued(), "stored with the first copy");
+        QUEUED.store(false, Ordering::Release);
+        queue(&mut feed, 10, 20);
+        queue(&mut feed, 30, 40);
+        assert_eq!((feed.queued.len(), queued()), (2, false), "not stored again while the queue holds copies");
+        feed.queued.clear();
+        queue(&mut feed, 50, 60);
+        assert!(queued(), "stored when the queue turns non-empty again");
+    }
+
+    /// The flag ([`queued`]) and the queue under threads, on the process's feed: four threads queue copies (a byte
+    /// each, every second one after the one before in the title's memory, so some are joined) while another takes
+    /// them as a submission does, only when the flag is up (`Host::small_and_heap_send`). Every piece queued is taken,
+    /// and the flag is down only with the queue empty. A take that lowered the flag after letting the feed's lock go
+    /// could lower it over a copy queued meanwhile, which no later copy raises again (only an empty queue's first copy
+    /// does): that copy and those joined to it or queued behind it would never be sent.
+    #[test]
+    fn under_threads_every_piece_queued_is_taken_and_the_flag_is_down_only_with_the_queue_empty() {
+        const THREADS: usize = 4;
+        const EACH: usize = 4_000;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let _feed = TestFeed::with_a_heap(&device);
+        let title = vec![5u8; THREADS * EACH * 2];
+        let start = title.as_ptr() as usize;
+        // An arena for the feed, with room for every piece: no thread has upload memory made.
+        let mut made = Some(crate::staging::tests::warp_arena(&device).0);
+        assert!(feed().queue(start, start, start + 1, &mut made).is_ok(), "cut from the arena made");
+        assert!(take_for_send(0).is_some(), "its first piece taken");
+        let done = AtomicBool::new(false);
+        let taken = std::thread::scope(|s| {
+            let taker = s.spawn(|| {
+                let (mut pieces, mut number) = (0usize, 1u64);
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    if queued() {
+                        if let Some((copies, _)) = take_for_send(number) {
+                            pieces += copies.iter().map(|q| q.pieces as usize).sum::<usize>();
+                            number += 1;
+                        }
+                    } else if finished {
+                        return pieces;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            let queuers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    s.spawn(move || {
+                        for i in 0..EACH {
+                            let at = start + t * 2 * EACH + 3 * (i / 2) + i % 2;
+                            assert!(feed().queue(start, at, at + 1, &mut None).is_ok(), "cut from the feed's arena");
+                        }
+                    })
+                })
+                .collect();
+            for q in queuers {
+                q.join().expect("a thread that queues");
+            }
+            done.store(true, Ordering::Release);
+            taker.join().expect("the thread that takes")
+        });
+        let left = feed().queued.len();
+        assert_eq!((taken, left), (THREADS * EACH, 0), "pieces taken, copies left with the flag down");
+    }
+
+    /// A submission's take of the feed's copies ([`take_for_send`]) answers them with the card buffer: two copies of four
+    /// announced ranges here, three of them joined; an empty queue is taken as nothing. In diagnostics builds the take
+    /// is counted, with the pieces the copies hold, for the copy queue's frame line (`taken_since`), and an empty one is
+    /// not.
+    #[test]
+    fn a_take_answers_the_copies_and_counts_them_with_the_pieces_they_hold() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title = [9u8; 256];
+        let start = title.as_ptr() as usize;
+        let _feed = TestFeed::with_a_heap(&device);
+        let card = {
+            let mut feed = feed();
+            let mut made = Some(crate::staging::tests::warp_arena(&device).0);
+            for (from, to) in [(0, 10), (10, 30), (30, 31), (40, 50)] {
+                assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the arena made");
+            }
+            feed.heap.as_ref().expect("the feed's heap").card.buffer.clone()
+        };
+        #[cfg(feature = "diagnostics")]
+        let counts = || TAKEN.each_ref().map(|c| c.load(Ordering::Relaxed));
+        #[cfg(feature = "diagnostics")]
+        let before = counts();
+        let Some((queued, buffer)) = take_for_send(1) else { panic!("the copies queued are taken") };
+        assert!(buffer == card, "with the card buffer");
+        assert_eq!(queued.iter().map(|q| (q.at, q.len, q.pieces)).collect::<Vec<_>>(), [(0, 31, 3), (40, 10, 1)]);
+        #[cfg(feature = "diagnostics")]
+        let counted = counts();
+        #[cfg(feature = "diagnostics")]
+        assert_eq!([counted[0] - before[0], counted[1] - before[1]], [2, 4], "copies, pieces");
+        assert!(take_for_send(2).is_none(), "nothing queued since");
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(counts(), counted, "an empty take counts nothing");
     }
 
     /// With `LEONIDA_EVENT_MEMORY` off, the hooks in, announcements of the heap do not reach the feed (nothing is
@@ -1834,6 +2221,347 @@ mod staging_tests {
         written(start, 20, Event::Material);
         written(start + 20, 12, Event::Material);
         assert_eq!((COUNTS[DROPPED].load(Ordering::Relaxed), queued()), (0, false));
+    }
+}
+
+/// The model's tests of the feed's queue (its `tests` module; ours has one of that name for diagnostics builds only).
+/// The cuts they simulate are rounded up to 16 as the model's staging rounds them; the fed heap's here are cut
+/// exactly (`Staging::exact`), which `staging_tests` covers on a feed of its own.
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = from;
+        for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < to {
+            out.push((at, to));
+        }
+        out
+    }
+
+    #[test]
+    fn outside_stack_first_matches_reference_and_avoids_heap_alloc() {
+        // Common no-overlap fast path: 0 heap allocation.
+        let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
+        let pieces = outside(0x2000, 0x5000, &skip);
+        assert_eq!(pieces.spilled.capacity(), 0);
+        assert_eq!(pieces.into_iter().collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
+
+        // Empty range or fully skipped range.
+        assert!(outside(0x1200, 0x1800, &skip).into_iter().collect::<Vec<_>>().is_empty());
+        assert!(outside(0x3000, 0x3000, &skip).into_iter().collect::<Vec<_>>().is_empty());
+
+        // Spill past OUTSIDE_INLINE (7 disjoint pieces).
+        let many_skip: Vec<(usize, usize)> = (0..6).map(|i| (100 + i * 20, 110 + i * 20)).collect();
+        let got: Vec<_> = outside(90, 230, &many_skip).into_iter().collect();
+        let expected = old_outside(90, 230, &many_skip);
+        assert_eq!(got, expected);
+        assert_eq!(got.len(), 7);
+
+        // Randomized equivalence over 500 cases.
+        let mut seed = 0xCAFE_BABE_1357_2468u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let mut skip = Vec::new();
+            let mut cur = (next() % 40) as usize;
+            let n = (next() % 10) as usize;
+            for _ in 0..n {
+                let len = 1 + (next() % 20) as usize;
+                skip.push((cur, cur + len));
+                cur += len + 1 + (next() % 20) as usize;
+            }
+            let from = (next() % 250) as usize;
+            let to = from + (next() % 200) as usize;
+            let pieces = outside(from, to, &skip);
+            let got: Vec<_> = pieces.iter().copied().collect();
+            let got_into: Vec<_> = pieces.into_iter().collect();
+            let expected = old_outside(from, to, &skip);
+            assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
+            assert_eq!(got_into, expected);
+        }
+    }
+
+    #[test]
+    fn coalesce_span_merges_only_contiguous_arena_copies_and_tracks_pieces() {
+        // Touching arena cuts merge cleanly.
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280, 512), Some(768));
+        // Non-16-aligned previous length -> next staging cut padded, offset does not touch -> no merge.
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 20, 1, Some(0), 32, 1044, 16), None);
+        // Destination gap -> no merge (never overwrites gap bytes).
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280 + 64, 256), None);
+        // Overlapping / out-of-order destination -> no merge.
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1024, 256), None);
+        // Different staging arena -> no merge.
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(1), 256, 1280, 256), None);
+        // Standalone upload buffer (`arena: None`) -> never merged (each must retire separately).
+        assert_eq!(can_coalesce_span(None, 0, 1024, 256, 1, None, 256, 1280, 256), None);
+        // Piece count saturation guard.
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, u32::MAX, Some(0), 256, 1280, 256), None);
+
+        // Simulate a stream of cuts and verify total `pieces` equals total cuts (preserving Staging::waiting).
+        struct FakeQueued {
+            arena: Option<usize>,
+            offset: u64,
+            at: u64,
+            len: u64,
+            pieces: u32,
+        }
+        let mut q: Vec<FakeQueued> = Vec::new();
+        let mut staging_offset = 0u64;
+        let mut total_cuts = 0u32;
+        for i in 0..200u64 {
+            let len: u64 = if i % 11 == 0 { 20 } else { 256 };
+            let at = if i % 25 == 0 { i * 1024 } else { q.last().map_or(0, |p| p.at + p.len) };
+            let offset = staging_offset;
+            staging_offset += len.next_multiple_of(16);
+            total_cuts += 1;
+            if let Some(prev) = q.last_mut()
+                && let Some(merged_len) =
+                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, Some(0), offset, at, len)
+            {
+                prev.len = merged_len;
+                prev.pieces += 1;
+            } else {
+                q.push(FakeQueued { arena: Some(0), offset, at, len, pieces: 1 });
+            }
+        }
+        assert!(q.len() < 40, "expected substantial coalescing, got {} entries from 200 cuts", q.len());
+        assert_eq!(q.iter().map(|e| e.pieces).sum::<u32>(), total_cuts);
+    }
+
+    #[test]
+    fn staging_taken_decremented_once_per_coalesced_cut() {
+        // Mirrors `Staging::cut_current` (+1 waiting per cut) and `Staging::taken`
+        // (-1 waiting per call) across 2 arenas plus standalone (`arena: None`) cuts,
+        // exercising the exact `take_queued_pieces` drain helper used by `take_for_send` and `send`.
+        // (Ours has no `heapfeed::send`, the model's path without its copy batching: `take_for_send` alone.)
+        struct Entry {
+            arena: Option<usize>,
+            offset: u64,
+            at: u64,
+            len: u64,
+            pieces: u32,
+        }
+
+        let mut waiting = [0u32; 2];
+        let mut cuts_per_arena = [0u32; 2];
+        let mut standalone_cuts = 0u32;
+        let mut arena_off = [0u64; 2];
+        let mut queued: Vec<Entry> = Vec::new();
+
+        let mut push_cut = |arena: Option<usize>, at: u64, len: u64| {
+            let offset = match arena {
+                Some(i) => {
+                    waiting[i] += 1;
+                    cuts_per_arena[i] += 1;
+                    let off = arena_off[i];
+                    arena_off[i] += len.max(1).next_multiple_of(16);
+                    off
+                }
+                None => {
+                    standalone_cuts += 1;
+                    0
+                }
+            };
+            if let Some(prev) = queued.last_mut()
+                && let Some(merged_len) =
+                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+            {
+                prev.len = merged_len;
+                prev.pieces += 1;
+            } else {
+                queued.push(Entry { arena, offset, at, len, pieces: 1 });
+            }
+        };
+
+        // 5 contiguous cuts in arena 0 -> coalesced into 1 entry with pieces == 5.
+        for i in 0..5u64 {
+            push_cut(Some(0), 0x1000 + i * 256, 256);
+        }
+        // Standalone cut (`arena: None`) -> never merges.
+        push_cut(None, 0x1500, 256);
+        // 4 contiguous cuts in arena 1 -> coalesced into 1 entry with pieces == 4.
+        for i in 0..4u64 {
+            push_cut(Some(1), 0x4000 + i * 512, 512);
+        }
+        // Non-16-aligned tail merges into the preceding aligned run, while the cut
+        // AFTER it (offset padded to 16 bytes) does NOT merge across the 12-byte pad.
+        push_cut(Some(1), 0x4800, 20);
+        push_cut(Some(1), 0x4814, 64);
+
+        assert_eq!(queued.len(), 4);
+        assert_eq!(queued[0].pieces, 5);
+        assert_eq!(queued[1].pieces, 1);
+        assert_eq!(queued[2].pieces, 5);
+        assert_eq!(queued[3].pieces, 1);
+        assert_eq!(waiting, [5, 6]);
+
+        let mut taken_per_arena = [0u32; 2];
+        let mut taken_none = 0u32;
+        take_queued_pieces(
+            &queued,
+            |e| (e.arena, e.pieces),
+            |arena| match arena {
+                Some(i) => {
+                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
+                    waiting[i] -= 1;
+                    taken_per_arena[i] += 1;
+                }
+                None => taken_none += 1,
+            },
+        );
+        assert_eq!(waiting, [0, 0]);
+        assert_eq!(taken_per_arena, cuts_per_arena);
+        assert_eq!(taken_none, standalone_cuts);
+    }
+
+    #[test]
+    fn queued_mirror_concurrent_append_and_drain_never_hides_nonempty_queue() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Mirrors the exact `FEED` + `QUEUED` protocol:
+        // - Producers hold mutex, either coalesce into `last_mut()` or push and
+        //   set `flag.store(true, Release)` only when transitioning empty -> non-empty.
+        // - Drainers gate on `flag.load(Acquire)`, take mutex, store `flag.store(false, Release)`,
+        //   and drain via `mem::take`.
+        struct MockFeed {
+            flag: AtomicBool,
+            queue: Mutex<Vec<(u64, u64, u32)>>, // (at, len, pieces)
+        }
+
+        let feed = Arc::new(MockFeed { flag: AtomicBool::new(false), queue: Mutex::new(Vec::new()) });
+        let stop = Arc::new(AtomicBool::new(false));
+        let drained_pieces = Arc::new(AtomicUsize::new(0));
+
+        const PRODUCERS: usize = 4;
+        const ITEMS_PER_PRODUCER: usize = 4_000;
+
+        let mut consumers = Vec::new();
+        for _ in 0..2 {
+            let f = Arc::clone(&feed);
+            let stop = Arc::clone(&stop);
+            let drained = Arc::clone(&drained_pieces);
+            consumers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if f.flag.load(Ordering::Acquire) {
+                        let batch = {
+                            let mut q = f.queue.lock().unwrap();
+                            f.flag.store(false, Ordering::Release);
+                            if q.is_empty() {
+                                continue;
+                            }
+                            std::mem::take(&mut *q)
+                        };
+                        let pieces: usize = batch.iter().map(|&(_, _, p)| p as usize).sum();
+                        drained.fetch_add(pieces, Ordering::Relaxed);
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        let mut producers = Vec::new();
+        for tid in 0..PRODUCERS {
+            let f = Arc::clone(&feed);
+            producers.push(std::thread::spawn(move || {
+                for i in 0..ITEMS_PER_PRODUCER {
+                    let mut q = f.queue.lock().unwrap();
+                    let at = ((tid * ITEMS_PER_PRODUCER + i) as u64) * 256;
+                    // Exercise both the coalescing branch (no flag write) and the empty -> non-empty branch.
+                    if let Some(prev) = q.last_mut()
+                        && prev.0 + prev.1 == at
+                    {
+                        prev.1 += 256;
+                        prev.2 += 1;
+                    } else {
+                        let was_empty = q.is_empty();
+                        q.push((at, 256, 1));
+                        if was_empty {
+                            f.flag.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }));
+        }
+
+        for p in producers {
+            p.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        for c in consumers {
+            c.join().unwrap();
+        }
+
+        // One final check using ONLY the `QUEUED` mirror: if anything remained in the queue,
+        // `flag` MUST be true (never hidden behind `false`).
+        if feed.flag.load(Ordering::Acquire) {
+            let batch = {
+                let mut q = feed.queue.lock().unwrap();
+                feed.flag.store(false, Ordering::Release);
+                std::mem::take(&mut *q)
+            };
+            let pieces: usize = batch.iter().map(|&(_, _, p)| p as usize).sum();
+            drained_pieces.fetch_add(pieces, Ordering::Relaxed);
+        }
+
+        assert!(
+            feed.queue.lock().unwrap().is_empty(),
+            "non-empty queue was hidden behind QUEUED == false"
+        );
+        assert!(!feed.flag.load(Ordering::Acquire));
+        assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_heapfeed_outside_and_coalesce() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. outside() on 4 cards_own ranges x 2,000,000 announcements.
+        const ANNOUNCE: usize = 2_000_000;
+        let skip = [(0x10_0000, 0x20_0000), (0x40_0000, 0x50_0000), (0x80_0000, 0x90_0000), (0xC0_0000, 0xD0_0000)];
+        let ranges = [(0x25_0000, 0x25_1000), (0x35_0000, 0x45_0000), (0x01_0000, 0x02_0000), (0xE0_0000, 0xE1_0000)];
+
+        let t0 = Instant::now();
+        let mut old_bytes = 0usize;
+        for i in 0..ANNOUNCE {
+            let (from, to) = ranges[i & 3];
+            for (a, b) in old_outside(black_box(from), black_box(to), black_box(&skip)) {
+                old_bytes += b - a;
+            }
+        }
+        let old_outside_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_bytes = 0usize;
+        for i in 0..ANNOUNCE {
+            let (from, to) = ranges[i & 3];
+            for (a, b) in outside(black_box(from), black_box(to), black_box(&skip)) {
+                new_bytes += b - a;
+            }
+        }
+        let new_outside_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_bytes, new_bytes);
+
+        println!(
+            "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
+            old_outside_ms / new_outside_ms
+        );
     }
 }
 

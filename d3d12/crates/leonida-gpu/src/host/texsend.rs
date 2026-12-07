@@ -656,7 +656,7 @@ mod tests {
             class,
         };
         let up = [queued(&object, 256, 512, CopyClass::Object), queued(&taken, 768, 128, CopyClass::Taken)];
-        let heap = [crate::heapfeed::Queued { buffer: upload.clone(), offset: 1024, arena: Some(0), at: 2048, len: 64 }];
+        let heap = [crate::heapfeed::Queued { buffer: upload.clone(), offset: 1024, arena: Some(0), at: 2048, len: 64, pieces: 1 }];
         let (sends, lists) = crate::copy_queue::tests::sends_and_lists();
         let classes = crate::copy_queue::tests::classes();
         assert!(copies_send(&device, u64::MAX, &pieces, &up, Some((&heap, &fed))));
@@ -669,10 +669,10 @@ mod tests {
         crate::copy_queue::tests::run_all();
     }
 
-    /// The fed heap's copies of two adjacent announcements, cut exactly by its feed (`crate::heapfeed`), sent as a
-    /// submission sends them: one copy, from an offset of the upload buffer that is not on 16, and the card buffer
-    /// holds the title's bytes there and nothing else. Announced the other way round they are two copies (only
-    /// pieces cut in the order of their places join), with the same bytes.
+    /// The fed heap's copies of two adjacent announcements, cut exactly by its feed (`crate::heapfeed`), queued as one
+    /// copy there and sent as a submission sends them: one copy, from an offset of the upload buffer that is not on
+    /// 16, and the card buffer holds the title's bytes there and nothing else. Announced the other way round they are
+    /// two copies queued and sent (only pieces cut in the order of their places join), with the same bytes.
     #[test]
     fn adjacent_fed_heap_copies_go_as_one_copy_from_an_offset_not_on_16() {
         use crate::copy_queue::tests::{classes, read_back, run_all, warp_buffer};
@@ -680,10 +680,10 @@ mod tests {
         let Some(device) = crate::inplace::tests::warp() else { return };
         let title: Vec<u8> = (0..256).map(|i| (i % 255 + 1) as u8).collect();
         let start = title.as_ptr() as usize;
-        // A piece of 5 bytes first, which an earlier submission took: the two adjacent pieces begin 5 bytes in.
+        // A piece of 5 bytes first, which an earlier submission took: the adjacent pieces begin 5 bytes in.
         for (ranges, offsets, copies) in [
-            ([(10, 15), (100, 121), (121, 132)], [5, 26], 1),
-            ([(10, 15), (121, 132), (100, 121)], [5, 16], 2),
+            ([(10, 15), (100, 121), (121, 132)], &[5][..], 1),
+            ([(10, 15), (121, 132), (100, 121)], &[5, 16][..], 2),
         ] {
             let arena = crate::staging::tests::warp_arena(&device).0;
             let mut queued = crate::heapfeed::queued_for_test(start, &ranges, arena);
@@ -698,6 +698,72 @@ mod tests {
             let back = read_back(&device, &card, 256);
             assert_eq!(back[100..132], title[100..132], "the title's bytes");
             assert!(back[..100].iter().chain(&back[132..]).all(|&b| b == 0), "nothing else written");
+        }
+    }
+
+    /// A run of eight announcements of adjacent ranges of the fed heap (odd lengths, cut exactly one after the other
+    /// from one arena) is one copy handed to the copy queue and one copy sent, with the run's bytes in the card buffer
+    /// and nothing else. The copy queue joined the copies it sends already (`crate::copy_queue::joined`); the feed now
+    /// joins them where they are queued (`crate::heapfeed`), so the send is handed one copy instead of eight.
+    #[test]
+    fn a_run_of_adjacent_fed_heap_announcements_is_one_copy_queued_and_sent() {
+        use crate::copy_queue::tests::{classes, copies_queued, read_back, run_all, warp_buffer};
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title: Vec<u8> = (0..512).map(|i| (i % 251 + 1) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let (mut ranges, mut end) = (Vec::new(), 37);
+        for len in [3, 17, 59, 1, 16, 33, 7, 50] {
+            ranges.push((end, end + len));
+            end += len;
+        }
+        let arena = crate::staging::tests::warp_arena(&device).0;
+        let queued = crate::heapfeed::queued_for_test(start, &ranges, arena);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 512, D3D12_RESOURCE_STATE_COMMON);
+        let (handed, before) = (copies_queued(), classes());
+        assert!(copies_send(&device, u64::MAX, &[], &[], Some((&queued, &card))));
+        let now = classes();
+        assert_eq!(copies_queued() - handed, 1, "copies handed to the copy queue");
+        assert_eq!((now[0] - before[0], now[1] - before[1]), (1, (end - 37) as u64), "the heap's copies and bytes sent");
+        run_all();
+        let back = read_back(&device, &card, 512);
+        assert_eq!(back[37..end], title[37..end], "the title's bytes");
+        assert!(back[..37].iter().chain(&back[end..]).all(|&b| b == 0), "nothing else written");
+    }
+
+    /// What the feed's join costs where a range is announced again before the submission: the feed joins before the
+    /// copy queue leaves out the copies later ones cover. A and B adjacent, then A again: the joined copy AB (20 bytes),
+    /// which the later A does not cover whole, and A, which meets it and so begins a second run: 2 copies handed, none
+    /// left out, 2 runs, 2 copies of 30 bytes sent (without the join: 3 handed, the first A left out, 1 run, 2 copies of
+    /// 20 bytes). A, B, C adjacent, then B again: 2 copies of 40 bytes in 2 runs (without: 4 handed, B left out, 1 run,
+    /// 3 copies of 30 bytes). The card holds the same bytes either way. (The model's feed and copy queue do the same.)
+    #[test]
+    fn a_joined_copy_that_a_later_announcement_covers_in_part_is_sent_whole_in_a_run_before_it() {
+        use crate::copy_queue::tests::{classes, copies_queued, left_out, read_back, run_all, runs_of, warp_buffer};
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
+        let start = title.as_ptr() as usize;
+        for (ranges, end, expected) in [
+            (&[(100, 110), (110, 120), (100, 110)][..], 120, (2, 0, 2, 2, 30)),
+            (&[(100, 110), (110, 120), (120, 130), (110, 120)][..], 130, (2, 0, 2, 2, 40)),
+        ] {
+            let arena = crate::staging::tests::warp_arena(&device).0;
+            let queued = crate::heapfeed::queued_for_test(start, ranges, arena);
+            let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+            let refs: Vec<CopyRef<'_>> = queued
+                .iter()
+                .map(|q| CopyRef { class: CopyClass::Heap, to: &card, from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
+                .collect();
+            let (handed, left, before) = (copies_queued(), left_out(), classes());
+            assert!(copies_send(&device, u64::MAX, &[], &[], Some((&queued, &card))));
+            let now = classes();
+            let counts = (copies_queued() - handed, left_out() - left, runs_of(&refs), now[0] - before[0], now[1] - before[1]);
+            assert_eq!(counts, expected, "copies handed, left out, runs, the heap's copies and bytes sent, of {ranges:?}");
+            run_all();
+            let back = read_back(&device, &card, 256);
+            assert_eq!(back[100..end], title[100..end], "the title's bytes");
+            assert!(back[..100].iter().chain(&back[end..]).all(|&b| b == 0), "nothing else written");
         }
     }
 
