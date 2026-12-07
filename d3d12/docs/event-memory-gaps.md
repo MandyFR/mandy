@@ -217,9 +217,12 @@ watching. Where ours differs:
   both paths keep the card sides (`Queued::dst`) and the upload buffers of their own until the submission has finished
   (`retire`; the model holds the copies, `keep_small`). Where ours differs, forced: with the submission sender
   (`LEONIDA_SUBMIT_SENDER`, `Host::send_late`), the submissions before may not be on the queue yet when this one is
-  prepared, so the event-memory block of `Host::submit_for` first waits for them to be sent (`wait_sent`), before the
-  texture block's sends, the tile mappings and this send; the model's sends are made by one thread in queue order, so
-  it needs no wait. Without the sender nothing is waiting by then and the wait returns at once.
+  prepared, so every send of the block on the host queue first waits for them to be sent (`wait_sent` in
+  `Host::send_now`: the texture block's sends at the head of the submission, this one), and the copies, this send and
+  the tile mappings go after the submission's own wait for them (`small_and_heap_send` at the model's place, below);
+  the model's sends are made by one thread in queue order, so it needs no wait. Only a send waits, not the
+  submission's preparation; without the sender nothing is waiting by then and the wait returns at once. Not tested:
+  the order it keeps exists only with the sender thread, which no unit test runs.
 - The bytes of an upload are read into memory of ours first and hashed beside the upload (`Feed::queue_readback`), as
   the model does for the write-combined upload memory.
 - `watch::our_write` does not exist here: `host::write_mapped` opens the guards itself (`watch::writing`). The
@@ -764,9 +767,15 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
 - **One send a submission** (the model's `small_and_heap_send` into `copy_send_refs`, its default path,
   with its copy-batching switch on): `Host::small_and_heap_send` takes the pieces' copies (`pieces::take`), the buffer objects'
   and taken buffers' (`objfeed::take_for_send`) and the fed heap's (`heapfeed::take_for_send`), and sends them in one
-  `copy_queue::send` with no COM clone per copy (`host::CopyRef`), from the same place of `Host::submit_for` as the
-  model's (after the texture block's sends and the open uses, before the lists' states are prepared). Before, ours sent
-  three times (pieces in `event_sends`, the heap's and the objects' after the card's own sends). Where ours differs:
+  `copy_queue::send` with no COM clone per copy (`host::CopyRef`, `texsend::copies_send`), from the model's place in
+  `Host::submit_for`: after the preparation that can still queue copies (the deferred steps' CPU copies of title
+  memory and the settle's copies back, `heapfeed::layer_wrote`; the snapshots) and after the wait for the submissions
+  before, just before the tile mappings' send, with the open uses just before it, as the model's (test
+  `the_copies_go_after_the_preparation_that_queues_them`, read off the source: no unit test makes a submission with
+  the switch on). Before, ours sent three times (pieces in `event_sends`, the heap's and the objects' after the card's
+  own sends); a first version of this port sent at the head of the submission, so what the preparation queued went up
+  one submission late. The texture block's own sends stay at the head of the submission (`event_sends`, forced: our
+  lists' states and preludes, prepared after them, take the textures as those sends leave them). Where ours differs:
   - `copy_send_refs` is our `copy_queue::send` (its runs, joins and recorders were the model's already); it now joins
     copies of one class only and counts copies and bytes by class, as the model's, and a failed send is `host::fail`, as
     the model's (it was a warning said once). `COPY_LIST_COUNT` and `COPIES_UNSIGNALLED` are our `LISTS`/`SENDS` counts
@@ -794,7 +803,10 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
     records changes the list's epoch (`changed_something`), as the states' moves did: the caches of entries found
     readable (`draw`, `entry_ready`, `Listed::ready`, ours alone) trust the epoch, and without it an entry cached while the
     texture rested would be read after a copy, target or unordered use moved it away. The
-    choice of `own_use` (`own_move`) is its own function, so that a test reaches it. `own_back` runs at the close
+    choice of `own_use` (`own_move`) is its own function, so that a test reaches it; the route through `settle` is tested
+    in a child process with the switch on, the one through `transition_queued` (the same lines) needs a title resource
+    at a loaded handle and is not; that `own_back` records its barrier is not seen by a test (the list's commands are
+    not read back). `own_back` runs at the close
     after everything the list records, only with the switch on, and always looks at `has_away` (the model does with
     its list-reuse switch on, its default).
   - A buffer object's card side (`objfeed::make_card`) is made by the model's `Host::owned_title_buffer` (ported as it

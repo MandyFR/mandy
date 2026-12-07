@@ -698,6 +698,30 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
 static PRIORITISED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(test)]
+mod pieces_batch_tests {
+    use super::Batch;
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// A refresh of a buffer of pieces among a list's steps (as the heap pass done aside puts it there, without
+    /// `Shadow::refresh`) through the submission's batch (`run_deferred`'s path for a refresh step: add, fill,
+    /// flush): nothing is copied into it, it has no host copy. Before a buffer of pieces was memory the GPU owns, the
+    /// flush wrote into a null pointer (the process aborts here; a release build wrote at address 0).
+    #[test]
+    fn a_refresh_of_a_buffer_of_pieces_through_the_batch_copies_nothing() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let buffer = crate::copy_queue::tests::warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 1 << 16, D3D12_RESOURCE_STATE_COMMON);
+        let (start, len) = (0x7300_0000_0000usize, 1usize << 20);
+        let shadow = Arc::new(crate::shadow::Shadow::of_pieces(buffer, start as u64, len as u64));
+        let mut batch = Batch::default();
+        batch.add(&shadow, start, len);
+        batch.fill();
+        batch.flush();
+    }
+}
+
+#[cfg(test)]
 mod residency_priority_tests {
     use super::*;
 
@@ -10354,28 +10378,9 @@ impl Host {
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         // The texture block's sends, ahead of everything of the submission, before the lists' states are prepared (their
         // textures are in the states the submissions before left them in): each a send of its own on the host queue, as
-        // the model's; then the copies of every class on the copy queue; nothing without `LEONIDA_EVENT_MEMORY`.
+        // the model's (`Host::send_now`, behind the submissions before); nothing without `LEONIDA_EVENT_MEMORY`.
         if crate::event_memory::on() {
-            // Behind the submissions before, as the model's sends are (one thread sends them in queue order): with the
-            // submission sender (`Host::send_late`) the last ones may not be on the queue yet, and the sends below
-            // (each its own `ExecuteCommandLists`, the tile mappings) would go ahead of them. Without it nothing is
-            // waiting by then.
-            wait_sent();
             self.event_sends(this_submission);
-            // An object a list used under an open write lock: the title wrote the bytes the list reads before it
-            // recorded the use, and the close that would send them up has not come or comes later. Its bytes as they
-            // are now go up ahead of this submission (`Host::small_and_heap_send`), as the console's GPU reads them when
-            // the list runs.
-            texsend::open_uses_once(runs.iter().map(|l| l.take_open_uses()), |object| {
-                if matches!(crate::objfeed::written(object).0, crate::event_bufobj::Closed::Sent) {
-                    crate::event_bufobj::sent_at_submission(object.len as u64);
-                }
-            });
-            // The pieces', taken buffers', buffer objects' and fed graphics heap's copies queued so far, whichever
-            // threads queued them: to the copy queue in one send, and this submission's lists behind them where they
-            // are sent (`crate::copy_queue::behind`); the readback objects' bytes in a send of their own on the host
-            // queue, ahead of everything.
-            self.small_and_heap_send(this_submission);
         }
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
@@ -10638,8 +10643,8 @@ impl Host {
             }
             preludes::note(overlapped_count, joined.recorded, joined.waited);
         }
-        // With the check: what the lists' binds read of the fed graphics heap against what went up (`crate::heapfeed::Reads`;
-        // the copies queued up to this submission went to the copy queue at its head, `Host::small_and_heap_send`).
+        // With the check: what the lists' binds read of the fed graphics heap against what went up, before the copies
+        // queued so far are sent (`crate::heapfeed::Reads`, `Host::small_and_heap_send` below).
         #[cfg(feature = "diagnostics")]
         if crate::heapfeed::check_on() {
             for run in runs {
@@ -10650,6 +10655,25 @@ impl Host {
         // decay to COMMON between ExecuteCommandLists calls, so submit
         // the compare separately before signalling this submission's fence.
         // Keep it in the list array so the timing end markers follow it.
+        // The model's place (after the preparation, which can still queue copies: the deferred steps' CPU copies of
+        // title memory and the settle's copies back, `heapfeed::layer_wrote`; after the wait for the submissions
+        // before; before the tile mappings' send); nothing without `LEONIDA_EVENT_MEMORY`.
+        if crate::event_memory::on() {
+            // An object a list used under an open write lock: the title wrote the bytes the list reads before it
+            // recorded the use, and the close that would send them up has not come or comes later. Its bytes as they
+            // are now go up ahead of this submission (`Host::small_and_heap_send`), as the console's GPU reads them when
+            // the list runs.
+            texsend::open_uses_once(runs.iter().map(|l| l.take_open_uses()), |object| {
+                if matches!(crate::objfeed::written(object).0, crate::event_bufobj::Closed::Sent) {
+                    crate::event_bufobj::sent_at_submission(object.len as u64);
+                }
+            });
+            // The pieces', taken buffers', buffer objects' and fed graphics heap's copies queued so far, whichever
+            // threads queued them: to the copy queue in one send, and this submission's lists behind them where they
+            // are sent (`crate::copy_queue::behind`); the readback objects' bytes in a send of their own on the host
+            // queue, ahead of the lists.
+            self.small_and_heap_send(this_submission);
+        }
         // The reserved buffers' mappings, on the queue ahead of the lists (`crate::sparse`, `LEONIDA_EVENT_MEMORY`; nothing
         // without).
         crate::sparse::send(self);
@@ -12421,8 +12445,8 @@ impl HostList {
         }
     }
 
-    /// With `LEONIDA_EVENT_MEMORY=check`, at the list's submission number `number`: the ranges of the heap its binds read
-    /// are compared with what went up (`crate::heapfeed::Reads`).
+    /// With `LEONIDA_EVENT_MEMORY=check`, at the list's submission number `number`, before the fed graphics heap's copies
+    /// are sent: the ranges of the heap its binds read are compared with what went up (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn heap_reads_check(&self, number: u64) {
         self.deferred().reads.check(number);

@@ -10283,9 +10283,53 @@ mod grid_start_tests {
     }
 }
 
+/// For tests: one test run alone in a child process of the test binary, with switches of its own (`LEONIDA_*` are read
+/// once per process).
+#[cfg(test)]
+pub(crate) mod alone {
+    const CHILD: &str = "LEONIDA_TEST_ALONE";
+
+    /// Whether this process is the child running test `name` alone.
+    pub(crate) fn is_child(name: &str) -> bool {
+        std::env::var(CHILD).is_ok_and(|v| v == name)
+    }
+
+    /// Runs test `name` (its path in the crate) alone in a child process with `env` set; panics unless it passed.
+    pub(crate) fn run(name: &str, env: &[(&str, &str)]) {
+        let exe = std::env::current_exe().expect("the test binary");
+        let out = std::process::Command::new(exe)
+            .env(CHILD, name)
+            .envs(env.iter().copied())
+            .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .output()
+            .expect("the child ran");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{name} alone: {:?}
+{stdout}
+{stderr}", out.status);
+    }
+}
+
 #[cfg(test)]
 mod found_table_tests {
     use super::*;
+
+    /// With `LEONIDA_EVENT_MEMORY` on, `lookup`'s answers are remembered in the tables under a lock, not in the
+    /// `thread_local` (whose destructor the title's threads must not get).
+    #[test]
+    fn with_the_switch_answers_go_to_the_tables() {
+        const NAME: &str = "shadow::found_table_tests::with_the_switch_answers_go_to_the_tables";
+        if !alone::is_child(NAME) {
+            return alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1")]);
+        }
+        assert!(crate::event_memory::on());
+        let mut bytes = vec![0u8; 256];
+        let shadow = Shadow::unbacked(0x7700_0000_0000, bytes.as_mut_ptr(), 256, false);
+        remember(0x7700_0000_0000, 64, 3, &shadow);
+        assert!(table_found(crate::host::thread_id(), 0x7700_0000_0000, 64, 3).is_some());
+        assert!(FOUND.with(|f| f.borrow().is_empty()), "the thread_local is not used");
+    }
 
     /// An answer a thread remembers is found by that thread while the table is as it was, and by no other thread.
     #[test]
@@ -10336,6 +10380,21 @@ mod pieces_copy_tests {
     /// A buffer of pieces (`crate::pieces`) has no host copy (`data` is null): as the model's, it is memory the GPU
     /// owns, so a refresh copies nothing into it, whichever path asks (the heap pass aside puts its refreshes among a
     /// list's steps without `Shadow::refresh`), and it is never counted with the copies the GPU owns.
+    /// A buffer of pieces is never counted with the copies (`LIVE`), so its drop takes none of their counts. Alone in
+    /// a child process: other tests make and drop copies meanwhile.
+    #[test]
+    fn a_buffer_of_pieces_takes_no_counts_of_the_copies() {
+        const NAME: &str = "shadow::pieces_copy_tests::a_buffer_of_pieces_takes_no_counts_of_the_copies";
+        if !alone::is_child(NAME) {
+            return alone::run(NAME, &[]);
+        }
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let buffer = crate::copy_queue::tests::warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 1 << 16, D3D12_RESOURCE_STATE_COMMON);
+        let live: [u64; 2] = std::array::from_fn(|i| LIVE[i].load(Ordering::Relaxed));
+        drop(Shadow::of_pieces(buffer, 0x7300_0000_0000, 256 << 20));
+        assert_eq!(std::array::from_fn(|i| LIVE[i].load(Ordering::Relaxed)), live);
+    }
+
     #[test]
     fn a_buffer_of_pieces_is_never_copied_into() {
         let _turn = crate::indirect::tests::warp_turn();
@@ -10361,5 +10420,22 @@ mod open_use_tests {
         let mut read = false;
         assert!(super::open_use(false, || { read = true; true }, 0x7200_0000_0000, 0x100).is_none());
         assert!(!read, "the placement was read with the gate shut");
+    }
+
+    /// With the gate open, a placed copy and a write lock open on the object of the class holding the range, the
+    /// refresh notes the object; with the lock closed, or a copy not placed, it does not.
+    #[test]
+    fn an_object_used_under_an_open_lock_is_noted() {
+        use crate::event_bufobj::{Heap, Object, created, lock_closing, lock_opened, released};
+        let start = 0x7600_0000_0000usize;
+        let object = Object::new(start, 0x1000, 0x8, 0x4, Heap::WcHeap, false);
+        assert!(created(&object).is_empty());
+        assert!(super::open_use(true, || true, start + 0x100, 0x40).is_none(), "no lock open");
+        lock_opened(&object);
+        let noted = super::open_use(true, || true, start + 0x100, 0x40);
+        assert!(noted.is_some_and(|o| std::sync::Arc::ptr_eq(&o, &object)));
+        assert!(super::open_use(true, || false, start + 0x100, 0x40).is_none(), "a copy not placed");
+        lock_closing(&object);
+        released(start);
     }
 }

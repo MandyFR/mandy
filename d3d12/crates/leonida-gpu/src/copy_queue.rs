@@ -579,6 +579,28 @@ pub(crate) mod tests {
         assert_eq!(runs(&[(1, 0, 10), (1, 10, 10), (1, 5, 10)]), vec![vec![0, 1], vec![2]]);
     }
 
+    /// The `ExecuteCommandLists` calls and lists of the copy queue since its last line ([`COUNTS`]).
+    pub(crate) fn sends_and_lists() -> (u64, u64) {
+        (COUNTS[SENDS].load(Ordering::Relaxed), COUNTS[LISTS].load(Ordering::Relaxed))
+    }
+
+    /// The copies and bytes sent by class since the last line ([`CLASS_COUNTS`]).
+    pub(crate) fn classes() -> [u64; 2 * COPY_CLASSES] {
+        std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed))
+    }
+
+    /// Signals the copy queue and waits until it has run what it was sent.
+    pub(crate) fn run_all() {
+        let value = signal();
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { q.fence.GetCompletedValue() } < value {
+            assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
+            std::thread::yield_now();
+        }
+    }
+
     /// A buffer of `bytes` in heap `heap`, in state `state`, on the software adapter.
     pub(crate) fn warp_buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let mut made: Option<ID3D12Resource> = None;
@@ -644,6 +666,35 @@ pub(crate) mod tests {
             assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
             std::thread::yield_now();
         }
+    }
+
+    /// The model's `copy_send_refs`: copies in two runs (the second writes a byte the first writes) go in one list,
+    /// a barrier between the runs, and one `ExecuteCommandLists`, where the list takes the barrier.
+    #[test]
+    fn two_runs_go_in_one_list() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copies = [
+            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 0, len: 64 },
+            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 128, at: 32, len: 64 },
+        ];
+        assert_eq!(runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>()).len(), 2);
+        // Whether a list of the copy queue's type takes a global barrier here.
+        // SAFETY: plain creation.
+        let probe: ID3D12GraphicsCommandList = unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).expect("an allocator");
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).expect("a list")
+        };
+        let barrier = probe.cast::<ID3D12GraphicsCommandList7>().is_ok();
+        let (sends, lists) = sends_and_lists();
+        assert!(send(&device, u64::MAX, &copies));
+        let (sends_now, lists_now) = sends_and_lists();
+        let one = if barrier { 1 } else { 2 };
+        assert_eq!((sends_now - sends, lists_now - lists), (one, one), "barrier between runs: {barrier}");
+        run_all();
     }
 
     /// The model's `copy_send_refs`: copies that follow each other in their upload buffer and their destination are
