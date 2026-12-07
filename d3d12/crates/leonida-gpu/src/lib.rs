@@ -36,6 +36,8 @@ mod census;
 mod shown;
 pub mod classes;
 #[cfg(windows)]
+mod compiler;
+#[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
