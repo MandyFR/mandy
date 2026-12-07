@@ -92,6 +92,12 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   diagnostics) and the flip's (`check`) take the same list. Its test is the model's
   (`outside_stack_first_matches_reference_and_avoids_heap_alloc`, against the former `outside` over 500 random cases),
   as is the benchmark beside it (ignored, a release run by hand; not run here).
+- The model's `holding` and `card_buffer` read `FED` and `RANGE` with no lock now, not the feed's lock: nothing to port
+  here. Our counterpart of `holding` is `fed_for`, which answers `FED` without the feed's lock already (`MAKING` is
+  taken only while the copy is made, once); `holds`, `made` and `copy_holding` take no lock either; and `card_buffer`'s
+  one caller in the model is the heap view, not ported (below). Where ours differs (before this too): `FED` is set by
+  `fed_for` once the fill has published `RANGE`, where the model's `fill` sets it first, so `copy_holding` (no caller
+  here yet) answers none for a range the heap holds until the first `fed_for` has returned.
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
@@ -955,7 +961,11 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
     destructor are still reached on the title's threads with the switch on (`shadow` `TITLE`, `MERGE_WAS`, `watch`
     `FOUND`, and `shadow` `FOUND_WINDOWS` with `LEONIDA_QUICK_FIND_WINDOWS=1`): not changed here.
   - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
-    such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
+    such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers. The model's `heapfeed::send`
+    since sends its copies borrowed (`copy_send_refs`, no clone of either buffer a copy) and takes its pieces with
+    `take_queued_pieces`, as its `take_for_send`: ours has only the one send, whose copies were borrowed already
+    (`texsend::copies_send`), and `take_for_send` takes the pieces with `take_queued_pieces` (see the feed's join, in
+    "Graphics heap" above).
 
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 
