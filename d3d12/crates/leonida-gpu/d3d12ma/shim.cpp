@@ -93,12 +93,13 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 }
 
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
-// answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
-// `d3d12ma_texture`'s, without the 4.
+// answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `heap` and
+// `how` as `d3d12ma_texture`'s, `how` without the 4.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, ID3D12Heap** heap, UINT32* how) {
     *texture = nullptr;
+    *heap = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
@@ -124,6 +125,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    if (SUCCEEDED(hr)) {
+        *heap = piece->GetHeap();
+        (*heap)->AddRef();
+    }
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
     if (FAILED(hr) && *texture) {
@@ -138,11 +143,14 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
-// device said it places on 4 KiB and then does not is placed at the default alignment.
+// device said it places on 4 KiB and then does not is placed at the default alignment. `heap` is
+// the heap the texture is placed in, with a reference the caller releases (ours, not the model's:
+// the layer waits once for each heap until it is mapped, `leonida_gpu::texheap::mapped_once`).
 extern "C" HRESULT d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+                                           ID3D12Heap** heap, UINT64* bytes, UINT32* how, UINT64* saved) {
     *texture = nullptr;
+    *heap = nullptr;
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
@@ -151,7 +159,7 @@ extern "C" HRESULT d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, heap, how))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -159,7 +167,7 @@ extern "C" HRESULT d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, state, grow, texture, heap, how);
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
