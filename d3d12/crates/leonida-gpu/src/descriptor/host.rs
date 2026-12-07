@@ -512,6 +512,21 @@ pub(crate) fn show_new_later() -> bool {
 /// kind can: their generations carry the kind's bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
 
+/// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
+///
+/// Taken from the other PC port of the same title (GPL-3.0-or-later, credited in the README).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum By {
+    /// The title's write of the slot's record (a device call that makes or
+    /// copies a view), on the thread that writes.
+    Write,
+    /// A draw that reads the slot through a table, or a pass for one.
+    Draw,
+    /// A submission's drain, after the fills it sends ahead of its lists
+    /// (`super::mirror_now`).
+    Drain,
+}
+
 /// Slots [`show_new_later`] holds back now: heap, slot, record.
 static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
     std::sync::LazyLock::new(Default::default);
@@ -3924,7 +3939,7 @@ impl HostHeap {
     }
 
     /// Makes host slot `index` from the record at `handle` again: the record is taken for changed whether it is or not.
-    pub(crate) fn remake(&self, index: u32, handle: u64) {
+    pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         {
             let _held = self.made.lock(index);
             self.quick_is(index, 0);
@@ -3932,7 +3947,7 @@ impl HostHeap {
             let shown = self.made.get(index).unwrap_or(0);
             self.made.set(index, if crate::event_memory::on() && shown != 0 { REMADE_AWAY } else { 0 });
         }
-        let _ = self.mirror(index, handle, false);
+        let _ = self.mirror_by(index, handle, by);
     }
 
     /// Whether host slot `index` shows a view or holds a host resource for one: what a free of the title's slot
@@ -5040,6 +5055,12 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
+    }
+
+    /// [`HostHeap::mirror`], made `by` a write of the record, a draw or a submission's drain.
+    pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
+        let for_draw = by == By::Draw;
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -5143,10 +5164,34 @@ impl HostHeap {
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
-            // here when a draw reads the slot through a table.
+            // here when a draw reads the slot through a table. One the title fills and has stated written does
+            // not wait: the copy is made here, and its making queues its fill from the statement ahead of the
+            // next submission's lists (`crate::texevents` `object_made`); until then the copy holds the zeros a
+            // null slot reads. Not inside a submission's drain, whose lists that fill would be sent behind:
+            // there the slot waits and the next submission makes copy and slot (`super::stated_late`).
             let waiting = if for_draw { None } else { view.waiting_texture() };
+            let waiting = waiting.filter(|&texture| {
+                let object = texture as crate::object::This;
+                if !crate::resource::title_fills(object) || !crate::texevents::object_told(object) {
+                    return true;
+                }
+                if by == By::Drain {
+                    super::stated_late(texture);
+                }
+                #[cfg(feature = "diagnostics")]
+                super::MAKINGS[if by == By::Drain { super::COPY_LEFT_BY_DRAIN } else { super::COPY_AT_WRITE }]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                by == By::Drain
+            });
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
+                // A statement recorded between the question above and the slot's waiting found no slot to make
+                // the copy for (`crate::texevents` `feed`): asked again now that the slot waits, and the next
+                // submission makes the copy.
+                let object = texture as crate::object::This;
+                if by != By::Drain && crate::resource::title_fills(object) && crate::texevents::object_told(object) {
+                    super::stated_late(texture);
+                }
             }
             // A view of a mip handle the registry judged is made now, wherever it is made, as for a draw
             // ([`is_handle_slot`]): it names no title memory for a draw to wait for or bring up to date.
@@ -9818,7 +9863,7 @@ mod handle_slot_tests {
         assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at)), first), "made for a draw");
         let second = registry_shows(handle, &view);
         assert_ne!(first, second, "a new host texture");
-        heap.remake(1, at);
+        heap.remake(1, at, By::Drain);
         assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at)), second), "made again at the exchange");
     }
 
