@@ -33,7 +33,9 @@ CENSUS = re.compile(
     r"indirect-clamp: frames=(\d+) passes=(\d+) per_frame=(\d+) batched=(\d+) single=(\d+) with_count=(\d+) "
     r"by_reason\{([^{}]+)\} by_kind\{([^{}]+)\}"
 )
-REASONS = {"in_place", "off", "records", "count", "no_batch", "no_room"}
+REASONS = {"in_place", "card_side", "off", "records", "count", "no_batch", "no_room"}
+# Lines of runtimes from before card-side copies clamped alone were counted apart (in in_place).
+REASONS_BEFORE_CARD_SIDE = REASONS - {"card_side"}
 KINDS = {"draw", "indexed", "dispatch", "mesh"}
 METRIC = dict(ab_cpu.METRICS)
 PHASE_FRAMES = re.compile(r": (\d+) " + METRIC["frame_ms"]
@@ -89,14 +91,14 @@ def parse_frames(lines):
     return ids, times
 
 
-def counters(text, names):
+def counters(text, *names):
     fields = {}
     for item in text.split(","):
         match = re.fullmatch(r"\s*([a-z_]+)=(\d+)\s*", item)
         if not match or match[1] in fields:
             raise ValueError("malformed or duplicate counter")
         fields[match[1]] = int(match[2])
-    if fields.keys() != names:
+    if not any(fields.keys() == accepted for accepted in names):
         raise ValueError("unexpected counter names")
     return fields
 
@@ -106,7 +108,7 @@ def census_counts(text):
     if not match:
         raise ValueError("malformed census line")
     frames, total, per_frame, batched, single, with_count = map(int, match.groups()[:6])
-    reasons = counters(match[7], REASONS)
+    reasons = counters(match[7], REASONS, REASONS_BEFORE_CARD_SIDE)
     kinds = counters(match[8], KINDS)
     if (frames != BLOCK or total != batched + single or sum(kinds.values()) != total
             or sum(reasons.values()) != single

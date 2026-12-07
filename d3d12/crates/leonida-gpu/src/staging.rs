@@ -233,6 +233,10 @@ pub(crate) mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D12::*;
 
+    /// The bytes of an arena, and the most a piece cut from an arena takes, for the tests of the stagings' users.
+    pub(crate) const ARENA_BYTES: u64 = ARENA;
+    pub(crate) const PIECE_MOST: u64 = ARENA_PIECE_MOST;
+
     /// An arena of upload memory made on the software adapter, mapped, as [`Want::make`] makes one; and where the CPU
     /// writes it.
     pub(crate) fn warp_arena(device: &ID3D12Device) -> (Made, *mut u8) {

@@ -7548,6 +7548,8 @@ fn late_line(frames: f64) {
         // The buffer objects' miss count, the creations seen in the two heaps and the watched rings.
         #[cfg(feature = "diagnostics")]
         crate::event_bufobj::report(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::writers::report();
     }
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);
@@ -12214,6 +12216,13 @@ impl HostList {
     /// it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         self.deferred().readback_backs.extend(backs);
+    }
+
+    /// A test's delivery of the readback objects' copies recorded behind this list's submission (`read_backs`).
+    #[cfg(test)]
+    pub(crate) fn land_readbacks_for_test(&self) {
+        let backs = std::mem::take(&mut self.deferred().readback_backs);
+        crate::copyback::readbacks::land(backs);
     }
 
     /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's prelude allocator and list.

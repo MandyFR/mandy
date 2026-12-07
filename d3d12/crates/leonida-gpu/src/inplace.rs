@@ -109,6 +109,11 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Whether the buffer is a card-side copy that the layer fills itself, ahead of the submissions that read it
+    /// (event memory's fed heap and buffer objects, `crate::heapfeed` and `crate::objfeed`; `crate::heap_feed`;
+    /// `crate::heap_twin`), rather than title memory the card reads where the title has it ([`place_part`],
+    /// renderer port 1's `crate::port::place_in`).
+    pub(crate) card_side: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -125,7 +130,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, card_side: false })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -366,6 +371,12 @@ pub(crate) fn pages_under(at: usize, end: usize, pool: impl Fn(usize) -> bool) -
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    // Taken from the model's `titleviews` table's feed: its `shown` is a condition of feeding the heap
+    // (`crate::heapfeed::feeding`). Ours tells the views to this table, so it tells that one too, only with
+    // `LEONIDA_EVENT_MEMORY` on (default unchanged).
+    if crate::event_memory::on() {
+        crate::titleviews::mapped(at, len, section, offset);
+    }
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -386,6 +397,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    if crate::event_memory::on() {
+        crate::titleviews::views_gone(at, len);
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -1593,6 +1607,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// A buffer of 64 KiB placed at the start of a heap of its own in the software adapter's memory, in the form the
+    /// placements give: `card_side` as event memory's fed heap and buffer objects, not as title memory in place.
+    pub(crate) fn warp_placed(device: &ID3D12Device, card_side: bool) -> Placed {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: K64 as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let (mut heap, mut buffer): (Option<ID3D12Heap>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: plain creation on the software adapter, in the heap just made.
+        let gpu = unsafe {
+            device.CreateHeap(&desc, &mut heap).expect("a heap on the software adapter");
+            let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            device
+                .CreatePlacedResource(heap.as_ref().expect("a heap"), 0, &buffer_desc(K64 as u64, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .expect("a buffer placed in it");
+            buffer.as_ref().expect("a buffer").GetGPUVirtualAddress()
+        };
+        Placed { buffer: buffer.expect("a buffer"), heap: heap.expect("a heap"), gpu, bias: 0, card_side }
+    }
+
     /// The probe, whole, on the software adapter: the same calls the card
     /// gets. The runtime's and the kernel's rules hold there; the card's
     /// driver is what a run with `LEONIDA_INPLACE_PROBE=1` adds.
@@ -1632,6 +1668,7 @@ pub(crate) mod tests {
             let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
             let (start, len) = (base as u64 + K64 as u64 + 0x1230, 2 * K64 as u64 + 5);
             let placed = place_part(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert!(!placed.card_side, "the title's own memory, read by the card where the title has it");
             assert_eq!(placed.bias, 0x1230);
             assert_eq!(placed.gpu, placed.buffer.GetGPUVirtualAddress() + 0x1230);
             assert_eq!(placed.buffer.GetDesc().Width, 3 * K64 as u64, "the pages that hold the buffer");

@@ -176,7 +176,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     // SAFETY: a live buffer.
     let gpu = unsafe { card.buffer.GetGPUVirtualAddress() } + bias;
     crate::inplace::counted(window, len);
-    Some(crate::inplace::Placed { buffer: card.buffer.clone(), heap: card.heap.clone(), gpu, bias })
+    Some(crate::inplace::Placed { buffer: card.buffer.clone(), heap: card.heap.clone(), gpu, bias, card_side: true })
 }
 
 /// The card side of `object`, made if it has none: its whole range goes up with the feed's lock held, so an
@@ -420,6 +420,27 @@ mod tests {
         let Ok(first) = feed.staging.cut_with(20, crate::staging::tests::warp_arena(&device).0) else { panic!("cut") };
         let Ok(next) = feed.staging.cut(20) else { panic!("cut from the current arena") };
         assert_eq!((first.offset, next.offset), (0, 32));
+    }
+
+    /// With the switch on, title memory in a buffer object of the class is placed in the object's card side: a copy the
+    /// layer fills ahead of the submissions (`card_side`), whose indirect records are batched as a host copy's are
+    /// (`crate::draw`), not title memory the card reads in place. Alone in a child: the switch is read once, and the
+    /// class is the process's.
+    #[test]
+    fn a_buffer_objects_placement_is_card_side() {
+        const NAME: &str = "objfeed::tests::a_buffer_objects_placement_is_card_side";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "1")]);
+        }
+        assert!(crate::event_memory::on());
+        let Some(_host) = crate::host::host() else { return };
+        let bytes: &'static mut [u8] = Box::leak(vec![0u8; 0x1000].into_boxed_slice());
+        let start = bytes.as_ptr() as usize;
+        let object = Object::new(start, bytes.len(), 0x8, 0x4, crate::event_bufobj::Heap::WcHeap, false);
+        assert!(crate::event_bufobj::created(&object).is_empty());
+        let placed = place_for(start as u64 + 0x40, 0x100, false).expect("placed in the object's card side");
+        assert_eq!(placed.bias, 0x40);
+        assert!(placed.card_side, "a buffer object's card side, filled by the layer");
     }
 
     #[test]

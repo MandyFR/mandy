@@ -43,7 +43,12 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
   for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
   finished, as in the port. The
-  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued and
+  frame line `the fed graphics heap's copy queue per frame` (info, once a second at most) counts copies queued (in
+  diagnostics builds, of the fed heap's, "N pieces queued, H copies once adjacent ones were joined, X recorded": the
+  pieces its feed queued, one a range of an announcement cut around the card's own ranges or the first fill, the
+  copies they made once the feed joined adjacent ones, and those recorded once the copy queue joined them too; ours,
+  not the model's, `heapfeed::taken_since` and `copy_queue::heap_words`, so that a run shows how many could be
+  joined and were) and
   sent, megabytes, the copies and megabytes sent of each class (heap, objects, taken, pieces, the model's
   `COPY_COUNTS`), lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
   time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
@@ -61,6 +66,68 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   `used` count bytes, `Staging::taken` counts pieces, and `lie` (the check's line of where copies lie) compares
   offsets, not alignment. A test on the software adapter (`host::texsend`) sends two adjacent pieces of the feed as
   one copy from an upload offset not on 16 and reads the card buffer back; the copy engine of a card is not tested.
+- The feed joins such copies where they are queued, as the model's (`Feed::push_queued`, `can_coalesce_span`): a copy
+  cut from the same arena right after the copy queued last, whose piece begins where that one's ends in the upload
+  buffer and whose place begins where that one's ends in the card buffer, makes that copy longer, and `Queued::pieces`
+  counts the pieces it holds, so that the submission that takes it takes each of them from its arena
+  (`take_queued_pieces`, `Staging::taken` once a piece). A piece of a buffer of its own is never joined, nor two
+  copies with a gap between them in either buffer. Where ours differs: `pieces` is `pub(crate)`, the model's is private,
+  because a test of the send (`host::texsend`) makes a `Queued` itself; `can_coalesce_span` lets clippy's
+  `too_many_arguments` through (its nine arguments are the model's; our clippy denies warnings). In effect, with the
+  exact pieces above, every two adjacent announcements cut one after the other join, where the model's join only
+  where the first piece's length is a multiple of 16. The copy queue's own join (above) stays. For a plain run of
+  adjacent announcements it sent one copy already: the feed's join sends the same copy and bytes, and hands the copy
+  queue one copy instead of one an announcement, so its runs, sorts and joins go over fewer copies. It is not the
+  same in every case: the feed joins before the copy queue leaves out the copies later ones cover. Where a later
+  announcement covers part of a joined copy (a range announced again before the submission), the whole joined copy is
+  sent, and the later copy, which meets it, begins a run of its own: A and B adjacent, then A again, are 2 copies of
+  30 bytes in 2 runs (a barrier between them in one list, or a second list where the list takes no barrier), where
+  they were 2 copies of 20 bytes in 1 run (`host::texsend`,
+  `a_joined_copy_that_a_later_announcement_covers_in_part_is_sent_whole_in_a_run_before_it`); A, B, C, then B again
+  are 2 copies of 40 bytes in 2 runs, where they were 3 copies of 30 bytes in 1. Where an earlier copy overlapping
+  the second of two adjacent pieces made the copy queue split them into two runs, the join makes one copy fewer. The
+  card holds the same bytes in every case. The model's feed and copy queue do the same (its `push_queued` joins onto
+  the copy queued last whatever is announced after it, and its `copy_send_refs` leaves out covered copies after
+  that), only less often, its pieces touching only after a length that is a multiple of 16; ours follows it (no way
+  of not joining a copy that a later announcement will cover is known when it is joined). So an A/B of the join reads
+  the copy queue line's megabytes sent, copies left out, lists and sends, not only its copies. The check's line of
+  where copies lie (`lie`, `LEONIDA_EVENT_MEMORY=check`) counts the copies after the feed's join: its "at it, with
+  their upload pieces touching too" now counts only the pairs the feed could not join (another copy queued between
+  them), so it drops against a run before the join for the same title. Ours, not the model's: `push_queued` asks
+  `can_coalesce_span` before it compares the buffers, where the model compares them first; equal arenas mean one
+  buffer, whose interfaces compare by pointer, where two different buffers compare through `QueryInterface` on both
+  (the answer is the same). The model's tests are
+  ported as they are
+  (`heapfeed::queue_tests`, their simulated cuts rounded to 16 as the model's staging rounds; one comment line added
+  where a test names the model's `send`, which ours has not), with tests of ours on
+  the feed itself (`staging_tests`: adjacent ranges as one copy, a range apart or before as its own; each piece of a
+  joined copy taken by a submission's `take_for_send`, so that its arena is cut from again; those that use the
+  process's feed or flag empty both before and after, `TestFeed`) and on the send (`host::texsend`: eight adjacent
+  announcements are one copy handed to the copy queue and one sent).
+- The flag a submission asks first (`heapfeed::queued`) is stored only when the feed's queue turns non-empty, not at
+  every copy queued, and `take_for_send` returns at once when the queue is empty, before it takes pieces or clones the
+  card buffer (the model's). Both happen under the feed's lock, which also clears the flag with the queue emptied, so
+  the flag is never false with copies queued. The model's test with threads
+  (`queued_mirror_concurrent_append_and_drain_never_hides_nonempty_queue`) is a mirror of that protocol, not the feed
+  itself; ours are on the feed: `the_queued_flag_is_stored_only_when_the_queue_turns_non_empty`, and
+  `under_threads_every_piece_queued_is_taken_and_the_flag_is_down_only_with_the_queue_empty` (four threads queue
+  16,000 pieces in the process's feed while a fifth takes them when the flag is up). Since the flag is raised only by
+  an empty queue's first copy, a take that lowered it after letting the feed's lock go would hide the copies queued
+  meanwhile for good, where before the next copy queued raised it again; that test fails on such a take.
+- An announcement's range is cut around the card's own ranges (`outside`) into the model's stack-first list
+  (`OutsidePieces`: four pieces in place, more in a `Vec`), not a `Vec` an announcement, with an answer at once for a
+  range that ends before the first of the card's ranges or begins after the last; the reads' check (`compare`,
+  diagnostics) and the flip's (`check`) take the same list. The model's comment that announcements then never
+  allocate is corrected in ours: one cut into more than four pieces (across four or more of the card's ranges) still
+  does. Its test is the model's
+  (`outside_stack_first_matches_reference_and_avoids_heap_alloc`, against the former `outside` over 500 random cases),
+  as is the benchmark beside it (ignored, a release run by hand; not run here).
+- The model's `holding` and `card_buffer` read `FED` and `RANGE` with no lock now, not the feed's lock: nothing to port
+  here. Our counterpart of `holding` is `fed_for`, which answers `FED` without the feed's lock already (`MAKING` is
+  taken only while the copy is made, once); `holds`, `made` and `copy_holding` take no lock either; and `card_buffer`'s
+  one caller in the model is the heap view, not ported (below). Where ours differs (before this too): `FED` is set by
+  `fed_for` once the fill has published `RANGE`, where the model's `fill` sets it first, so `copy_holding` (no caller
+  here yet) answers none for a range the heap holds until the first `fed_for` has returned.
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
@@ -76,7 +143,8 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
     counts and lines do not say the stating event (the lines that said a range in full are left out, above), so
     nothing would read it.
   - `heapfeed::flipped` does not call `passrec::flip`: ours has no `passrec` module (the model's per-pass recorder,
-    not ported). `Follow::flipped` returns no lines (the model returns those of the ranges it says in full, left out
+    not ported: 2,080 lines, called from `draw` (7 sites), `host`, `list`, `queue` and the input module's key; left out of
+    the small gaps). `Follow::flipped` returns no lines (the model returns those of the ranges it says in full, left out
     above).
   - `CHECKED` has 5 counters, not the model's 4: besides flips, differing bytes, their pages and those in the card's
     own ranges, ours counts the differing bytes that lie in ranges a list's binds read since the flip before
@@ -106,13 +174,18 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   `host/place`, `host/card_steps`, `hwrt`, `memory`), and `heapfeed` has `Binding` (the program whose stage binds), `Submitting`
   (the title queue of the submission) and `Released` (a part a queue held), with a line by reader. Differences: the model's
   `fed_read` is `HostList::defer_refresh` noting the range itself here; the model's report on top of `Ask` (the units of a
-  batch with their reservations, creations and bytes said written, 39 KB) is not ported; stages are named "compute" and
+  batch with their reservations, creations and bytes said written, 39 KB, about 700 lines that read `regions::base_of`,
+  `wcheap::states` and `bufobj::seen`, which ours does not have in that shape) is not ported; stages are named "compute" and
   "graphics stage" (ours has no stage kind at the bind), and `Submitting` is set at the title queue's `ExecuteCommandLists`
   and at a held part's release, so a submission posted to another thread (`queue::behind`) has no queue known; `refresh_exact`
   (the model's by-size step) does not exist here.
-- Not ported: `titleviews::shown` as a condition of feeding (the runtime's views must show all the heap's memory) and
-  `safecopy::copy_known` for the feed's takes (ours reads through `host::read_into`, which is `safecopy::copy` with the
-  kernel's read as the fall back: the same effect where the runtime's views are as expected, no check that they are).
+- `titleviews::shown` is a condition of feeding as the model's (`heapfeed::feeding`: the runtime's views must show all
+  the heap's memory, else the heap is not fed, said once). Where ours differs: the runtime tells its views to `inplace`
+  (`title_memory_view`, `views_gone`), not to `titleviews`, so with `LEONIDA_EVENT_MEMORY` on those two also keep the
+  `titleviews` table (`titleviews::mapped`, the table's part of the model's `title_memory_view`; the call into the
+  write watch stays `inplace`'s, once). Not ported: `safecopy::copy_known` for the feed's takes (ours reads through
+  `host::read_into`, which is `safecopy::copy` with the kernel's read as the fall back: the same effect where the
+  runtime's views are as expected, no check that they are).
 - The layer's own writes into title memory go up to the card buffer as announcements do (`heapfeed::layer_wrote`,
   `Event::Layer`): the values a list writes when it has run (`queue::Written::write`, as the model), what shaders wrote
   put back (`shadow::put_changed`, which also makes a buffer object of the class there leave it), and a title copy
@@ -124,7 +197,11 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   bytes, never fewer). The other places where the layer writes title memory (`land`, `texback`, the placed buffers' CPU copy,
   `host/place`) announce too, the way the model's `our_write` does (the buffer object class there leaves it, the fed heap
   is told); the readbacks of the model's `copyback` are not here (see the taken buffers below).
-- `CopyMemoryToMemoryX` not placed is, with the switch on, a buffer copy's step (`list::memory_copy`), so its destination is announced (`layer_wrote`) as `CopyBufferRegion`'s; the model copies a side in the fed heap on the card (`copy_owned`), ours keeps title memory the heap's truth outside the card's own ranges (a source there is not closed). The rest of the model's `copy_owned` is ported for this call only (`list::memory_sides`, `HostList::copy_on_card`): a side the GPU owns (`regions::owned`) or a piece is copied on the card between the sides' host copies (none holding a side: not done, `regions::Refused::Copy`), a source in one buffer object of the class too (falling back to the buffer copy's step), after a destination object leaves the class; a copy partly over a taken buffer stays in title memory, counted (`Refused::CopyPart`). Where ours differs: the fed heap is no card side, and a buffer-object source into it stays a buffer copy's step (title memory is that heap's truth here), but an owned or piece source into it is copied on the card into the heap's card buffer only (not title memory, so a later announcement over the range writes over it); like the model, no ordering step is recorded for later title-memory steps of the same list that read the destination; `CopyBufferRegion` and `CopyResource` do not take this path yet; only unit tests of the choice (no list on the software adapter), no in-game run.
+- `CopyMemoryToMemoryX` not placed is, with the switch on, a buffer copy's step (`list::memory_copy`), so its destination is announced (`layer_wrote`) as `CopyBufferRegion`'s. The model's `copy_owned` is ported for this call and, as in the model, for `CopyBufferRegion` and `CopyResource` between two buffers (`list::title_copy`, reached through `list::region_copy` and `list::buffers_copy`; `list::memory_sides`, `HostList::copy_on_card`): a side the GPU owns (`regions::owned`) or a piece is copied on the card between the sides' host copies (none holding a side: not done, `regions::Refused::Copy`), a source in one buffer object of the class too (falling back to the buffer copy's step), after a destination object leaves the class; a copy partly over a taken buffer stays in title memory, counted (`Refused::CopyPart`). As in the model, the two buffer calls take it with the switch off too, where no memory is owned, no piece open and no object in the class, so they stay buffer copy steps. `CopyResource` between textures stays on its own path (a host `CopyResource`), as in the model. Like the model, no ordering step is recorded for later title-memory steps of the same list that read a destination written on the card.
+  Where ours differs:
+  - The fed heap is no card side: the model copies a side there on the card, ours keeps title memory the heap's truth outside the card's own ranges (a source there is not closed). A buffer-object source into it stays a buffer copy's step, but an owned or piece source into it is copied on the card into the heap's card buffer only (not title memory, so a later announcement over the range writes over it).
+  - Not ported, a gap (not forced by our runtime): the model's `CopyBufferRegion` first asks its ray-tracing post-build slots (`rt::size_copied`): an 8-byte copy from a slot it answered is replaced by a write of the host's compacted size into the destination once the list has run, which the title then reads through `Map`. Ours has no `rt` module; `hwrt.rs` answers a post-build request itself (`HwRtManager::emit_postbuild`, `postbuild_answer`: the size told at prebuild for compacted and current size, written with `WriteBufferImmediate` into the slot's host copy and declared written by the card, `Shadow::gpu_writes`), but nothing in it looks at the title's later copy of the slot. That copy is then a plain title copy with no size check: on the card, after the answer in the same list, if a side is owned memory or a piece; otherwise a buffer copy's step at submission, which reads the slot's title memory before the card's answer has gone back there (a stale or zero size for that readback). Whether the slot or the readback destination is taken memory with the switch on (readback objects are taken, `wcheap` `take_rule`, `copyback::readbacks`) is a hypothesis, not measured.
+  - Checks: unit tests of the choice (`memory_sides`) and of the routing of the three calls (`title_copy`, `region_copy`, `buffers_copy` with a recording sink and test buffers); `ListCopies` itself (its forwards to `HostList::copy_on_card` and `buffer_copy`) and the destination's announcement at submission are not tested (no list on the software adapter); no in-game run.
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not
@@ -202,18 +279,23 @@ without the switch nothing is placed). Where ours differs from the model followe
     other buffer events are, not from `heap_layout`; each is optional as the object rings' is (without it, its
     rings' members are mirrored).
   - Not ported and needed by the model's other consumers: `cardzones` (profiler zones, 41 KB: nothing in `take`
-    depends on it) and `writers` (the write-fault chains, 20 KB, diagnostics). `bufobj::rings` and `bufobj::seen`
-    (the ring watch and the per-creation table) are ported (below).
-- No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,
-  uploads and leaves, and the buffers taken.
+    depends on it). `writers` (the write-fault chains, diagnostics) is ported (below), and `bufobj::rings` and
+    `bufobj::seen` (the ring watch and the per-creation table) are ported (below).
+- **The writers diagnostics** (`crate::writers`, diagnostics builds only): the model's write-fault tables, its
+  root-view binder table, `bufobj::Object::left_words`, `wcheap::lock_open_at`, `regions::base_of` and the guard
+  faults of `watch`. With `LEONIDA_WRITERS=1`, blocks of write-watched title memory are made read-only after a
+  refresh so their first writer faults and is named; binders of root views are walked at every bind. Its final
+  ranges are not ported: a write is told as inside an open lock or outside any, and `AT_FINAL`/`AT_OURS` stay zero.
+  The check hashes that need those final ranges are still not here; the frame lines (`event_bufobj::line`,
+  `wcheap::line`) count creations, uploads and leaves, and the buffers taken.
 - **The per-creation table and the ring watch** (`event_bufobj::seen`, `event_bufobj::rings`, diagnostics builds
   only, ported from the model's `bufobj::seen` and `bufobj::rings` as they are at 459db13). `seen` keeps every
   creation in the two heaps with what became of it (registered in a heap, left out and why, a texture, not decided),
   the creator's bind, mem_flags and ring membership (`wcheap::creation_under_way`) and its chain (the object's, kept
   on `event_bufobj::Object` in diagnostics builds as the model's is): told by `wcheap::created` (the model's
   `object_created`) and `wcheap::created_borrowed`, taken out by `wcheap::released` and `wcheap::buffer_releasing`.
-  Its `holding`, `meeting`, `pieces`, `Desc` and `Kind` are what the write-fault tables of `writers` read; nothing
-  calls them yet. Its misses come from the model's miss count, ported with it (`event_bufobj::{Miss, counts_miss,
+  Its `holding` and `meeting` are what the faults of `writers` read; its `pieces` and the rest of the model's
+  consumers are still unwired. Its misses come from the model's miss count, ported with it (`event_bufobj::{Miss, counts_miss,
   missed}`, fed by `shadow::lookup` where no registered buffer holds an ask: `shadow::missed`, as the model's, with
   `crossing_of` and `count_miss`). `rings` reads
   the title's thread state at each open of the two watched rings' write lock (`wcheap::watch_rings`,
@@ -301,8 +383,14 @@ watching. Where ours differs:
   the shared CRT's only slot, the title then aborts with 0xC0000409 before its first frame); AGENTS.md forbids it in the
   runtime.
 - `Out::Readback` (the class's reason) stands for the model's `Out::ReadbackObject`.
-- Not ported: the model's hardware test of the object (`readbacks/tests.rs`, needs `barriers` and a device); three
-  tests of the registry and the close's hash stand in.
+- The model's hardware test of the object is ported (`copyback/readbacks/hardware_tests.rs`,
+  `readback_write_ranges_on_hardware`, `#[ignore]`d: it needs a hardware D3D12 adapter, as the crate's other tests of
+  a card are). Where ours differs: no `barriers::wait(&list, Wait::CopyAfter)` after each write (ours has no such
+  call: the test's lists hold copies only, and each submission is waited for); `regions::reserved` has no `fixed`
+  argument; `Host::upload_buffer` takes no pool; `copyback::behind` has no `moved` out-parameter; the delivery is
+  `HostList::land_readbacks_for_test` (taken from `read_backs`); the event memory is switched on for the test's
+  thread (`event_memory::ON_IN_TEST`). Not run here (no card used); it compiles under clippy's `--all-targets`. Three
+  tests of the registry and the close's hash stand in for it where no card is.
 - The buffer `title_hash` reads title memory into is a table under a lock indexed by the thread's id (`SCRATCH`, at
   most 64 buffers), taken out for a hash and put back after it, as the texture block's read buffer (`texevents`
   `READ`); the model's is a `thread_local!` with a destructor. `title_hash` runs on the title's threads (a creation, a
@@ -509,9 +597,9 @@ of every texture the title loaded), and they are placed together: `LEONIDA_EVENT
 - **Our `texture.rs`** (6,103 lines against the model's 549) was matched for the calls `texevents` makes; the
   differences are listed in "Texture block, steps 1b and 2" (`HostTexture`'s `fed`/`feed`, no layout table).
 - **Still missing:**
-  - `writers` is the call-chain helper only (63 lines here, 469 in the model): its write-fault tables need
-    `bufobj::seen` and the rings' open-lock watch, ported (`event_bufobj::{seen, rings}`, "Buffer objects" above),
-    and `bufobj::Object::left_words`, `wcheap::states`, `regions::base_of` and the guard faults of `watch`, not.
+  - `writers` is ported, including its fault tables, its root-view binder table, `bufobj::Object::left_words`,
+    `wcheap::lock_open_at`, `regions::base_of` and the guard faults of `watch`. The model's final ranges are not:
+    a write there is told as inside an open lock or outside any, and `AT_FINAL`/`AT_OURS` stay zero (module header).
   - `titleviews` is in the build and not fed (the views of the title's physical pages stay `inplace`'s), and the
     model's calls from `watch` into the block are not made ("Texture block, step 3 (end)").
   - `planes` (the model's drawing of the title's display planes into the window's back buffer at a present) is not in
@@ -606,8 +694,8 @@ writing}`, `resource::{evented, creation, addressed, shape, textures_at, lock_ex
 (diagnostics-only in ours), `wcheap::states`, `bufobj::{holding, rings, seen}`, `leonida_core::i18n`), and calls the
 other way, from the title's creation and release paths in `resource` into the block (`object_created`, `object_made`,
 `object_released`, `object_mapped`/`unmapped`, `mips::{is_handle, object_asked, arena_texture, object_gone}`,
-`Backing::Handle`), which are the real integration. `writers` keeps only the call-chain helpers (its fault tables need
-`bufobj::seen` and the rings' watch, now ported, and more: "no writers diagnostics" above).
+`Backing::Handle`), which are the real integration. `writers` is ported too; its final-range states stay out, as its
+module header says.
 
 ## Texture block, steps 1b and 2: the block's files in the build, not yet called (`leonida-gpu`)
 
@@ -821,12 +909,14 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
 - The condition that keeps a slot shown for a record that names another texture is `shown == REMADE_AWAY` only: the
   other half, `shown != 0 && shown == key`, could not be true there (the making is inside `shown != key`). The model keeps
   the slot by `again && prev_made == key`, a different shape of the same decision (ours has no `again`).
-- Not ported, with what is missing: the model's `By::Drain` (who makes a slot: a draw, a write or the submission's drain),
-  `stated_late` and the counts `COPY_LEFT_BY_DRAIN` / `COPY_AT_WRITE`. They rest on `mirror_by`, which ours does not have
-  (ours asks `for_draw`); with them a texture the title fills and has stated written is copied at the slot's making
-  outside a drain, and left to the next submission inside one. Ours makes that copy as the registry asks
-  (`crate::texevents` `object_made`), and `wait_for` is ported (a slot of a texture with no host copy waits). The
-  difference is a copy made one submission later in a drain; no data is lost.
+- `By::Drain` is ported (`descriptor::host::By`: `Write`, `Draw`, `Drain`; `HostHeap::mirror_by`, which `mirror` calls with
+  `Draw` or `Write`; `descriptor::mirror_now` and `remake`, which the drain's callers make by `Drain`), with `stated_late`
+  (`descriptor::STATED_LATE`, taken first by `make_waiting`) and the counts `COPY_AT_WRITE` / `COPY_LEFT_BY_DRAIN`
+  (diagnostics). A texture the title fills and has stated written no longer waits when its slot is made at the title's
+  write: its copy is made there, and left to the next submission inside a drain, as the model's. Where ours differs:
+  the model's `mirror_by` is called by the model's `mirror` of its own heap; ours is `HostHeap::mirror_by` under our
+  `mirror(index, handle, for_draw)`, the callers that pass `for_draw` unchanged; the report line of `MAKINGS`
+  (`makings_line`) is not ported (the counts are).
 - The thread-local notes of the block (`mips` `NOTES`, `ARENA_NOTES`, `texevents` read buffer, `nullviews`' stage) are
   tables under a lock indexed by the thread's id, because a `thread_local` with a destructor is a measured runtime trap
   (the loader's thread-exit callback takes the shared CRT's only slot, the title then aborts with 0xC0000409 before its
@@ -1068,8 +1158,14 @@ may not fit: the store reached 5.8 GB on a 24 GB card and about 4 GB on an 8 GB 
     table is chosen by the thread's id over 4, as Windows thread ids are multiples of 4). Other `thread_local`s with a
     destructor are still reached on the title's threads with the switch on (`shadow` `TITLE`, `MERGE_WAS`, `watch`
     `FOUND`, and `shadow` `FOUND_WINDOWS` with `LEONIDA_QUICK_FIND_WINDOWS=1`): not changed here.
-  - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
-    such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
+  - Not ported (measured against the model's code, left out as a second send path of several hundred lines: a switch,
+    `pieces_send`, `small_send`, `heapfeed::send` and `copy_send` apart, and the `opt` argument of the copy runs' emit):
+    the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
+    such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers. The model's `heapfeed::send`
+    since sends its copies borrowed (`copy_send_refs`, no clone of either buffer a copy) and takes its pieces with
+    `take_queued_pieces`, as its `take_for_send`: ours has only the one send, whose copies were borrowed already
+    (`texsend::copies_send`), and `take_for_send` takes the pieces with `take_queued_pieces` (see the feed's join, in
+    "Graphics heap" above).
 
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 
@@ -1531,3 +1627,16 @@ but one with raw twins, where the first part stays.
     - Two lints: `make_kept` and `Mine::frame` return the model's `Result<_, Got>` whole, with
       `allow(clippy::result_large_err)`; `fed_bytes` uses `saturating_add` where the model's `checked_add` falls back
       to the most (same value).
+  - The model's per-thread set of views of per-frame memory is a `thread_local!` of an `Arc` (a destructor): ours is a
+    table under a lock indexed by the thread's id (`descriptor/stage.rs` above: `MINES`), as the other thread notes of
+    the block are, because a `thread_local` with a destructor is a measured runtime trap (the loader's thread-exit callback takes the shared
+    CRT's only slot, the title then aborts with 0xC0000409 before its first frame); AGENTS.md forbids it in the runtime.
+  - The model's two seqlock tests of the readbacks (`compare_seqlocked`, `test_readback`) are not taken: the code they
+    test is not in our `readbacks.rs` (the readbacks here take no seqlock), so there is nothing to run them against.
+  - `heapfeed::NOT_FED` is sticky, as the model's: a `feeding` the runtime's views refuse (`titleviews::shown` false)
+    cuts the heap off for the session. A heap cut off by one early refusal can cost performance; it cannot show a
+    wrong image, as the heap is then read the way it was before the feed.
+  - The tests of `titleviews::shown` (contiguous views, a gap, a start outside, a length of 0, `views_gone`) are an
+    addition to the model, which has none.
+  - No test of `mirror_by` in `By::Drain` (the slot waits and `stated_late` is filled): it needs a made `HostHeap`
+    (a Vulkan device) and a texture the title fills and has stated written, so it is for the card test.

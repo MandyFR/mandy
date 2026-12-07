@@ -903,6 +903,9 @@ pub(super) fn report(frames: f64) {
     );
 }
 
+#[cfg(all(test, windows))]
+mod hardware_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
