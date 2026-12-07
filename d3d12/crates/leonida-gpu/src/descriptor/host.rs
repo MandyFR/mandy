@@ -8126,15 +8126,33 @@ mod tests {
         // SAFETY: a live buffer.
         let base = unsafe { buffer.GetGPUVirtualAddress() };
         heap.constant_at(1, &buffer, base + 512, 100);
-        // The same view made by the host in a heap of ours the card does not see, to compare the bytes with.
-        let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+        let step = heap.step as usize;
+        let (Some(ours), Some(want)) =
+            (slot_bytes(heap.cpu(1), step), raw_view_bytes(host, &buffer, 512 / 4, constant_bytes(100) / 4, step))
+        else {
+            return; // descriptors the processor cannot read here
+        };
+        assert_eq!(ours, want, "the slot holds a raw view of the constants");
+    }
+
+    /// The `step` bytes of the descriptor at `at`; none where the processor cannot read descriptors.
+    fn slot_bytes(at: D3D12_CPU_DESCRIPTOR_HANDLE, step: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; step];
+        crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
+    }
+
+    /// The bytes of a raw view of `elements` dwords of `buffer` from dword `first`, made by the host in a heap of ours
+    /// the card does not see, to compare a slot's bytes with ([`slot_bytes`]).
+    fn raw_view_bytes(host: &crate::host::Host, buffer: &ID3D12Resource, first: u64, elements: u32, step: usize) -> Option<Vec<u8>> {
+        // SAFETY: plain heap creation.
+        let reference: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 NumDescriptors: 1,
                 ..Default::default()
             })
-        };
-        let Ok(reference) = made else { return };
+        }
+        .ok()?;
         // SAFETY: a live heap.
         let at = unsafe { reference.GetCPUDescriptorHandleForHeapStart() };
         let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -8143,21 +8161,42 @@ mod tests {
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: 512 / 4,
-                    NumElements: constant_bytes(100) / 4,
+                    FirstElement: first,
+                    NumElements: elements,
                     StructureByteStride: 0,
                     Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                 },
             },
         };
         // SAFETY: a live buffer and a slot of a heap of ours.
-        unsafe { host.device.CreateShaderResourceView(&buffer, Some(&raw), at) };
+        unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), at) };
+        slot_bytes(at, step)
+    }
+
+    /// The lists' slot of a view heap (`Reserved::lists`) holds a raw view of the
+    /// whole lists of view slots: the one-view table `t<SLOT_TABLES>` every table descriptor is read through. A null
+    /// view there reads 0 at every word, the title's slot 0 for every table. The two slots after it stay null.
+    #[test]
+    fn the_lists_slot_holds_a_raw_view_of_the_lists() {
+        let (Some(host), Some(tables)) = (host(), lists_tables()) else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let null = leonida_shader::emit::view_heap_limit();
+        let r = reserved_slots(null);
         let step = heap.step as usize;
-        let (mut ours, mut want) = (vec![0u8; step], vec![0u8; step]);
-        if !crate::host::read_into(heap.cpu(1).ptr as *const u8, &mut ours) || !crate::host::read_into(at.ptr as *const u8, &mut want) {
+        let bytes = |slot| slot_bytes(heap.cpu(slot), step);
+        let words = leonida_shader::emit::SLOT_STRIDES_COUNT;
+        let (Some(lists), Some(want), Some(nothing)) = (bytes(r.lists), raw_view_bytes(host, &tables.lists.0, 0, words, step), bytes(null))
+        else {
             return; // descriptors the processor cannot read here
-        }
-        assert_eq!(ours, want, "the slot holds a raw view of the constants");
+        };
+        assert_ne!(want, nothing, "(a raw view is not a null one)");
+        assert_eq!(lists, want, "the lists' slot holds a raw view of them, every word");
+        assert_eq!(bytes(r.title_limit), Some(nothing.clone()), "the end of the title's slots is null");
+        assert_eq!(bytes(r.heap_view), Some(nothing), "the heap view is null");
     }
 
     /// The staged region (`super::stage::use_region`) is the end of a view heap's dynamic slots: the model's 2^18
