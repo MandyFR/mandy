@@ -3362,6 +3362,70 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
     }
 
+    /// A stage that reads its tables through the lists is given, in the root signature the host makes for it, the
+    /// lists at its parameter of `t<SLOT_TABLES>` as a one-view table of their raw view in the bound view heap
+    /// (`host::HostHeap::lists_handle`), and the shifts of raw views at its parameter of `t<SLOT_SHIFTS>` as a root
+    /// view (`host::lists_tables`). Read from what the roots' cache knows the list was given: nothing runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_stage_reading_tables_is_given_the_lists_and_the_shifts() {
+        use crate::rootcache::Kind;
+        use leonida_shader::emit::{HostShader, SLOT_SHIFTS, SLOT_TABLES};
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        if !crate::rootcache::on() {
+            return; // (what is read here is the roots' cache)
+        }
+        let tables = host::lists_tables().expect("the lists of a host");
+        // A compute stage that reads both and nothing else; its code does nothing, and no dispatch is made.
+        let code = crate::host::compile("[numthreads(1, 1, 1)] void main() {}", windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("an empty program");
+        let shader = crate::pipeline::Shader::translated_for_test(
+            "compute",
+            HostShader {
+                stage: leonida_shader::HwStage::Cs,
+                dxil: code,
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                slot_views: Vec::new(),
+                constant_reads: Vec::new(),
+                mesh_out: None,
+                ray_queries: Default::default(),
+            },
+        );
+        let p = crate::pipeline::host::HostPipeline::new(&[shader], None).expect("a host pipeline");
+        let param = |slot| p.stages[0].root_srvs.iter().find(|r| r.0 == slot).map(|r| r.1).expect("a root parameter");
+        let list = device.new_list().expect("a host list");
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 4,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let none = Placement {
+            address: 0,
+            size: 0,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, none, &mut h), S_OK);
+        let lists = heap(h).host().and_then(|host| host.lists_handle()).expect("the view heap's lists");
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        assert!(state.bind(&list, &p, true), "the stage is bound");
+        let cache = state.roots_cache();
+        assert!(cache.holds(true, Kind::Table, param(SLOT_TABLES), lists.ptr), "the lists: a one-view table of their raw view");
+        assert!(cache.holds(true, Kind::Srv, param(SLOT_SHIFTS), tables.shifts.1), "the shifts: a root view of them");
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
     /// The list of ours ahead of a frame (`crate::draw::passes_ahead`) is
     /// recorded for the view heap a draw had set while the title has it, and
     /// a heap the title lets go of is no longer looked at.

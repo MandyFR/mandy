@@ -9261,6 +9261,14 @@ impl State {
 }
 
 #[cfg(test)]
+impl State {
+    /// For the tests: what the roots' cache knows the host list was given.
+    pub(crate) fn roots_cache(&self) -> &crate::rootcache::Cache {
+        &self.cache
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn test_state_for_table(heap: This, table: u64) -> State {
     let mut state = State::default();
     state.heaps[0] = heap as usize;

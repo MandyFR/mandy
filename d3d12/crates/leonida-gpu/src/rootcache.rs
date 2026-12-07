@@ -243,6 +243,12 @@ impl Cache {
         self.count(kind, true)
     }
 
+    /// For tests: whether root parameter `param` of a side was last given `value` by a call of `kind`.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, compute: bool, kind: Kind, param: u32, value: u64) -> bool {
+        self.sides[usize::from(compute)].given.get(param as usize) == Some(&Given { kind: kind as u8 + 1, value })
+    }
+
     /// Whether to record `IASetVertexBuffers(0, views)`.
     pub(crate) fn vertex(&mut self, views: &[VertexView]) -> bool {
         if !self.seen || views.len() > self.vertex.len() {

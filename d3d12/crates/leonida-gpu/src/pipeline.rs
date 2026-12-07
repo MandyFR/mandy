@@ -306,6 +306,34 @@ impl Shader {
         Some((cs, vs, layout))
     }
 
+    /// For the tests: a shader of `stage` whose translation is `host`, with no container and nothing it stores.
+    #[cfg(test)]
+    pub(crate) fn translated_for_test(stage: &'static str, host: leonida_shader::emit::HostShader) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: format!("test.{stage}"),
+            container: Vec::new(),
+            ambient: None,
+            translated: OnceLock::from(Some(Translated {
+                host,
+                threads: None,
+                used: Vec::new(),
+                tables: crate::draw::TablePlan::new(&[], &[]),
+                stores: false,
+                stores_by_address: false,
+                stores_past_views: false,
+                writes: false,
+                pack: None,
+                pack_logged: Default::default(),
+                picks: Default::default(),
+                bound: Default::default(),
+            })),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
+            of_builder: OnceLock::new(),
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
