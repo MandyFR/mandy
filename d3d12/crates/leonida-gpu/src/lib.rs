@@ -275,6 +275,12 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Reserves early write-watched arena space in [2^37, 2^40) and, when
+/// [`title_range::keep`] is not holding [4 GiB, 2^37 - 64 KiB), the low-window
+/// upload pool fallback; call after [`title_range::keep`] and before libraries
+/// load.
+#[cfg(windows)]
+pub use upload::reserve_space as reserve_upload_space;
 
 /// Leonida: the display's luminance `[min, max, max_full_frame]` in nits when `LEONIDA_HDR=1` and Windows shows
 /// the display in HDR (the title is then told HDR is enabled); `None` otherwise, and with the switch off the
