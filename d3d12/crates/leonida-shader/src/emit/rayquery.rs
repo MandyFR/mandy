@@ -42,6 +42,17 @@ pub(super) mod ray_flag {
     #[allow(dead_code)]
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    /// Every bottom level `leonida-gpu` `hwrt.rs` builds is triangles only (no AABB geometry),
+    /// and the lifted loops commit triangle candidates alone (the `CandidateType` guard), so a
+    /// query may tell the hardware to skip procedural primitives: its traversal can take the
+    /// triangle-only path.
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+}
+
+/// The constant flags a lifted query is allocated with: the ones its loop asked for, plus
+/// [`ray_flag::SKIP_PROCEDURAL_PRIMITIVES`] (the structures never hold procedural geometry).
+pub(crate) fn allocated_ray_flags(loop_flags: u32) -> u32 {
+    loop_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES
 }
 
 /// Whether the ray is one DXR defines (`LEONIDA_RAY_GUARDS=1`), in `block`: origin and direction
@@ -7773,7 +7784,7 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        let rq = self.s.allocate_ray_query(self.s.entry, allocated_ray_flags(q.const_ray_flags));
         self.rq_handles.insert(qidx, rq);
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),

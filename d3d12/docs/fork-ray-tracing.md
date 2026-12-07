@@ -44,7 +44,11 @@ measured the per-view walk at 97% of those copies' time while driving; not yet m
 Gaps, as written:
 
 - Only triangle candidates are committed: a candidate of an AABB (procedural) geometry is skipped, so such geometry
-  is never hit (`emit/rayquery.rs`, the `CandidateType` guard).
+  is never hit (`emit/rayquery.rs`, the `CandidateType` guard). Since every bottom level `hwrt.rs` builds is
+  triangles only, each lifted query is allocated with `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (0x200) on top of its
+  loop's own flags (`allocated_ray_flags`), so the card's traversal can take its triangle-only path. Like any
+  translator change it changes the translator's source hash, so the shader cache is re-made once after the update
+  (the ray-tracing programs' translation itself changes only by that flag).
 - Structure copies of a mode other than clone and compact (serialize, deserialize, visualization decode) are not
   done; the log says so once. A TLAS of instances by pointer (`ARRAY_OF_POINTERS`) is not built either.
 - Not spec-clean yet, from review: the compacted-size answer is written with `WriteBufferImmediate` into the
