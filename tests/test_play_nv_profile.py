@@ -1,6 +1,6 @@
-"""d3d12/scripts/play-nvidia.ps1, the NVIDIA shader heap block: a start with ray tracing on asks (through Windows'
-administrator prompt) to raise NVIDIA's shader heap when `leonida nv-profile --check` says it is not raised, and
-a start without ray tracing takes away the profile this script set. The block is run alone in Windows PowerShell
+"""d3d12/scripts/play-nvidia.ps1, the NVIDIA shader heap block: every start asks (through Windows' administrator
+prompt) to raise NVIDIA's shader heap when `leonida nv-profile --check` says it is not raised, with ray tracing or
+without, and never takes the profile away again. The block is run alone in Windows PowerShell
 with a stand-in for leonida.exe and for the elevated call, in temporary folders: no driver setting of this PC is
 read or changed."""
 
@@ -90,15 +90,20 @@ class NvProfileBlockTests(unittest.TestCase):
         self.assertFalse(self.mark.exists())
         self.assertIn("Not raised", ran["said"])
 
-    def test_without_ray_tracing_the_profile_this_script_set_is_taken_away(self):
+    def test_without_ray_tracing_it_asks_too(self):
+        ran = self.start(rt=False, check=1, vram_gb=8)
+        self.assertEqual(ran["asked"], ["nv-profile --mb 1024"])
+        self.assertEqual(self.mark.read_text(encoding="ascii").strip(), "1024")
+
+    def test_without_ray_tracing_the_profile_stays(self):
         self.mark.parent.mkdir(parents=True)
         self.mark.write_text("1024", encoding="ascii")
         ran = self.start(rt=False, check=0)
-        self.assertEqual(ran["asked"], ["nv-profile --remove"])
-        self.assertFalse(self.mark.exists())
+        self.assertEqual(ran["asked"], [])
+        self.assertTrue(self.mark.exists())
 
-    def test_without_ray_tracing_and_no_mark_nothing_is_asked(self):
-        ran = self.start(rt=False, check=0)
+    def test_without_ray_tracing_nothing_is_asked_on_other_cards(self):
+        ran = self.start(rt=False, check=2)
         self.assertEqual(ran["asked"], [])
 
     def test_the_switch_turns_it_off(self):

@@ -8126,11 +8126,11 @@ def run_gui() -> int:
                               "graphics when no upscaler was chosen. Off: the picture is stretched as before."))
 
         def ask_shader_heap(self, settings, card):
-            """PLAY with ray tracing on an NVIDIA card whose shader heap is still the driver's 512 MiB: says why it
-            matters and asks. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
+            """PLAY on an NVIDIA card whose shader heap is still the driver's 512 MiB, with ray tracing or without:
+            says why it matters and asks. Other cards answer NV_PROFILE_NO_NVIDIA and are never asked. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
             rights to raise it (`leonida nv-profile --mb`). No: this start goes on without asking (LEONIDA_NV_PROFILE=0).
             The extra variables for the start (None: nothing to add)."""
-            if not WINDOWS or not (settings.get("hardware_rt") or settings.get("ray_tracing")):
+            if not WINDOWS:
                 return None
             if card.get("known") and not card.get("nvidia"):
                 return None
@@ -8138,11 +8138,13 @@ def run_gui() -> int:
                 return None
             size = "2 GB" if (card.get("vram") or 0) > 8 * 1024 ** 3 else "1 GB"
             yes = messagebox.askyesno(
-                t("Ray tracing"),
-                t("Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a "
-                  "lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of "
-                  "its own. Windows asks for administrator rights once; nothing else changes, and a start without "
-                  "ray tracing takes it away again.\n\nRaise it now?", size=size))
+                t("NVIDIA shader memory"),
+                t("NVIDIA's driver keeps the game's compiled shaders in a shader memory of 512 MB by default. The "
+                  "game fills it after some 2,000 shaders: sooner with ray tracing, but also in a long session "
+                  "without it. Once it is full, the game stops with a lost device (0x887A0005).\n\nThis is why Mandy "
+                  "now asks on every NVIDIA card, not only with ray tracing: it can raise this memory to {size} for "
+                  "this game, in a driver profile of its own. Windows asks for administrator rights once; nothing "
+                  "else changes, and it stays until `leonida nv-profile --remove`.\n\nRaise it now?", size=size))
             return None if yes else {"LEONIDA_NV_PROFILE": "0"}
 
         def build_d3d12_row(self, card):
