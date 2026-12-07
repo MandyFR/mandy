@@ -540,7 +540,12 @@ unsafe impl Send for Aside {}
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     #[cfg(test)]
-    MAPPED_ASKED.set(MAPPED_ASKED.get() + 1);
+    {
+        MAPPED_ASKED.set(MAPPED_ASKED.get() + 1);
+        if MAPPED_FAILS.get() {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+    }
     if !wait_resident() {
         return Ok(());
     }
@@ -623,6 +628,8 @@ static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 thread_local! {
     /// The calls of [`mapped`] this thread made, in a test.
     pub(crate) static MAPPED_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`mapped`] fails on this thread, in a test.
+    pub(crate) static MAPPED_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether memory the card writes every frame gets a high residency priority

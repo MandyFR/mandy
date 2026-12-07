@@ -213,13 +213,29 @@ pub(crate) fn texture(
     let texture = unsafe { ID3D12Resource::from_raw(texture) };
     // The shim gives the heap with every texture; without one, the texture is let go.
     if heap.is_null() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::error!(
+                "placed textures: the allocator gave a host texture without its heap: it is not made (said once)"
+            );
+        });
         return None;
     }
     // SAFETY: the heap the texture is in, with a reference for us to release.
     let heap = unsafe { ID3D12Heap::from_raw(heap) };
     // A texture is counted once it is handed out: one whose heap's wait failed is let go first.
     if let Err(e) = mapped_once(host, &heap) {
-        tracing::warn!(error = %e, "placed textures: a heap of host textures is not mapped: its texture is not made");
+        // Its first line, then every power-of-two-th: a wait that cannot be made fails for every placement.
+        static NOT_MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NOT_MAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                error = %e,
+                times = n,
+                "placed textures: a heap of host textures is not mapped: its texture is not made (the first time, then \
+                 at each power of two)"
+            );
+        }
         return None;
     }
     match how & 3 {
@@ -251,15 +267,20 @@ const MAPPED_MARK: GUID = GUID::from_u128(0x5f1d_8a3e_c24b_4b97_a0e6_7c3b_91d2_4
 /// grown already for the other thread, and a heap given back meanwhile hid the growth.) The wait is a copy sent to a
 /// queue after the heap was made, so it covers the heap whichever placement waits.
 fn mapped_once(host: &crate::host::Host, heap: &ID3D12Heap) -> windows::core::Result<()> {
-    let mut size = 0u32;
-    // SAFETY: a size query on a live object; no data is asked for.
-    if unsafe { heap.GetPrivateData(&MAPPED_MARK, &mut size, None) }.is_ok() && size > 0 {
+    if marked(heap) {
         return Ok(());
     }
     crate::host::mapped(&host.device)?;
     let mark = 1u8;
     // SAFETY: one byte of ours, which the host copies.
     unsafe { heap.SetPrivateData(&MAPPED_MARK, 1, Some((&raw const mark).cast())) }
+}
+
+/// Whether `heap` has ours' mark ([`mapped_once`]).
+fn marked(heap: &ID3D12Heap) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query on a live object; no data is asked for.
+    unsafe { heap.GetPrivateData(&MAPPED_MARK, &mut size, None) }.is_ok() && size > 0
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -292,7 +313,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mapped_once, no_allocator_line};
+    use super::{mapped_once, marked, no_allocator_line};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
         ID3D12Heap,
@@ -334,6 +355,28 @@ mod tests {
         let second = heap(host);
         mapped_once(host, &second).expect("waited");
         assert_eq!(asked() - before, 2, "a heap made after is waited for, at whatever address");
+    }
+
+    /// A heap is marked only once its wait returned: one whose wait failed
+    /// has no mark, and the next placement in it waits again.
+    #[test]
+    fn a_heap_whose_wait_failed_is_not_marked_and_is_waited_for_again() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
+        let asked = || crate::host::MAPPED_ASKED.get();
+        let heap = heap(host);
+        crate::host::MAPPED_FAILS.set(true);
+        let failed = mapped_once(host, &heap);
+        let marked_after_the_failure = marked(&heap);
+        crate::host::MAPPED_FAILS.set(false);
+        assert!(failed.is_err(), "the failed wait is told");
+        assert!(!marked_after_the_failure, "a heap whose wait failed is not marked");
+        let before = asked();
+        mapped_once(host, &heap).expect("waited");
+        assert_eq!(asked() - before, 1, "the next placement in it waits again");
+        assert!(marked(&heap), "and marks it once its wait returned");
     }
 
     /// Without the allocator the placed textures are still made, as the

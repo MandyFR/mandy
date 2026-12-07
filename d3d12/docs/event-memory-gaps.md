@@ -818,8 +818,8 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
     refused), `placed_host_texture` makes the texture as before (`host_texture`). The model's build stops without the
     C++ compiler and makes no such texture without its allocator; ours builds without it (`build.rs`) and would then
     have no texture for any placed view.
-  - The model also notes the texture for its reports of host objects (`host::note_texture`); ours has none (`host`,
-    no private data on host objects, as for `watch_shown` above).
+  - The model also notes the texture for its reports of host objects (`host::note_texture`); ours has none (`host`
+    has no `Gone`, the private data by which the model reports a destroyed object, as for `watch_shown` above).
   - Each heap placed textures are cut from is waited for until it is mapped into the card's address space before a
     texture in it is handed out (`texheap::mapped_once` calls `host::mapped`, as ours' blocks and committed textures
     did on the old path; `LEONIDA_WAIT_RESIDENT=0`: not). The model does not wait. Ours' runtime has to: lists sent
@@ -839,7 +839,9 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
   counts as made unlike), `a_texture_in_a_new_heap_is_handed_out_once_the_heap_is_mapped` (red before the wait),
   `a_texture_in_a_heap_waited_for_already_is_handed_out_with_no_wait` (a guard; these three hold one test mutex, as
   they read the allocator's counts for the whole process), `texheap` `a_heap_is_waited_for_once_until_it_is_mapped`
-  (red with a stub that did not wait), `the_line_without_an_allocator_says_the_textures_are_made_as_before`,
+  (red with a stub that did not wait), `a_heap_whose_wait_failed_is_not_marked_and_is_waited_for_again` (a wait made
+  to fail in the test; red against a version that marks the heap before its wait),
+  `the_line_without_an_allocator_says_the_textures_are_made_as_before`,
   `shadow` `a_card_copy_asks_the_layers_budget_with_event_memory_only` (red before: the copy
   was made past four fifths of the layer's budget), `cardmem` `tests` (the target, the reserve and the two words, as
   `Figures::grows_within` and `places_within`; characterization, the code was the model's already) and `mips`

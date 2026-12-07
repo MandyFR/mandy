@@ -5886,17 +5886,15 @@ mod tests {
         crate::object::release_boxed::<Resource>(image);
     }
 
+    /// Held by the tests that read the allocator's counts for the whole process.
+    #[cfg(windows)]
+    static TEXTURE_HEAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A texture the title placed in its memory (`crate::texevents`) has its
     /// host texture cut from the texture heap's pieces (`crate::texheap`), so
     /// the card's budget sees it (`crate::cardmem`) and the kept mip
     /// textures are dropped for it (`crate::mips`); a build without the
     /// heap's allocator makes it as before.
-    /// Held by the tests that read the texture heap's counts, which are the
-    /// allocator's for the whole process: another such test's textures, made or
-    /// let go meanwhile, would move them.
-    #[cfg(windows)]
-    static TEXTURE_HEAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[cfg(windows)]
     #[test]
     fn a_placed_texture_is_cut_from_the_texture_heap() {
