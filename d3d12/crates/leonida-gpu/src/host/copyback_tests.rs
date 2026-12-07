@@ -75,6 +75,91 @@ fn nothing_is_copied_back_behind_an_own_submission() {
     assert!(behind_title.is_some_and(|(_, ran)| ran > 0), "a copy ran behind the title's: {behind_title:?}");
 }
 
+/// With the switch off (the default), a command of the title's that uses a texture notes nothing and moves its host
+/// copy as the layer's own move does (`HostList::transition`): the same state before each move.
+#[test]
+fn with_the_switch_off_a_use_notes_nothing_and_moves_as_a_transition() {
+    const RENDER_TARGET: u32 = 0x4;
+    const COPY_SOURCE: u32 = 0x800;
+    let Some(host) = host() else { return };
+    assert!(!crate::event_memory::on(), "run with LEONIDA_EVENT_MEMORY unset");
+    let (used, moved) = (title_texture(), title_texture());
+    let (by_use, by_move) = (host.new_list().unwrap(), host.new_list().unwrap());
+    let uses = [RENDER_TARGET, COPY_SOURCE].map(|state| by_use.uses(used, state).map(|(_, before)| before));
+    let moves = [RENDER_TARGET, COPY_SOURCE].map(|state| by_move.transition(moved, state).map(|(_, before)| before));
+    let noted = (by_use.wrote().len(), by_move.wrote().len());
+    for list in [by_use, by_move] {
+        list.close();
+    }
+    assert_eq!(noted, (0, 0), "noted by the use, by the move");
+    assert_eq!(uses, moves, "the states before each use, before each move");
+}
+
+/// With the switch on, a use that only reads a texture (a copy's source, a shader's read) notes nothing: only a
+/// write state does (`crate::copyback::writes`).
+#[test]
+fn a_read_use_notes_nothing() {
+    const COPY_SOURCE: u32 = 0x800;
+    const SHADER_READ: u32 = 0x40 | 0x80;
+    let Some(host) = host() else { return };
+    let texture = title_texture();
+    let list = host.new_list().unwrap();
+    crate::event_memory::ON_IN_TEST.set(true);
+    let _ = list.uses(texture, COPY_SOURCE);
+    let _ = list.uses(texture, SHADER_READ);
+    crate::event_memory::ON_IN_TEST.set(false);
+    let noted = list.wrote().len();
+    list.close();
+    assert_eq!(noted, 0);
+}
+
+/// With the switch off, nothing is copied back behind a submission of the title's that writes a texture, even one
+/// with a readback buffer.
+#[test]
+fn with_the_switch_off_nothing_is_copied_back() {
+    use crate::copyback::buffers::{Case, copies_of, forget, texture_buffer};
+    const RENDER_TARGET: u32 = 0x4;
+    let Some(host) = host() else { return };
+    assert!(!crate::event_memory::on(), "run with LEONIDA_EVENT_MEMORY unset");
+    let texture = title_texture();
+    // Owed no copy of its own (`buffers::written`'s first ones), as above.
+    assert!(crate::resource::host_copy_made(texture).is_none());
+    texture_buffer(texture as usize, Case::ReadMap).unwrap();
+    let list = host.new_list().unwrap();
+    let _ = list.uses(texture, RENDER_TARGET);
+    list.close();
+    let _ = host.submit(&[&list], &[], false, false);
+    let behind = copies_of(texture as usize);
+    forget(texture as usize);
+    drop(list);
+    assert_eq!(behind, Some((0, 0)), "copies in the air and run behind the submission");
+}
+
+/// `Host::execute_own` sends its list as one of the layer's own (`own_list`): nothing is copied back behind it. A
+/// list of the title's that writes nothing, waited for, follows it, so the own list has run when it is let go.
+#[test]
+fn nothing_is_copied_back_behind_execute_own() {
+    use crate::copyback::buffers::{Case, copies_of, forget, texture_buffer};
+    const RENDER_TARGET: u32 = 0x4;
+    let Some(host) = host() else { return };
+    let texture = title_texture();
+    assert!(crate::resource::host_copy_made(texture).is_none());
+    texture_buffer(texture as usize, Case::ReadMap).unwrap();
+    let own = host.new_list().unwrap();
+    crate::event_memory::ON_IN_TEST.set(true);
+    let _ = own.uses(texture, RENDER_TARGET);
+    crate::event_memory::ON_IN_TEST.set(false);
+    own.close();
+    let _ = host.execute_own(&own);
+    let behind = copies_of(texture as usize);
+    let after = host.new_list().unwrap();
+    after.close();
+    let _ = host.submit(&[&after], &[], false, false);
+    forget(texture as usize);
+    drop((own, after));
+    assert_eq!(behind, Some((0, 0)), "copies in the air and run behind the own list");
+}
+
 /// Diagnostics: the title's use that writes a texture is a list's write of it (`HostTexture::note_list_write`, read
 /// at a lock's close by `crate::texevents`), noted with the write for the copy back as the model does; the layer's
 /// own move into a write state is not.
