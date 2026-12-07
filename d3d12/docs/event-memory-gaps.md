@@ -169,9 +169,13 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   "graphics stage" (ours has no stage kind at the bind), and `Submitting` is set at the title queue's `ExecuteCommandLists`
   and at a held part's release, so a submission posted to another thread (`queue::behind`) has no queue known; `refresh_exact`
   (the model's by-size step) does not exist here.
-- Not ported: `titleviews::shown` as a condition of feeding (the runtime's views must show all the heap's memory) and
-  `safecopy::copy_known` for the feed's takes (ours reads through `host::read_into`, which is `safecopy::copy` with the
-  kernel's read as the fall back: the same effect where the runtime's views are as expected, no check that they are).
+- `titleviews::shown` is a condition of feeding as the model's (`heapfeed::feeding`: the runtime's views must show all
+  the heap's memory, else the heap is not fed, said once). Where ours differs: the runtime tells its views to `inplace`
+  (`title_memory_view`, `views_gone`), not to `titleviews`, so with `LEONIDA_EVENT_MEMORY` on those two also keep the
+  `titleviews` table (`titleviews::mapped`, the table's part of the model's `title_memory_view`; the call into the
+  write watch stays `inplace`'s, once). Not ported: `safecopy::copy_known` for the feed's takes (ours reads through
+  `host::read_into`, which is `safecopy::copy` with the kernel's read as the fall back: the same effect where the
+  runtime's views are as expected, no check that they are).
 - The layer's own writes into title memory go up to the card buffer as announcements do (`heapfeed::layer_wrote`,
   `Event::Layer`): the values a list writes when it has run (`queue::Written::write`, as the model), what shaders wrote
   put back (`shadow::put_changed`, which also makes a buffer object of the class there leave it), and a title copy

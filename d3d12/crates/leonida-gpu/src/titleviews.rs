@@ -69,17 +69,22 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    {
-        let mut v = views();
-        if let Some(old) = v.views.insert(at, (len, section, offset)) {
-            v.index(at, old, false);
-        }
-        v.index(at, (len, section, offset), true);
-    }
+    mapped(at, len, section, offset);
     // Writable from now on: guarded blocks at other addresses of these
     // bytes are noted written (`crate::watch`; not under our lock, which
     // the guards take after their own).
     crate::watch::views_mapped(section, offset, len);
+}
+
+/// The table's part of [`title_memory_view`]: the view is kept, as `shown` and the aliases read it. Taken from
+/// `crate::inplace::title_memory_view` too with `LEONIDA_EVENT_MEMORY` on (ours tells the runtime's views to
+/// `inplace`; the model's runtime tells this table), which makes its own call into the write watch.
+pub(crate) fn mapped(at: usize, len: usize, section: usize, offset: u64) {
+    let mut v = views();
+    if let Some(old) = v.views.insert(at, (len, section, offset)) {
+        v.index(at, old, false);
+    }
+    v.index(at, (len, section, offset), true);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
