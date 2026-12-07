@@ -8755,6 +8755,43 @@ mod card_side_tests {
         assert_eq!(alone_in(&places(&device)), BATCHED, "fed heap, buffer object, title memory in place, host copy");
     }
 
+    /// `LEONIDA_INDIRECT_BATCH=1`, the runtime's own setting (unset): a card-side record goes to the batch path, and
+    /// what ends a batch there for it is the mark, not an address. A shader that can store to buffers (a dispatch, or
+    /// a draw, whose pipeline stores or is not known) and a title's copy on the card each end the open batch, so the
+    /// next execution opens a pass behind them; a wait with nothing stored since keeps it. A shader write into the fed
+    /// heap is not kept by address with 1 (nothing asks for it).
+    #[test]
+    fn with_the_default_setting_a_storing_shader_or_a_copy_ends_the_batch() {
+        const NAME: &str = "draw::card_side_tests::with_the_default_setting_a_storing_shader_or_a_copy_ends_the_batch";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "1")]) {
+            return;
+        }
+        assert_eq!(batches(), 1);
+        assert!(!batch_spans(), "no spans kept with 1");
+        let open = || Some(Batch { clamp: None, wrote: false });
+        let mut s = State::default();
+        s.batch = open();
+        s.drew(None);
+        assert!(s.batch.is_none(), "a draw whose pipeline is not known");
+        s.batch = open();
+        s.buffers_written();
+        assert!(s.batch.is_none(), "a dispatch or a draw that can store to buffers");
+        s.batch = open();
+        s.copied();
+        assert!(s.batch.is_none(), "a title's copy on the card");
+        s.batch = open();
+        s.synced();
+        assert!(s.batch.is_some(), "a wait with nothing stored since");
+        let Some(device) = warp() else { return };
+        let places = places(&device);
+        assert_eq!(alone_in(&places), BATCHED, "fed heap, buffer object, title memory in place, host copy");
+        let Some(host) = crate::host::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        list.batch_opened();
+        places[0].gpu_writes(&list, START, LEN);
+        assert!(!list.shaders_wrote_since(START, 12), "nothing kept by address with 1");
+    }
+
     /// `LEONIDA_CLAMP_CARD_SIDE_ALONE=1` with the batch setting unset: card-side records are clamped alone.
     #[test]
     fn with_the_switch_card_side_records_are_clamped_alone() {
