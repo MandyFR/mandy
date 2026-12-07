@@ -1992,29 +1992,78 @@ mod staging_tests {
         assert_eq!(up[39..], title[90..100]);
     }
 
-    /// Each piece a joined copy holds is taken from its arena by the submission that takes the copy, as
-    /// `take_for_send` takes them (`take_queued_pieces`, `Staging::taken` once a piece): an arena filled by four
-    /// adjacent pieces, queued as one copy, waits for nothing once they are taken, and is cut from again, from its
-    /// first byte, when the arena after it is full. Taken once for the copy, three of its pieces would still wait in
-    /// it, and more upload memory would be wanted.
+    /// The process's feed ([`FEED`]) and flag ([`QUEUED`]) for a test that uses them: emptied, the flag down, when the
+    /// test begins and again when it ends (even by a panic), so that no other test of the process finds its heap,
+    /// arenas, copies or flag. Every test that queues copies holds the software adapter's turn, so none runs beside it.
+    /// What stays is the card a test gave the feed ([`TestFeed::with_a_heap`], leaked: `Heap` holds a `&'static Card`)
+    /// and, in diagnostics builds, the takes counted for the copy queue's line (`TAKEN`, read only by that line).
+    struct TestFeed;
+
+    impl TestFeed {
+        /// The feed and the flag emptied.
+        fn empty() -> TestFeed {
+            *feed() = Feed::new();
+            QUEUED.store(false, Ordering::Release);
+            TestFeed
+        }
+
+        /// The feed emptied and given a heap whose card buffer is made on the software adapter: the tests never fill
+        /// it ([`fill`]), and a submission's take ([`take_for_send`]) answers with the heap's card buffer.
+        fn with_a_heap(device: &ID3D12Device) -> TestFeed {
+            let reset = TestFeed::empty();
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: 64 << 10,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: a plain description that outlives the call.
+            unsafe { device.CreateHeap(&desc, &mut heap) }.expect("a heap on the software adapter");
+            let buffer =
+                crate::copy_queue::tests::warp_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+            let card = Box::leak(Box::new(Card { heap: heap.expect("a heap"), buffer, start: 0, end: 256 }));
+            feed().heap = Some(Heap { start: 0, end: 256, card });
+            reset
+        }
+    }
+
+    impl Drop for TestFeed {
+        fn drop(&mut self) {
+            *feed() = Feed::new();
+            QUEUED.store(false, Ordering::Release);
+        }
+    }
+
+    /// Each piece a joined copy holds is taken from its arena by the submission that takes the copy
+    /// ([`take_for_send`]: `take_queued_pieces`, `Staging::taken` once a piece): an arena filled by four adjacent
+    /// pieces, queued as one copy, waits for nothing once a submission took it, and is cut from again, from its first
+    /// byte, when the arena after it is full. Taken once for the copy, three of its pieces would wait in it for good:
+    /// it would never be cut from again, and every 16 MiB announced would want another arena.
     #[test]
     fn the_pieces_of_a_joined_copy_are_each_taken_so_their_arena_is_cut_from_again() {
         use crate::staging::tests::{ARENA_BYTES, PIECE_MOST, warp_arena};
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
+        let _feed = TestFeed::with_a_heap(&device);
         let (arena, most) = (ARENA_BYTES as usize, PIECE_MOST as usize);
         let title = vec![7u8; arena];
         let start = title.as_ptr() as usize;
-        let mut feed = Feed::new();
-        let mut made = Some(warp_arena(&device).0);
-        for at in (0..arena).step_by(most) {
-            assert!(feed.queue(start, start + at, start + at + most, &mut made).is_ok(), "cut from the first arena");
-        }
-        let [joined] = &feed.queued[..] else { panic!("one copy queued, not {}", feed.queued.len()) };
-        assert_eq!((joined.arena, joined.offset, joined.at, joined.len), (Some(0), 0, 0, arena as u64));
-        assert_eq!(joined.pieces as usize, arena / most);
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, 0));
+        let first = {
+            let mut feed = feed();
+            let mut made = Some(warp_arena(&device).0);
+            for at in (0..arena).step_by(most) {
+                assert!(feed.queue(start, start + at, start + at + most, &mut made).is_ok(), "cut from the first arena");
+            }
+            let [joined] = &feed.queued[..] else { panic!("one copy queued, not {}", feed.queued.len()) };
+            assert_eq!((joined.offset, joined.at, joined.len), (0, 0, arena as u64));
+            assert_eq!(joined.pieces as usize, arena / most);
+            joined.arena
+        };
+        assert!(first.is_some(), "an arena's piece");
+        // A submission takes it (number 0: finished from the start).
+        assert!(take_for_send(0).is_some_and(|(queued, _)| queued.len() == 1), "the joined copy is taken");
+        let mut feed = feed();
         // A second arena, filled by pieces that are not adjacent (each a copy of its own).
         let mut made = Some(warp_arena(&device).0);
         for _ in 0..arena / most {
@@ -2025,7 +2074,7 @@ mod staging_tests {
         // It is full: the next piece is cut from the first arena again, from its first byte.
         assert!(feed.queue(start, start, start + 1, &mut made).is_ok(), "the first arena is free again");
         let last = feed.queued.last().expect("a copy queued");
-        assert_eq!((last.arena, last.offset), (Some(0), 0));
+        assert_eq!((last.arena, last.offset), (first, 0));
     }
 
     /// The flag a submission asks first ([`queued`]) is stored when a copy is queued onto an empty queue, and not again
@@ -2043,7 +2092,7 @@ mod staging_tests {
         let mut queue = |feed: &mut Feed, from: usize, to: usize| {
             assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the arena made");
         };
-        QUEUED.store(false, Ordering::Release);
+        let _process = TestFeed::empty();
         queue(&mut feed, 0, 10);
         assert!(queued(), "stored with the first copy");
         QUEUED.store(false, Ordering::Release);
@@ -2053,28 +2102,6 @@ mod staging_tests {
         feed.queued.clear();
         queue(&mut feed, 50, 60);
         assert!(queued(), "stored when the queue turns non-empty again");
-        QUEUED.store(false, Ordering::Release);
-    }
-
-    /// The tests' feed ([`FEED`]) is never filled ([`fill`]): a test that takes its copies as a submission does gives it
-    /// a heap whose card buffer is made on the software adapter, once a test process.
-    fn give_the_feed_a_heap(feed: &mut Feed, device: &ID3D12Device) {
-        if feed.heap.is_some() {
-            return;
-        }
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: 64 << 10,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: a plain description that outlives the call.
-        unsafe { device.CreateHeap(&desc, &mut heap) }.expect("a heap on the software adapter");
-        let buffer =
-            crate::copy_queue::tests::warp_buffer(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-        let card = Box::leak(Box::new(Card { heap: heap.expect("a heap"), buffer, start: 0, end: 256 }));
-        feed.heap = Some(Heap { start: 0, end: 256, card });
     }
 
     /// A submission's take of the feed's copies ([`take_for_send`]) answers them with the card buffer: two copies of four
@@ -2087,9 +2114,9 @@ mod staging_tests {
         let Some(device) = crate::inplace::tests::warp() else { return };
         let title = [9u8; 256];
         let start = title.as_ptr() as usize;
+        let _feed = TestFeed::with_a_heap(&device);
         let card = {
             let mut feed = feed();
-            give_the_feed_a_heap(&mut feed, &device);
             let mut made = Some(crate::staging::tests::warp_arena(&device).0);
             for (from, to) in [(0, 10), (10, 30), (30, 31), (40, 50)] {
                 assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the arena made");

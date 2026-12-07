@@ -78,7 +78,8 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   sorts and joins go over fewer copies. The model's tests are ported as they are
   (`heapfeed::queue_tests`, their simulated cuts rounded to 16 as the model's staging rounds), with tests of ours on
   the feed itself (`staging_tests`: adjacent ranges as one copy, a range apart or before as its own; each piece of a
-  joined copy taken, so that its arena is cut from again) and on the send (`host::texsend`: eight adjacent
+  joined copy taken by a submission's `take_for_send`, so that its arena is cut from again; those that use the
+  process's feed or flag empty both before and after, `TestFeed`) and on the send (`host::texsend`: eight adjacent
   announcements are one copy handed to the copy queue and one sent).
 - The flag a submission asks first (`heapfeed::queued`) is stored only when the feed's queue turns non-empty, not at
   every copy queued, and `take_for_send` returns at once when the queue is empty, before it takes pieces or clones the
