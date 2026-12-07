@@ -16,7 +16,7 @@ Leonida 是一个把 Xbox Series 版 Grand Theft Auto VI **静态重编译**到 
 > （翻译后的着色器、导出的资源、工作目录和存档）都来自你自己的拷贝，**只能留在本机**——不要在 issue 或
 > pull request 中附带或分享这些文件（见 [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)）。
 
-可玩：[`d3d12/`](../../../d3d12/README.md) 中的 Direct3D 12 runtime 可在 Windows 的开放世界中运行游戏（参考 PC 上约每秒 16–18 帧）。重新编译的 runtime（[`runtime/`](../../../runtime/README.md)）尚未显示过世界画面。
+可玩：[`d3d12/`](../../../d3d12/README.md) 中的 Direct3D 12 runtime 可在 Windows 的开放世界中运行游戏（RTX 4060 Ti 上约每秒 16–18 帧，Radeon RX 6800 上 14–16 帧）。重新编译的 runtime（[`runtime/`](../../../runtime/README.md)）尚未显示过世界画面。
 
 ## 平台
 

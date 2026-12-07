@@ -21,7 +21,7 @@ RDNA2 GPU プログラムは Vulkan 向けの SPIR-V に翻訳され、モデル
 > runtime フォルダー、セーブデータ）はすべてあなたのゲームに由来し、あなたの PC に残ります。これらの
 > ファイルを共有しないでください（[`CONTRIBUTING.md`](../../../CONTRIBUTING.md)）。
 
-プレイ可能: [`d3d12/`](../../../d3d12/README.md) の Direct3D 12 runtime は、Windows のオープンワールドでゲームを動かします（参照 PC で毎秒約 16〜18 フレーム）。再コンパイル版 runtime（[`runtime/`](../../../runtime/README.md)）はまだワールドのフレームを表示していません。
+プレイ可能: [`d3d12/`](../../../d3d12/README.md) の Direct3D 12 runtime は、Windows のオープンワールドでゲームを動かします（RTX 4060 Ti で毎秒約 16〜18 フレーム、Radeon RX 6800 で 14〜16 フレーム）。再コンパイル版 runtime（[`runtime/`](../../../runtime/README.md)）はまだワールドのフレームを表示していません。
 
 ## 前提条件
 

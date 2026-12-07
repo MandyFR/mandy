@@ -20,7 +20,7 @@ texture e audio sono letti dal tuo pacchetto.
 > lavoro e salvataggi) deriva dalla tua copia e **deve restare solo sul tuo computer**: non allegare né
 > condividere questi file in issue o pull request (vedi [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Giocabile: il runtime Direct3D 12 in [`d3d12/`](../../../d3d12/README.md) esegue il gioco nel mondo aperto su Windows (circa 16–18 fotogrammi al secondo sul PC di riferimento). Il runtime ricompilato ([`runtime/`](../../../runtime/README.md)) non ha ancora mostrato un fotogramma del mondo.
+Giocabile: il runtime Direct3D 12 in [`d3d12/`](../../../d3d12/README.md) esegue il gioco nel mondo aperto su Windows (circa 16–18 fotogrammi al secondo su una RTX 4060 Ti, 14–16 su una Radeon RX 6800). Il runtime ricompilato ([`runtime/`](../../../runtime/README.md)) non ha ancora mostrato un fotogramma del mondo.
 
 ## Prerequisiti
 

@@ -21,7 +21,7 @@ Modelle, Texturen und Audio werden direkt aus deinem Paket gelesen.
 > **muss auf deinem PC bleiben**. Hänge diese Dateien niemals an Issues oder Pull Requests an und teile sie nicht
 > (siehe [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Spielbar: Die Direct3D-12-Runtime in [`d3d12/`](../../../d3d12/README.md) führt das Spiel unter Windows in der offenen Welt aus (auf dem Referenz-PC etwa 16 bis 18 Bilder pro Sekunde). Die rekompilierte Runtime ([`runtime/`](../../../runtime/README.md)) hat noch kein Bild der Welt gezeigt.
+Spielbar: Die Direct3D-12-Runtime in [`d3d12/`](../../../d3d12/README.md) führt das Spiel unter Windows in der offenen Welt aus (etwa 16 bis 18 Bilder pro Sekunde auf einer RTX 4060 Ti, 14 bis 16 auf einer Radeon RX 6800). Die rekompilierte Runtime ([`runtime/`](../../../runtime/README.md)) hat noch kein Bild der Welt gezeigt.
 
 ## Plattformen
 

@@ -20,7 +20,7 @@ la consola se reimplementa como shims.
 > comparta nunca esos archivos en una issue o en una pull request (véase
 > [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Jugable: el runtime de Direct3D 12 de [`d3d12/`](../../../d3d12/README.md) ejecuta el juego en el mundo abierto en Windows (unas 16 a 18 imágenes por segundo en el PC de referencia). El runtime recompilado ([`runtime/`](../../../runtime/README.md)) todavía no ha mostrado ninguna imagen del mundo.
+Jugable: el runtime de Direct3D 12 de [`d3d12/`](../../../d3d12/README.md) ejecuta el juego en el mundo abierto en Windows (unas 16 a 18 imágenes por segundo en una RTX 4060 Ti, 14 a 16 en una Radeon RX 6800). El runtime recompilado ([`runtime/`](../../../runtime/README.md)) todavía no ha mostrado ninguna imagen del mundo.
 
 ## Requisitos previos
 

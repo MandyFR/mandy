@@ -19,7 +19,7 @@ reimplementado em *shims*. Tudo isto acontece **no seu PC, com a sua própria c�
 > execução e os seus saves) vem da sua cópia e **deve ficar apenas no seu PC**. Nunca anexe nem partilhe esses
 > ficheiros em issues ou pull requests (veja [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Jogável: o runtime Direct3D 12 em [`d3d12/`](../../../d3d12/README.md) executa o jogo no mundo aberto no Windows (cerca de 16 a 18 imagens por segundo no PC de referência). O runtime recompilado ([`runtime/`](../../../runtime/README.md)) ainda não mostrou uma imagem do mundo.
+Jogável: o runtime Direct3D 12 em [`d3d12/`](../../../d3d12/README.md) executa o jogo no mundo aberto no Windows (cerca de 16 a 18 imagens por segundo numa RTX 4060 Ti, 14 a 16 numa Radeon RX 6800). O runtime recompilado ([`runtime/`](../../../runtime/README.md)) ainda não mostrou uma imagem do mundo.
 
 ## Pré-requisitos
 

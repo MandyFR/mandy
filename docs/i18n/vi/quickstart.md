@@ -24,7 +24,7 @@ sang SPIR-V (Vulkan), các tài nguyên được đọc trực tiếp từ gói 
 Đây là dự án tiếp nối [Leonida của NotRexed](https://github.com/ItsNotRexed/Leonida): tác giả gốc đã rời dự
 án, và việc phát triển tiếp tục tại đây với toàn bộ lịch sử commit.
 
-Có thể chơi: runtime Direct3D 12 trong [`d3d12/`](../../../d3d12/README.md) chạy trò chơi trong thế giới mở trên Windows (khoảng 16–18 khung hình mỗi giây trên PC tham chiếu). Runtime biên dịch lại ([`runtime/`](../../../runtime/README.md)) chưa hiển thị khung hình nào của thế giới.
+Có thể chơi: runtime Direct3D 12 trong [`d3d12/`](../../../d3d12/README.md) chạy trò chơi trong thế giới mở trên Windows (khoảng 16–18 khung hình mỗi giây trên RTX 4060 Ti, 14–16 trên Radeon RX 6800). Runtime biên dịch lại ([`runtime/`](../../../runtime/README.md)) chưa hiển thị khung hình nào của thế giới.
 
 ## Nền tảng
 

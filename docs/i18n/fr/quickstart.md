@@ -20,14 +20,14 @@ système de la console est réimplémenté sous forme de shims.
 > joignez et ne partagez jamais ces fichiers dans une issue ou une pull request (voir
 > [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Jouable : le runtime Direct3D 12 de [`d3d12/`](../../../d3d12/README.md) fait tourner le jeu en monde ouvert sous Windows (environ 16 à 18 images par seconde sur le PC de référence). Le runtime recompilé ([`runtime/`](../../../runtime/README.md)) n'a pas encore affiché d'image du monde.
+Jouable : le runtime Direct3D 12 de [`d3d12/`](../../../d3d12/README.md) fait tourner le jeu en monde ouvert sous Windows (environ 16 à 18 images par seconde sur une RTX 4060 Ti, 14 à 16 sur une Radeon RX 6800). Le runtime recompilé ([`runtime/`](../../../runtime/README.md)) n'a pas encore affiché d'image du monde.
 
 ## Plateformes
 
 Ce qui tourne aujourd'hui :
 
-- **Windows** : pour jouer, le runtime Direct3D 12 ([`d3d12/`](../../../d3d12/README.md)) ; pour la chaîne d'origine,
-  `make_game.py`, les outils, et le runtime `gta6rt` avec la couche D3D12 → Vulkan et ses tests.
+- **Windows** : pour jouer, le runtime Direct3D 12 ([`d3d12/`](../../../d3d12/README.md)) ; pour la chaîne de conversion
+  hors ligne (`make_game.py`, les outils) et le runtime `gta6rt` avec la couche D3D12 → Vulkan et ses tests.
 - **Linux** : le traducteur, les outils de ressources et les outils de test GPU Vulkan tournent nativement (testés
   sur RADV et NVIDIA). Le runtime est du code Windows : il se compile en croisé avec clang-cl et xwin, et ses tests
   tournent sous Wine ou Proton. Le jeu est prévu pour tourner de la même façon (#217).
@@ -169,7 +169,8 @@ encore ce cache.
 
 ## Contribuer et lancer les tests GPU
 
-1. Consultez les pull requests ouvertes et l'[issue de coordination][coord] pour ne pas refaire un travail en cours.
+1. Consultez les pull requests ouvertes et l'[issue de coordination][coord] (le ticket intitulé
+   *Coordinating who works on what*) pour ne pas refaire un travail en cours.
    Réservez la tâche avec `claiming: <ID>`, ou avec une description d'une ligne s'il n'y a pas encore d'identifiant.
 2. Lancez les tests concernés, avec des entrées synthétiques. Par exemple, `python -I tests/test_manifest_verifier.py`
    depuis la racine du dépôt.

@@ -21,7 +21,7 @@ SPIR-V (Vulkan), a modele, tekstury i audio są odczytywane bezpośrednio z Twoj
 > nigdy nie załączaj ani nie udostępniaj tych plików w issues ani pull requestach (zobacz
 > [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Grywalna: runtime Direct3D 12 w [`d3d12/`](../../../d3d12/README.md) uruchamia grę w otwartym świecie na Windowsie (około 16–18 klatek na sekundę na komputerze referencyjnym). Rekompilowany runtime ([`runtime/`](../../../runtime/README.md)) nie wyświetlił jeszcze klatki świata.
+Grywalna: runtime Direct3D 12 w [`d3d12/`](../../../d3d12/README.md) uruchamia grę w otwartym świecie na Windowsie (około 16–18 klatek na sekundę na karcie RTX 4060 Ti, 14–16 na Radeon RX 6800). Rekompilowany runtime ([`runtime/`](../../../runtime/README.md)) nie wyświetlił jeszcze klatki świata.
 
 ## Wymagania
 

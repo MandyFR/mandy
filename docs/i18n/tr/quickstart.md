@@ -20,7 +20,7 @@ paketinizden okunur ve konsolun sistem yazılımları shim katmanlarıyla yenide
 > çalışma klasörü ve kayıtlar) kendi kopyanızdan gelir ve **yalnızca bilgisayarınızda kalmalıdır**; bunları asla issue
 > veya pull request'lerde paylaşmayın (bkz. [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Oynanabilir: [`d3d12/`](../../../d3d12/README.md) içindeki Direct3D 12 runtime'ı oyunu Windows'ta açık dünyada çalıştırır (referans PC'de saniyede yaklaşık 16–18 kare). Yeniden derlenen runtime ([`runtime/`](../../../runtime/README.md)) henüz bir dünya karesi göstermedi.
+Oynanabilir: [`d3d12/`](../../../d3d12/README.md) içindeki Direct3D 12 runtime'ı oyunu Windows'ta açık dünyada çalıştırır (RTX 4060 Ti'da saniyede yaklaşık 16–18 kare, Radeon RX 6800'de 14–16 kare). Yeniden derlenen runtime ([`runtime/`](../../../runtime/README.md)) henüz bir dünya karesi göstermedi.
 
 ## Gereksinimler
 
