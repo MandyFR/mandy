@@ -519,6 +519,12 @@ mod tests {
     /// Held by the tests of the global tables' binds, which set the detour's statics: one at a time.
     static GLOBAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// How long the tests of the global tables' binds wait for a result they expect: long, so that a machine starved
+    /// at the idle priority does not fail them (the wait ends when the result comes). For one they do not expect, the
+    /// wait is short.
+    const EXPECTED: std::time::Duration = std::time::Duration::from_secs(60);
+    const NOT_EXPECTED: std::time::Duration = std::time::Duration::from_millis(100);
+
     /// The title's bytes per block in memory of the test's (`blocks` of them, none written), told to the detour; and
     /// the stand-in `bind` as both functions as they were.
     fn global_blocks(blocks: usize, bind: extern "system" fn(u64, u64) -> u64) -> &'static [std::sync::atomic::AtomicU8] {
@@ -597,15 +603,14 @@ mod tests {
             std::thread::spawn(move || done.send(super::global_table_bound_gfx(7, block)).expect("the test waits"));
             wait
         };
-        let wait = std::time::Duration::from_millis(500);
-        assert_eq!(bind(2).recv_timeout(wait), Ok(7 ^ 2), "a written block: no turn");
+        assert_eq!(bind(2).recv_timeout(EXPECTED), Ok(7 ^ 2), "a written block: no turn");
         let unwritten = bind(3);
         let past = bind(9);
-        assert!(unwritten.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "a block not written waits");
+        assert!(unwritten.recv_timeout(NOT_EXPECTED).is_err(), "a block not written waits");
         assert!(past.try_recv().is_err(), "a block past the count waits");
         drop(turn);
-        assert_eq!(unwritten.recv_timeout(wait), Ok(7 ^ 3));
-        assert_eq!(past.recv_timeout(wait), Ok(7 ^ 9));
+        assert_eq!(unwritten.recv_timeout(EXPECTED), Ok(7 ^ 3));
+        assert_eq!(past.recv_timeout(EXPECTED), Ok(7 ^ 9));
     }
 
     /// A stand-in bind whose setter binds another block not written, on the same thread.
@@ -623,7 +628,7 @@ mod tests {
         global_blocks(4, bind_binds_another);
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(super::global_table_bound_gfx(5, 0)).expect("the test waits"));
-        assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(2)), Ok(5 ^ 3), "no wait for its own turn");
+        assert_eq!(wait.recv_timeout(EXPECTED), Ok(5 ^ 3), "no wait for its own turn");
     }
 
     /// The build's table names the two binds and the bytes per block; another build has none. The binds are placed
