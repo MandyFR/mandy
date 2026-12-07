@@ -154,7 +154,9 @@ mod titleviews;
 mod formatviews;
 #[cfg(windows)]
 #[allow(dead_code)]
-mod wcdemand;
+pub mod wcdemand;
+#[cfg(windows)]
+pub use hostmem::title_wc_heap;
 #[cfg(all(windows, feature = "diagnostics"))]
 #[allow(dead_code)]
 mod texlevels;

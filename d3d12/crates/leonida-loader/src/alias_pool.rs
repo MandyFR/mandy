@@ -12,7 +12,8 @@
 //! This step only changes the size. The pool's pages are still committed as the title maps them (step 2,
 //! `leonida-hle`'s `xmem`, leaves them uncommitted), so the three steps are meant to be switched on together.
 //!
-//! Off: no detour, no patch, nothing read of the title.
+//! Off: no detour, no patch, nothing read of the title. Under `LEONIDA_EVENT_MEMORY` nothing is placed here either:
+//! the application's hook of the heap and the pool owns the pool and says its size ([`given`]).
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -60,6 +61,13 @@ pub fn pool_pages() -> usize {
     GIVEN.load(Relaxed)
 }
 
+/// The title was given `count` pages for its pool by the event memory's hook (the application's `capacities`,
+/// `LEONIDA_EVENT_MEMORY`), which then owns the pool in place of [`place`]: the allocation of that count is the pool
+/// ([`is_pool_allocation`], `leonida-hle`'s `xmem` leaves its views uncommitted). Call before the title runs.
+pub fn given(count: usize) {
+    GIVEN.store(count, Relaxed);
+}
+
 /// `lea reg, [rip + disp32]` of seven bytes (its first three bytes `head`) at `at`, aimed at `to`; `None` when
 /// `to` is out of a 32-bit displacement's reach.
 fn lea(at: usize, head: [u8; 3], to: usize) -> Option<[u8; 7]> {
@@ -84,6 +92,15 @@ fn mov(opcode: u8, n: u32) -> [u8; 5] {
 /// `base` is the mapped image whose original BLAKE3 is `hash`, and no title code is running yet.
 pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     if !asked() {
+        return false;
+    }
+    // Under `LEONIDA_EVENT_MEMORY` the application's hook of the heap and the pool (`capacities`) moves the same
+    // table and patches the same counts: one owner of the pool, so nothing is placed here.
+    if crate::heap_events::asked() {
+        tracing::info!(
+            "{ALIAS_POOL_ENV}: not placed: the event memory's hook gives the title its alias pool ({})",
+            crate::heap_events::EVENT_MEMORY_ENV
+        );
         return false;
     }
     if !crate::hooks::is_build_1_0_2_1(hash) {

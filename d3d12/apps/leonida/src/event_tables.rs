@@ -678,3 +678,138 @@ const MIPS: &[Mips] = &[Mips {
 pub fn mips() -> &'static Mips {
     &MIPS[0]
 }
+
+/// The title's two stores of render-target memory sized for the console it sees, each fixed at start and never grown,
+/// each ending the title at a break when a set of targets does not fit: the write-combined heap (its size, and its
+/// allocator for the heap committed as the title allocates from it, `leonida_gpu::wcdemand`) and the alias pool
+/// (`LEONIDA_EVENT_MEMORY`; `crate::event_detours::capacities`). Offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct Capacities {
+    pub blake3: &'static str,
+    /// The write-combined heap's size (memtype 2) in the two rows of the title's memory-type size table, Series S then
+    /// Series X: the u64 and its value. The title's memtype heap setup commits that much once and gives it to the
+    /// heap's allocator, which keeps offsets and lengths as u32: under 4 GiB. Every dedicated render target, and every
+    /// buffer and texture made with CPU kind 0 or 1, draws on it; the allocator breaks when no free range fits.
+    pub wc_heap: [(usize, u64); 2],
+    /// the heap's allocator object: +48 the heap's size, +88 the bytes handed out (what its entry +0x60 returns),
+    /// +128 the largest allocation made.
+    pub wc_heap_allocator: usize,
+    /// the allocator's alloc entry(allocator, size, align) -> address` and its free entry(allocator, address)`: the
+    /// two entries of the allocator's class (the heap's object and the ray-tracing structure arena's) that every
+    /// allocation and every free of the heap ends in; the alloc returns 0 when no range fits, the free takes no size.
+    pub wc_heap_alloc: Function,
+    pub wc_heap_free: Function,
+    /// The alias pool's count of 64 KiB pages, Series S then Series X: the instruction that loads it (`mov eax, imm32`,
+    /// `mov esi, imm32`, in the pool's page allocation called from the graphics device's start), its opcode byte and
+    /// the count. The count goes through a 32-bit `shl 16` to bytes: under 0x10000. The pool's placer breaks when the
+    /// most bytes of aliased targets and buffers alive at one render step pass it.
+    pub alias_pages: [(usize, u8, u32); 2],
+    /// The pool's page numbers: a u64 a page, with room for 0x4000 before the next global.
+    pub alias_page_table: usize,
+    /// The four instructions that address that table, each `lea reg, [rip + disp32]` of seven bytes: its offset and
+    /// its first three bytes (three in the placer, one in the page allocation). No other code names the table.
+    pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+}
+
+const CAPACITIES: &[Capacities] = &[Capacities {
+    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
+    wc_heap_allocator: 0x71C_2808,
+    // Four pushes and the frame's allocation.
+    wc_heap_alloc: Function { rva: 0x221_A620, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+    // Three pushes and the frame's allocation.
+    wc_heap_free: Function { rva: 0x53E_A000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    alias_pages: [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)],
+    alias_page_table: 0x75E_AEE0,
+    alias_page_table_uses: [
+        (0x247_3FA1, [0x4C, 0x8D, 0x1D]),
+        (0x247_4079, [0x4C, 0x8D, 0x1D]),
+        (0x247_40EC, [0x4C, 0x8D, 0x1D]),
+        (0x5EB_278D, [0x4C, 0x8D, 0x05]),
+    ],
+}];
+
+/// The table of the write-combined heap's allocator for the build whose BLAKE3 is `blake3_hex`.
+pub fn capacities(blake3_hex: &str) -> Option<&'static Capacities> {
+    CAPACITIES.iter().find(|c| c.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+/// Mip streaming's decisions, for the diagnostics counts that follow each mip slot (`leonida_gpu` `texevents` `mips`;
+/// `crate::event_detours::mip_counts`). Read in the title's code; a mip slot is named by the u16 at texinfo+6, the
+/// index into the slot array.
+#[cfg(feature = "diagnostics")]
+#[derive(Debug, Clone, Copy)]
+pub struct MipCounts {
+    pub blake3: &'static str,
+    /// the job's add entry(job, texinfo, target, prio) -> u32`: adds one entry to the job (target a level count; more
+    /// is a load). Returns 0 added, 1 the job's page budget passed, 2 its ring full. Four register arguments.
+    pub add_entry: Function,
+    /// the request's eligibility(class, slot, job, target, force) -> u8`: the fifth argument on the stack.
+    pub eligible: Function,
+    /// the budget's lowering of caps(&saved, shortfall, lo, hi) -> u32`: lowers the lowest-priority owners' caps one
+    /// band until the shortfall is covered, adding what it saves to the i64 at rcx.
+    pub lower_caps: Function,
+    /// the records' expiry(map)`: ages every record and releases the handle of each whose age reached its timeout.
+    pub expire: Function,
+    /// the stream handle's release(&handle)`: a live handle (low 29 bits nonzero) leaves its owner's band.
+    pub release: Function,
+    /// the stream record's making(record, handle, band, ...)`: seven arguments, three on the stack, the sixth a float.
+    pub record_init: Function,
+    /// the owner's band setting(owner, band)`: the owner's band (byte +13 bits 4-6) moves to dl.
+    pub set_band: Function,
+    /// Offsets in the image: the mip slot table, the mip class table, the three job limits, the stream's starved
+    /// flag, its pressure state, its pressure reserve, the stream pool's used bytes and budget, the frame step time,
+    /// the streaming tick's viewport, its four scales, the samplers' global mip bias and the streaming motion state
+    /// (as `leonida_gpu::texevents::mips::Globals` names them).
+    pub slots: usize,
+    pub classes: usize,
+    pub limits: usize,
+    pub starved: usize,
+    pub pressure: usize,
+    pub reserve: usize,
+    pub used: usize,
+    pub budget: usize,
+    pub step: usize,
+    pub view: usize,
+    pub scales: usize,
+    pub mip_bias: usize,
+    pub motion: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+const MIP_COUNTS: &[MipCounts] = &[MipCounts {
+    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    // push r15, r14, r13.
+    add_entry: Function { rva: 0xF_CFB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+    // push rsi; push rdi; and ecx, 0FFFh.
+    eligible: Function { rva: 0xF_CF00, entry: &[0x56, 0x57, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00], rip_relative: &[] },
+    // push r15, r14, r13.
+    lower_caps: Function { rva: 0x3E4_5000, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+    // push r15, r14, r13.
+    expire: Function { rva: 0x4E4_63F0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+    // push rsi; sub rsp, 20h.
+    release: Function { rva: 0x4E3_AF50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    // push r14, rsi, rdi, rbp.
+    record_init: Function { rva: 0x51A_C1F0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55], rip_relative: &[] },
+    // push r15, r14, rsi, rdi.
+    set_band: Function { rva: 0x4DA_C230, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] },
+    slots: 0x9C3_E108,
+    classes: 0x9C3_E1D0,
+    limits: 0x9C3_E1C0,
+    starved: 0x98D_26D0,
+    pressure: 0x98C_C2A6,
+    reserve: 0x98C_C298,
+    used: 0x98D_26D8,
+    budget: 0x9C3_E060,
+    step: 0xAB5_D020,
+    view: 0x712_8818,
+    scales: 0x712_8834,
+    mip_bias: 0x75B_3120,
+    motion: 0x98D_7800,
+}];
+
+/// The table of mip streaming's decisions for the build whose BLAKE3 is `blake3_hex`.
+#[cfg(feature = "diagnostics")]
+pub fn mip_counts(blake3_hex: &str) -> Option<&'static MipCounts> {
+    MIP_COUNTS.iter().find(|m| m.blake3.eq_ignore_ascii_case(blake3_hex))
+}

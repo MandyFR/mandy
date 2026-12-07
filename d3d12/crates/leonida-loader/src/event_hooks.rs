@@ -17,7 +17,9 @@ pub(crate) enum Group {
 }
 
 /// The groups' names and how many detours each places.
-const GROUPS: [(&str, usize); 3] = [("heap", 17), ("buffer objects", 7), ("root sizes", 2)];
+/// The buffer objects: their seven functions (`wcheap_events::TABLE`) and the four creations of taken rings
+/// (`wcheap_events::TAKEN_RINGS`), which `wcheap_events::place` counts in the same group.
+const GROUPS: [(&str, usize); 3] = [("heap", 17), ("buffer objects", 7 + 4), ("root sizes", 2)];
 
 /// Per group: detours placed and the names of those that were not (`None`: the group's placement did not run, as
 /// for a build that is not the expected one).
@@ -81,14 +83,14 @@ mod tests {
     use super::*;
 
     fn all() -> [Placed; 3] {
-        [Some((17, vec![])), Some((7, vec![])), Some((2, vec![]))]
+        [Some((17, vec![])), Some((11, vec![])), Some((2, vec![]))]
     }
 
     #[test]
     fn all_in_and_taken_is_one_plain_line() {
         assert_eq!(
             line(&all(), true, ""),
-            "event memory: 26/26 hooks placed (heap, buffer objects, root sizes), heap taken over"
+            "event memory: 30/30 hooks placed (heap, buffer objects, root sizes), heap taken over"
         );
     }
 
@@ -98,7 +100,7 @@ mod tests {
         p[2] = Some((1, vec!["the compute root view setter"]));
         assert_eq!(
             line(&p, false, ""),
-            "event memory: 25/26 hooks placed, missing: the compute root view setter, heap NOT taken over"
+            "event memory: 29/30 hooks placed, missing: the compute root view setter, heap NOT taken over"
         );
     }
 
@@ -107,7 +109,7 @@ mod tests {
         let mut p = all();
         p[0] = Some((3, vec!["the frame heaps' flip"]));
         let l = line(&p, false, "");
-        assert!(l.starts_with("event memory: 12/26 hooks placed, missing: the frame heaps' flip, 13 more of the heap hooks"), "{l}");
+        assert!(l.starts_with("event memory: 16/30 hooks placed, missing: the frame heaps' flip, 13 more of the heap hooks"), "{l}");
     }
 
     #[test]
@@ -115,14 +117,14 @@ mod tests {
         let mut p = all();
         p[1] = None;
         let l = line(&p, false, "");
-        assert!(l.contains("19/26 hooks placed, missing: every buffer objects hook"), "{l}");
+        assert!(l.contains("19/30 hooks placed, missing: every buffer objects hook"), "{l}");
     }
 
     #[test]
     fn all_in_but_not_taken_says_why() {
         assert_eq!(
             line(&all(), false, "LEONIDA_HEAP_TWIN keeps it"),
-            "event memory: 26/26 hooks placed, heap NOT taken over (LEONIDA_HEAP_TWIN keeps it)"
+            "event memory: 30/30 hooks placed, heap NOT taken over (LEONIDA_HEAP_TWIN keeps it)"
         );
     }
 }

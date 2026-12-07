@@ -131,6 +131,8 @@ pub fn defer(slot: u64) {
         // again; the push writes this word.
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
+    // (Told to the table writes here: the record guard no longer does it, `crate::descriptor::Writing`.)
+    crate::tablewrites::written(slot, 4);
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
