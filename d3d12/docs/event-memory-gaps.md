@@ -913,7 +913,12 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     handle's record bits, as the model's (before, a table entry each); `view_at` reads it through our three readers of
     placed records (the published shapes, the thread's shapes, the table: `placed_bits`, where the model has one
     `placed_of`). `placed_address` is the model's. Not gated by the event memory: no handle exists without it.
-  - `shadow::Found`, `Shadow::on_element`, `regions::{told, graphics_heap}`: not in the tree. `heapfeed::copy_holding` is (`heapfeed.rs`, the fed heap's
+  - `regions::{told, graphics_heap}` (done, with `with_flags`, `GRAPHICS_HEAP` and the count `RESERVED`, the model's).
+    Ours keeps the reservations in a table of (base, bytes, flags) of its own (`REGIONS`, `noted`): the model's
+    table of reservations with their counts is not ported (see "Buffer objects" above), and ours tells reservations
+    with the event memory on only (`regions::reserved`), so the graphics heap is empty with it off, where nothing
+    asks for it.
+  - `shadow::Found`, `Shadow::on_element`: not in the tree. `heapfeed::copy_holding` is (`heapfeed.rs`, the fed heap's
     one copy from `FED`, asked by `shadow::lookup`'s kept answer; see "The one Shadow, step 2"); its callers in
     `descriptor::host` and `draw` are not.
   - The model's per-thread set of views of per-frame memory is a `thread_local!` of an `Arc` (a destructor): it has to

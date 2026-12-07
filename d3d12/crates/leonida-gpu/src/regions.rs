@@ -223,8 +223,64 @@ pub(crate) fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: 
     if len == 0 || !crate::event_memory::on() {
         return;
     }
+    noted(base, len, flags);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
+}
+
+/// The title's reservations, as (base, bytes, XMem flags) ([`noted`]). The model keeps every reservation with its
+/// counts in one table; ours keeps the flags the graphics heap is found by and no counts.
+static REGIONS: RwLock<Vec<(usize, usize, u64)>> = RwLock::new(Vec::new());
+
+/// A reservation of `[base, base + len)` with these XMem flags, for [`with_flags`] (the same one told again is kept
+/// once, with its flags as told last); and one more told ([`told`]).
+fn noted(base: usize, len: usize, flags: u64) {
+    RESERVED.fetch_add(1, Relaxed);
+    let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = regions.iter_mut().find(|r| r.0 == base && r.1 == len) {
+        r.2 = flags;
+        return;
+    }
+    regions.push((base, len, flags));
+}
+
+/// Reservations told since the start ([`reserved`]): what a list taken
+/// from [`with_flags`] is as old as.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// The count of reservations told so far.
+#[allow(dead_code)] // read by the staged views (`crate::descriptor::stage`, a later step of the port)
+pub(crate) fn told() -> u64 {
+    RESERVED.load(Relaxed)
+}
+
+/// The reservations made with these XMem flags, as (base, bytes).
+fn with_flags(flags: u64) -> Vec<(usize, usize)> {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    regions.iter().filter(|r| r.2 == flags).map(|r| (r.0, r.1)).collect()
+}
+
+/// The flags of the title's reservations that make up its graphics heap.
+const GRAPHICS_HEAP: u64 = 0x27;
+
+/// The title's graphics heap as runs of addresses `[start, end)`, in
+/// order, reservations that touch joined: its transient pool and its frame
+/// heaps, with the pools and record regions beside them.
+/// The title hands memory there out anew
+/// every frame; the reservations themselves stand for the run.
+#[allow(dead_code)] // read by the staged views (`crate::descriptor::stage`, a later step of the port)
+pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
+    let mut regions = with_flags(GRAPHICS_HEAP);
+    regions.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (base, len) in regions {
+        let (start, end) = (base as u64, (base + len) as u64);
+        match runs.last_mut() {
+            Some(run) if start <= run.1 => run.1 = run.1.max(end),
+            _ => runs.push((start, end)),
+        }
+    }
+    runs
 }
 
 /// A write-combined heap reservation of `[base, base + len)`, for the tests of the modules that ask for it.
@@ -251,6 +307,28 @@ mod tests {
         assert!(untake(at) && !untake(at));
         assert!(!owned(at, 1) && owned(at + 0x1000, 1));
         assert!(untake(at + 0x1000));
+    }
+
+    /// The graphics heap is the title's reservations of its flags, touching ones joined, in order; each reservation
+    /// told moves the count a list of them is as old as.
+    #[test]
+    fn the_graphics_heap_is_its_reservations_joined() {
+        // Addresses no other test uses.
+        let at = 0x7300_0000_0000usize;
+        let before = told();
+        noted(at + 0x3000, 0x1000, GRAPHICS_HEAP);
+        noted(at, 0x1000, GRAPHICS_HEAP);
+        noted(at + 0x1000, 0x1000, GRAPHICS_HEAP);
+        noted(at + 0x8000, 0x1000, 0x183);
+        // The same reservation again: one entry.
+        noted(at, 0x1000, GRAPHICS_HEAP);
+        assert_eq!(told(), before + 5);
+        let runs: Vec<(u64, u64)> = graphics_heap()
+            .into_iter()
+            .filter(|&(start, _)| start >= at as u64 && start < at as u64 + 0x1_0000)
+            .collect();
+        let at = at as u64;
+        assert_eq!(runs, vec![(at, at + 0x2000), (at + 0x3000, at + 0x4000)]);
     }
 
     #[test]
