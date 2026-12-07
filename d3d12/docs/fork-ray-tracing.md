@@ -56,6 +56,21 @@ never written while shared (`alloc_or_reuse_as` gives a later build a buffer of 
 cost card time and memory. The 5 s line "hardware RT copies" counts compactions, their megabytes before and after, and
 the copies shared by reason. Not measured in the game yet.
 
+Decodes on the card (`hwrt.rs`, `DECODE_HLSL`): the title's quantised positions (vertex format 16, 24-24-16 with a
+32-byte header) and, for the static (rehydrated) bottom levels, its meshlet-compressed indices (index format 53) are
+decoded by two compute passes into the build's inputs (pieces of the list's own memory, as the sanitised copies),
+instead of by `decode_title_*` on the CPU while the list is recorded: the CPU reads 12 bytes of an index buffer's
+header (how far the card reads) and nothing of the positions. The passes keep the CPU's rules: a triangle naming a
+meshlet that is not there, a vertex index past those that can be read, or a vertex at or past the count is `0,0,0`;
+a position not finite or farther than 1e10 is NaN, and every vertex is NaN when the header's bias or scale is not
+finite (the CPU gives that geometry inactive: no triangle of it is hit either way). Indices come out 32-bit. A
+dynamic bottom level's meshlet indices keep the CPU's decode, made once and kept (`cached_meshlet_ib`): a pass would
+redo it at every refit. The CPU decode stays the fallback: `LEONIDA_HW_RT_CPU_DECODE=1`, the passes not compiling
+(the log says so once), or a source the card cannot read (no shadow, not 4-byte aligned; counted). The tests
+`warp_the_cards_*_decode_matches_the_cpus` run both passes on the software adapter and compare them with the CPU
+decode on synthetic buffers (positions an ulp apart at most: `mad` may round twice where `mul_add` rounds once).
+The 5 s line "hardware RT decodes on the card" counts them. Not measured in the game yet.
+
 `LEONIDA_HW_RT_REFIT=0` builds dynamic bottom levels whole every time; `LEONIDA_HW_RT_WHY=1` (`=2`: more) logs why
 a loop is not lifted; `LEONIDA_HW_RT_LIFT=0` keeps the structure work and lifts no loop (every ray misses).
 `LEONIDA_HW_RT_COPY_BACK=1` copies every shader write back to title memory, as VIctory-NVIDIA does with it (there,
