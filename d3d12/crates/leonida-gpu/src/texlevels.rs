@@ -289,7 +289,8 @@ pub(crate) fn report(frames: f64) {
             )
         })
         .collect();
-    tracing::debug!(
+    // (At info level in the bisection build: shown without `LEONIDA_LOG`.)
+    tracing::info!(
         "  texture views stages bound lacking levels, per frame (table and list entries a stage names; programs \
          that pick textures by index are not seen): registry textures with every viewed level's bytes there {:.1}, \
          their first copy not drained at the bind (it runs before the list) {:.1}; lacking the bytes of a viewed \

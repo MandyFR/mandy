@@ -214,7 +214,11 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, into) else {
+                                #[cfg(feature = "diagnostics")]
+                                crate::mips::proof::upload_unrecorded();
+                                continue;
+                            };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -231,6 +235,12 @@ impl Host {
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                #[cfg(feature = "diagnostics")]
+                                crate::mips::proof::uploaded(&footprint);
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if !copies.is_empty() {
+                                into.note_filled();
                             }
                         }
                         Op::Copy { from, into, subresources } => {
@@ -255,9 +265,20 @@ impl Host {
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                crate::mips::proof::kept_copied(subresources.len());
+                                if !subresources.is_empty() {
+                                    into.note_filled();
+                                }
+                            }
                         }
                         Op::Shows { handle, hosted } => {
                             let _ = find(&mut seen, hosted);
+                            // Diagnostics: counted, one in so many checked after the submission
+                            // (`crate::mips::proof`).
+                            #[cfg(feature = "diagnostics")]
+                            crate::mips::proof::shown(hosted, number);
                             shows.push((*handle, hosted.clone()));
                         }
                     }

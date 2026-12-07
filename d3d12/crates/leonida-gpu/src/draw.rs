@@ -9244,6 +9244,17 @@ pub(crate) fn with_test_written_cast_source<R>(source: This, run: impl FnOnce() 
 /// its source, which no epoch of the list says ([`list_alias_exact`]).
 pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
+    // Diagnostics: the title's view as a stage binds it, for `crate::texlevels` (a registry texture's levels there or
+    // not, a texture object the title's events feed).
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::texevents::picked(view);
+        if let View::Shader(resource, _) = view
+            && crate::descriptor::host::is_texture_view(view)
+        {
+            crate::texevents::drawn_object(*resource as This);
+        }
+    }
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     let mut alias = false;

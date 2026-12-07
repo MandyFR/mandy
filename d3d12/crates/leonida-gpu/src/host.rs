@@ -15660,13 +15660,15 @@ impl Host {
         (device.as_ref(), *relaxed, *device10)
     }
 
-    /// Copies subresources `parts` of `texture` (a resting texture, in a state a copy reads) into a read-back
+    /// Copies subresources `parts` of `texture` (a texture in its resting state `rest`) into a read-back
     /// buffer of `total` bytes by a list of the layer's own on the host queue, waits for it on this thread (one
-    /// such read at a time), and returns the buffer's bytes. The layer's fences and submission numbers are not
-    /// touched. For `crate::mips::level_image`.
+    /// such read at a time), and returns the buffer's bytes. A resting state no copy reads (with no copy source in
+    /// it) is left for the copy and taken again after it, in the same list. The layer's fences and submission
+    /// numbers are not touched. For `crate::mips::level_image`, and the check of exchanged textures (diagnostics).
     pub(crate) fn read_now(
         &self,
         texture: &ID3D12Resource,
+        rest: D3D12_RESOURCE_STATES,
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
     ) -> Option<Vec<u8>> {
@@ -15704,6 +15706,10 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
+                let moved = rest.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0 == 0;
+                if moved {
+                    list.ResourceBarrier(&[transition(texture, rest, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
                 for (sub, footprint) in parts {
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&buffer),
@@ -15716,6 +15722,9 @@ impl Host {
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
                     };
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+                if moved {
+                    list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, rest)]);
                 }
                 list.Close()?;
                 self.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);

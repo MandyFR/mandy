@@ -2266,7 +2266,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let began = std::time::Instant::now();
     let read = crate::host::host()
         .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+        .and_then(|(host, texture)| host.read_now(texture, hosted.rest(), &plan.parts, plan.total));
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
@@ -2604,7 +2604,17 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+// The proof's (`proof`, diagnostics).
+const UPLOADS_RECORDED: usize = 44;
+const UPLOAD_BYTES_RECORDED: usize = 45;
+const UPLOADS_NO_TEXTURE: usize = 46;
+const KEPT_RECORDED: usize = 47;
+const SHOWN_SENT: usize = 48;
+const SHOWN_UNFILLED: usize = 49;
+const CHECKS_READ: usize = 50;
+const CHECKS_ZERO: usize = 51;
+const CHECKS_SKIPPED: usize = 52;
+const COUNTS: usize = 53;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2632,12 +2642,15 @@ pub(crate) fn line(frames: f64) {
         let mb = |i: usize| c[i] / 1e6;
         if c.iter().any(|&n| n > 0.0) {
             let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
-            tracing::debug!(
+            // (At info level in the bisection build: shown without `LEONIDA_LOG`.)
+            tracing::info!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
-                 memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
-                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
-                 objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
+                 memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; recorded by the \
+                 mips' lists: uploads {:.1} subresources, {:.2} MB (with no texture {:.2}), kept levels' copies {:.1} \
+                 subresources; views of handles {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots \
+                 made again {:.1}; resource objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers \
+                 waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
                 c[GROWN],
@@ -2650,11 +2663,28 @@ pub(crate) fn line(frames: f64) {
                 c[NOT_DETILED],
                 c[CARD_COPIES],
                 mb(CARD_BYTES),
+                c[UPLOADS_RECORDED],
+                mb(UPLOAD_BYTES_RECORDED),
+                c[UPLOADS_NO_TEXTURE],
+                c[KEPT_RECORDED],
                 c[VIEWS],
                 c[VIEWS_DEVICE],
                 c[EXCHANGED],
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
+            );
+            let [checked, zeros] = proof::CHECKED.each_ref().map(|n| n.load(Relaxed));
+            tracing::info!(
+                "mip handles' exchanges per frame (proof): sent by the mips' lists {:.2}, of them showing a texture \
+                 that never had an upload or a kept level's copy recorded into it {:.2}; one in {} checked once its \
+                 submission finished: top levels read back {:.2}, all zeros {:.2}, not checked (busy, too large, not \
+                 made, or no read) {:.2}; since the start: read back {checked}, all zeros {zeros}",
+                c[SHOWN_SENT],
+                c[SHOWN_UNFILLED],
+                proof::CHECK_ONE_IN,
+                c[CHECKS_READ],
+                c[CHECKS_ZERO],
+                c[CHECKS_SKIPPED],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
@@ -2731,5 +2761,200 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+/// Diagnostics (bisection build): proof counters of the mip handles' path from detiling to the texture an exchange
+/// shows. What the mips' list (`Host::mips_send`) records of each op is counted: the uploads' subresources and bytes
+/// (against `detiled`), the kept levels' copies, the exchanges it sends and those whose texture never had an upload
+/// or a kept level's copy recorded into it (`Hosted::note_filled`). One exchange in [`CHECK_ONE_IN`] has its texture's
+/// top level read back from the card once its submission has finished, on a thread of its own, and an all-zero one is
+/// counted.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod proof {
+    use super::*;
+
+    /// One exchange in so many has its texture's top level read back.
+    pub(super) const CHECK_ONE_IN: u64 = 64;
+    /// Textures waiting for their read at most; past them an exchange is not checked (counted).
+    const PENDING_MOST: usize = 8;
+    /// The largest top level read back; a larger one is not checked (counted).
+    const LARGEST: u64 = 16 << 20;
+
+    /// The bytes of an upload's piece as the detiling counts them (`detiled`): its rows (of blocks, for a
+    /// block-compressed format) at its row pitch, slice by slice.
+    pub(super) fn upload_bytes(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> u64 {
+        let block = crate::resource::element(f.Footprint.Format.0 as u32).map_or(1, |(_, block)| block.max(1));
+        u64::from(f.Footprint.RowPitch) * u64::from(f.Footprint.Height).div_ceil(block) * u64::from(f.Footprint.Depth)
+    }
+
+    /// Whether the bytes of every row a footprint places in `bytes` (`rows` rows of `row_bytes` a slice, at its row
+    /// pitch from its offset) are zero. The padding past a row is not looked at; a footprint past the bytes is not
+    /// zero.
+    pub(super) fn rows_zero(bytes: &[u8], f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32, row_bytes: u64) -> bool {
+        let pitch = u64::from(f.Footprint.RowPitch);
+        (0..u64::from(f.Footprint.Depth) * u64::from(rows)).all(|row| {
+            let from = f.Offset + row * pitch;
+            usize::try_from(from)
+                .ok()
+                .zip(usize::try_from(from + row_bytes).ok())
+                .and_then(|(from, to)| bytes.get(from..to))
+                .is_some_and(|row| row.iter().all(|&b| b == 0))
+        })
+    }
+
+    /// Whether exchange number `n` (from 0) is checked.
+    pub(super) fn sampled(n: u64) -> bool {
+        n.is_multiple_of(CHECK_ONE_IN)
+    }
+
+    /// The mips' list recorded an upload of `f` into its texture.
+    pub(crate) fn uploaded(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+        add(UPLOADS_RECORDED, 1);
+        add(UPLOAD_BYTES_RECORDED, upload_bytes(f));
+    }
+
+    /// The mips' list found no texture for an upload (the host had no memory for it): its copies were not recorded.
+    pub(crate) fn upload_unrecorded() {
+        add(UPLOADS_NO_TEXTURE, 1);
+    }
+
+    /// The mips' list recorded `n` subresource copies of kept levels.
+    pub(crate) fn kept_copied(n: usize) {
+        add(KEPT_RECORDED, n as u64);
+    }
+
+    /// Exchanges the mips' lists sent, since the start: which one is checked ([`sampled`]).
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    /// Since the start: top levels read back, and of them all zeros.
+    pub(super) static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// The textures waiting for their check, each with the submission whose lists the mips' list went ahead of.
+    static PENDING: Mutex<VecDeque<(Arc<Hosted>, u64)>> = Mutex::new(VecDeque::new());
+    static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+    static CHECKER: std::sync::Once = std::sync::Once::new();
+
+    /// The mips' list of submission `number` sends an exchange that shows `hosted`: counted, with none filled; one
+    /// in [`CHECK_ONE_IN`] is checked once the submission has finished.
+    pub(crate) fn shown(hosted: &Arc<Hosted>, number: u64) {
+        add(SHOWN_SENT, 1);
+        if !hosted.filled() {
+            add(SHOWN_UNFILLED, 1);
+        }
+        if !sampled(SENT.fetch_add(1, Relaxed)) {
+            return;
+        }
+        {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.len() >= PENDING_MOST {
+                add(CHECKS_SKIPPED, 1);
+                return;
+            }
+            pending.push_back((hosted.clone(), number));
+        }
+        CHECKER.call_once(|| {
+            let started = std::thread::Builder::new().name("leonida-mip-check".into()).spawn(|| {
+                loop {
+                    let next = {
+                        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(next) = pending.pop_front() {
+                                break next;
+                            }
+                            pending = WAKE.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    check(&next.0, next.1);
+                }
+            });
+            if started.is_err() {
+                tracing::warn!("mip handles' proof: no thread for the check of exchanged textures");
+            }
+        });
+        WAKE.notify_one();
+    }
+
+    /// Reads `hosted`'s top level (subresource 0) back from the card once submission `number` has finished (at most
+    /// ten seconds' wait), and counts it, and whether its rows are all zeros.
+    fn check(hosted: &Hosted, number: u64) {
+        let began = std::time::Instant::now();
+        while crate::host::finished_submission() < number {
+            if began.elapsed() > std::time::Duration::from_secs(10) {
+                add(CHECKS_SKIPPED, 1);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let (Some(host), Some(texture), Some((f, rows, row_bytes, total))) =
+            (crate::host::host(), hosted.made(), footprint(hosted.desc(), 0))
+        else {
+            add(CHECKS_SKIPPED, 1);
+            return;
+        };
+        if total > LARGEST {
+            add(CHECKS_SKIPPED, 1);
+            return;
+        }
+        let Some(bytes) = host.read_now(texture, hosted.rest(), &[(0, f)], total) else {
+            add(CHECKS_SKIPPED, 1);
+            return;
+        };
+        let zero = rows_zero(&bytes, &f, rows, row_bytes);
+        add(CHECKS_READ, 1);
+        add(CHECKS_ZERO, u64::from(zero));
+        CHECKED[0].fetch_add(1, Relaxed);
+        CHECKED[1].fetch_add(u64::from(zero), Relaxed);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+        fn footprint(format: DXGI_FORMAT, width: u32, height: u32, depth: u32, pitch: u32, offset: u64) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: width, Height: height, Depth: depth, RowPitch: pitch },
+            }
+        }
+
+        /// An upload's bytes are its rows at its row pitch, slice by slice, as the detiling counts them: a block
+        /// compressed level has a row for each four texel rows.
+        /// Red before: nothing was counted.
+        #[test]
+        fn an_uploads_bytes_are_its_rows_at_its_pitch() {
+            assert_eq!(upload_bytes(&footprint(DXGI_FORMAT_BC1_UNORM, 256, 256, 1, 512, 0)), 512 * 64);
+            assert_eq!(upload_bytes(&footprint(DXGI_FORMAT_BC1_UNORM, 4, 4, 1, 256, 0)), 256);
+            assert_eq!(upload_bytes(&footprint(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 256, 0)), 256 * 64);
+            assert_eq!(upload_bytes(&footprint(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 2, 256, 0)), 2 * 256 * 64);
+        }
+
+        /// The zero check looks at each row's bytes alone, slice by slice from the footprint's offset: bytes in the
+        /// padding past a row do not count, one in a row of any slice does, and a footprint past the bytes read is
+        /// not taken for zeros.
+        /// Red before: nothing was checked.
+        #[test]
+        fn only_the_rows_bytes_are_looked_at() {
+            // Two slices of 3 rows of 8 bytes at a pitch of 16, from 32.
+            let f = footprint(DXGI_FORMAT_R8G8B8A8_UNORM, 2, 3, 2, 16, 32);
+            let mut bytes = vec![0u8; 32 + 2 * 3 * 16];
+            for row in 0..6 {
+                bytes[32 + row * 16 + 8..32 + row * 16 + 16].fill(0xff);
+            }
+            bytes[..32].fill(0xff);
+            assert!(rows_zero(&bytes, &f, 3, 8), "padding and what lies before the offset are not looked at");
+            let mut one = bytes.clone();
+            one[32 + 5 * 16 + 7] = 1;
+            assert!(!rows_zero(&one, &f, 3, 8), "a byte in the last row of the second slice");
+            assert!(!rows_zero(&bytes[..32 + 5 * 16 + 4], &f, 3, 8), "bytes missing");
+        }
+
+        /// One exchange in 64 is checked, from the first.
+        /// Red before: none was.
+        #[test]
+        fn one_exchange_in_64_is_checked() {
+            let checked: Vec<u64> = (0..200).filter(|&n| sampled(n)).collect();
+            assert_eq!(checked, [0, 64, 128, 192]);
+        }
     }
 }

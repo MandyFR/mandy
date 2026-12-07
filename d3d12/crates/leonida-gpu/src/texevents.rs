@@ -461,6 +461,10 @@ pub(crate) struct Hosted {
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
     #[cfg(feature = "diagnostics")]
     present: std::sync::atomic::AtomicU32,
+    /// Diagnostics: a mip handles' list recorded an upload or a kept level's copy into it (`Host::mips_send`):
+    /// an exchange that shows it with none is counted (`crate::mips::proof`).
+    #[cfg(feature = "diagnostics")]
+    filled: AtomicBool,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Hosted {}
@@ -522,6 +526,8 @@ impl Hosted {
             rest: SHADER_READ,
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            #[cfg(feature = "diagnostics")]
+            filled: AtomicBool::new(false),
         })
     }
 
@@ -539,6 +545,18 @@ impl Hosted {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         Some(Arc::new(hosted))
+    }
+
+    /// Diagnostics: a mip handles' list recorded an upload or a kept level's copy into it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_filled(&self) {
+        self.filled.store(true, Relaxed);
+    }
+
+    /// Diagnostics: whether [`Hosted::note_filled`] was told so of it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn filled(&self) -> bool {
+        self.filled.load(Relaxed)
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
