@@ -7643,7 +7643,8 @@ fn placed_texture_with(view: &View, making: bool) -> Option<(View, Option<crate:
 #[allow(dead_code)] // read at a use of the staged view (the draw's binds, the next step of the port)
 pub(crate) struct TextureUse {
     /// A view the title placed, as a view of the texture made for its
-    /// memory or cast over it ([`placed_texture`]); none for any other view.
+    /// memory or, for a making, cast over it ([`placed_texture_with`]); none
+    /// for any other view.
     pub(crate) placed: Option<View>,
     /// The host side of the view (as placed).
     pub(crate) side: TextureSide,
@@ -7695,10 +7696,15 @@ impl TextureSide {
 /// What a use of `view` finds it to be ([`TextureUse`]), asked as a use asks,
 /// if it is a view of a texture: a shader or unordered view of one, or a
 /// view the title placed in a texture's memory. None for a view of a buffer
-/// and of nothing.
-pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
+/// and of nothing. `making`: asked by the making of a staged view (`super::stage`'s
+/// `make_kept`), which takes the cast its host view was made by, as the model's
+/// (`placed_texture_with`; the cast's texture held while its side is found).
+pub(crate) fn texture_use(view: &View, making: bool) -> Option<TextureUse> {
     const BUFFER: u32 = 1;
-    let placed = placed_texture(view);
+    let (placed, _held) = match placed_texture_with(view, making) {
+        Some((placed, held)) => (Some(placed), held),
+        None => (None, None),
+    };
     let shown = placed.as_ref().unwrap_or(view);
     let texture = match shown {
         View::Shader(r, _) | View::Unordered(r, ..) => {
@@ -8053,28 +8059,64 @@ mod tests {
         assert_eq!(heap.dynamic, dynamic_slots(4, leonida_shader::emit::view_heap_limit()));
     }
 
+    /// With the event memory off, a view heap is as before: all its dynamic slots for the lists, and no staged region.
+    #[test]
+    fn with_the_switch_off_a_view_heap_is_as_before() {
+        if crate::event_memory::on() {
+            return; // the switch set for this process
+        }
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        assert_eq!(heap.dynamic, dynamic_slots(4, leonida_shader::emit::view_heap_limit()));
+        assert!(!super::super::stage::region_in(&heap.heap), "no region");
+    }
+
     /// A view heap made with the staged region hands it to `stage` and keeps it out of the dynamic slots it gives
     /// lists: the region is the last of them, its twins (where the heap has them) at `slot + raw`. Only the heap that
-    /// gives the region carves it: a later one keeps its dynamic slots whole. (Every staged heap of the tests has 4
-    /// title slots, so the region lies at the same place whichever gave it.)
+    /// gives the region carves it: a later one keeps its dynamic slots whole.
     #[test]
     fn a_view_heap_with_the_staged_region_gives_no_dynamic_slot_of_it() {
-        let (Some(first), Some(later)) = (HostHeap::new_with(false, 4, true), HostHeap::new_with(false, 4, true)) else {
+        let (Some(first), Some(later)) = (staged_test_heap(), HostHeap::new_with(false, 4, true)) else {
             return; // no host GPU
         };
         let all = dynamic_slots(4, leonida_shader::emit::view_heap_limit());
         let slots = staged_slots(all);
         assert!(slots > 0);
         assert_eq!(later.dynamic, all, "the region is given once");
-        let base = first.count + all - slots;
-        if super::super::stage::region_in(&first.heap) {
-            assert_eq!(first.dynamic, all - slots, "the region comes out of the dynamic slots");
-        }
+        assert!(super::super::stage::region_in(&first.heap), "the tests' staged heap gives it");
+        assert_eq!(first.dynamic, all - slots, "the region comes out of the dynamic slots");
+        let base = first.count + first.dynamic;
         assert_eq!(super::super::stage::numbered(base), Some(0), "the region begins where the dynamic slots end");
         assert_eq!(super::super::stage::numbered(base + slots - 1), Some(slots as usize - 1));
         assert_eq!(super::super::stage::numbered(base - 1), None);
         assert_eq!(super::super::stage::numbered(base + slots), None);
     }
+
+    /// The lists' dynamic slots of the heap with the staged region never reach into the region: when every one of them
+    /// is taken, not one more is given, and none given lies at or past its end.
+    #[test]
+    fn the_lists_slots_never_reach_into_the_region() {
+        let Some(heap) = staged_test_heap() else {
+            return; // no host GPU
+        };
+        let _one = STAGED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        let all = heap.dynamic_locked(heap.dynamic).expect("every one of the lists' slots, free");
+        assert_eq!(all, heap.count, "they begin after the title's slots");
+        assert_eq!(heap.dynamic_locked(1), None, "not one more: the region is not the lists'");
+        heap.release(all, heap.dynamic);
+        let mut given = Vec::new();
+        while let Some(first) = heap.dynamic_locked(1 << 12) {
+            assert!(first + (1 << 12) <= heap.count + heap.dynamic, "a slot at {first} past the lists' end");
+            given.push(first);
+        }
+        for first in given {
+            heap.release(first, 1 << 12);
+        }
+    }
+
+    /// The tests that take the lists' slots of [`staged_test_heap`] one at a time.
+    static STAGED_LISTS: Mutex<()> = Mutex::new(());
 
     /// `make` gives the model's pair: the host resource the view shows, and the bytes by which its raw twin begins
     /// before the title's view (a structured view of 8-byte elements from element 1 of memory on 64 KiB: its twin
@@ -8142,14 +8184,14 @@ mod tests {
     fn a_texture_use_is_found_for_texture_views_alone() {
         let mut buffer = [0u32; 14];
         buffer[0] = 1;
-        assert!(texture_use(&View::Placed(false, buffer, [0; 16])).is_none(), "a buffer's view");
-        assert!(texture_use(&View::Shader(0, None)).is_none(), "the title's null view");
-        assert!(texture_use(&View::Unordered(0, 0, None)).is_none());
-        assert!(texture_use(&View::Constant(0x1000, 256)).is_none());
+        assert!(texture_use(&View::Placed(false, buffer, [0; 16]), false).is_none(), "a buffer's view");
+        assert!(texture_use(&View::Shader(0, None), false).is_none(), "the title's null view");
+        assert!(texture_use(&View::Unordered(0, 0, None), false).is_none());
+        assert!(texture_use(&View::Constant(0x1000, 256), false).is_none());
         // A 2D texture placed where no texture lies (an address no test places one at).
         let texture = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, 0];
         let desc = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0x7d00_0000, 0x7d00, 0, 0, 0, 0];
-        let found = texture_use(&View::Placed(false, texture, desc)).expect("a texture's view");
+        let found = texture_use(&View::Placed(false, texture, desc), false).expect("a texture's view");
         if let Some(View::Shader(made, _)) = found.placed {
             assert!(crate::resource::made_for_views(made as crate::object::This), "made for the placed memory");
         }
@@ -10381,4 +10423,37 @@ mod bake_flip_tests {
         let mut v = srv(1, [9, 9, 9, 9]);
         assert!(view_in_range(1, 1, &mut v, 4, false) && v == srv(1, [9, 9, 9, 9]));
     }
+}
+
+/// For the tests: whether `view` is made (`make`, no twin) in a slot of a view heap of its own; none without a host.
+#[cfg(test)]
+pub(crate) fn made_alone(view: &View) -> Option<bool> {
+    let host = host()?;
+    // SAFETY: plain heap creation.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            ..Default::default()
+        })
+    }
+    .ok()?;
+    // SAFETY: a live heap.
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    Some(make(view, at, None).is_some())
+}
+
+/// For the tests: the view heap that gives the staged region, made once and kept for the run (the region is one
+/// heap's for the process, `super::stage`'s `REGION`); none without a host GPU. Every test that needs the region
+/// takes it here, so that the region is this heap's whichever test runs first.
+#[cfg(test)]
+pub(crate) fn staged_test_heap() -> Option<&'static HostHeap> {
+    struct Kept(Option<HostHeap>);
+    // SAFETY: D3D12 objects are free-threaded, and the heap's own state is behind its locks (as for the heaps the
+    // title's threads share).
+    unsafe impl Sync for Kept {}
+    // SAFETY: as above.
+    unsafe impl Send for Kept {}
+    static HEAP: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
+    HEAP.get_or_init(|| Kept(HostHeap::new_with(false, 4, true))).0.as_ref()
 }

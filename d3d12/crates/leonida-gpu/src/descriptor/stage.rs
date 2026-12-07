@@ -1848,7 +1848,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // host copy): kept if it holds no host resource but the one the view's
     // own holds.
     let shows = resource.as_ref().map(windows::core::Interface::as_raw);
-    let texture = if buffer || null { None } else { super::host::texture_use(&view) };
+    let texture = if buffer || null { None } else { super::host::texture_use(&view, true) };
     let texture = texture.filter(|t| {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
@@ -2702,7 +2702,7 @@ mod tests {
     #[test]
     fn a_record_is_staged_in_a_region_slot_with_its_word_and_found_again() {
         let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(_heap) = super::super::host::HostHeap::new_with(false, 4, true) else {
+        let Some(_heap) = super::super::host::staged_test_heap() else {
             return; // no host GPU
         };
         let region = heap().expect("a staged region");
@@ -2710,6 +2710,7 @@ mod tests {
         let memory: &'static [u8] = vec![0u8; 3 << 16].leak();
         let view = placed_buffer_view(memory);
         let [i, generation] = super::super::words_for(view.clone());
+        assert_eq!(generation >> KIND_SHIFT, 0, "a table entry (memory past 1 TiB): `take_kept`");
         let r = Record { i, generation, carried: [0; 5] };
         let mut live = Live::default();
         live.begin();
@@ -2739,7 +2740,7 @@ mod tests {
     fn a_placed_record_is_kept_by_address_and_found_again() {
         use windows_sys::Win32::System::Memory as mem;
         let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(_heap) = super::super::host::HostHeap::new_with(false, 4, true) else {
+        let Some(_heap) = super::super::host::staged_test_heap() else {
             return; // no host GPU
         };
         // Memory of ours below 1 TiB, where a placed view's record holds its address (none there: skipped).
@@ -2773,7 +2774,7 @@ mod tests {
     #[test]
     fn what_ended_waits_for_the_lists_live_before_its_end() {
         let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(_heap) = super::super::host::HostHeap::new_with(false, 4, true) else {
+        let Some(_heap) = super::super::host::staged_test_heap() else {
             return; // no host GPU
         };
         let region = heap().expect("a staged region");
@@ -2787,6 +2788,155 @@ mod tests {
         live.end();
         assert!(free(slot), "given back once no list live before its end is");
         region.free.lock().unwrap_or_else(|e| e.into_inner()).retain(|&s| s != slot);
+    }
+
+    /// The record of a placed buffer view in memory of ours past 1 TiB: a table entry's (`take_kept`).
+    fn entry_record(view: View) -> Record {
+        let [i, generation] = super::super::words_for(view);
+        assert_eq!(generation >> KIND_SHIFT, 0, "a table entry");
+        Record { i, generation, carried: [0; 5] }
+    }
+
+    /// What ended waits while a list made live before its end is live, a kept view as a set: its slot goes back
+    /// when that list ends, not before (`take` and `find` give raw pointers to it on that ground).
+    #[test]
+    fn a_kept_view_that_ended_waits_for_the_lists_live_before_its_end() {
+        let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_heap) = super::super::host::staged_test_heap() else {
+            return; // no host GPU
+        };
+        let region = heap().expect("a staged region");
+        let memory: &'static [u8] = vec![0u8; 3 << 16].leak();
+        let r = entry_record(placed_buffer_view(memory));
+        let mut live = Live::default();
+        live.begin();
+        let Got::Staged(taken) = take(&r, &live) else {
+            panic!("staged");
+        };
+        let slot = numbered(taken.index()).expect("a slot of the region") as u32;
+        // It ends as a sweep ends it: its key, then its place, cleared; then retired.
+        let e = entry_made(r.i).expect("its entry");
+        e.key.store(0, Release);
+        e.view.store(std::ptr::null_mut(), Release);
+        if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            ranged.remove(r.i);
+        }
+        let kept = e.kept.lock().unwrap_or_else(|e| e.into_inner()).take().expect("its kept view");
+        retire(Ended::Kept(kept));
+        let free = |s: u32| region.free.lock().unwrap_or_else(|e| e.into_inner()).contains(&s);
+        assert!(!free(slot), "a list live before its end may name it");
+        live.end();
+        assert!(free(slot), "given back once no list live before its end is");
+    }
+
+    /// A change told over a kept view's memory ends it (its entry's key cleared, `RANGED`): it is found no more and
+    /// made again at its next take; a change elsewhere leaves it.
+    #[test]
+    fn a_change_over_a_kept_views_memory_ends_it() {
+        let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_heap) = super::super::host::staged_test_heap() else {
+            return; // no host GPU
+        };
+        let memory: &'static [u8] = vec![0u8; 3 << 16].leak();
+        let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+        let r = entry_record(placed_buffer_view(memory));
+        let mut live = Live::default();
+        live.begin();
+        assert!(matches!(take(&r, &live), Got::Staged(_)), "staged");
+        live.end();
+        changed(at + (1 << 20), at + (1 << 20) + 16);
+        live.begin();
+        assert!(find(&r, &live).is_some(), "a change elsewhere leaves it");
+        live.end();
+        changed(at + 8, at + 16);
+        live.begin();
+        assert!(find(&r, &live).is_none(), "a change over its bytes ends it");
+        let Got::Staged(again) = take(&r, &live) else {
+            panic!("staged again");
+        };
+        assert!(again.made, "made again");
+        live.end();
+    }
+
+    /// With the event memory on, the title's release of a resource whose view is a table entry ends the entry's
+    /// staged view (`super::super::forget`, [`forgot`]: its key cleared); with it off nothing is looked at.
+    #[test]
+    fn a_released_resources_entry_answers_no_more_with_the_switch_on() {
+        let words = Some([28, 4, 5768, 0, 0, 1, 0, 0, 0, 0]);
+        // Title resources no other test names (nothing is made of them: the key is put by hand).
+        for (on, resource) in [(false, 0x5e1f_0000_usize), (true, 0x5e1f_1000)] {
+            let [i, generation] = super::super::words_for(View::Shader(resource, words));
+            assert_eq!(generation >> KIND_SHIFT, 0, "a table entry");
+            let e = entry(i).expect("its entry");
+            let key = u64::from(generation) << 32 | 7;
+            e.key.store(key, Release);
+            crate::event_memory::ON_IN_TEST.set(on);
+            super::super::forget(resource);
+            crate::event_memory::ON_IN_TEST.set(false);
+            let left = e.key.load(Acquire);
+            // (Its entry may be another view's by now: cleared only if it is still the key put here.)
+            let _ = e.key.compare_exchange(key, 0, AcqRel, Relaxed);
+            assert_eq!(left == 0, on, "switch on: {on}");
+        }
+    }
+
+    /// A sweep lets go a kept view no list used for `IDLE_FRAMES` frames (found no more) and keeps one used since.
+    #[test]
+    fn a_sweep_lets_go_a_view_no_list_used_lately_and_keeps_one_used() {
+        let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_heap) = super::super::host::staged_test_heap() else {
+            return; // no host GPU
+        };
+        let memory: &'static [u8] = vec![0u8; 5 << 16].leak();
+        let (idle, used) = (entry_record(placed_buffer_view(&memory[..3 << 16])), entry_record(placed_buffer_view(&memory[2 << 16..])));
+        assert_ne!(idle.i, used.i);
+        let mut live = Live::default();
+        live.begin();
+        assert!(matches!((take(&idle, &live), take(&used, &live)), (Got::Staged(_), Got::Staged(_))), "staged");
+        live.end();
+        for _ in 0..IDLE_FRAMES + SWEEP_FRAMES {
+            crate::frame::test_advance();
+        }
+        let before = crate::frame::current();
+        live.begin();
+        assert!(matches!(take(&used, &live), Got::Staged(_)), "used now");
+        live.end();
+        sweep();
+        // (Other tests move the frame too: the used one is looked at only if it moved less than the idle time.)
+        let moved = crate::frame::current() - before;
+        live.begin();
+        assert!(find(&idle, &live).is_none(), "an idle view is let go");
+        if moved < IDLE_FRAMES {
+            assert!(find(&used, &live).is_some(), "a view used lately stays");
+        }
+        live.end();
+    }
+
+    /// At the title's write, a shader view of a placed texture is given an entry its record carries (one a take
+    /// finds it by), and an unordered one nothing; once what lay there leaves ([`left`]), the next write is given
+    /// another entry or generation.
+    #[test]
+    fn carry_names_an_entry_for_a_placed_textures_shader_view_and_nothing_for_an_unordered_one() {
+        // A place no other test names, below 1 TiB (the view is named whole); nothing is made, so no memory is needed.
+        let at: u64 = 0x00B7_0000_0000;
+        let texture = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[28, 4, 5768, 0, 0, 1, 0, 0, 0, 0]);
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let carried = |view: View| {
+            let [i, generation] = super::super::words_for(view.clone());
+            let r = Record { i, generation, carried: carry(&view, i, generation) };
+            (generation >> KIND_SHIFT, r.carried, carried_entry(&r))
+        };
+        let (kind, _, first) = carried(View::Placed(false, texture, desc));
+        assert_eq!(kind, PLACED);
+        let first = first.expect("an entry carried");
+        assert_eq!(carried(View::Placed(false, texture, desc)).2, Some(first), "the same record: the same entry");
+        assert_eq!(carried(View::Placed(true, texture, desc)).1, [0; 5], "an unordered view: nothing carried");
+        left(at, at + 1);
+        let again = carried(View::Placed(false, texture, desc)).2.expect("an entry carried");
+        assert_ne!(again, first, "another entry or generation once it left");
+        left(at, at + 1);
     }
 
     /// A thread's own (`Mine`) lies in the table by its id, not in a value of the thread with a destructor: it is
@@ -2807,10 +2957,13 @@ mod tests {
         assert_eq!(found.map(|f| f.0), Some(MARK), "the same thread finds its own again");
         let kept = MINES.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         assert!(
-            kept.is_some_and(|m| Some(m.lock().unwrap_or_else(|e| e.into_inner()).set.serial) == found.map(|f| f.1)),
+            kept.as_ref().is_some_and(|m| Some(m.lock().unwrap_or_else(|e| e.into_inner()).set.serial) == found.map(|f| f.1)),
             "its own outlives the thread, in the table"
         );
+        // (Never freed: a thread born since with the dead one's id may have cached it, `MINE_HERE`.)
+        std::mem::forget(kept);
         assert!(!std::mem::needs_drop::<ways::Local>());
+        assert!(!std::mem::needs_drop::<std::cell::Cell<*const Mutex<Mine>>>(), "`MINE_HERE` has no destructor");
     }
 
     #[test]

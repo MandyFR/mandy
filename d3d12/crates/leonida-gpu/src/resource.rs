@@ -5605,6 +5605,66 @@ mod tests {
         assert!(!super::same_shape(&written, &wider));
     }
 
+    /// A shader view in R9G9B9E5 placed over a texture the host writes in R32_UINT, whose host copy is castable:
+    /// `cast_at` answers that texture, held while the answer lives (the title's release leaves it alive until the
+    /// answer goes, then nothing is found there); a view of another size is left to the copy for its shape, and a
+    /// format the pair table does not cast to is no pair. A making's `texture_use` takes the cast (a view of the
+    /// written texture, said cast). With the event memory off a view of the written texture in R9G9B9E5 is refused,
+    /// as before; with it on it is made.
+    #[cfg(windows)]
+    #[test]
+    fn a_cast_answers_the_written_texture_held_and_a_making_takes_it() {
+        use crate::descriptor::View;
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let mut written = null;
+        let written_desc = ResourceDesc { flags: 4, ..texture(4, 4, 42, 1) };
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &written_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut written),
+            S_OK
+        );
+        let at = resource(written).data() as u64;
+        let read = [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 67, 1, 0, 0, 0, 0];
+        let held = match super::cast_at(at, &read, 67) {
+            Some(Ok((held, _copy))) => held,
+            Some(Err(Left::NotCastable)) => {
+                eprintln!("this host's texture copies are not castable to R9G9B9E5: the test is skipped");
+                resource_release(written);
+                return;
+            }
+            other => panic!("no cast: {:?}", other.map(|answer| answer.err())),
+        };
+        assert_eq!(held.get(), written);
+        let wider = [3, 0, 0, 0, 8, 0, 4, 0x1_0001, 67, 1, 0, 0, 0, 0];
+        assert_eq!(super::cast_at(at, &wider, 67).map(|answer| answer.err()), Some(Some(Left::Shape)));
+        assert!(super::cast_at(at, &read, 28).is_none(), "no pair for a format the table does not cast to");
+        let r9 = [67, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&r9);
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        crate::event_memory::ON_IN_TEST.set(true);
+        let making = crate::descriptor::host::texture_use(&View::Placed(false, read, desc), true);
+        crate::event_memory::ON_IN_TEST.set(false);
+        let making = making.expect("a texture's view");
+        assert!(matches!(making.placed, Some(View::Shader(r, _)) if r == written as usize), "a view of the written texture");
+        assert!(making.side.cast, "said cast");
+        drop(making);
+        let of_written = View::Shader(written as usize, Some(r9));
+        assert_eq!(crate::descriptor::host::made_alone(&of_written), Some(false), "refused with the switch off");
+        crate::event_memory::ON_IN_TEST.set(true);
+        let made = crate::descriptor::host::made_alone(&of_written);
+        crate::event_memory::ON_IN_TEST.set(false);
+        assert_eq!(made, Some(true), "made in the format its copy is castable to");
+        // The title lets go: the answer's hold keeps the texture.
+        resource_release(written);
+        assert!(textures().contains(&(written as usize)), "held while the answer lives");
+        drop(held);
+        assert!(!textures().contains(&(written as usize)), "freed with the answer");
+        assert!(super::cast_at(at, &read, 67).is_none(), "nothing found once it went");
+    }
+
     /// A first level's base level is worked out once and kept; level 0 and those past 16 are not kept.
     #[test]
     fn a_base_level_is_worked_out_once() {
