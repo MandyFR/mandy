@@ -8314,6 +8314,24 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// Diagnostics (bisection build, `crate::pager`): whether a host copy made already (a title buffer's, or a window of
+/// memory outside buffers) shares a byte with `[address, address + len)`. Nothing is made. Copies that begin more than
+/// [`LIVE_REACH`] below `address` are not looked at.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn live_over(address: u64, len: u64) -> bool {
+    const LIVE_REACH: u64 = 256 << 20;
+    let end = address.saturating_add(len.max(1));
+    let from = address.saturating_sub(LIVE_REACH);
+    {
+        let map = buffers_read();
+        if map.range((from, 0)..(end, 0)).any(|(k, e)| e.end > address && k.0 < end && e.shadow.is_some()) {
+            return true;
+        }
+    }
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    loose.range((from, 0)..(end, 0)).any(|((start, n), _)| start + n > address)
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).

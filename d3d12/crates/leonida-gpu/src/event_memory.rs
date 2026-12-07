@@ -65,7 +65,10 @@ pub(crate) fn checking() -> bool {
 /// again when a texture of the handle is sent, with the slots showing the handle: `Host::mips_send`), `finals` (no
 /// range of title memory is made final, `crate::finals::cut`: `crate::finals::asked` is false, and host copies ask the
 /// write watch about the streamed chunks' bytes as without final ranges; the loader's pager hooks stay, as they also
-/// serve the pieces' vertex fills and the video planes). Diagnostics builds only; release builds ignore it.
+/// serve the pieces' vertex fills and the video planes), `arena_watch` (the layer's pager tells the write watch of the
+/// arena's map changes as the title's pager's mappings do: `crate::watch::title_memory_unmapping` before a
+/// decommit, `crate::watch::title_memory_remapped` after a commit, `crate::pager`). Diagnostics builds only; release
+/// builds ignore it.
 pub(crate) fn cut(part: &str) -> bool {
     #[cfg(feature = "diagnostics")]
     {

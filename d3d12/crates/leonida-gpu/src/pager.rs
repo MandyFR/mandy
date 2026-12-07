@@ -513,9 +513,18 @@ impl State {
         let _zone = leonida_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        #[cfg(feature = "diagnostics")]
+        watch_noted(false, at, len);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        // Bisection (`LEONIDA_EVM_CUT=arena_watch`): the write watch is told of the new pages, as the title's pager's
+        // mappings tell it (`leonida-hle` xmem, after the mapping).
+        #[cfg(feature = "diagnostics")]
+        if !done.is_null() && crate::event_memory::cut("arena_watch") {
+            crate::watch::title_memory_remapped(at, len);
+            WATCH[TOLD_REMAPPED].fetch_add(1, Relaxed);
+        }
         if done.is_null() {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -539,6 +548,15 @@ impl State {
         let _zone = leonida_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        #[cfg(feature = "diagnostics")]
+        watch_noted(true, at, len);
+        // Bisection (`LEONIDA_EVM_CUT=arena_watch`): the write watch is told the pages go, before they do, as the
+        // title's pager's unmappings tell it (`leonida-hle` xmem, before the unmapping).
+        #[cfg(feature = "diagnostics")]
+        if crate::event_memory::cut("arena_watch") {
+            crate::watch::title_memory_unmapping(at, len);
+            WATCH[TOLD_UNMAPPING].fetch_add(1, Relaxed);
+        }
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
@@ -979,11 +997,72 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// Diagnostics (bisection build): arena pages committed and decommitted under blocks the write watch holds read-only
+/// or published, and under host copies made already, per frame ([`WATCH`]) and since the start ([`WATCH_TOTAL`]);
+/// and with `LEONIDA_EVM_CUT=arena_watch` the watch told of the unmappings and remappings. The arena's own map
+/// changes tell the watch nothing otherwise: a block it holds read-only that is decommitted and committed again comes
+/// back writable and zeroed with the watch none the wiser.
+#[cfg(feature = "diagnostics")]
+static WATCH: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+#[cfg(feature = "diagnostics")]
+static WATCH_TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "diagnostics")]
+const COMMIT_HELD: usize = 0;
+#[cfg(feature = "diagnostics")]
+const COMMIT_LIVE: usize = 1;
+#[cfg(feature = "diagnostics")]
+const DECOMMIT_HELD: usize = 2;
+#[cfg(feature = "diagnostics")]
+const DECOMMIT_LIVE: usize = 3;
+#[cfg(feature = "diagnostics")]
+const TOLD_UNMAPPING: usize = 4;
+#[cfg(feature = "diagnostics")]
+const TOLD_REMAPPED: usize = 5;
+
+/// Diagnostics: a (de)commit of `[at, at + len)` is about to be made: counted if the watch holds a block of it
+/// read-only or published, and if a host copy made already shares a byte with it.
+#[cfg(feature = "diagnostics")]
+fn watch_noted(decommit: bool, at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let base = if decommit { DECOMMIT_HELD } else { COMMIT_HELD };
+    if crate::watch::guards_any(at, len) || crate::watch::published_any(at, len) {
+        WATCH[base].fetch_add(1, Relaxed);
+        WATCH_TOTAL[base].fetch_add(1, Relaxed);
+    }
+    if crate::shadow::live_over(at as u64, len as u64) {
+        WATCH[base + 1].fetch_add(1, Relaxed);
+        WATCH_TOTAL[base + 1].fetch_add(1, Relaxed);
+    }
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let w: [f64; 6] = std::array::from_fn(|i| WATCH[i].swap(0, Relaxed) as f64 / frames);
+        let t: [u64; 4] = std::array::from_fn(|i| WATCH_TOTAL[i].load(Relaxed));
+        tracing::info!(
+            "streamed memory, the arena's pages under the write watch per frame: committed under blocks it holds \
+             read-only or published {:.2}, under host copies made already {:.2}; decommitted under blocks it holds \
+             read-only or published {:.2}, under host copies made already {:.2}; since the start {}, {}, {}, {}; told \
+             the watch (LEONIDA_EVM_CUT=arena_watch): unmappings {:.2}, remappings {:.2}",
+            w[COMMIT_HELD],
+            w[COMMIT_LIVE],
+            w[DECOMMIT_HELD],
+            w[DECOMMIT_LIVE],
+            t[COMMIT_HELD],
+            t[COMMIT_LIVE],
+            t[DECOMMIT_HELD],
+            t[DECOMMIT_LIVE],
+            w[TOLD_UNMAPPING],
+            w[TOLD_REMAPPED],
+        );
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
     // The registry walk and allocator lock below are only for the debug

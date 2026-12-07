@@ -1958,6 +1958,13 @@ pub(crate) enum Beside {
     Cannot,
 }
 
+/// Diagnostics (bisection build, `crate::pager`): whether a block of `[at, at + len)` is published (its asks answered
+/// from the journal, [`published`]). `len` is not 0.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn published_any(at: usize, len: usize) -> bool {
+    PUBLISHED.any(at / BLOCK, (at.saturating_add(len) - 1) / BLOCK + 1)
+}
+
 /// Whether a block of `[at, at + len)` is (or is about to be) read-only by
 /// our hand. `len` is not 0.
 #[inline]
