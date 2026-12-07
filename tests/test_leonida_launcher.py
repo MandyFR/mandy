@@ -34,6 +34,10 @@ _SAVED_ENV = {}
 # throw-away home; the shortcut tests that need a desktop already pass their own temporary one.
 _DESKTOP = os.path.join(_HOME, "Desktop")
 _SAVED_DESKTOP_DIR = launcher.deps.desktop_dir
+# The real window offers the desktop shortcut 1.5 s after it opens (offer_shortcut), and the throw-away desktop has no
+# Mandy.lnk: a modal question then waited for a click in every test that opens the window (the suite took 2 h 20).
+# Off for the module; the test of the offer itself calls the real function.
+_REAL_SHORTCUT_OFFER_DUE = launcher.shortcut_offer_due
 
 
 def setUpModule():
@@ -42,10 +46,12 @@ def setUpModule():
         os.environ[name] = os.path.join(_HOME, name)
     os.makedirs(_DESKTOP, exist_ok=True)
     launcher.deps.desktop_dir = lambda: _DESKTOP
+    launcher.shortcut_offer_due = lambda *_a, **_k: False
 
 
 def tearDownModule():
     launcher.deps.desktop_dir = _SAVED_DESKTOP_DIR
+    launcher.shortcut_offer_due = _REAL_SHORTCUT_OFFER_DUE
     for name, value in _SAVED_ENV.items():
         if value is None:
             os.environ.pop(name, None)
@@ -3527,15 +3533,15 @@ class DesktopShortcutTests(unittest.TestCase):
 
     def test_offered_once_from_source_only(self):
         settings = launcher.normalise({})
-        self.assertTrue(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=True))
-        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=True, frozen=False, windows=True))
-        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=True, windows=True))
-        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=False))
+        self.assertTrue(_REAL_SHORTCUT_OFFER_DUE(settings, lnk_exists=False, frozen=False, windows=True))
+        self.assertFalse(_REAL_SHORTCUT_OFFER_DUE(settings, lnk_exists=True, frozen=False, windows=True))
+        self.assertFalse(_REAL_SHORTCUT_OFFER_DUE(settings, lnk_exists=False, frozen=True, windows=True))
+        self.assertFalse(_REAL_SHORTCUT_OFFER_DUE(settings, lnk_exists=False, frozen=False, windows=False))
         # Add or No thanks: remembered, not asked again.
         settings["shortcut_offered"] = True
         settings = launcher.normalise(settings)
         self.assertTrue(settings["shortcut_offered"])
-        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=True))
+        self.assertFalse(_REAL_SHORTCUT_OFFER_DUE(settings, lnk_exists=False, frozen=False, windows=True))
         source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
         offer = source[source.index("        def offer_shortcut(self):"):source.index("        def create_shortcut(self):")]
         self.assertIn('self.remember_answer("shortcut_offered", True)', offer)
