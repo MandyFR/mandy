@@ -95,6 +95,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_UPSCALE` | see the code |  | yes |  | `leonida/run.rs` +6 | `LEONIDA_UPSCALE=stretch\|dlss`: the upscale dispatch is ours (`leonida_hle::modules::ffx`: DLSS, or a plain stretch) instead of the title's own FidelityFX passes, which are slow translated on 32-lane hosts; the rest of t... |
 | `LEONIDA_VICE_CITY` | see the code |  |  |  | `leonida/player.rs` | ... a position slightly under it does not trap the player). - `LEONIDA_VICE_CITY=&lt;x&gt;,&lt;y&gt;,&lt;z&gt;` (or the file `vice.txt` beside the paths) is the place the menu's "To Vice City" item goes to.... |
 | `LEONIDA_VIEW_LIMIT` | see the code |  |  |  | `leonida/main.rs` | Set `LEONIDA_HOST_WAVE` and `LEONIDA_VIEW_LIMIT` to what the run's log says of the host. |
+| `LEONIDA_WARM_BY_CONTENT` | see the code |  |  |  | `leonida/warm.rs` | After Darner's marks by name (TrustNo1/Darner, GPL-3.0); here only the pipelines this translation has not made are named, so a start with nothing new names nothing. `LEONIDA_WARM_BY_CONTENT=0`: as before. |
 | `LEONIDA_WARM_DONE_ALL` | see the code |  |  |  | `leonida/warm.rs` | `LEONIDA_WARM_DONE_ALL=1`, as before; unset or `0` (the default): only those that have one are done. |
 | `LEONIDA_WARM_LIBRARY` | see the code |  |  | yes | `leonida/warm.rs` | Leonida: whether the precompile puts what it made into the pipeline library (`LEONIDA_WARM_LIBRARY`, on unless `0`). |
 | `LEONIDA_WARM_SECONDS` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_WARM_SECONDS=&lt;n&gt;`: stop taking new shaders after n seconds (what is done stays in the cache; the next warm-up goes on from there). |
@@ -519,8 +520,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SHARPEN` | see the code |  |  |  | `leonida-gpu/compose.rs` | Leonida: the scene sharpened before the interface goes over it (SHARPEN, 0 to 1, set when the pass is made from LEONIDA_SHARPEN). |
 | `LEONIDA_SHOW_AFTER` | see the code |  | yes | yes | `leonida-gpu/descriptor/host.rs` +4 | Whether a title slot shows a texture that is new to it only once the submission with its upload has finished (`LEONIDA_SHOW_AFTER=1`; off). |
 | `LEONIDA_SHOW_NEW_LATER` | see the code | yes |  |  | `leonida-gpu/descriptor/host.rs` | ...e it may still run shows it only once those have finished (`LEONIDA_SHOW_NEW_LATER`, on; 0: at once, as before; A/B-able). [`show_after`] left out slots made "at once" from a draw's table, the texture pass's paths that a... |
-| `LEONIDA_SKIP_KEPT` | see the code |  |  |  | `leonida-gpu/pipeline.rs` | `LEONIDA_SKIP_KEPT=0`: looked up each time, as before. |
-| `LEONIDA_SKIP_PIPELINES` | see the code |  | yes |  | `leonida-gpu/drops.rs` +3 | Timing experiment: the pipelines with a shader that `LEONIDA_SKIP_TRY_A`, `_B` or `_C` names (hashes, as for `LEONIDA_SKIP_PIPELINES`) are left out while that switch is on. |
+| `LEONIDA_SKIP_KEPT` | see the code |  |  |  | `leonida-gpu/pipeline.rs` | `LEONIDA_SKIP_KEPT=0` (diagnostics builds): looked up each time, as before. |
+| `LEONIDA_SKIP_PIPELINES` | see the code |  | yes |  | `leonida-gpu/drops.rs` +3 | Read in release builds too: the launcher's switches that leave a program out (motion blur, the water, hair shadow masks) are hashes in `LEONIDA_SKIP_PIPELINES`. |
 | `LEONIDA_SKIP_RT_SHADOW` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | Whether the traced shadow passes ([`RT_SHADOW_NAMES`]) are left out (`LEONIDA_SKIP_RT_SHADOW=1`; off by default: they run, as before). |
 | `LEONIDA_SKIP_TRY_A` | see the code | yes |  | yes | `leonida-gpu/pipeline.rs` | Timing experiment: the pipelines with a shader that `LEONIDA_SKIP_TRY_A`, `_B` or `_C` names (hashes, as for `LEONIDA_SKIP_PIPELINES`) are left out while that switch is on. |
 | `LEONIDA_SKIP_TRY_B` | see the code | yes |  |  | `leonida-gpu/pipeline.rs` | Each is a switch of `LEONIDA_AB` (`LEONIDA_AB=15,LEONIDA_SKIP_TRY_A,LEONIDA_SKIP_TRY_B`) and does nothing when it is not named there: a phase's frame time against the next one's says what those programs cost the card in... |
@@ -765,7 +766,9 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
+| `LEONIDA_DRIVER_CACHE_FRESH` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_HAIR_SHADOW_MASKS` | see the code |  | yes |  | `scripts/play-nvidia.ps1` |  |
+| `LEONIDA_NV_PROFILE` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_PYTHON` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_SKIP_RT_RESOLVE` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_TITLE_GRAPHICS` | see the code |  |  | yes | `scripts/play-nvidia.ps1` |  |

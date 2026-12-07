@@ -71,13 +71,56 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    // Leonida: the marks above follow the whole translation, so a change of the translator made every pipeline
+    // again, and each new set went into the driver's cache on top of the old ones until it was full. Those not
+    // made for this translation are named by what is in them (`known::names`: translated code, root signature,
+    // state) and those made before under that name are only marked: the driver keeps them by what is in them.
+    // A translator change that touches ten programs makes again the pipelines of those ten. After Darner's
+    // marks by name (TrustNo1/Darner, GPL-3.0); here only the pipelines this translation has not made are
+    // named, so a start with nothing new names nothing. `LEONIDA_WARM_BY_CONTENT=0`: as before.
+    let by_content = driver_mark(&known::made_for(&dir));
+    let content_on = !again && std::env::var_os("LEONIDA_WARM_BY_CONTENT").is_none_or(|v| v != "0");
+    let content_done: HashSet<&str> = if content_on { marked(&listed, &by_content) } else { HashSet::new() };
+    // The first time (marks by content not written yet), the pipelines made for this translation are named
+    // too, once, so that a later translation finds them.
+    let backfill: Vec<usize> = if content_on && content_done.is_empty() && !done.is_empty() {
+        (0..keys.len()).filter(|&n| done.contains(keys[n].as_str())).collect()
+    } else {
+        Vec::new()
+    };
+    let mut names = std::collections::HashMap::new();
+    let mut reused = Vec::new();
+    if content_on && (!all.is_empty() || !backfill.is_empty()) {
+        let naming = Instant::now();
+        let asked: Vec<usize> = all.iter().chain(&backfill).copied().collect();
+        let named = known::names(&dir, &asked, jobs);
+        let unnamed = named.iter().filter(|n| n.is_none()).count();
+        names = asked.iter().copied().zip(named).filter_map(|(n, name)| Some((n, name?))).collect();
+        (all, reused) = by_name(&all, &names, &content_done);
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?;
+        for n in &reused {
+            writeln!(out, "{mark} {}", keys[*n])?;
+        }
+        for n in &backfill {
+            if let Some(name) = names.get(n) {
+                writeln!(out, "{by_content} {name}")?;
+            }
+        }
+        say!(
+            "{} pipelines known named in {:.1} s ({unnamed} have no host pipeline here): {} made before by what is in them ({by_content}){}",
+            asked.len(),
+            naming.elapsed().as_secs_f64(),
+            reused.len(),
+            if backfill.is_empty() { String::new() } else { format!(", {} named for later translations", backfill.len()) }
+        );
+    }
+    all.truncate(limit.unwrap_or(usize::MAX));
     say!(
         "{} pipelines known, {} made before ({mark}), {} bad; {} to make, {jobs} processes",
         keys.len(),
-        done.len(),
+        done.len() + reused.len(),
         bad.len(),
         all.len()
     );
@@ -108,7 +151,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             }
                             drop(state);
                             if there || done_all {
-                                let _ = writeln!(lock(&done_out), "{mark} {}", keys[n]);
+                                let mut out = lock(&done_out);
+                                let _ = writeln!(out, "{mark} {}", keys[n]);
+                                if there && let Some(name) = names.get(&n) {
+                                    let _ = writeln!(out, "{by_content} {name}");
+                                }
                             }
                         });
                         rest = &rest[made.min(rest.len())..];
@@ -190,6 +237,21 @@ fn driver_mark(fingerprint: &str) -> String {
     } else {
         format!("{fingerprint}-{name}")
     }
+}
+
+/// Leonida: what `text` (warm-done.txt) marks done under `mark`: lines `<mark> <key or name>`.
+fn marked<'a>(text: &'a str, mark: &str) -> HashSet<&'a str> {
+    text.lines().filter_map(|line| line.split_once(' ').filter(|(of, _)| *of == mark).map(|(_, what)| what)).collect()
+}
+
+/// Leonida: of `all` (to make), those whose name (`names`) is in `done` by content, and the rest, to make. One
+/// with no name is made, as before.
+fn by_name(
+    all: &[usize],
+    names: &std::collections::HashMap<usize, String>,
+    done: &HashSet<&str>,
+) -> (Vec<usize>, Vec<usize>) {
+    all.iter().copied().partition(|n| !names.get(n).is_some_and(|name| done.contains(name.as_str())))
 }
 
 /// Leonida: the keys `library-done.txt` notes in the pipeline library for this translation; none
@@ -677,6 +739,33 @@ mod tests {
         assert!(saves.load(Ordering::Relaxed) >= 2);
         let stopped = AtomicBool::new(true);
         save_in_chunks(&stopped, Duration::from_millis(1), || panic!("stopped, no save"));
+    }
+
+    #[test]
+    fn marks_are_read_under_their_own_mark_only() {
+        let text = "aaaa k1
+bbbb n1
+aaaa k2
+bbbb n2
+cccc k3
+";
+        assert_eq!(marked(text, "aaaa"), HashSet::from(["k1", "k2"]));
+        assert_eq!(marked(text, "bbbb"), HashSet::from(["n1", "n2"]));
+        assert!(marked(text, "dddd").is_empty());
+    }
+
+    #[test]
+    fn a_pipeline_made_before_by_its_content_is_not_made_again() {
+        // 1 and 3 have names made before by content, 2 a new name, 4 no host pipeline (no name): made as before.
+        let names = std::collections::HashMap::from([(1, "n1".to_owned()), (2, "new".to_owned()), (3, "n3".to_owned())]);
+        let done = HashSet::from(["n1", "n3"]);
+        let (make, reused) = by_name(&[1, 2, 3, 4], &names, &done);
+        assert_eq!(make, vec![2, 4]);
+        assert_eq!(reused, vec![1, 3]);
+        // Nothing made before by content: all made.
+        let (make, reused) = by_name(&[1, 2, 3, 4], &names, &HashSet::new());
+        assert_eq!(make, vec![1, 2, 3, 4]);
+        assert!(reused.is_empty());
     }
 
     #[test]

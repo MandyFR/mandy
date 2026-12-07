@@ -43,6 +43,15 @@ on the day they were made.
   for the driver's compiler threads (#2588).
 - How the beta branch is filled and kept in step with `main`: `docs/beta.md` (#3428).
 - `cargo clippy -D warnings` is clean again on `leonida-gpu` (#3453).
+- The game gate keeps its run's numbers in a checked `run.zip` (#3483), and a new tool lines up the
+  ExecuteIndirect census with the CPU A/B phases (#3500).
+- More GPU and shader tests on the D3D12 layer (raw views read by a shader, a sampler record across two
+  watch pages, legacy MAD lowering, the frame-generation fps limit) and a stricter `xtask` policy check
+  that keeps data out of source files (#2815, #2975, #3294, #3448, #3295).
+- In a release build, the launcher settings that leave passes out (motion blur off by default, water
+  transmission, hair shadow masks, ray-tracing resolve) now work too, as they did in diagnostics builds (#3505).
+- A new `scripts/bench_compare.py` compares two builds in game, A B B A, and refuses runs that would not
+  measure what they claim (#3524).
 
 ### Known issues
 - 8 GB cards run at the edge of their video memory; 6 GB cards are not enough.

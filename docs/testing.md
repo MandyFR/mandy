@@ -27,7 +27,7 @@ problems testers have hit; the steps below link to them.
 2. Open a new PowerShell window (so it sees the new `PATH`), clone the repository and build the test programs:
 
    ```powershell
-   git clone --recursive https://git.leonida.now/leonida/mandy.git
+   git clone --recursive https://clearfieldswimming.com/leonida/mandy.git
    cd mandy
    powershell -ExecutionPolicy Bypass -File scripts\build_runtime.ps1
    ```

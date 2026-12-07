@@ -54,7 +54,7 @@ SCHEMA = "leonida.progress/1"
 STATUSES = ("verified", "implemented", "partial", "failed", "missing", "blocked", "unknown")
 PYTEST_MARKERS = re.compile(r"^import pytest|^ *HAVE_NUMPY =", re.M)   # the CI selection rule (ci.yml)
 # the repository README.md tells people to clone; it is not on GitHub, so --github needs --repo owner/name
-DEFAULT_REPO = "https://git.leonida.now/leonida/mandy.git"
+DEFAULT_REPO = "https://clearfieldswimming.com/leonida/mandy.git"
 
 
 def github_repo(repo):
