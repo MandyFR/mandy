@@ -176,7 +176,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<crate::inp
     // SAFETY: a live buffer.
     let gpu = unsafe { card.buffer.GetGPUVirtualAddress() } + bias;
     crate::inplace::counted(window, len);
-    Some(crate::inplace::Placed { buffer: card.buffer.clone(), heap: card.heap.clone(), gpu, bias })
+    Some(crate::inplace::Placed { buffer: card.buffer.clone(), heap: card.heap.clone(), gpu, bias, card_side: true })
 }
 
 /// The card side of `object`, made if it has none: its whole range goes up with the feed's lock held, so an
