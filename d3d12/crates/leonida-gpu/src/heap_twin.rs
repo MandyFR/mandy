@@ -993,27 +993,81 @@ mod tests {
         assert!(!covered(false, 0, 9));
     }
 
-    /// Write-watched private memory, as `xmem` makes the heap: only what the CPU wrote after an asking
-    /// reaches the twin at the next sync, by 4 KiB parts, and a second sync with nothing written copies
-    /// nothing.
-    #[test]
-    fn a_sync_copies_only_the_parts_written_since() {
+    /// Write-watched private memory of `len` bytes, as `xmem` makes the heap, at `at` if that is free (0:
+    /// anywhere); `None` if there is none.
+    fn watched(at: usize, len: usize) -> Option<usize> {
         use windows_sys::Win32::System::Memory as mem;
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a plain allocation.
+        let made = unsafe {
+            mem::VirtualAlloc(at as *const _, len, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE)
+        } as usize;
+        (made != 0).then_some(made)
+    }
+
+    /// Lets go of memory made by [`watched`].
+    fn let_go(at: usize) {
+        use windows_sys::Win32::System::Memory as mem;
+        // SAFETY: an allocation of the caller's, made by `watched`.
+        unsafe { mem::VirtualFree(at as *mut _, 0, mem::MEM_RELEASE) };
+    }
+
+    /// Write-watched private memory, as `xmem` makes the heap: see [`only_the_parts_written_since`].
+    #[test]
+    fn a_sync_copies_only_the_parts_written_since() {
+        let at = watched(0, 4 * crate::watch::PAGE).expect("memory");
+        only_the_parts_written_since(at);
+        let_go(at);
+    }
+
+    /// The same where memory freed since was written and noted in the journal, as the placed descriptor
+    /// heaps' tests leave it (16 bytes in part 0 of their first page, 16 across their first two pages):
+    /// the syncs copy only what was written in the memory there now.
+    #[test]
+    fn a_sync_copies_only_the_parts_written_since_where_freed_memory_was_noted() {
         let page = crate::watch::PAGE;
         let len = 4 * page;
-        // SAFETY: fresh memory of ours, freed at the end.
-        let at = unsafe {
-            mem::VirtualAlloc(std::ptr::null(), len, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE)
-        } as usize;
-        assert_ne!(at, 0);
+        // (Another thread may take the address between the release and the allocation: then again.)
+        let at = (0..100)
+            .find_map(|_| {
+                let old = watched(0, len).expect("memory");
+                // SAFETY: inside the memory just made.
+                unsafe {
+                    std::ptr::write_bytes((old + 80) as *mut u8, 0x5a, 16);
+                    std::ptr::write_bytes((old + page - 8) as *mut u8, 0x5a, 16);
+                }
+                // Noted in the journal, as the descriptor heaps' tracking notes them.
+                assert!(crate::watch::writes(old, old + len, false).is_some_and(|(_, pages)| !pages.is_empty()));
+                let_go(old);
+                match watched(old, len) {
+                    Some(at) if at == old => Some(at),
+                    Some(other) => {
+                        let_go(other);
+                        None
+                    }
+                    None => None,
+                }
+            })
+            .expect("fresh memory where memory was freed");
+        only_the_parts_written_since(at);
+        let_go(at);
+    }
+
+    /// Only what the CPU wrote in the four pages from `at` after an asking reaches the twin at the next
+    /// sync, by 4 KiB parts, and a second sync with nothing written copies nothing.
+    fn only_the_parts_written_since(at: usize) {
+        let page = crate::watch::PAGE;
+        let len = 4 * page;
         assert_eq!(at % page, 0);
         let mut twin = vec![0u8; len];
         let tw = twin.as_mut_ptr() as usize;
-        // SAFETY: `[at, at + len)` is committed and watched; the twin has `len` bytes.
-        let (first, _) = unsafe { sync_range(at, at + len, tw, 0) }.expect("the kernel watches it");
+        // The asking the syncs count from, with nothing copied. Not a sync from 0: that copies every part the
+        // journal holds written at these addresses, and the journal is the process's, so it may hold notes of
+        // memory freed here before (other tests leave them). Copying reads those parts, and Windows counts the
+        // first touch of a page, a read too, as a write: the next sync would copy them again.
+        let (first, _) = crate::watch::writes(at, at + len, false).expect("the kernel watches it");
         // Two writes: one byte in page 1, part 3; a whole part in page 2, part 0.
-        // SAFETY: inside the memory made above.
+        // SAFETY: inside the caller's memory.
         unsafe {
             *((at + page + 3 * 4096 + 17) as *mut u8) = 0xa5;
             std::ptr::write_bytes((at + 2 * page) as *mut u8, 0x3c, 4096);
@@ -1032,7 +1086,5 @@ mod tests {
         assert_eq!(copied, 0);
         assert!(third >= second);
         assert_eq!(twin[3 * page], 0x77, "nothing written since: nothing copied");
-        // SAFETY: the memory made above.
-        unsafe { mem::VirtualFree(at as *mut _, 0, mem::MEM_RELEASE) };
     }
 }
