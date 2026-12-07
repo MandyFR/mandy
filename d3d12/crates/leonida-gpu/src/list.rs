@@ -4472,6 +4472,29 @@ mod tests {
         assert!(card.steps.borrow().is_empty());
     }
 
+    /// The buffer copies that take the title copy's routing (`CopyBufferRegion`, and `CopyResource` of two buffers)
+    /// still tell the staged views when their destination is a buffer object of the class: it leaves the class before
+    /// the copy, and its leaving tells them its range (`crate::descriptor::stage::changed`), so that a staged view over
+    /// it is made again of its mirrored copy, as when these copies went through `buffer_copy`.
+    #[test]
+    fn a_buffer_copy_into_an_object_of_the_class_tells_the_staged_views() {
+        let (dst, src) = (TestBuffer::new(0x200), TestBuffer::new(0x200));
+        let object = (dst.at() as u64, dst.at() as u64 + 0x200);
+        for what in ["CopyBufferRegion", "CopyResource"] {
+            let _in_class = InClass::new(dst.at(), 0x200);
+            let before = crate::descriptor::stage::seq();
+            let sink = Recorder::new(true);
+            if what == "CopyResource" {
+                super::buffers_copy(&sink, dst.0, src.0);
+            } else {
+                super::region_copy(&sink, dst.0, 0x10, src.0, 0x20, 0x100);
+            }
+            let told = crate::descriptor::stage::changes_in(before, crate::descriptor::stage::seq()).expect("in the log");
+            assert!(told.contains(&object), "{what}: the object's range told, {told:x?}");
+            assert_eq!(sink.steps.borrow().len(), 1, "{what}: the copy itself, a step between title buffers");
+        }
+    }
+
     /// The classic barrier method returns 64 bits.
     #[test]
     fn the_barrier_method_returns_64_bits() {
