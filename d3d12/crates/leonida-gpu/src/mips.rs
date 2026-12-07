@@ -1672,27 +1672,39 @@ impl Store {
     /// is kept. Looked at once a frame, at the first call of it: a frame
     /// keeps tens of textures and sends tens of submissions.
     fn trim(&mut self) {
+        self.trim_by(crate::frame::current(), crate::host::finished, crate::cardmem::figures, crate::texheap::bytes);
+    }
+
+    /// [`Store::trim`] with what it reads given: the frame, and where the
+    /// submissions finished, the card's figures and the heaps' bytes are
+    /// read from (each read where `trim` reads it; tests give their own).
+    fn trim_by(
+        &mut self,
+        frame: u64,
+        finished: impl FnOnce() -> u64,
+        figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
+        heaps: impl FnOnce() -> Option<[u64; 2]>,
+    ) {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
         if self.looked == frame {
             return;
         }
         self.looked = frame;
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(f) = figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
             return;
         };
-        let finished = crate::host::finished();
+        let finished = finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = (f.used + f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let Some([heaps, taken]) = heaps() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
@@ -1712,6 +1724,70 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::{Name, Store, Stored};
+    use crate::cardmem::Figures;
+
+    const MB: u64 = 1 << 20;
+
+    /// A card with a budget of 8,192 MB: its target is 7,680 MB, its
+    /// reserve 512 MB.
+    fn card(used: u64) -> Figures {
+        Figures { budget: 8192 * MB, system: 8192 * MB, used }
+    }
+
+    /// A texture of `bytes` that no handle shows any more: the most
+    /// recently kept.
+    fn keep(store: &mut Store, path: u32, bytes: u64) {
+        let name = Name { path, index: 0, first: 0 };
+        store.tick += 1;
+        let hosted = crate::texevents::Hosted::unmade_for_tests();
+        store.by_name.insert(name, Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, hashes: None });
+        store.kept.insert(store.tick, name);
+        store.kept_bytes += bytes;
+    }
+
+    /// The kept textures, least recently kept first.
+    fn kept(store: &Store) -> Vec<u32> {
+        store.kept.values().map(|name| name.path).collect()
+    }
+
+    #[test]
+    fn with_no_figures_nothing_is_kept() {
+        let mut store = Store::default();
+        keep(&mut store, 1, MB);
+        keep(&mut store, 2, MB);
+        store.trim_by(1, || 0, || None, || panic!("no figures: the heaps are not asked"));
+        assert!(kept(&store).is_empty());
+        assert_eq!(store.kept_bytes, 0);
+    }
+
+    #[test]
+    fn near_the_target_the_heaps_keep_the_reserve_free_by_dropping_the_least_recently_kept() {
+        let mut store = Store::default();
+        for path in 1..=3 {
+            keep(&mut store, path, 100 * MB);
+        }
+        // 7,500 MB in use: with the reserve, 332 MB more than the target,
+        // which the heaps' free space must hold. 150 MB is free: two drops
+        // make 350 MB.
+        store.trim_by(1, || 0, || Some(card(7500 * MB)), || Some([1000 * MB, 850 * MB]));
+        assert_eq!(kept(&store), [3]);
+        assert_eq!(store.kept_bytes, 100 * MB);
+    }
+
+    #[test]
+    fn without_the_heaps_figures_the_reserve_drops_nothing() {
+        let mut store = Store::default();
+        for path in 1..=2 {
+            keep(&mut store, path, 100 * MB);
+        }
+        store.trim_by(1, || 0, || Some(card(7500 * MB)), || None);
+        assert_eq!(kept(&store), [1, 2]);
     }
 }
 

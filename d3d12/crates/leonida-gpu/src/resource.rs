@@ -5395,13 +5395,29 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the resource description `desc` (words), made
-/// in the copy destination state.
+/// in the copy destination state: a piece of a heap that stays (`crate::texheap`), not a texture of its own, which
+/// the title's streaming would make by the thousand a second; the card's budget says whether a heap may be made for
+/// it (`crate::cardmem::may_grow`). Where the heap's allocator is not there (a build without it, or one the host
+/// refused), made as a texture of the title's is ([`host_texture`]).
 #[cfg(windows)]
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None).ok().map(|(t, _, _)| t)
+    if d.dimension == BUFFER {
+        return None;
+    }
+    let host = crate::host::host()?;
+    if !crate::texheap::present(host) {
+        return host_texture(&d, COPY_DEST, std::ptr::null(), None).ok().map(|(t, _, _)| t);
+    }
+    let _zone = leonida_tracy::zone!("host texture: placed in a heap");
+    let d = host_form(&d, true);
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(COPY_DEST)) as i32);
+    let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+    crate::host::name(&texture, || format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags));
+    Some(texture)
 }
 
 /// Diagnostics: what is known of the textures whose memory starts at `address` (and of `viewed`, the resource a
@@ -5868,6 +5884,34 @@ mod tests {
         });
         assert!(!waits_for_room(image));
         crate::object::release_boxed::<Resource>(image);
+    }
+
+    /// A texture the title placed in its memory (`crate::texevents`) has its
+    /// host texture cut from the texture heap's pieces (`crate::texheap`), so
+    /// the card's budget sees it (`crate::cardmem`) and the kept mip
+    /// textures are dropped for it (`crate::mips`); a build without the
+    /// heap's allocator makes it as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_texture_is_cut_from_the_texture_heap() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
+        // 512x512, one level, R8G8B8A8_UNORM, the host's layout: 1 MiB, past
+        // what is placed on 4 KiB (`crate::texheap`).
+        let desc: [u32; 14] = [3, 0, 0, 0, 512, 0, 512, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let taken_before = crate::texheap::bytes().map_or(0, |[_, taken]| taken);
+        let texture = placed_host_texture(&desc).expect("a host texture for a placed texture");
+        // SAFETY: plain queries of a live texture and the device.
+        let size = unsafe { host.device.GetResourceAllocationInfo(0, &[texture.GetDesc()]).SizeInBytes };
+        if cfg!(d3d12ma) {
+            let [heaps, taken] = crate::texheap::bytes().expect("the texture heap's allocator is made");
+            assert!(taken >= taken_before + size, "taken {taken}, before {taken_before}, the texture's {size}");
+            assert!(heaps >= taken);
+        } else {
+            assert!(crate::texheap::bytes().is_none());
+        }
     }
 
     /// A 4x4 texture filled from a title buffer through our list and queue,

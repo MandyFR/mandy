@@ -143,6 +143,12 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+/// Whether the allocator is there for [`texture`] (made at the first ask):
+/// not in a build without it, nor where the host refused its making.
+pub(crate) fn present(host: &crate::host::Host) -> bool {
+    allocator(host).is_some()
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses

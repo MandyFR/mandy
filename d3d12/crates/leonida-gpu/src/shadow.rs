@@ -993,9 +993,16 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
-    {
+    let figures = host.video_memory();
+    let over = figures.is_some_and(|[budget, used, ..]| used + size > budget / 100 * hundredths);
+    // With `LEONIDA_EVENT_MEMORY`, the layer's budget too, which every copy
+    // of title memory put on the card asks there: four fifths of the
+    // budget (the launch's where it is lower), with what it allowed since
+    // its look (`crate::cardmem::may_place`, which says yes at once without
+    // the switch). Asked once the card's own figures allow the copy, so that
+    // what it counts goes on.
+    if over || !crate::cardmem::may_place(size) {
+        let [budget, used, ..] = figures.unwrap_or_default();
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
@@ -1004,11 +1011,12 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         if n <= 64 || n.is_multiple_of(32) {
             tracing::info!(
                 "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
+                 {} MB{}; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
                 size >> 10,
                 used >> 20,
                 budget >> 20,
                 (budget / 100 * hundredths) >> 20,
+                if over { "" } else { " (by the layer's budget: four fifths of it)" },
                 CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
                 most >> 20,
                 n,
@@ -1195,6 +1203,10 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     {
         return None;
     }
+    // The layer's budget too, as for title buffers' copies (`card_room_for`).
+    if !crate::cardmem::may_place(size) {
+        return None;
+    }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -1229,6 +1241,11 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if let Some([budget, used, ..]) = host.video_memory()
         && used.saturating_add(size) > window_usage_limit(budget, reserve_card_budgets() && card_room_kept_on())
     {
+        window_made(3, size);
+        return None;
+    }
+    // The layer's budget too, as for title buffers' copies (`card_room_for`).
+    if !crate::cardmem::may_place(size) {
         window_made(3, size);
         return None;
     }
@@ -1695,6 +1712,48 @@ fn push_joined(out: &mut Vec<(usize, usize)>, from: usize, to: usize) {
 fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     let (lo, hi) = piece_at(start, size, piece);
     (lo & !15, hi.next_multiple_of(16))
+}
+
+#[cfg(test)]
+mod card_room_tests {
+    use super::{CARD_BYTES, card_limits, card_room_for, card_room_kept_on, cards, host};
+    use std::sync::atomic::Ordering;
+
+    /// With `LEONIDA_EVENT_MEMORY`, a title buffer's copy goes to the card
+    /// only while the layer's budget allows it (`crate::cardmem::may_place`:
+    /// four fifths of the budget, counting what was placed since the look);
+    /// without, the card's own figures decide alone, as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_card_copy_asks_the_layers_budget_with_event_memory_only() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
+        if !cards() || !host.card_ready() {
+            return;
+        }
+        let (least, most) = card_limits();
+        let size = least.max(1 << 20);
+        let hundredths = if card_room_kept_on() { 97 } else { 80 };
+        let Some([budget, used, ..]) = host.video_memory() else { return };
+        if size > most || used + size > budget / 100 * hundredths {
+            return; // the card's own figures would turn it down
+        }
+        // The layer's budget, by the figures this thread's looks give: the
+        // card filled to four fifths.
+        let full = crate::cardmem::Figures { budget: 10_000 << 20, system: 10_000 << 20, used: 8_000 << 20 };
+        crate::cardmem::FIGURES_IN_TEST.set(Some(full));
+        crate::event_memory::ON_IN_TEST.set(true);
+        let on = card_room_for(size);
+        crate::event_memory::ON_IN_TEST.set(false);
+        let off = card_room_for(size);
+        crate::cardmem::FIGURES_IN_TEST.set(None);
+        let made = u64::from(on.is_some()) + u64::from(off.is_some());
+        CARD_BYTES[0].fetch_sub(made * size, Ordering::Relaxed);
+        assert!(on.is_none(), "past four fifths of the layer's budget the copy stays in the PC's memory");
+        assert!(off.is_some(), "without event memory the layer's budget is not asked");
+    }
 }
 
 #[cfg(test)]
