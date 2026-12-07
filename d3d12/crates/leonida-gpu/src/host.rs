@@ -10356,6 +10356,11 @@ impl Host {
         // textures are in the states the submissions before left them in): each a send of its own on the host queue, as
         // the model's; then the copies of every class on the copy queue; nothing without `LEONIDA_EVENT_MEMORY`.
         if crate::event_memory::on() {
+            // Behind the submissions before, as the model's sends are (one thread sends them in queue order): with the
+            // submission sender (`Host::send_late`) the last ones may not be on the queue yet, and the sends below
+            // (each its own `ExecuteCommandLists`, the tile mappings) would go ahead of them. Without it nothing is
+            // waiting by then.
+            wait_sent();
             self.event_sends(this_submission);
             // An object a list used under an open write lock: the title wrote the bytes the list reads before it
             // recorded the use, and the close that would send them up has not come or comes later. Its bytes as they
@@ -10633,8 +10638,8 @@ impl Host {
             }
             preludes::note(overlapped_count, joined.recorded, joined.waited);
         }
-        // With the check: what the lists' binds read of the fed graphics heap against what went up, before the copies
-        // queued so far are sent (`crate::heapfeed::Reads`).
+        // With the check: what the lists' binds read of the fed graphics heap against what went up (`crate::heapfeed::Reads`;
+        // the copies queued up to this submission went to the copy queue at its head, `Host::small_and_heap_send`).
         #[cfg(feature = "diagnostics")]
         if crate::heapfeed::check_on() {
             for run in runs {
@@ -12416,8 +12421,8 @@ impl HostList {
         }
     }
 
-    /// With `LEONIDA_EVENT_MEMORY=check`, at the list's submission number `number`, before the fed graphics heap's copies
-    /// are sent: the ranges of the heap its binds read are compared with what went up (`crate::heapfeed::Reads`).
+    /// With `LEONIDA_EVENT_MEMORY=check`, at the list's submission number `number`: the ranges of the heap its binds read
+    /// are compared with what went up (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn heap_reads_check(&self, number: u64) {
         self.deferred().reads.check(number);

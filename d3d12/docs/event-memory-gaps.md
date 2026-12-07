@@ -213,11 +213,13 @@ watching. Where ours differs:
   (the textures' layouts after the runs, which only the textures' copies need) do not exist here.
 - The model sends a readback object's CPU write on the graphics queue (`small_send`, partitioned out by
   `readback()`); ours goes through the buffer objects' feed (`objfeed::owned_up`) with the entry flagged `graphics`:
-  `Host::small_and_heap_send` sends those in a list of their own on the host's queue and the others on the copy queue.
-  Where ours differs, forced: with the submission sender (`LEONIDA_SUBMIT_SENDER`, `Host::send_late`), the
-  submissions before may not be on the queue yet when this one is prepared, so the readback send first waits for them
-  to be sent (`wait_sent`), which the model (no sender thread) does not need; without the sender nothing is waiting by
-  then and the wait returns at once.
+  `Host::small_and_heap_send` sends those in a list of their own on the host's queue and the others on the copy queue;
+  both paths keep the card sides (`Queued::dst`) and the upload buffers of their own until the submission has finished
+  (`retire`; the model holds the copies, `keep_small`). Where ours differs, forced: with the submission sender
+  (`LEONIDA_SUBMIT_SENDER`, `Host::send_late`), the submissions before may not be on the queue yet when this one is
+  prepared, so the event-memory block of `Host::submit_for` first waits for them to be sent (`wait_sent`), before the
+  texture block's sends, the tile mappings and this send; the model's sends are made by one thread in queue order, so
+  it needs no wait. Without the sender nothing is waiting by then and the wait returns at once.
 - The bytes of an upload are read into memory of ours first and hashed beside the upload (`Feed::queue_readback`), as
   the model does for the write-combined upload memory.
 - `watch::our_write` does not exist here: `host::write_mapped` opens the guards itself (`watch::writing`). The
@@ -606,10 +608,9 @@ so the texture the title placed in memory is never also made as a host texture o
 - `shadow`: `lookup` answers a piece's address with `pieces::answer`; `Shadow::refresh` of a buffer of pieces only keeps its card
   buffer for the list (the model's `owned_use`: `HostList::keep_once`), and `gpu_writes` of one counts the write
   (`pieces::gpu_written`) and returns before every path that reads title memory. (`owned` is set on a buffer of
-  pieces since, see `Shadow::of_pieces` above.) **The `taken` flag was not added then**: it serves memory the GPU owns and the ring members of the title's write-combined heap (the four creations of
-  rings whose members shaders write, the readback objects, the final ranges), none of which is ported (see "Buffer
-  objects" above); the `pieces` flag is the one of them the pieces need, and the fed heap and the buffer objects keep their
-  own marks (`fed`, `uploaded` do not exist here either: their copies are `heapfeed` and `objfeed`).
+  pieces since, see `Shadow::of_pieces` above.) The `taken` flag came with the taken buffers (see "Buffer objects"
+  above) and the `fed` flag with `Shadow::fed_copy` (see "The copy queue's sends as the model's"); `uploaded` does not
+  exist here: a buffer object's copy is the placed shape of `objfeed`.
 - `draw`: a table's constant view inside a piece is a constant view of the piece's own buffer where its address is on 256
   bytes, else its system copy is read into the list's scratch memory where no program was declared to write the piece
   (`pieces::readable_unwritten`, reader `Constants`), else the slot is null; the rectangles' expansion reads a piece's system
@@ -723,8 +724,10 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
   - `Plan::Fed` is decided by `event_memory::on()` and the answer of `heapfeed::fed_for` (which refuses a buffer outside the
     fed part) and not by `feeding`/`heap_buffer` under the read lock: our `fed_for` makes its own decisions (`PART`, `beside`).
     Where it answers `None` the copy is the mirrored one.
-  - The model's span-keeping answers only the fed heap (`shadow.fed`): ours has no such flag, so the answer is the fed copy
-    of `heapfeed::copy_holding` (`Arc::ptr_eq`).
+  - The model's span-keeping answers only the fed heap (`entry.object.is_none() && shadow.fed`): ours reads `shadow.fed`
+    alone (our table's entries have no buffer object). Before `fed` existed here, the answer was the fed copy of
+    `heapfeed::copy_holding` (`Arc::ptr_eq`), which now has no caller until the model's in `descriptor::host` and `draw`
+    are ported.
   - The comments' addresses of the title's functions (in `view_extent`) are not copied, and `view_extent` and the callers
     of `copy_holding` and of `fed_copy`'s grids (`Lines`, `on_element`) in `descriptor::host` and `draw` are not ported yet.
 - Not closed: `Found`. (`fed_copy` with `Lines`, `on_element` and the flag `fed` on `Shadow` are in, see "The copy queue's
@@ -786,7 +789,11 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
     Where ours differs, glue: our lists move textures by their states and prelude (`HostList::transition_queued`,
     `settle`), so a texture of the layer's own is taken out of that path at both entries (only with the switch on;
     without it, no texture is one) and its `own_use` returns no transition for the caller to record; the list keeps
-    the texture until its reset (`keep_once`), which the list's states did and the model's `named` table does. The
+    the texture's resource until its reset (`keep_once`), as the list's states kept the texture (the `HostTexture` itself
+    may now go earlier, at the close: its drop only counts, a texture at a handle is not shared). A move `own_use`
+    records changes the list's epoch (`changed_something`), as the states' moves did: the caches of entries found
+    readable (`draw`, `entry_ready`, `Listed::ready`, ours alone) trust the epoch, and without it an entry cached while the
+    texture rested would be read after a copy, target or unordered use moved it away. The
     choice of `own_use` (`own_move`) is its own function, so that a test reaches it. `own_back` runs at the close
     after everything the list records, only with the switch on, and always looks at `has_away` (the model does with
     its list-reuse switch on, its default).
@@ -797,7 +804,9 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
     buffer, `objfeed::place_for`); the model makes an object's copy as a committed buffer (`Shadow::uploaded_copy`,
     `uav_buffer` in its copies' pool) and uses `owned_title_buffer` for the copies of memory the GPU owns
     (`owned_copy`), which ours still makes with `uav_buffer`. Before, ours placed a plain buffer (no unordered
-    access, legacy creation in the common state).
+    access, legacy creation in the common state). `owned_title_buffer` needs `ID3D12Device10` (enhanced barriers):
+    without it, as in the model, a buffer object gets no card side and stays mirrored (said once), where the legacy
+    placed buffer worked before.
   - `Shadow::fed_copy`, `Lines`, `LEAD`, `grid_start` (with the model's five tests), `has_grids` and `on_element` are the
     model's; the fed heap's card buffer is made `LEAD` bytes up a host heap of its own (`heapfeed::make_card`), as the
     model's `fed_copy` makes it. Where ours differs, forced: the buffer is made by `heapfeed` (`make_card`), not by
@@ -812,7 +821,10 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
     (`0xC0000409`). With the switch on it is plain data instead: `FOUND_TABLES`, tables under a lock by
     `host::thread_id()` (16 tables, at most 16 threads each, the smallest ids go), as `Kept`; the `thread_local` is
     then never touched. Without the switch it stays as it was (default unchanged). The answers are the same (weak, by
-    the same hash, ended by the same count); the cost is a lock a thread takes alone in most asks (its table's).
+    the same hash, ended by the same count); the cost is a lock a thread takes alone in most asks (its table's: the
+    table is chosen by the thread's id over 4, as Windows thread ids are multiples of 4). Other `thread_local`s with a
+    destructor are still reached on the title's threads with the switch on (`shadow` `TITLE`, `MERGE_WAS`, `watch`
+    `FOUND`, and `shadow` `FOUND_WINDOWS` with `LEONIDA_QUICK_FIND_WINDOWS=1`): not changed here.
   - Not ported: the off path of the model's copy-batching switch (`pieces_send`, `small_send`, `heapfeed::send` apart; ours has no
     such switch, `LEONIDA_EVENT_MEMORY` off is the old path) and the `submitzones` markers.
 

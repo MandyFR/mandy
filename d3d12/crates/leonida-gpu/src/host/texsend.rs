@@ -156,17 +156,21 @@ impl Host {
         if owned.is_empty() {
             return;
         }
-        // Behind the submissions before on the host queue, which may still write the objects: with the submission
-        // sender (`Host::send_late`) the last ones may not be sent yet, and this send would go ahead of them.
-        super::wait_sent();
         match crate::objfeed::record(&self.device, &owned, number) {
             Ok(list) => self.send_now(Some(list)),
             Err(e) => super::fail(format_args!("readback objects' bytes could not be sent up ({e})")),
         }
-        let retired_up: Vec<ID3D12Resource> = owned.into_iter().filter(|send| send.arena.is_none()).map(|send| send.buffer).collect();
-        if !retired_up.is_empty() {
-            retire(retired_up);
+        // Until this submission has finished, as the copy queue's (the model holds the copies, `keep_small`): the
+        // copies they go into, and the upload buffers of their own.
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut held: Vec<ID3D12Resource> = Vec::with_capacity(owned.len());
+        for send in owned {
+            if send.arena.is_none() {
+                retired_up.push(send.buffer);
+            }
+            held.push(send.dst);
         }
+        retire((retired_up, held));
     }
 
     /// The mip handles' queued uploads and card copies (`crate::mips`): one list makes them in the order they were
@@ -507,7 +511,8 @@ impl HostList {
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`) is about to be used in this list in a way
     /// that needs legacy state `wanted`: moved there from the state the list has it in, its resting state where that
     /// holds the use. [`HostList::own_back`] brings it back before the list closes, so every list finds it resting.
-    /// The list keeps the texture until it is reset (ours: the list's states, which kept it, do not hold it).
+    /// The list keeps the texture's resource until it is reset (ours: the list's states, which kept it, do not hold
+    /// it), and a move changes the list's epoch (ours, see below).
     pub(super) fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         use std::sync::atomic::Ordering;
         let Some(rest) = copy.rest() else { return };
@@ -522,6 +527,9 @@ impl HostList {
             }
             moved
         };
+        // Ours: the caches of entries found readable (`crate::draw`) trust the list's epoch, as the list's states'
+        // moves changed it.
+        self.changed_something();
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -578,6 +586,53 @@ mod tests {
         assert_eq!(away, [(7, COPY_SOURCE)]);
         assert_eq!(step(&mut away, PIXEL_READ), Some((COPY_SOURCE, rest)));
         assert!(away.is_empty());
+    }
+
+    /// A list that moves a texture of the layer's own out of its resting state (or back) changes its epoch, as the
+    /// list's states did for any texture: the caches of entries found readable (`crate::draw`, `entry_ready`,
+    /// `Listed::ready`) trust the epoch, and an entry cached while the texture rested must be looked at again. A use
+    /// its resting state holds moves nothing and keeps the epoch.
+    #[test]
+    fn a_move_of_a_texture_of_the_layers_own_changes_the_lists_epoch() {
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        const PIXEL_READ: u32 = 0x80;
+        const COPY_SOURCE: u32 = 0x800;
+        let Some(host) = crate::host::host() else { return };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain descriptions that outlive the call.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 4,
+                        Height: 4,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATES(SHADER_READ as i32),
+                    None,
+                    &mut made,
+                )
+                .expect("a texture");
+        }
+        let copy = Arc::new(crate::resource::HostTexture::at_handle(made.expect("a texture"), SHADER_READ));
+        let list = host.new_list().expect("a list");
+        let before = list.epoch();
+        list.own_use(&copy, PIXEL_READ);
+        assert_eq!(list.epoch(), before, "a use its resting state holds moves nothing");
+        list.own_use(&copy, COPY_SOURCE);
+        let moved = list.epoch();
+        assert_ne!(moved, before, "moved out of its resting state");
+        list.own_use(&copy, PIXEL_READ);
+        assert_ne!(list.epoch(), moved, "moved back");
+        list.own_back();
+        list.close();
     }
 
     /// The model's `sent_objects`: an object k lists of one submission used under an open write lock goes up once,

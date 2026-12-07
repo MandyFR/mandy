@@ -646,6 +646,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// The model's `copy_send_refs`: copies that follow each other in their upload buffer and their destination are
+    /// joined only within one class, so that each class's count stays its own.
+    #[test]
+    fn copies_of_two_classes_are_not_joined() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copies = [
+            CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 0, len: 64 },
+            CopyRef { class: CopyClass::Taken, to: &card, from: &upload, offset: 64, at: 64, len: 64 },
+            CopyRef { class: CopyClass::Taken, to: &card, from: &upload, offset: 128, at: 128, len: 64 },
+        ];
+        let copied = COUNTS[COPIES].load(Ordering::Relaxed);
+        let classes: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed));
+        assert!(send(&device, u64::MAX, &copies));
+        assert_eq!(COUNTS[COPIES].load(Ordering::Relaxed) - copied, 2, "the taken pair joined, not the heap's");
+        let by_class: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed) - classes[i]);
+        assert_eq!(by_class, [1, 64, 0, 0, 1, 128, 0, 0]);
+        let value = signal();
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { q.fence.GetCompletedValue() } < value {
+            assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
+            std::thread::yield_now();
+        }
+    }
+
     /// The model's `behind_copies`: the value waited for is kept by queue, so a second host queue is put behind the
     /// copies too, and a queue told to wait for a value is not told again.
     #[test]

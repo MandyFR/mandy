@@ -435,6 +435,7 @@ fn fill(card: &'static Card) -> bool {
 static FED: std::sync::OnceLock<std::sync::Arc<crate::shadow::Shadow>> = std::sync::OnceLock::new();
 
 /// [`FED`], if title memory `[at, at + len)` lies in the fed heap.
+#[allow(dead_code)] // asked by the model's `descriptor::host` and `draw`, whose callers are not ported yet
 pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static std::sync::Arc<crate::shadow::Shadow>> {
     if !holds(at, len) {
         return None;

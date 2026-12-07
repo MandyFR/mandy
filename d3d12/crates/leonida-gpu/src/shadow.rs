@@ -7959,16 +7959,21 @@ const FOUND_THREADS: usize = 16;
 type FoundTable = BTreeMap<u32, Vec<Found>>;
 static FOUND_TABLES: [Mutex<FoundTable>; FOUND_SHARDS] = [const { Mutex::new(BTreeMap::new()) }; FOUND_SHARDS];
 
+/// The table of [`FOUND_TABLES`] thread `thread` takes (Windows thread ids are multiples of 4).
+fn found_shard(thread: u32) -> usize {
+    (thread >> 2) as usize % FOUND_SHARDS
+}
+
 /// What thread `thread` remembers in [`FOUND_TABLES`] of an ask while `changed` is the count, if it still stands.
 fn table_found(thread: u32, address: u64, len: u64, changed: u64) -> Option<Arc<Shadow>> {
-    let table = FOUND_TABLES[thread as usize % FOUND_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+    let table = FOUND_TABLES[found_shard(thread)].lock().unwrap_or_else(|e| e.into_inner());
     let (a, n, at, shadow) = table.get(&thread)?.get(found_at(address, len))?;
     ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
 }
 
 /// Thread `thread` remembers in [`FOUND_TABLES`] an answer given while `changed` was the count.
 fn table_remember(thread: u32, address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
-    let mut table = FOUND_TABLES[thread as usize % FOUND_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = FOUND_TABLES[found_shard(thread)].lock().unwrap_or_else(|e| e.into_inner());
     if !table.contains_key(&thread) {
         while table.len() >= FOUND_THREADS {
             let Some(first) = table.keys().next().copied() else { break };
@@ -8576,7 +8581,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some((Entry { shadow: Some(shadow), end: held, .. }, from, until)) => {
                 // The fed heap's, which is no buffer's but its own: its copy stands until the table is opened, and the
                 // thread keeps the answer (under the read lock: the count is the table's as read).
-                if crate::heapfeed::copy_holding(address, len).is_some_and(|fed| Arc::ptr_eq(fed, shadow)) {
+                if shadow.fed {
                     keep(Kept {
                         opened: BUFFERS_CHANGED.load(Ordering::Acquire),
                         from,
@@ -10295,6 +10300,15 @@ mod found_table_tests {
         assert!(table_found(thread, 0x7400_0000_0040, 64, 5).is_none(), "another ask");
     }
 
+    /// Windows thread ids are multiples of 4: sixteen threads in a row take the sixteen tables.
+    #[test]
+    fn threads_in_a_row_take_every_table() {
+        let mut shards: Vec<usize> = (0..FOUND_SHARDS as u32).map(|k| found_shard(0x6300_0000 + 4 * k)).collect();
+        shards.sort_unstable();
+        shards.dedup();
+        assert_eq!(shards.len(), FOUND_SHARDS);
+    }
+
     /// A table keeps at most `FOUND_THREADS` threads' answers: the smallest id goes for a new thread.
     #[test]
     fn a_table_keeps_the_answers_of_sixteen_threads() {
@@ -10302,7 +10316,8 @@ mod found_table_tests {
         let shadow = Shadow::unbacked(0x7500_0000_0000, bytes.as_mut_ptr(), 256, false);
         // Ids of one table, above any other test's.
         let first = 0x6200_0000u32;
-        let ids: Vec<u32> = (0..=FOUND_THREADS as u32).map(|k| first + k * FOUND_SHARDS as u32).collect();
+        let ids: Vec<u32> = (0..=FOUND_THREADS as u32).map(|k| first + k * 4 * FOUND_SHARDS as u32).collect();
+        assert!(ids.iter().all(|&id| found_shard(id) == found_shard(first)));
         for &id in &ids {
             table_remember(id, 0x7500_0000_0000, 32, 9, &shadow);
         }
