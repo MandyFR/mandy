@@ -631,6 +631,28 @@ mod tests {
         assert_eq!(wait.recv_timeout(EXPECTED), Ok(5 ^ 3), "no wait for its own turn");
     }
 
+    /// A thread's turn ends with its bind: its next bind of a block not written takes a turn again, and waits while
+    /// another thread holds one (the flag that says it is inside a turn is cleared).
+    #[test]
+    fn a_threads_next_bind_after_its_turn_takes_a_turn_again() {
+        let _held = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        global_blocks(4, bind_rewrites);
+        let (go, wait_go) = std::sync::mpsc::channel::<()>();
+        let (done, results) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            done.send(super::global_table_bound_gfx(1, 0)).expect("the test waits");
+            wait_go.recv().expect("the test says go");
+            done.send(super::global_table_bound_compute(2, 1)).expect("the test waits");
+        });
+        assert_eq!(results.recv_timeout(EXPECTED), Ok(1), "the first bind, in its turn");
+        let turn = super::GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        go.send(()).expect("the thread waits");
+        assert!(results.recv_timeout(NOT_EXPECTED).is_err(), "its next bind waits for a turn");
+        drop(turn);
+        assert_eq!(results.recv_timeout(EXPECTED), Ok(2 ^ 1));
+        thread.join().expect("the binding thread");
+    }
+
     /// The build's table names the two binds and the bytes per block; another build has none. The binds are placed
     /// only if both are the code the table names (none is placed otherwise).
     #[test]
