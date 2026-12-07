@@ -32,6 +32,45 @@ dakisback2 ecc49d5b and 72f8316a), GPL-3.0, and fitted to this tree:
 - the log has, per ray-tracing program, "ray queries lifted N of M ..., fell back: <reason>", and every 5 s
   "ray queries: lifted shaders N, partly N, fell back N (software)" and "hardware RT: BLAS live ...".
 
+Barriers of the structure work (`hwrt.rs`, `uav_barriers_for`): a wave of bottom-level builds ends with a UAV
+barrier on each structure it built and on its scratch, a top-level build with one on the structure and its scratch
+(past 64 distinct buffers, one global barrier stands for them). Global barriers are left only where the writes
+before are the title's, through its shadows and title memory by address rather than resources known here
+(`title_writes_barrier`): before the instance remap of a top level, and before a batch of bottom levels only when
+one of its builds reads a title buffer as it is (packed vertices, a transform, boxes); a batch whose inputs are all
+copies made here (sanitised floats, clamped or decoded indices, quant24 positions) has none. The 5 s line "hardware
+RT inputs" counts both kinds.
+
+Compaction (`hwrt.rs`, `compaction_plan`, `measure_compacted`, `compact_copy`): when the title asks a bottom level's
+compacted size, it is still told the size it was told at prebuild (its placement does not change), and the card is
+asked its own: one `EmitRaytracingAccelerationStructurePostbuildInfo` (`COMPACTED_SIZE`) for the structures of a
+wave, copied into a readback buffer read when the list is reset after its last execution. When the title then copies
+the structure in the compacting mode, and the size for the structure's current state has come back (each build or
+refit recorded into it starts a new generation; a size of an older one is never used), the copy is a real
+`CopyRaytracingAccelerationStructure(..., COMPACT)` into a new buffer of that size, between UAV barriers on the
+source and the copy. The copy has its own bytes in the BLAS budget and ledger, takes refits as its source did, and is
+not compacted again; the source keeps its bytes until the title frees it (before, both names shared one structure and
+nothing was saved). A size not back yet (a copy in the same frames as the build), a source built without
+`ALLOW_COMPACTION`, or `LEONIDA_HW_RT_COMPACT=0` keep the sharing. A clone shares, as before: the shared structure is
+never written while shared (`alloc_or_reuse_as` gives a later build a buffer of its own), so a `CLONE` copy would only
+cost card time and memory. The 5 s line "hardware RT copies" counts compactions, their megabytes before and after, and
+the copies shared by reason. Not measured in the game yet.
+
+Decodes on the card (`hwrt.rs`, `DECODE_HLSL`): the title's quantised positions (vertex format 16, 24-24-16 with a
+32-byte header) and, for the static (rehydrated) bottom levels, its meshlet-compressed indices (index format 53) are
+decoded by two compute passes into the build's inputs (pieces of the list's own memory, as the sanitised copies),
+instead of by `decode_title_*` on the CPU while the list is recorded: the CPU reads 12 bytes of an index buffer's
+header (how far the card reads) and nothing of the positions. The passes keep the CPU's rules: a triangle naming a
+meshlet that is not there, a vertex index past those that can be read, or a vertex at or past the count is `0,0,0`;
+a position not finite or farther than 1e10 is NaN, and every vertex is NaN when the header's bias or scale is not
+finite (the CPU gives that geometry inactive: no triangle of it is hit either way). Indices come out 32-bit. A
+dynamic bottom level's meshlet indices keep the CPU's decode, made once and kept (`cached_meshlet_ib`): a pass would
+redo it at every refit. The CPU decode stays the fallback: `LEONIDA_HW_RT_CPU_DECODE=1`, the passes not compiling
+(the log says so once), or a source the card cannot read (no shadow, not 4-byte aligned; counted). The tests
+`warp_the_cards_*_decode_matches_the_cpus` run both passes on the software adapter and compare them with the CPU
+decode on synthetic buffers (positions an ulp apart at most: `mad` may round twice where `mul_add` rounds once).
+The 5 s line "hardware RT decodes on the card" counts them. Not measured in the game yet.
+
 `LEONIDA_HW_RT_REFIT=0` builds dynamic bottom levels whole every time; `LEONIDA_HW_RT_WHY=1` (`=2`: more) logs why
 a loop is not lifted; `LEONIDA_HW_RT_LIFT=0` keeps the structure work and lifts no loop (every ray misses).
 `LEONIDA_HW_RT_COPY_BACK=1` copies every shader write back to title memory, as VIctory-NVIDIA does with it (there,
@@ -44,7 +83,11 @@ measured the per-view walk at 97% of those copies' time while driving; not yet m
 Gaps, as written:
 
 - Only triangle candidates are committed: a candidate of an AABB (procedural) geometry is skipped, so such geometry
-  is never hit (`emit/rayquery.rs`, the `CandidateType` guard).
+  is never hit (`emit/rayquery.rs`, the `CandidateType` guard). Since every bottom level `hwrt.rs` builds is
+  triangles only, each lifted query is allocated with `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (0x200) on top of its
+  loop's own flags (`allocated_ray_flags`), so the card's traversal can take its triangle-only path. Like any
+  translator change it changes the translator's source hash, so the shader cache is re-made once after the update
+  (the ray-tracing programs' translation itself changes only by that flag).
 - Structure copies of a mode other than clone and compact (serialize, deserialize, visualization decode) are not
   done; the log says so once. A TLAS of instances by pointer (`ARRAY_OF_POINTERS`) is not built either.
 - Not spec-clean yet, from review: the compacted-size answer is written with `WriteBufferImmediate` into the

@@ -176,7 +176,8 @@ fn ray_query_program() -> HostShader {
     let entry = s.entry;
     let tlas = s.root_tlas_handle(SLOT_TLAS_BASE);
     let uav = s.root_uav_handle(0);
-    let rq = s.allocate_ray_query(entry, 0);
+    // The flags a lifted query is allocated with, so the tests below validate them too.
+    let rq = s.allocate_ray_query(entry, super::lower::rayquery::allocated_ray_flags(0));
     let zero = s.m.i32(0);
     let mask = s.m.i32(0xFF);
     let f = |s: &mut Shader, x: f32| s.m.f32(x.to_bits());
@@ -231,6 +232,23 @@ fn ray_query_program() -> HostShader {
             lifted: [1, 0],
             why: None,
         },
+    }
+}
+
+/// Every lifted query skips procedural primitives (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`, 0x200):
+/// the bottom levels are triangles only and only triangle candidates are committed. The flags the
+/// loops ask for are kept as they were, and none of them is one DXR forbids with it
+/// (`SKIP_TRIANGLES`, 0x100).
+#[test]
+fn every_lifted_query_skips_procedural_primitives() {
+    use super::lower::rayquery::allocated_ray_flags;
+    // NONE, FORCE_OPAQUE, FORCE_NON_OPAQUE, ACCEPT_FIRST_HIT, CULL_BACK, CULL_FRONT, CULL_NON_OPAQUE
+    // and the combinations the lifting makes of them.
+    for loop_flags in [0x00, 0x01, 0x02, 0x04, 0x10, 0x20, 0x80, 0x05, 0x15, 0x25, 0x84, 0x91, 0x06] {
+        let flags = allocated_ray_flags(loop_flags);
+        assert_eq!(flags & 0x200, 0x200, "{loop_flags:#x}: SKIP_PROCEDURAL_PRIMITIVES");
+        assert_eq!(flags & !0x200, loop_flags, "{loop_flags:#x}: the loop's own flags kept");
+        assert_eq!(flags & 0x100, 0, "{loop_flags:#x}: never with SKIP_TRIANGLES");
     }
 }
 
