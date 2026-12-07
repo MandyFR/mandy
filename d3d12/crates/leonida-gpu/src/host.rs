@@ -11597,6 +11597,10 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         crate::query::on_host::reset(self);
+        // The marks of the recording just landed are read at the landing; a list taken into use again starts with
+        // none (the model's `clear` resets `zones` too). Without this, every reuse adds the old marks to the new
+        // recording: the sums grow without bound and a long run fills the list's marks.
+        self.zones.reset();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);

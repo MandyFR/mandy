@@ -1269,6 +1269,26 @@ mod tests {
     }
 
     #[test]
+    fn a_list_taken_into_use_again_starts_with_no_marks() {
+        const NAME: &str = "cardzones::tests::a_list_taken_into_use_again_starts_with_no_marks";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_CARD_TIMES", "1")]);
+        }
+        let zones = OnList::default();
+        {
+            let mut m = zones.marks();
+            m.on = true;
+            m.closed = 3;
+            m.probed = true;
+            m.marks.push(Mark { scope: Some("phase"), name: Cow::Borrowed("draw") });
+        }
+        zones.reset();
+        let m = zones.marks();
+        assert!(m.marks.is_empty());
+        assert_eq!((m.on, m.closed, m.probed), (false, 0, false));
+    }
+
+    #[test]
     fn a_card_row_without_a_profiler_is_none() {
         assert!(leonida_tracy::CardRow::new("card: test", 0, 1.0).is_none());
     }

@@ -285,6 +285,13 @@ without the switch nothing is placed). Where ours differs from the model followe
     that prepares the submission, and those two record on other threads. A present whose composite does not record
     gives its layer back (`layer_forget`) instead of landing it with another flight. Nothing in `take` depends on
     any of it.
+
+    The first 3090 run (7 December) found the sums growing without bound: a host list reused for another recording
+    kept the previous recording's marks and timestamps. The model's `clear` resets `zones`; this port's
+    `HostList::reset` did not, so every reuse added the old marks to the new recording (the report's kinds and
+    `marks not taken` grew until the list was full). `HostList::reset` now resets `zones` too, with a test of the
+    reset (`a_list_taken_into_use_again_starts_with_no_marks`). That run also saw no `behind a wait for the copy
+    queue` or `BETWEEN` entries; the correction is to be checked on the next run before reading anything into it.
     `writers` (the write-fault chains, 20 KB, diagnostics), `bufobj::rings` and `bufobj::seen` (the ring watch and
     the per-creation table, diagnostics) are still not ported.
 - No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,
