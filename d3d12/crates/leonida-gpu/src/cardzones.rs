@@ -1362,7 +1362,7 @@ mod tests {
         };
         // As `dispatch_late_lists` puts it: the copy queue's wait, then the submission's sending.
         behind(crate::queues::GRAPHICS, WAIT_COPY);
-        sending(&host, crate::queues::GRAPHICS);
+        sending(host, crate::queues::GRAPHICS);
         let first = SENT.get();
         assert_eq!(first.behind, WAIT_COPY);
         assert_ne!(first.submission, 0);
@@ -1370,9 +1370,9 @@ mod tests {
         // and `Sending::now` (here the next submission) takes nothing. The first sending's cell still carries what
         // that submission was sent with until the flight takes it.
         behind(crate::queues::GRAPHICS, WAIT_OTHER);
-        sending(&host, crate::queues::GRAPHICS);
+        sending(host, crate::queues::GRAPHICS);
         assert_eq!(SENT.get().submission, first.submission);
-        let next = Sending::now(&host, crate::queues::GRAPHICS);
+        let next = Sending::now(host, crate::queues::GRAPHICS);
         assert_eq!(next.behind, 0);
         SENT.take();
     }
@@ -1447,7 +1447,7 @@ mod tests {
         layers_landed(&mut layers, 1, Sending::default());
         assert!(layers.is_empty(), "the landing took the layer");
         assert!(
-            SPARE.lock().unwrap_or_else(|e| e.into_inner()).len() >= spare + 1,
+            SPARE.lock().unwrap_or_else(|e| e.into_inner()).len() > spare,
             "the layer went back for the next recording"
         );
         list.close();
