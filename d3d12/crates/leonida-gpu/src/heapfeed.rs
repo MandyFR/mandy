@@ -377,8 +377,11 @@ impl Feed {
             prev.pieces += 1;
             return;
         }
+        let was_empty = self.queued.is_empty();
         self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
-        QUEUED.store(true, Ordering::Release);
+        if was_empty {
+            QUEUED.store(true, Ordering::Release);
+        }
     }
 
     /// Title bytes `[from, to)` of the heap into upload memory, and their
@@ -1807,14 +1810,14 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
+        if feed.queued.is_empty() {
+            return None;
+        }
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
         (queued, heap.card.buffer.clone())
     };
-    if queued.is_empty() {
-        return None;
-    }
     if crate::event_memory::checking() {
         lie(&queued);
     }
@@ -1922,6 +1925,34 @@ mod staging_tests {
         assert_eq!((last.arena, last.offset), (Some(0), 0));
     }
 
+    /// The flag a submission asks first ([`queued`]) is stored when a copy is queued onto an empty queue, and not again
+    /// while the queue holds copies, joined or not: one store a batch, not one an announcement. Seen by clearing the
+    /// flag behind the feed's back, which nothing else does (a submission clears it with the queue emptied,
+    /// [`take_for_send`]).
+    #[test]
+    fn the_queued_flag_is_stored_only_when_the_queue_turns_non_empty() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title = [7u8; 256];
+        let start = title.as_ptr() as usize;
+        let mut made = Some(crate::staging::tests::warp_arena(&device).0);
+        let mut feed = Feed::new();
+        let mut queue = |feed: &mut Feed, from: usize, to: usize| {
+            assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the arena made");
+        };
+        QUEUED.store(false, Ordering::Release);
+        queue(&mut feed, 0, 10);
+        assert!(queued(), "stored with the first copy");
+        QUEUED.store(false, Ordering::Release);
+        queue(&mut feed, 10, 20);
+        queue(&mut feed, 30, 40);
+        assert_eq!((feed.queued.len(), queued()), (2, false), "not stored again while the queue holds copies");
+        feed.queued.clear();
+        queue(&mut feed, 50, 60);
+        assert!(queued(), "stored when the queue turns non-empty again");
+        QUEUED.store(false, Ordering::Release);
+    }
+
     /// With `LEONIDA_EVENT_MEMORY` off, the hooks in, announcements of the heap do not reach the feed (nothing is
     /// queued or cut, not even counted as dropped before the card buffer is made).
     #[test]
@@ -1946,6 +1977,7 @@ mod staging_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn coalesce_span_merges_only_contiguous_arena_copies_and_tracks_pieces() {
@@ -2078,6 +2110,104 @@ mod queue_tests {
         assert_eq!(waiting, [0, 0]);
         assert_eq!(taken_per_arena, cuts_per_arena);
         assert_eq!(taken_none, standalone_cuts);
+    }
+
+    #[test]
+    fn queued_mirror_concurrent_append_and_drain_never_hides_nonempty_queue() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Mirrors the exact `FEED` + `QUEUED` protocol:
+        // - Producers hold mutex, either coalesce into `last_mut()` or push and
+        //   set `flag.store(true, Release)` only when transitioning empty -> non-empty.
+        // - Drainers gate on `flag.load(Acquire)`, take mutex, store `flag.store(false, Release)`,
+        //   and drain via `mem::take`.
+        struct MockFeed {
+            flag: AtomicBool,
+            queue: Mutex<Vec<(u64, u64, u32)>>, // (at, len, pieces)
+        }
+
+        let feed = Arc::new(MockFeed { flag: AtomicBool::new(false), queue: Mutex::new(Vec::new()) });
+        let stop = Arc::new(AtomicBool::new(false));
+        let drained_pieces = Arc::new(AtomicUsize::new(0));
+
+        const PRODUCERS: usize = 4;
+        const ITEMS_PER_PRODUCER: usize = 4_000;
+
+        let mut consumers = Vec::new();
+        for _ in 0..2 {
+            let f = Arc::clone(&feed);
+            let stop = Arc::clone(&stop);
+            let drained = Arc::clone(&drained_pieces);
+            consumers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if f.flag.load(Ordering::Acquire) {
+                        let batch = {
+                            let mut q = f.queue.lock().unwrap();
+                            f.flag.store(false, Ordering::Release);
+                            if q.is_empty() {
+                                continue;
+                            }
+                            std::mem::take(&mut *q)
+                        };
+                        let pieces: usize = batch.iter().map(|&(_, _, p)| p as usize).sum();
+                        drained.fetch_add(pieces, Ordering::Relaxed);
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        let mut producers = Vec::new();
+        for tid in 0..PRODUCERS {
+            let f = Arc::clone(&feed);
+            producers.push(std::thread::spawn(move || {
+                for i in 0..ITEMS_PER_PRODUCER {
+                    let mut q = f.queue.lock().unwrap();
+                    let at = ((tid * ITEMS_PER_PRODUCER + i) as u64) * 256;
+                    // Exercise both the coalescing branch (no flag write) and the empty -> non-empty branch.
+                    if let Some(prev) = q.last_mut()
+                        && prev.0 + prev.1 == at
+                    {
+                        prev.1 += 256;
+                        prev.2 += 1;
+                    } else {
+                        let was_empty = q.is_empty();
+                        q.push((at, 256, 1));
+                        if was_empty {
+                            f.flag.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }));
+        }
+
+        for p in producers {
+            p.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        for c in consumers {
+            c.join().unwrap();
+        }
+
+        // One final check using ONLY the `QUEUED` mirror: if anything remained in the queue,
+        // `flag` MUST be true (never hidden behind `false`).
+        if feed.flag.load(Ordering::Acquire) {
+            let batch = {
+                let mut q = feed.queue.lock().unwrap();
+                feed.flag.store(false, Ordering::Release);
+                std::mem::take(&mut *q)
+            };
+            let pieces: usize = batch.iter().map(|&(_, _, p)| p as usize).sum();
+            drained_pieces.fetch_add(pieces, Ordering::Relaxed);
+        }
+
+        assert!(
+            feed.queue.lock().unwrap().is_empty(),
+            "non-empty queue was hidden behind QUEUED == false"
+        );
+        assert!(!feed.flag.load(Ordering::Acquire));
+        assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
     }
 }
 

@@ -77,6 +77,12 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   the feed itself (`staging_tests`: adjacent ranges as one copy, a range apart or before as its own; each piece of a
   joined copy taken, so that its arena is cut from again) and on the send (`host::texsend`: eight adjacent
   announcements are one copy handed to the copy queue and one sent).
+- The flag a submission asks first (`heapfeed::queued`) is stored only when the feed's queue turns non-empty, not at
+  every copy queued, and `take_for_send` returns at once when the queue is empty, before it takes pieces or clones the
+  card buffer (the model's). Both happen under the feed's lock, which also clears the flag with the queue emptied, so
+  the flag is never false with copies queued. The model's test with threads
+  (`queued_mirror_concurrent_append_and_drain_never_hides_nonempty_queue`) is a mirror of that protocol, not the feed
+  itself; ours (`the_queued_flag_is_stored_only_when_the_queue_turns_non_empty`) is on the feed.
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
