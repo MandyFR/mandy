@@ -7515,6 +7515,9 @@ fn late_line(frames: f64) {
         crate::slotfree::line(frames);
         crate::event_bilan::line();
         crate::made::log(frames);
+        // The buffer objects' miss count, the creations seen in the two heaps and the watched rings.
+        #[cfg(feature = "diagnostics")]
+        crate::event_bufobj::report(frames);
     }
     #[cfg(feature = "diagnostics")]
     crate::heapfeed::report(frames);
