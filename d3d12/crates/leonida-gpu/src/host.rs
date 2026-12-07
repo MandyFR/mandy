@@ -7523,6 +7523,8 @@ fn late_line(frames: f64) {
             crate::pieces::premise::line(frames);
             // The census of the title's view slots naming a mip handle (at most every 5 s).
             crate::descriptor::census::run();
+            // How the registry's views were made, and the heap texture pass's unmapped slots (per frame).
+            crate::descriptor::census::makings_line(frames);
         }
     }
     #[cfg(feature = "diagnostics")]

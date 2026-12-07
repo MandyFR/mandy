@@ -2813,6 +2813,54 @@ fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
+
+/// Bisection (`LEONIDA_EVM_CUT=handle_now`, with the event memory on): whether the heap texture pass makes a slot
+/// whose placed texture view is at `address` through the registry, as a draw would (`HostHeap::mirror`), instead of
+/// judging it by the memory mapped there. A mip handle (`crate::mips`) is no address: nothing is mapped at it, and
+/// its texture is the registry's.
+fn pass_makes_handle_now(address: u64) -> bool {
+    crate::mips::is_handle(address) && crate::event_memory::on() && crate::event_memory::cut("handle_now")
+}
+
+#[cfg(test)]
+mod handle_now_tests {
+    use super::pass_makes_handle_now;
+
+    /// Only a mip handle's view, only with the event memory on and the cut asked: a view at title memory is judged
+    /// by what is mapped there as before. Red before: the pass judged every placed view by its address's memory.
+    #[test]
+    fn the_pass_makes_a_mip_handle_slot_by_the_registry_only_with_the_cut() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::event_memory::ON_IN_TEST.set(false);
+                crate::event_memory::CUT_IN_TEST.with_borrow_mut(Vec::clear);
+            }
+        }
+        let _reset = Reset;
+        let handle = crate::mips::HANDLE | 3 << 24 | 0x42;
+        let memory = 0x0000_7ff6_1234_0000u64;
+        let cut = |on: bool| {
+            crate::event_memory::CUT_IN_TEST.with_borrow_mut(|parts| {
+                parts.clear();
+                if on {
+                    parts.push("handle_now");
+                }
+            });
+        };
+        for (event, cut_on, at, made) in [
+            (true, true, handle, true),
+            (true, true, memory, false),
+            (true, false, handle, false),
+            (false, true, handle, false),
+        ] {
+            crate::event_memory::ON_IN_TEST.set(event);
+            cut(cut_on);
+            assert_eq!(pass_makes_handle_now(at), made, "event memory {event}, cut {cut_on}, at {at:#x}");
+        }
+    }
+}
+
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
 pub(crate) static HEAP_TEXTURES_SAME: AtomicU64 = AtomicU64::new(0);
@@ -5375,11 +5423,30 @@ impl State {
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                // Bisection (`LEONIDA_EVM_CUT=handle_now`): a mip handle's slot is made through the registry, as a
+                // draw makes it; nothing is read or uploaded at the handle, and it is never found away. One the
+                // registry has no texture for yet (or a hold keeps) is looked at again.
+                if resource[0] != 1 && pass_makes_handle_now(address) {
+                    let made = heap.handle(index).is_some_and(|handle| {
+                        let _ = host.mirror(index, handle, true);
+                        host.texture_slot_made_from(index, handle)
+                    });
+                    #[cfg(feature = "diagnostics")]
+                    crate::descriptor::census::pass_made_handle_now(made);
+                    if made {
+                        host.texture_slot_done(index, write, None);
+                    } else {
+                        host.texture_slot_later(index, write, frame, most);
+                    }
+                    continue;
+                }
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::descriptor::census::pass_unmapped(crate::mips::is_handle(address));
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
                     host.texture_slot_later(index, write, frame, most);

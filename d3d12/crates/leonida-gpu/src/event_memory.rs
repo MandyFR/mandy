@@ -53,6 +53,12 @@ thread_local! {
     pub(crate) static ON_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bisection cuts on for this thread's calls, in a test ([`cut`], in every build).
+    pub(crate) static CUT_IN_TEST: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Whether the switch asks for the check (`check`).
 pub(crate) fn checking() -> bool {
     asked() == Asked::Check
@@ -67,9 +73,16 @@ pub(crate) fn checking() -> bool {
 /// write watch about the streamed chunks' bytes as without final ranges; the loader's pager hooks stay, as they also
 /// serve the pieces' vertex fills and the video planes), `arena_watch` (the layer's pager tells the write watch of the
 /// arena's map changes as the title's pager's mappings do: `crate::watch::title_memory_unmapping` before a
-/// decommit, `crate::watch::title_memory_remapped` after a commit, `crate::pager`). Diagnostics builds only; release
-/// builds ignore it.
+/// decommit, `crate::watch::title_memory_remapped` after a commit, `crate::pager`), `handle_now` (a title slot whose
+/// view names a mip handle is made of the registry's texture at once, also where it is not made for a draw: the title's
+/// write, the drain, a handle's exchange, `crate::descriptor::host` `HostHeap::mirror`; and the heap texture pass makes
+/// such a slot through the registry instead of judging it by the memory mapped at the handle, `crate::draw`).
+/// Diagnostics builds only; release builds ignore it.
 pub(crate) fn cut(part: &str) -> bool {
+    #[cfg(test)]
+    if CUT_IN_TEST.with_borrow(|parts| parts.contains(&part)) {
+        return true;
+    }
     #[cfg(feature = "diagnostics")]
     {
         static CUT: OnceLock<Vec<String>> = OnceLock::new();

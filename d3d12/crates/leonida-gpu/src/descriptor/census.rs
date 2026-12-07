@@ -304,6 +304,92 @@ fn tally(host: &super::host::HostHeap, batch: &[Found], t: &mut Tally) {
     }
 }
 
+/// How a making of one of the registry's views went (`HostHeap::mirror`, [`count_making`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Outcome {
+    /// Left null for a draw to make (a placed view made at the title's write, not for a draw).
+    Later,
+    /// Made of the registry's texture (`make_event_found`).
+    Made,
+    /// The registry had no texture for it (or the host could not show it): null.
+    Missed,
+    /// Kept on what it showed by a hold (`crate::texevents::hold`).
+    Kept,
+}
+
+/// The makings of the registry's views since the last line, by [`Outcome`] (made: at a write, for a draw), of any
+/// view and of a mip handle's.
+static MAKINGS: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
+/// The heap texture pass's slots since the last line: passed over as unmapped at a mip handle, at title memory;
+/// a mip handle's made through the registry (`LEONIDA_EVM_CUT=handle_now`), and one not made so (looked at again).
+static PASS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The cell of [`MAKINGS`] of `outcome`.
+fn making_cell(outcome: Outcome, for_draw: bool) -> usize {
+    match outcome {
+        Outcome::Later => 0,
+        Outcome::Made if for_draw => 2,
+        Outcome::Made => 1,
+        Outcome::Missed => 3,
+        Outcome::Kept => 4,
+    }
+}
+
+/// A making of `view`, one of the registry's (`for_draw`: for a draw, else at a write), went as `outcome`.
+pub(crate) fn count_making(outcome: Outcome, for_draw: bool, view: &super::View) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cell = &MAKINGS[making_cell(outcome, for_draw)];
+    cell[0].fetch_add(1, Relaxed);
+    if crate::texevents::mip_handle_of(view).is_some() {
+        cell[1].fetch_add(1, Relaxed);
+    }
+}
+
+/// The heap texture pass passed over a slot whose placed view's address is not mapped: a mip handle, or not.
+pub(crate) fn pass_unmapped(handle: bool) {
+    PASS[usize::from(!handle)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The heap texture pass made a mip handle's slot through the registry (`LEONIDA_EVM_CUT=handle_now`), or did
+/// not (`made` false: no texture yet, or kept by a hold).
+pub(crate) fn pass_made_handle_now(made: bool) {
+    PASS[2 + usize::from(!made)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The counts of [`MAKINGS`] now, for a test.
+#[cfg(test)]
+pub(crate) fn makings_now() -> [[u64; 2]; 5] {
+    std::array::from_fn(|i| std::array::from_fn(|j| MAKINGS[i][j].load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// The periodic line with event memory: [`MAKINGS`] and [`PASS`] per frame since the last one, on one info line.
+pub(crate) fn makings_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let m: [[f64; 2]; 5] = std::array::from_fn(|i| std::array::from_fn(|j| MAKINGS[i][j].swap(0, Relaxed) as f64 / frames));
+    let p: [f64; 4] = std::array::from_fn(|i| PASS[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "registry views' makings per frame (of a mip handle's in brackets): left null for a draw {:.2} ({:.2}); made \
+         of the registry's texture at a write {:.2} ({:.2}), for a draw {:.2} ({:.2}); the registry had none {:.2} \
+         ({:.2}); kept by a hold {:.2} ({:.2}); heap texture pass, slots passed over as unmapped: at a mip handle \
+         {:.2}, at title memory {:.2}; mip handle slots it made through the registry (LEONIDA_EVM_CUT=handle_now) \
+         {:.2}, not made so, looked at again {:.2}",
+        m[0][0],
+        m[0][1],
+        m[1][0],
+        m[1][1],
+        m[2][0],
+        m[2][1],
+        m[3][0],
+        m[3][1],
+        m[4][0],
+        m[4][1],
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

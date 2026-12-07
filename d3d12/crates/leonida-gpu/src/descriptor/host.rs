@@ -5134,6 +5134,8 @@ impl HostHeap {
                 if crate::texevents::takes(&view) {
                     match crate::texevents::hold(handle, key, &view, for_draw) {
                         crate::texevents::Hold::Keep => {
+                            #[cfg(feature = "diagnostics")]
+                            super::census::count_making(super::census::Outcome::Kept, for_draw, &view);
                             // Kept: the slot shows what it was made of from this record, which names another texture
                             // now; the making that ends the hold makes it.
                             if shown == REMADE_AWAY {
@@ -5165,7 +5167,19 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // Bisection (`LEONIDA_EVM_CUT=handle_now`): a view of a mip handle the registry judged is made now, of the
+            // registry's texture, as for a draw. It names no title memory to wait for, and the heap texture pass,
+            // which makes the slots shaders pick by index, judges a slot by the memory at its view's address.
+            // (A judged record is a placed texture view, `crate::texevents::takes`.)
+            let handle_now = judged.is_some()
+                && matches!(&view, View::Placed(_, _, desc)
+                    if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32))
+                && crate::event_memory::cut("handle_now");
+            let later = !for_draw && !handle_now && (view.is_buffer() || waiting.is_some());
+            #[cfg(feature = "diagnostics")]
+            if later && judged.is_some() {
+                super::census::count_making(super::census::Outcome::Later, for_draw, &view);
+            }
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -5256,6 +5270,12 @@ impl HostHeap {
                 // handle's exchange or a release after the judgement finds the slot and acts on it once this making
                 // lets the lock go.
                 let made = make_event_found(self.at(index), found.take());
+                #[cfg(feature = "diagnostics")]
+                {
+                    use super::census::Outcome;
+                    let outcome = if made.is_some() { Outcome::Made } else { Outcome::Missed };
+                    super::census::count_making(outcome, for_draw, &view);
+                }
                 match (&made, making) {
                     // No entry for it yet: the slot reads null and is not counted made, so the record's event, which
                     // writes the same words, makes it. (Or the texture could not be shown.)
@@ -8502,6 +8522,78 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(heap.mirror(1, record.as_ptr() as u64, false).is_none());
         assert!(!heap.holds(1), "null, and the resource is retired");
         assert_eq!(heap.made.get(1), Some(0));
+    }
+
+    /// A title slot written with a view of a mip handle whose texture the registry has (`crate::texevents`), made
+    /// at the title's write (not for a draw, as the drain's `mirror_now` makes it): with the bisection cut
+    /// `handle_now` it shows the registry's texture at once; without it, it is left null for a draw to make, as
+    /// every placed view is. Red before the cut: null both ways.
+    #[test]
+    fn a_mip_handle_slot_is_made_at_the_write_with_the_handle_now_cut() {
+        use windows::core::Interface;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::event_memory::ON_IN_TEST.set(false);
+                crate::event_memory::CUT_IN_TEST.with_borrow_mut(Vec::clear);
+            }
+        }
+        #[repr(C, align(32))]
+        struct Record([u32; 8]);
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let _reset = Reset;
+        crate::event_memory::ON_IN_TEST.set(true);
+        // An 8x8 2D texture of one level (R8G8B8A8), and a view of it at a mip handle of this test's own.
+        let resource: [u32; 14] = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 28, 1, 0, 0x105, 0, 0];
+        let mip_handle = crate::mips::HANDLE | 0x2d << 24 | 0x00c0_ffee;
+        let mut desc = [0u32; 16];
+        desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 1]);
+        desc[10] = mip_handle as u32;
+        desc[11] = (mip_handle >> 32) as u32;
+        let view = View::Placed(false, resource, desc);
+        assert!(crate::texevents::takes(&view));
+        let key = crate::resource::placed_desc_key(&resource);
+        let shape = crate::texevents::handle_shape(&key, 0).expect("the texture's shape");
+        let hosted = crate::texevents::Hosted::for_handle(&shape).expect("described");
+        // Its copy ran ahead of every list: no hold keeps the slot on what it showed.
+        hosted.set_sent(1);
+        crate::texevents::handle_shows(mip_handle, key, 0, shape, hosted.clone());
+        let texture = hosted.texture(crate::texevents::Maker::Slot).expect("made").as_raw() as usize;
+        let kept = |slot: u32| {
+            heap.kept[slot as usize].lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |r| r.as_raw() as usize)
+        };
+        let mut records = [Record([0; 8]), Record([0; 8])];
+        for (slot, record) in [1u32, 2].into_iter().zip(&mut records) {
+            let at = record.0.as_mut_ptr() as u64;
+            crate::descriptor::write_mip_view(at, view.clone());
+            let cut = slot == 2;
+            if cut {
+                crate::event_memory::CUT_IN_TEST.with_borrow_mut(|parts| parts.push("handle_now"));
+            }
+            #[cfg(feature = "diagnostics")]
+            let counted = crate::descriptor::census::makings_now();
+            assert_eq!(heap.mirror(slot, at, false), Some(view.clone()));
+            if cut {
+                assert_eq!(heap.made.get(slot), Some(record_key(at)), "made from its record at the write");
+                assert_eq!(kept(slot), texture, "showing the registry's texture");
+            } else {
+                assert_eq!(heap.made.get(slot), Some(0), "left for a draw");
+                assert_eq!(kept(slot), 0, "null");
+            }
+            // Counted as a mip handle's making: made at a write with the cut, left for a draw without.
+            #[cfg(feature = "diagnostics")]
+            {
+                let now = crate::descriptor::census::makings_now();
+                let cell = usize::from(cut);
+                assert_eq!(now[cell][1] - counted[cell][1], 1, "counted, cut {cut}");
+                assert_eq!(now[1 - cell][1], counted[1 - cell][1], "and only there, cut {cut}");
+            }
+        }
     }
 
     /// The raw view [`HostHeap::raw_at`] makes, used the way a shader uses it:
