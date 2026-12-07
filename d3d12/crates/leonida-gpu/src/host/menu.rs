@@ -44,10 +44,10 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 
-use leonida_menu::input::settings_pad::{self, PREVIOUS_PAGE};
+use leonida_menu::input::settings_pad::{self, DEFAULT_VALUE, PREVIOUS_PAGE, RECOMMENDED};
 use leonida_menu::input::{PAD_RB, PAD_RIGHT};
 use leonida_menu::i18n::{tr, trf};
-use leonida_menu::settings::{Detail, Device, Entry, Hit, Layout, Mark, MenuView, Setting, Spot, Tone};
+use leonida_menu::settings::{Detail, Device, Entry, Hit, Impact, Layout, Mark, MenuView, Setting, Spot, Tone};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, hud, trainer, transition};
@@ -64,8 +64,9 @@ const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, a line of help (the
 /// launcher's look only), the values it takes (`""`: not set, the build's
-/// own default), whether a change applies at once, and the page and group
-/// it stands in (the launcher's look).
+/// own default), whether a change applies at once, the page and group
+/// it stands in (the launcher's look) and what it costs in frames a second
+/// (none: no badge, a row where it means nothing).
 struct Item {
     var: &'static str,
     label: &'static str,
@@ -74,26 +75,28 @@ struct Item {
     live: bool,
     page: Page,
     group: &'static str,
+    impact: Option<Impact>,
 }
 
-/// The pages of the menu in the launcher's look, in the rail's order.
+/// The pages of the menu in the launcher's look, in the tabs' order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
+    /// The preset ([`PRESETS`]) and the rows it sets ([`KEY_ROWS`]).
+    Quick,
     Picture,
-    Display,
-    StatsPanel,
-    Controls,
+    /// The fps counter, the F3 panel and the keys ([`CONTROLS`]).
+    Interface,
+    /// Hidden behind a card until asked for ([`Menu::leads`]).
     Advanced,
 }
 
 // The pages, the settings' names, help lines and choices in players' words (leonida-notes PROPOSITION_LIBELLES, 06/12):
 // no internal name in a label (the variable is in the detail panel for support), one word per idea in F1 and the
-// launcher.
-const PAGES: [(Page, &str, &str); 5] = [
-    (Page::Display, "Display", "Rows marked Live change the picture now. The others apply at the next start."),
-    (Page::Picture, "Graphics", "Upscaling, DLSS, frame generation, ray tracing and console profile."),
-    (Page::StatsPanel, "Stats", "F3 cycles: nothing, fps counter, full panel."),
-    (Page::Controls, "Controls", "The keys and buttons of the game's own windows."),
+// launcher. Four pages since 07/12 (leonida-notes f1_ergonomie_idees.md): Quick, Picture, Interface, Advanced.
+const PAGES: [(Page, &str, &str); 4] = [
+    (Page::Quick, "Quick", "The preset sets the rows below. Change one by hand and it becomes Custom."),
+    (Page::Picture, "Picture", "Image, window and brightness. Rows marked Live change the picture now."),
+    (Page::Interface, "Interface", "F3 cycles: nothing, fps counter, full panel. The keys and buttons are below."),
     (Page::Advanced, "Advanced", "Renderer internals, for testing. Leave them as they are unless asked. If in doubt, reset this page."),
 ];
 
@@ -113,89 +116,89 @@ const INDIRECT: &str = "How indirect draws are clamped. For testing.";
 
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    Item { var: CONSOLE, label: "Console profile", help: "Series S: lighter, for 8 GB cards. Series X: sharper, more memory.", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
     // Series S: the game's own is FSR, slow here. Series X: its own temporal upscaler; with DLSS (or the stretch) the
     // launcher makes the title upscale through FidelityFX there (LEONIDA_FSR_UPSCALER), where DLSS takes over.
     // `fsr4`: AMD's PC FSR 4 (`crate::fsr4`) on AMD RX 6000 and newer; unset: the title's own FidelityFX FSR 3.1.
     // What this card cannot run is greyed (`upscale_avail`).
-    Item { var: "LEONIDA_UPSCALE", label: "Upscaling", help: "Who enlarges the picture. Greyed choices do not run on this card. FSR 3.1 is slow on Series S.", values: &[("dlss", "DLSS"), ("fsr4", "FSR 4 (AMD)"), ("", "FSR 3.1 (game's own)"), ("stretch", "Simple resize")], live: false, page: Page::Picture, group: "Image" },
+    Item { var: "LEONIDA_UPSCALE", label: "Upscaling", help: "Who enlarges the picture. Greyed choices do not run on this card. FSR 3.1 is slow on Series S.", values: &[("dlss", "DLSS"), ("fsr4", "FSR 4 (AMD)"), ("", "FSR 3.1 (game's own)"), ("stretch", "Simple resize")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
     // DLSS's mode is its render height: of the output's lines 2/3 (quality), 0.6 (balanced), 1/2 (performance), 1/3
     // (ultra performance). Unset: Series S renders its own 2/3; the launcher gives Series X 2/3 with DLSS.
     // 1 is what -Resolution makes at the output's own height (1440 on Series X). On Series S it ended the title at
     // its own breakpoint on the loading screen (2026-12-01, RTX 3060), hence the note.
-    Item { var: "LEONIDA_RENDER_SCALE", label: "Render resolution", help: "Share of the screen's lines the game draws; lower is faster.", values: &[("", "Game's choice"), ("0.6667", "Quality (67 %)"), ("0.6", "Balanced (60 %)"), ("0.5", "Performance (50 %)"), ("0.3333", "Ultra performance (33 %)"), ("0.75", "75 %"), ("1", "DLAA, native (100 %, Series X)")], live: false, page: Page::Picture, group: "Image" },
-    // The picture's sharpening (`crate::compose`, LEONIDA_SHARPEN): DLSS 2.5.1 and later ignore their own sharpness, so
-    // this pass is what sharpens, for every upscaler. Read at the start (the pass is built with it), hence not live.
-    Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Image" },
-    // DLSS's model by its version: K is DLSS 4.0, M and L DLSS 4.5. Greyed unless the upscale is DLSS (`Avail::Needs`).
-    Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS version", help: "Which DLSS model draws the picture. NVIDIA's advice is below.", values: &[("", "4.0 (K, default)"), ("K", "4.0 (K)"), ("M", "4.5 (M)"), ("L", "4.5 (L)"), ("J", "J (older)")], live: false, page: Page::Picture, group: "DLSS" },
+    Item { var: "LEONIDA_RENDER_SCALE", label: "Render resolution", help: "Share of the screen's lines the game draws; lower is faster.", values: &[("", "Game's choice"), ("0.6667", "Quality (67 %)"), ("0.6", "Balanced (60 %)"), ("0.5", "Performance (50 %)"), ("0.3333", "Ultra performance (33 %)"), ("0.75", "75 %"), ("1", "DLAA, native (100 %, Series X)")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
     // Frame generation, one at a time: DLSS's (2x to 6x; on Series X the launcher turns DLSS on with it), AMD's FSR
     // (`4`: FSR 4 where the card is offered it, RDNA 4; auto: FSR 4 on AMD cards) or NVIDIA's driver Smooth Motion.
     // Grouped by maker (NVIDIA's, then AMD's); what this card cannot run is greyed (`framegen_avail`).
-    Item { var: FRAMEGEN, label: "Frame generation", help: "One at a time, NVIDIA's or AMD's. Greyed choices do not run on this card.", values: &[("", "Off"), ("dlss2", "NVIDIA \u{b7} DLSS 2x"), ("dlss3", "NVIDIA \u{b7} DLSS 3x"), ("dlss4", "NVIDIA \u{b7} DLSS 4x"), ("dlss5", "NVIDIA \u{b7} DLSS 5x"), ("dlss6", "NVIDIA \u{b7} DLSS 6x"), ("smooth", "NVIDIA \u{b7} Smooth Motion"), ("fsr3", "AMD \u{b7} FSR 3"), ("fsr4", "AMD \u{b7} FSR 4"), ("fsrauto", "AMD \u{b7} FSR auto")], live: false, page: Page::Picture, group: "Frame generation" },
-    Item { var: CONSOLE, label: "Console profile", help: "Series S: lighter, for 8 GB cards. Series X: sharper, more memory.", values: &[("series-s", "Series S"), ("series-x", "Series X")], live: false, page: Page::Picture, group: "Console" },
-    // Series X only, hidden on Series S (`hidden`): the shape the title draws its output in at 1440 lines, read by
-    // the loader (`leonida_loader::output_aspect`); unset, the game's own 16:9 output. After Darner (TrustNo1/Darner,
-    // GPL-3.0-or-later) #143's ASPECT RATIO row.
-    Item { var: OUTPUT_ASPECT, label: "Game picture shape", help: "Series X only: the game really draws wider. No bars, no stretch.", values: &[("", "16:9"), ("16:10", "16:10 (2304x1440)"), ("21:9", "21:9 (3440x1440)"), ("32:9", "32:9 (5120x1440)"), ("4:3", "4:3 (1920x1440)")], live: false, page: Page::Picture, group: "Console" },
-    // Frame generation runs with it when asked for (play-nvidia.ps1, `settings_rules`), not on Series X under 20 GB.
-    Item { var: "LEONIDA_HW_RT", label: "Ray tracing", help: "The game's rays on the card's ray-tracing cores. The one to use.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Picture, group: "Ray tracing" },
-    // A trial, off by default (`crate::hwrt`): the rays on the card's ray tracing cores, in place of the line above.
-    Item { var: "LEONIDA_AMBIENT", label: "Fill light (no RT)", help: "Lights dark interiors when ray tracing is off.", values: OFF_ON, live: false, page: Page::Picture, group: "Fill light" },
-    // Leonida: the title's window borderless over its monitor from the start (leonida-hle's lifecycle.rs); Alt+Enter
-    // switches while it runs either way.
-    Item { var: "LEONIDA_FULLSCREEN", label: "Fullscreen (no border)", help: "Alt+Enter switches while the game runs", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
-    // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
-    Item { var: "LEONIDA_ASPECT", label: "Window shape", help: "Wider windows get bars or stretch, unless the game picture is wide.", values: &[("", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "Your screen's")], live: false, page: Page::Display, group: "Window" },
-    Item { var: "LEONIDA_PRESENT_SCALE", label: "Fill the window", help: "How a 16:9 picture fills a wider window.", values: &[("", "Auto"), ("fit", "Black bars"), ("stretch", "Stretch to fill")], live: true, page: Page::Display, group: "Window" },
+    Item { var: FRAMEGEN, label: "Frame generation", help: "One at a time, NVIDIA's or AMD's. Greyed choices do not run on this card.", values: &[("", "Off"), ("dlss2", "NVIDIA \u{b7} DLSS 2x"), ("dlss3", "NVIDIA \u{b7} DLSS 3x"), ("dlss4", "NVIDIA \u{b7} DLSS 4x"), ("dlss5", "NVIDIA \u{b7} DLSS 5x"), ("dlss6", "NVIDIA \u{b7} DLSS 6x"), ("smooth", "NVIDIA \u{b7} Smooth Motion"), ("fsr3", "AMD \u{b7} FSR 3"), ("fsr4", "AMD \u{b7} FSR 4"), ("fsrauto", "AMD \u{b7} FSR auto")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
     // The title's output size on either console (`leonida_loader::resolution`): unset, the console's own (Series S
     // 1920x1080, Series X 3840x2160). Not greyed: the loader writes any of them. The detail panel names the screen's
     // size and marks the choice that matches it (`screen_choice`).
-    Item { var: RESOLUTION, label: "Output resolution", help: "The size of the picture the game makes for the screen. Native: the console's own. The render resolution is a part of it.", values: &[("", "Native (default)"), ("3840x2160", "3840x2160"), ("3440x1440", "3440x1440"), ("2560x1440", "2560x1440"), ("1920x1080", "1920x1080"), ("1664x936", "1664x936"), ("1280x720", "1280x720")], live: false, page: Page::Display, group: "Window" },
+    Item { var: RESOLUTION, label: "Output resolution", help: "The size of the picture the game makes for the screen. Native: the console's own. The render resolution is a part of it.", values: &[("", "Native (default)"), ("3840x2160", "3840x2160"), ("3440x1440", "3440x1440"), ("2560x1440", "2560x1440"), ("1920x1080", "1920x1080"), ("1664x936", "1664x936"), ("1280x720", "1280x720")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
+    // Frame generation runs with it when asked for (play-nvidia.ps1, `settings_rules`), not on Series X under 20 GB.
+    Item { var: "LEONIDA_HW_RT", label: "Ray tracing", help: "The game's rays on the card's ray-tracing cores. The one to use.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
+    // DLSS's model by its version: K is DLSS 4.0, M and L DLSS 4.5. Greyed unless the upscale is DLSS (`Avail::Needs`).
+    Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS version", help: "Which DLSS model draws the picture. NVIDIA's advice is below.", values: &[("", "4.0 (K, default)"), ("K", "4.0 (K)"), ("M", "4.5 (M)"), ("L", "4.5 (L)"), ("J", "J (older)")], live: false, page: Page::Picture, group: "Image", impact: Some(Impact::Medium) },
+    // The picture's sharpening (`crate::compose`, LEONIDA_SHARPEN): DLSS 2.5.1 and later ignore their own sharpness, so
+    // this pass is what sharpens, for every upscaler. Read at the start (the pass is built with it), hence not live.
+    Item { var: "LEONIDA_SHARPEN", label: "Sharpness", help: "Sharpness for any upscaler. 0.6 suits most; 0.2-0.4 if it shimmers (DLSS M or L); 0.8 only at low resolution.", values: &[("", "0.6 (default)"), ("0", "Off"), ("0.2", "0.2"), ("0.4", "0.4"), ("0.8", "0.8"), ("1", "1")], live: false, page: Page::Picture, group: "Image", impact: Some(Impact::Low) },
+    // Leonida: the title's window borderless over its monitor from the start (leonida-hle's lifecycle.rs); Alt+Enter
+    // switches while it runs either way.
+    Item { var: "LEONIDA_FULLSCREEN", label: "Fullscreen (no border)", help: "Alt+Enter switches while the game runs", values: UNSET_ON, live: false, page: Page::Picture, group: "Window", impact: None },
+    // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
+    Item { var: "LEONIDA_ASPECT", label: "Window shape", help: "Wider windows get bars or stretch, unless the game picture is wide.", values: &[("", "16:9"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "Your screen's")], live: false, page: Page::Picture, group: "Window", impact: None },
+    Item { var: "LEONIDA_PRESENT_SCALE", label: "Fill the window", help: "How a 16:9 picture fills a wider window.", values: &[("", "Auto"), ("fit", "Black bars"), ("stretch", "Stretch to fill")], live: true, page: Page::Picture, group: "Window", impact: None },
+    // Series X only, hidden on Series S (`hidden`): the shape the title draws its output in at 1440 lines, read by
+    // the loader (`leonida_loader::output_aspect`); unset, the game's own 16:9 output. After Darner (TrustNo1/Darner,
+    // GPL-3.0-or-later) #143's ASPECT RATIO row.
+    Item { var: OUTPUT_ASPECT, label: "Game picture shape", help: "Series X only: the game really draws wider. No bars, no stretch.", values: &[("", "16:9"), ("16:10", "16:10 (2304x1440)"), ("21:9", "21:9 (3440x1440)"), ("32:9", "32:9 (5120x1440)"), ("4:3", "4:3 (1920x1440)")], live: false, page: Page::Picture, group: "Window", impact: Some(Impact::Medium) },
     // Leonida: HDR10 output (`super::hdr`), only on a display Windows shows in HDR; else SDR as before.
     // Its help line says whether HDR is shown now, or why not (`hdr_help`).
-    Item { var: "LEONIDA_HDR", label: "HDR10", help: "Needs Windows HDR on; applies at the next start", values: UNSET_ON, live: false, page: Page::Display, group: "Window" },
+    Item { var: "LEONIDA_HDR", label: "HDR10", help: "Needs Windows HDR on; applies at the next start", values: UNSET_ON, live: false, page: Page::Picture, group: "Window", impact: Some(Impact::Low) },
     // Leonida: the scene's exposure and shadow lift (`crate::compose`'s `Look`), the interface left as it is; live.
     // After TrustNo1/Darner's EXPOSURE and GRAY SHADOW LIFT rows (GPL-3.0-or-later).
-    Item { var: "LEONIDA_EXPOSURE", label: "Brightness", help: "Brighter or darker picture, SDR and HDR. Menus stay the same.", values: &[("-1", "-1"), ("-0.5", "-0.5"), ("", "0 (normal)"), ("0.5", "+0.5"), ("1", "+1")], live: true, page: Page::Display, group: "Brightness" },
-    Item { var: "LEONIDA_SHADOW_LIFT", label: "Brighter shadows", help: "Lifts dark areas, SDR only. Highlights and menus stay.", values: &[("", "Off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3")], live: true, page: Page::Display, group: "Brightness" },
+    Item { var: "LEONIDA_EXPOSURE", label: "Brightness", help: "Brighter or darker picture, SDR and HDR. Menus stay the same.", values: &[("-1", "-1"), ("-0.5", "-0.5"), ("", "0 (normal)"), ("0.5", "+0.5"), ("1", "+1")], live: true, page: Page::Picture, group: "Brightness", impact: None },
+    Item { var: "LEONIDA_SHADOW_LIFT", label: "Brighter shadows", help: "Lifts dark areas, SDR only. Highlights and menus stay.", values: &[("", "Off"), ("0.05", "0.05"), ("0.1", "0.1"), ("0.15", "0.15"), ("0.2", "0.2"), ("0.25", "0.25"), ("0.3", "0.3")], live: true, page: Page::Picture, group: "Brightness", impact: None },
     // The game patches after VI-Patch that have a switch (docs/vi_patch.md); the loader reads them when it maps the title.
-    Item { var: "LEONIDA_VIPATCH_NO_VIGNETTE", label: "Remove dark corners", help: "Removes the darkening at the edges of the picture.", values: UNSET_ON, live: false, page: Page::Display, group: "Look" },
+    Item { var: "LEONIDA_VIPATCH_NO_VIGNETTE", label: "Remove dark corners", help: "Removes the darkening at the edges of the picture.", values: UNSET_ON, live: false, page: Page::Picture, group: "Look", impact: None },
+    // A trial, off by default (`crate::hwrt`): the rays on the card's ray tracing cores, in place of the line above.
+    Item { var: "LEONIDA_AMBIENT", label: "Fill light (no RT)", help: "Lights dark interiors when ray tracing is off.", values: OFF_ON, live: false, page: Page::Picture, group: "Look", impact: Some(Impact::Low) },
     // The title's own pace is 60 with the loader's frame-rate patch (`leonida-loader`'s `vipatch.rs`), which is always on.
-    Item { var: "LEONIDA_FPS_CAP", label: "Game fps limit", help: "Frames the game draws per second. Frame generation multiplies them.", values: &[("", "60 (game)"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "None")], live: true, page: Page::Display, group: "Frame rate" },
-    Item { var: "LEONIDA_FPS_LINE", label: "Fps counter", help: "A small fps counter, top left. F3 shows or hides it.", values: &[("1", "On"), ("0", "Off")], live: true, page: Page::StatsPanel, group: "On screen" },
-    Item { var: "LEONIDA_PANEL", label: "Full stats panel", help: "Every measure of this session, for screenshots and support.", values: UNSET_ON, live: true, page: Page::StatsPanel, group: "On screen" },
+    Item { var: "LEONIDA_FPS_CAP", label: "Game fps limit", help: "Frames the game draws per second. Frame generation multiplies them.", values: &[("", "60 (game)"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "None")], live: true, page: Page::Picture, group: "Frame rate", impact: None },
+    Item { var: "LEONIDA_FPS_LINE", label: "Fps counter", help: "A small fps counter, top left. F3 shows or hides it.", values: &[("1", "On"), ("0", "Off")], live: true, page: Page::Interface, group: "On screen", impact: None },
+    Item { var: "LEONIDA_PANEL", label: "Full stats panel", help: "Every measure of this session, for screenshots and support.", values: UNSET_ON, live: true, page: Page::Interface, group: "On screen", impact: Some(Impact::Low) },
     // `LEONIDA_PANEL_STYLE=classic`: the old dot letters for the panel, the frame-rate line and this menu (`super::hud`).
-    Item { var: "LEONIDA_PANEL_STYLE", label: "Panel style", help: "Classic: the old dot letters, this menu too.", values: &[("", "Modern"), ("classic", "Classic (dots)")], live: false, page: Page::StatsPanel, group: "Look" },
+    Item { var: "LEONIDA_PANEL_STYLE", label: "Panel style", help: "Classic: the old dot letters, this menu too.", values: &[("", "Modern"), ("classic", "Classic (dots)")], live: false, page: Page::Interface, group: "Look", impact: None },
     // The lowest scale of the title's own dynamic resolution (-Lowest; the loader's hooks.rs): it picks the scale
     // above it by itself. The render resolution above wins over it when both are set.
-    Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Dynamic resolution floor", help: "The game lowers its resolution down to this when frames run long.", values: &[("", "Game's choice"), ("0.75", "75 % (1080 of 1440)"), ("0.6667", "67 %"), ("0.5", "50 %")], live: false, page: Page::Advanced, group: "Upscaling" },
-    Item { var: "LEONIDA_OWN_UPSCALER", label: "Game's upscaling (no DLSS)", help: "The game's own upscaling instead of FSR on Series S; DLSS is off.", values: UNSET_ON, live: false, page: Page::Advanced, group: "Upscaling" },
-    Item { var: "LEONIDA_ADAPTER", label: "Graphics card", help: "For a PC with several cards. Default: Windows' choice.", values: &[("", "Windows default"), ("#0", "Card 0"), ("#1", "Card 1"), ("#2", "Card 2")], live: false, page: Page::Advanced, group: "Console" },
-    Item { var: "LEONIDA_AMBIENT_AIR", label: "Fill light haze limit", help: "How hazy the fill light may make the air.", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "None")], live: false, page: Page::Advanced, group: "Fill light" },
-    Item { var: "LEONIDA_NULL_SAMPLER_LINEAR", label: "Smooth fallback filter", help: "Smooth filter for textures the game gave none. For testing.", values: UNSET_ON, live: false, page: Page::Advanced, group: "Fill light" },
-    Item { var: "LEONIDA_CARD_BUFFERS_MB", label: "Video memory for game data", help: "Video memory kept for the game's data, in MB. 0 turns it off. Default: set by your card's memory.", values: &[("1536", "1536"), ("1024", "1024"), ("2048", "2048"), ("512", "512"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Card" },
-    Item { var: "LEONIDA_DYNAMIC_SLOTS", label: "Resource slots", help: "Room for textures in view at once. Raise if textures go missing.", values: &[("524288", "524288"), ("262144", "262144"), ("1000000", "1000000")], live: false, page: Page::Advanced, group: "Card" },
-    Item { var: "LEONIDA_TEXTURE_NO_WAIT", label: "Don't wait for textures", help: "Fewer hitches; a texture may show late.", values: OFF_ON, live: false, page: Page::Advanced, group: "Textures" },
-    Item { var: "LEONIDA_HEAP_RECHECK_EVERY", label: "Texture recheck", help: "Looks again at loaded textures. Fixes some stale ones, costs time.", values: &[("", "Off"), ("60", "Every 60 frames"), ("15", "Every 15 frames")], live: false, page: Page::Advanced, group: "Textures" },
-    Item { var: "LEONIDA_D3D12_DRED", label: "Diagnostic mode", help: "For crash reports: logs what the card did. Much slower.", values: &[("", "Off"), ("light", "On")], live: false, page: Page::Advanced, group: "When it crashes" },
-    Item { var: "LEONIDA_NAN_SCRUB", label: "Fix black blotches", help: "Removes black blotches on faces and sky. Shaders rebuild (slow).", values: OFF_ON, live: false, page: Page::Advanced, group: "Checks" },
-    Item { var: "LEONIDA_FETCH_CHECK", label: "Copy-back check", help: "Developer check of data read back from the card.", values: OFF_ON, live: false, page: Page::Advanced, group: "Checks" },
-    Item { var: "LEONIDA_RELAY", label: "Send mode", help: "1 is the launcher's steady mode: fewer glitches, slower.", values: &[("2", "2 fast"), ("1", "1 steady"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_RELAY_COPY", label: "Read back on copy queue", help: "Reads card data on the copy queue, not the drawing one.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_WIDE_BACK", label: "Parallel compare", help: "Compares what shaders wrote on several threads.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_CARD_STEPS", label: "Steps on the card", help: "Does some steps on the card instead of waiting on the CPU.", values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_THIN", label: "Light recording", help: "The game's draw calls are worked out on helper threads.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_JOIN_PARTS", label: "Group submissions", help: "How many pieces of work are sent together.", values: &[("8", "8"), ("4", "4"), ("16", "16"), ("1", "1")], live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_JOIN_COPIES", label: "Merge copies", help: "Joins buffer copies that follow each other.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_UPLOAD_AHEAD", label: "Textures sent early", help: "Sends new textures early on their own queue.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting" },
-    Item { var: "LEONIDA_INDIRECT_WINDOW", label: "Indirect draws: window", help: INDIRECT, values: OFF_ON, live: false, page: Page::Advanced, group: "Indirect draws" },
-    Item { var: "LEONIDA_INDIRECT_BATCH", label: "Indirect draws: by batch", help: INDIRECT, values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Indirect draws" },
-    Item { var: "LEONIDA_CARD_REHASH_RUNS", label: "Check data in blocks", help: "Hashes changed data in runs, not range by range.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_MAP_THREADS", label: "Memory mapping threads", help: "How the card's memory pages are mapped.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_TITLE_PRIORITIES", label: "Game thread priorities", help: "Off: the game's own priorities.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_CARD_AWAKE", label: "Keep GPU clocks up", help: "Keeps the card's clocks up between frames. Uses more power.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_SHOW_AFTER", label: "Show textures when loaded", help: "A new texture shows only once its upload is done.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits" },
-    Item { var: "LEONIDA_PIPELINE_WAIT_MS", label: "Shader wait (ms)", help: "0: objects without a ready shader are skipped for a moment.", values: &[("10000", "10000"), ("30000", "30000"), ("1000", "1000"), ("0", "0 (don't wait)")], live: false, page: Page::Advanced, group: "Threads and waits" },
+    Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "Dynamic resolution floor", help: "The game lowers its resolution down to this when frames run long.", values: &[("", "Game's choice"), ("0.75", "75 % (1080 of 1440)"), ("0.6667", "67 %"), ("0.5", "50 %")], live: false, page: Page::Advanced, group: "Upscaling", impact: Some(Impact::Medium) },
+    Item { var: "LEONIDA_OWN_UPSCALER", label: "Game's upscaling (no DLSS)", help: "The game's own upscaling instead of FSR on Series S; DLSS is off.", values: UNSET_ON, live: false, page: Page::Advanced, group: "Upscaling", impact: Some(Impact::Medium) },
+    Item { var: "LEONIDA_ADAPTER", label: "Graphics card", help: "For a PC with several cards. Default: Windows' choice.", values: &[("", "Windows default"), ("#0", "Card 0"), ("#1", "Card 1"), ("#2", "Card 2")], live: false, page: Page::Advanced, group: "Console", impact: None },
+    Item { var: "LEONIDA_AMBIENT_AIR", label: "Fill light haze limit", help: "How hazy the fill light may make the air.", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "None")], live: false, page: Page::Advanced, group: "Fill light", impact: None },
+    Item { var: "LEONIDA_NULL_SAMPLER_LINEAR", label: "Smooth fallback filter", help: "Smooth filter for textures the game gave none. For testing.", values: UNSET_ON, live: false, page: Page::Advanced, group: "Fill light", impact: None },
+    Item { var: "LEONIDA_CARD_BUFFERS_MB", label: "Video memory for game data", help: "Video memory kept for the game's data, in MB. 0 turns it off. Default: set by your card's memory.", values: &[("1536", "1536"), ("1024", "1024"), ("2048", "2048"), ("512", "512"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Card", impact: None },
+    Item { var: "LEONIDA_DYNAMIC_SLOTS", label: "Resource slots", help: "Room for textures in view at once. Raise if textures go missing.", values: &[("524288", "524288"), ("262144", "262144"), ("1000000", "1000000")], live: false, page: Page::Advanced, group: "Card", impact: None },
+    Item { var: "LEONIDA_TEXTURE_NO_WAIT", label: "Don't wait for textures", help: "Fewer hitches; a texture may show late.", values: OFF_ON, live: false, page: Page::Advanced, group: "Textures", impact: Some(Impact::Low) },
+    Item { var: "LEONIDA_HEAP_RECHECK_EVERY", label: "Texture recheck", help: "Looks again at loaded textures. Fixes some stale ones, costs time.", values: &[("", "Off"), ("60", "Every 60 frames"), ("15", "Every 15 frames")], live: false, page: Page::Advanced, group: "Textures", impact: Some(Impact::Medium) },
+    Item { var: "LEONIDA_D3D12_DRED", label: "Diagnostic mode", help: "For crash reports: logs what the card did. Much slower.", values: &[("", "Off"), ("light", "On")], live: false, page: Page::Advanced, group: "When it crashes", impact: Some(Impact::High) },
+    Item { var: "LEONIDA_NAN_SCRUB", label: "Fix black blotches", help: "Removes black blotches on faces and sky. Shaders rebuild (slow).", values: OFF_ON, live: false, page: Page::Advanced, group: "Checks", impact: Some(Impact::Medium) },
+    Item { var: "LEONIDA_FETCH_CHECK", label: "Copy-back check", help: "Developer check of data read back from the card.", values: OFF_ON, live: false, page: Page::Advanced, group: "Checks", impact: Some(Impact::Medium) },
+    Item { var: "LEONIDA_RELAY", label: "Send mode", help: "1 is the launcher's steady mode: fewer glitches, slower.", values: &[("2", "2 fast"), ("1", "1 steady"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting", impact: Some(Impact::Medium) },
+    Item { var: "LEONIDA_RELAY_COPY", label: "Read back on copy queue", help: "Reads card data on the copy queue, not the drawing one.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting", impact: None },
+    Item { var: "LEONIDA_WIDE_BACK", label: "Parallel compare", help: "Compares what shaders wrote on several threads.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting", impact: None },
+    Item { var: "LEONIDA_CARD_STEPS", label: "Steps on the card", help: "Does some steps on the card instead of waiting on the CPU.", values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Submitting", impact: None },
+    Item { var: "LEONIDA_THIN", label: "Light recording", help: "The game's draw calls are worked out on helper threads.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting", impact: None },
+    Item { var: "LEONIDA_JOIN_PARTS", label: "Group submissions", help: "How many pieces of work are sent together.", values: &[("8", "8"), ("4", "4"), ("16", "16"), ("1", "1")], live: false, page: Page::Advanced, group: "Submitting", impact: None },
+    Item { var: "LEONIDA_JOIN_COPIES", label: "Merge copies", help: "Joins buffer copies that follow each other.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting", impact: None },
+    Item { var: "LEONIDA_UPLOAD_AHEAD", label: "Textures sent early", help: "Sends new textures early on their own queue.", values: OFF_ON, live: false, page: Page::Advanced, group: "Submitting", impact: None },
+    Item { var: "LEONIDA_INDIRECT_WINDOW", label: "Indirect draws: window", help: INDIRECT, values: OFF_ON, live: false, page: Page::Advanced, group: "Indirect draws", impact: None },
+    Item { var: "LEONIDA_INDIRECT_BATCH", label: "Indirect draws: by batch", help: INDIRECT, values: &[("2", "2"), ("1", "1"), ("0", "0 off")], live: false, page: Page::Advanced, group: "Indirect draws", impact: None },
+    Item { var: "LEONIDA_CARD_REHASH_RUNS", label: "Check data in blocks", help: "Hashes changed data in runs, not range by range.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits", impact: None },
+    Item { var: "LEONIDA_MAP_THREADS", label: "Memory mapping threads", help: "How the card's memory pages are mapped.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits", impact: None },
+    Item { var: "LEONIDA_TITLE_PRIORITIES", label: "Game thread priorities", help: "Off: the game's own priorities.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits", impact: None },
+    Item { var: "LEONIDA_CARD_AWAKE", label: "Keep GPU clocks up", help: "Keeps the card's clocks up between frames. Uses more power.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits", impact: Some(Impact::Low) },
+    Item { var: "LEONIDA_SHOW_AFTER", label: "Show textures when loaded", help: "A new texture shows only once its upload is done.", values: OFF_ON, live: false, page: Page::Advanced, group: "Threads and waits", impact: None },
+    Item { var: "LEONIDA_PIPELINE_WAIT_MS", label: "Shader wait (ms)", help: "0: objects without a ready shader are skipped for a moment.", values: &[("10000", "10000"), ("30000", "30000"), ("1000", "1000"), ("0", "0 (don't wait)")], live: false, page: Page::Advanced, group: "Threads and waits", impact: None },
 ];
 
 /// The Controls page: what each key and button does (nothing to change).
@@ -267,30 +270,157 @@ const ACTIONS: [&str; 6] = [
     "CLOSE",
 ];
 
-/// Leonida: the action card at the top of page `page` (none on most): what it runs, its label, its help line and what
-/// it shows on its right. It is the page's row 0, before its settings ([`lead_rows`]); Enter (the pad's A) or a click
-/// runs it.
-fn page_action(page: Page) -> Option<(Action, &'static str, &'static str, &'static str)> {
-    match page {
-        Page::Picture => Some((
-            Action::Auto,
-            "Auto settings for this PC",
-            "Console, upscaling and frame generation from this card's memory and the PC's RAM, as the launcher's Auto. Save to keep them.",
-            "Auto",
-        )),
-        Page::Advanced => Some((
-            Action::ResetPage,
-            "Reset advanced settings",
-            "Every setting of this page back to its default. Applies at the next start.",
-            "Reset",
-        )),
-        _ => None,
-    }
+/// Leonida: a row at the top of a page, before its settings ([`Menu::leads`]): the preset, or an action card (what it
+/// runs, its label, its help line and what it shows on its right; Enter, the pad's A or a click runs it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lead {
+    Preset,
+    Action(Action, &'static str, &'static str, &'static str),
 }
 
-/// The rows of page `page` before its settings: its action card ([`page_action`]), if it has one.
-fn lead_rows(page: Page) -> usize {
-    usize::from(page_action(page).is_some())
+const AUTO_CARD: Lead = Lead::Action(
+    Action::Auto,
+    "Auto settings for this PC",
+    "Console, upscaling and frame generation from this card's memory and the PC's RAM, as the launcher's Auto. Save to keep them.",
+    "Auto",
+);
+const RESET_CARD: Lead = Lead::Action(
+    Action::ResetPage,
+    "Reset advanced settings",
+    "Every setting of this page back to its default. Applies at the next start.",
+    "Reset",
+);
+const SHOW_ADVANCED_CARD: Lead = Lead::Action(
+    Action::ShowAdvanced,
+    "Show advanced settings",
+    "Renderer internals, for testing. Leave them as they are unless asked.",
+    "Show",
+);
+
+/// Leonida: the global preset of the Quick page, in its order; [`CUSTOM`] is shown, never chosen.
+const PRESETS: [&str; 5] = ["Auto", "Performance", "Balanced", "Quality", "Custom"];
+const AUTO: usize = 0;
+const PERFORMANCE: usize = 1;
+const BALANCED: usize = 2;
+const QUALITY: usize = 3;
+const CUSTOM: usize = 4;
+const PRESET_HELP: &str = "One choice sets the console, upscaling, frame generation, output and ray tracing for this card. Greyed choices are never picked.";
+/// The preset card's own help line, one line so the Quick page's rows fit at 1080 lines.
+const PRESET_CARD_HELP: &str = "One choice sets the rows below for this card.";
+
+/// The rows a preset sets, the Quick page's settings. Changing one of them by hand shows [`CUSTOM`].
+const KEY_ROWS: [&str; 6] = [CONSOLE, "LEONIDA_UPSCALE", "LEONIDA_RENDER_SCALE", FRAMEGEN, RESOLUTION, "LEONIDA_HW_RT"];
+
+/// The index in [`ITEMS`] of the row of `var` (a row of the menu: a test checks each name used).
+fn row_of(var: &str) -> usize {
+    ITEMS.iter().position(|i| i.var == var).expect("a row of the menu")
+}
+
+/// The value of `var` among `values` (one per [`ITEMS`] row).
+fn value_in<'a>(values: &'a [String], var: &str) -> &'a str {
+    &values[row_of(var)]
+}
+
+/// The choice of `item` that is its default, marked with a dot and set back by D (the pad's Y): the one named
+/// "default" or "normal", else the first, as the Advanced page's reset takes it.
+fn default_index(item: &Item) -> usize {
+    item.values
+        .iter()
+        .position(|(_, name)| {
+            let low = name.to_ascii_lowercase();
+            low.contains("default") || low.contains("normal")
+        })
+        .unwrap_or(0)
+}
+
+/// Leonida: what this PC is, for the Auto pick, the presets and the summary: the card's name ("": not read), its own
+/// memory in bytes (0: not read), the RAM (none: not read) and the screen's size.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Pc {
+    name: String,
+    vram: u64,
+    ram: Option<u64>,
+    screen: Option<(u32, u32)>,
+}
+
+/// Leonida: the title's output size for the values chosen, as the loader takes them (`leonida_loader::resolution`:
+/// [`RESOLUTION`] when it is one of its sizes, else the console's own, 1920x1080 on Series S, 3840x2160 on Series X).
+fn output_size(values: &[String]) -> (u32, u32) {
+    let series_x = value_in(values, CONSOLE) == "series-x";
+    value_in(values, RESOLUTION)
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .unwrap_or(if series_x { (3840, 2160) } else { (1920, 1080) })
+}
+
+/// DLSS's scene scales, largest first (`leonida_loader::series_s_output::DLSS_SCALES`; leonida-gpu does not depend on
+/// the loader).
+const DLSS_SCALES: [f32; 4] = [2.0 / 3.0, 0.6, 0.5, 1.0 / 3.0];
+
+/// The share of the output's lines the scene is drawn at for the values chosen, as the loader decides it:
+/// - on Series S with DLSS above its own 1080 lines, held to a 1280x720 scene at most
+///   (`leonida_loader::series_s_output::scene_scale`: the scale asked for when its scene fits, else the largest that
+///   fits, else 1/3);
+/// - otherwise the render resolution asked for; at 3440x1440 without one, 1.0 (the title's temporal scale set to 1.0);
+///   else the title's own 2/3.
+fn scene_scale(values: &[String]) -> f32 {
+    let output = output_size(values);
+    let asked = value_in(values, "LEONIDA_RENDER_SCALE").trim().parse::<f32>().ok().filter(|s| (0.2..=1.0).contains(s));
+    let series_s = value_in(values, CONSOLE) != "series-x";
+    let dlss = value_in(values, "LEONIDA_UPSCALE") == "dlss";
+    if series_s && dlss && output.1 > 1080 {
+        let fits = |s: f32| (output.0 as f32 * s).round() <= 1280.0 && (output.1 as f32 * s).round() <= 720.0;
+        let asked = asked.and_then(|a| DLSS_SCALES.into_iter().find(|s| (s - a).abs() < 1e-3));
+        return asked.filter(|&s| fits(s)).or_else(|| DLSS_SCALES.into_iter().find(|&s| fits(s))).unwrap_or(1.0 / 3.0);
+    }
+    asked.unwrap_or(if output == (3440, 1440) { 1.0 } else { 2.0 / 3.0 })
+}
+
+/// The scene's size for the values chosen ([`scene_scale`] of [`output_size`]).
+fn render_size(values: &[String]) -> (u32, u32) {
+    let (output, scale) = (output_size(values), scene_scale(values));
+    ((output.0 as f32 * scale).round() as u32, (output.1 as f32 * scale).round() as u32)
+}
+
+/// The name of a scene scale: DLSS's modes by their usual names, else its share in percent.
+fn scale_name(scale: f32) -> String {
+    let near = |x: f32| (scale - x).abs() < 1e-3;
+    let name = if near(2.0 / 3.0) {
+        "Quality"
+    } else if near(0.6) {
+        "Balanced"
+    } else if near(0.5) {
+        "Performance"
+    } else if near(1.0 / 3.0) {
+        "Ultra performance"
+    } else {
+        return format!("{:.0} %", scale * 100.0);
+    };
+    tr(name).to_owned()
+}
+
+/// Leonida: a rough estimate of the video memory the values chosen take, in bytes; shown as "est." in the summary
+/// strip, never used to decide anything. The model, from the memory advice's tiers ([`MEMORY_ADVICE`]) and the runs
+/// noted there (Series S at 3840x2160 with DLSS peaked at 5.6 GB): the console's own budgets (Series S 4.6 GB,
+/// Series X 7.2 GB), 160 bytes a scene pixel and 48 an output pixel for the targets, 0.25 GB for DLSS's or FSR 4's
+/// models and history, 0.4 GB for DLSS's or FSR's frame generation, 1.2 GB for ray tracing.
+fn vram_estimate(values: &[String]) -> u64 {
+    const GB: f64 = GIB as f64;
+    let series_s = value_in(values, CONSOLE) != "series-x";
+    let (scene, output) = (render_size(values), output_size(values));
+    let mut gb = if series_s { 4.6 } else { 7.2 };
+    gb += (f64::from(scene.0) * f64::from(scene.1) * 160.0 + f64::from(output.0) * f64::from(output.1) * 48.0) / GB;
+    if matches!(value_in(values, "LEONIDA_UPSCALE"), "dlss" | "fsr4") {
+        gb += 0.25;
+    }
+    let fg = value_in(values, FRAMEGEN);
+    if !fg.is_empty() && fg != "smooth" {
+        gb += 0.4;
+    }
+    if !value_in(values, "LEONIDA_HW_RT").is_empty() {
+        gb += 1.2;
+    }
+    (gb * GB) as u64
 }
 
 /// Leonida: the settings file's text `text` without the lines that set one of `vars` (every other line kept, comments
@@ -319,6 +449,16 @@ struct AutoPick {
     resolution: &'static str,
     /// The launcher's `not no_frame_gen`: DLSS frame generation left to play-nvidia.ps1's 2x rule.
     frame_gen: bool,
+}
+
+/// Leonida: what [`Menu::auto_values`] did: the launcher's pick, the render scale and the output size it chose, and the
+/// rows it set (a row whose choice this card cannot run is left out).
+#[derive(Clone, Debug)]
+struct AutoSet {
+    pick: AutoPick,
+    scale: &'static str,
+    output: &'static str,
+    set: Vec<&'static str>,
 }
 
 const GIB: u64 = 1 << 30;
@@ -906,7 +1046,9 @@ fn keys() -> &'static Mutex<Vec<Press>> {
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             // (F3 for `super::hud`, in the launcher's look; the classic panel asks for it itself.)
-            const WATCHED: [u16; 11] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_F3, KEY_Q, KEY_E];
+            // (R and D: the recommended and the default value of the row picked, as the pad's X and Y.)
+            const WATCHED: [u16; 13] =
+                [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_F3, KEY_Q, KEY_E, RECOMMENDED, DEFAULT_VALUE];
             let mut left_was = false;
             let (mut board, mut pad) = (Presses::default(), Presses::default());
             let mut pads = leonida_menu::poll::Pads::default();
@@ -1123,6 +1265,8 @@ enum Action {
     ResetPage,
     /// Leonida: the launcher's Auto preset for this PC ([`auto_pick`]).
     Auto,
+    /// Leonida: the Advanced page's settings shown ([`Menu::leads`]).
+    ShowAdvanced,
 }
 
 /// [`BUTTONS`]' actions, in their order.
@@ -1170,6 +1314,12 @@ pub(super) struct Menu {
     /// Leonida: the note in [`Menu::note`] that is good news though it says neither "Saved" nor "Reset" (the page
     /// actions' notes, already in this run's language).
     good_note: Option<String>,
+    /// Leonida: the Advanced page's settings shown (hidden behind a card until asked for).
+    advanced: bool,
+    /// Leonida: the preset chosen last ([`PRESETS`]): shown while the key rows still hold its values.
+    preset: Option<usize>,
+    /// The card's memory and the RAM as the tests give them (none: this run's, [`Menu::pc`]).
+    memory: Option<(u64, Option<u64>)>,
 }
 
 // SAFETY: as `trainer::Overlay`: free-threaded objects, used under the presenter's lock.
@@ -1208,6 +1358,9 @@ impl Menu {
             card: None,
             screen: None,
             good_note: None,
+            advanced: false,
+            preset: None,
+            memory: None,
         }
     }
 
@@ -1216,12 +1369,26 @@ impl Menu {
         self.card.clone().unwrap_or_else(|| (crate::host::host().and_then(|h| h.adapter_name()).map(|(n, _)| n), get("LEONIDA_MENU_ARGS")))
     }
 
+    /// Leonida: this PC: the card's name, its memory, the RAM and the screen's size ([`Pc`]).
+    fn pc(&self) -> Pc {
+        let (vram, ram) = self.memory.unwrap_or_else(|| {
+            let vram = crate::host::host().and_then(|h| h.adapter_name()).map_or(0, |(_, memory)| memory);
+            (vram, super::facts::memory().map(|[total, ..]| total))
+        });
+        Pc { name: self.card().0.unwrap_or_default(), vram, ram, screen: self.screen.unwrap_or_else(screen_size) }
+    }
+
     /// What this card can run of item `i`'s choices (empty: a row that greys nothing).
     fn avail(&self, i: usize) -> Vec<Avail> {
+        self.avail_in(i, &self.values)
+    }
+
+    /// [`Menu::avail`] with the rows at `values` (the DLSS version follows the upscale chosen there).
+    fn avail_in(&self, i: usize, values: &[String]) -> Vec<Avail> {
         let item = &ITEMS[i];
         if item.var == "LEONIDA_DLSS_PRESET" {
             // DLSS's model counts only with the DLSS upscale: greyed whole otherwise.
-            let dlss = ITEMS.iter().position(|it| it.var == "LEONIDA_UPSCALE").is_some_and(|u| self.values[u] == "dlss");
+            let dlss = value_in(values, "LEONIDA_UPSCALE") == "dlss";
             return if dlss { Vec::new() } else { vec![Avail::Needs(WHY_ONLY_DLSS); item.values.len()] };
         }
         let pick: fn(&str, Option<&str>, &[String]) -> Avail = match item.var {
@@ -1255,9 +1422,29 @@ impl Menu {
         series_s && ITEMS.get(row).is_some_and(|i| i.var == OUTPUT_ASPECT)
     }
 
-    /// The settings of page `page` shown: [`items_of`] without the [`hidden`](Self::hidden) ones.
+    /// The settings of page `page` shown: [`items_of`] without the [`hidden`](Self::hidden) ones; none on the Advanced
+    /// page until it is asked for.
     fn page_items(&self, page: Page) -> Vec<usize> {
+        if page == Page::Advanced && !self.advanced {
+            return Vec::new();
+        }
         items_of(page).into_iter().filter(|&i| !self.hidden(i)).collect()
+    }
+
+    /// Leonida: the rows of page `page` before its settings: the Quick page's preset; on the Advanced page the card
+    /// that shows its settings, then (shown) the Auto and reset cards.
+    fn leads(&self, page: Page) -> Vec<Lead> {
+        match page {
+            Page::Quick => vec![Lead::Preset],
+            Page::Advanced if !self.advanced => vec![SHOW_ADVANCED_CARD],
+            Page::Advanced => vec![AUTO_CARD, RESET_CARD],
+            _ => Vec::new(),
+        }
+    }
+
+    /// How many [`Menu::leads`] page `page` has.
+    fn lead_rows(&self, page: Page) -> usize {
+        self.leads(page).len()
     }
 
     /// The lines of the classic look shown: the settings not hidden, then the actions (from `ITEMS.len()` on).
@@ -1270,6 +1457,22 @@ impl Menu {
         let rows = self.rows();
         let (n, at) = (rows.len(), rows.iter().position(|&r| r == self.at).unwrap_or(0));
         self.at = rows[if down { (at + 1) % n } else { (at + n - 1) % n }];
+    }
+
+    /// Settings changed since the start or the last save (a hidden one is not used by it), live ones too.
+    fn changed_rows(&self) -> usize {
+        (0..ITEMS.len()).filter(|&i| self.values[i] != self.started[i] && !self.hidden(i)).count()
+    }
+
+    /// Leonida: the line over the buttons: how many changes, how many of them wait for the next start (none: no change).
+    fn pending(&self) -> Option<(String, bool)> {
+        let (n, k) = (self.changed_rows(), self.waiting());
+        let k_text = k.to_string();
+        match n {
+            0 => None,
+            1 => Some((trf("1 change, {k} at the next start", &[("k", &k_text)]), k > 0)),
+            n => Some((trf("{n} changes, {k} at the next start", &[("n", &n.to_string()), ("k", &k_text)]), k > 0)),
+        }
     }
 
     /// Settings changed that wait for the next start (a hidden one is not used by it).
@@ -1300,7 +1503,7 @@ impl Menu {
     /// The row of the page shown (its action card, its settings, then [`BUTTONS`]) that entry `entry` of the view is.
     fn row_of_entry(&self, entry: usize) -> Option<usize> {
         let page = PAGES[self.page.min(PAGES.len() - 1)].0;
-        let lead = lead_rows(page);
+        let lead = self.lead_rows(page);
         if entry < lead {
             return Some(entry);
         }
@@ -1311,39 +1514,44 @@ impl Menu {
 
     /// The setting at row `row` of page `page` (none: its action card or a button).
     fn item_at(&self, page: Page, row: usize) -> Option<usize> {
-        self.page_items(page).get(row.checked_sub(lead_rows(page))?).copied()
+        self.page_items(page).get(row.checked_sub(self.lead_rows(page))?).copied()
     }
 
     /// The menu in the launcher's look, as `leonida_menu::settings` paints it.
     fn view(&self) -> MenuView {
         let page = PAGES[self.page.min(PAGES.len() - 1)].0;
+        let pc = self.pc();
         let items = self.page_items(page);
-        let first_item = lead_rows(page);
+        let leads = self.leads(page);
+        let first_item = leads.len();
         let mut entries = Vec::new();
         let mut selected = None;
         let mut detail = None;
-        if let Some((_, label, help, shown)) = page_action(page) {
-            if self.row == 0 {
-                selected = Some(0);
-                detail = Some(Detail {
-                    title: tr(label).to_owned(),
-                    text: tr(help).to_owned(),
-                    status: vec![(tr("Applied at the next start").to_owned(), Tone::Info)],
-                    ..Detail::default()
-                });
+        for (row, lead) in leads.iter().enumerate() {
+            let picked = self.row == row;
+            if picked {
+                selected = Some(entries.len());
             }
-            entries.push(Entry::Setting(Setting {
-                label: tr(label).to_owned(),
-                help: tr(help).to_owned(),
-                values: Vec::new(),
-                chosen: None,
-                shown: tr(shown).to_owned(),
-                mark: Mark::Info,
-                changed: false,
-                disabled: Vec::new(),
-                impact: None,
-                default: None,
-            }));
+            match *lead {
+                Lead::Preset => {
+                    let (card, panel) = self.preset_card(&pc);
+                    if picked {
+                        detail = Some(panel);
+                    }
+                    entries.push(Entry::Setting(card));
+                }
+                Lead::Action(_, label, help, shown) => {
+                    if picked {
+                        detail = Some(Detail {
+                            title: tr(label).to_owned(),
+                            text: tr(help).to_owned(),
+                            status: vec![(tr("Applied at the next start").to_owned(), Tone::Info)],
+                            ..Detail::default()
+                        });
+                    }
+                    entries.push(Entry::Setting(info_card(label, help, shown)));
+                }
+            }
         }
         for (item, group) in self.page_entries(page) {
             let Some(i) = item else {
@@ -1352,39 +1560,22 @@ impl Menu {
             };
             if self.row.checked_sub(first_item).and_then(|r| items.get(r)) == Some(&i) {
                 selected = Some(entries.len());
-                detail = Some(self.detail(i));
+                detail = Some(self.detail_for(i, &pc));
             }
             let mut card = setting_card(&ITEMS[i], &self.values[i], &self.started[i]);
             card.disabled = self.disabled(i);
             entries.push(Entry::Setting(card));
         }
-        if page == Page::Controls {
+        if page == Page::Interface {
             entries.push(Entry::Group(tr("Keys and buttons").to_owned()));
             for (label, help, keys) in CONTROLS {
-                entries.push(Entry::Setting(Setting {
-                    label: tr(label).to_owned(),
-                    help: tr(help).to_owned(),
-                    values: Vec::new(),
-                    chosen: None,
-                    shown: tr(keys).to_owned(),
-                    mark: Mark::Info,
-                    changed: false,
-                    disabled: Vec::new(),
-                    impact: None,
-                    default: None,
-                }));
+                entries.push(Entry::Setting(info_card(label, help, keys)));
             }
-        }
-        let mut lead = tr(PAGES[self.page.min(PAGES.len() - 1)].2).to_owned();
-        match self.waiting() {
-            0 => {}
-            1 => lead.push_str(&format!(" \u{b7} {}", tr("1 change waiting"))),
-            n => lead.push_str(&format!(" \u{b7} {}", trf("{n} changes waiting", &[("n", &n.to_string())]))),
         }
         MenuView {
             pages: PAGES.iter().map(|(_, name, _)| tr(name).to_owned()).collect(),
             page: self.page,
-            lead,
+            lead: tr(PAGES[self.page.min(PAGES.len() - 1)].2).to_owned(),
             note: (!self.note.is_empty()).then(|| {
                 let good = self.note.starts_with("Saved")
                     || self.note.starts_with("Reset")
@@ -1400,39 +1591,220 @@ impl Menu {
             detail,
             hover: self.hover,
             first: self.first,
-            summary: Vec::new(),
-            pending: None,
+            summary: summary(&self.values, &pc),
+            pending: self.pending(),
         }
     }
 
+    /// Leonida: the values the rows would have with preset `preset` ([`PRESETS`]) taken now, for this PC `pc`.
+    fn preset_values(&self, preset: usize, pc: &Pc) -> Vec<String> {
+        let mut values = self.values.clone();
+        match preset {
+            AUTO => {
+                self.auto_values(&mut values, pc);
+            }
+            PERFORMANCE | BALANCED | QUALITY => self.fixed_preset(&mut values, preset, pc),
+            _ => {}
+        }
+        values
+    }
+
+    /// Leonida: the preset the rows stand at now: the one chosen last while the key rows ([`KEY_ROWS`]) still hold its
+    /// values, else the first whose values they hold, else [`CUSTOM`] (a key row changed by hand).
+    fn preset_now(&self, pc: &Pc) -> usize {
+        let keys = |values: &[String]| KEY_ROWS.map(|var| value_in(values, var).to_owned());
+        let now = keys(&self.values);
+        let holds = |p: usize| keys(&self.preset_values(p, pc)) == now;
+        if let Some(p) = self.preset.filter(|&p| p < CUSTOM && holds(p)) {
+            return p;
+        }
+        (AUTO..CUSTOM).find(|&p| holds(p)).unwrap_or(CUSTOM)
+    }
+
+    /// Leonida: the preset's card and its detail panel: its choices ([`CUSTOM`] greyed, it is only shown), and what each
+    /// preset sets on this PC, the one shown marked.
+    fn preset_card(&self, pc: &Pc) -> (Setting, Detail) {
+        let now = self.preset_now(pc);
+        let values: Vec<String> = PRESETS.iter().map(|p| tr(p).to_owned()).collect();
+        let disabled: Vec<bool> = (0..PRESETS.len()).map(|p| p == CUSTOM).collect();
+        let started = KEY_ROWS.iter().any(|var| value_in(&self.values, var) != value_in(&self.started, var));
+        let card = Setting {
+            label: tr("Preset").to_owned(),
+            help: tr(PRESET_CARD_HELP).to_owned(),
+            values: values.clone(),
+            chosen: Some(now),
+            shown: tr(PRESETS[now]).to_owned(),
+            mark: Mark::Restart,
+            changed: started,
+            disabled: disabled.clone(),
+            impact: Some(Impact::High),
+            default: None,
+        };
+        let mut status: Vec<(String, Tone)> = (AUTO..CUSTOM)
+            .map(|p| {
+                let line = trf("{preset}: {what}", &[("preset", tr(PRESETS[p])), ("what", &describe(&self.preset_values(p, pc)))]);
+                if p == now { (format!("\u{203a} {line}"), Tone::Ok) } else { (line, Tone::Info) }
+            })
+            .collect();
+        status.push((tr("Applied at the next start").to_owned(), if started { Tone::Warn } else { Tone::Info }));
+        let detail = Detail {
+            title: card.label.clone(),
+            text: tr(PRESET_HELP).to_owned(),
+            choices: values,
+            chosen: Some(now),
+            disabled,
+            default: None,
+            status,
+        };
+        (card, detail)
+    }
+
+    /// Leonida: takes preset `preset` ([`PRESETS`]; [`CUSTOM`] is not one to take): the key rows set as it sets them
+    /// (never to a choice this card cannot run), waiting for a save, and a note saying so.
+    fn apply_preset(&mut self, preset: usize) {
+        if preset >= CUSTOM {
+            return;
+        }
+        let pc = self.pc();
+        if preset == AUTO {
+            self.auto(&pc.name, pc.vram, pc.ram, pc.screen);
+        } else {
+            self.values = self.preset_values(preset, &pc);
+            self.note = trf("Preset: {preset}. Save to keep it", &[("preset", tr(PRESETS[preset]))]);
+            self.good_note = Some(self.note.clone());
+        }
+        self.preset = Some(preset);
+        for var in KEY_ROWS {
+            let i = row_of(var);
+            if live(&ITEMS[i]) {
+                self.apply_live(i);
+            }
+        }
+    }
+
+    /// Leonida: the preset after (`step` 1) or before (-1) the one shown, round the four that can be taken.
+    fn step_preset(&mut self, step: isize) {
+        let now = self.preset_now(&self.pc());
+        let n = CUSTOM as isize;
+        let next = if now == CUSTOM { if step > 0 { 0 } else { n - 1 } } else { (now as isize + step).rem_euclid(n) };
+        self.apply_preset(next as usize);
+    }
+
+    /// Leonida: the fixed presets (the Auto one is [`Menu::auto_values`]), on this PC `pc`, never a choice this card
+    /// cannot run ([`Menu::set_if_runs_in`]). From the launcher's Auto pick ([`auto_pick`]) and the memory advice:
+    /// - Performance: Series S; DLSS (else FSR 4 on the AMD cards it runs on, else the simple resize) at half the
+    ///   output's lines (DLSS Performance, 960x540 of 1920x1080); DLSS 2x frame generation where the Auto pick gives it;
+    ///   the console's own output; ray tracing off.
+    /// - Balanced: Series S; the same upscaler at Series S's own 2/3 (DLSS Quality, 1280x720); frame generation as
+    ///   Performance; the output by the screen as the Auto action picks it ([`auto_output`], Series S's rule, a card of
+    ///   14 GB and more counted at the top Series S tier); ray tracing off.
+    /// - Quality: Series X where the Auto pick is Series X (14 GB and more, not capped by 16 GB of RAM or a laptop),
+    ///   with DLSS Quality (2/3 of 2160 lines); else Balanced's Series S. Frame generation as Performance. Ray tracing
+    ///   on from 9 GB on Series S, and on Series X from 20 GB (play-nvidia.ps1 turns frame generation off with ray
+    ///   tracing on Series X under 20 GB).
+    fn fixed_preset(&self, values: &mut [String], preset: usize, pc: &Pc) {
+        let pick = auto_pick(pc.vram, pc.ram, &pc.name);
+        let series_s = preset != QUALITY || pick.series_s;
+        self.set_if_runs_in(values, CONSOLE, if series_s { "series-s" } else { "series-x" });
+        let dlss = pick.dlss && self.set_if_runs_in(values, "LEONIDA_UPSCALE", "dlss");
+        if !dlss && !(auto_vendor(&pc.name) == "amd" && self.set_if_runs_in(values, "LEONIDA_UPSCALE", "fsr4")) {
+            self.set_if_runs_in(values, "LEONIDA_UPSCALE", if series_s { "stretch" } else { "" });
+        }
+        let scale = match preset {
+            PERFORMANCE => "0.5",
+            _ if !series_s && dlss => "0.6667",
+            _ => "",
+        };
+        self.set_if_runs_in(values, "LEONIDA_RENDER_SCALE", scale);
+        if !(pick.frame_gen && dlss && self.set_if_runs_in(values, FRAMEGEN, "dlss2")) {
+            self.set_if_runs_in(values, FRAMEGEN, "");
+        }
+        let output = if preset == PERFORMANCE || !series_s {
+            ""
+        } else {
+            let as_series_s = AutoPick { series_s: true, tier: pick.tier.min(2), ..pick.clone() };
+            auto_output(&as_series_s, dlss, pc.vram, pc.screen)
+        };
+        self.set_if_runs_in(values, RESOLUTION, output);
+        let rays = preset == QUALITY && if series_s { pick.tier >= 2 } else { pick.tier >= 4 };
+        self.set_if_runs_in(values, "LEONIDA_HW_RT", if rays { "1" } else { "" });
+    }
+
+    /// Leonida: the values the Auto pick recommends for this PC `pc`, by row (none: a row it does not set).
+    fn recommended(&self, pc: &Pc) -> Vec<Option<String>> {
+        let mut values = self.values.clone();
+        let set = self.auto_values(&mut values, pc).set;
+        (0..ITEMS.len()).map(|i| set.contains(&ITEMS[i].var).then(|| values[i].clone())).collect()
+    }
+
+    /// Leonida: R (the pad's X): row `i` set to the value recommended for this card, if the Auto pick sets it.
+    fn recommend(&mut self, i: usize) {
+        let pc = self.pc();
+        let Some(value) = self.recommended(&pc).swap_remove(i) else {
+            self.note = "No recommendation for this setting".to_owned();
+            return;
+        };
+        if let Some(k) = index_of(&ITEMS[i], &value) {
+            self.choose(i, k);
+        }
+    }
+
+    /// Leonida: D (the pad's Y): row `i` back to its default ([`default_index`]), unless this card cannot run it.
+    fn set_default(&mut self, i: usize) {
+        self.choose(i, default_index(&ITEMS[i]));
+    }
+
     /// The panel on the right for setting `i`: what it does, its choices, and how it stands this run.
+    #[cfg(test)]
     fn detail(&self, i: usize) -> Detail {
+        self.detail_for(i, &self.pc())
+    }
+
+    /// [`Menu::detail`] on this PC `pc`: with the value recommended for it, and the row's cost in frames a second.
+    fn detail_for(&self, i: usize, pc: &Pc) -> Detail {
         let item = &ITEMS[i];
         let card = setting_card(item, &self.values[i], &self.started[i]);
         let shown_now = setting_card(item, &self.started[i], &self.started[i]).shown;
         let avail = self.avail(i);
         let mut lines = avail_lines(&avail, card.chosen);
+        if (KEY_ROWS.contains(&item.var) || item.var == "LEONIDA_DLSS_PRESET")
+            && let Some(value) = self.recommended(pc).swap_remove(i)
+        {
+            let name = index_of(item, &value).map_or(value.clone(), |k| tr(item.values[k].1).to_owned());
+            let line = trf("Recommended for your card: {value}", &[("value", &name)]);
+            lines.push(if value == self.values[i] {
+                (format!("\u{203a} {line}"), Tone::Ok)
+            } else {
+                // Not chosen: the key that sets it, as the hints name it (R, the pad's X).
+                let key = if self.device == Device::Pad { "X" } else { "R" };
+                (format!("{line} \u{b7} {key}"), Tone::Info)
+            });
+        }
+        if let Some(impact) = item.impact {
+            lines.push((tr(impact.text()).to_owned(), Tone::Info));
+        }
         lines.extend(status_lines(item, &self.values[i], &self.started[i], &shown_now, &self.card().1, live(item)));
         if item.var == "LEONIDA_DLSS_PRESET" {
-            let name = crate::host::host().and_then(|h| h.adapter_name()).map(|(name, _)| name).unwrap_or_default();
             let scale = ITEMS.iter().position(|it| it.var == "LEONIDA_RENDER_SCALE").map(|k| self.values[k].clone()).unwrap_or_default();
-            lines.extend(dlss_advice(&name, &scale));
+            lines.extend(dlss_advice(&pc.name, &scale));
         }
         if item.var == RESOLUTION {
-            lines.extend(screen_lines(self.screen.unwrap_or_else(screen_size)));
+            lines.extend(screen_lines(pc.screen));
         }
         if item.var == "LEONIDA_CARD_BUFFERS_MB" {
-            lines.extend(memory_advice(crate::host::host().and_then(|h| h.adapter_name()).map(|(_, memory)| memory)));
+            lines.extend(memory_advice(Some(pc.vram)));
         }
         let disabled = avail.iter().map(|a| a.greyed()).collect();
-        Detail { title: card.label, text: card.help, choices: card.values, chosen: card.chosen, disabled, default: None, status: lines }
+        Detail { title: card.label, text: card.help, choices: card.values, chosen: card.chosen, disabled, default: card.default, status: lines }
     }
+
     /// A key of the launcher's look while the menu is open.
     fn styled_key(&mut self, vk: u16) {
         let page = PAGES[self.page].0;
+        let leads = self.leads(page);
         let items = self.page_items(page);
-        // The rows: the page's action card (if any), its settings, then the buttons.
-        let first_button = lead_rows(page) + items.len();
+        // The rows: the page's leads (the preset, action cards), its settings, then the buttons.
+        let first_button = leads.len() + items.len();
         let n = first_button + BUTTONS.len();
         let item = self.item_at(page, self.row);
         let button = self.row.checked_sub(first_button);
@@ -1441,14 +1813,24 @@ impl Menu {
             (VK_DOWN, ..) => self.row = (self.row + 1) % n,
             (VK_LEFT, Some(i), _) => self.change(i, -1),
             (VK_RIGHT | VK_RETURN, Some(i), _) => self.change(i, 1),
+            (RECOMMENDED, Some(i), _) => self.recommend(i),
+            (DEFAULT_VALUE, Some(i), _) => self.set_default(i),
             (VK_LEFT, _, Some(b)) => self.row = first_button + (b + BUTTONS.len() - 1) % BUTTONS.len(),
             (VK_RIGHT, _, Some(b)) => self.row = first_button + (b + 1) % BUTTONS.len(),
             (VK_RETURN, _, Some(b)) => self.run(BUTTON_ACTIONS[b]),
-            (VK_RETURN, None, None) => {
-                if let Some((action, ..)) = page_action(page) {
-                    self.run(action);
+            (VK_LEFT | VK_RIGHT | VK_RETURN | RECOMMENDED | DEFAULT_VALUE, None, None) => match (leads.get(self.row), vk) {
+                (Some(Lead::Preset), VK_LEFT) => self.step_preset(-1),
+                (Some(Lead::Preset), VK_RIGHT | VK_RETURN) => self.step_preset(1),
+                // On the preset: R takes Auto (the recommended one), D the key rows' defaults.
+                (Some(Lead::Preset), RECOMMENDED) => self.apply_preset(AUTO),
+                (Some(Lead::Preset), _) => {
+                    for var in KEY_ROWS {
+                        self.set_default(row_of(var));
+                    }
                 }
-            }
+                (Some(Lead::Action(action, ..)), VK_RETURN) => self.run(*action),
+                _ => {}
+            },
             (VK_TAB | KEY_E, ..) => self.turn_to((self.page + 1) % PAGES.len()),
             (PREVIOUS_PAGE | KEY_Q, ..) => self.turn_to((self.page + PAGES.len() - 1) % PAGES.len()),
             _ => {}
@@ -1474,7 +1856,8 @@ impl Menu {
         }
         let Some(hit) = leonida_menu::settings::hit(&layout, x, y) else { return changed };
         let page = PAGES[self.page].0;
-        let first_button = lead_rows(page) + self.page_items(page).len();
+        let leads = self.leads(page);
+        let first_button = leads.len() + self.page_items(page).len();
         changed = true;
         match hit {
             Hit::Tab(page) => self.turn_to(page),
@@ -1484,29 +1867,31 @@ impl Menu {
             }
             Hit::Button(_) => {}
             Hit::Choice { entry, value } => {
-                if let Some(row) = self.row_of_entry(entry)
-                    && let Some(i) = self.item_at(page, row)
-                {
+                if let Some(row) = self.row_of_entry(entry) {
                     self.row = row;
-                    self.choose(i, value);
+                    if let Some(i) = self.item_at(page, row) {
+                        self.choose(i, value);
+                    } else if leads.get(row) == Some(&Lead::Preset) {
+                        self.apply_preset(value);
+                    }
                 }
             }
             Hit::Step { entry, step } => {
-                if let Some(row) = self.row_of_entry(entry)
-                    && let Some(i) = self.item_at(page, row)
-                {
+                if let Some(row) = self.row_of_entry(entry) {
                     self.row = row;
-                    self.change(i, step);
+                    if let Some(i) = self.item_at(page, row) {
+                        self.change(i, step);
+                    } else if leads.get(row) == Some(&Lead::Preset) {
+                        self.step_preset(step);
+                    }
                 }
             }
             Hit::Entry(entry) => {
                 if let Some(row) = self.row_of_entry(entry) {
                     self.row = row;
-                    // The page's action card runs on a click, as a button.
-                    if row < lead_rows(page)
-                        && let Some((action, ..)) = page_action(page)
-                    {
-                        self.run(action);
+                    // An action card runs on a click, as a button.
+                    if let Some(Lead::Action(action, ..)) = leads.get(row) {
+                        self.run(*action);
                     }
                 }
             }
@@ -1542,10 +1927,13 @@ impl Menu {
             Action::Reset => self.reset(),
             Action::ResetPage => self.reset_page(Page::Advanced),
             Action::Auto => {
-                let card = crate::host::host().and_then(|h| h.adapter_name());
-                let ram = super::facts::memory().map(|[total, ..]| total);
-                let (name, vram) = card.unwrap_or_default();
-                self.auto(&name, vram, ram, screen_size());
+                let pc = self.pc();
+                self.auto(&pc.name, pc.vram, pc.ram, pc.screen);
+                self.preset = Some(AUTO);
+            }
+            Action::ShowAdvanced => {
+                self.advanced = true;
+                self.row = 0;
             }
             Action::Close => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
         }
@@ -1806,31 +2194,40 @@ impl Menu {
         self.good_note = Some(self.note.clone());
     }
 
-    /// Sets the row of `var` to `value` if the row has it and this card can run it (`Menu::disabled`); whether it did.
-    fn set_if_runs(&mut self, var: &str, value: &str) -> bool {
+    /// Sets the row of `var` among `values` to `value` if the row has it and this card can run it there
+    /// (`Menu::avail_in`); whether it did.
+    fn set_if_runs_in(&self, values: &mut [String], var: &str, value: &str) -> bool {
         let Some(i) = ITEMS.iter().position(|it| it.var == var) else { return false };
         let Some(k) = index_of(&ITEMS[i], value) else { return false };
-        if self.disabled(i).get(k).copied().unwrap_or(false) {
+        if self.avail_in(i, values).get(k).is_some_and(|a| a.greyed()) {
             return false;
         }
-        self.values[i] = value.to_owned();
+        values[i] = value.to_owned();
         true
     }
 
-    /// Leonida: the launcher's Auto preset ([`auto_pick`]) for the card `name` with `vram` bytes of its own memory
-    /// (`""`, 0: not read) on a PC with `ram` bytes of RAM: the console, the upscale, the render resolution and frame
-    /// generation set as the launcher's switches make them in play-nvidia.ps1 (never a choice this card cannot run), the
-    /// output size by the screen `screen` ([`auto_output`]), waiting for a save, and a note saying what was chosen.
-    fn auto(&mut self, name: &str, vram: u64, ram: Option<u64>, screen: Option<(u32, u32)>) {
-        let pick = auto_pick(vram, ram, name);
+    /// Leonida: the launcher's Auto preset ([`auto_pick`]) for this PC `pc` set among `values`: the console, the
+    /// upscale, the render resolution and frame generation as the launcher's switches make them in play-nvidia.ps1
+    /// (never a choice this card cannot run), the output size by the screen ([`auto_output`]). What it picked and the
+    /// rows it set ([`AutoSet`]). Ray tracing is left as it is, as the launcher's Auto leaves it.
+    fn auto_values(&self, values: &mut [String], pc: &Pc) -> AutoSet {
+        let mut set = Vec::new();
+        let mut put = |values: &mut [String], var: &'static str, value: &str| {
+            let done = self.set_if_runs_in(values, var, value);
+            if done {
+                set.push(var);
+            }
+            done
+        };
+        let pick = auto_pick(pc.vram, pc.ram, &pc.name);
         let series_s = pick.series_s;
-        self.set_if_runs(CONSOLE, if series_s { "series-s" } else { "series-x" });
+        put(values, CONSOLE, if series_s { "series-s" } else { "series-x" });
         // DLSS as the script turns it on: on Series S, and on Series X with a mode (tier 3 keeps Series X's own
         // upscaler, the launcher passing no -Dlss there). Without it: the AMD cards FSR 4 runs on get it
         // (play-nvidia.ps1's beta rule), Series S otherwise the simple resize, Series X its own upscaler.
-        let dlss = pick.dlss && (series_s || !pick.dlss_mode.is_empty()) && self.set_if_runs("LEONIDA_UPSCALE", "dlss");
-        if !dlss && !(auto_vendor(name) == "amd" && self.set_if_runs("LEONIDA_UPSCALE", "fsr4")) {
-            self.set_if_runs("LEONIDA_UPSCALE", if series_s { "stretch" } else { "" });
+        let dlss = pick.dlss && (series_s || !pick.dlss_mode.is_empty()) && put(values, "LEONIDA_UPSCALE", "dlss");
+        if !dlss && !(auto_vendor(&pc.name) == "amd" && put(values, "LEONIDA_UPSCALE", "fsr4")) {
+            put(values, "LEONIDA_UPSCALE", if series_s { "stretch" } else { "" });
         }
         // -Dlss <mode> (play-nvidia.ps1's $dlssScale): Series S renders its own 2/3 for Quality; -Resolution 540 on
         // the Series S output of 1080 lines is half of them.
@@ -1842,18 +2239,29 @@ impl Menu {
             (false, _, "540") if series_s => "0.5",
             _ => "",
         };
-        self.set_if_runs("LEONIDA_RENDER_SCALE", scale);
+        put(values, "LEONIDA_RENDER_SCALE", scale);
         // The DLSS version: 4.0 (K), NVIDIA's model for Quality, for everyone.
         if dlss {
-            self.set_if_runs("LEONIDA_DLSS_PRESET", "");
+            put(values, "LEONIDA_DLSS_PRESET", "");
         }
         // Frame generation through its one row, so its three settings stay together (`framegen_vars`).
-        if !(pick.frame_gen && dlss && self.set_if_runs(FRAMEGEN, "dlss2")) {
-            self.set_if_runs(FRAMEGEN, "");
+        if !(pick.frame_gen && dlss && put(values, FRAMEGEN, "dlss2")) {
+            put(values, FRAMEGEN, "");
         }
         // The output size by the screen ([`auto_output`]).
-        let output = auto_output(&pick, dlss, vram, screen);
-        self.set_if_runs(RESOLUTION, output);
+        let output = auto_output(&pick, dlss, pc.vram, pc.screen);
+        put(values, RESOLUTION, output);
+        AutoSet { pick, scale, output, set }
+    }
+
+    /// Leonida: the launcher's Auto preset ([`Menu::auto_values`]) for the card `name` with `vram` bytes of its own
+    /// memory (`""`, 0: not read) on a PC with `ram` bytes of RAM and the screen `screen`, set on the rows, waiting for
+    /// a save, and a note saying what was chosen.
+    fn auto(&mut self, name: &str, vram: u64, ram: Option<u64>, screen: Option<(u32, u32)>) {
+        let pc = Pc { name: name.to_owned(), vram, ram, screen };
+        let mut values = self.values.clone();
+        let AutoSet { pick, scale, output, .. } = self.auto_values(&mut values, &pc);
+        self.values = values;
         let shown = |var: &str| {
             let i = ITEMS.iter().position(|it| it.var == var).expect("a row of the menu");
             index_of(&ITEMS[i], &self.values[i]).map_or("", |k| ITEMS[i].values[k].1)
@@ -2108,9 +2516,79 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
         changed: value != started,
         // What this card cannot run is the menu's to say (`Menu::disabled`).
         disabled: Vec::new(),
+        impact: item.impact,
+        default: Some(default_index(item)),
+    }
+}
+
+/// Leonida: a card that only tells (an action card, a key of the Interface page): its label, help and what it shows on
+/// its right, in this run's language.
+fn info_card(label: &str, help: &str, shown: &str) -> Setting {
+    Setting {
+        label: tr(label).to_owned(),
+        help: tr(help).to_owned(),
+        values: Vec::new(),
+        chosen: None,
+        shown: tr(shown).to_owned(),
+        mark: Mark::Info,
+        changed: false,
+        disabled: Vec::new(),
         impact: None,
         default: None,
     }
+}
+
+/// The name of the choice `values` hold for `var`, in this run's language (the value itself when the row does not
+/// list it).
+fn shown_in(values: &[String], var: &str) -> String {
+    let item = &ITEMS[row_of(var)];
+    let value = value_in(values, var);
+    index_of(item, value).map_or_else(|| value.to_owned(), |k| tr(item.values[k].1).to_owned())
+}
+
+/// The upscaler's short name: its choice's name without what is in brackets ("FSR 3.1", not "FSR 3.1 (game's own)").
+fn upscaler_name(values: &[String]) -> String {
+    let name = shown_in(values, "LEONIDA_UPSCALE");
+    name.split(" (").next().unwrap_or(&name).to_owned()
+}
+
+/// Frame generation's short name: its choice's name without its maker ("DLSS 2x", not "NVIDIA · DLSS 2x").
+fn framegen_name(values: &[String]) -> String {
+    let name = shown_in(values, FRAMEGEN);
+    name.rsplit(" \u{b7} ").next().unwrap_or(&name).to_owned()
+}
+
+/// Leonida: the summary strip for the values chosen (saved or not) on this PC `pc`: the scene's size and the output's,
+/// the upscaler and its mode, frame generation, and the video memory estimated ([`vram_estimate`]) against the card's,
+/// in the Warn tone when it is more.
+fn summary(values: &[String], pc: &Pc) -> Vec<(String, Tone)> {
+    let size = |(w, h): (u32, u32)| format!("{w}\u{d7}{h}");
+    let render = trf("Render {render} \u{2192} output {output}", &[("render", &size(render_size(values))), ("output", &size(output_size(values)))]);
+    let upscaler = format!("{} {}", upscaler_name(values), scale_name(scene_scale(values)));
+    let fg = trf("FG {choice}", &[("choice", &framegen_name(values))]);
+    let used = vram_estimate(values);
+    let used_gb = format!("{:.1}", used as f64 / GIB as f64);
+    let vram = if pc.vram > 0 {
+        let line = trf("VRAM est. {used} / {card} GB", &[("used", &used_gb), ("card", &whole_gb(pc.vram))]);
+        (line, if used > pc.vram { Tone::Warn } else { Tone::Info })
+    } else {
+        (trf("VRAM est. {used} GB", &[("used", &used_gb)]), Tone::Info)
+    };
+    vec![(render, Tone::Info), (upscaler, Tone::Info), (fg, Tone::Info), vram]
+}
+
+/// Leonida: what the key rows ([`KEY_ROWS`]) hold in `values`, in a few words: the console, the upscaler and its mode,
+/// frame generation, the output and ray tracing.
+fn describe(values: &[String]) -> String {
+    let (w, h) = output_size(values);
+    [
+        shown_in(values, CONSOLE),
+        format!("{} {}", upscaler_name(values), scale_name(scene_scale(values))),
+        trf("frame generation: {choice}", &[("choice", &framegen_name(values))]),
+        format!("{w}x{h}"),
+        trf("ray tracing: {choice}", &[("choice", &shown_in(values, "LEONIDA_HW_RT"))]),
+    ]
+    .join(", ")
 }
 
 /// Leonida: the status lines of the detail panel for `item` chosen `value` in the menu, `started` at this start
@@ -2237,14 +2715,25 @@ mod tests {
     }
 
     #[test]
-    fn every_setting_has_one_page_and_every_page_but_controls_has_settings() {
+    fn every_setting_has_one_page_and_every_page_has_settings() {
         for item in ITEMS {
             assert_eq!(PAGES.iter().filter(|(p, ..)| *p == item.page).count(), 1, "{}", item.var);
         }
         let total: usize = PAGES.iter().map(|(p, ..)| items_of(*p).len()).sum();
         assert_eq!(total, ITEMS.len(), "each setting on exactly one page");
         for (page, name, _) in PAGES {
-            assert_eq!(items_of(page).is_empty(), page == Page::Controls, "{name}");
+            assert!(!items_of(page).is_empty(), "{name}");
+        }
+        // Four pages: the Quick page holds the preset's rows and nothing else, in their order.
+        assert_eq!(PAGES.map(|(p, ..)| p), [Page::Quick, Page::Picture, Page::Interface, Page::Advanced]);
+        assert_eq!(items_of(Page::Quick).iter().map(|&i| ITEMS[i].var).collect::<Vec<_>>(), KEY_ROWS);
+        // The Picture page: DLSS version, sharpness, fill the window, fullscreen, window shape among others.
+        for var in ["LEONIDA_DLSS_PRESET", "LEONIDA_SHARPEN", "LEONIDA_PRESENT_SCALE", "LEONIDA_FULLSCREEN", "LEONIDA_ASPECT"] {
+            assert_eq!(ITEMS[row_of(var)].page, Page::Picture, "{var}");
+        }
+        // The Interface page: the old Stats page's rows (the keys are drawn after them).
+        for var in ["LEONIDA_FPS_LINE", "LEONIDA_PANEL", "LEONIDA_PANEL_STYLE"] {
+            assert_eq!(ITEMS[row_of(var)].page, Page::Interface, "{var}");
         }
         // The variables are told apart: no setting twice.
         for (i, a) in ITEMS.iter().enumerate() {
@@ -2397,10 +2886,35 @@ mod tests {
             "Your screen: {size}",
             "{size}: your screen's size",
         ]);
-        for page in [Page::Picture, Page::Advanced] {
-            let (_, label, help, shown) = page_action(page).unwrap();
+        for card in [AUTO_CARD, RESET_CARD, SHOW_ADVANCED_CARD] {
+            let Lead::Action(_, label, help, shown) = card else { unreachable!() };
             texts.extend([label, help, shown]);
         }
+        // The preset, the summary strip, the line over the buttons, the recommended value and the fps impact.
+        texts.extend(PRESETS);
+        texts.extend([
+            "Preset",
+            PRESET_HELP,
+            PRESET_CARD_HELP,
+            "{preset}: {what}",
+            "Preset: {preset}. Save to keep it",
+            "Render {render} \u{2192} output {output}",
+            "FG {choice}",
+            "VRAM est. {used} / {card} GB",
+            "VRAM est. {used} GB",
+            "ray tracing: {choice}",
+            "1 change, {k} at the next start",
+            "{n} changes, {k} at the next start",
+            "Recommended for your card: {value}",
+            "No recommendation for this setting",
+            "Quality",
+            "Balanced",
+            "Performance",
+            "Ultra performance",
+            "Recommended",
+            "default",
+        ]);
+        texts.extend([Impact::Low, Impact::Medium, Impact::High].map(Impact::text));
         texts.extend(MEMORY_ADVICE);
         // Names that stay as they are in every language.
         const TOKENS: [&str; 4] = ["DLSS", "Series S", "Series X", "Alt+Enter"];
@@ -2435,18 +2949,22 @@ mod tests {
         let thin = by_var("LEONIDA_THIN");
         let lines = status_lines(thin, "1", "1", "On", "", false);
         assert_eq!(lines.last().unwrap(), &(trf("Variable for support: {name}", &[("name", "LEONIDA_THIN")]), Tone::Info));
-        // In the view: the picked setting's panel.
-        let menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
+        // In the view: the picked setting's panel (the Quick page's first setting, after the preset).
+        let mut menu = menu_on(None, "");
+        menu.row = 1;
         let detail = menu.view().detail.expect("a setting is picked");
         assert_eq!(detail.title, tr(ITEMS[menu.page_items(PAGES[0].0)[0]].label));
         assert_eq!(detail.chosen, Some(0));
+        assert_eq!(detail.default, Some(0), "Series S, the console row's first value, is its default");
+        assert!(detail.status.contains(&(tr(Impact::High.text()).to_owned(), Tone::Info)), "{:?}", detail.status);
     }
 
     #[test]
     fn a_click_picks_and_changes_what_it_is_on() {
         use leonida_menu::style::Rect;
-        let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
+        let mut menu = menu_on(None, "");
         // A layout as the painter would leave it: two tabs, the first setting's card with two choices, one button.
+        // (The Quick page: the preset's card is entry 0, the first setting 1; no group heading there.)
         let first = menu.page_items(PAGES[0].0)[0];
         let layout = Layout {
             size: (100, 100),
@@ -2463,7 +2981,7 @@ mod tests {
         assert_eq!(menu.hover, Some(Spot::Entry(1)));
         menu.pointed((65.0, 30.0), true);
         assert_eq!(menu.values[first], ITEMS[first].values[1].0);
-        assert_eq!(menu.row, 0);
+        assert_eq!(menu.row, 1);
         // The arrow back steps.
         menu.pointed((45.0, 30.0), true);
         assert_eq!(menu.values[first], ITEMS[first].values[0].0);
@@ -2488,21 +3006,23 @@ mod tests {
 
     #[test]
     fn keys_move_through_settings_buttons_and_pages() {
-        let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
-        // (The settings shown: on Series S, the first console value, without the Series X rows.)
+        let mut menu = menu_on(None, "");
+        // (The Quick page: the preset, then its settings.)
         let first = menu.page_items(PAGES[0].0);
         menu.styled_key(VK_UP);
-        assert_eq!(menu.row, first.len() + BUTTONS.len() - 1, "up from the top: the last button");
+        assert_eq!(menu.row, 1 + first.len() + BUTTONS.len() - 1, "up from the top: the last button");
         assert_eq!(menu.view().button, Some(BUTTONS.len() - 1));
         menu.styled_key(VK_LEFT);
         assert_eq!(menu.view().button, Some(BUTTONS.len() - 2), "left and right go between buttons");
         menu.styled_key(VK_DOWN);
         menu.styled_key(VK_DOWN);
-        assert_eq!(menu.row, 0, "down from the last button: the first setting");
+        assert_eq!(menu.row, 0, "down from the last button: the preset");
+        assert_eq!(menu.view().selected, Some(0));
+        menu.styled_key(VK_DOWN);
         let before = menu.values[first[0]].clone();
         menu.styled_key(VK_RIGHT);
         assert_ne!(menu.values[first[0]], before, "right changes the setting picked");
-        assert_eq!(menu.view().selected, Some(1), "the first card, after its group's heading");
+        assert_eq!(menu.view().selected, Some(1), "the first setting, after the preset");
         menu.styled_key(VK_TAB);
         assert_eq!((menu.page, menu.row), (1, 0));
         menu.styled_key(PREVIOUS_PAGE);
@@ -2512,24 +3032,31 @@ mod tests {
     }
 
     #[test]
-    fn changes_waiting_for_a_restart_are_counted_in_the_lead() {
-        let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
+    fn changes_and_those_waiting_for_a_restart_are_counted_over_the_buttons() {
+        let mut menu = menu_on(None, "");
         assert_eq!(menu.waiting(), 0);
+        assert_eq!(menu.view().pending, None, "nothing changed: no line");
         let upscale = ITEMS.iter().position(|i| i.var == "LEONIDA_UPSCALE").unwrap();
         menu.values[upscale] = "stretch".into();
         assert_eq!(menu.waiting(), 1);
-        assert!(menu.view().lead.ends_with(tr("1 change waiting")), "{}", menu.view().lead);
+        assert_eq!(menu.view().pending, Some((trf("1 change, {k} at the next start", &[("k", "1")]), true)));
+        // A live row counts as a change, not as one that waits.
+        let cap = row_of("LEONIDA_FPS_CAP");
+        menu.values[cap] = "30".into();
+        assert_eq!(menu.view().pending, Some((trf("{n} changes, {k} at the next start", &[("n", "2"), ("k", "1")]), true)));
+        menu.values[upscale] = menu.started[upscale].clone();
+        assert_eq!(menu.view().pending, Some((trf("1 change, {k} at the next start", &[("k", "0")]), false)));
     }
 
     #[test]
     fn the_aspect_ratio_is_a_series_x_choice() {
         let row = |var: &str| ITEMS.iter().position(|i| i.var == var).unwrap();
-        // (On the Graphics page the row after the console's, the aspect left out, is ray tracing.)
-        let (console, aspect, card) = (row(CONSOLE), row(OUTPUT_ASPECT), row("LEONIDA_HW_RT"));
+        // (On the Picture page the row after Fill the window's, the shape left out, is HDR10.)
+        let (console, aspect, card) = (row(CONSOLE), row(OUTPUT_ASPECT), row("LEONIDA_HDR"));
         // The values the loader takes (`leonida_loader::output_aspect::for_aspect`); unset: the game's own output.
         let values: Vec<&str> = ITEMS[aspect].values.iter().map(|(v, _)| *v).collect();
         assert_eq!(values, ["", "16:10", "21:9", "32:9", "4:3"]);
-        assert_eq!((ITEMS[aspect].page, ITEMS[aspect].group, ITEMS[aspect].live), (Page::Picture, "Console", false));
+        assert_eq!((ITEMS[aspect].page, ITEMS[aspect].group, ITEMS[aspect].live), (Page::Picture, "Window", false));
         let mut start: Vec<String> = ITEMS.iter().map(|_| String::new()).collect();
         start[console] = "series-x".into();
         start[aspect] = "21:9".into();
@@ -2542,16 +3069,17 @@ mod tests {
         menu.values[console] = "series-s".into();
         assert!(!menu.page_items(Page::Picture).contains(&aspect) && !menu.rows().contains(&aspect));
         assert_eq!(menu.waiting(), 1, "the console's change only");
-        menu.at = console;
+        let present = row("LEONIDA_PRESENT_SCALE");
+        menu.at = present;
         menu.step_line(true);
         assert_eq!(menu.at, card);
         menu.step_line(false);
-        assert_eq!(menu.at, console);
+        assert_eq!(menu.at, present);
         let on_page = menu.page_items(Page::Picture);
         menu.page = PAGES.iter().position(|(p, ..)| *p == Page::Picture).unwrap();
-        menu.row = lead_rows(Page::Picture) + on_page.iter().position(|&i| i == console).unwrap();
+        menu.row = menu.lead_rows(Page::Picture) + on_page.iter().position(|&i| i == present).unwrap();
         menu.styled_key(VK_DOWN);
-        assert_eq!(menu.item_at(Page::Picture, menu.row), Some(card));
+        assert_eq!(menu.item_at(Page::Picture, menu.row), Some(card), "the shape stepped over on Series S");
         // Back on Series X, it is there again.
         menu.values[console] = "series-x".into();
         assert!(menu.page_items(Page::Picture).contains(&aspect));
@@ -2564,7 +3092,7 @@ mod tests {
         for var in ["LEONIDA_EXPOSURE", "LEONIDA_SHADOW_LIFT"] {
             let item = ITEMS.iter().find(|i| i.var == var).unwrap();
             assert!(item.live, "{var}");
-            assert_eq!((item.page, item.group), (Page::Display, "Brightness"), "{var}");
+            assert_eq!((item.page, item.group), (Page::Picture, "Brightness"), "{var}");
             let neutral = item.values[index_of(item, "").expect("unset is a value")].1;
             assert!(["Off", "0 (normal)"].contains(&neutral), "{var}");
             let card = setting_card(item, "", "");
@@ -2580,7 +3108,7 @@ mod tests {
         }
         if std::env::var_os("LEONIDA_MENU_BRIGHTNESS").is_none() {
             let menu = Menu::with_values(ITEMS.iter().map(|_| String::new()).collect());
-            let shown = menu.page_items(Page::Display);
+            let shown = menu.page_items(Page::Picture);
             assert!(BRIGHTNESS.iter().all(|v| shown.iter().any(|&i| ITEMS[i].var == *v)), "shown by default");
         }
     }
@@ -2651,10 +3179,13 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         assert_eq!(std::fs::canonicalize(ran).unwrap(), std::fs::canonicalize(script).unwrap());
     }
 
-    /// A menu with every row at its first value, on the card `name` with the play script's arguments `args`.
+    /// A menu with every row at its first value, on the card `name` with the play script's arguments `args` (its
+    /// memory, the RAM and the screen not read: the tests' PC is not this one).
     fn menu_on(name: Option<&str>, args: &str) -> Menu {
         let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
         menu.card = Some((name.map(str::to_owned), args.to_owned()));
+        menu.memory = Some((0, None));
+        menu.screen = Some(None);
         menu
     }
 
@@ -2687,7 +3218,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
     #[test]
     fn the_upscale_row_names_each_upscaler_with_the_stored_values_kept() {
         let row = &ITEMS[upscale_row()];
-        assert_eq!((row.label, row.group), ("Upscaling", "Image"));
+        assert_eq!((row.label, row.group), ("Upscaling", ""), "the Quick page has no heading: its lead says what its rows are");
         assert_eq!(row.values, [("dlss", "DLSS"), ("fsr4", "FSR 4 (AMD)"), ("", "FSR 3.1 (game's own)"), ("stretch", "Simple resize")]);
         let dlss = &ITEMS[dlss_row()];
         assert_eq!(dlss.label, "DLSS version");
@@ -2695,7 +3226,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         assert_eq!(values, ["", "K", "M", "L", "J"]);
         // Fill the window: on the Display page, right after the window's shape.
         let shape = ITEMS.iter().position(|i| i.var == "LEONIDA_ASPECT").unwrap();
-        assert_eq!((ITEMS[shape + 1].var, ITEMS[shape + 1].page, ITEMS[shape + 1].group), ("LEONIDA_PRESENT_SCALE", Page::Display, "Window"));
+        assert_eq!((ITEMS[shape + 1].var, ITEMS[shape + 1].page, ITEMS[shape + 1].group), ("LEONIDA_PRESENT_SCALE", Page::Picture, "Window"));
     }
 
     #[test]
@@ -2827,7 +3358,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         // A greyed value saved before stays as it is until moved, and shows greyed.
         menu.values[row] = "dlss4".into();
         let view_card = {
-            let page = Page::Picture;
+            let page = Page::Quick;
             menu.page = PAGES.iter().position(|(p, ..)| *p == page).unwrap();
             menu.view().entries.into_iter().find_map(|e| match e {
                 Entry::Setting(s) if s.label == tr("Frame generation") => Some(s),
@@ -2847,7 +3378,8 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         // RTX 4070, Off chosen: why 3x-6x and FSR 4 are greyed, as Info lines, each once.
         let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070"), "");
         menu.page = PAGES.iter().position(|(p, ..)| *p == Page::Picture).unwrap();
-        menu.row = lead_rows(Page::Picture) + menu.page_items(Page::Picture).iter().position(|&i| i == row).unwrap();
+        menu.page = PAGES.iter().position(|(p, ..)| *p == Page::Quick).unwrap();
+        menu.row = menu.lead_rows(Page::Quick) + menu.page_items(Page::Quick).iter().position(|&i| i == row).unwrap();
         let detail = menu.view().detail.unwrap();
         let info = |t: &str| (tr(t).to_owned(), Tone::Info);
         assert_eq!(detail.status[..2], [info(WHY_RTX50), info(WHY_RDNA4)]);
@@ -2887,7 +3419,9 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         // SAFETY: a test's own variable, read back on this thread only.
         unsafe { std::env::set_var("LEONIDA_MENU_FILE", &path) };
         menu.page = PAGES.iter().position(|(p, ..)| *p == Page::Advanced).unwrap();
-        menu.row = 0;
+        // (The page shown, its reset card is the second, after the Auto card.)
+        menu.advanced = true;
+        menu.row = 1;
         menu.styled_key(VK_RETURN);
         unsafe { std::env::remove_var("LEONIDA_MENU_FILE") };
         assert_eq!(std::fs::read_to_string(&path).unwrap(), without_vars(file, &advanced));
@@ -2904,28 +3438,38 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         let mut menu = menu_on(None, "");
         menu.page = PAGES.iter().position(|(p, ..)| *p == Page::Advanced).unwrap();
         menu.row = 0;
+        // Hidden at first: one card that shows the page, no setting, no reset.
+        assert!(menu.page_items(Page::Advanced).is_empty());
+        let view = menu.view();
+        assert_eq!((view.selected, view.entries.len()), (Some(0), 1));
+        let Entry::Setting(card) = &view.entries[0] else { panic!("the card first") };
+        assert_eq!(card.label, tr("Show advanced settings"));
+        menu.styled_key(VK_RETURN);
+        assert!(menu.advanced && !menu.page_items(Page::Advanced).is_empty());
+        // Shown: the Auto card, then the reset card, then the settings.
         let view = menu.view();
         assert_eq!(view.selected, Some(0));
-        let Entry::Setting(card) = &view.entries[0] else { panic!("the action card first") };
+        let Entry::Setting(card) = &view.entries[1] else { panic!("the reset card second") };
         assert_eq!(card.label, tr("Reset advanced settings"));
-        assert_eq!(view.detail.unwrap().title, tr("Reset advanced settings"));
-        // Down: the first setting; up from the card: the last button.
+        menu.row = 1;
+        assert_eq!(menu.view().detail.unwrap().title, tr("Reset advanced settings"));
+        // Down: the first setting; up from the first card: the last button.
         menu.styled_key(VK_DOWN);
         assert_eq!(menu.item_at(Page::Advanced, menu.row), Some(menu.page_items(Page::Advanced)[0]));
-        assert_eq!(menu.view().selected, Some(2), "after the card and the first group's heading");
+        assert_eq!(menu.view().selected, Some(3), "after the two cards and the first group's heading");
         menu.row = 0;
         menu.styled_key(VK_UP);
         assert_eq!(menu.view().button, Some(BUTTONS.len() - 1));
-        // A click on the card runs it.
+        // A click on the reset card runs it.
         menu.turn_to(menu.page);
         menu.row = 3;
-        *menu.layout.lock().unwrap() = Layout { size: (100, 100), cards: vec![(0, Rect::new(0.0, 20.0, 100.0, 20.0))], ..Default::default() };
+        *menu.layout.lock().unwrap() = Layout { size: (100, 100), cards: vec![(1, Rect::new(0.0, 20.0, 100.0, 20.0))], ..Default::default() };
         menu.pointed((5.0, 30.0), true);
-        assert_eq!((menu.row, menu.note.as_str()), (0, "Advanced settings reset. Applies at the next start"));
-        // Pages without one: none.
-        for (page, ..) in PAGES {
-            assert_eq!(lead_rows(page), usize::from(matches!(page, Page::Picture | Page::Advanced)), "{page:?}");
-        }
+        assert_eq!((menu.row, menu.note.as_str()), (1, "Advanced settings reset. Applies at the next start"));
+        // The leads of each page: the preset on the Quick page, none on Picture and Interface.
+        assert_eq!(menu.leads(Page::Quick), [Lead::Preset]);
+        assert!(menu.leads(Page::Picture).is_empty() && menu.leads(Page::Interface).is_empty());
+        assert_eq!(menu.leads(Page::Advanced), [AUTO_CARD, RESET_CARD]);
     }
 
     #[test]
@@ -3081,12 +3625,12 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
     fn the_output_resolution_row_offers_every_size_greys_none_and_names_the_screen() {
         let row = resolution_row();
         let item = &ITEMS[row];
-        assert_eq!((item.label, item.page, item.group, item.live), ("Output resolution", Page::Display, "Window", false));
+        assert_eq!((item.label, item.page, item.live), ("Output resolution", Page::Quick, false));
         let values: Vec<&str> = item.values.iter().map(|(v, _)| *v).collect();
         // Native, then the loader's sizes (`leonida_loader::resolution::SIZES`; leonida-gpu does not depend on it).
         assert_eq!(values, ["", "3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"]);
-        // Right after Fill the window.
-        assert_eq!(ITEMS[row - 1].var, "LEONIDA_PRESENT_SCALE");
+        // Among the rows the preset sets, before ray tracing.
+        assert_eq!(ITEMS[row + 1].var, "LEONIDA_HW_RT");
         // Never greyed, on either console and whatever the upscaler or the card.
         for (console, upscale, card) in [
             ("series-s", "stretch", Some("AMD Radeon RX 5700 XT")),
@@ -3115,7 +3659,8 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         menu.screen = Some(Some((5120, 1440)));
         let status = menu.detail(row).status;
         assert!(status.contains(&(trf("Your screen: {size}", &[("size", "5120x1440")]), Tone::Info)), "{status:?}");
-        assert!(!status.iter().any(|(t, _)| t.starts_with('\u{203a}')), "{status:?}");
+        let screen_mark = trf("{size}: your screen's size", &[("size", "")]);
+        assert!(!status.iter().any(|(t, _)| t.contains(screen_mark.trim())), "{status:?}");
         menu.screen = Some(None);
         assert!(menu.detail(row).status.contains(&(tr("Your screen's size was not read").to_owned(), Tone::Info)));
     }
@@ -3150,5 +3695,244 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         menu.values[resolution_row()] = "1280x720".into();
         menu.auto("NVIDIA GeForce RTX 4090", 24 * GIB, Some(64 * GIB), s4k);
         assert_eq!(menu.values[resolution_row()], "");
+    }
+
+    /// A menu on the card `name` with `vram_gb` of its own memory, `ram_gb` of RAM and the screen `screen`.
+    fn menu_pc(name: &str, vram_gb: u64, ram_gb: u64, screen: Option<(u32, u32)>) -> Menu {
+        let mut menu = menu_on(Some(name), "");
+        menu.memory = Some((vram_gb * GIB, Some(ram_gb * GIB)));
+        menu.screen = Some(screen);
+        menu
+    }
+
+    /// The key rows' values ([`KEY_ROWS`]): console, upscale, render scale, frame generation, output, ray tracing.
+    fn keys_of(menu: &Menu) -> [String; 6] {
+        KEY_ROWS.map(|var| value_in(&menu.values, var).to_owned())
+    }
+
+    fn strings<const N: usize>(values: [&str; N]) -> [String; N] {
+        values.map(str::to_owned)
+    }
+
+    #[test]
+    fn the_presets_set_the_key_rows_by_the_card() {
+        let s1440 = Some((2560, 1440));
+        // An RTX 4070 with 12 GB on a 2560x1440 screen.
+        let mut menu = menu_pc("NVIDIA GeForce RTX 4070", 12, 32, s1440);
+        menu.apply_preset(PERFORMANCE);
+        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "0.5", "dlss2", "", ""]));
+        assert_eq!(menu.preset_now(&menu.pc()), PERFORMANCE);
+        assert!(menu.waiting() > 0, "waiting for a save");
+        assert_eq!(menu.note, trf("Preset: {preset}. Save to keep it", &[("preset", tr("Performance"))]));
+        menu.apply_preset(BALANCED);
+        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "2560x1440", ""]));
+        // Quality at 12 GB: Series S still (the Auto pick's Series X starts at 14 GB), ray tracing on from 9 GB.
+        menu.apply_preset(QUALITY);
+        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "2560x1440", "1"]));
+        // Auto: the Auto action's rows, ray tracing left as it was.
+        menu.apply_preset(AUTO);
+        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "2560x1440", "1"]));
+        assert_eq!(menu.preset_now(&menu.pc()), AUTO, "the one chosen last wins when two hold the same values");
+        // An RTX 4090 with 24 GB: Quality is Series X, DLSS Quality, ray tracing on; an RTX 4080 with 16 GB: no rays on
+        // Series X (play-nvidia.ps1 drops frame generation with them under 20 GB).
+        let mut big = menu_pc("NVIDIA GeForce RTX 4090", 24, 64, Some((3840, 2160)));
+        big.apply_preset(QUALITY);
+        assert_eq!(keys_of(&big), strings(["series-x", "dlss", "0.6667", "dlss2", "", "1"]));
+        let mut mid = menu_pc("NVIDIA GeForce RTX 4080", 16, 32, Some((3840, 2160)));
+        mid.apply_preset(QUALITY);
+        assert_eq!(keys_of(&mid), strings(["series-x", "dlss", "0.6667", "dlss2", "", ""]));
+        // Balanced on that 4080: Series S at the screen's 3840x2160 (14 GB and more counts as the top Series S tier).
+        mid.apply_preset(BALANCED);
+        assert_eq!(keys_of(&mid), strings(["series-s", "dlss", "", "dlss2", "3840x2160", ""]));
+        // An AMD RX 6750 XT: FSR 4, no frame generation; a GTX: the simple resize.
+        let mut amd = menu_pc("AMD Radeon RX 6750 XT", 12, 32, None);
+        amd.apply_preset(PERFORMANCE);
+        assert_eq!(keys_of(&amd), strings(["series-s", "fsr4", "0.5", "", "", ""]));
+        let mut gtx = menu_pc("NVIDIA GeForce GTX 1660 SUPER", 6, 16, None);
+        gtx.apply_preset(QUALITY);
+        assert_eq!(keys_of(&gtx), strings(["series-s", "stretch", "", "", "", ""]));
+    }
+
+    #[test]
+    fn a_preset_never_takes_a_greyed_choice() {
+        let cards: [(&str, u64, &str); 8] = [
+            ("NVIDIA GeForce RTX 4070 Laptop GPU", 8, "-CardMask 'NoFrameGen'"),
+            ("NVIDIA GeForce RTX 4090", 24, ""),
+            ("NVIDIA GeForce RTX 3080", 10, ""),
+            ("NVIDIA GeForce GTX 1660 SUPER", 6, ""),
+            ("AMD Radeon RX 9070 XT", 16, ""),
+            ("AMD Radeon RX 5700 XT", 8, ""),
+            ("Intel(R) Arc(TM) A770 Graphics", 16, ""),
+            ("", 0, "-CardMask 'NoDlss'"),
+        ];
+        for (name, vram, args) in cards {
+            for preset in AUTO..CUSTOM {
+                let mut menu = menu_on((!name.is_empty()).then_some(name), args);
+                menu.memory = Some((vram * GIB, Some(32 * GIB)));
+                menu.apply_preset(preset);
+                for var in KEY_ROWS {
+                    let i = row_of(var);
+                    if let Some(k) = index_of(&ITEMS[i], &menu.values[i]) {
+                        assert!(!menu.disabled(i).get(k).copied().unwrap_or(false), "{name} {}: {var} = {}", PRESETS[preset], menu.values[i]);
+                    }
+                }
+                assert_eq!(menu.preset_now(&menu.pc()), preset, "{name}: {} shown after taking it", PRESETS[preset]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_row_changed_by_hand_shows_custom_and_custom_is_never_taken() {
+        let mut menu = menu_pc("NVIDIA GeForce RTX 4070", 12, 32, None);
+        menu.apply_preset(BALANCED);
+        let fg = row_of(FRAMEGEN);
+        menu.change(fg, -1);
+        assert_eq!(menu.preset_now(&menu.pc()), CUSTOM);
+        let view = menu.view();
+        let Entry::Setting(card) = &view.entries[0] else { panic!("the preset first") };
+        assert_eq!((card.chosen, card.shown.as_str(), card.is_disabled(CUSTOM)), (Some(CUSTOM), tr("Custom"), true));
+        // Custom is not one to take: a click on it does nothing; the arrows go round the four others.
+        let before = menu.values.clone();
+        menu.apply_preset(CUSTOM);
+        assert_eq!(menu.values, before);
+        menu.step_preset(1);
+        assert_eq!(menu.preset_now(&menu.pc()), AUTO, "from Custom, right: the first");
+        menu.step_preset(-1);
+        assert_eq!(menu.preset_now(&menu.pc()), QUALITY, "left from Auto: round to Quality");
+        menu.step_preset(1);
+        assert_eq!(menu.preset_now(&menu.pc()), AUTO, "right from Quality: round to Auto, past Custom");
+        // A row of another page changes nothing of the preset.
+        menu.change(row_of("LEONIDA_SHARPEN"), 1);
+        assert_eq!(menu.preset_now(&menu.pc()), AUTO);
+        // On the Quick page the preset is row 0; Right and Left step it, R takes Auto.
+        menu.turn_to(0);
+        menu.apply_preset(BALANCED);
+        menu.styled_key(VK_RIGHT);
+        assert_eq!(menu.preset_now(&menu.pc()), QUALITY);
+        menu.styled_key(VK_LEFT);
+        assert_eq!(menu.preset_now(&menu.pc()), BALANCED);
+        menu.styled_key(RECOMMENDED);
+        assert_eq!(menu.preset_now(&menu.pc()), AUTO);
+        // The detail panel says what each preset sets here, the one shown marked.
+        let detail = menu.view().detail.unwrap();
+        assert_eq!(detail.title, tr("Preset"));
+        assert_eq!(detail.status.iter().filter(|(_, t)| *t == Tone::Ok).count(), 1);
+        assert!(detail.status[0].0.starts_with('\u{203a}'), "{:?}", detail.status);
+    }
+
+    #[test]
+    fn the_summary_strip_shows_what_the_values_chosen_come_to() {
+        let pc = |vram: u64| Pc { name: "NVIDIA GeForce RTX 4070".into(), vram: vram * GIB, ram: None, screen: None };
+        let mut values: Vec<String> = ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect();
+        let set = |values: &mut Vec<String>, var: &str, value: &str| values[row_of(var)] = value.to_owned();
+        // Series S, DLSS, its own output: the title's 2/3.
+        set(&mut values, CONSOLE, "series-s");
+        set(&mut values, "LEONIDA_UPSCALE", "dlss");
+        assert_eq!((render_size(&values), output_size(&values)), ((1280, 720), (1920, 1080)));
+        // At 2560x1440 with DLSS on Series S the scene is held to 1280x720: DLSS Performance.
+        set(&mut values, RESOLUTION, "2560x1440");
+        assert_eq!((render_size(&values), output_size(&values)), ((1280, 720), (2560, 1440)));
+        assert_eq!(scale_name(scene_scale(&values)), tr("Performance"));
+        // Series X, its own 3840x2160, DLSS Quality.
+        set(&mut values, CONSOLE, "series-x");
+        set(&mut values, RESOLUTION, "");
+        set(&mut values, "LEONIDA_RENDER_SCALE", "0.6667");
+        assert_eq!((render_size(&values), output_size(&values)), ((2560, 1440), (3840, 2160)));
+        // 3440x1440 without a scale asked: the whole of it (the title's temporal scale set to 1.0).
+        set(&mut values, "LEONIDA_RENDER_SCALE", "");
+        set(&mut values, RESOLUTION, "3440x1440");
+        assert_eq!(render_size(&values), (3440, 1440));
+        // The strip's parts, the video memory against the card's: Info under it, Warn over it.
+        set(&mut values, RESOLUTION, "");
+        set(&mut values, FRAMEGEN, "dlss2");
+        let parts = summary(&values, &pc(16));
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].0, trf("Render {render} \u{2192} output {output}", &[("render", "2560\u{d7}1440"), ("output", "3840\u{d7}2160")]));
+        assert_eq!(parts[1].0, format!("DLSS {}", tr("Quality")));
+        assert_eq!(parts[2].0, trf("FG {choice}", &[("choice", "DLSS 2x")]));
+        assert_eq!(parts[3].1, Tone::Info, "{parts:?}");
+        set(&mut values, "LEONIDA_HW_RT", "1");
+        assert_eq!(summary(&values, &pc(6))[3].1, Tone::Warn, "Series X with rays over a 6 GB card");
+        // Not read: no card to compare with.
+        let unknown = summary(&values, &Pc::default());
+        assert!(unknown[3].0.starts_with(&trf("VRAM est. {used} GB", &[("used", "")])[..4]), "{unknown:?}");
+        assert_eq!(unknown[3].1, Tone::Info);
+        // The estimate grows with what costs memory.
+        let base = vram_estimate(&values);
+        set(&mut values, "LEONIDA_HW_RT", "");
+        assert!(vram_estimate(&values) < base);
+        set(&mut values, CONSOLE, "series-s");
+        assert!(vram_estimate(&values) < 6 * GIB, "Series S at 1080 lines with DLSS 2x stays under 6 GB");
+        // Every page shows the strip.
+        let mut menu = menu_on(None, "");
+        for page in 0..PAGES.len() {
+            menu.turn_to(page);
+            assert_eq!(menu.view().summary.len(), 4, "page {page}");
+        }
+    }
+
+    #[test]
+    fn r_and_d_set_the_recommended_and_the_default_value() {
+        let mut menu = menu_pc("NVIDIA GeForce RTX 4070", 12, 32, None);
+        let (fg, rays) = (row_of(FRAMEGEN), row_of("LEONIDA_HW_RT"));
+        menu.turn_to(0);
+        menu.row = menu.lead_rows(Page::Quick) + menu.page_items(Page::Quick).iter().position(|&i| i == fg).unwrap();
+        // The detail panel names the recommended value (not the one chosen: not marked, the key that sets it named).
+        let line = trf("Recommended for your card: {value}", &[("value", tr("NVIDIA \u{b7} DLSS 2x"))]);
+        assert!(menu.view().detail.unwrap().status.contains(&(format!("{line} \u{b7} R"), Tone::Info)));
+        menu.device = Device::Pad;
+        assert!(menu.view().detail.unwrap().status.contains(&(format!("{line} \u{b7} X"), Tone::Info)), "the pad's X");
+        menu.device = Device::Keyboard;
+        menu.styled_key(RECOMMENDED);
+        assert_eq!(menu.values[fg], "dlss2");
+        assert!(menu.view().detail.unwrap().status.contains(&(format!("\u{203a} {line}"), Tone::Ok)), "chosen now: marked");
+        menu.styled_key(DEFAULT_VALUE);
+        assert_eq!(menu.values[fg], "");
+        // Ray tracing: the Auto pick leaves it, so no recommendation; D still sets it back.
+        menu.values[rays] = "1".into();
+        menu.row += 2;
+        assert_eq!(menu.item_at(Page::Quick, menu.row), Some(rays));
+        menu.styled_key(RECOMMENDED);
+        assert_eq!((menu.values[rays].as_str(), menu.note.as_str()), ("1", "No recommendation for this setting"));
+        menu.styled_key(DEFAULT_VALUE);
+        assert_eq!(menu.values[rays], "");
+        // D on a choice the card cannot run: nothing (the upscale's default, DLSS, on an AMD card).
+        let mut amd = menu_pc("AMD Radeon RX 6750 XT", 12, 32, None);
+        let up = row_of("LEONIDA_UPSCALE");
+        amd.values[up] = "fsr4".into();
+        amd.set_default(up);
+        assert_eq!(amd.values[up], "fsr4");
+        // The pad's X and Y are R and D.
+        assert_eq!(settings_pad::held(leonida_menu::input::PAD_X), [RECOMMENDED]);
+        assert_eq!(settings_pad::held(leonida_menu::input::PAD_Y), [DEFAULT_VALUE]);
+    }
+
+    #[test]
+    fn defaults_are_marked_and_impact_badges_shown_where_they_mean_something() {
+        // The default: the choice named so, else the first; the diagnostic mode's is Off, the brightness's 0.
+        assert_eq!(ITEMS[row_of("LEONIDA_D3D12_DRED")].values[default_index(&ITEMS[row_of("LEONIDA_D3D12_DRED")])].0, "");
+        assert_eq!(ITEMS[row_of("LEONIDA_EXPOSURE")].values[default_index(&ITEMS[row_of("LEONIDA_EXPOSURE")])].0, "");
+        assert_eq!(default_index(&ITEMS[row_of(RESOLUTION)]), 0);
+        assert_eq!(default_index(&ITEMS[row_of("LEONIDA_FPS_LINE")]), 0, "On, the first");
+        // The rows the preset sets cost the most; rows that cost nothing have no badge.
+        for var in KEY_ROWS {
+            assert_eq!(ITEMS[row_of(var)].impact, Some(Impact::High), "{var}");
+        }
+        for var in ["LEONIDA_FPS_LINE", "LEONIDA_EXPOSURE", "LEONIDA_PRESENT_SCALE", "LEONIDA_ADAPTER"] {
+            assert_eq!(ITEMS[row_of(var)].impact, None, "{var}");
+        }
+        let card = setting_card(&ITEMS[row_of("LEONIDA_SHARPEN")], "0.4", "");
+        assert_eq!((card.impact, card.default), (Some(Impact::Low), Some(0)));
+        // The cards drawn carry them; the action cards and the keys do not.
+        let mut menu = menu_on(None, "");
+        menu.turn_to(2);
+        let view = menu.view();
+        for entry in &view.entries {
+            if let Entry::Setting(s) = entry
+                && s.mark == Mark::Info
+            {
+                assert_eq!((s.impact, s.default), (None, None), "{}", s.label);
+            }
+        }
     }
 }
