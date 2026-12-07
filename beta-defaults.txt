@@ -83,3 +83,9 @@ LEONIDA_REFLEX=0
 # RTX 4070) and a refit reads only a source whose build was submitted (#446).
 LEONIDA_HWRT_READABLE_PROBE=1
 LEONIDA_HW_RT_REFIT_BUILT=1
+# Event memory on by default (2026-12-07, OreoFR): the port of the event memory model (fed heap, buffer objects,
+# streamed memory, texture heaps, card-side copies). RTX 4070 Laptop 8 GB, 720 render, autopilot, 8 min, with
+# card_side: 12.6 -> 17.95 frames/s, frames over 100 ms 520 -> 110, image correct (2 runs each). Without card_side
+# the indirect records are clamped one by one and it is slower: card_side must be in this branch too.
+# LEONIDA_EVENT_MEMORY=0 turns it off.
+LEONIDA_EVENT_MEMORY=1
