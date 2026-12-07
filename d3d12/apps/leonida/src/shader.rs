@@ -82,8 +82,11 @@ fn scan_sources(data: &[u8]) -> Vec<Source<'_>> {
         let remaining = &data[cursor..];
         let gap = &remaining[..range.start.saturating_sub(cursor)];
         let dxbc_at = |at: usize| {
-            Container::parse(&gap[at..])
+            // A later, independent header and offset table can disprove an earlier
+            // part offset that points into this container, just as an SGD5 frame can.
+            Container::parse(&remaining[at..])
                 .ok()
+                .filter(|c| c.header_len() <= gap.len() - at)
                 .map(|c| (at, Header::Dxbc(c)))
         };
         let header = if has_packed {

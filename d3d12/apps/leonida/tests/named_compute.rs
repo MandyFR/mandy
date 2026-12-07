@@ -426,9 +426,19 @@ fn validate_finds_a_shader_with_record_shaped_private_data() {
     assert_eq!(expected.len(), 2);
     let outside = root.path().join("loose.cdxil");
     fs::rename(separate, &outside).unwrap();
+    // An earlier header points into the later shader at its private part.
+    // Its offset does not own the later shader's independent header and table.
+    let mut prefix = raw[..36].to_vec();
+    let extent = (prefix.len() + raw.len()) as u32;
+    let private_part = dxbc::Container::parse(&raw).unwrap().part(FourCC(*b"PRIV")).unwrap().offset;
+    let alleged_part = (prefix.len() + private_part) as u32;
+    prefix[24..28].copy_from_slice(&extent.to_le_bytes());
+    prefix[28..32].copy_from_slice(&1u32.to_le_bytes());
+    prefix[32..36].copy_from_slice(&alleged_part.to_le_bytes());
     for (input, offset) in [
         ([&frame[..], &raw].concat(), 0x140),
         ([&raw[..], &frame].concat(), 0),
+        ([&frame[..], &prefix, &raw].concat(), 0x140 + prefix.len()),
     ] {
         fs::write(&mixed, input).unwrap();
         assert_eq!(check(), expected);

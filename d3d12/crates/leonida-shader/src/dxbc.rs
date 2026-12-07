@@ -115,10 +115,15 @@ impl<'a> Container<'a> {
         self.parts.iter().find(|p| p.fourcc == fourcc)
     }
 
+    /// Bytes through the last part offset in the validated header.
+    pub fn header_len(&self) -> usize {
+        HEADER_SIZE + 4 * self.parts.len()
+    }
+
     /// Ranges occupied by the validated header, offset table and parts, in table order.
     /// The declared total size can also include gaps and trailing padding.
     pub fn occupied_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        std::iter::once(0..HEADER_SIZE + 4 * self.parts.len()).chain(
+        std::iter::once(0..self.header_len()).chain(
             self.parts
                 .iter()
                 .map(|p| p.offset..p.offset + 8 + p.data.len()),
