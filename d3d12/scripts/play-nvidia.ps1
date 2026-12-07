@@ -1425,8 +1425,11 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
 # comes out of the textures' memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes
 # again at the next start. The profile stays until `leonida nv-profile --remove`; a profile made by other means
 # (NVIDIA Profile Inspector) is never touched. Other cards: `--check` answers 2 (no NVIDIA driver) and nothing is
-# asked. LEONIDA_NV_PROFILE=0: never asked.
+# asked. A declined prompt (the launcher's or Windows' own) leaves nv-heap-declined.txt and is not asked again
+# until that file is deleted; LEONIDA_NV_HEAP_ASK=0 (the launcher's No) skips it for one start without turning the
+# shader cache size check above off, as LEONIDA_NV_PROFILE=0 does. LEONIDA_NV_PROFILE=0: never asked.
 $nvMark = Join-Path $env:LOCALAPPDATA 'Leonida\nv-profile-set.txt'
+$nvDeclined = Join-Path $env:LOCALAPPDATA 'Leonida\nv-heap-declined.txt'
 if ($null -eq $nvElevate) {
     # The profile is written by leonida.exe itself, elevated: its exit code, or $null when the prompt was declined.
     $nvElevate = {
@@ -1437,7 +1440,8 @@ if ($null -eq $nvElevate) {
         } catch { $null }
     }
 }
-if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
+if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $env:LEONIDA_NV_HEAP_ASK -ne '0' -and
+    -not (Test-Path $nvDeclined) -and $leonida -and (Test-Path $leonida)) {
     # 'Continue' while its error stream is thrown away, as for `nv-profile --cache` above (Windows PowerShell 5.1).
     $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     $nvCheckCode = 0
@@ -1453,7 +1457,11 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-P
             Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
             Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (``leonida nv-profile --remove`` takes it away)."
         } else {
-            Write-Host "  Not raised (declined or refused): the game starts as before."
+            if ($null -eq $nvCode) {
+                New-Item -ItemType Directory -Force (Split-Path $nvDeclined) | Out-Null
+                Set-Content -Path $nvDeclined -Value 'declined' -Encoding ascii
+            }
+            Write-Host "  Not raised (declined or refused): the game starts as before. A declined prompt is not asked again (delete $nvDeclined to be asked)."
         }
     }
 }
