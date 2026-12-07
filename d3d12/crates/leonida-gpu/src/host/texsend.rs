@@ -313,6 +313,18 @@ impl Host {
             for slot in slots {
                 crate::descriptor::remake(slot);
             }
+            // Diagnostics (bisection build): the title slots made null from the handle's creation view that nothing
+            // made again, counted; with `LEONIDA_EVM_CUT=remake_creation` made again here too.
+            #[cfg(feature = "diagnostics")]
+            {
+                let null = crate::texevents::creation_null_at_send(handle);
+                if !null.is_empty() && crate::event_memory::cut("remake_creation") {
+                    crate::texevents::creation_null_remade(null.len());
+                    for slot in null {
+                        crate::descriptor::remake(slot);
+                    }
+                }
+            }
         }
         list
     }

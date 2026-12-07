@@ -748,6 +748,83 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+    /// Diagnostics (bisection build): title slots made null from a mip handle's creation view ([`hold`]).
+    #[cfg(feature = "diagnostics")]
+    creation_null: CreationNull,
+}
+
+/// Diagnostics (bisection build): the title slots [`hold`] made null because the view's mip handle had no texture yet
+/// (its creation view, [`Miss::Creation`]), until a later making of the slot ([`Registry::show`]) or the slot showing
+/// nothing of the registry any more ([`not_shown`]). A null making's own [`unshown`] keeps it.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct CreationNull {
+    /// By slot: the handle's address, the frame it was made null, and whether a send of a texture of the handle
+    /// counted it ([`CreationNull::at_send`]).
+    slots: BTreeMap<u64, (u64, u64, bool)>,
+    /// By the handle's address: its slots.
+    by_address: BTreeMap<u64, std::collections::BTreeSet<u64>>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl CreationNull {
+    /// Slot `slot` was made null from the creation view of the handle at `address`, at frame `frame`.
+    fn note(&mut self, slot: u64, address: u64, frame: u64) {
+        self.forget(slot);
+        self.slots.insert(slot, (address, frame, false));
+        self.by_address.entry(address).or_default().insert(slot);
+    }
+
+    /// Slot `slot` is made again, or shows nothing of the registry any more.
+    fn forget(&mut self, slot: u64) {
+        let Some((address, ..)) = self.slots.remove(&slot) else { return };
+        if let Some(set) = self.by_address.get_mut(&address) {
+            set.remove(&slot);
+            if set.is_empty() {
+                self.by_address.remove(&address);
+            }
+        }
+    }
+
+    /// A texture of the handle at `address` is sent: its slots still null from its creation view, and how many of
+    /// them no send counted before (counted now: those were left null when its first texture was sent).
+    fn at_send(&mut self, address: u64) -> (Vec<u64>, usize) {
+        let Some(set) = self.by_address.get(&address) else { return (Vec::new(), 0) };
+        let slots: Vec<u64> = set.iter().copied().collect();
+        let mut first = 0;
+        for slot in &slots {
+            if let Some((_, _, counted)) = self.slots.get_mut(slot)
+                && !*counted
+            {
+                *counted = true;
+                first += 1;
+            }
+        }
+        (slots, first)
+    }
+
+    /// Of the slots, those whose handle `has` a texture now, and the oldest of them in frames at frame `now`.
+    fn still_null(&self, now: u64, has: impl Fn(u64) -> bool) -> (usize, u64) {
+        let mut n = 0;
+        let mut oldest = 0;
+        for (&address, set) in &self.by_address {
+            if !has(address) {
+                continue;
+            }
+            n += set.len();
+            for slot in set {
+                if let Some(&(_, frame, _)) = self.slots.get(slot) {
+                    oldest = oldest.max(now.saturating_sub(frame));
+                }
+            }
+        }
+        (n, oldest)
+    }
+
+    /// The slots noted.
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
 }
 
 impl Registry {
@@ -755,6 +832,10 @@ impl Registry {
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
         self.forget_slot(handle);
+        // (Diagnostics: a later making of a slot made null from a creation view; [`hold`] notes it again after this
+        // if it is made so again.)
+        #[cfg(feature = "diagnostics")]
+        self.creation_null.forget(handle);
         let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
         let at = address(desc);
         let mut words = [0; 10];
@@ -1694,8 +1775,28 @@ pub(crate) fn unshown(handle: u64) {
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    with_registry(|r| {
+        r.forget_slot(handle);
+        #[cfg(feature = "diagnostics")]
+        r.creation_null.forget(handle);
+    });
     not_held(handle);
+}
+
+/// Diagnostics (bisection build): a texture of the mip handle at `address` is sent (`Host::mips_send`): the title
+/// slots still null from its creation view ([`CreationNull`]), those no send counted before counted as left null
+/// when its first texture was sent.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn creation_null_at_send(address: u64) -> Vec<u64> {
+    let (slots, first) = with_registry(|r| r.creation_null.at_send(address));
+    add(CREATION_LEFT_NULL, first as u64);
+    slots
+}
+
+/// Diagnostics (bisection build, `LEONIDA_EVM_CUT=remake_creation`): `n` of those slots were made again.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn creation_null_remade(n: usize) {
+    add(CREATION_REMADE, n as u64);
 }
 
 /// The record at `handle` names a view that is not the registry's, or none:
@@ -2019,6 +2120,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             // (Kept on the released texture; else made null.)
             if !released {
                 r.show(handle, view, &texture);
+                // Diagnostics: made null from its mip handle's creation view, noted until the slot is made again.
+                #[cfg(feature = "diagnostics")]
+                if matches!(texture.texture, Err(Miss::Creation)) {
+                    r.creation_null.note(handle, address, crate::frame::current());
+                    add(CREATION_NOTED, 1);
+                }
             }
             return (texture, Err(released));
         };
@@ -4140,7 +4247,13 @@ mod at {
     /// Of the slots made null at the end of a linger, those whose record
     /// names a mip handle the registry has a texture for (`super::nulled_naming`).
     pub(super) const NULLED_NAMING: usize = 169;
-    pub(super) const COUNTS: usize = 170;
+    /// Diagnostics (bisection build, `super::CreationNull`): title slots made null from a mip handle's creation
+    /// view and noted; of them, left null when the handle's first texture was sent; made again for that
+    /// (`LEONIDA_EVM_CUT=remake_creation`).
+    pub(super) const CREATION_NOTED: usize = 170;
+    pub(super) const CREATION_LEFT_NULL: usize = 171;
+    pub(super) const CREATION_REMADE: usize = 172;
+    pub(super) const COUNTS: usize = 173;
 }
 use at::*;
 
@@ -4223,7 +4336,8 @@ pub(crate) fn report(frames: f64) {
         mb(MISSING_BYTES),
         per(NO_MEMORY),
     );
-    tracing::debug!(
+    // (At info level in the bisection build: its creation views' count shows without `LEONIDA_LOG`.)
+    tracing::info!(
         "  texture events per frame: drains {:.2} ({:.1} subresource copies, {:.2} ms); records made with no host \
          texture: another description {:.1}, no entry {:.1} (expected 0 in a settled frame), a mip handle with no \
          texture yet (its creation view) {:.1} (null by design, not counted with them); views of another first level, clamped to the levels held \
@@ -4238,6 +4352,19 @@ pub(crate) fn report(frames: f64) {
         per(CLAMPED),
         per(OVERLAPS),
         per(OWN_WRITES),
+    );
+    let (noted, there, oldest) = with_registry(|r| {
+        let entries = &r.entries;
+        let (there, oldest) = r.creation_null.still_null(crate::frame::current(), |at| entries.contains_key(&at));
+        (r.creation_null.len(), there, oldest)
+    });
+    tracing::info!(
+        "  mip handles' creation views per frame: title slots made null from one {:.2}, left null when the handle's \
+         first texture was sent {:.2}, made again then (LEONIDA_EVM_CUT=remake_creation) {:.2}; now {noted} such \
+         slots, {there} of them still null with their handle's texture there, the oldest of those {oldest} frames",
+        per(CREATION_NOTED),
+        per(CREATION_LEFT_NULL),
+        per(CREATION_REMADE),
     );
     let by = |at: usize, n: usize| (0..n).map(|i| format!("{:.1}", per(at + i))).collect::<Vec<_>>().join("/");
     let flips = c[FLIPS].max(1) as f64;
@@ -4944,5 +5071,42 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod creation_null_tests {
+    use super::CreationNull;
+
+    /// A slot made null from a handle's creation view is noted under the handle until it is forgotten; a send of a
+    /// texture of the handle gives its slots and counts each once (left null at the handle's first texture), and one
+    /// noted again is counted again; the slots whose handle has a texture now are counted, with the oldest age.
+    /// Red before: nothing was noted.
+    #[test]
+    fn creation_null_slots_are_noted_until_made_again_and_counted_once_at_a_send() {
+        let (a, b) = (0x4000_0000_0000_1000u64, 0x4000_0000_0000_2000u64);
+        let mut c = CreationNull::default();
+        c.note(1, a, 10);
+        c.note(2, a, 12);
+        c.note(3, b, 11);
+        c.forget(2);
+        c.forget(99);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.at_send(a), (vec![1], 1));
+        assert_eq!(c.at_send(a), (vec![1], 0), "counted once");
+        assert_eq!(c.at_send(0x4000_0000_0000_3000), (vec![], 0));
+        // Noted again (made null again from a creation view): counted again at the next send.
+        c.note(1, a, 20);
+        assert_eq!(c.at_send(a), (vec![1], 1));
+        // Moved to another handle: no longer under the first.
+        c.note(1, b, 21);
+        assert_eq!(c.at_send(a), (vec![], 0));
+        assert_eq!(c.at_send(b), (vec![1, 3], 2));
+        assert_eq!(c.still_null(30, |at| at == b), (2, 19));
+        assert_eq!(c.still_null(30, |at| at == a), (0, 0));
+        c.forget(1);
+        c.forget(3);
+        assert_eq!(c.len(), 0);
+        assert!(c.by_address.is_empty(), "no empty set left behind");
     }
 }

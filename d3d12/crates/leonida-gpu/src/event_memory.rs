@@ -61,7 +61,9 @@ pub(crate) fn checking() -> bool {
 /// Bisection only (test branch, not for merging): `LEONIDA_EVM_CUT=<part>[,<part>...]` sends one part of the pager
 /// family back to the path without it while the rest stays on. Parts: `pieces` (no piece is made: buffer objects in
 /// the arena are served from title memory), `kept` (the mips store answers nothing and keeps nothing: every change
-/// reads its own levels). Diagnostics builds only; release builds ignore it.
+/// reads its own levels), `remake_creation` (the title slots made null from a mip handle's creation view are made
+/// again when a texture of the handle is sent, with the slots showing the handle: `Host::mips_send`). Diagnostics
+/// builds only; release builds ignore it.
 pub(crate) fn cut(part: &str) -> bool {
     #[cfg(feature = "diagnostics")]
     {
