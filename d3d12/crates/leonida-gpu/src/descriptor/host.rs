@@ -2661,7 +2661,7 @@ impl Drop for HostHeap {
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
-        Self::new_with(sampler, count, crate::event_memory::on())
+        Self::new_with(sampler, count, crate::event_memory::on() && super::stage::bound())
     }
 
     /// A host heap; `staged` (a view heap with `LEONIDA_EVENT_MEMORY`): the end of its dynamic slots is the staged
@@ -2770,7 +2770,8 @@ impl HostHeap {
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         // The staged region: the last of the dynamic slots, which the lists' dynamic slots leave out.
-        let region = if staged && !sampler { staged_slots(extra) } else { 0 };
+        // (Once: a later view heap would carve slots `stage` never takes, `use_region`.)
+        let region = if staged && !sampler && !super::stage::region_given() { staged_slots(extra) } else { 0 };
         let shifts = (region > 0)
             .then(|| {
                 strides
@@ -6685,6 +6686,22 @@ pub(super) fn make(
     kept.map(|kept| (kept, shift))
 }
 
+/// The raw twin `twin` of a slot just made from `view` (none: the heap has no twins): a null raw view unless the
+/// making wrote it (a buffer's or a constant view's), as a dynamic slot's twin is cleared (`HostHeap::clear_twin`), so
+/// that a read of the twin of a texture's slot reads nothing and never a view a buffer left there before.
+pub(super) fn twin_settled(view: &View, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) {
+    if !twinned(view) {
+        null_twin(twin);
+    }
+}
+
+/// The raw twin `twin` (none: the heap has no twins) made a null raw view.
+pub(super) fn null_twin(twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) {
+    if let Some(twin) = twin {
+        null_buffer_view(twin);
+    }
+}
+
 /// The word of the strides table (`leonida_shader::emit::SLOT_STRIDES`) for a slot made from `view` whose raw twin
 /// begins `shift` bytes early ([`make`]): its stride and format kind, with the shift in the bias bits.
 pub(super) fn shift_word(view: &View, shift: u32) -> u32 {
@@ -6964,7 +6981,8 @@ fn make_twinned_info(
             if crate::event_memory::on() && crate::texevents::takes(view) {
                 return (make_event(view, at).map(|(kept, _)| kept), None);
             }
-            if let Some(view) = placed_texture_with(view, true) {
+            // (A cast's texture held while its view is made.)
+            if let Some((view, _held)) = placed_texture_with(view, true) {
                 return make_twinned_info(&view, at, twin);
             }
             const BUFFER: u32 = 1;
@@ -7560,14 +7578,16 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
-    placed_texture_with(view, false)
+    placed_texture_with(view, false).map(|(view, _)| view)
 }
 
-/// [`placed_texture`]; `making`: for the making of a slot, counted. With `LEONIDA_EVENT_MEMORY`, a view in another
-/// format of the memory of a texture the host writes, that the pair table casts (`crate::formatviews`), is a view of
-/// that texture (`crate::resource::cast_at`), as the model's; without, ours casts such views where they are made
-/// (`crate::resource::cast_alias_of`).
-fn placed_texture_with(view: &View, making: bool) -> Option<View> {
+/// [`placed_texture`]; `making`: for the making of a slot, counted. For a making with `LEONIDA_EVENT_MEMORY`, a view in
+/// another format of the memory of a texture the host writes, that the pair table casts (`crate::formatviews`), is a
+/// view of that texture (`crate::resource::cast_at`), as the model's, which the answer holds (the making keeps it while
+/// it makes the view: the title may release that texture meanwhile). Any other ask takes no cast: ours does not hold
+/// the texture past the answer, and a use of the view asks no lock of the targets for it (the model asks at every
+/// use). Without the switch, ours casts such views where they are made (`crate::resource::cast_alias_of`).
+fn placed_texture_with(view: &View, making: bool) -> Option<(View, Option<crate::resource::Held>)> {
     const BUFFER: u32 = 1;
     use crate::formatviews::{N, add};
     let View::Placed(false, resource, desc) = view else {
@@ -7583,16 +7603,14 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     let words: Option<[u32; 10]> = desc[..10].try_into().ok();
     // The view's format, or the description's if it names none.
     let format = if desc[0] != 0 { desc[0] } else { resource[8] };
-    // (Not asked with the event memory off: the ask makes the written texture's host copy.)
-    let cast = if events { crate::resource::cast_at(address, resource, format) } else { None };
+    // (Not asked with the event memory off, nor outside a making: the ask makes the written texture's host copy.)
+    let cast = if events && making { crate::resource::cast_at(address, resource, format) } else { None };
     match cast {
         Some(Ok((written, _copy))) => {
             // (The model also notes the copy viewed in its format, for the count of castable textures alive, which
             // ours does not keep.)
-            if making {
-                add(N::Views, 1);
-            }
-            return Some(View::Shader(written as usize, words));
+            add(N::Views, 1);
+            return Some((View::Shader(written.get() as usize, words), Some(written)));
         }
         Some(Err(why)) if making => add(
             match why {
@@ -7605,7 +7623,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    Some(View::Shader(texture as usize, words))
+    Some((View::Shader(texture as usize, words), None))
 }
 
 /// What a use of a texture view finds the view to be (`crate::draw`'s
@@ -7960,23 +7978,102 @@ mod tests {
         assert_eq!(staged_slots(0), 0);
     }
 
+    /// A slot made of a view that has no raw twin (a texture's, the title's null view) gets a null raw view as its
+    /// twin, as the dynamic slots' twins are cleared (`clear_twin`), not the raw view a buffer left there; a buffer's
+    /// view keeps the twin its making wrote.
+    #[test]
+    fn a_view_without_a_twin_leaves_the_twin_null() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                ..Default::default()
+            })
+        };
+        let (Ok(cpu), Some((buffer, _))) = (made, host.upload_buffer(1 << 16)) else {
+            return;
+        };
+        // SAFETY: a live heap.
+        let (start, step) = unsafe {
+            (
+                cpu.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        let (twin, null) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step });
+        null_buffer_view(null);
+        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let mut b = vec![0u8; step];
+            crate::host::read_into(at.ptr as *const u8, &mut b).then_some(b)
+        };
+        let buffer_raw = || {
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 64, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            // SAFETY: a live buffer and a slot of a heap of ours.
+            unsafe { host.device.CreateShaderResourceView(&buffer, Some(&raw), twin) };
+        };
+        buffer_raw();
+        let (Some(raw), Some(null_bytes)) = (bytes(twin), bytes(null)) else {
+            return; // descriptors the processor cannot read here
+        };
+        assert_ne!(raw, null_bytes);
+        let texture = View::Shader(0x1000, Some([28, 4, 5768, 0, 0, 1, 0, 0, 0, 0]));
+        twin_settled(&texture, Some(twin));
+        assert_eq!(bytes(twin), Some(null_bytes.clone()), "a texture's view: the twin made null");
+        buffer_raw();
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[..9].copy_from_slice(&[0, 1, 5768, 0, 0, 0, 16, 8, 0]);
+        twin_settled(&View::Placed(false, resource, desc), Some(twin));
+        assert_eq!(bytes(twin), Some(raw), "a buffer's view: its making's twin kept");
+        twin_settled(&texture, None);
+    }
+
+    /// With the event memory on, a view heap leaves its dynamic slots whole while nothing binds the staged views
+    /// (`super::super::stage::bound`): the region is carved with the binds.
+    #[test]
+    fn no_region_is_carved_while_nothing_binds_the_staged_views() {
+        crate::event_memory::ON_IN_TEST.set(true);
+        let heap = HostHeap::new(false, 4);
+        crate::event_memory::ON_IN_TEST.set(false);
+        let Some(heap) = heap else {
+            return; // no host GPU
+        };
+        assert!(!super::super::stage::bound());
+        assert_eq!(heap.dynamic, dynamic_slots(4, leonida_shader::emit::view_heap_limit()));
+    }
+
     /// A view heap made with the staged region hands it to `stage` and keeps it out of the dynamic slots it gives
-    /// lists: the region is the last of them, its twins (where the heap has them) at `slot + raw`.
+    /// lists: the region is the last of them, its twins (where the heap has them) at `slot + raw`. Only the heap that
+    /// gives the region carves it: a later one keeps its dynamic slots whole. (Every staged heap of the tests has 4
+    /// title slots, so the region lies at the same place whichever gave it.)
     #[test]
     fn a_view_heap_with_the_staged_region_gives_no_dynamic_slot_of_it() {
-        let Some(heap) = HostHeap::new_with(false, 4, true) else {
+        let (Some(first), Some(later)) = (HostHeap::new_with(false, 4, true), HostHeap::new_with(false, 4, true)) else {
             return; // no host GPU
         };
         let all = dynamic_slots(4, leonida_shader::emit::view_heap_limit());
         let slots = staged_slots(all);
         assert!(slots > 0);
-        assert_eq!(heap.dynamic, all - slots, "the region comes out of the dynamic slots");
-        let base = heap.count + heap.dynamic;
+        assert_eq!(later.dynamic, all, "the region is given once");
+        let base = first.count + all - slots;
+        if super::super::stage::region_in(&first.heap) {
+            assert_eq!(first.dynamic, all - slots, "the region comes out of the dynamic slots");
+        }
         assert_eq!(super::super::stage::numbered(base), Some(0), "the region begins where the dynamic slots end");
         assert_eq!(super::super::stage::numbered(base + slots - 1), Some(slots as usize - 1));
         assert_eq!(super::super::stage::numbered(base - 1), None);
         assert_eq!(super::super::stage::numbered(base + slots), None);
-        // (The region is the first staged heap's: another test's heap of the same layout may have given it.)
     }
 
     /// `make` gives the model's pair: the host resource the view shows, and the bytes by which its raw twin begins

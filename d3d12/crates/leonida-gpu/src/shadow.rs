@@ -8158,6 +8158,16 @@ pub(crate) enum Registered {
 /// gives to the GPU (`crate::wcheap::registering`), it is taken here, before anything can ask for its copy: a copy
 /// of another title buffer still registered over its bytes (the buffer that had the address before, kept past its
 /// release) is let go first.
+/// The host copy that answers for `[start, end)` may be another from now on: told to the staged views
+/// (`crate::descriptor::stage::changed`, which makes those it meets again), with the event memory on (the views are
+/// staged only then). Under the copies' table lock where the model tells it so: no find sees the new table with the
+/// old count.
+fn answer_changed(start: u64, end: u64) {
+    if crate::event_memory::on() {
+        crate::descriptor::stage::changed(start, end);
+    }
+}
+
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let class = crate::wcheap::registering(start as usize, len as usize);
     insert(resource, start, len, class);
@@ -8182,12 +8192,18 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 .collect();
             for key in over {
                 if let Some(gone) = map.remove(&key) {
+                    answer_changed(key.0, gone.end);
                     crate::wcheap::stale_entry(gone.shadow.is_some());
                     stale.extend(gone.shadow);
                 }
             }
         }
-        map.insert((start, resource), Entry { end, shadow: None, taken, upload });
+        let mut told = end;
+        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload }) {
+            told = told.max(old.end);
+        }
+        // The buffer answers for its range from now on (and the one it replaced no more for its own).
+        answer_changed(start, told);
     }
     for shadow in stale {
         crate::host::retire(shadow);
@@ -8239,7 +8255,13 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         let mut map = buffers();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
-        keys.into_iter().filter_map(|k| map.remove(&k)).map(|e| e.shadow).collect()
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k))
+            .map(|e| {
+                answer_changed(start, e.end);
+                e.shadow
+            })
+            .collect()
     };
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
@@ -8256,7 +8278,11 @@ pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    // Another buffer or a window answers for its range from now on (told under the lock).
+    if let Some(entry) = map.remove(&(start, resource)) {
+        answer_changed(start, entry.end);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -8297,6 +8323,10 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    // (Ours: what lay in place there answers no more; the next ask makes a copy or opens the memory anew.)
+    if n > 0 {
+        answer_changed(at, end);
+    }
     crate::port_cbv::let_go(n, 0);
     for shadow in gone {
         crate::host::retire(shadow);
@@ -8984,6 +9014,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        answer_changed(start, start + len);
         LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
         drop(map);
         elide::made(&shadow);
@@ -9001,6 +9032,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        answer_changed(start, start + len);
         LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
         drop(map);
         elide::made(&shadow);
@@ -9048,6 +9080,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    answer_changed(start, start + len);
     LOOSE_MADE.fetch_add(1, Ordering::SeqCst);
     drop(map);
     elide::made(&shadow);
@@ -10437,5 +10470,49 @@ mod open_use_tests {
         assert!(super::open_use(true, || false, start + 0x100, 0x40).is_none(), "a copy not placed");
         lock_closing(&object);
         released(start);
+    }
+}
+
+#[cfg(test)]
+mod stage_change_tests {
+    /// The changes told to the staged views (`crate::descriptor::stage::changed`) since `before`.
+    fn told_since(before: u64) -> Vec<(u64, u64)> {
+        crate::descriptor::stage::changes_in(before, crate::descriptor::stage::seq()).expect("the changes in the log")
+    }
+
+    /// With the event memory on, a title buffer's registration and its release are told to the staged views (the
+    /// host copy that answers for its range may be another from then on); with it off, nothing is told.
+    #[test]
+    fn a_buffers_registration_and_release_are_told_with_the_switch_on() {
+        // An address no other test uses.
+        let start = 0x7400_0000_0000u64;
+        crate::event_memory::ON_IN_TEST.set(true);
+        let before = crate::descriptor::stage::seq();
+        super::register(0x5150, start, 0x1000);
+        super::unregister(0x5150, start);
+        crate::event_memory::ON_IN_TEST.set(false);
+        let told = told_since(before);
+        assert_eq!(told.iter().filter(|&&c| c == (start, start + 0x1000)).count(), 2, "{told:x?}");
+        let before = crate::descriptor::stage::seq();
+        super::register(0x5150, start + 0x10_0000, 0x1000);
+        super::unregister(0x5150, start + 0x10_0000);
+        assert!(!told_since(before).iter().any(|c| c.0 == start + 0x10_0000), "nothing told with the switch off");
+    }
+
+    /// With the event memory on, a window of memory outside buffers made for an ask is told to the staged views.
+    #[test]
+    fn a_window_made_is_told_with_the_switch_on() {
+        // (Kept for the run, as title memory is: the window stays in the tables.)
+        let memory: &'static [u8] = vec![0u8; 3 << 16].leak();
+        let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+        crate::event_memory::ON_IN_TEST.set(true);
+        let before = crate::descriptor::stage::seq();
+        let found = super::find(at, 256);
+        crate::event_memory::ON_IN_TEST.set(false);
+        if found.is_none() {
+            return; // no host GPU
+        }
+        let told = told_since(before);
+        assert!(told.iter().any(|&(s, e)| s <= at && at + 256 <= e), "{told:x?}");
     }
 }

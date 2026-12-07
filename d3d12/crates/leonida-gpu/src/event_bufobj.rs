@@ -111,6 +111,8 @@ impl Object {
             return;
         }
         add(LEFT + why as usize - 1, 1);
+        // The staged views over it are made again at their next use, whose lookup gives them its mirrored copy.
+        crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
         crate::objfeed::let_go(self);
         static SAID: std::sync::Mutex<[bool; LEAVES]> = std::sync::Mutex::new([false; LEAVES]);
         let first = !std::mem::replace(&mut SAID.lock().unwrap_or_else(|e| e.into_inner())[why as usize - 1], true);

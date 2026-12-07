@@ -249,6 +249,18 @@ pub(crate) fn use_region(
     }
 }
 
+/// Whether the draw's binds take and find the staged views (`crate::draw`, the next step of the port). Until they
+/// do, no view heap carves the region (`super::host::HostHeap::new`): its slots would come out of the dynamic slots
+/// the lists of the draws take now, and nothing would read it; and with no region `carry` stages no view.
+pub(crate) fn bound() -> bool {
+    false
+}
+
+/// Whether a view heap gave the region already ([`use_region`]).
+pub(crate) fn region_given() -> bool {
+    REGION.get().is_some()
+}
+
 /// Whether `heap` is the view heap that holds the staged views.
 pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
     REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
@@ -536,8 +548,8 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 }
 
 /// Lets go the ended views and sets no live list can find any more: a
-/// burst (a sweep's: 65,537 waited at once) on the releasing thread,
-/// not on the thread that records or submits.
+/// burst (a sweep's: 65,537 waited at once) handed to the reaper (ours,
+/// `crate::host::reap_now`, drops at once: on the thread that lets go).
 fn let_go(ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {
         crate::host::reap_now(0, ready);
@@ -1785,12 +1797,15 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let resource = match super::host::make(&view, at, twin(heap, slot)) {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, super::host::shift_word(&view, shift));
+            // (Ours: its twin null where the making did not write it.)
+            super::host::twin_settled(&view, twin(heap, slot));
             resource
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
+            super::host::null_twin(twin(heap, slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
             None
         }
@@ -1970,10 +1985,25 @@ impl Mine {
     }
 }
 
+thread_local! {
+    /// The calling thread's own as [`mine`] found it (null: not yet), so that the table's lock is taken once per
+    /// thread, not at every view: a pointer, plain data with no destructor. The table keeps what it points at for the
+    /// run (nothing takes an entry out but a test, of a thread that ended).
+    static MINE_HERE: std::cell::Cell<*const Mutex<Mine>> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
 /// The calling thread's own ([`MINES`]), made at its first ask.
-fn mine() -> Arc<Mutex<Mine>> {
+fn mine() -> &'static Mutex<Mine> {
+    let here = MINE_HERE.get();
+    if !here.is_null() {
+        // SAFETY: an entry of `MINES`, which holds it for the run (`MINE_HERE`).
+        return unsafe { &*here };
+    }
     let thread = u64::from(crate::host::thread_id());
-    MINES.lock().unwrap_or_else(|e| e.into_inner()).entry(thread).or_insert_with(|| Arc::new(Mutex::new(Mine::new()))).clone()
+    let mine = MINES.lock().unwrap_or_else(|e| e.into_inner()).entry(thread).or_insert_with(|| Arc::new(Mutex::new(Mine::new()))).clone();
+    MINE_HERE.set(Arc::as_ptr(&mine));
+    // SAFETY: as above: the table holds the `Arc` for the run.
+    unsafe { &*Arc::as_ptr(&mine) }
 }
 
 /// `f` with the calling thread's own locked (by that thread, and by the
@@ -2034,6 +2064,7 @@ impl Mine {
             return Err(Got::Refused(view));
         };
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, super::host::shift_word(&view, shift));
+        super::host::twin_settled(&view, twin(heap, slot));
         // As for a kept view ([`make_kept`]).
         let resolved = super::host::buffer_copy_by(&view)
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
@@ -2716,6 +2747,7 @@ mod tests {
         // SAFETY: a fresh reservation of ours, kept for the run.
         let at = unsafe { mem::VirtualAlloc(LOW as *const _, 3 << 16, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
         if at.is_null() {
+            eprintln!("the address {LOW:#x} is taken in this process: the test is skipped");
             return;
         }
         // SAFETY: the 192 KiB just committed.
@@ -2765,14 +2797,17 @@ mod tests {
         const MARK: u32 = u32::MAX - 1;
         let (id, found) = std::thread::spawn(|| {
             with_mine(|m| m.slots.push(MARK));
-            (u64::from(crate::host::thread_id()), with_mine(|m| m.slots.last().copied()))
+            // (Taken back at once: a slot no region has is never left to be handed out.)
+            let found = with_mine(|m| m.slots.pop());
+            (u64::from(crate::host::thread_id()), found, with_mine(|m| m.set.serial))
         })
         .join()
+        .map(|(id, found, serial)| (id, found.zip(Some(serial))))
         .expect("the thread ran");
-        assert_eq!(found, Some(MARK), "the same thread finds its own again");
+        assert_eq!(found.map(|f| f.0), Some(MARK), "the same thread finds its own again");
         let kept = MINES.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         assert!(
-            kept.is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).slots.contains(&MARK)),
+            kept.is_some_and(|m| Some(m.lock().unwrap_or_else(|e| e.into_inner()).set.serial) == found.map(|f| f.1)),
             "its own outlives the thread, in the table"
         );
         assert!(!std::mem::needs_drop::<ways::Local>());
