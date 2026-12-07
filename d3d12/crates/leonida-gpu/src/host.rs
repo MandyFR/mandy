@@ -13598,6 +13598,9 @@ mod card_mark_reset_tests {
         list.close();
         list.reset();
         assert_eq!(list.zones.mark_count(), 0);
+        // The reset list takes a new recording's first mark, with no other.
+        crate::cardzones::own(&list, "test mark");
+        assert_eq!(list.zones.mark_count(), 1);
     }
 }
 
