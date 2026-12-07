@@ -252,6 +252,10 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
   [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), the cool_fox renderer, and more;
   [d3d12/README.md](d3d12/README.md#credits) lists them, and every commit taken from elsewhere names the commit and
   its author.
+- [XCL](https://github.com/xcl-dev/xcl) (GPL-2.0-only) by ivall and the XCL team: the decoder of the console
+  CPU's instructions and the emulation of those a PC's CPU lacks are ported from it
+  (`d3d12/crates/leonida-loader/src/console_insn.rs`, the decoder unchanged), and its Direct3D 12 work was read for
+  how the same title behaves under another layer.
 - Aki-Developer: `aki-gta6/aki-runtime` (GPL-3.0), a sister port shared with the project; what was taken from it is
   listed in [d3d12/README.md](d3d12/README.md) and each commit names the `aki-runtime` commit it is from.
 - [rpf9-explorer](https://github.com/breadbbbb/rpf9-explorer) by breadbbbb: the RPF9 model, texture-pool and AWC
