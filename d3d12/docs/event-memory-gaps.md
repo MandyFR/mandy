@@ -20,8 +20,8 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   placement; `holding` finds the buffer that holds an ask, as theirs). Where ours differs: the one `Shadow` is the
   placed shape (`Shadow::fed_heap`, the card buffer in its heap at offset 0, `in_place()` true, nothing copied either way), not the model's
   `fed_copy` with `owned` and `fed` flags and its element-grid buffers (`Lines`, `on_element`), which the typed views
-  of the next line would need. Still not ported: `holding_span`, `Kept` and the thread's kept answers (the model keeps them
-  in a `thread_local` with a destructor, which this tree does not allow: a `thread_local` with a destructor is a
+  of the next line would need. Ported since ("The one Shadow, step 2" below): `holding_span`, `Kept` and the thread's
+  kept answers (the model keeps them in a `thread_local` with a destructor, which this tree does not allow: a `thread_local` with a destructor is a
   measured runtime trap (the loader's thread-exit callback takes the shared CRT's only slot, the title then aborts with
   0xC0000409 before its first frame); AGENTS.md forbids it in the runtime; ours keeps `FOUND`, weak answers by
   hash, as before),
@@ -318,7 +318,7 @@ as nothing in `Sparse::new` does).
   queue behind the mappings) and `copy_queue::behind_tiles` (the copy queue's wait for it before a copy into a piece),
   as the model's `geometry_tiles_sent` and `copies_behind_tiles`; the pieces call the second, a later step.
 - `hostmem`: the model's, with: the pool names are the English fallbacks (our core has no translation table); the
-  streamed textures' allocator heaps are counted as 0 (`crate::texheap`, D3D12 Memory Allocator: not in our layer);
+  streamed textures' allocator heaps are counted as 0 (`crate::texheap`, the vendored D3D12 Memory Allocator; see step 4 below for where it stands);
   the kept mip textures' bytes are 0 until the mip handles are ported (the next step); the title's
   write-combined heap's part has the layer's on-demand figures under `LEONIDA_EVENT_MEMORY` (the layer's `wcdemand`,
   armed by the application's detours, see "Front-end calls wired" below) and says "committed whole" otherwise; the line now ends with the card budget's text
@@ -752,7 +752,7 @@ bytes) are read now; without `LEONIDA_EVENT_MEMORY` neither exists, so the accou
   same `READY` condition as above. The model's per-thread mode is a plain-data `thread_local!` (`Cell<u8>`), which has
   no destructor and is kept.
 - **Video write-back** (`leonida-loader` `streamed`, `leonida-gpu` `texevents::video_written`, `video_skipped`): the
-  model's detour of `tex_bink_writeback_frame_planes` (its RVA, entry and the player's offsets, 1.0.2.1) is placed in
+  model's detour of the video player's frame write-back (its RVA, entry and the player's offsets, 1.0.2.1) is placed in
   `streamed::place`, where the windows are known, as the model places it after its streamed hooks. After the function,
   the player's fields decide as the model's do (no textures, not playing, set index) and the present planes go to
   `video_written`; `Host::object_send` now has its producer. Differences, imposed: the events go through the streamed
