@@ -1028,8 +1028,9 @@ those slots through a raw buffer of host view slots (`t<SLOT_TABLES>`), with a s
 a raw view begins early (`t<SLOT_SHIFTS>`). Ours makes a draw's table views itself, at the draw. This port is in three
 steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `draw.rs`). The first is done
 (`descriptor/stage.rs` whole, below); the translator is back with the first part of the binds (below); the binds' second
-part, the lists of the staged views, is not done, so nothing takes or finds a staged view yet (`take`, `find`,
-`quick`, `Live` have no caller, `stage::bound` is false, and the module keeps its `allow(dead_code)`).
+part, the lists of the staged views, is in progress (below) and not bound yet, so nothing takes or finds a staged view
+yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, and the module keeps its
+`allow(dead_code)`).
 
 - **The binds, first part (done): every table read through lists, in both modes.** The translator reads a view
   table's descriptor `i` (byte `32 i` past the table's user-data dword) as the host slot in word `i` of
@@ -1069,6 +1070,15 @@ part, the lists of the staged views, is not done, so nothing takes or finds a st
     the replay), so that every translation reads the same slots; the shader cache keys on that end as well as on the
     null slot (`shader_cache::key`, the model's).
 
+- **The binds, second part (in progress): the model's lists of the staged views, with the event memory on.** Ported
+  piece by piece, each unused until the binds take them (the last piece); with the event memory off nothing of it
+  runs and the first part's identity lists stay.
+  - The model's `Plan` and `TablePlan` (`pipeline::host`), made with each host pipeline beside what ours laid out
+    before (`Stage::plan`). Not made, ours having its own: `memory` and `structures` (our bind asks the translation's
+    root views), `biased` (`Stage::root_srvs_biased`), `structure_user` (our ray tracing structures are bound by
+    `LEONIDA_HW_RT`'s own path) and `table_used` (a stage that reads no table through lists has its sampler tables
+    made by ours, `draw::TablePlan`). `Plan::of_shader` is the model's `Plan::of` taking the translation's two parts
+    a test can give.
 - **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
   reads the constants of a table's constant view in place when they lie in the fed graphics heap
   (`table_constants`: `heapfeed::holds`, then `Constants::InHeap`, an offset in the heap view the list names), and

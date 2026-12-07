@@ -590,6 +590,250 @@ mod root_srv_direct_tests {
     }
 }
 
+/// What a bind of a stage reads of its program alone, laid out once when
+/// the host pipeline is made (`crate::draw`'s `table_lists`, the model's
+/// `Plan`). Ours keeps beside it what it laid out before (`Stage`'s root
+/// views and their biases, `Translated::tables`): the model's `memory`,
+/// `structures`, `biased`, `structure_user` and `table_used` are not made,
+/// our bind has its own for each (`State::bind`: `root_srvs` holding
+/// `SLOT_MEMORY`, `Stage::root_srv_biased`, the hardware ray tracing
+/// structures, `crate::draw::TablePlan` for the sampler tables).
+#[allow(dead_code)] // read by the binds of the lists (`crate::draw`), the last step of the port
+pub(crate) struct Plan {
+    /// It reads its view tables through lists (`t<SLOT_TABLES>`).
+    pub(crate) lists: bool,
+    /// The tables whose user-data dword the stage reads or whose entries it
+    /// names, by root parameter in order.
+    pub(crate) tables: Vec<TablePlan>,
+}
+
+/// One table of a [`Plan`].
+#[allow(dead_code)] // read by the binds of the lists (`crate::draw`), the last step of the port
+pub(crate) struct TablePlan {
+    pub(crate) slot: u8,
+    /// Its used-resource entries.
+    pub(crate) used: Vec<leonida_shader::UsedResource>,
+    /// The kind the stage names entry k as (its first used-resource entry
+    /// there), for k up to the highest entry it names.
+    pub(crate) named: Vec<Option<leonida_shader::ResourceType>>,
+    /// The entries it names, a bit each (entry k: bit k % 64 of word
+    /// k / 64): what a bind tests a list's owed entries against.
+    pub(crate) named_bits: Vec<u64>,
+    /// The views it picks by a root constant (`root_indexed_views`).
+    pub(crate) indexed: Vec<leonida_shader::resource::RootIndexedView>,
+    /// The entries the shader moves halves through (`half_views`), in order,
+    /// each once; and their dwords as the shader gives them.
+    pub(crate) halves: Vec<u32>,
+    pub(crate) half_dwords: Vec<u32>,
+    /// The entries whose dword the shader takes as a view's slot alone
+    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
+    /// `every_slot`: every entry of the table. At the others a buffer
+    /// view's bytes may be named by their place.
+    pub(crate) slot_bits: Vec<u64>,
+    pub(crate) every_slot: bool,
+    /// The constant views in the table the shader reads (`constant_reads`):
+    /// dword of the view, end of its reads at fixed offsets, reads at
+    /// computed ones. Diagnostics builds.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+impl Plan {
+    pub(crate) fn of(t: &Translated) -> Plan {
+        Plan::of_shader(&t.host, &t.used)
+    }
+
+    /// [`Plan::of`] a translation `host` whose used-resource entries are `used` (the model's `Plan::of`, which
+    /// takes the translation whole; ours is cut so that a test gives the two).
+    pub(crate) fn of_shader(host: &leonida_shader::emit::HostShader, used: &[leonida_shader::UsedResource]) -> Plan {
+        use leonida_shader::RootType;
+        use leonida_shader::emit::{EVERY_ENTRY, SLOT_TABLES};
+        let table_used: Vec<_> = used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let mut slots: Vec<u8> = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| u.slot)
+            .chain(table_used.iter().map(|u| u.slot))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let tables = slots
+            .into_iter()
+            .map(|slot| {
+                let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
+                let mut named = Vec::new();
+                for u in &used {
+                    let k = (u.table_offset_dwords / 8) as usize;
+                    if named.len() <= k {
+                        named.resize(k + 1, None);
+                    }
+                    named[k].get_or_insert(u.kind);
+                }
+                let mut named_bits = vec![0u64; named.len().div_ceil(64)];
+                for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
+                    named_bits[k / 64] |= 1 << (k % 64);
+                }
+                let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
+                let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
+                halves.sort_unstable();
+                halves.dedup();
+                TablePlan {
+                    slot,
+                    used,
+                    named,
+                    named_bits,
+                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    halves,
+                    half_dwords,
+                    slot_bits: {
+                        let mut bits = Vec::new();
+                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != EVERY_ENTRY) {
+                            let at = v.1 as usize / 64;
+                            if bits.len() <= at {
+                                bits.resize(at + 1, 0u64);
+                            }
+                            bits[at] |= 1 << (v.1 % 64);
+                        }
+                        bits
+                    },
+                    every_slot: host.slot_views.contains(&(slot, EVERY_ENTRY)),
+                    #[cfg(feature = "diagnostics")]
+                    constant_reads: host
+                        .constant_reads
+                        .iter()
+                        .filter(|r| r.0 == slot)
+                        .map(|&(_, dword, end, computed)| (dword, end, computed))
+                        .collect(),
+                }
+            })
+            .collect();
+        Plan { lists: host.root_srvs.contains(&SLOT_TABLES), tables }
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::Plan;
+    use leonida_shader::emit::{EVERY_ENTRY, HostShader, SLOT_TABLES, UserData};
+    use leonida_shader::resource::RootIndexedView;
+    use leonida_shader::{ResourceType, RootType, UsedResource};
+
+    fn shader(user_data: Vec<UserData>, root_srvs: Vec<u8>) -> HostShader {
+        HostShader {
+            stage: leonida_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs,
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            slot_views: Vec::new(),
+            constant_reads: Vec::new(),
+            mesh_out: None,
+            ray_queries: Default::default(),
+        }
+    }
+
+    fn used(kind: ResourceType, root: RootType, slot: u8, dword: u32) -> UsedResource {
+        UsedResource { kind, root, table_offset_dwords: dword, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
+    }
+
+    fn word(slot: u8, root: RootType) -> UserData {
+        UserData { index: 0, slot, root, dword: 0 }
+    }
+
+    /// The tables are those the user data reads the dword of and those whose entries the stage names, by root
+    /// parameter in order, each once; the entries of other roots are no table's. A stage reads through lists when
+    /// it reads `t<SLOT_TABLES>`.
+    #[test]
+    fn the_tables_are_those_read_or_named_in_order() {
+        let host = shader(
+            vec![word(7, RootType::Table), word(2, RootType::Constants), word(3, RootType::Table), word(7, RootType::Table)],
+            vec![SLOT_TABLES],
+        );
+        let used = [
+            used(ResourceType::Srv, RootType::Table, 5, 0),
+            used(ResourceType::Cbv, RootType::Constants, 2, 0),
+            used(ResourceType::Uav, RootType::Table, 3, 8),
+        ];
+        let plan = Plan::of_shader(&host, &used);
+        assert!(plan.lists);
+        assert_eq!(plan.tables.iter().map(|t| t.slot).collect::<Vec<_>>(), [3, 5, 7]);
+        assert_eq!(plan.tables[0].used, [used[2]]);
+        assert_eq!(plan.tables[1].used, [used[0]]);
+        assert!(plan.tables[2].used.is_empty());
+        assert!(!Plan::of_shader(&shader(Vec::new(), Vec::new()), &used).lists);
+    }
+
+    /// An entry is named as the kind of its first used-resource entry, by its place (a dword over 8); the bits say
+    /// which entries are named, past 64 too.
+    #[test]
+    fn entries_are_named_by_their_first_kind_with_a_bit_each() {
+        let host = shader(Vec::new(), vec![SLOT_TABLES]);
+        let used = [
+            used(ResourceType::Srv, RootType::Table, 1, 16),
+            used(ResourceType::Uav, RootType::Table, 1, 16 + 4),
+            used(ResourceType::Cbv, RootType::Table, 1, 0),
+            used(ResourceType::Srv, RootType::Table, 1, 8 * 70),
+        ];
+        let plan = Plan::of_shader(&host, &used);
+        let t = &plan.tables[0];
+        assert_eq!(t.named.len(), 71);
+        assert_eq!(t.named[0], Some(ResourceType::Cbv));
+        assert_eq!(t.named[1], None);
+        assert_eq!(t.named[2], Some(ResourceType::Srv), "the first entry's kind there");
+        assert_eq!(t.named[70], Some(ResourceType::Srv));
+        assert_eq!(t.named_bits, [0b101, 1 << 6]);
+    }
+
+    /// The halves are the entries of the table's half views, sorted and each once, beside their dwords as given;
+    /// the views picked by a root constant are the table's own.
+    #[test]
+    fn halves_and_picks_are_the_tables_own() {
+        let mut host = shader(vec![word(1, RootType::Table), word(2, RootType::Table)], vec![SLOT_TABLES]);
+        host.half_views = vec![(1, 24), (2, 8), (1, 8), (1, 25)];
+        let pick = |table_slot| RootIndexedView { table_slot, constant_slot: 0, constant_dword: 3, byte_offset: 32, shift: 5 };
+        host.root_indexed_views = vec![pick(2), pick(1), pick(2)];
+        let plan = Plan::of_shader(&host, &[]);
+        let [one, two] = &plan.tables[..] else { panic!("two tables") };
+        assert_eq!(one.halves, [1, 3]);
+        assert_eq!(one.half_dwords, [24, 8, 25]);
+        assert_eq!(two.halves, [1]);
+        assert_eq!(two.half_dwords, [8]);
+        assert_eq!(one.indexed, [pick(1)]);
+        assert_eq!(two.indexed, [pick(2), pick(2)]);
+    }
+
+    /// The entries a program takes as a slot alone are bits, past 64 too; the whole table's mark is `every_slot`,
+    /// not a bit.
+    #[test]
+    fn slots_alone_are_bits_and_every_entry_is_a_flag() {
+        let mut host = shader(vec![word(1, RootType::Table), word(2, RootType::Table)], vec![SLOT_TABLES]);
+        host.slot_views = vec![(1, 3), (1, 65), (2, EVERY_ENTRY)];
+        let plan = Plan::of_shader(&host, &[]);
+        let [one, two] = &plan.tables[..] else { panic!("two tables") };
+        assert_eq!(one.slot_bits, [1 << 3, 1 << 1]);
+        assert!(!one.every_slot);
+        assert!(two.slot_bits.is_empty());
+        assert!(two.every_slot);
+    }
+
+    /// Diagnostics: the constant reads of the table's views, by dword.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn constant_reads_are_the_tables_own() {
+        let mut host = shader(vec![word(1, RootType::Table), word(2, RootType::Table)], vec![SLOT_TABLES]);
+        host.constant_reads = vec![(1, 8, 64, 0), (2, 0, 16, 2), (1, 16, 32, 1)];
+        let plan = Plan::of_shader(&host, &[]);
+        assert_eq!(plan.tables[0].constant_reads, [(8, 64, 0), (16, 32, 1)]);
+        assert_eq!(plan.tables[1].constant_reads, [(0, 16, 2)]);
+    }
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -606,6 +850,9 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `LEONIDA_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// What a bind reads of the stage's program ([`Plan`]).
+    #[allow(dead_code)] // read by the binds of the lists (`crate::draw`), the last step of the port
+    pub(crate) plan: Plan,
 }
 
 impl Stage {
@@ -768,6 +1015,7 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_srvs_biased: 0,
                 root_uavs: Vec::new(),
+                plan: Plan::of(shader.translated()?),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
