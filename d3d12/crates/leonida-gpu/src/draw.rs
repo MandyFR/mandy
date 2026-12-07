@@ -1752,6 +1752,14 @@ pub(crate) struct State {
     /// The host lists the recording was continued on (cuts at waits, [`State::replay`]): a list stands in the part it
     /// was built in.
     part: u64,
+    /// The host resources of the views made at single slots of the list's own that its tables' lists name (views not
+    /// staged): held until the list has run.
+    held: Vec<lists::HeldResource>,
+    /// Single dynamic slots the list took and has not used yet, and the title heap they are of (`State::single`).
+    singles: (usize, Vec<u32>),
+    /// The raw view of each scratch chunk that holds lists, by the title heap and the chunk's buffer: its dynamic slot;
+    /// under chunk 0, the slot that reads zeros for null constant views (`State::null_constants`).
+    list_views: std::collections::HashMap<(usize, usize), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 /// A buffer of 256 zeros on the card, for the empty indirect executions of `LEONIDA_EXP_EMPTY_INDIRECT`
@@ -1884,8 +1892,11 @@ impl State {
         // (The one-view tables of root views were among the slots.)
         self.invalidate_roots();
         // The lists name the slots given back: built again at their next bind (the tables stay described).
+        self.held.clear();
         self.table_slots.iter_mut().flatten().for_each(|s| s.built.made = false);
         self.persistent.iter_mut().for_each(|b| b.made = false);
+        self.singles.1.clear();
+        self.list_views.clear();
         self.tables_gone = true;
     }
 }

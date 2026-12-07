@@ -91,8 +91,7 @@ pub(crate) struct Reserved {
     /// (`leonida_shader::emit::set_view_title_limit`).
     pub(crate) title_limit: u32,
     /// The heap view (`leonida_shader::emit::heap_view_slot`, the slot after `title_limit`), null until a list
-    /// names bytes in it.
-    #[allow(dead_code)] // made by the binds' second part (`HostHeap::heap_view`), not yet
+    /// names bytes in it (`host::HostHeap::heap_view`).
     pub(crate) heap_view: u32,
 }
 

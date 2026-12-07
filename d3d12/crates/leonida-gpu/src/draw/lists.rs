@@ -12,6 +12,13 @@ use crate::descriptor::View;
 use crate::host::HostList;
 use crate::tablefill::Described;
 
+macro_rules! once {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!($($arg)*));
+    }};
+}
+
 /// What a later use of a view made readable needs in the same list
 /// ([`readable_staged`]'s answer): nothing until the list's refreshes are emptied, for
 /// a read ([`Steady::Read`]) or any use ([`Steady::Any`]: a view of
@@ -605,6 +612,93 @@ impl Built {
     /// Whether the entry at slot `k` of the table is owed.
     pub(super) fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+    }
+}
+
+/// The host resource of a view made at a single slot of a list's own
+/// (`State::held`).
+pub(super) struct HeldResource(#[allow(dead_code)] windows::Win32::Graphics::Direct3D12::ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for HeldResource {}
+
+impl super::State {
+    /// Room for `n` words of lists in `list`'s scratch memory: the chunk
+    /// they lie in (its buffer, as a number), their byte offset there and
+    /// their CPU address. The chunk's raw view, what a stage reads its
+    /// lists through (`t<SLOT_TABLES>`), is made at a single slot of the
+    /// list's own when a list first lies in the chunk. None without scratch
+    /// memory or a free slot. The model's; ours' buffer is counted where the
+    /// model's is lent (`HostList::scratch_view`).
+    pub(super) fn place(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        n: usize,
+    ) -> Option<(usize, u64, *mut u32)> {
+        use windows::core::Interface;
+        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+            once!("draw: dropped, no scratch memory for a stage's table lists");
+            return None;
+        };
+        let chunk = buffer.as_raw() as usize;
+        if !self.list_views.contains_key(&(heap_key, chunk)) {
+            let view = self.single(heap_key, host)?;
+            // SAFETY: a live buffer.
+            let width = unsafe { buffer.GetDesc() }.Width;
+            host.raw_at(view, &buffer, 0, width);
+            self.list_views.insert((heap_key, chunk), view);
+        }
+        Some((chunk, offset, to.cast()))
+    }
+
+    /// `words` written into `list`'s scratch memory ([`State::place`]):
+    /// their chunk and byte offset.
+    pub(super) fn put(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        words: &[u32],
+    ) -> Option<(usize, u64)> {
+        let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
+        // SAFETY: room for these words of the list's scratch memory, which
+        // nothing else writes.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        Some((chunk, offset))
+    }
+
+    /// The slot of the list's own, in the view heap `heap_key`, that reads
+    /// zeros as a raw view: what a table's null constant view is read
+    /// through. Made at the list's first such entry, held with its other
+    /// dynamic slots; kept in `list_views` under no chunk.
+    pub(super) fn null_constants(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        if let Some(&index) = self.list_views.get(&(heap_key, 0)) {
+            return Some(index);
+        }
+        let index = self.single(heap_key, host)?;
+        host.null_raw_at(index);
+        self.list_views.insert((heap_key, 0), index);
+        Some(index)
+    }
+
+    /// A single dynamic slot of the view heap `heap_key`
+    /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
+    /// list's other dynamic slots until its submission has run.
+    pub(super) fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        if self.singles.0 != heap_key {
+            self.singles = (heap_key, Vec::new());
+        }
+        if let Some(index) = self.singles.1.pop() {
+            return Some(index);
+        }
+        let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
+            Some(first) => (first, SINGLES_AT_ONCE),
+            None => (host.dynamic(1)?, 1),
+        };
+        self.dynamic.push((heap_key, host.id(), first, n));
+        self.singles.1.extend((first + 1..first + n).rev());
+        Some(first)
     }
 }
 

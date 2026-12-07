@@ -287,3 +287,77 @@ fn a_root_slot_takes_what_describes_its_table() {
     assert_eq!(state.table_slots[1][0].described, Described::Transient(layout), "the compute side's own");
     crate::event_memory::ON_IN_TEST.set(false);
 }
+
+/// A list's single slots are taken sixteen at a time, each run held with its dynamic slots, and given back when the
+/// list has run, with the views of its chunks and its null constants' slot.
+#[test]
+fn single_slots_are_taken_sixteen_at_a_time_and_given_back() {
+    let Some(_) = crate::host::host() else {
+        return; // no host GPU
+    };
+    let h = crate::descriptor::test_heap(0, 4, true);
+    let Some(host) = crate::descriptor::heap(h).host() else {
+        return;
+    };
+    let key = h as usize;
+    let mut state = super::super::State::default();
+    let taken: Vec<u32> = (0..17).filter_map(|_| state.single(key, host)).collect();
+    assert_eq!(taken.len(), 17);
+    let mut distinct = taken.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 17, "each slot once");
+    assert!(taken.iter().all(|&i| i >= host.count()), "past the title's slots");
+    assert_eq!(state.dynamic.iter().map(|d| d.3).collect::<Vec<_>>(), [16, 16], "two runs of sixteen");
+    assert_eq!(taken[1], taken[0] + 1, "in order within a run");
+    let null = state.null_constants(key, host).expect("a slot");
+    assert_eq!(state.null_constants(key, host), Some(null), "one a list");
+    state.tables_done();
+    assert!(state.dynamic.is_empty() && state.singles.1.is_empty() && state.list_views.is_empty());
+}
+
+/// Lists put in a list's scratch memory lie in a chunk read through one raw view of the whole chunk at a single slot
+/// of the list's (made once a chunk); their words are where `place` says; the null constants' slot is a raw view of
+/// nothing.
+#[test]
+fn lists_lie_in_a_chunk_read_through_one_raw_view() {
+    let Some(device) = crate::host::host() else {
+        return; // no host GPU
+    };
+    let h = crate::descriptor::test_heap(0, 4, true);
+    let Some(host) = crate::descriptor::heap(h).host() else {
+        return;
+    };
+    let key = h as usize;
+    let list = device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    let (chunk, offset) = state.put(&list, key, host, &[7, 8, 9]).expect("room");
+    let (again, at) = state.put(&list, key, host, &[10]).expect("room");
+    assert_eq!(again, chunk, "the same chunk");
+    assert!(at >= offset + 12, "after the first");
+    assert_eq!(state.list_views.len(), 1, "one view a chunk");
+    let (_, _, to) = state.place(&list, key, host, 2).expect("room");
+    // SAFETY: room for two words of the list's scratch memory, ours.
+    unsafe { to.copy_from_nonoverlapping([11u32, 12].as_ptr(), 2) };
+    // SAFETY: as above, read back.
+    assert_eq!(unsafe { [to.read(), to.add(1).read()] }, [11, 12]);
+    // The view of the chunk, against a raw view of the whole chunk made at another slot.
+    let view = state.list_views[&(key, chunk)];
+    let (buffer, ..) = list.scratch_view(4).expect("room");
+    use windows::core::Interface;
+    assert_eq!(buffer.as_raw() as usize, chunk, "the same chunk again");
+    // SAFETY: a live buffer.
+    let width = unsafe { buffer.GetDesc() }.Width;
+    let (reference, null_reference) = (state.single(key, host).expect("a slot"), state.single(key, host).expect("a slot"));
+    host.raw_at(reference, &buffer, 0, width);
+    host.null_raw_at(null_reference);
+    let null = state.null_constants(key, host).expect("a slot");
+    let bytes = |slot: u32| host.slot_bytes_for_test(slot);
+    if let (Some(v), Some(r), Some(n), Some(nr)) = (bytes(view), bytes(reference), bytes(null), bytes(null_reference)) {
+        assert_eq!(v, r, "a raw view of the whole chunk");
+        assert_eq!(n, nr, "a raw view of nothing");
+        assert_ne!(v, n);
+    }
+    state.tables_done();
+    list.close();
+}

@@ -451,6 +451,15 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static std::sync::Arc<
     FED.get()
 }
 
+/// The fed heap's card buffer, the title address of its first byte and its bytes, once it is made (the model's
+/// `card_buffer`): the buffer of [`FED`]'s copy, placed from the fed part's start (`fed_for`).
+#[allow(dead_code)] // asked by the heap view (`crate::descriptor::host::HostHeap::heap_view`), the next step of the port
+pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
+    let fed = FED.get()?;
+    let (start, len) = fed.span();
+    Some((fed.card_buffer().clone(), start, len))
+}
+
 /// Whether title memory `[at, at + len)` lies in the fed heap (two loads).
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);

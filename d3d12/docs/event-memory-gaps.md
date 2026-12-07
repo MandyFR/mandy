@@ -1127,6 +1127,16 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
     (`State::table_side`, as `roots_ref`); the counts of `Sight` (diagnostics) have a line of their own
     (`draw::lists_line`, among the frame lines with the event memory on), where the model counts them among its
     draw's counts (`drawstat`), which ours has not.
+  - The slots a list makes of its own, the model's: `HostHeap::title_null` (the null slot a list names for an entry of
+    no view: ours is `Reserved::title_limit`, the end of the title's slots where a pick from the heap stops, the
+    model's the slot before its first dynamic one), `make_held` (a single slot made from a view, the slot keeping
+    nothing: the list holds the resource, `State::held`; the making is ours' `make_at`'s, strides word and all),
+    `make_null_for`, `heap_view` (a raw view of the fed heap's card buffer, `heapfeed::card_buffer`, made once at
+    `Reserved::heap_view`, which is `leonida_shader::emit::heap_view_slot`, where the model's is its first dynamic
+    slot; `heap_view_of` takes the card buffer for a test), and the state's `held`, `singles`, `list_views` with
+    `single`, `null_constants`, `place`, `put` (`draw::lists`), all given back at `tables_done`. `HostList::scratch_view`
+    is the model's, its buffer counted where the model's is lent (a reference taken and given back at each place of
+    lists, which the model spares the recording threads: a perf debt, small beside a list's build).
 - **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
   reads the constants of a table's constant view in place when they lie in the fed graphics heap
   (`table_constants`: `heapfeed::holds`, then `Constants::InHeap`, an offset in the heap view the list names), and

@@ -12637,6 +12637,14 @@ impl HostList {
         Some((buffer?, base + at, data))
     }
 
+    /// As [`HostList::scratch`], for a view of the bytes: the buffer they are in, their offset there, the host GPU
+    /// address and the CPU pointer (the model's; its buffer is lent, ours counted). The list holds the buffer until
+    /// it is reset.
+    pub(crate) fn scratch_view(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
+        let (base, at, data, buffer) = self.scratch_piece(len, true)?;
+        Some((buffer?, at, base + at, data))
+    }
+
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {

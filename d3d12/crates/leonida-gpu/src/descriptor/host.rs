@@ -369,6 +369,9 @@ pub(crate) struct HostHeap {
     strides_held: Box<[std::sync::atomic::AtomicU32]>,
     /// Whether the heap has the raw view of the lists of view slots in its [`Reserved::lists`] slot.
     lists: bool,
+    /// The heap view ([`HostHeap::heap_view`]): the title memory it shows, start and end (0: not made yet), and
+    /// whether its making was tried, under its lock.
+    heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2893,6 +2896,7 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
             lists: false,
+            heap_view: Default::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -4858,6 +4862,115 @@ impl HostHeap {
         }
     }
 
+    /// Where the `size` bytes at title address `address` (a table's
+    /// constant view's constants, a buffer view's bytes) lie in the heap
+    /// view, in units of 16 bytes, if they lie in it on 16 bytes: what a
+    /// list's dword names with `leonida_shader::emit::CONSTANTS_IN_HEAP`
+    /// or `BYTES_IN_HEAP`.
+    ///
+    /// The heap view is a raw view of the title's graphics heap fed in the
+    /// card's memory (`crate::heapfeed`: its card buffer, from the heap's
+    /// title buffer's start), at the slot after the end of the title's slots
+    /// (`leonida_shader::emit::heap_view_slot`, the same number in every
+    /// translated shader; ours is [`Reserved::heap_view`], where the model's
+    /// is its first dynamic slot). It is made once, at the first ask after the
+    /// card buffer is made, and never made again or let go: an offset a list
+    /// names stands for the run. Memory outside it has no offset (none),
+    /// nor has any memory before the card buffer is made, when the heap is
+    /// not fed, or when the slot is not the one shaders know. The model's.
+    #[allow(dead_code)] // asked by the entries of the lists, the next step of the port
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        self.heap_view_of(address, size, crate::heapfeed::card_buffer)
+    }
+
+    /// [`HostHeap::heap_view`] of the card buffer `card` gives (the buffer, the title address of its first byte, its
+    /// bytes), asked at the making.
+    pub(super) fn heap_view_of(
+        &self,
+        address: u64,
+        size: u32,
+        card: impl FnOnce() -> Option<(ID3D12Resource, u64, u64)>,
+    ) -> Option<u32> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let (range, tried) = &self.heap_view;
+        let within = |start: u64, end: u64| {
+            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
+                .then(|| ((address - start) / 16) as u32)
+        };
+        // (The end is stored last: with it, the start is there.)
+        let end = range[1].load(Acquire);
+        let start = range[0].load(Acquire);
+        if end != 0 {
+            return within(start, end);
+        }
+        if self.sampler || !self.lists {
+            return None;
+        }
+        let slot = reserved_slots(leonida_shader::emit::view_heap_limit()).heap_view;
+        if slot != leonida_shader::emit::heap_view_slot() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "heap view: none in a view heap whose slot for it {slot} is not the slot shaders read it at ({}),                      its tables' constants are read through views made at each bind",
+                    leonida_shader::emit::heap_view_slot()
+                );
+            });
+            return None;
+        }
+        let mut tried = tried.lock().unwrap_or_else(|e| e.into_inner());
+        if *tried {
+            let (end, start) = (range[1].load(Acquire), range[0].load(Acquire));
+            return if end != 0 { within(start, end) } else { None };
+        }
+        // The heap fed in the card's memory (`crate::heapfeed`): a raw view
+        // of its card buffer, from the heap's title buffer's start. Its
+        // callers ask only for bytes of a fed copy, so the card buffer is
+        // made; none if it is not (a later ask makes the view).
+        let (buffer, from, len) = card()?;
+        *tried = true;
+        let len = len.min(leonida_shader::emit::CONSTANTS_REACH);
+        self.raw_at(slot, &buffer, 0, len);
+        tracing::debug!(
+            "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at              view heap slot {slot}; tables' constants there are read through it by offset"
+        );
+        range[0].store(from, Release);
+        range[1].store(from + len, Release);
+        within(from, from + len)
+    }
+
+    /// The null slot that ends the title's slots in a view heap, what a
+    /// list's entry of no view names: ours is [`Reserved::title_limit`], where a pick from the heap stops (the
+    /// model's is the slot before its first dynamic one).
+    pub(crate) fn title_null(&self) -> u32 {
+        reserved_slots(leonida_shader::emit::view_heap_limit()).title_limit
+    }
+
+    /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
+    /// shows, for the list to hold (the slot keeps nothing). The model's; the making is ours' [`HostHeap::make_at`]'s.
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+        let kept = make_twinned_info(view, self.at(index), self.twin(index)).0;
+        let bias = take_twin_bias();
+        let is_made = kept.is_some();
+        self.write_stride(index, if is_made { with_twin_bias(view_stride_word(view), bias) } else { 0 });
+        if !is_made {
+            null_for(view, self.at(index));
+        }
+        self.put(index);
+        self.twin_made(index, is_made && twinned(view));
+        self.keep(index, None);
+        kept.flatten()
+    }
+
+    /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
+    /// kind `view` is. The model's.
+    pub(crate) fn make_null_for(&self, index: u32, view: &View) {
+        null_for(view, self.at(index));
+        self.put(index);
+        self.write_stride(index, 0);
+        self.clear_twin(index);
+        self.keep(index, None);
+    }
+
     /// The shader-visible handle of the raw view of the lists of view slots, the one-view table a stage reads its
     /// tables through (`t<SLOT_TABLES>`, [`Reserved::lists`]); none in a heap without it.
     pub(crate) fn lists_handle(&self) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -5007,6 +5120,13 @@ impl HostHeap {
         };
         // SAFETY: a slot of our heap, and one of this thread's heap slots.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
+    }
+
+    /// For the tests: the bytes of slot `index` as the processor reads them (none where it cannot).
+    #[cfg(test)]
+    pub(crate) fn slot_bytes_for_test(&self, index: u32) -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; self.step as usize];
+        crate::host::read_into(self.cpu(index).ptr as *const u8, &mut bytes).then_some(bytes)
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -8175,6 +8295,89 @@ mod tests {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), at) };
         slot_bytes(at, step)
+    }
+
+    /// The null slot a list names for an entry of no view is the end of the title's slots, which is null.
+    #[test]
+    fn a_lists_null_slot_is_the_end_of_the_titles_slots() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let null = leonida_shader::emit::view_heap_limit();
+        assert_eq!(heap.title_null(), reserved_slots(null).title_limit);
+        let step = heap.step as usize;
+        let _ = host;
+        let (Some(at), Some(nothing)) = (slot_bytes(heap.cpu(heap.title_null()), step), slot_bytes(heap.cpu(null), step)) else {
+            return; // descriptors the processor cannot read here
+        };
+        assert_eq!(at, nothing);
+    }
+
+    /// The heap view is a raw view of the fed heap's card buffer from its first byte, at the slot shaders read it at
+    /// (`Reserved::heap_view`), made at the first ask once the card buffer is there and never again; it names bytes on
+    /// 16 bytes inside it by their offset in units of 16 bytes, and nothing else. A sampler heap has none.
+    #[test]
+    fn the_heap_view_names_the_fed_heaps_bytes_by_their_offset() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let (Some(heap), Some(samplers)) = (HostHeap::new(false, 4), HostHeap::new(true, 4)) else {
+            return;
+        };
+        let Some((buffer, _)) = host.upload_buffer(1 << 16) else {
+            return;
+        };
+        let from = 0x7ff0_0001_0000u64;
+        assert_eq!(heap.heap_view_of(from, 16, || None), None, "no card buffer yet");
+        assert_eq!(samplers.heap_view_of(from, 16, || Some((buffer.clone(), from, 1 << 16))), None, "a sampler heap");
+        assert_eq!(heap.heap_view_of(from + 0x120, 64, || Some((buffer.clone(), from, 1 << 16))), Some(0x12));
+        let made_again = || -> Option<(ID3D12Resource, u64, u64)> { panic!("the heap view made again") };
+        assert_eq!(heap.heap_view_of(from, 16, made_again), Some(0));
+        assert_eq!(heap.heap_view_of(from + 8, 16, made_again), None, "off 16 bytes");
+        assert_eq!(heap.heap_view_of(from + (1 << 16) - 16, 16, made_again), Some(((1 << 16) - 16) / 16), "the last 16");
+        assert_eq!(heap.heap_view_of(from + (1 << 16) - 16, 32, made_again), None, "past its end");
+        assert_eq!(heap.heap_view_of(from - 16, 16, made_again), None, "before it");
+        let step = heap.step as usize;
+        let slot = reserved_slots(leonida_shader::emit::view_heap_limit()).heap_view;
+        assert_eq!(slot, leonida_shader::emit::heap_view_slot());
+        let (Some(view), Some(want)) = (slot_bytes(heap.cpu(slot), step), raw_view_bytes(host, &buffer, 0, (1 << 16) / 4, step))
+        else {
+            return; // descriptors the processor cannot read here
+        };
+        assert_eq!(view, want, "a raw view of the whole card buffer");
+    }
+
+    /// A single slot made from a view the host cannot make holds the null view of its kind, as one made null for it,
+    /// whatever it showed before, and gives no resource.
+    #[test]
+    fn a_single_slot_of_no_view_is_null_for_its_kind() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let (Some(heap), Some((buffer, _))) = (HostHeap::new(false, 4), host.upload_buffer(256)) else {
+            return;
+        };
+        let Some(at) = heap.dynamic(3) else {
+            return;
+        };
+        for slot in at..at + 3 {
+            heap.raw_at(slot, &buffer, 0, 256);
+        }
+        // A 2D texture's view of nothing.
+        let view = View::Shader(0, Some([28, 4, 5768, 0, 0, 1, 0, 0, 0, 0]));
+        assert!(heap.make_held(at, &view).is_none());
+        heap.make_null_for(at + 1, &view);
+        let step = heap.step as usize;
+        let bytes = |slot| slot_bytes(heap.cpu(slot), step);
+        let (Some(held), Some(null), Some(before)) = (bytes(at), bytes(at + 1), bytes(at + 2)) else {
+            return; // descriptors the processor cannot read here
+        };
+        assert_ne!(null, before, "(a null view is not the raw view it replaced)");
+        assert_eq!(held, null);
+        heap.release(at, 3);
     }
 
     /// The lists' slot of a view heap (`Reserved::lists`) holds a raw view of the
