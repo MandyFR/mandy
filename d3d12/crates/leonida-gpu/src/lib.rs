@@ -22,6 +22,8 @@
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(windows)]
+mod antilag;
+#[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

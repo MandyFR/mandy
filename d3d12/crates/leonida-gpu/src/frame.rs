@@ -489,6 +489,9 @@ pub(crate) extern "system" fn wait(
         // (its sleep and simulation start with `LEONIDA_FG_MARKERS=1`).
         #[cfg(windows)]
         crate::fg::frame_begins();
+        // Leonida: `LEONIDA_ANTILAG2`: the driver's call for the frame, made where the frame begins.
+        #[cfg(windows)]
+        crate::antilag::frame_begins();
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         if !token.is_null() {

@@ -1584,6 +1584,8 @@ fn create() -> windows::core::Result<Host> {
         // The listed static samplers, before anything else makes one: their
         // places in the driver's table are then the same in every run.
         crate::pipeline::places::start(&device);
+        // `LEONIDA_ANTILAG2`: asked for with the device made, the driver's DLLs loaded with it.
+        crate::antilag::start(&device);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
