@@ -182,7 +182,10 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
     // What the written byte is in now: the creation holding it, the buffer
     // object there, whether a write lock is open over it. Each lock is
     // taken alone (the guards' is not held: `crate::watch`'s handler lets
-    // it go first), as the hooks take them.
+    // it go first), as the hooks take them. These tables are leaf locks
+    // here: the hooks hold them only while reading or updating their own
+    // state, never while writing title memory, so a fault cannot re-enter
+    // this handler still holding one of them.
     let desc = crate::event_bufobj::seen::holding(at);
     let object = crate::event_bufobj::holding(at);
     // An object in the class counts its own write locks; one that left it

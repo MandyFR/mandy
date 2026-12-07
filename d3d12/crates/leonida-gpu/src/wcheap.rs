@@ -369,8 +369,9 @@ fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
 }
 
 /// Whether the title has a write lock open at `at` in the write-combined
-/// heap (`crate::writers` names the byte at a fault).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // used by `crate::writers` (diagnostics)
+/// heap (`crate::writers` names the byte at a fault). Only the diagnostics
+/// writers report asks.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn lock_open_at(at: usize) -> bool {
     let open = open();
     open.range(..=at).next_back().is_some_and(|(_, o)| at < o.end)

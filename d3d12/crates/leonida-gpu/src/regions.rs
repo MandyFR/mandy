@@ -39,8 +39,8 @@ fn owned_map() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, (usize, Ow
 }
 
 /// The base of the reservation holding `address` (the taken buffer there),
-/// or 0 when it lies in none.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // used by `crate::writers` (diagnostics)
+/// or 0 when it lies in none. Only the diagnostics writers report names it.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn base_of(address: usize) -> usize {
     if !ANY_OWNED.load(Relaxed) {
         return 0;
@@ -300,6 +300,18 @@ mod tests {
         assert!(untake(at) && !untake(at));
         assert!(!owned(at, 1) && owned(at + 0x1000, 1));
         assert!(untake(at + 0x1000));
+    }
+
+    #[test]
+    #[cfg(feature = "diagnostics")]
+    fn base_of_names_the_taken_buffer_holding_an_address() {
+        // Addresses no other test uses.
+        let at = 0x7300_0000_0000usize;
+        assert!(take(at, 0x2000));
+        assert_eq!(base_of(at), at);
+        assert_eq!(base_of(at + 0x1fff), at);
+        assert_eq!(base_of(at + 0x2000), 0);
+        assert!(untake(at));
     }
 
     #[test]

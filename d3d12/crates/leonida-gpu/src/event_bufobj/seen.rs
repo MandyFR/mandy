@@ -56,8 +56,8 @@ struct Creation {
     flags: Option<(u16, u16, bool)>,
 }
 
-/// A creation seen in the two heaps, as the finders (`crate::writers`'
-/// fault tables, not ported yet) name it.
+/// A creation seen in the two heaps, as the fault tables of
+/// `crate::writers` name it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Desc {
     pub(crate) start: usize,
