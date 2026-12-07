@@ -266,7 +266,8 @@ without the switch nothing is placed). Where ours differs from the model followe
     this port has: the mip handles' copies, the texture events' uploads and the uploads into texture
     objects (`host/texsend`), the readback objects' bytes (`objfeed`), the card copies brought up to date, the copies
     between card copies and the compare (`Host::card_before`), the state preludes, the copies back behind the lists
-    and the present's copy. `behind` is put for the graphics queue's wait for the copy queue (`WAIT_COPY`,
+    and the present's copy; a title list's twin copies of depth textures are named on the list itself
+    (`HostList::twin_copy`, `own`). `behind` is put for the graphics queue's wait for the copy queue (`WAIT_COPY`,
     `copy_queue::behind`); the submission's `Sending` is taken by the thread that queues its lists, just before
     its `ExecuteCommandLists` (`dispatch_late_lists`; a `SendingAt` cell carries it to a flight sent by the sender),
     so the wait is the submission's own; the wait bits are per sending thread, as a thread prepares and sends one

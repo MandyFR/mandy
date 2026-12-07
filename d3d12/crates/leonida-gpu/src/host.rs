@@ -11945,6 +11945,7 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        crate::cardzones::own(self, "layer: depth textures and their twins");
         let (from, to) = if colour {
             (depth, &twin.colour)
         } else {
