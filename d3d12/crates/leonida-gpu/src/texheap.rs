@@ -39,11 +39,10 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
-use windows::core::{HRESULT, Interface};
+use windows::core::{GUID, HRESULT, Interface};
 
 #[cfg(d3d12ma)]
 unsafe extern "C" {
@@ -55,6 +54,7 @@ unsafe extern "C" {
         state: i32,
         grow: i32,
         texture: *mut *mut c_void,
+        heap: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
@@ -83,6 +83,7 @@ mod absent {
         _: *const D3D12_RESOURCE_DESC,
         _: i32,
         _: i32,
+        _: *mut *mut c_void,
         _: *mut *mut c_void,
         _: *mut u64,
         _: *mut u32,
@@ -169,7 +170,8 @@ pub(crate) fn present(host: &crate::host::Host) -> bool {
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
-/// it.
+/// it; `None` too where the heap it is in could not be waited for until it
+/// is mapped ([`mapped_once`]).
 #[track_caller]
 pub(crate) fn texture(
     host: &crate::host::Host,
@@ -177,10 +179,9 @@ pub(crate) fn texture(
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let allocator = allocator(host)?;
-    let mut texture = std::ptr::null_mut();
+    let (mut texture, mut heap) = (std::ptr::null_mut(), std::ptr::null_mut());
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
-    let heaps_before = heap_bytes(allocator);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -191,6 +192,7 @@ pub(crate) fn texture(
             state.0,
             grow.into(),
             &mut texture,
+            &mut heap,
             &mut bytes,
             &mut how,
             &mut saved,
@@ -207,6 +209,19 @@ pub(crate) fn texture(
         });
         return None;
     }
+    // SAFETY: a reference the call gave us.
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    // The shim gives the heap with every texture; without one, the texture is let go.
+    if heap.is_null() {
+        return None;
+    }
+    // SAFETY: the heap the texture is in, with a reference for us to release.
+    let heap = unsafe { ID3D12Heap::from_raw(heap) };
+    // A texture is counted once it is handed out: one whose heap's wait failed is let go first.
+    if let Err(e) = mapped_once(host, &heap) {
+        tracing::warn!(error = %e, "placed textures: a heap of host textures is not mapped: its texture is not made");
+        return None;
+    }
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
@@ -218,40 +233,33 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
-    // SAFETY: a reference the call gave us.
-    let texture = unsafe { ID3D12Resource::from_raw(texture) };
-    if let Err(e) = mapped_if_new(host, heap_bytes(allocator) > heaps_before) {
-        tracing::warn!(error = %e, "placed textures: a new heap of host textures is not mapped: its texture is not made");
-        return None;
-    }
     Some(texture)
 }
 
-/// The bytes of the allocator's heaps on the card ([`bytes`]' first figure).
-fn heap_bytes(allocator: &Allocator) -> u64 {
-    let (mut heaps, mut taken) = (0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
-    heaps
-}
+/// Ours' mark on a heap waited for until it is mapped ([`mapped_once`]): its private data.
+const MAPPED_MARK: GUID = GUID::from_u128(0x5f1d_8a3e_c24b_4b97_a0e6_7c3b_91d2_4e58);
 
-/// The waits for a new heap's mapping running now ([`mapped_if_new`]).
-static MAPPING: AtomicU64 = AtomicU64::new(0);
-
-/// Ours, not the model's: a texture is handed out only once the memory it is in is mapped into the card's address
+/// Ours, not the model's: a texture is handed out only once the heap it is in is mapped into the card's address
 /// space (`crate::host::mapped`; `LEONIDA_WAIT_RESIDENT=0`: not), as ours' blocks and committed textures are. Lists
 /// sent before a heap is made read our view heaps as they are: a slot made with a texture in the new heap is a page
-/// fault for them until the heap is mapped (`crate::host` `wait_resident`). `grew`: the heaps' bytes grew across
-/// this texture's making, a heap was made (the allocator's own count, a texture's heap of its own with them). A
-/// texture placed while another making waits for its heap waits too: it may be in that heap.
-fn mapped_if_new(host: &crate::host::Host, grew: bool) -> windows::core::Result<()> {
-    if !grew {
-        return if MAPPING.load(Relaxed) == 0 { Ok(()) } else { crate::host::mapped(&host.device) };
+/// fault for them until the heap is mapped (`crate::host` `wait_resident`: the device losses of 2026-11-25).
+///
+/// Each heap is waited for once, at the first placement in it that finds it without ours' mark, and marked after
+/// the wait. So the decision is the heap's own: a texture another thread places in a new heap before its maker has
+/// waited finds no mark and waits itself, and a heap given back and another made at its address is a new object
+/// with no mark. (A count of the heaps' bytes across a making, the first way of this, missed both: the bytes had
+/// grown already for the other thread, and a heap given back meanwhile hid the growth.) The wait is a copy sent to a
+/// queue after the heap was made, so it covers the heap whichever placement waits.
+fn mapped_once(host: &crate::host::Host, heap: &ID3D12Heap) -> windows::core::Result<()> {
+    let mut size = 0u32;
+    // SAFETY: a size query on a live object; no data is asked for.
+    if unsafe { heap.GetPrivateData(&MAPPED_MARK, &mut size, None) }.is_ok() && size > 0 {
+        return Ok(());
     }
-    MAPPING.fetch_add(1, Relaxed);
-    let mapped = crate::host::mapped(&host.device);
-    MAPPING.fetch_sub(1, Relaxed);
-    mapped
+    crate::host::mapped(&host.device)?;
+    let mark = 1u8;
+    // SAFETY: one byte of ours, which the host copies.
+    unsafe { heap.SetPrivateData(&MAPPED_MARK, 1, Some((&raw const mark).cast())) }
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -284,7 +292,49 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::no_allocator_line;
+    use super::{mapped_once, no_allocator_line};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+        ID3D12Heap,
+    };
+
+    /// A heap of 64 KiB of the card's memory, made by the test.
+    fn heap(host: &crate::host::Host) -> ID3D12Heap {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: 64 << 10,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { host.device.CreateHeap(&desc, &mut heap) }.expect("a heap");
+        heap.expect("a heap")
+    }
+
+    /// Each heap a texture is placed in is waited for until it is mapped,
+    /// once (`crate::host::mapped`): the first placement in it asks, the
+    /// next ones do not, and a heap made later asks again, whatever address
+    /// it has (the mark is the heap's own private data).
+    #[test]
+    fn a_heap_is_waited_for_once_until_it_is_mapped() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
+        let asked = || crate::host::MAPPED_ASKED.get();
+        let first = heap(host);
+        let before = asked();
+        mapped_once(host, &first).expect("waited");
+        assert_eq!(asked() - before, 1, "a heap nothing was placed in yet is waited for");
+        mapped_once(host, &first).expect("waited");
+        mapped_once(host, &first).expect("waited");
+        assert_eq!(asked() - before, 1, "a heap waited for once is not waited for again");
+        drop(first);
+        let second = heap(host);
+        mapped_once(host, &second).expect("waited");
+        assert_eq!(asked() - before, 2, "a heap made after is waited for, at whatever address");
+    }
 
     /// Without the allocator the placed textures are still made, as the
     /// title's own are (`crate::resource::placed_host_texture`): the line

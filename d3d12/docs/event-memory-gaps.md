@@ -820,19 +820,26 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
     have no texture for any placed view.
   - The model also notes the texture for its reports of host objects (`host::note_texture`); ours has none (`host`,
     no private data on host objects, as for `watch_shown` above).
-  - A heap made for a placed texture is waited for until it is mapped into the card's address space before the
-    texture is handed out (`texheap::texture` calls `host::mapped`, as ours' blocks and committed textures did on the
-    old path; `LEONIDA_WAIT_RESIDENT=0`: not). The model does not wait. Ours' runtime has to: lists sent before a heap
-    is made read our view heaps as they are, so a slot made with a texture in the new heap is a page fault for them
-    until the heap is mapped (the device losses that `host::wait_resident` tells of). A heap made is seen as the
-    heaps' bytes grown across the making (the allocator's own count, which takes in a texture's heap of its own); a
-    texture another thread places while such a wait runs waits too, since it may be in that heap.
+  - Each heap placed textures are cut from is waited for until it is mapped into the card's address space before a
+    texture in it is handed out (`texheap::mapped_once` calls `host::mapped`, as ours' blocks and committed textures
+    did on the old path; `LEONIDA_WAIT_RESIDENT=0`: not). The model does not wait. Ours' runtime has to: lists sent
+    before a heap is made read our view heaps as they are, so a slot made with a texture in the new heap is a page
+    fault for them until the heap is mapped (the device losses that `host::wait_resident` tells of). The decision is
+    the heap's own: the allocator shim also gives the heap a texture is placed in (`d3d12ma_texture`'s `heap`, an out
+    parameter of ours), and a heap with no mark of ours (its private data, a GUID) is waited for, then marked. So the
+    first placement in a heap waits, on whatever thread, and later ones do not; a heap made at the address of one
+    given back is a new object with no mark. A first version counted the heaps' bytes across a making and missed two
+    cases: a texture another thread placed in the new heap before its maker waited (the bytes had grown already for
+    it), and a heap given back between the two reads, which hid the growth. A texture whose heap's wait fails is let
+    go before the budget's counts and the made memory's note count it.
   - Where there is no allocator, the line says the textures are made as the title's own are (info for a build
     without it, warn where the host refused it): the model's line said none is made, which is its behaviour.
 - Tests: `resource` `a_placed_texture_is_cut_from_the_texture_heap` (on the card the test's host takes; red before:
   `texheap::bytes` none; it also compares the made description with `placed_host_desc`, the invariant `texevents`
   counts as made unlike), `a_texture_in_a_new_heap_is_handed_out_once_the_heap_is_mapped` (red before the wait),
-  `texheap` `the_line_without_an_allocator_says_the_textures_are_made_as_before`,
+  `a_texture_in_a_heap_waited_for_already_is_handed_out_with_no_wait` (a guard; these three hold one test mutex, as
+  they read the allocator's counts for the whole process), `texheap` `a_heap_is_waited_for_once_until_it_is_mapped`
+  (red with a stub that did not wait), `the_line_without_an_allocator_says_the_textures_are_made_as_before`,
   `shadow` `a_card_copy_asks_the_layers_budget_with_event_memory_only` (red before: the copy
   was made past four fifths of the layer's budget), `cardmem` `tests` (the target, the reserve and the two words, as
   `Figures::grows_within` and `places_within`; characterization, the code was the model's already) and `mips`

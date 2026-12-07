@@ -5891,12 +5891,19 @@ mod tests {
     /// the card's budget sees it (`crate::cardmem`) and the kept mip
     /// textures are dropped for it (`crate::mips`); a build without the
     /// heap's allocator makes it as before.
+    /// Held by the tests that read the texture heap's counts, which are the
+    /// allocator's for the whole process: another such test's textures, made or
+    /// let go meanwhile, would move them.
+    #[cfg(windows)]
+    static TEXTURE_HEAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(windows)]
     #[test]
     fn a_placed_texture_is_cut_from_the_texture_heap() {
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
+        let _alone = TEXTURE_HEAP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
         // 512x512, one level, R8G8B8A8_UNORM, the host's layout: 1 MiB, past
         // what is placed on 4 KiB (`crate::texheap`).
@@ -5937,6 +5944,7 @@ mod tests {
         if crate::host::host().is_none() || !cfg!(d3d12ma) {
             return; // no host GPU here, or no texture heap in this build
         }
+        let _alone = TEXTURE_HEAP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
         // 8192x4096, one level, R8G8B8A8_UNORM: 128 MiB, past a heap's 64.
         let desc: [u32; 14] = [3, 0, 0, 0, 8192, 0, 4096, 0x1_0001, 28, 1, 0, 0, 0, 0];
@@ -5948,6 +5956,30 @@ mod tests {
         assert!(heaps > heaps_before, "a heap was made for it: {heaps_before} then {heaps} bytes of heaps");
         assert!(asked >= 1, "the new heap was waited for until it is mapped before the texture was handed out");
         drop(texture);
+    }
+
+    /// A texture placed in a heap that was waited for already is handed out
+    /// with no wait: the wait is for a heap's first placement, not for every
+    /// texture (`crate::texheap`).
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_in_a_heap_waited_for_already_is_handed_out_with_no_wait() {
+        if crate::host::host().is_none() || !cfg!(d3d12ma) {
+            return; // no host GPU here, or no texture heap in this build
+        }
+        let _alone = TEXTURE_HEAP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
+        // 512x512, one level, R8G8B8A8_UNORM: 1 MiB, in a heap of the pool's.
+        let desc: [u32; 14] = [3, 0, 0, 0, 512, 0, 512, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let first = placed_host_texture(&desc).expect("a host texture for a placed texture");
+        let heaps_before = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        let asked_before = crate::host::MAPPED_ASKED.get();
+        let second = placed_host_texture(&desc).expect("a host texture for a placed texture");
+        let asked = crate::host::MAPPED_ASKED.get() - asked_before;
+        let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        assert_eq!(heaps, heaps_before, "the second texture went in a heap there was (the first's has room)");
+        assert_eq!(asked, 0, "no wait for a texture in a heap waited for already");
+        drop((first, second));
     }
 
     /// A 4x4 texture filled from a title buffer through our list and queue,
