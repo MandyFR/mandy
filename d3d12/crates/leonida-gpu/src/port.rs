@@ -396,6 +396,7 @@ mod tests {
             let (start, len) = (base + K as u64 + 0x40, 5 * K as u64);
             let placed = place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(placed.bias, 0x40);
+            assert!(!placed.card_side, "renderer port 1: the title's memory, read in place");
             let mut rig = crate::inplace::Rig::new(&device).unwrap();
             for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
                 *b = (i * 7 + 3) as u8;
@@ -409,6 +410,7 @@ mod tests {
             let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
             assert_eq!(second.bias, 0);
+            assert!(!second.card_side, "renderer port 1: the title's memory, read in place");
             // The title's views may change under the heap.
             drop((placed, second));
             forget(base as usize, 8 * K);
