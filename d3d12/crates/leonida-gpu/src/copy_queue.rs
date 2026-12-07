@@ -629,6 +629,36 @@ pub(crate) mod tests {
         made.expect("a buffer")
     }
 
+    /// The first `len` bytes of `buffer` (a buffer the card is done with), copied into a read-back buffer on a copy
+    /// queue of its own on the software adapter and read there.
+    pub(crate) fn read_back(device: &ID3D12Device, buffer: &ID3D12Resource, len: u64) -> Vec<u8> {
+        let back = warp_buffer(device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: plain creation, a list of one copy between two live buffers, a wait for it, and a read of the
+        // read-back buffer's mapping once the copy has run.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+                .expect("a copy queue");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).expect("an allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).expect("a list");
+            list.CopyBufferRegion(&back, 0, buffer, 0, len);
+            list.Close().expect("the list closes");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            queue.Signal(&fence, 1).expect("signalled");
+            let began = Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(began.elapsed().as_secs() < 30, "the read-back copy ran");
+                std::thread::yield_now();
+            }
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).expect("a read-back buffer maps");
+            std::slice::from_raw_parts(data.cast::<u8>(), len as usize).to_vec()
+        }
+    }
+
     /// The model's one send per submission (`small_and_heap_send` into `copy_send_refs`): the copies of the fed heap,
     /// of buffer objects, of taken buffers and of pieces go to the copy queue in one call, one list and one
     /// `ExecuteCommandLists`, counted by class.
@@ -725,6 +755,29 @@ pub(crate) mod tests {
             assert!(began.elapsed().as_secs() < 30, "the copy queue ran the copies");
             std::thread::yield_now();
         }
+    }
+
+    /// Two copies of the fed heap whose lengths are not multiples of 16 (its pieces are cut exactly,
+    /// `crate::staging::Staging::exact`): one copy where they follow each other in the card buffer and in their
+    /// upload buffer, two where there is a gap in either (where a staging that rounds to 16 puts the second piece,
+    /// for one).
+    #[test]
+    fn heap_copies_of_odd_lengths_that_touch_on_both_sides_are_one() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let upload = warp_buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let pair = |offset, at| {
+            [
+                CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset: 0, at: 100, len: 20 },
+                CopyRef { class: CopyClass::Heap, to: &card, from: &upload, offset, at, len: 12 },
+            ]
+        };
+        assert_eq!(joined(&pair(20, 120), &mut [0, 1]), [(0, 32)], "touching on both sides");
+        assert_eq!(joined(&pair(21, 120), &mut [0, 1]), [(0, 20), (1, 12)], "a gap in the upload buffer");
+        assert_eq!(joined(&pair(32, 120), &mut [0, 1]), [(0, 20), (1, 12)], "the second piece on 16");
+        assert_eq!(joined(&pair(20, 121), &mut [0, 1]), [(0, 20), (1, 12)], "a gap in the card buffer");
     }
 
     /// The model's `behind_copies`: the value waited for is kept by queue, so a second host queue is put behind the

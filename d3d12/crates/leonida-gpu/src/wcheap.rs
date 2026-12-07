@@ -264,7 +264,8 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "taken buffers (LEONIDA_EVENT_MEMORY), per frame: {:.2} taken ({:.2} ring members, {:.0} KB), {:.2} left out ({} ring, \
          {} readback, {} overlap), {:.2} given back for a failed creation; {alive} alive, {:.1} MB; {} uploads ({:.1} MB, {} \
-         without upload memory), {} stale entries, {} stale takes, {} read locks",
+         without upload memory), {} stale entries, {} stale takes, {} read locks; title copies over memory the GPU owns: \
+         {} not done (no host copy), {} partly over a taken buffer (in title memory)",
         now[TAKEN..TAKEN + 4].iter().sum::<u64>() as f64 / frames,
         now[TAKEN_RING] as f64 / frames,
         now[TAKEN_BYTES..TAKEN_BYTES + 4].iter().sum::<u64>() as f64 / frames / 1e3,
@@ -280,6 +281,8 @@ pub(crate) fn line(frames: f64) {
         STALE_ENTRIES.load(Relaxed),
         STALE_TAKES.load(Relaxed),
         READ_LOCKS_TAKEN.load(Relaxed),
+        crate::regions::refused_count(crate::regions::Refused::Copy),
+        crate::regions::refused_count(crate::regions::Refused::CopyPart),
     );
 }
 

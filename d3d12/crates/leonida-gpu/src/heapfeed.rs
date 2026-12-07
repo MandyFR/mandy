@@ -214,20 +214,28 @@ struct Feed {
     read_since: Vec<(usize, usize)>,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-    #[cfg(feature = "diagnostics")]
-    read_since: Vec::new(),
-});
+impl Feed {
+    /// Nothing held yet. Its pieces are cut exactly (`Staging::exact`), where the model's round to 16: the copies of
+    /// adjacent ranges queued one after the other then touch in their upload buffer too, and the copy queue joins them.
+    const fn new() -> Feed {
+        Feed {
+            heap: None,
+            queued: Vec::new(),
+            staging: Staging::exact("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+            #[cfg(feature = "diagnostics")]
+            read_since: Vec::new(),
+        }
+    }
+}
+
+static FEED: Mutex<Feed> = Mutex::new(Feed::new());
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1767,6 +1775,65 @@ mod placing_tests {
         assert_eq!(offset_in(0x8_ff00, 0x100, a, b), Some(0x7_ff00));
         assert_eq!(offset_in(0x8_ff00, 0x200, a, b), None);
         assert_eq!(offset_in(0xf000, 0x100, a, b), None);
+    }
+}
+
+/// For a test of the submission's send (`host::texsend`): the copies a feed of its own, made as [`FEED`] is
+/// ([`Feed::new`]), queues for title ranges `ranges` (`[from, to)` from `start`, in that order), cut from upload memory
+/// `arena`.
+#[cfg(test)]
+pub(crate) fn queued_for_test(start: usize, ranges: &[(usize, usize)], arena: Made) -> Vec<Queued> {
+    let mut feed = Feed::new();
+    let mut made = Some(arena);
+    for &(from, to) in ranges {
+        assert!(feed.queue(start, start + from, start + to, &mut made).is_ok(), "cut from the arena given");
+    }
+    std::mem::take(&mut feed.queued)
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    /// The feed's upload pieces are cut exactly: two announcements of adjacent ranges queue copies whose pieces touch
+    /// in their upload buffer as their places do in the card buffer, so the copy queue joins them
+    /// (`crate::copy_queue::joined`), and each piece holds its range's bytes.
+    #[test]
+    fn adjacent_announcements_queue_copies_whose_upload_pieces_touch() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title: Vec<u8> = (0..=255).collect();
+        let start = title.as_ptr() as usize;
+        let (arena, data) = crate::staging::tests::warp_arena(&device);
+        let mut made = Some(arena);
+        let mut feed = Feed::new();
+        assert!(feed.queue(start, start + 100, start + 120, &mut made).is_ok(), "cut from the arena made");
+        assert!(made.is_none(), "the arena made is the feed's");
+        assert!(feed.queue(start, start + 120, start + 132, &mut made).is_ok(), "cut from the same arena");
+        let [a, b] = &feed.queued[..] else { panic!("two copies queued") };
+        assert_eq!((a.at, a.len, b.at, b.len), (100, 20, 120, 12));
+        assert!(a.buffer == b.buffer && a.arena == b.arena, "one arena");
+        assert_eq!(b.offset, a.offset + a.len, "the second piece begins where the first ends");
+        // SAFETY: the arena's mapping, written by the two cuts above and by nothing since.
+        let up = unsafe { std::slice::from_raw_parts(data.add(a.offset as usize), 32) };
+        assert_eq!(up, &title[100..132]);
+    }
+
+    /// With `LEONIDA_EVENT_MEMORY` off, the hooks in, announcements of the heap do not reach the feed (nothing is
+    /// queued or cut, not even counted as dropped before the card buffer is made).
+    #[test]
+    fn with_the_switch_off_announcements_do_not_reach_the_feed() {
+        const NAME: &str = "heapfeed::staging_tests::with_the_switch_off_announcements_do_not_reach_the_feed";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_EVENT_MEMORY", "0")]);
+        }
+        hooked();
+        assert!(!on(), "the switch is off");
+        let title = [7u8; 64];
+        let start = title.as_ptr() as usize;
+        written(start, 20, Event::Material);
+        written(start + 20, 12, Event::Material);
+        assert_eq!((COUNTS[DROPPED].load(Ordering::Relaxed), queued()), (0, false));
     }
 }
 

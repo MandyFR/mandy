@@ -47,6 +47,20 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   sent, megabytes, the copies and megabytes sent of each class (heap, objects, taken, pieces, the model's
   `COPY_COUNTS`), lists, sends, fence signals, the submissions put behind it and those it had not reached, and the
   time from a fence signal to its being seen reached; the render queue's own wait is not told apart on the PC.
+- The fed heap's upload pieces are cut exactly (`staging::Staging::exact`, the feed's staging in `heapfeed::Feed::new`):
+  a piece of `len` bytes takes `len` bytes of its arena (one byte for none, where the rounding gave 16); the model
+  rounds every piece up to 16 bytes. Ours still rounds for the buffer objects' staging (`objfeed`), as the model. Why: two
+  announcements of adjacent heap ranges, cut one after the other from one arena, then touch in their upload buffer as
+  they do in the card buffer, and the copy queue's join (above) makes them one copy; with the rounding they touched
+  only where the first length was a multiple of 16, so each was a copy of its own, and the copy queue pays a fixed
+  cost per copy (about 8,000 copies a frame on one measured run). Nothing relied on the rounding: the pieces are read
+  only by `CopyBufferRegion` between two buffers (`copy_queue::send`), which has no alignment rule (D3D12's alignment
+  rules are for texture copies, constant, index and indirect-argument reads), and whose destination offsets and
+  lengths were already any byte; the CPU writes them through `host::read_into` (`safecopy::copy`, one `rep movsb`, or
+  the kernel's read) or, with the check, a plain copy from the model buffer, at any alignment; an arena's room and
+  `used` count bytes, `Staging::taken` counts pieces, and `lie` (the check's line of where copies lie) compares
+  offsets, not alignment. A test on the software adapter (`host::texsend`) sends two adjacent pieces of the feed as
+  one copy from an upload offset not on 16 and reads the card buffer back; the copy engine of a card is not tested.
 - `check` mode (diagnostics builds) counts the title's reads of the heap at each list's submission (`heapfeed::Reads`:
   the ranges of the heap a list's binds ask of a host copy, `HostList::defer_refresh`, compared with the model before
   the copies queued are sent), by part of the heap, with the differing ranges followed to the announcements that cover
@@ -109,7 +123,7 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   bytes, never fewer). The other places where the layer writes title memory (`land`, `texback`, the placed buffers' CPU copy,
   `host/place`) announce too, the way the model's `our_write` does (the buffer object class there leaves it, the fed heap
   is told); the readbacks of the model's `copyback` are not here (see the taken buffers below).
-- `CopyMemoryToMemoryX` not placed is, with the switch on, a buffer copy's step (`list::memory_copy`), so its destination is announced (`layer_wrote`) as `CopyBufferRegion`'s; the model copies a side in the fed heap on the card (`copy_owned`), ours keeps title memory the heap's truth outside the card's own ranges (a source there is not closed).
+- `CopyMemoryToMemoryX` not placed is, with the switch on, a buffer copy's step (`list::memory_copy`), so its destination is announced (`layer_wrote`) as `CopyBufferRegion`'s; the model copies a side in the fed heap on the card (`copy_owned`), ours keeps title memory the heap's truth outside the card's own ranges (a source there is not closed). The rest of the model's `copy_owned` is ported for this call only (`list::memory_sides`, `HostList::copy_on_card`): a side the GPU owns (`regions::owned`) or a piece is copied on the card between the sides' host copies (none holding a side: not done, `regions::Refused::Copy`), a source in one buffer object of the class too (falling back to the buffer copy's step), after a destination object leaves the class; a copy partly over a taken buffer stays in title memory, counted (`Refused::CopyPart`). Where ours differs: the fed heap is no card side, and a buffer-object source into it stays a buffer copy's step (title memory is that heap's truth here), but an owned or piece source into it is copied on the card into the heap's card buffer only (not title memory, so a later announcement over the range writes over it); like the model, no ordering step is recorded for later title-memory steps of the same list that read the destination; `CopyBufferRegion` and `CopyResource` do not take this path yet; only unit tests of the choice (no list on the software adapter), no in-game run.
 - Our page watching is not set on the fed part of the heap: `watch::writes` answers "nothing written" for it.
 - The loader's side takes the build's hook table (RVAs and entry bytes of build 1.0.2.1) as it is, in our hook
   format (`heap_layout::HEAP_EVENTS`); a missing entry byte leaves the heap unfed (`heapfeed::hooked` is not

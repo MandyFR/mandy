@@ -130,6 +130,41 @@ pub(crate) fn taken_now() -> [u64; 2] {
     std::array::from_fn(|i| TAKEN_NOW[i].load(Relaxed))
 }
 
+/// A title copy that met memory the GPU owns and could not be done as the title asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Refused {
+    /// A side the GPU owns with no host copy that holds the whole range: the copy is not done.
+    Copy = 0,
+    /// A side partly over a taken buffer: done in title memory, whose bytes there are not the GPU's.
+    CopyPart = 1,
+}
+
+/// What each [`Refused`] kind says, once.
+const REFUSED_SAID: [&str; 2] = [
+    "a title copy with a side the GPU owns found no host copy holding it, and is not done",
+    "a title copy lies partly over a taken buffer and is done in title memory, whose bytes there are not the GPU's",
+];
+
+/// How many of each [`Refused`] kind.
+static REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A title copy of `[at, at + len)` (its destination) was refused as `kind`: counted, the first of each kind said.
+pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
+    if REFUSED[kind as usize].fetch_add(1, Relaxed) == 0 {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            len,
+            "memory the GPU owns: {} (said once per kind, counted)",
+            REFUSED_SAID[kind as usize]
+        );
+    }
+}
+
+/// How many title copies were refused as `kind` so far.
+pub(crate) fn refused_count(kind: Refused) -> u64 {
+    REFUSED[kind as usize].load(Relaxed)
+}
+
 /// The write-combined heap: allocation type, XMem flags and protection of its reservation: CPU write-combined, GPU
 /// read-write memory that the title's buffers with cpu_kind 0/1 are allocated from (`crate::wcheap`).
 const WC_HEAP: (u32, u64, u32) = (0x2000_3000, 0x283, 0x2404);
