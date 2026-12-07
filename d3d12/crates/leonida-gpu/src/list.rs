@@ -2546,6 +2546,28 @@ extern "system" fn clear_dsv(
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
 
+/// How a `CopyMemoryToMemoryX` the list does not place is done at submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum MemoryCopy {
+    /// As a buffer copy's step, which tells each reader of title memory the range it wrote.
+    AsBufferCopy,
+    /// As work that may write anywhere in title memory.
+    Run,
+}
+
+/// [`MemoryCopy`] for this run. With event memory, a buffer copy's step: the generic run tells the readers that
+/// follow page writes it wrote somewhere, but the fed graphics heap (`crate::heapfeed`) hears only ranges, so a
+/// destination there would stay in title memory and never reach the heap's card buffer.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn memory_copy() -> MemoryCopy {
+    if crate::event_memory::on() {
+        MemoryCopy::AsBufferCopy
+    } else {
+        MemoryCopy::Run
+    }
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -2560,6 +2582,10 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             [copy_memory as *const () as usize, 0],
             || {
                 let len = len as usize;
+                if memory_copy() == MemoryCopy::AsBufferCopy {
+                    buffer_copy(this, list, dst as *mut u8, src as *const u8, len);
+                    return;
+                }
                 if list.place_copy(dst as usize, src as usize, len) {
                     with_state_untimed(this, |_, state| state.copied());
                     return;
@@ -4004,6 +4030,21 @@ mod tests {
         // A transition keeps what it had (the host form is built apart).
         assert_eq!(host_flags_with(&barrier(0, 1), true), 1);
         assert!(DROPPED_FLAGS.load(std::sync::atomic::Ordering::Relaxed) >= 10);
+    }
+
+    /// With event memory, a `CopyMemoryToMemoryX` done at submission is a buffer copy's step, which tells the fed
+    /// graphics heap the range it wrote (`crate::heapfeed::layer_wrote`): a destination there reaches the heap's
+    /// card buffer. With it off, the generic run as before.
+    /// Red before: always the generic run, which the fed heap never hears.
+    #[test]
+    fn with_event_memory_a_memory_copy_is_done_as_a_buffer_copy() {
+        crate::event_memory::ON_IN_TEST.set(true);
+        let on = memory_copy();
+        crate::event_memory::ON_IN_TEST.set(false);
+        assert_eq!(on, MemoryCopy::AsBufferCopy);
+        if !crate::event_memory::on() {
+            assert_eq!(memory_copy(), MemoryCopy::Run);
+        }
     }
 
     /// The classic barrier method returns 64 bits.
