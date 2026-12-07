@@ -51,6 +51,19 @@ pub mod device;
 #[cfg(windows)]
 mod drivercache;
 #[cfg(windows)]
+mod cardzones;
+/// What the title records on this thread, for the card-time zones (`cardzones::title_records`): the title's
+/// phases around a stretch of its recording, as the model's application hooks them.
+#[cfg(windows)]
+pub use cardzones::title_records;
+
+/// The host queue `cardzones` numbers: the graphics queue. The copy queue
+/// has no lists and carries no timestamps.
+#[cfg(windows)]
+pub(crate) mod queues {
+    pub(crate) const GRAPHICS: usize = 0;
+}
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 mod mesh_fallback;

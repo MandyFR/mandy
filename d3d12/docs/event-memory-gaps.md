@@ -260,9 +260,69 @@ without the switch nothing is placed). Where ours differs from the model followe
   - The four taken rings' creations are detoured by `wcheap_events` from its own table (`TAKEN_RINGS`), as the
     other buffer events are, not from `heap_layout`; each is optional as the object rings' is (without it, its
     rings' members are mirrored).
-  - Not ported and needed by the model's other consumers: `cardzones` (profiler zones, 41 KB: nothing in `take`
-    depends on it) and `writers` (the write-fault chains, 20 KB, diagnostics). `bufobj::rings` and `bufobj::seen`
-    (the ring watch and the per-creation table) are ported (below).
+  - `cardzones` (profiler zones, 41 KB): the module and its `CardRow` are ported in `leonida-gpu` / `leonida-tracy`,
+    with tests in `cardzones.rs`; the frame, list close, draw replay/bind (normal draws marked by their target set),
+    per-second report and the landing of title lists' marks are wired. The layer calls are made at every model site
+    this port has: the mip handles' copies, the texture events' uploads and the uploads into texture
+    objects (`host/texsend`), the readback objects' bytes (`objfeed`), the card copies brought up to date, the copies
+    between card copies and the compare (`Host::card_before`), the state preludes, the copies back behind the lists
+    and the present's copy; a title list's twin copies of depth textures are named on the list itself
+    (`HostList::twin_copy`, `own`). `behind` is put for the graphics queue's wait for the copy queue (`WAIT_COPY`,
+    `copy_queue::behind`); the submission's `Sending` is taken by the thread that queues its lists, just before
+    its `ExecuteCommandLists` (`dispatch_late_lists`; a `SendingAt` cell carries it to a flight sent by the sender),
+    so the wait is the submission's own; the wait bits are per sending thread, as a thread prepares and sends one
+    submission at a time. `layers_before` is called after each run's prelude, and `layers_unread` at
+    the end of a submission waited for at once.
+
+    Still partial, by what this port has: the model's `sync_list` (the title's waits recorded again) has no list here
+    (the host never records those waits again), nor has the model's card-fill prelude (its card fills are not
+    ported); `WAIT_OTHER` and `WAIT_FETCH` are not put, as this host has one host queue and a copy queue whose lists
+    carry no timestamps, not the model's other and compute host queues. The model names each title phase from its
+    application's hooks; those are not ported, so `apps/leonida` gives the title's phase runner one scope, "render
+    phases" (`leonida_gpu::title_records`), on the thread that runs it: lists recorded on the other recording threads
+    are outside it. A prelude recorded by the async preludes' worker (`LEONIDA_ASYNC_PRELUDES`) and a compare
+    recorded by the submit sender (`compare_on_sender`) are not timed: the layer's own lists are kept on the thread
+    that prepares the submission, and those two record on other threads. A present's layer is given back
+    (`layer_forget`) after its submission if no flight took it: when its composite does not record, or when the
+    submission was prepared on another thread. Nothing in `take` depends on any of it.
+
+    The first 3090 run (7 December) found the sums growing without bound: a host list reused for another recording
+    kept the previous recording's marks and timestamps. The model's `clear` resets `zones`; this port's
+    `HostList::reset` did not, so every reuse added the old marks to the new recording (the report's kinds and
+    `marks not taken` grew until the list was full). `HostList::reset` now resets `zones` too, with a test on a
+    reset host list (`a_reset_host_list_drops_its_card_marks`). The second 3090 run (7 December)
+    confirmed the report: its graphics queue stays at 47-48 ms/frame for ~20 fps at the end (7-14 ms while the
+    scene loaded), its kinds stay between ~1 250 and ~1 570, and `marks not taken` is 0 every line. The copy
+    queue's 0.00 ms is expected: only graphics lists are card-timed (above); `behind a wait for the copy queue`
+    now appears (0.095 ms in 3.2 stretches a frame on the last line), and the `between lists` entries account for
+    the graphics queue's gaps (1.85 ms/frame on that line: 0.97 inside a submission, 0.46 before it was sent, 0.42
+    sent and not begun).
+
+    The layers a thread prepares are a table under a lock keyed by its thread id (`LAYERS`, a `BTreeMap`), not a
+    `thread_local` holding them: each `Layer` holds the list's stamps, whose `Drop` would give the recording thread a
+    thread-exit callback, which this runtime forbids (AGENTS.md). A thread's entry exists only while it has layers,
+    and is removed when its submission takes them (`layers_sent`), gives them back (`layers_unread`), or forgets one
+    (`layer_forget`). The present's copy records its layer on the presenting thread and starts its submission from
+    that thread; after the submission `layer_forget` removes it again if a submission prepared elsewhere did not
+    take it, so a present does not leave a layer behind. Every list is on the graphics queue (`queues::GRAPHICS`):
+    the copy queue's lists carry no timestamps, so its stretches cannot be summed. A list keeps 255 marks without
+    `LEONIDA_CARD_TIMES` (the profiler's zones alone) and 4,095 with it; a mark past the limit is dropped and counted
+    in the report's `marks not taken`. A list asks for its timestamp heap once a profiler is connected or the sums
+    are on; if the heap cannot be made, it does not ask again in that recording (a list that found no profiler
+    asks again at its next mark). Normal draws are keyed by a fold of their bound targets and depth
+    (`draw::State::targets_key`), not by a pointer or the `| 2` tag an earlier draft added: the key is taken only
+    when `cardzones::enabled()` is true. `cardzones::pipeline` leaks each pipeline's joined program names once
+    (`Box::leak` in its `OnceLock`): the name lives as long as the pipeline, so the leak is bounded by the pipelines
+    made, as the profiler's names are.
+
+    Left as they are: a recording error after a `layer()` in the copy paths (`Host::card_before` and the compares)
+    and in the copies back and the preludes does not call `layer_forget`; the layer is not landed, and the next
+    submission on that thread takes or gives it back. A mark's name is built before `leonida_tracy::connected()` is
+    asked in `marked` (the name is needed only when the list takes it; a disconnected profiler still counts the
+    mark), and `SPANS` grows until `report()` takes it, so a run with `LEONIDA_CARD_TIMES` and no report reaching
+    it keeps the landed stretches. None of these affects the marks of a submission that runs. `writers` (the
+    write-fault chains, 20 KB, diagnostics) is still not ported; the ring watch and the per-creation table are
+    `event_bufobj::rings` and `event_bufobj::seen` (below).
 - No writers diagnostics, no check hashes; the frame lines (`event_bufobj::line`, `wcheap::line`) count creations,
   uploads and leaves, and the buffers taken.
 - **The per-creation table and the ring watch** (`event_bufobj::seen`, `event_bufobj::rings`, diagnostics builds

@@ -3579,6 +3579,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        crate::cardzones::own(list, crate::cardzones::START);
         // Another host list, or one a pass of ours wrote in (an upscale).
         self.waited = false;
         self.host_pipeline = 0;
@@ -3891,6 +3892,13 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if crate::cardzones::enabled() {
+            if compute || crate::cardzones::draws_by_pipeline() {
+                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            } else {
+                crate::cardzones::mark(list, self.targets_key(), || self.targets_name());
+            }
+        }
         if !bind_stats_on() {
             return self.bind_all(list, p, compute);
         }
@@ -3902,6 +3910,17 @@ impl State {
             self.flush_bind_stats();
         }
         bound
+    }
+
+    /// A key for the render targets and depth bound now, for `crate::cardzones`.
+    fn targets_key(&self) -> u64 {
+        self.targets.iter().fold(0xcbf2_9ce4_8422_2325, |key, &t| (key ^ t as u64).wrapping_mul(0x100_0000_01b3))
+            ^ self.depth as u64
+    }
+
+    /// What the targets bound now are, for `crate::cardzones`.
+    fn targets_name(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(format!("targets: {} colour, depth {}", self.targets.len(), self.depth))
     }
 
     /// [`State::bind`], not counted.
