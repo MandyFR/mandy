@@ -5170,6 +5170,7 @@ impl HostHeap {
             // null slot reads. Not inside a submission's drain, whose lists that fill would be sent behind:
             // there the slot waits and the next submission makes copy and slot (`super::stated_late`).
             let waiting = if for_draw { None } else { view.waiting_texture() };
+            // Taken from the other PC port of the same title (GPL-3.0-or-later, credited in the README).
             let waiting = waiting.filter(|&texture| {
                 let object = texture as crate::object::This;
                 if !crate::resource::title_fills(object) || !crate::texevents::object_told(object) {

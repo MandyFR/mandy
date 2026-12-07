@@ -1302,3 +1302,12 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     be a table under a lock indexed by the thread's id, as the other thread notes of the block are, because a
     `thread_local` with a destructor is a measured runtime trap (the loader's thread-exit callback takes the shared
     CRT's only slot, the title then aborts with 0xC0000409 before its first frame); AGENTS.md forbids it in the runtime.
+  - The model's two seqlock tests of the readbacks (`compare_seqlocked`, `test_readback`) are not taken: the code they
+    test is not in our `readbacks.rs` (the readbacks here take no seqlock), so there is nothing to run them against.
+  - `heapfeed::NOT_FED` is sticky, as the model's: a `feeding` the runtime's views refuse (`titleviews::shown` false)
+    cuts the heap off for the session. A heap cut off by one early refusal can cost performance; it cannot show a
+    wrong image, as the heap is then read the way it was before the feed.
+  - The tests of `titleviews::shown` (contiguous views, a gap, a start outside, a length of 0, `views_gone`) are an
+    addition to the model, which has none.
+  - No test of `mirror_by` in `By::Drain` (the slot waits and `stated_late` is filled): it needs a made `HostHeap`
+    (a Vulkan device) and a texture the title fills and has stated written, so it is for the card test.

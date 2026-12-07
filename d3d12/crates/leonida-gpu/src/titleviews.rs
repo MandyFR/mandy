@@ -66,18 +66,8 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
     VIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The runtime mapped `[at, at + len)` as a view of `section` from
-/// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
-pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    mapped(at, len, section, offset);
-    // Writable from now on: guarded blocks at other addresses of these
-    // bytes are noted written (`crate::watch`; not under our lock, which
-    // the guards take after their own).
-    crate::watch::views_mapped(section, offset, len);
-}
-
-/// The table's part of [`title_memory_view`]: the view is kept, as `shown` and the aliases read it. Taken from
-/// `crate::inplace::title_memory_view` too with `LEONIDA_EVENT_MEMORY` on (ours tells the runtime's views to
+/// The runtime mapped `[at, at + len)` as a view of `section` from `offset` on: the view is kept, as `shown` and the
+/// aliases read it. Called from `crate::inplace::title_memory_view` with `LEONIDA_EVENT_MEMORY` on (ours tells the runtime's views to
 /// `inplace`; the model's runtime tells this table), which makes its own call into the write watch.
 pub(crate) fn mapped(at: usize, len: usize, section: usize, offset: u64) {
     let mut v = views();
@@ -123,4 +113,77 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
         reached += bytes;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K: usize = 64 << 10;
+
+    /// `shown` reads the one global table: each test uses addresses of its own and takes them out at the end.
+    fn view(at: usize, len: usize, section: usize) {
+        mapped(at, len, section, 0);
+    }
+
+    #[test]
+    fn shown_over_contiguous_views() {
+        let at = 0x7100_0000_0000;
+        view(at, 2 * K, 9001);
+        view(at + 2 * K, K, 9002);
+        assert!(shown(at, 3 * K), "two views end to end show all of the range");
+        assert!(shown(at + K, K + 5), "a range that crosses from one view into the next");
+        assert!(shown(at + 3 * K - 1, 1), "the last byte");
+        views_gone(at, 3 * K);
+    }
+
+    #[test]
+    fn shown_false_with_a_gap_or_outside() {
+        let at = 0x7200_0000_0000;
+        view(at, K, 9003);
+        view(at + 2 * K, K, 9004);
+        assert!(!shown(at, 3 * K), "a hole between the views");
+        assert!(!shown(at, K + 1), "one byte past the first view, in the hole");
+        assert!(!shown(at - 1, 2), "the start is before any view");
+        assert!(!shown(at + K, 1), "the start is in the hole");
+        assert!(!shown(at + 3 * K, 1), "the start is past the last view");
+        views_gone(at, 3 * K);
+    }
+
+    /// A length of 0 asks for the byte at `at`, as one of 1 does.
+    #[test]
+    fn shown_with_len_zero_asks_for_the_first_byte() {
+        let at = 0x7300_0000_0000;
+        view(at, K, 9005);
+        assert!(shown(at, 0));
+        assert!(shown(at + K - 1, 0));
+        assert!(!shown(at + K, 0));
+        views_gone(at, K);
+    }
+
+    #[test]
+    fn views_gone_forgets_what_it_touches() {
+        let at = 0x7400_0000_0000;
+        view(at, K, 9006);
+        view(at + K, K, 9007);
+        view(at + 2 * K, K, 9008);
+        assert!(shown(at, 3 * K));
+        // A range inside the middle view takes only that view out.
+        views_gone(at + K + 10, 20);
+        assert!(shown(at, K) && shown(at + 2 * K, K));
+        assert!(!shown(at + K, 1) && !shown(at, 3 * K));
+        // One from inside the first to inside the last takes the rest out.
+        views_gone(at + 5, 2 * K + 5);
+        assert!(!shown(at, 1) && !shown(at + 2 * K, 1));
+    }
+
+    #[test]
+    fn a_view_mapped_again_replaces_the_old() {
+        let at = 0x7500_0000_0000;
+        view(at, K, 9009);
+        view(at, 2 * K, 9009);
+        assert!(shown(at, 2 * K));
+        views_gone(at, 2 * K);
+        assert!(!shown(at, 1));
+    }
 }
