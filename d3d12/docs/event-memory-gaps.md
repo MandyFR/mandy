@@ -870,8 +870,18 @@ steps (`descriptor/stage.rs` with the table fill, the translator, the binds of `
     (`descriptor.rs` `placed_record`, `host.rs` `mirror_by`), which does not remake there. A texture placed where one of the
     same shape was keeps the slot's key in both; if that shows black squares, the fix is not the model's and needs its own
     decision.
-  - A staged region in `HostHeap` (`use_region`): ours has the title's slots, the dynamic slots and, with raw views,
-    the twins at `slot + raw`. The region has to come out of the dynamic slots and have its twins.
+  - A staged region in `HostHeap` (done: `stage::{Heap, REGION, use_region, region_in, numbered, cpu}`, the model's,
+    and `HostHeap::new_with`). Ours has the title's slots, the dynamic slots and, with raw views, the twins at
+    `slot + raw`; the model has the title's slots, a null slot, its single slots (`SINGLES`, 2^17) and the staged
+    region (`STAGED`, 2^18). The region is the end of our dynamic slots, and the lists' dynamic slots are the rest
+    (imposed: our heap has no room past the dynamic slots, which on a host capped at 1,000,000 views are 2^18 taken
+    from the title's slots): `staged_slots` takes the model's 2^18 where the model's 2^17 single slots are left
+    beside them, else what lies past those (2^17 on that host, so the lists' own dynamic slots there are halved).
+    Made only with the event memory on (with it off the dynamic slots are as before). A staging slot's raw twin is
+    heap slot `base + slot + raw` (`stage::twin`, where the heap has twins: not on a host capped at 1,000,000 views),
+    so the region has its twins as every dynamic slot does; the model has no twins (its `Heap` keeps `shifts`, ours
+    `raw` beside them). `Heap::new` is the model's `use_region` body taken out for the tests. `Shifts` is our view
+    heap's strides table (`SLOT_STRIDES`) for the region's slots, not a table of shifts of its own (below).
   - `host::make` that returns the view's resource and the bytes its raw view begins early by: ours is
     `make_twinned_info` with a twin handle and a bias in the strides word (`take_twin_bias`), not a raw view moved in
     its slot, so the model's `Shifts` table and `write_shift` have no writer yet.

@@ -10,6 +10,128 @@
 
 use std::hash::Hasher;
 
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+/// On lines of memory of its own (64 bytes each): what recording threads
+/// write, kept off the lines of what every one of them reads at each view
+/// it names (a write to a line sends it from the other processors' caches).
+#[repr(align(64))]
+struct Apart<T>(T);
+
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+#[allow(dead_code)] // the region's slots are handed out by the staged views (the next steps of the port)
+struct Heap {
+    /// Held for its slots.
+    _heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    step: usize,
+    /// The heap's slot of staging slot 0 (the region's first slot in the
+    /// shader-visible view heap), and how many staging slots there are.
+    base: u32,
+    slots: u32,
+    /// Where the raw twins of the heap's slots start (`super::host::HostHeap`'s `raw`; 0: the heap has none): the
+    /// twin of staging slot `s` is heap slot `base + s + raw`.
+    raw: u32,
+    /// Slots never handed out start here.
+    next: Apart<AtomicU32>,
+    /// The heap's table of strides, by which a slot's raw twin begins early (`super::host::write_shift`).
+    shifts: Option<Arc<super::host::Shifts>>,
+    /// Slots given back.
+    free: Apart<Mutex<Vec<u32>>>,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Heap {}
+// SAFETY: as above.
+unsafe impl Sync for Heap {}
+
+impl Heap {
+    /// Staging slots `base..base + slots` of the shader-visible view heap `heap` (its slot 0 at `cpu`, `step` bytes
+    /// apart, its raw twins `raw` slots on), its table of strides `shifts`.
+    fn new(
+        heap: &ID3D12DescriptorHeap,
+        cpu: usize,
+        step: u32,
+        base: u32,
+        slots: u32,
+        raw: u32,
+        shifts: Option<Arc<super::host::Shifts>>,
+    ) -> Self {
+        Heap {
+            _heap: heap.clone(),
+            cpu: cpu + base as usize * step as usize,
+            step: step as usize,
+            base,
+            slots,
+            raw,
+            next: Apart(AtomicU32::new(0)),
+            shifts,
+            free: Apart(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+/// The region of the shader-visible view heap made first
+/// (`super::host::HostHeap::new`).
+static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
+
+/// Staging slots `base..base + slots` of the
+/// shader-visible view heap `heap` (its slot 0 at `cpu`, `step` bytes
+/// apart, the raw twin of its slot `i` at `i + raw` where `raw` is not 0) hold the staged views; its table of
+/// strides is `shifts`. The first view heap made gives them; a later one is told
+/// nothing.
+pub(crate) fn use_region(
+    heap: &ID3D12DescriptorHeap,
+    cpu: usize,
+    step: u32,
+    base: u32,
+    slots: u32,
+    raw: u32,
+    shifts: Option<Arc<super::host::Shifts>>,
+) {
+    let made = REGION.set(Heap::new(heap, cpu, step, base, slots, raw, shifts));
+    if made.is_err() {
+        tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
+    }
+}
+
+/// Whether `heap` is the view heap that holds the staged views.
+pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
+    REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+}
+
+fn heap() -> Option<&'static Heap> {
+    REGION.get()
+}
+
+/// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
+/// bits per slot); none outside the region.
+pub(crate) fn numbered(index: u32) -> Option<usize> {
+    let heap = heap()?;
+    index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+}
+
+/// Where staging slot `slot` is.
+#[allow(dead_code)] // as `Heap`
+fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
+}
+
+/// Where the raw twin of staging slot `slot` is, if the heap has twins.
+#[allow(dead_code)] // as `Heap`
+fn twin(heap: &Heap, slot: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    (heap.raw != 0).then(|| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + (slot + heap.raw) as usize * heap.step })
+}
+
 /// The root SRV `t<SLOT_TABLES>` in the translator's root constant-buffer space (`leonida_shader::emit::ROOT_CBV_SPACE`):
 /// a raw buffer of host view slots the host binds for a stage that reads a view table's descriptors, the lists of
 /// the draw's tables (`crate::draw`, step 3 of the views' port).
@@ -94,6 +216,39 @@ mod tests {
             assert!(!(SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&ours), "slot {ours} is in the acceleration structures' range");
         }
         assert_ne!(SLOT_TABLES, SLOT_SHIFTS);
+    }
+
+    /// Staging slot `s` of a region at heap slot `base` is heap slot `base + s`, and its raw twin is heap slot
+    /// `base + s + raw` (none where the heap has no twins).
+    #[test]
+    fn a_staging_slot_and_its_twin_lie_raw_slots_apart() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        // SAFETY: plain heap creation.
+        let Ok(made) = (unsafe {
+            host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 16,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }) else {
+            return;
+        };
+        // SAFETY: a live heap.
+        let (start, step) = unsafe {
+            (
+                made.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        let twinned = Heap::new(&made, start, step as u32, 2, 3, 8, None);
+        assert_eq!(cpu(&twinned, 1).ptr, start + 3 * step);
+        assert_eq!(twin(&twinned, 1).map(|t| t.ptr), Some(start + 11 * step));
+        let lone = Heap::new(&made, start, step as u32, 2, 3, 0, None);
+        assert_eq!(cpu(&lone, 2).ptr, start + 4 * step);
+        assert!(twin(&lone, 2).is_none());
     }
 
     #[test]

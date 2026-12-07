@@ -2496,6 +2496,47 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// The model's single slots of a list's own (its views not staged, its constants' raw views), which the staged
+/// region leaves of the dynamic slots where they are few ([`staged_slots`]).
+const SINGLES: u32 = 1 << 17;
+/// The model's slots of staged views (`super::stage`).
+const STAGED: u32 = 1 << 18;
+
+/// The slots of the staged region taken at the end of `dynamic` dynamic slots: the model's [`STAGED`], or where
+/// that would leave fewer than the model's [`SINGLES`] to the lists' own slots, what lies past those.
+fn staged_slots(dynamic: u32) -> u32 {
+    STAGED.min(dynamic.saturating_sub(SINGLES))
+}
+
+/// A view heap's table of strides (`leonida_shader::emit::SLOT_STRIDES`) as the staged region writes it
+/// ([`write_shift`]): the dwords shaders read, mapped, and what each staging slot's dword holds, in memory of ours.
+///
+/// The mapping is write-combined (an upload buffer). A store to it stays in the processor's write-combining
+/// buffer, and the next locked instruction waits until that buffer has gone out: the unlock of the lock its maker
+/// holds, at every view made. So a dword is stored only when its slot's word changes, and the table is never read
+/// back.
+#[allow(dead_code)] // written by `write_shift`, the next step of the port
+pub(crate) struct Shifts {
+    card: *mut u32,
+    /// The heap slot of `held[0]`: the region's first.
+    base: u32,
+    /// The word each staging slot's dword holds.
+    held: Box<[std::sync::atomic::AtomicU32]>,
+}
+// SAFETY: the mapping stands for the run; a slot's dword has one writer at a time ([`write_shift`]).
+unsafe impl Send for Shifts {}
+// SAFETY: as above.
+unsafe impl Sync for Shifts {}
+
+impl Shifts {
+    /// Over the table mapped at `card`, for the region of `slots` staging slots from heap slot `base` (each
+    /// dword 0, as the table was made).
+    fn new(card: *mut u32, base: u32, slots: u32) -> Self {
+        let slots = slots.min(leonida_shader::emit::SLOT_STRIDES_COUNT.saturating_sub(base));
+        Self { card, base, held: (0..slots).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+    }
+}
+
 /// Whether what a dynamic slot shows is kept by the list that took the slot, not by the slot. A dynamic slot is a
 /// list's from when its tables take it until the list's submissions have run (`crate::list::recycle` gives it back,
 /// then resets the host list), and a list keeps what it is told to until its reset. Each slot kept its resource
@@ -2613,6 +2654,13 @@ impl Drop for HostHeap {
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+        Self::new_with(sampler, count, crate::event_memory::on())
+    }
+
+    /// A host heap; `staged` (a view heap with `LEONIDA_EVENT_MEMORY`): the end of its dynamic slots is the staged
+    /// region (`super::stage::use_region`, [`staged_slots`]), with the raw twins of its slots where the heap has
+    /// them, and the lists' dynamic slots are the rest.
+    fn new_with(sampler: bool, count: u32, staged: bool) -> Option<Self> {
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
@@ -2714,6 +2762,11 @@ impl HostHeap {
             })
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        // The staged region: the last of the dynamic slots, which the lists' dynamic slots leave out.
+        let region = if staged && !sampler { staged_slots(extra) } else { 0 };
+        let shifts = (region > 0)
+            .then(|| strides.as_ref().map(|s| std::sync::Arc::new(Shifts::new(s.2 as *mut u32, count + extra - region, region))))
+            .flatten();
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -2721,7 +2774,7 @@ impl HostHeap {
             cpu,
             step,
             count,
-            dynamic: extra,
+            dynamic: extra - region,
             sampler,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -2737,8 +2790,8 @@ impl HostHeap {
             cast_serials: Mutex::default(),
             last_cast_on: std::sync::atomic::AtomicU8::new(u8::MAX),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, DynamicBits::new(extra as usize))),
-            free: std::sync::atomic::AtomicU32::new(extra),
+            next: Mutex::new((0, DynamicBits::new((extra - region) as usize))),
+            free: std::sync::atomic::AtomicU32::new(extra - region),
             lease_id: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -2784,6 +2837,9 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if region > 0 {
+            super::stage::use_region(&h.heap, h.cpu, h.step, count + h.dynamic, region, raw, shifts);
+        }
         Some(h)
     }
 
@@ -7658,6 +7714,36 @@ pub(crate) mod buffer_null {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The staged region (`super::stage::use_region`) is the end of a view heap's dynamic slots: the model's 2^18
+    /// slots where the model's 2^17 single slots stay beside them, else what lies past those.
+    #[test]
+    fn the_staged_region_takes_the_end_of_the_dynamic_slots() {
+        assert_eq!(staged_slots(1 << 20), STAGED);
+        assert_eq!(staged_slots(SINGLES + STAGED), STAGED);
+        assert_eq!(staged_slots(DYNAMIC), DYNAMIC - SINGLES);
+        assert_eq!(staged_slots(SINGLES), 0);
+        assert_eq!(staged_slots(0), 0);
+    }
+
+    /// A view heap made with the staged region hands it to `stage` and keeps it out of the dynamic slots it gives
+    /// lists: the region is the last of them, its twins (where the heap has them) at `slot + raw`.
+    #[test]
+    fn a_view_heap_with_the_staged_region_gives_no_dynamic_slot_of_it() {
+        let Some(heap) = HostHeap::new_with(false, 4, true) else {
+            return; // no host GPU
+        };
+        let all = dynamic_slots(4, leonida_shader::emit::view_heap_limit());
+        let slots = staged_slots(all);
+        assert!(slots > 0);
+        assert_eq!(heap.dynamic, all - slots, "the region comes out of the dynamic slots");
+        let base = heap.count + heap.dynamic;
+        assert_eq!(super::super::stage::numbered(base), Some(0), "the region begins where the dynamic slots end");
+        assert_eq!(super::super::stage::numbered(base + slots - 1), Some(slots as usize - 1));
+        assert_eq!(super::super::stage::numbered(base - 1), None);
+        assert_eq!(super::super::stage::numbered(base + slots), None);
+        assert!(super::super::stage::region_in(&heap.heap));
+    }
 
     /// A failed making of the gray texture is tried again, but not twice within a second, and a made one is kept.
     #[test]
