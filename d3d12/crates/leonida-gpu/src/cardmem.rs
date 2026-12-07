@@ -135,10 +135,10 @@ impl Figures {
     }
 
     /// [`may_place`]'s word: whether the use, with `placed` bytes allowed
-    /// since the look and `bytes` more, stays under four fifths of the
-    /// budget.
-    fn places_within(&self, placed: u64, bytes: u64) -> bool {
-        self.used + placed + bytes <= self.budget / 10 * 8
+    /// since the look and `bytes` more, stays under `hundredths` per cent
+    /// of the budget.
+    fn places_within_at(&self, placed: u64, bytes: u64, hundredths: u64) -> bool {
+        self.used + placed + bytes <= self.budget / 100 * hundredths
     }
 }
 
@@ -258,16 +258,19 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// under four fifths of the budget, or under ninety-seven hundredths when
+/// the texture queue kept the copies' room (`crate::shadow::card_room_hundredths`).
+/// Copies are made as the world loads, before its textures and targets are
+/// on the card: the fifth is theirs, unless the texture queue kept their
+/// room. With no figures, it may. What was allowed since the frame's look
+/// is counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     if !crate::event_memory::on() {
         return true;
     }
     let Some(f) = figures() else { return true };
-    let may = f.places_within(PLACED_SINCE.load(Relaxed), bytes);
+    let hundredths = crate::shadow::card_room_hundredths();
+    let may = f.places_within_at(PLACED_SINCE.load(Relaxed), bytes, hundredths);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -307,6 +310,12 @@ const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Held by tests that ask [`may_place`] and by the tests that reset
+/// [`PLACED_SINCE`]; it is global, so parallel asks would make the counts
+/// unsound.
+#[cfg(test)]
+pub(crate) static MAY_PLACE_TEST: Mutex<()> = Mutex::new(());
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -417,20 +426,19 @@ mod tests {
     #[test]
     fn copies_go_to_the_card_up_to_four_fifths_of_the_budget() {
         let f = card(10_000 * MB, 7000 * MB);
-        assert!(f.places_within(0, 1000 * MB));
-        assert!(!f.places_within(0, 1000 * MB + 1));
-        assert!(!f.places_within(1, 1000 * MB), "what was placed since the look counts");
+        assert!(f.places_within_at(0, 1000 * MB, 80));
+        assert!(!f.places_within_at(0, 1000 * MB + 1, 80));
+        assert!(!f.places_within_at(1, 1000 * MB, 80), "what was placed since the look counts");
         // The launch's budget, where lower than the system's, is the one.
         let asked = Figures { budget: 9000 * MB, system: 10_000 * MB, used: 7000 * MB };
-        assert!(asked.places_within(0, 200 * MB));
-        assert!(!asked.places_within(0, 200 * MB + 1));
+        assert!(asked.places_within_at(0, 200 * MB, 80));
+        assert!(!asked.places_within_at(0, 200 * MB + 1, 80));
     }
 
     #[test]
     fn with_event_memory_off_the_cards_figures_decide_nothing() {
-        // `PLACED_SINCE` is global and other tests may run `may_place` beside
-        // this one; the off path returns before it reads that counter, which
-        // `may` alone checks.
+        let _guard = MAY_PLACE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        PLACED_SINCE.store(0, Relaxed);
         crate::event_memory::ON_IN_TEST.set(false);
         FIGURES_IN_TEST.set(Some(card(8192 * MB, 8192 * MB)));
         let may = may_place(MB);
@@ -440,15 +448,43 @@ mod tests {
     }
 
     #[test]
-    fn with_event_memory_a_copy_past_four_fifths_is_kept_in_the_pc() {
+    fn a_copy_between_four_fifths_and_the_kept_room_is_placed_only_with_room_kept() {
+        let f = card(10_000 * MB, 9000 * MB);
+        assert!(!f.places_within_at(0, 500 * MB, 80), "four fifths, no room kept");
+        assert!(f.places_within_at(0, 500 * MB, 97), "the kept room leaves it under 97");
+    }
+
+    #[test]
+    fn with_event_memory_a_copy_past_the_kept_room_is_kept_in_the_pc() {
+        let _guard = MAY_PLACE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        PLACED_SINCE.store(0, Relaxed);
         crate::event_memory::ON_IN_TEST.set(true);
-        FIGURES_IN_TEST.set(Some(card(10_000 * MB, 8000 * MB)));
+        FIGURES_IN_TEST.set(Some(card(10_000 * MB, 9800 * MB)));
         let full = may_place(1);
         FIGURES_IN_TEST.set(Some(card(10_000 * MB, 0)));
         let room = may_place(MB);
         FIGURES_IN_TEST.set(None);
         crate::event_memory::ON_IN_TEST.set(false);
-        assert!(!full);
+        assert!(!full, "past 97 hundredths even with the copies' room kept");
         assert!(room);
+        PLACED_SINCE.store(0, Relaxed);
+    }
+
+    #[test]
+    fn with_event_memory_the_kept_room_extends_the_line_to_ninety_seven() {
+        let _guard = MAY_PLACE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        PLACED_SINCE.store(0, Relaxed);
+        crate::event_memory::ON_IN_TEST.set(true);
+        crate::shadow::CARD_ROOM_IN_TEST.set(Some(true));
+        FIGURES_IN_TEST.set(Some(card(10_000 * MB, 9000 * MB)));
+        assert!(may_place(500 * MB), "90% plus 500 MiB is under the 97 line");
+        crate::shadow::CARD_ROOM_IN_TEST.set(Some(false));
+        PLACED_SINCE.store(0, Relaxed);
+        FIGURES_IN_TEST.set(Some(card(10_000 * MB, 9000 * MB)));
+        assert!(!may_place(500 * MB), "the same copy is past the 80 line");
+        crate::shadow::CARD_ROOM_IN_TEST.set(None);
+        FIGURES_IN_TEST.set(None);
+        crate::event_memory::ON_IN_TEST.set(false);
+        PLACED_SINCE.store(0, Relaxed);
     }
 }

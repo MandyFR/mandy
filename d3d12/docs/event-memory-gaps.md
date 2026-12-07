@@ -1000,8 +1000,9 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
   space of the heaps there are, a heap made all the same where none has room, counted), the texture named. So the
   card's budget sees these textures, `Store::trim` holds the heaps' free space at the reserve by dropping kept textures,
   least recently kept first, and the account and the budget's line count the heaps.
-- `cardmem::may_place` (four fifths of the budget, the launch's where it is lower, counting what it allowed since the
-  frame's look) is asked where the model asks it, before a copy of title memory goes to the card's memory: the copies
+- `cardmem::may_place` (four fifths of the budget, or 97 hundredths when the texture queue keeps the copies' room
+  (`shadow::card_room_hundredths`), the launch's where it is lower, counting what it allowed since the frame's look) is
+  asked where the model asks it, before a copy of title memory goes to the card's memory: the copies
   of title buffers (`shadow::card_room_for`, the model's `card_for`) and windows in card memory the CPU maps
   (`window_mapped_for`, the model's); and also for ours' windows with a side in the card's memory
   (`window_room_for`, `LEONIDA_CARD_WINDOWS_MB`), which the model does not have: it puts windows on the card only
@@ -1009,7 +1010,11 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
   are asked first and still decide alone without `LEONIDA_EVENT_MEMORY`: `may_place` says yes at once then (its
   guard, there before this step). With the switch, a copy goes to the card only if both allow it. A title buffer's
   copy the layer's budget turns down is counted and said as the others (`CARD_REFUSED`, which gives up the room the
-  texture queue kept for it), its line naming the layer's budget.
+  texture queue kept for it), its line naming the layer's budget. The 97 hundredths are ours, not the model's: its
+  `may_place` has only the four fifths, while our texture queue already keeps the copies' room
+  (`resource::targets_room_kept`); keeping the 80 line here would refuse copies the queue had made room for, and
+  send them back to the PC's memory on 8 GB cards, where the 80 line is the suspected cause of the loss measured on
+  that card.
 - Differences, imposed:
   - Where the allocator is not there (`texheap::present`: a build without `cfg(d3d12ma)`, or an allocator the host
     refused), `placed_host_texture` makes the texture as before (`host_texture`). The model's build stops without the
@@ -1040,8 +1045,9 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
   to fail in the test; red against a version that marks the heap before its wait),
   `the_line_without_an_allocator_says_the_textures_are_made_as_before`,
   `shadow` `a_card_copy_asks_the_layers_budget_with_event_memory_only` (red before: the copy
-  was made past four fifths of the layer's budget), `cardmem` `tests` (the target, the reserve and the two words, as
-  `Figures::grows_within` and `places_within`; characterization, the code was the model's already) and `mips`
+  was made past the layer's budget), `cardmem` `tests` (the target, the reserve and the two words, as
+  `Figures::grows_within` and `places_within_at`, with the 80 and 97 lines' test; the rest characterization, the code
+  was the model's already) and `mips`
   `store_tests` (the reserve's drops and no figures, through `Store::trim_by`, which takes the frame and the three
   readings `trim` makes; characterization).
 - With `LEONIDA_EVENT_MEMORY` unset nothing changes: `placed_host_texture` has no caller outside the block, the

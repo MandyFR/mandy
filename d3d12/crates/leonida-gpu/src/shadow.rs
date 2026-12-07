@@ -656,7 +656,7 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
-/// (`LEONIDA_CARD_ROOM_FOR_BUFFERS=1`; off by default).
+/// (`LEONIDA_CARD_ROOM_FOR_BUFFERS=1`; on by default, `=0` turns it off).
 ///
 /// The copies are made in one burst when the world loads (run 189: 94 of
 /// its 95 within two seconds, right before the first world frame), and
@@ -684,8 +684,23 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// a copy is made up to 97 hundredths of the budget (its room was kept),
 /// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
 fn card_room_kept_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CARD_ROOM_IN_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+/// The line `cardmem::may_place` and [`card_room_for`] both use: 97
+/// hundredths while the texture queue keeps the copies' room, 80 otherwise.
+pub(crate) fn card_room_hundredths() -> u64 {
+    if card_room_kept_on() { 97 } else { 80 }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CARD_ROOM_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Title buffers big enough for a copy in the card's memory that were
@@ -995,15 +1010,15 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    let hundredths = card_room_hundredths();
     let figures = host.video_memory();
     let over = figures.is_some_and(|[budget, used, ..]| used + size > budget / 100 * hundredths);
     // With `LEONIDA_EVENT_MEMORY`, the layer's budget too, which every copy
-    // of title memory put on the card asks there: four fifths of the
-    // budget (the launch's where it is lower), with what it allowed since
-    // its look (`crate::cardmem::may_place`, which says yes at once without
-    // the switch). Asked once the card's own figures allow the copy, so that
-    // what it counts goes on.
+    // of title memory put on the card asks there: four fifths, or 97
+    // hundredths with the copies' room kept (the launch's where it is lower),
+    // with what it allowed since its look (`crate::cardmem::may_place`, which
+    // says yes at once without the switch). Asked once the card's own figures
+    // allow the copy, so that what it counts goes on.
     if over || !crate::cardmem::may_place(size) {
         let [budget, used, ..] = figures.unwrap_or_default();
         // Said, with the numbers it was decided by: run 193 made 31 copies
@@ -1019,7 +1034,13 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
                 used >> 20,
                 budget >> 20,
                 (budget / 100 * hundredths) >> 20,
-                if over { "" } else { " (by the layer's budget: four fifths of it)" },
+                if over {
+                    ""
+                } else if hundredths == 97 {
+                    " (by the layer's budget: 97 hundredths, the copies' room kept)"
+                } else {
+                    " (by the layer's budget: four fifths of it)"
+                },
                 CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
                 most >> 20,
                 n,
@@ -1719,13 +1740,14 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_room_tests {
-    use super::{CARD_BYTES, card_limits, card_room_for, card_room_kept_on, cards, host};
+    use super::{CARD_BYTES, card_limits, card_room_for, card_room_hundredths, cards, host};
     use std::sync::atomic::Ordering;
 
     /// With `LEONIDA_EVENT_MEMORY`, a title buffer's copy goes to the card
     /// only while the layer's budget allows it (`crate::cardmem::may_place`:
-    /// four fifths of the budget, counting what was placed since the look);
-    /// without, the card's own figures decide alone, as before.
+    /// four fifths of the budget, or 97 hundredths with the copies' room
+    /// kept, counting what was placed since the look); without, the card's
+    /// own figures decide alone, as before.
     #[cfg(windows)]
     #[test]
     fn a_card_copy_asks_the_layers_budget_with_event_memory_only() {
@@ -1738,14 +1760,15 @@ mod card_room_tests {
         }
         let (least, most) = card_limits();
         let size = least.max(1 << 20);
-        let hundredths = if card_room_kept_on() { 97 } else { 80 };
+        let hundredths = card_room_hundredths();
+        let _guard = crate::cardmem::MAY_PLACE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some([budget, used, ..]) = host.video_memory() else { return };
         if size > most || used + size > budget / 100 * hundredths {
             return; // the card's own figures would turn it down
         }
         // The layer's budget, by the figures this thread's looks give: the
-        // card filled to four fifths.
-        let full = crate::cardmem::Figures { budget: 10_000 << 20, system: 10_000 << 20, used: 8_000 << 20 };
+        // card past the room kept for the copies.
+        let full = crate::cardmem::Figures { budget: 10_000 << 20, system: 10_000 << 20, used: 9_950 << 20 };
         crate::cardmem::FIGURES_IN_TEST.set(Some(full));
         crate::event_memory::ON_IN_TEST.set(true);
         let on = card_room_for(size);
@@ -1754,7 +1777,7 @@ mod card_room_tests {
         crate::cardmem::FIGURES_IN_TEST.set(None);
         let made = u64::from(on.is_some()) + u64::from(off.is_some());
         CARD_BYTES[0].fetch_sub(made * size, Ordering::Relaxed);
-        assert!(on.is_none(), "past four fifths of the layer's budget the copy stays in the PC's memory");
+        assert!(on.is_none(), "past the layer's budget the copy stays in the PC's memory");
         assert!(off.is_some(), "without event memory the layer's budget is not asked");
     }
 }
