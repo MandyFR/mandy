@@ -1114,10 +1114,14 @@ but one with raw twins, where the first part stays.
     `since`, `text` and `carry_check_text`, in every build) and has no caller until that port; the model's counts of
     root arguments sent (`RootTables` .. `RootConstantsSame`, its `Sent`) are not made, ours keeps its own
     (`crate::rootcache`), and they are not in the text; `noted` is public, for the front end's test of its detours. The
-    model's detour of the title's binds of the global blocks' shared tables (its `GlobalTables`: one thread rewrites
-    a block's table a frame and no other records from it meanwhile) is not ported: not part of the lists, and our
-    runtime reads those tables at record time as before. A layout and a table object are title data read where the
-    title keeps them; the tests make their shapes in memory of their own.
+    model's detour of the title's binds of the global blocks' shared tables is ported with the binds of the lists
+    (`apps/leonida` `event_detours::global_tables`, the build's table in `event_tables::GlobalTables`, the model's
+    offsets): one thread at a time rewrites a block's table while its byte says it is not written this frame, so no
+    other thread builds a list from it meanwhile (the lists read a table's entries as each draw is recorded, and a
+    rewrite writes an entry as the null view before its view; without the lock a draw on another thread read that
+    entry as null for a frame). With the event memory on only, as the fills' detours. Where ours differs: both binds
+    are placed or neither, both entries compared first (the model places each alone). A layout and a table object are
+    title data read where the title keeps them; the tests make their shapes in memory of their own.
   - The lists' bookkeeping, the model's (`draw::lists`: `Built`, `Counts`, `Reads`, `SlotTable`, `Own`, `OWED`,
     `Lasts::of`, `Entry`, `At`, `Placed`, `Source`, `Seen`, `Sight`, `Bits`, `SINGLES_AT_ONCE`, `LIST_MOST`,
     `entries_in`, `entry_kind`, `walked`, `Built::owe`/`owes`), `descriptor::Heap::end`, and the state's fields
@@ -1190,6 +1194,16 @@ but one with raw twins, where the first part stays.
       draw (`op_text`) still names the slot at the table's place in the heap, not the slot its list names.
     - Not ported, ours having neither: the model's check of constant reads past a view's size (`constcheck`;
       `TablePlan::constant_reads` is made and unread) and its note of slots that show a destroyed object (`shows`).
+      Not ported either, diagnostics counts ours has no report for: the model's `drawstat` on this path (`LIST_TABLES`,
+      `LIST_DROPPED`, its spans of the bind's parts), `halves` (`Binds`, `Fresh`: binds of a stage that moves halves,
+      and the stage's own lists made for a twin), `nullviews`, and the counts of constants read in place or on the card
+      (`host::CONSTANTS_IN_PLACE`, `CARD_CONSTANTS`).
+    - With `LEONIDA_INDIRECT_BATCH=4` (not the default), a bind through lists does not say that a storing stage's
+      table holds an entry its bind did not go through (`State::views_untold`, which ours' fresh tables set for such
+      an entry): an entry a storing stage selects past the most a list holds (said once) is not written into its list,
+      and a batch of clamps may stay open past such a stage. Not set: ours' switch alone, off by default.
+    - The stand-in of the indirect light reads a table's list (`State::listed_slot`), not the stage's own list where
+      the stage has one (a twin, a view made of bytes): the stand-in's view there is the table's.
     - Tested end to end: a dispatch bound by `State::bind` whose program (a stand-in for a translated one, compiled by
       the Windows SDK's dxc for shader model 6.6) reads a table's buffer view and constants through its list.
 - **A table's constants read where the fed heap holds them: ported with the binds' second part.** With the lists

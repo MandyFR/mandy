@@ -734,6 +734,39 @@ pub fn capacities(blake3_hex: &str) -> Option<&'static Capacities> {
     CAPACITIES.iter().find(|c| c.blake3.eq_ignore_ascii_case(blake3_hex))
 }
 
+/// The title's shared tables of views, one per global shader block and frame half (the persistent tables of
+/// [`DescriptorTables`]): the first bind of a block in a frame runs the block's setter and rewrites every entry of its
+/// table, then sets the block's byte; a bind that finds the byte set binds the table's address alone. Nothing orders
+/// the threads that record: each that binds a block before the first has set its byte rewrites the same table, while
+/// one that has finished may be recording draws that name it. The console reads the entries when the card runs the
+/// draws; the layer's lists read them when a draw is recorded (`crate::event_detours::global_tables`). The model's
+/// table. Offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct GlobalTables {
+    pub blake3: &'static str,
+    /// The graphics bind of a block's table `(context, block)` and the compute one, two integer arguments each.
+    pub binds: [Function; 2],
+    /// The title's bytes per block (bit 0: written this frame), and the number of blocks.
+    pub written: usize,
+    pub blocks: usize,
+}
+
+const GLOBAL_TABLES: &[GlobalTables] = &[GlobalTables {
+    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    // Each begins with four pushes (r15, r14, r13, r12).
+    binds: [
+        Function { rva: 0x4D_5880, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+        Function { rva: 0x10_2830, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+    ],
+    written: 0x765_1190,
+    blocks: 62,
+}];
+
+/// The table of the global blocks' binds for the build whose BLAKE3 is `blake3_hex`.
+pub fn global_tables(blake3_hex: &str) -> Option<&'static GlobalTables> {
+    GLOBAL_TABLES.iter().find(|t| t.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
 /// What describes the title's descriptor tables to the layer (`leonida_gpu::tablefill`, `LEONIDA_EVENT_MEMORY`;
 /// `crate::event_detours::descriptor_tables`), the model's table. A transient table is filled whole by one of two
 /// functions and bound right after, in the same call on the same thread; the persistent tables of the global blocks

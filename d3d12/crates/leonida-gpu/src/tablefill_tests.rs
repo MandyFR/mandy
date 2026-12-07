@@ -3,6 +3,10 @@
 
 use super::{CBV, CLASS_SHIFT, Described, N, SRV, UAV, entries, filled, noted, persistent_tables, total, unfilled, writes, written};
 
+/// Held by the tests that count fills with runs (`N::OddLayouts`, counted at once in the process's totals): one at a
+/// time, so that each finds the count moved by its own fills alone.
+static ODD_LAYOUTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A layout as the title lays one out: the table's slot count at +8, the run counts at +10 to +15 (shader resource
 /// views +10 and +11, unordered access views +12 and +13, constant buffer views +15), and from +24 a word per entry
 /// with the entry's index in bits 16 to 25. Kept for the test process (the readers keep its address).
@@ -64,6 +68,7 @@ fn an_entry_past_the_tables_size_is_left_out() {
 /// A fill whose layout has +10 or +12 set is counted (its fill would read the wrong words); one without is not.
 #[test]
 fn a_fill_with_runs_its_fill_does_not_read_is_counted() {
+    let _counting = ODD_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner());
     let before = total(N::OddLayouts);
     filled(0x5000, layout(4, [0; 6], &[]));
     filled(0x5000, layout(4, [1, 0, 0, 0, 0, 0], &[]));
@@ -141,11 +146,12 @@ fn persistent_tables_are_read_once_made_and_count_the_writes_that_meet_them() {
 /// the card's time prints them without diagnostics); the check's counts are in its text in diagnostics builds only.
 #[test]
 fn a_report_gives_the_counts_since_the_last_per_frame() {
+    let _counting = ODD_LAYOUTS.lock().unwrap_or_else(|e| e.into_inner());
     let seen = std::sync::Mutex::new([0; super::COUNTS]);
     let _ = super::since(&seen, 1.0);
     super::add(super::N::OddLayouts, 6);
     let v = super::since(&seen, 2.0);
-    assert!(v[super::N::OddLayouts as usize] >= 3.0, "6 over 2 frames, and what other tests added meanwhile");
-    assert!(super::since(&seen, 1.0)[super::N::OddLayouts as usize] < 6.0, "since the last report");
+    assert_eq!(v[super::N::OddLayouts as usize], 3.0, "6 over 2 frames");
+    assert_eq!(super::since(&seen, 1.0)[super::N::OddLayouts as usize], 0.0, "none since the last report");
     assert_eq!(super::text(&v).contains("check:"), cfg!(feature = "diagnostics"));
 }

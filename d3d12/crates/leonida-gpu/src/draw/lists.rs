@@ -1191,18 +1191,17 @@ impl super::State {
     /// its words only, and lies there from then on. The model's (its
     /// diagnostics of constant reads past a view's size and of slots that show
     /// a destroyed object are not ported: ours has neither `constcheck` nor
-    /// `shows`).
+    /// `shows`; `_t`, the stage's translation, is what they read).
     fn stage_lists(
         &mut self,
         list: &HostList,
-        t: &crate::pipeline::Translated,
+        _t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE> {
         use leonida_shader::RootType;
-        let _ = t;
         let Some(heap) = (match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as crate::object::This)),
@@ -1835,9 +1834,11 @@ pub(super) fn texture_steady(copy: bool, placed: bool, alias: bool, depth: bool)
 /// view in the same list needs ([`Steady`]); none: all of this again.
 ///
 /// The model's `readable`, with ours' work (`super::readable`'s, the same
-/// calls, which ours' callers keep): ours asks a texture's host side at
-/// each use (its cast, alias and host copy), where the model takes the side
-/// its staged view kept (`TextureUse::side`).
+/// calls, which ours' callers keep), given the host side its staged view
+/// kept (`TextureUse::side`): the host copy the list moves, and whether
+/// there is an alias to ask for, as the model takes them. What ours asks
+/// beside, which the model has not, is still asked at each use (a cast's
+/// source, a depth texture's twin).
 pub(super) fn readable_staged(
     list: &HostList,
     kind: ResourceType,

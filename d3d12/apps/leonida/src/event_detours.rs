@@ -6,7 +6,8 @@
 //! (`leonida_loader::wcdemand`, `leonida_loader::mip_counts`) and its enlarging of the pool (`leonida_loader::alias_pool`)
 //! are not placed under the switch: one detour per entry, one owner of the pool. And the two functions that fill the
 //! title's transient descriptor tables, with the place of its persistent tables, for the layer's lists of staged views
-//! (`leonida_gpu::tablefill`, [`descriptor_tables`]).
+//! (`leonida_gpu::tablefill`, [`descriptor_tables`]), and the two functions that bind a global block's shared table, so
+//! that one thread rewrites it while no other records from it ([`global_tables`]).
 //! The tables are the build's (`crate::event_tables`), each entry's bytes compared before anything is written.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -318,6 +319,112 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The two functions that bind a global block's shared table, as they were; where the title's byte per block is and how
+/// many blocks there are; the lock one thread holds while a block's table is rewritten; first binds that took the lock,
+/// and those of them that found another thread holding it. The model's.
+static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+thread_local! {
+    /// This thread is inside a bind that holds the lock (a block's setter may bind another block). (Plain data: no
+    /// destructor.)
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// In place of the graphics and the compute bind of a block's table `(context, block)`: the function, with one thread
+/// at a time in it while the block's byte says its table is not written this frame. The first thread rewrites the table
+/// and sets the byte; the others wait, find the byte set and bind the address alone, so no thread rewrites a table that
+/// another already records draws from (`crate::event_tables::GlobalTables`). A bind that finds the byte set takes no
+/// lock: the byte is set after the last entry is written.
+///
+/// The title takes no lock here: two threads that find the byte clear both rewrite the table, and a rewrite first
+/// writes the entry of the render slot's state as the null view and then puts a view of a fresh copy there. The
+/// console's card reads the entries when the lists run, after every rewrite; the layer reads them as each draw is
+/// recorded (`leonida_gpu`'s lists of staged views, `table_lists`), where a draw on one thread met another thread's
+/// rewrite and read that entry as null for one frame. The model's.
+fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
+    // SAFETY: the function as it was, two integer arguments.
+    let original: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
+    let index = block as u32 as usize;
+    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if written || GLOBAL_TABLE_INSIDE.get() {
+        return original(context, block);
+    }
+    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if waited.is_power_of_two() {
+                tracing::debug!(
+                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                     first binds",
+                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                );
+            }
+            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    GLOBAL_TABLE_INSIDE.set(true);
+    let result = original(context, block);
+    GLOBAL_TABLE_INSIDE.set(false);
+    drop(held);
+    result
+}
+
+extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
+    global_table_bound::<0>(context, block)
+}
+
+extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
+    global_table_bound::<1>(context, block)
+}
+
+/// The first of `functions` whose first bytes in the image at `base` are not the ones the table names, if any.
+fn not_named(base: usize, functions: &[crate::event_tables::Function]) -> Option<usize> {
+    // SAFETY: the image is mapped at `base`; each entry's bytes are read.
+    functions
+        .iter()
+        .position(|f| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry)
+}
+
+/// Detours the two functions that bind a global block's shared table in the image at `base`, if it is a build we have
+/// them for, so that one thread rewrites a block's table in a frame and no other thread records from it meanwhile. The
+/// model's, placed with `LEONIDA_EVENT_MEMORY` only (nothing without it: only the lists of staged views read the
+/// entries as draws are recorded). Ours places both or neither: both entries are compared first, as for the
+/// capacities' entries (a lock taken by one of the two binds would leave the other's rewrites unordered). Call before
+/// the title runs.
+pub fn global_tables(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
+    if !leonida_loader::heap_events::asked() {
+        return;
+    }
+    let Some(tables) = crate::event_tables::global_tables(blake3_hex) else {
+        tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
+        return;
+    };
+    let names = ["the graphics bind of a global table", "the compute bind of a global table"];
+    if let Some(i) = not_named(base, &tables.binds) {
+        tracing::warn!("hook: {} at title+{:#x} is not the code the table names: {WITHOUT} (global tables)", names[i], tables.binds[i].rva);
+        return;
+    }
+    GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
+    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    let binds = [global_table_bound_gfx as *const () as usize, global_table_bound_compute as *const () as usize];
+    for (((name, hook), f), original) in names.into_iter().zip(binds).zip(&tables.binds).zip(&GLOBAL_TABLE_BINDS) {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entries compared above, and no
+        // title code runs yet.
+        match unsafe { leonida_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
+        }
+    }
+}
+
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
@@ -404,6 +511,139 @@ mod tests {
             assert_eq!(CALLED.each_ref().map(|c| c.load(Ordering::Relaxed)), [7, layout, table]);
             assert_eq!(leonida_gpu::tablefill::noted(table), Some(layout), "fill {n}");
         }
+    }
+
+    /// Held by the tests of the global tables' binds, which set the detour's statics: one at a time.
+    static GLOBAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The title's bytes per block in memory of the test's (`blocks` of them, none written), told to the detour; and
+    /// the stand-in `bind` as both functions as they were.
+    fn global_blocks(blocks: usize, bind: extern "system" fn(u64, u64) -> u64) -> &'static [std::sync::atomic::AtomicU8] {
+        let bytes: &'static [std::sync::atomic::AtomicU8] =
+            Box::leak((0..blocks).map(|_| std::sync::atomic::AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice());
+        super::GLOBAL_TABLE_WRITTEN[0].store(bytes.as_ptr() as usize, Ordering::Relaxed);
+        super::GLOBAL_TABLE_WRITTEN[1].store(blocks, Ordering::Relaxed);
+        for original in &super::GLOBAL_TABLE_BINDS {
+            original.store(bind as *const () as usize, Ordering::Release);
+        }
+        bytes
+    }
+
+    /// The byte of `block` the stand-in binds read and set (`global_blocks`); none past the count.
+    fn written(block: u64) -> Option<&'static std::sync::atomic::AtomicU8> {
+        let at = super::GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) as *const std::sync::atomic::AtomicU8;
+        // SAFETY: the test's bytes, kept for the process, `block` among them.
+        ((block as usize) < super::GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)).then(|| unsafe { &*at.add(block as usize) })
+    }
+
+    /// Threads in a stand-in's rewrite now, the most at once, and the rewrites.
+    static REWRITING: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+    /// A bind as the title's: one that finds its block's byte clear rewrites the block's table (a while, here), then
+    /// sets the byte; one that finds it set binds the table alone. Returns `context ^ block`.
+    extern "system" fn bind_rewrites(context: u64, block: u64) -> u64 {
+        if written(block).is_none_or(|w| w.load(Ordering::Acquire) & 1 == 0) {
+            let now = REWRITING[0].fetch_add(1, Ordering::AcqRel) + 1;
+            REWRITING[1].fetch_max(now, Ordering::AcqRel);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            REWRITING[2].fetch_add(1, Ordering::AcqRel);
+            REWRITING[0].fetch_sub(1, Ordering::AcqRel);
+            if let Some(w) = written(block) {
+                w.store(1, Ordering::Release);
+            }
+        }
+        context ^ block
+    }
+
+    /// Threads that bind a block before its byte is set go into the title's bind one at a time: the first rewrites
+    /// the block's table and sets the byte, the others find it set and rewrite nothing. Each gets the bind's `rax`;
+    /// both detours (graphics, compute) take the same turn.
+    #[test]
+    fn a_blocks_table_is_rewritten_by_one_thread_at_a_time() {
+        let _held = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        global_blocks(4, bind_rewrites);
+        REWRITING.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8u64)
+            .map(|i| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let hook = if i % 2 == 0 { super::global_table_bound_gfx } else { super::global_table_bound_compute };
+                    hook(0x100 + i, 1)
+                })
+            })
+            .collect();
+        for (i, t) in threads.into_iter().enumerate() {
+            assert_eq!(t.join().expect("a binding thread"), (0x100 + i as u64) ^ 1, "the bind's rax");
+        }
+        assert_eq!(REWRITING[1].load(Ordering::Relaxed), 1, "one thread rewriting at a time");
+        assert_eq!(REWRITING[2].load(Ordering::Relaxed), 1, "the table rewritten once");
+    }
+
+    /// A bind that finds its block's byte set takes no turn: it runs while another thread holds one; a bind of a
+    /// block not written waits for it, as does one of a block past the title's count.
+    #[test]
+    fn a_written_blocks_bind_takes_no_turn() {
+        let _held = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        global_blocks(4, bind_rewrites);
+        written(2).expect("a block").store(1, Ordering::Release);
+        let turn = super::GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bind = |block: u64| {
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(super::global_table_bound_gfx(7, block)).expect("the test waits"));
+            wait
+        };
+        let wait = std::time::Duration::from_millis(500);
+        assert_eq!(bind(2).recv_timeout(wait), Ok(7 ^ 2), "a written block: no turn");
+        let unwritten = bind(3);
+        let past = bind(9);
+        assert!(unwritten.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "a block not written waits");
+        assert!(past.try_recv().is_err(), "a block past the count waits");
+        drop(turn);
+        assert_eq!(unwritten.recv_timeout(wait), Ok(7 ^ 3));
+        assert_eq!(past.recv_timeout(wait), Ok(7 ^ 9));
+    }
+
+    /// A stand-in bind whose setter binds another block not written, on the same thread.
+    extern "system" fn bind_binds_another(context: u64, block: u64) -> u64 {
+        if block == 0 {
+            return super::global_table_bound_compute(context, 3) ^ block;
+        }
+        context ^ block
+    }
+
+    /// A block's setter that binds another block on the same thread, inside its turn, goes in without a second turn.
+    #[test]
+    fn a_bind_inside_a_turn_takes_no_other() {
+        let _held = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        global_blocks(4, bind_binds_another);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(super::global_table_bound_gfx(5, 0)).expect("the test waits"));
+        assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(2)), Ok(5 ^ 3), "no wait for its own turn");
+    }
+
+    /// The build's table names the two binds and the bytes per block; another build has none. The binds are placed
+    /// only if both are the code the table names (none is placed otherwise).
+    #[test]
+    fn the_global_tables_are_the_builds_and_placed_whole() {
+        let t = crate::event_tables::global_tables("B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93")
+            .expect("the build's");
+        assert!(t.binds.iter().all(|f| f.entry.len() >= 5));
+        assert!(t.blocks > 0);
+        assert!(crate::event_tables::global_tables("00").is_none());
+        // An image of the test's with the two entries at their offsets: both as named, then one not.
+        let entry = t.binds[0].entry;
+        let image = vec![0xCCu8; 0x40];
+        let named = [
+            crate::event_tables::Function { rva: 0x10, entry, rip_relative: &[] },
+            crate::event_tables::Function { rva: 0x20, entry, rip_relative: &[] },
+        ];
+        let mut image = image;
+        image[0x10..0x10 + entry.len()].copy_from_slice(entry);
+        assert_eq!(super::not_named(image.as_ptr() as usize, &named), Some(1), "the second is not the code named");
+        image[0x20..0x20 + entry.len()].copy_from_slice(entry);
+        assert_eq!(super::not_named(image.as_ptr() as usize, &named), None);
     }
 
     /// The build's table names the fills and the persistent tables; another build has none.

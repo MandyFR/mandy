@@ -7858,7 +7858,7 @@ pub(crate) struct TextureUse {
 pub(crate) struct TextureSide {
     /// A view the title placed in another format that is a view of the
     /// texture the host writes there (`crate::formatviews`).
-    #[allow(dead_code)] // ours asks its cast at each use (`crate::draw`'s `texture_readable`)
+    #[allow(dead_code)] // the model's read of a cast by a command that also writes it (its `written_here`) is not ported
     pub(crate) cast: bool,
     /// The texture's host copy.
     pub(crate) copy: Option<std::sync::Arc<crate::resource::HostTexture>>,

@@ -186,8 +186,11 @@ pub fn run(
     // mip counts; the loader's detours of those entries and its enlarging of the pool are not placed under the switch.
     #[cfg(windows)]
     crate::event_detours::capacities(&hash, image.base());
-    // `LEONIDA_EVENT_MEMORY`: the two fills of the title's transient descriptor tables and the place of its persistent
-    // ones, for the layer's lists of staged views (`leonida_gpu::tablefill`).
+    // `LEONIDA_EVENT_MEMORY`: the two binds of a global block's shared table, one thread rewriting it at a time, and the
+    // two fills of the title's transient descriptor tables and the place of its persistent ones, for the layer's lists
+    // of staged views (`leonida_gpu::tablefill`).
+    #[cfg(windows)]
+    crate::event_detours::global_tables(&hash, image.base());
     #[cfg(windows)]
     crate::event_detours::descriptor_tables(&hash, image.base());
     #[cfg(all(windows, feature = "diagnostics"))]
