@@ -8096,18 +8096,22 @@ mod tests {
         assert_eq!(heap.lists_handle().map(|h| h.ptr), Some(heap.gpu_handle(r.lists).ptr));
     }
 
-    /// What the translator is told of a view heap is told whole by one call: its null slot and, from it, the end of
-    /// the title's slots (the heap view after it); with no null slot, no end either.
+    /// What the translator is told of a view heap is told whole by each call: its null slot and, from it, the end of
+    /// the title's slots (the heap view after it); with no null slot, or no room for the slots of ours before it, no
+    /// end. Alone in a child process: the limits are the translator's for the process, and other tests translate
+    /// under theirs.
     #[test]
     fn the_view_limits_are_told_together() {
-        // (The values the heaps of this process have: other tests translate under them.)
-        probe_view_limit();
-        let null = leonida_shader::emit::view_heap_limit();
-        super::super::tell_view_limit(null);
-        assert_eq!(leonida_shader::emit::view_heap_limit(), null);
-        assert_eq!(leonida_shader::emit::view_title_limit(), if null == 0 { 0 } else { reserved_slots(null).title_limit });
-        assert_eq!(view_limits(0), (0, 0));
-        assert_eq!(view_limits(999_999), (999_999, 999_997));
+        const NAME: &str = "descriptor::host::tests::the_view_limits_are_told_together";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[]);
+        }
+        use leonida_shader::emit::{view_heap_limit, view_title_limit};
+        for (null, title) in [(999_999, 999_997), (1_234, 1_232), (3, 1), (2, 0), (0, 0)] {
+            assert_eq!(view_limits(null), (null, title), "the limits of a null slot at {null}");
+            super::super::tell_view_limit(null);
+            assert_eq!((view_heap_limit(), view_title_limit()), (null, title), "told a null slot at {null}");
+        }
     }
 
     /// A table's constant view is a raw view of its constants (the translator reads a table's constants as raw
