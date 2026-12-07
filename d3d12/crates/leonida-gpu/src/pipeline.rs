@@ -1669,6 +1669,31 @@ void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {
         assert!(!not.stores && !not.stores_by_address && !not.stores_past_views && !not.writes);
     }
 
+    /// A compute program whose console thread group is not known (a mesh program's form on a host
+    /// without mesh shaders) is not replaced: its dispatch cannot be held to the file's group. A
+    /// program of another stage is not asked for one.
+    #[cfg(windows)]
+    #[test]
+    fn a_compute_program_whose_group_is_not_known_is_not_replaced() {
+        use crate::shader_replace::Found;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("0123456789abcdef.compute.dxil"), b"a file").unwrap();
+        std::fs::write(dir.path().join("0123456789abcdef.pixel.dxil"), b"a file").unwrap();
+        let unknown = || Translated { threads: None, ..translated_of([64, 2, 1]) };
+        let compute = shader_named("compute", "0123456789abcdef");
+        let mut not = unknown();
+        let found = crate::shader_replace::apply_from(dir.path(), &compute, &mut not);
+        assert!(
+            matches!(&found, Found::Refused(why) if why.contains("thread group is not known")),
+            "{found:?}"
+        );
+        assert!(!not.stores && !not.writes, "the translation's, as it was");
+        let pixel = shader_named("pixel", "0123456789abcdef");
+        let mut asked = unknown();
+        let found = crate::shader_replace::apply_from(dir.path(), &pixel, &mut asked);
+        assert_eq!(found, Found::Refused("not a DXBC container".into()), "{found:?}");
+    }
+
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
             .shaders

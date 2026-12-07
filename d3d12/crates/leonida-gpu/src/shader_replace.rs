@@ -13,16 +13,23 @@
 //! was, so the most is taken of it: that it stores to buffers, by address
 //! and through views it picks from the heap, and to images. What it writes
 //! is waited for and sent back to the title's memory, as for a program whose
-//! code is not known. A program translated to run several console groups to
-//! a host group (`LEONIDA_GROUP_PACK`) is not replaced: its dispatch is not
-//! the console's.
+//! code is not known.
 //!
-//! Not checked: that the program reads what the root signature binds and
-//! writes what reads it back. D3D12 refuses a pipeline whose program uses a
-//! register it does not bind. One whose program does not write what the next
-//! stage reads, or the mesh output that the pass-through vertex shader of a
-//! mesh program's compute form reads (on a host without mesh shaders), draws
-//! nothing right, and nothing here says so.
+//! Two programs are not replaced at all, since their dispatch is not the
+//! console's: one translated to run several console groups to a host group
+//! (`LEONIDA_GROUP_PACK`), and a compute program whose console thread group
+//! is not known, which is what a mesh program's form on a host without mesh
+//! shaders is (its dispatch is cut by the translation's group, and a file's
+//! group cannot be held to that).
+//!
+//! Not checked: that the program reads what it is bound as the translation's
+//! code read it, and writes what reads it back. D3D12 refuses a pipeline
+//! whose program uses a register it does not bind. It does not refuse one
+//! that reads another entry of a bound table than those mirrored for the
+//! translation, or a view bound as halves read as integers, nor one that
+//! does not write what the next stage reads, or the mesh output that the
+//! pass-through vertex shader of a mesh program's compute form reads. Such a
+//! program reads or draws nothing right, and nothing here says so.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,6 +45,11 @@ use crate::pipeline::{Shader, Translated};
 /// Said of a program whose dispatch is packed (`Translated::pack`), for
 /// which nothing of a file's is taken.
 const PACKED: &str = "its dispatch is packed (LEONIDA_GROUP_PACK) and is not the console's";
+
+/// Said of a compute program whose console thread group is not known
+/// ([`Translated::threads`]), so a file's group cannot be held to its
+/// dispatch: for which nothing of a file's is taken.
+const NO_GROUP: &str = "it is a compute program whose console thread group is not known, so its dispatch cannot be held to the file's";
 
 /// What came of looking for a program of the player's own for a shader.
 #[derive(Debug, PartialEq, Eq)]
@@ -89,22 +101,32 @@ pub(crate) fn same_folder(save: &Path) -> bool {
     true
 }
 
-/// Whether two paths name one folder, written either way.
+/// Whether two paths name one folder, written either way: as the file
+/// system has them when it has them, else as written, without regard to
+/// case. Name both switches the same way: a folder the file system cannot
+/// name back (`X:\` for what another path says in full, say) is compared as
+/// written only.
 fn same_place(one: &Path, other: &Path) -> bool {
     let written = |path: &Path| {
         std::fs::canonicalize(path)
             .unwrap_or_else(|_| path.to_path_buf())
             .to_string_lossy()
-            .into_owned()
+            .to_lowercase()
     };
-    written(one).eq_ignore_ascii_case(&written(other))
+    written(one) == written(other)
 }
 
 /// [`apply`] with the folder given: for a check of the latter without the
 /// variable, which is read once. Says what it found ([`Found`]).
 pub(crate) fn apply_from(dir: &Path, shader: &Shader, translated: &mut Translated) -> Found {
     let stem = shader.stem();
-    let not = translated.pack.is_some().then_some(PACKED);
+    let not = if translated.pack.is_some() {
+        Some(PACKED)
+    } else if shader.stage == "compute" && translated.threads.is_none() {
+        Some(NO_GROUP)
+    } else {
+        None
+    };
     let found = take(
         dir,
         &stem,
@@ -366,8 +388,23 @@ void main(uint3 t : SV_GroupThreadID) {
         assert!(same_place(one.path(), Path::new(&upper)), "{upper}");
     }
 
+    /// What a subscriber of the child below writes, kept to be read.
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Kept {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// The folder is read once a process, so this runs a child of its own
-    /// with the variable set.
+    /// with the variable set; there too that it is said of one folder once.
     #[test]
     fn the_save_folder_is_known_to_be_the_one_read_from() {
         const FOLDER: &str = "LEONIDA_SHADER_REPLACE_TEST_SAME";
@@ -398,8 +435,23 @@ void main(uint3 t : SV_GroupThreadID) {
         }
         // The child: its folder is the one it was given, written with a dot.
         let read = PathBuf::from(std::env::var_os(FOLDER).unwrap());
+        let kept = Kept::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer({
+                let kept = kept.clone();
+                move || kept.clone()
+            })
+            .finish();
+        let _on = tracing::subscriber::set_default(subscriber);
         assert!(same_folder(&read.join(".")));
+        assert!(same_folder(&read));
         assert!(!same_folder(elsewhere.path()));
+        drop(_on);
+        let said = String::from_utf8_lossy(&kept.0.lock().unwrap()).into_owned();
+        assert_eq!(said.matches("name one folder").count(), 1, "{said}");
     }
 
     /// The validator is loaded once a process, so this runs a child of its
