@@ -9760,6 +9760,8 @@ mod handle_slot_tests {
         let _switches = Switches::on(true);
         let (first, next) = (mip_handle(3), mip_handle(4));
         assert!(heap.note_buffer(1, Some(&texture_view(first, 64)), false).is_empty());
+        // (None for the first one either: the rewrite of slot 1 below would forget it.)
+        assert_eq!(spanned(&heap), [] as [u32; 0], "no span for the first mip handle's view");
         assert!(heap.note_buffer(2, Some(&texture_view(next, 64)), false).is_empty(), "the next handle's view");
         assert!(heap.note_buffer(1, Some(&texture_view(first, 128)), false).is_empty(), "another view of the first");
         assert_eq!(spanned(&heap), [] as [u32; 0], "no span for a mip handle's view");
@@ -9795,6 +9797,29 @@ mod handle_slot_tests {
         assert_eq!(heap.mirror(2, at_b, false), Some(b));
         assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at_a)), shown_a), "not made stale");
         assert_eq!((heap.made.get(2), kept(&heap, 2)), (Some(record_key(at_b)), shown_b), "made at the write");
+    }
+
+    /// A slot showing a mip handle's texture, made again when the handle's texture is exchanged
+    /// ([`HostHeap::remake`], as `crate::descriptor::remake` does for the drain's `crate::texevents::slots_showing`),
+    /// shows the new texture at once. Red before, and with views of mip handles made at once only in slots that
+    /// showed nothing: the remake left the slot null for a draw to make.
+    #[test]
+    fn a_mip_handle_slot_made_again_at_an_exchange_shows_the_new_texture() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        let _switches = Switches::on(true);
+        let handle = mip_handle(30);
+        let view = texture_view(handle, 64);
+        let first = registry_shows(handle, &view);
+        let at = record();
+        crate::descriptor::write_mip_view(at, view.clone());
+        assert_eq!(heap.mirror(1, at, true), Some(view.clone()));
+        assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at)), first), "made for a draw");
+        let second = registry_shows(handle, &view);
+        assert_ne!(first, second, "a new host texture");
+        heap.remake(1, at);
+        assert_eq!((heap.made.get(1), kept(&heap, 1)), (Some(record_key(at)), second), "made again at the exchange");
     }
 
     /// The texture pass's look at a mip handle's slot, [`HostHeap::texture_slot_of_handle`] alone (the pass's call
