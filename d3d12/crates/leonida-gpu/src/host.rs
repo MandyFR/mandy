@@ -2632,6 +2632,11 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// How often the list was reset: what it keeps ([`HostList::keep_once`]) is kept until the next.
     resets: std::sync::atomic::AtomicU64,
+    /// A number no other list has had, made again at each reset ([`HostList::id`], the model's).
+    id: std::sync::atomic::AtomicU64,
+    /// How often a texture the list names went from another use to one that writes it ([`HostList::texture_writes`],
+    /// the model's).
+    texture_writes: std::sync::atomic::AtomicU64,
     /// A number no other list has had, whatever its address (a list made where another was is another).
     serial: u64,
     /// How often what the list's refreshes and declared writes stand on was emptied (`Deferred::title_written`,
@@ -7511,6 +7516,7 @@ fn late_line(frames: f64) {
     if crate::event_memory::on() {
         crate::descriptor::stage::line(frames);
         crate::tablefill::line(frames);
+        crate::draw::lists_line(frames);
     }
     crate::copyback::readbacks::line(frames);
     #[cfg(feature = "diagnostics")]
@@ -8080,6 +8086,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 resets: std::sync::atomic::AtomicU64::new(0),
+                id: std::sync::atomic::AtomicU64::new(next_epoch()),
+                texture_writes: std::sync::atomic::AtomicU64::new(0),
                 serial: next_list_serial(),
                 refreshes: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
@@ -11528,6 +11536,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.changed_something();
         self.resets.fetch_add(1, Ordering::Relaxed);
+        self.id.store(next_epoch(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -11696,6 +11705,10 @@ impl HostList {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    // (A texture the list names first has no draw of the list that made it readable.)
+                    if writes_texture(wanted) {
+                        self.texture_writes.fetch_add(1, Ordering::Relaxed);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::texture::alias_source_moved(texture, wanted);
                 }
@@ -12927,6 +12940,26 @@ impl HostList {
         self.serial
     }
 
+    /// A number no other list has had, made again when the list is reset (the model's `id`): what a list of view
+    /// slots stands in (`crate::draw`'s lists).
+    pub(crate) fn id(&self) -> u64 {
+        self.id.load(Ordering::Relaxed)
+    }
+
+    /// How often a texture the list names went from another use to one that writes it (a target, unordered access,
+    /// a depth write, a copy or resolve destination): while it and [`HostList::id`] stand, what a draw did to make a
+    /// texture readable for its shaders still holds (`crate::draw`'s lists, `Seen`). The model's; counted where ours
+    /// moves a texture's state in the list (`move_copy`, and a texture of the layer's own, `own_use`).
+    pub(crate) fn texture_writes(&self) -> u64 {
+        self.texture_writes.load(Ordering::Relaxed)
+    }
+
+    /// For the tests: a texture of the list written.
+    #[cfg(test)]
+    pub(crate) fn texture_written_for_test(&self) {
+        self.texture_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// What the list's refreshes are at: its serial, its resets and how often what it refreshed was emptied since
     /// (a step that writes title memory). While the key is the same, a refresh or a declared write the list
     /// asked for is among its steps already (`LEONIDA_FAST_BIND`, `crate::draw`).
@@ -13309,6 +13342,13 @@ fn next_list_serial() -> u64 {
 }
 
 /// The numbers of [`HostList::epoch`].
+/// Whether a texture in legacy state `state` is written there: a target, unordered access, a depth write, a copy's or
+/// a resolve's destination ([`HostList::texture_writes`]).
+pub(crate) fn writes_texture(state: u32) -> bool {
+    const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
+    state & WRITES != 0
+}
+
 fn next_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)

@@ -547,6 +547,10 @@ impl HostList {
         // Ours: the caches of entries found readable (`crate::draw`) trust the list's epoch, as the list's states'
         // moves changed it.
         self.changed_something();
+        // (A move from its rest counts too: more bits emptied than the model, never fewer.)
+        if super::writes_texture(to) {
+            self.texture_writes.fetch_add(1, Ordering::Relaxed);
+        }
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };

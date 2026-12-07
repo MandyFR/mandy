@@ -331,7 +331,18 @@ pub(crate) fn destination(at: usize, len: usize) {
 /// A write lock (any mode but read) was opened on `object`.
 pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
+    OPENED.fetch_add(1, Relaxed);
     add(LOCKS, 1);
+}
+
+/// Write locks opened on objects since the start ([`opened`]).
+static OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// How many write locks were opened on objects so far: while it stands, a list that asked for an object's copy
+/// while no lock on the object was open needs nothing more of it (`crate::draw`'s lists, `Seen`). The model's
+/// `bufobj::opened`.
+pub(crate) fn opened() -> u64 {
+    OPENED.load(Relaxed)
 }
 
 /// A write lock on `object` closes: whether one was seen open.

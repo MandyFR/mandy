@@ -1732,6 +1732,26 @@ pub(crate) struct State {
     root_calls: u64,
     #[cfg(feature = "diagnostics")]
     last_indirect: Option<LastIndirect>,
+    /// With the event memory on, the model's lists of the staged views (`lists`): the state's place in the order of
+    /// lists (`crate::descriptor::stage::Live`): live from its first bind of tables through lists until the list has
+    /// run or is reset, so the staged slots its lists name stay what they show meanwhile, with nothing held for them.
+    live: crate::descriptor::stage::Live,
+    /// The staged slots the host list's tables named and made readable ([`lists::Seen`]).
+    #[allow(dead_code)] // read by the binds of the lists, the last step of the port
+    seen: lists::Seen,
+    /// Graphics, compute: by root parameter, the view table the title bound there last, what describes it, and the
+    /// list of a transient one ([`lists::SlotTable`]). Kept with the event memory on only ([`State::set_table`]).
+    table_slots: [Vec<lists::SlotTable>; 2],
+    /// The lists of the title's persistent tables, by the table's index in its array (`crate::tablefill`): a
+    /// persistent table is bound again at whatever slot with no fill, and its list stands while nothing wrote into it.
+    persistent: Vec<Box<lists::Built>>,
+    /// What stands in a list's place while `State::stand` has it: a list is taken out and put back by its pointer, at
+    /// every bind of a table.
+    #[allow(dead_code)] // read by the binds of the lists, the last step of the port
+    lent: Option<Box<lists::Built>>,
+    /// The host lists the recording was continued on (cuts at waits, [`State::replay`]): a list stands in the part it
+    /// was built in.
+    part: u64,
 }
 
 /// A buffer of 256 zeros on the card, for the empty indirect executions of `LEONIDA_EXP_EMPTY_INDIRECT`
@@ -1843,6 +1863,8 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        // The staged slots its lists named may be given back.
+        self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1861,6 +1883,9 @@ impl State {
         self.root_uav_slots.clear();
         // (The one-view tables of root views were among the slots.)
         self.invalidate_roots();
+        // The lists name the slots given back: built again at their next bind (the tables stay described).
+        self.table_slots.iter_mut().flatten().for_each(|s| s.built.made = false);
+        self.persistent.iter_mut().for_each(|b| b.made = false);
         self.tables_gone = true;
     }
 }
@@ -2301,6 +2326,12 @@ mod heap_sweep_tests;
 /// The model's lists of the staged views (the binds' second part of the port of the views made once per record).
 #[allow(dead_code)] // the binds take the lists in the last step of the port
 mod lists;
+
+/// The lists' line among the frame lines (diagnostics, the event memory on).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lists_line(frames: f64) {
+    lists::line(frames);
+}
 
 /// The selected backend owns the observed slots for a descriptor heap.
 enum SweepState<T> {
@@ -3271,8 +3302,46 @@ impl State {
         {
             self.root_calls += 1;
         }
+        // With the event memory on, the slot takes what describes the table (`crate::tablefill`), the model's.
+        if crate::event_memory::on() {
+            self.describe_table(compute, slot, handle);
+        }
         set(self.roots(compute), slot, Root::Table(handle));
         self.mark_root_dirty(compute, slot);
+    }
+
+    /// The title binds the view table at `handle` at root parameter `slot`:
+    /// the slot takes what describes it (`crate::tablefill`). A table the
+    /// thread has just filled is a new table with that fill's layout,
+    /// whatever the slot had. With no fill before it, the address the slot
+    /// had last is the table it had (the title binds a table again with no
+    /// fill only within the list it filled it in) and nothing changes;
+    /// another address is a persistent table's or nothing described it,
+    /// and a slot nothing described asks again at its next bind (the
+    /// persistent tables are read once the title has made them). The model's
+    /// `set_table`. (By the title's side: a mesh program run as compute reads
+    /// the graphics side's, [`State::table_side`].)
+    fn describe_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        use crate::tablefill::Described;
+        let slots = &mut self.table_slots[usize::from(compute)];
+        let s = slot as usize;
+        if slots.len() <= s {
+            slots.resize_with(s + 1, lists::SlotTable::default);
+        }
+        let at = &mut slots[s];
+        if let Some(layout) = crate::tablefill::noted(handle) {
+            // (Whether the list of the fill before stands: a build from it.)
+            at.built.prior = at.built.made;
+            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+        } else if at.table != handle || at.described == Described::None {
+            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+        }
+    }
+
+    /// The side of [`State::table_slots`] a bind of `compute` reads: the title's, as [`State::roots_ref`] has it.
+    #[allow(dead_code)] // read by the binds of the lists, the last step of the port
+    fn table_side(&self, compute: bool) -> usize {
+        usize::from(compute && !self.title_side_graphics)
     }
 
     /// A root view at `address`, with the engine's `size` for it (`crate::rootsize`; 0: none).
@@ -3493,6 +3562,7 @@ impl State {
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
         // Another host list, or one a pass of ours wrote in (an upscale).
+        self.part += 1;
         self.waited = false;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];

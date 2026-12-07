@@ -173,6 +173,31 @@ impl Heap {
         let index = at / step;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
+
+    /// The first byte past the heap's descriptors: a handle at or past the
+    /// heap's start lies in it exactly when it is below this ([`Heap::index`]:
+    /// for non-negative integers, floor((handle - start) / step) < count is
+    /// handle - start < step * count). A run of handles from one that lies in
+    /// the heap is so tested with no division. The model's.
+    #[cfg_attr(not(windows), allow(dead_code))] // (the lists that ask it are Windows-only)
+    pub(crate) fn end(&self) -> u64 {
+        increment(self.desc.kind).map_or(self.start, |step| self.start + u64::from(step) * u64::from(self.desc.count))
+    }
+}
+
+/// For the tests: a heap of the title's of `count` descriptors of `kind` (views 0, samplers 1), shader-visible or not,
+/// in memory the heap makes.
+#[cfg(test)]
+pub(crate) fn test_heap(kind: u32, count: u32, visible: bool) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(
+        HeapDesc { kind, count, flags: if visible { SHADER_VISIBLE } else { 0 }, nodes: 1 },
+        Placement { address: 0, size: 0 },
+    );
+    let mut out: This = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut out), object::S_OK, "a heap");
+    out
 }
 
 const VIEWS_KIND: u32 = 0;

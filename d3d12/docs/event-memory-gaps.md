@@ -1112,6 +1112,21 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
     a block's table a frame and no other records from it meanwhile) is not ported: not part of the lists, and our
     runtime reads those tables at record time as before. A layout and a table object are title data read where the
     title keeps them; the tests make their shapes in memory of their own.
+  - The lists' bookkeeping, the model's (`draw::lists`: `Built`, `Counts`, `Reads`, `SlotTable`, `Own`, `OWED`,
+    `Lasts::of`, `Entry`, `At`, `Placed`, `Source`, `Seen`, `Sight`, `Bits`, `SINGLES_AT_ONCE`, `LIST_MOST`,
+    `entries_in`, `entry_kind`, `walked`, `Built::owe`/`owes`), `descriptor::Heap::end`, and the state's fields
+    (`live`, `seen`, `table_slots`, `persistent`, `lent`, `part`) with what a root slot takes of its table at a bind
+    (`State::set_table`, the model's, with the event memory on only: `describe_table`) and what the list's run gives
+    back (`tables_done`: the state ends live, its lists are built again; `replay`: another part). The host list's
+    `id` (made again at each reset) and `texture_writes` are the model's: ours counts a texture's move to a write
+    where ours moves a texture's state in a list (`move_copy`), and a texture of the layer's own at each move to a
+    write (`own_use`: from its rest too, which empties more bits than the model, never fewer); the refresh count a
+    list's bits stand under is ours' `refresh_key().2` (the model's `.1`; the serial and resets before it are what the
+    list's `id` stands for). `event_bufobj::opened` is the model's `bufobj::opened`, counted where a write lock opens
+    (`lock_opened`). Where ours differs: a mesh program run as compute reads the graphics side's slots
+    (`State::table_side`, as `roots_ref`); the counts of `Sight` (diagnostics) have a line of their own
+    (`draw::lists_line`, among the frame lines with the event memory on), where the model counts them among its
+    draw's counts (`drawstat`), which ours has not.
 - **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
   reads the constants of a table's constant view in place when they lie in the fed graphics heap
   (`table_constants`: `heapfeed::holds`, then `Constants::InHeap`, an offset in the heap view the list names), and
