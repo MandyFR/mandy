@@ -1669,7 +1669,8 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     }
 }
 
-/// Buffer to buffer: both are host memory, copied at submission.
+/// Buffer to buffer: both are host memory, copied at submission (on the card where a side is memory the GPU owns,
+/// [`title_copy`]).
 extern "system" fn copy_buffer_region(
     this: This,
     dst: This,
@@ -1688,7 +1689,7 @@ extern "system" fn copy_buffer_region(
             "a long list call: CopyBufferRegion",
             [copy_buffer_region as *const () as usize, 0],
             || {
-                buffer_copy(this, list, to, from, len as usize);
+                list_title_copy(this, list, to as usize, from as usize, len as usize);
             }
         );
     }
@@ -1886,7 +1887,7 @@ fn copy_resource_inner(this: This, dst: This, src: This, entry: usize) {
                 crate::resource::buffer_bytes(dst),
                 crate::resource::buffer_bytes(src),
             ) {
-                buffer_copy(this, list, to, from, a.min(b) as usize);
+                list_title_copy(this, list, to as usize, from as usize, a.min(b) as usize);
             }
         });
     }
@@ -2610,34 +2611,70 @@ fn memory_sides(dst: usize, src: usize, len: usize) -> MemorySides {
     MemorySides::Title
 }
 
-/// A `CopyMemoryToMemoryX` with event memory ([`MemoryCopy::AsBufferCopy`]): a buffer object of the class as the
-/// destination leaves it first (the copy then finds its mirrored copy), then the copy is done where its sides' bytes
-/// are ([`memory_sides`]): on the card at this place of the list, or as a buffer copy's step.
-#[cfg(windows)]
-fn event_memory_copy(this: This, list: &crate::host::HostList, dst: usize, src: usize, len: usize) {
+/// What a title copy between title memory ranges ([`title_copy`]) asks of the list that records it.
+#[cfg_attr(not(windows), allow(dead_code))]
+trait CopySink {
+    /// Records the copy on the card between its sides' host copies (`HostList::copy_on_card`); `false`, with nothing
+    /// recorded, if it cannot.
+    fn on_card(&self, dst: usize, src: usize, len: usize) -> bool;
+    /// Records it as a buffer copy's step ([`buffer_copy`]).
+    fn step(&self, dst: usize, src: usize, len: usize);
+}
+
+/// A copy of the title's between title memory ranges, as the model's `copy_owned` (`CopyMemoryToMemoryX` with event
+/// memory, [`MemoryCopy::AsBufferCopy`]; `CopyBufferRegion` and `CopyResource` of two buffers): a buffer object of the
+/// class as the destination leaves it first (the copy then finds its mirrored copy), then the copy is done where its
+/// sides' bytes are ([`memory_sides`]): on the card at this place of the list, or as a buffer copy's step.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn title_copy(sink: &impl CopySink, dst: usize, src: usize, len: usize) {
     if len == 0 {
         return;
     }
     crate::event_bufobj::destination(dst, len);
     match memory_sides(dst, src, len) {
         MemorySides::Card => {
-            if list.copy_on_card(dst, src, len) {
-                with_state_untimed(this, |_, state| state.copied());
-            } else {
+            if !sink.on_card(dst, src, len) {
                 // No host copy holds a side whole: title memory does not hold the card's bytes either.
                 crate::regions::refused(crate::regions::Refused::Copy, dst, len);
             }
             return;
         }
         MemorySides::CardFromObject => {
-            if list.copy_on_card(dst, src, len) {
-                with_state_untimed(this, |_, state| state.copied());
+            if sink.on_card(dst, src, len) {
                 return;
             }
         }
         MemorySides::Title | MemorySides::TitlePartlyTaken => {}
     }
-    buffer_copy(this, list, dst as *mut u8, src as *const u8, len);
+    sink.step(dst, src, len);
+}
+
+/// [`CopySink`] of a title list being recorded.
+#[cfg(windows)]
+struct ListCopies<'a> {
+    this: This,
+    list: &'a crate::host::HostList,
+}
+
+#[cfg(windows)]
+impl CopySink for ListCopies<'_> {
+    fn on_card(&self, dst: usize, src: usize, len: usize) -> bool {
+        let done = self.list.copy_on_card(dst, src, len);
+        if done {
+            with_state_untimed(self.this, |_, state| state.copied());
+        }
+        done
+    }
+
+    fn step(&self, dst: usize, src: usize, len: usize) {
+        buffer_copy(self.this, self.list, dst as *mut u8, src as *const u8, len);
+    }
+}
+
+/// [`title_copy`] of `len` bytes from `src` to `dst` recorded into `list`.
+#[cfg(windows)]
+fn list_title_copy(this: This, list: &crate::host::HostList, dst: usize, src: usize, len: usize) {
+    title_copy(&ListCopies { this, list }, dst, src, len);
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
@@ -2655,7 +2692,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             || {
                 let len = len as usize;
                 if memory_copy() == MemoryCopy::AsBufferCopy {
-                    event_memory_copy(this, list, dst as usize, src as usize, len);
+                    list_title_copy(this, list, dst as usize, src as usize, len);
                     return;
                 }
                 if list.place_copy(dst as usize, src as usize, len) {
@@ -4190,6 +4227,83 @@ mod tests {
         assert_eq!(into, MemorySides::TitlePartlyTaken);
         assert_eq!(from, MemorySides::TitlePartlyTaken);
         assert!(after >= before + 2, "{before} -> {after}");
+    }
+
+    /// What [`super::title_copy`] asked of its list: the copies tried on the card and the buffer copy steps.
+    struct Recorder {
+        on_card: bool,
+        tried: std::cell::RefCell<Vec<(usize, usize, usize)>>,
+        steps: std::cell::RefCell<Vec<(usize, usize, usize)>>,
+    }
+
+    impl Recorder {
+        fn new(on_card: bool) -> Self {
+            Self { on_card, tried: Default::default(), steps: Default::default() }
+        }
+    }
+
+    impl super::CopySink for Recorder {
+        fn on_card(&self, dst: usize, src: usize, len: usize) -> bool {
+            self.tried.borrow_mut().push((dst, src, len));
+            self.on_card
+        }
+        fn step(&self, dst: usize, src: usize, len: usize) {
+            self.steps.borrow_mut().push((dst, src, len));
+        }
+    }
+
+    /// A title copy (`CopyBufferRegion`, `CopyResource` of buffers, `CopyMemoryToMemoryX`, as the model's
+    /// `copy_owned`) from memory the GPU owns is recorded on the card, not as a buffer copy's step; one between title
+    /// memory is a step, as before; none of zero bytes is either.
+    /// Red before: only `CopyMemoryToMemoryX` took the card path (no shared routing for the buffer copies).
+    #[test]
+    fn a_title_copy_from_owned_memory_is_recorded_on_the_card() {
+        // Addresses no other test uses.
+        let owned = 0x7f00_0000_0000usize;
+        let title = 0x7f40_0000_0000usize;
+        assert!(crate::regions::take(owned, 0x1000));
+        let card = Recorder::new(true);
+        super::title_copy(&card, title, owned + 0x10, 0x100);
+        let plain = Recorder::new(true);
+        super::title_copy(&plain, title, title + 0x1000, 0x100);
+        let empty = Recorder::new(true);
+        super::title_copy(&empty, title, owned, 0);
+        crate::regions::untake(owned);
+        assert_eq!(*card.tried.borrow(), [(title, owned + 0x10, 0x100)]);
+        assert!(card.steps.borrow().is_empty());
+        assert!(plain.tried.borrow().is_empty());
+        assert_eq!(*plain.steps.borrow(), [(title, title + 0x1000, 0x100)]);
+        assert!(empty.tried.borrow().is_empty() && empty.steps.borrow().is_empty());
+    }
+
+    /// A copy with an owned side that no host copy holds is not done (title memory does not hold the card's bytes),
+    /// counted (`Refused::Copy`); one from a buffer object that cannot be done on the card is a buffer copy's step
+    /// (title memory holds the object's bytes).
+    /// Red before: no shared routing for the buffer copies.
+    #[test]
+    fn a_title_copy_the_card_cannot_make_is_refused_or_stepped_by_its_sides() {
+        use crate::regions::{Refused, refused_count};
+        // Addresses no other test uses.
+        let owned = 0x7f80_0000_0000usize;
+        let start = 0x7fa0_0000_0000usize;
+        let title = 0x7fc0_0000_0000usize;
+        assert!(crate::regions::take(owned, 0x1000));
+        let object =
+            crate::event_bufobj::Object::new(start, 0x1000, 0x8, 0x4, crate::event_bufobj::Heap::WcHeap, false);
+        crate::event_bufobj::created(&object);
+        let before = refused_count(Refused::Copy);
+        let refused = Recorder::new(false);
+        super::title_copy(&refused, owned, title, 0x100);
+        let after = refused_count(Refused::Copy);
+        let from_object = Recorder::new(false);
+        super::title_copy(&from_object, title, start + 0x20, 0x100);
+        crate::event_bufobj::released(start);
+        crate::regions::untake(owned);
+        assert_eq!(*refused.tried.borrow(), [(owned, title, 0x100)]);
+        assert!(refused.steps.borrow().is_empty());
+        assert!(after > before, "{before} -> {after}");
+        assert_eq!(*from_object.tried.borrow(), [(title, start + 0x20, 0x100)]);
+        assert_eq!(*from_object.steps.borrow(), [(title, start + 0x20, 0x100)]);
     }
 
     /// The classic barrier method returns 64 bits.
