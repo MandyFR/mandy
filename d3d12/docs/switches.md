@@ -22,7 +22,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
-| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +42 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
+| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +43 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +5 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
@@ -617,6 +617,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_VIEW_THREADS_WIDE` | see the code | yes |  | yes | `leonida-gpu/land.rs` | Threads of the pool for the views picked by index ([`each_view`]): as before, and with `LEONIDA_VIEW_THREADS_WIDE=1`. |
 | `LEONIDA_VIPATCH_NO_VIGNETTE` | see the code |  |  |  | `leonida-gpu/host/menu.rs` +1 |  |
 | `LEONIDA_VOLUME_VIEWS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | ...ead as a volume, levels that are not there), this says so. `LEONIDA_VOLUME_VIEWS=0`: not.... |
+| `LEONIDA_VRAM_BUDGET_MB` | see the code | yes |  | yes | `leonida-gpu/pool.rs` | `LEONIDA_VRAM_BUDGET_MB=&lt;MB&gt;`: the card's budget as the spare-block rule ([`spares`]) counts it when the system gives more: empty blocks are kept only while the card's memory in use is under 85 % of this, so a lower numb... |
 | `LEONIDA_WAIT_ASK` | see the code |  |  |  | `leonida-gpu/list.rs` | `LEONIDA_WAIT_ASK=1` asks first, as before. |
 | `LEONIDA_WAIT_FORCE` | see the code |  |  | yes | `leonida-gpu/list/values.rs` +1 | `LEONIDA_WAIT_FORCE=0` keeps it held: for finding out whether the title's waits reach across its presents; a wait nothing ever meets then stops the title for good. |
 | `LEONIDA_WAIT_RESIDENT` | see the code |  |  |  | `leonida-gpu/host.rs` | Whether new memory is made resident, and waited for, before anything can name it (on by default; `LEONIDA_WAIT_RESIDENT=0`: as before). |
