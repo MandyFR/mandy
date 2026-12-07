@@ -1743,7 +1743,8 @@ fn the_autopilot_mod_loads_shows_its_indicator_and_takes_its_keys() {
     // over that is dropped, and the smooth corners and the light are made of many small ones.
     let drawn = fake.overlay.borrow().last().unwrap().clone();
     assert!(drawn.iter().any(|c| matches!(c, Cmd::Text { .. })), "{}", drawn.len());
-    assert!(drawn.len() < leonida_menu::overlay::MAX_COMMANDS / 2, "{}", drawn.len());
+    let most = leonida_menu::overlay::MAX_COMMANDS / 2;
+    assert!(drawn.len() < most, "{} commands drawn, {most} allowed", drawn.len());
 }
 
 #[test]
