@@ -5353,7 +5353,7 @@ impl HostHeap {
             }
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
-            // (The slot may not have been made at its mirror: no host structure, no mark, then.)
+            // (The descriptor just made is the host structure's whatever the slot held at its mirror: the mark goes with it, before `put`.)
             self.write_stride(index, leonida_shader::emit::SLOT_STRIDE_STRUCTURE);
             self.put(index);
             self.keep(index, Some(kept.clone()));
