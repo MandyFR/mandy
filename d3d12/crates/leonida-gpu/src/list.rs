@@ -2568,6 +2568,76 @@ fn memory_copy() -> MemoryCopy {
     }
 }
 
+/// Where a `CopyMemoryToMemoryX` is done with event memory, by the memory its two sides lie in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum MemorySides {
+    /// Both sides are title memory the CPU holds: a buffer copy's step ([`MemoryCopy::AsBufferCopy`]).
+    Title,
+    /// A side lies partly over a taken buffer (`crate::wcheap`): a buffer copy's step all the same, counted
+    /// (`crate::regions::Refused::CopyPart`).
+    TitlePartlyTaken,
+    /// A side is memory the GPU owns (`crate::regions::owned`) or a piece (`crate::pieces`): on the card, between
+    /// the two sides' host copies; with no host copy that holds a side, not done (counted).
+    Card,
+    /// The source lies in one buffer object of the class (`crate::event_bufobj`): on the card, from the object's
+    /// host copy, if a host copy holds both sides; otherwise a buffer copy's step (title memory holds its bytes).
+    CardFromObject,
+}
+
+/// [`MemorySides`] for a copy of `len` bytes from title address `src` to `dst`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn memory_sides(dst: usize, src: usize, len: usize) -> MemorySides {
+    if len == 0 {
+        return MemorySides::Title;
+    }
+    // Bytes that only the card holds: a range the GPU owns, or a piece's address.
+    let on_card_only = |at: usize| crate::regions::owned(at, len) || crate::pieces::holds(at as u64, len as u64);
+    if on_card_only(dst) || on_card_only(src) {
+        return MemorySides::Card;
+    }
+    // A source in one buffer object, unless the destination is the fed graphics heap, whose truth outside the card's
+    // own ranges is title memory here (`crate::heapfeed`; a copy into it on the card would not reach title memory).
+    if crate::event_bufobj::class_holding(src, len).is_some() && !crate::heapfeed::holds(dst as u64, len as u64) {
+        return MemorySides::CardFromObject;
+    }
+    if crate::regions::touches_taken(dst, len) || crate::regions::touches_taken(src, len) {
+        crate::regions::refused(crate::regions::Refused::CopyPart, dst, len);
+        return MemorySides::TitlePartlyTaken;
+    }
+    MemorySides::Title
+}
+
+/// A `CopyMemoryToMemoryX` with event memory ([`MemoryCopy::AsBufferCopy`]): a buffer object of the class as the
+/// destination leaves it first (the copy then finds its mirrored copy), then the copy is done where its sides' bytes
+/// are ([`memory_sides`]): on the card at this place of the list, or as a buffer copy's step.
+#[cfg(windows)]
+fn event_memory_copy(this: This, list: &crate::host::HostList, dst: usize, src: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    crate::event_bufobj::destination(dst, len);
+    match memory_sides(dst, src, len) {
+        MemorySides::Card => {
+            if list.copy_on_card(dst, src, len) {
+                with_state_untimed(this, |_, state| state.copied());
+            } else {
+                // No host copy holds a side whole: title memory does not hold the card's bytes either.
+                crate::regions::refused(crate::regions::Refused::Copy, dst, len);
+            }
+            return;
+        }
+        MemorySides::CardFromObject => {
+            if list.copy_on_card(dst, src, len) {
+                with_state_untimed(this, |_, state| state.copied());
+                return;
+            }
+        }
+        MemorySides::Title | MemorySides::TitlePartlyTaken => {}
+    }
+    buffer_copy(this, list, dst as *mut u8, src as *const u8, len);
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -2583,7 +2653,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             || {
                 let len = len as usize;
                 if memory_copy() == MemoryCopy::AsBufferCopy {
-                    buffer_copy(this, list, dst as *mut u8, src as *const u8, len);
+                    event_memory_copy(this, list, dst as usize, src as usize, len);
                     return;
                 }
                 if list.place_copy(dst as usize, src as usize, len) {
@@ -4045,6 +4115,74 @@ mod tests {
         if !crate::event_memory::on() {
             assert_eq!(memory_copy(), MemoryCopy::Run);
         }
+    }
+
+    /// With event memory, a `CopyMemoryToMemoryX` into a piece (`crate::pieces`) is done on the card: the piece's
+    /// bytes are in its card buffer only, and a copy in title memory is refused there (`host::copy_mapped`). A
+    /// piece as the source is the same.
+    /// Red before: a buffer copy's step, which the submission refuses (the copy was lost).
+    #[test]
+    fn with_event_memory_a_memory_copy_into_a_piece_is_done_on_the_card() {
+        // A range of pieces' addresses no other test uses.
+        let base = 0x7b00_0000_0000usize;
+        crate::pieces::open(base, crate::pieces::LARGE as usize);
+        let title = 0x7b80_0000_0000usize;
+        assert_eq!(memory_sides(base + 0x100, title, 0x40), MemorySides::Card);
+        assert_eq!(memory_sides(title, base + 0x100, 0x40), MemorySides::Card);
+        assert_eq!(memory_sides(title, title + 0x1000, 0x40), MemorySides::Title);
+    }
+
+    /// A copy from memory the GPU owns (a taken buffer of the write-combined heap, `crate::regions`) is done on the
+    /// card: title memory there does not hold the GPU's bytes. Into one too.
+    /// Red before: a buffer copy's step, which read title memory's stale bytes.
+    #[test]
+    fn with_event_memory_a_memory_copy_from_memory_the_gpu_owns_is_done_on_the_card() {
+        // Addresses no other test uses.
+        let owned = 0x7c00_0000_0000usize;
+        let title = 0x7c80_0000_0000usize;
+        assert!(crate::regions::take(owned, 0x1000));
+        let from = memory_sides(title, owned + 0x10, 0x100);
+        let into = memory_sides(owned, title, 0x1000);
+        crate::regions::untake(owned);
+        assert_eq!(from, MemorySides::Card);
+        assert_eq!(into, MemorySides::Card);
+    }
+
+    /// A copy whose source lies in one buffer object of the class (`crate::event_bufobj`) is done on the card from
+    /// the object's copy; a source that runs past the object is not.
+    /// Red before: always a buffer copy's step.
+    #[test]
+    fn with_event_memory_a_memory_copy_from_one_buffer_object_is_done_on_the_card() {
+        // Addresses no other test uses.
+        let start = 0x7d00_0000_0000usize;
+        let object =
+            crate::event_bufobj::Object::new(start, 0x1000, 0x8, 0x4, crate::event_bufobj::Heap::WcHeap, false);
+        crate::event_bufobj::created(&object);
+        let title = 0x7d80_0000_0000usize;
+        assert_eq!(memory_sides(title, start + 0x20, 0x100), MemorySides::CardFromObject);
+        assert_eq!(memory_sides(title, start + 0xf00, 0x200), MemorySides::Title);
+        crate::event_bufobj::released(start);
+        assert_eq!(memory_sides(title, start + 0x20, 0x100), MemorySides::Title);
+    }
+
+    /// A copy partly over a taken buffer cannot be done on the card (no host copy holds both kinds of memory): it
+    /// stays a buffer copy's step in title memory, as before, and is counted.
+    /// Red before: not told apart, never counted.
+    #[test]
+    fn with_event_memory_a_memory_copy_partly_over_a_taken_buffer_is_counted() {
+        use crate::regions::{Refused, refused_count};
+        // Addresses no other test uses.
+        let taken = 0x7e00_0000_0000usize;
+        let title = 0x7e80_0000_0000usize;
+        assert!(crate::regions::take(taken, 0x1000));
+        let before = refused_count(Refused::CopyPart);
+        let into = memory_sides(taken + 0xf00, title, 0x200);
+        let from = memory_sides(title, taken - 0x100, 0x200);
+        let after = refused_count(Refused::CopyPart);
+        crate::regions::untake(taken);
+        assert_eq!(into, MemorySides::TitlePartlyTaken);
+        assert_eq!(from, MemorySides::TitlePartlyTaken);
+        assert!(after >= before + 2, "{before} -> {after}");
     }
 
     /// The classic barrier method returns 64 bits.
