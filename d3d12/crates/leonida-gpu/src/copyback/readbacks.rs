@@ -458,16 +458,29 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     last.defer_readback_backs(backs);
 }
 
+/// Each thread's buffer for [`title_hash`] (by its id): taken out for a hash and put back after it. A table under a
+/// lock, not a `thread_local` with a destructor: this runs on the title's threads (`crate::wcheap`), where a
+/// thread-exit callback of ours would be one too many.
+static SCRATCH: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+/// The most buffers [`SCRATCH`] keeps.
+const SCRATCH_MOST: usize = 64;
+
 /// The hash of the object's title memory now; `None` if not readable.
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    let thread = crate::host::thread_id();
+    let mut s = SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).remove(&thread).unwrap_or_default();
+    s.resize(rb.len, 0);
+    let hash = crate::host::read_into(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes());
+    let mut table = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    // A thread that ended leaves its buffer here: the table holds at most [`SCRATCH_MOST`] of them (the oldest ids go,
+    // as `crate::texevents`' read buffers do).
+    while table.len() >= SCRATCH_MOST {
+        let Some(first) = table.keys().next().copied() else { break };
+        table.remove(&first);
     }
-    SCRATCH.with(|s| {
-        let mut s = s.borrow_mut();
-        s.resize(rb.len, 0);
-        crate::host::read_into(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
-    })
+    table.insert(thread, s);
+    hash
 }
 
 /// The copies of a submission that has run: each range written at the
@@ -936,6 +949,55 @@ mod tests {
         assert!(at(start + 2048).is_some());
         assert!(EVER[OVER].load(Relaxed) > over);
         assert!(released(start + 2048));
+    }
+
+    /// The hash of an object's title memory reads through a buffer kept in a table under a lock by the thread's id
+    /// ([`SCRATCH`]), not in a `thread_local` with a destructor (the title's threads may not get a thread-exit
+    /// callback of ours): two threads at once each hash their own bytes, a smaller object after a larger one hashes
+    /// only its own bytes, each thread's buffer is in the table after the call, and threads that ended leave no more
+    /// than [`SCRATCH_MOST`] buffers there.
+    #[test]
+    fn title_hashes_keep_their_buffer_in_a_table_not_in_the_thread() {
+        let objects: Vec<(Vec<u8>, Vec<u8>)> = (0..2u8)
+            .map(|t| {
+                let large: Vec<u8> = (0..8192usize).map(|i| (i as u8) ^ t).collect();
+                let small: Vec<u8> = (0..4096usize).map(|i| (i as u8).wrapping_add(t)).collect();
+                created(large.as_ptr() as usize, large.len(), false);
+                created(small.as_ptr() as usize, small.len(), false);
+                (large, small)
+            })
+            .collect();
+        let both = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for (large, small) in &objects {
+                let both = &both;
+                s.spawn(move || {
+                    let large_rb = at(large.as_ptr() as usize).unwrap();
+                    let small_rb = at(small.as_ptr() as usize).unwrap();
+                    both.wait();
+                    assert_eq!(title_hash(&large_rb), Some(*blake3::hash(large).as_bytes()));
+                    assert_eq!(title_hash(&small_rb), Some(*blake3::hash(small).as_bytes()));
+                    let table = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+                    let kept = table.get(&crate::host::thread_id()).map(Vec::len);
+                    drop(table);
+                    assert_eq!(kept, Some(small.len()), "the thread's buffer is in the table after the call");
+                });
+            }
+        });
+        for (large, small) in &objects {
+            assert!(released(large.as_ptr() as usize));
+            assert!(released(small.as_ptr() as usize));
+        }
+        let memory = vec![5u8; 256];
+        created(memory.as_ptr() as usize, memory.len(), false);
+        let rb = at(memory.as_ptr() as usize).unwrap();
+        for _ in 0..SCRATCH_MOST + 8 {
+            std::thread::scope(|s| {
+                s.spawn(|| assert_eq!(title_hash(&rb), Some(*blake3::hash(&memory).as_bytes())));
+            });
+        }
+        assert!(SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).len() <= SCRATCH_MOST);
+        assert!(released(memory.as_ptr() as usize));
     }
 
     /// Ranges a list declares written in one object are kept sorted, with those that overlap or touch joined.

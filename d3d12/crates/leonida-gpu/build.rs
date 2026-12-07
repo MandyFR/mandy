@@ -18,7 +18,8 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn main() {
     // D3D12 Memory Allocator (`d3d12ma/`) and the layer's C functions over it, for `src/texheap.rs`. Only a Windows
     // target has D3D12. Without a C++ compiler (MSVC's `cl.exe`) the build does not fail: `cfg(d3d12ma)` is left
-    // unset, the texture heap is off, and the rest compiles.
+    // unset, the texture heap is off (`src/texheap.rs` has stand-ins that refuse), and the rest compiles. `CXX` naming
+    // a compiler that is not there (read by `cc`) builds that way: how the fallback is checked.
     println!("cargo:rerun-if-changed=d3d12ma");
     println!("cargo:rustc-check-cfg=cfg(d3d12ma)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

@@ -23,7 +23,7 @@ pub(crate) const SLOT_TABLES: u8 = 249;
 /// The root SRV `t<SLOT_SHIFTS>` of a stage that reads a buffer through a descriptor from a table or the view heap: a
 /// raw buffer of `SLOT_STRIDES_COUNT` dwords, dword `i` the bytes (0, 4, 8 or 12) by which the raw view at host view
 /// heap slot `i` begins before the console's view it was made from. The model numbers it 253, which is our `SLOT_FAULTS`
-/// (a root UAV, but the translator keeps one number space for both).
+/// (a root UAV; an SRV of the same number would not clash, so 248 is a choice, not forced).
 #[allow(dead_code)] // as `SLOT_TABLES`
 pub(crate) const SLOT_SHIFTS: u8 = 248;
 
