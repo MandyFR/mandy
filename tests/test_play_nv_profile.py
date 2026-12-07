@@ -35,7 +35,8 @@ class NvProfileBlockTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def start(self, rt: bool, check: int = 1, elevated: int | None = 0, vram_gb: int = 8, off: bool = False) -> dict:
+    def start(self, rt: bool, check: int = 1, elevated: int | None = 0, vram_gb: int = 8, off: bool = False,
+              ask_off: bool = False) -> dict:
         fake = self.root / "fake-leonida.ps1"
         fake.write_text(f"exit {check}\n", encoding="utf-8-sig")
         answer = "$null" if elevated is None else str(elevated)
@@ -44,6 +45,7 @@ class NvProfileBlockTests(unittest.TestCase):
             "$ErrorActionPreference = 'Stop'\n"
             f"$env:LOCALAPPDATA = {ps(str(self.root))}\n"
             f"$env:LEONIDA_NV_PROFILE = {ps('0' if off else '')}\n"
+            f"$env:LEONIDA_NV_HEAP_ASK = {ps('0' if ask_off else '')}\n"
             f"$leonida = {ps(str(fake))}\n"
             "$DryRun = $false\n"
             f"$vram = [uint64]{vram_gb} * 1GB\n"
@@ -89,6 +91,20 @@ class NvProfileBlockTests(unittest.TestCase):
         self.assertEqual(ran["asked"], ["nv-profile --mb 1024"])
         self.assertFalse(self.mark.exists())
         self.assertIn("Not raised", ran["said"])
+
+    def test_a_declined_prompt_is_not_asked_again(self):
+        self.start(rt=False, check=1, elevated=None)
+        self.assertTrue((self.root / "Leonida" / "nv-heap-declined.txt").exists())
+        ran = self.start(rt=False, check=1)
+        self.assertEqual(ran["asked"], [])
+
+    def test_a_refused_write_is_asked_again(self):
+        self.start(rt=False, check=1, elevated=5)
+        self.assertFalse((self.root / "Leonida" / "nv-heap-declined.txt").exists())
+
+    def test_the_launchers_no_skips_this_start(self):
+        ran = self.start(rt=False, check=1, ask_off=True)
+        self.assertEqual(ran["asked"], [])
 
     def test_without_ray_tracing_it_asks_too(self):
         ran = self.start(rt=False, check=1, vram_gb=8)
