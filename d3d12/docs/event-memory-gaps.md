@@ -827,8 +827,12 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
     until the heap is mapped (the device losses that `host::wait_resident` tells of). A heap made is seen as the
     heaps' bytes grown across the making (the allocator's own count, which takes in a texture's heap of its own); a
     texture another thread places while such a wait runs waits too, since it may be in that heap.
+  - Where there is no allocator, the line says the textures are made as the title's own are (info for a build
+    without it, warn where the host refused it): the model's line said none is made, which is its behaviour.
 - Tests: `resource` `a_placed_texture_is_cut_from_the_texture_heap` (on the card the test's host takes; red before:
-  `texheap::bytes` none), `a_texture_in_a_new_heap_is_handed_out_once_the_heap_is_mapped` (red before the wait),
+  `texheap::bytes` none; it also compares the made description with `placed_host_desc`, the invariant `texevents`
+  counts as made unlike), `a_texture_in_a_new_heap_is_handed_out_once_the_heap_is_mapped` (red before the wait),
+  `texheap` `the_line_without_an_allocator_says_the_textures_are_made_as_before`,
   `shadow` `a_card_copy_asks_the_layers_budget_with_event_memory_only` (red before: the copy
   was made past four fifths of the layer's budget), `cardmem` `tests` (the target, the reserve and the two words, as
   `Figures::grows_within` and `places_within`; characterization, the code was the model's already) and `mips`

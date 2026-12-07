@@ -136,12 +136,28 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     Some(allocator)
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
+                    if cfg!(d3d12ma) {
+                        tracing::warn!(error = %e, "{}", no_allocator_line(true));
+                    } else {
+                        tracing::info!("{}", no_allocator_line(false));
+                    }
                     None
                 }
             }
         })
         .as_ref()
+}
+
+/// What is said where there is no allocator, `built` with it or not: the placed textures are then made as the
+/// title's own are (`crate::resource::placed_host_texture`; ours, the model's build has the allocator always).
+fn no_allocator_line(built: bool) -> &'static str {
+    if built {
+        "placed textures: the host refused the texture heap's allocator: their host textures are made as the title's \
+         own textures are"
+    } else {
+        "placed textures: this build has no allocator for the texture heap (no C++ compiler at its build): their host \
+         textures are made as the title's own textures are"
+    }
 }
 
 /// Whether the allocator is there for [`texture`] (made at the first ask):
@@ -264,4 +280,23 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_allocator_line;
+
+    /// Without the allocator the placed textures are still made, as the
+    /// title's own are (`crate::resource::placed_host_texture`): the line
+    /// says so, for a build without it and for a host that refused it.
+    #[test]
+    fn the_line_without_an_allocator_says_the_textures_are_made_as_before() {
+        for built in [false, true] {
+            let line = no_allocator_line(built);
+            assert!(line.contains("made as the title's own textures are"), "{line}");
+            assert!(!line.contains("none is made"), "{line}");
+        }
+        assert!(no_allocator_line(false).contains("this build has no allocator"));
+        assert!(no_allocator_line(true).contains("the host refused"));
+    }
 }

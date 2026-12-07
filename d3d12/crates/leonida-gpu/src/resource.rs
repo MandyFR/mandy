@@ -5912,6 +5912,16 @@ mod tests {
         } else {
             assert!(crate::texheap::bytes().is_none());
         }
+        // Made with the description its levels' footprints are worked out from
+        // (`crate::texevents` counts any other as made unlike, "expected 0").
+        // SAFETY: a plain query of a live texture.
+        let made = unsafe { texture.GetDesc() };
+        let described = placed_host_desc(&desc).expect("a texture's description");
+        assert_eq!(
+            (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels),
+            (described.Dimension, described.Width, described.Height, described.DepthOrArraySize, described.MipLevels)
+        );
+        assert_eq!((made.Format, made.SampleDesc.Count), (described.Format, described.SampleDesc.Count));
     }
 
     /// A texture placed in a heap made for it is handed out only once the
