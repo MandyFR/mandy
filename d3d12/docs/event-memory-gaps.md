@@ -463,9 +463,13 @@ Where the files differ from the model, because our runtime is shaped otherwise:
   names the host copy's state.
 - `HostTexture`: `fed`/`feed` (the model's), `note_list_write`/`take_list_write` (diagnostics). The model's
   `layouts` and `stated` are not ported (ours has no layout table).
-- `Shadow::of_pieces` is the model's `Shadow::pieces` (the name is taken by the compare's own method here), and
-  `Shadow` has the `pieces` flag only: the model's `owned`, `taken` and `fed` flags, and the branches that read
-  them in the compare, the landing and the copies' count, come with the pieces' integration (step 3).
+- `Shadow::of_pieces` is the model's `Shadow::pieces` (the name is taken by the compare's own method here). As the
+  model's, it sets `owned` with `pieces` (memory the GPU owns: nothing is copied into it, put back from it or compared),
+  and `Drop` returns at once for it (never counted). Before, ours set `pieces` alone: a buffer of pieces has no host
+  copy (`data` is null), and a refresh that did not go through `Shadow::refresh` (the heap pass aside,
+  `HostList::refreshes_coming`, puts its refreshes among a list's steps directly) reached `Shadow::update`, which
+  copied the range whole into the null pointer (a crash in game at a write to address 0; test
+  `a_buffer_of_pieces_is_never_copied_into`); its drop also took counts it never added.
 - `Host::{upload_buffer_in, read_back_buffer_in, uav_buffer_in}` take the model's `Pool` and drop it: our buffers
   are those of `upload_buffer`, `read_back_buffer` and `uav_buffer` (no pool is counted apart, no piece of a heap of
   ours, `crate::heaps`, serves them), and ours keep their signatures. The files call the `_in` names.
@@ -563,8 +567,8 @@ so the texture the title placed in memory is never also made as a host texture o
   layer's own writes into title memory: the model tells this from `watch::our_write`) tells `texevents::ours`.
 - `shadow`: `lookup` answers a piece's address with `pieces::answer`; `Shadow::refresh` of a buffer of pieces only keeps its card
   buffer for the list (the model's `owned_use`: `HostList::keep_once`), and `gpu_writes` of one counts the write
-  (`pieces::gpu_written`) and returns before every path that reads title memory. **The `owned` and `taken` flags are not
-  added**: they serve memory the GPU owns and the ring members of the title's write-combined heap (the four creations of
+  (`pieces::gpu_written`) and returns before every path that reads title memory. (`owned` is set on a buffer of
+  pieces since, see `Shadow::of_pieces` above.) **The `taken` flag was not added then**: it serves memory the GPU owns and the ring members of the title's write-combined heap (the four creations of
   rings whose members shaders write, the readback objects, the final ranges), none of which is ported (see "Buffer
   objects" above); the `pieces` flag is the one of them the pieces need, and the fed heap and the buffer objects keep their
   own marks (`fed`, `uploaded` do not exist here either: their copies are `heapfeed` and `objfeed`).

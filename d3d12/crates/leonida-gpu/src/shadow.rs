@@ -4719,6 +4719,10 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        // Never counted (`Shadow::of_pieces`).
+        if self.pieces {
+            return;
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.owned {
@@ -5661,8 +5665,9 @@ impl Shadow {
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`): `buffer` holds the pieces at addresses
-    /// `[start, start + len)` (`start` on 64 KiB), and the copy is memory the GPU owns, with no page of it noted
-    /// and not counted with the copies. (Named `of_pieces`: `pieces` is a method of the compare's here.)
+    /// `[start, start + len)` (`start` on 64 KiB), and the copy is memory the GPU owns (`owned`, so that nothing is
+    /// copied into it, whichever path asks: it has no host copy), with no page of it noted and not counted with the
+    /// copies. (Named `of_pieces`: `pieces` is a method of the compare's here.)
     pub(crate) fn of_pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5670,6 +5675,7 @@ impl Shadow {
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         shadow.len = len;
         *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
         shadow.pieces = true;
         shadow
     }
@@ -10053,6 +10059,30 @@ fn open_use(any: bool, placed: impl FnOnce() -> bool, address: usize, len: usize
         return Some(object);
     }
     None
+}
+
+#[cfg(test)]
+mod pieces_copy_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// A buffer of pieces (`crate::pieces`) has no host copy (`data` is null): as the model's, it is memory the GPU
+    /// owns, so a refresh copies nothing into it, whichever path asks (the heap pass aside puts its refreshes among a
+    /// list's steps without `Shadow::refresh`), and it is never counted with the copies the GPU owns.
+    #[test]
+    fn a_buffer_of_pieces_is_never_copied_into() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let buffer = crate::copy_queue::tests::warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 1 << 16, D3D12_RESOURCE_STATE_COMMON);
+        let (start, len) = (0x7300_0000_0000u64, 256u64 << 20);
+        let owned = owned_copies();
+        let shadow = Shadow::of_pieces(buffer, start, len);
+        assert!(shadow.data.is_null());
+        assert!(shadow.nothing_new(start as usize, len as usize), "a refresh would copy into a buffer of pieces");
+        assert_eq!(shadow.update(start as usize, len as usize), 0);
+        drop(shadow);
+        assert_eq!(owned_copies(), owned, "a buffer of pieces is not among the copies the GPU owns");
+    }
 }
 
 #[cfg(test)]

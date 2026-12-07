@@ -534,7 +534,7 @@ pub(crate) fn behind_tiles(device: &ID3D12Device) {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The runs by the straightforward rule: later copies cover earlier ones, a copy that meets its run begins
@@ -580,7 +580,7 @@ mod tests {
     }
 
     /// A buffer of `bytes` in heap `heap`, in state `state`, on the software adapter.
-    fn warp_buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(crate) fn warp_buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain descriptions that outlive the call.
         unsafe {
