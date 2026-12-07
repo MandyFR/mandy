@@ -40,6 +40,7 @@ fn owned_map() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, (usize, Ow
 
 /// The base of the reservation holding `address` (the taken buffer there),
 /// or 0 when it lies in none.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // used by `crate::writers` (diagnostics)
 pub(crate) fn base_of(address: usize) -> usize {
     if !ANY_OWNED.load(Relaxed) {
         return 0;
