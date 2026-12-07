@@ -1,9 +1,10 @@
 //! A view table's descriptors through the host's lists of view slots (`shader.rs` `SLOT_TABLES`):
 //! hand-written compute programs that read a table's buffer as raw bytes and a table's constants
 //! (a scalar load), lowered, run on the host GPU and WARP with lists that name other slots than
-//! the table's own, shifts that begin the raw views early, and constants in the heap view.
+//! the table's own, shifts that begin the raw views early, and constants in the heap view. And a
+//! pick from the view heap, which stops at the end of the title's slots before the heap view.
 
-use super::host::{Dispatch, Host, Root, Stride, View, lists_root};
+use super::host::{Dispatch, Host, Root, Stride, View, lists_root, strides_root};
 use super::{HostShader, lower, validator};
 
 fn lowered(native: &super::NativeProgram) -> lower::Lowered {
@@ -202,6 +203,121 @@ fn a_table_past_the_lists_takes_their_last_word() {
         assert_eq!(out.len(), 2, "{backend}: two UAVs");
         assert_eq!(out[0], vec![0; 32], "{backend}: slot 0, what a read past the lists names, is not written");
         assert_eq!(out[1][..4], [5; 4], "{backend}: the slot the lists' last word names is");
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("no D3D12 device; the dispatch is skipped");
+    }
+}
+
+/// Runs a test alone in a child process of the test binary, for a test that sets the translator's
+/// view limits (`set_view_heap_limit`, `set_view_title_limit`): they are the process's, and the
+/// other tests translate under theirs.
+mod alone {
+    const CHILD: &str = "LEONIDA_TEST_ALONE";
+
+    /// Whether this process is the child running test `name` alone.
+    pub(super) fn is_child(name: &str) -> bool {
+        std::env::var(CHILD).is_ok_and(|v| v == name)
+    }
+
+    /// Runs test `name` (its path in the crate) alone in a child process; panics unless it passed.
+    pub(super) fn run(name: &str) {
+        let exe = std::env::current_exe().expect("the test binary");
+        let out = std::process::Command::new(exe)
+            .env(CHILD, name)
+            .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .output()
+            .expect("the child ran");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{name} alone: {:?}\n{stdout}\n{stderr}",
+            out.status
+        );
+    }
+}
+
+/// s[12:15] a raw UAV the program picks from the view heap at the slot in s0 (its descriptor at
+/// s[4:5] + 32 * s0); each of four lanes writes 5 at 4 * lane.
+const PICK: &[u32] = &[
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0x8F07_8500, // s_lshl_b32 s7, s0, 5 (the slot times 32)
+    0xF408_0302,
+    0x07 << 25,  // s_load_dwordx4 s[12:15], s[4:5], s7 (the UAV)
+    0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+    0x7E06_0285, // v_mov_b32 v3, 5
+    0xE070_1000,
+    0x8003_0304, // buffer_store_dword v3, v4, s[12:15], 0 offen
+    0xBF81_0000, // s_endpgm
+];
+
+/// A pick from the view heap by an index the program computes stops at the end of the title's
+/// slots (`view_title_limit`, a null slot on the host): an index past it, the heap view's
+/// (`heap_view_slot`) among them, takes that slot, not the heap view after it nor the null slot
+/// at the heap's end; an index below it is left as it is. Alone in a child process: the limits
+/// are the translator's for the whole process.
+#[test]
+fn a_pick_past_the_title_takes_the_end_of_its_slots() {
+    const NAME: &str = "emit::lists_tests::a_pick_past_the_title_takes_the_end_of_its_slots";
+    if !alone::is_child(NAME) {
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        return alone::run(NAME);
+    }
+    // The host's view heap in small: the title's slot 0, the end of the title's slots 1, the heap
+    // view 2 and the null slot 3.
+    super::set_view_heap_limit(3);
+    super::set_view_title_limit(1);
+    assert_eq!(super::heap_view_slot(), 2);
+    let native = super::NativeProgram {
+        stage: super::HwStage::Cs,
+        wave64: false,
+        vgprs: 6,
+        layout: vec![
+            crate::RootParam { root: crate::RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            crate::RootParam { root: crate::RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 4, user_data: 4, slot: 1 },
+        ],
+        used: Vec::new(),
+        io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [4, 1, 1] }),
+        code: PICK.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let cs = host_shader(&lowered(&native));
+    // (Every root view the program reads is bound below: the table of strides alone.)
+    assert!(
+        cs.root_cbvs.is_empty() && cs.root_srvs == [super::SLOT_STRIDES] && cs.root_uavs.is_empty(),
+        "root views {:?} {:?} {:?}",
+        cs.root_cbvs,
+        cs.root_srvs,
+        cs.root_uavs
+    );
+    // A raw view's word in the table of strides is 1, as the host writes it; the words past the
+    // heap's four slots are none.
+    let mut strides = vec![0u32; 64];
+    strides[..4].fill(1);
+    let mut ran = 0;
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap_or_else(|e| panic!("{backend}: {e}"));
+        for (pick, slot) in [(0, 0), (2, 1), (7, 1)] {
+            let mut user = vec![0u32; cs.user_data_dwords() as usize];
+            for u in &cs.user_data {
+                if u.root == crate::RootType::Constants && u.dword == 0 {
+                    user[u.index as usize] = pick;
+                }
+            }
+            let views = [View::RawUav(32), View::RawUav(32), View::RawUav(32), View::RawUav(32)];
+            let mut roots = vec![(0, Root::Constants(user))];
+            roots.extend(strides_root(&cs, strides.clone()));
+            let out = host
+                .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] })
+                .unwrap_or_else(|e| panic!("{backend}: {e}"));
+            assert_eq!(out.len(), 4, "{backend}: four UAVs");
+            for (at, written) in out.iter().enumerate() {
+                let want = if at == slot { [5; 4] } else { [0; 4] };
+                assert_eq!(written[..4], want, "{backend}: the pick of slot {pick}, slot {at}");
+            }
+        }
         ran += 1;
     }
     if ran == 0 {
