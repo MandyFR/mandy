@@ -5709,6 +5709,41 @@ impl Shadow {
         self.owned
     }
 
+    /// An answer the bind path kept is used again (a staged view's resolved copy, `crate::draw`'s lists): a window's
+    /// use is noted as an ask notes it ([`note_ask`]), so that [`let_go_idle`] lets it go only after the idle time
+    /// from its last use. The model's.
+    pub(crate) fn used_again(&self) {
+        if self.window {
+            let now = crate::host::moment();
+            if self.used.load(Ordering::Relaxed) != now {
+                self.used.store(now, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether what a list needs of the copy is only that it holds it, which its first ask in the list did: the
+    /// model's `only_held`, a copy whose card buffer is the layer's. Ours: a buffer of pieces (a refresh keeps its
+    /// buffer, [`Shadow::refresh`]), memory the GPU owns, and a copy placed over title memory (the fed heap, title
+    /// memory in place, a buffer object's copy): nothing of them is copied at a submission.
+    pub(crate) fn only_held(&self) -> bool {
+        self.pieces || self.owned || self.place.is_some()
+    }
+
+    /// Whether this may be the copy of a buffer object (`crate::event_bufobj`), whose ask notes the list's use of it
+    /// under an open write lock ([`Shadow::refresh`]): what a list did with it stands until a write lock on an object
+    /// opens (`crate::event_bufobj::opened`). The model knows its buffer objects' copies (its `uploaded`); ours are
+    /// placed copies (`crate::objfeed`) told apart only by a look in the class's table, so every placed copy but the
+    /// fed heap's is taken as one while the class has objects.
+    pub(crate) fn uploaded(&self) -> bool {
+        self.place.is_some() && !self.fed && crate::event_bufobj::any()
+    }
+
+    /// Whether what shaders write stays in the host buffer with nothing to declare, compare or copy back: the fed
+    /// heap (its card buffer holds the card's writes alone). The model's.
+    pub(crate) fn writes_stay(&self) -> bool {
+        self.fed
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {

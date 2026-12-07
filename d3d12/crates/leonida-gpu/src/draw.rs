@@ -2298,6 +2298,9 @@ impl<T> SweepRanges<T> {
 mod heap_sweep;
 #[cfg(test)]
 mod heap_sweep_tests;
+/// The model's lists of the staged views (the binds' second part of the port of the views made once per record).
+#[allow(dead_code)] // the binds take the lists in the last step of the port
+mod lists;
 
 /// The selected backend owns the observed slots for a descriptor heap.
 enum SweepState<T> {
@@ -9293,30 +9296,43 @@ pub(crate) fn with_test_written_cast_source<R>(source: This, run: impl FnOnce() 
 /// (`crate::resource::alias_of`): its copy follows what the list does to
 /// its source, which no epoch of the list says ([`list_alias_exact`]).
 pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
-    const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
-    let mut alias = false;
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
-        shadow.refresh(list, address, len, crate::askwhy::Ask::sizeless(match kind { ResourceType::Srv => crate::askwhy::Who::TableSrv, ResourceType::Uav => crate::askwhy::Who::TableUav, ResourceType::Cbv => crate::askwhy::Who::TableCbv, _ => crate::askwhy::Who::TableOther }));
-        if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
-            // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
-            } else {
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
-                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
-                }
+        buffer_readable(list, kind, &shadow, address, len);
+    }
+    texture_readable(list, kind, view, placed.is_some(), false).0
+}
+
+/// [`readable`]'s work for a buffer view's copy `shadow`, of `len` bytes at `address` read as `kind`: the range
+/// refreshed, and declared written for unordered access by a shader that can store.
+fn buffer_readable(list: &HostList, kind: ResourceType, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) {
+    shadow.refresh(list, address, len, crate::askwhy::Ask::sizeless(match kind { ResourceType::Srv => crate::askwhy::Who::TableSrv, ResourceType::Uav => crate::askwhy::Who::TableUav, ResourceType::Cbv => crate::askwhy::Who::TableCbv, _ => crate::askwhy::Who::TableOther }));
+    if kind == ResourceType::Uav {
+        // A shader that cannot store to buffers leaves the range as
+        // the title has it: nothing to find afterwards.
+        if STORES.get() || !write_skip() {
+            #[cfg(feature = "diagnostics")]
+            crate::host::wide_write(address, len, 0);
+            shadow.gpu_writes(list, address, len);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
             }
         }
     }
+}
+
+/// [`readable`]'s work for a texture view `view` read as `kind` (as [`crate::descriptor::host::placed_texture`] leaves
+/// it; `placed`: one it gave): whether it shows an aliased texture, and with `steady_wanted`, whether a later read of it
+/// in the list needs nothing until a texture of the list is written (`lists::texture_steady`, the model's
+/// `Steady::Texture`; false when not wanted, and the host copy is not asked for it then).
+fn texture_readable(list: &HostList, kind: ResourceType, view: &View, placed: bool, steady_wanted: bool) -> (bool, bool) {
+    const UNORDERED_ACCESS: u32 = 0x8;
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             if let Some((held_source, _)) = crate::resource::cast_alias_of(*resource as This) {
@@ -9331,7 +9347,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
                     SHADER_RESOURCE
                 };
                 crate::list::uses(list, source, state);
-                return true;
+                return (true, false);
             }
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
@@ -9339,7 +9355,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
             // (Held while the copy is recorded: the title may release the
             // source meanwhile. The list's states hold its host copy after.)
             let source = crate::resource::alias_of(*resource as This);
-            alias = source.is_some();
+            let alias = source.is_some();
             let aliased =
                 source.as_ref().is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             drop(source);
@@ -9350,8 +9366,8 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
                 // (A texture the title writes: no target, depth or unordered
                 // access, `crate::texture::title_written`.)
                 // Of a texture the title placed, the levels the view shows.
-                let first = match (&placed, view) {
-                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                let first = match (placed, view) {
+                    (true, View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
                 crate::texture::upload_from(list, *resource as This, first);
@@ -9382,6 +9398,13 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
                     );
                 }
             }
+            // (A depth texture: its copy's flags allow depth.)
+            const DEPTH_STENCIL: u32 = 0x2;
+            let steady = steady_wanted && {
+                let copy = crate::resource::host_copy(*resource as This);
+                lists::texture_steady(copy.is_some(), placed, alias, copy.is_some_and(|t| t.flags() & DEPTH_STENCIL != 0))
+            };
+            (alias, steady)
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -9392,10 +9415,10 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::uses(list, *resource as This, UNORDERED_ACCESS);
             }
+            (false, false)
         }
-        _ => {}
+        _ => (false, false),
     }
-    alias
 }
 
 /// Whether a view of an aliased texture is made readable again each time a

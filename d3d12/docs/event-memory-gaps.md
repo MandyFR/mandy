@@ -1079,6 +1079,19 @@ yet (`take`, `find`, `quick`, `Live` have no caller, `stage::bound` is false, an
     `LEONIDA_HW_RT`'s own path) and `table_used` (a stage that reads no table through lists has its sampler tables
     made by ours, `draw::TablePlan`). `Plan::of_shader` is the model's `Plan::of` taking the translation's two parts
     a test can give.
+  - The model's answer of `readable` (`draw::lists::readable_staged`: `Steady`, `Lasts`, `lasts_of`), which says
+    what a later use of a view made readable needs in the same list, and takes what a staged view's making resolved
+    (`Taken::answer`, the copy; `Taken::texture`, the view a placed one stands for) in place of resolving it again.
+    Its work is ours' `readable`'s, the same calls (`draw::buffer_readable`, `draw::texture_readable`, taken out of it;
+    ours' callers keep `readable` and its answer, whether the view shows an aliased texture, unchanged). Where ours
+    differs: a texture's host side (cast, alias, host copy) is asked at each use, as ours did, where the model takes
+    the side its staged view kept (`TextureUse::side`); the model's `Shadow::{only_held, uploaded, writes_stay,
+    used_again}` are ours over our copies: only held is a buffer of pieces, memory the GPU owns or a placed copy (the
+    fed heap, title memory in place, a buffer object's copy: nothing of them is copied at a submission), and a
+    buffer object's copy is any placed copy but the fed heap's while the class has objects (ours tells an object's copy
+    apart only by a look in the class's table: such a copy's answer stands until a write lock opens, which asks again
+    more than the model does, never less). Ours' readable work for a texture is done once per list where the model's
+    is (`crate::texture::upload_from` keeps its own once per list), so the model's rule of a texture's answer stands.
 - **Not ported yet (after the binds): a table's constants read where the fed heap holds them.** The model's draw
   reads the constants of a table's constant view in place when they lie in the fed graphics heap
   (`table_constants`: `heapfeed::holds`, then `Constants::InHeap`, an offset in the heap view the list names), and
