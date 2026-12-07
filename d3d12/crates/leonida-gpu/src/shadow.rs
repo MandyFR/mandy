@@ -9311,18 +9311,48 @@ const SPARE_BYTES: u64 = 256 << 20;
 /// Copies of single views' bytes made since the start.
 pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// The fed heap's typed buffer views off its copy's elements since the frame line last took them
+/// (`crate::descriptor::host`'s `buffer_srv` and `buffer_uav`, which make them on no copy of their own bytes): shader
+/// views made on a buffer of the element's grid ([`Shadow::on_element`]), shader views left null for want of one, and
+/// unordered views left null (none is made on a grid). The model counts them in its diagnostics (`nullviews`:
+/// `MADE_ON_GRID`, `OFF_ELEMENT_NO_ALIAS`, `OFF_ELEMENT`); ours in every build, for [`exact_line`].
+pub(crate) static GRID_VIEWS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// [`GRID_VIEWS`]' counts: made on a grid, left null for want of one, unordered and left null.
+pub(crate) const ON_GRID: usize = 0;
+pub(crate) const NO_GRID: usize = 1;
+pub(crate) const UNORDERED_OFF: usize = 2;
+
+/// [`GRID_VIEWS`] since they were last taken; from none again.
+pub(crate) fn take_grid_views() -> [u64; 3] {
+    GRID_VIEWS.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
 /// With the frame line: the buffer views that got a copy of their own
-/// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
-/// Nothing while there are none.
+/// bytes ([`exact`]), per frame over `frames`, and the copies kept now;
+/// and the fed heap's typed views off its copy's elements ([`GRID_VIEWS`]),
+/// which get none. Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
     let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
-    if asked == 0 {
+    let grid = take_grid_views();
+    if asked == 0 && grid == [0; 3] {
         return;
     }
     let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let fed = if grid == [0; 3] {
+        String::new()
+    } else {
+        let per = |n: u64| n as f64 / frames;
+        format!(
+            "; typed views of the fed heap (no copy of their own bytes) per frame: {:.1} made on the element's grid, {:.1} \
+             left null for want of a grid, {:.1} unordered left null",
+            per(grid[ON_GRID]),
+            per(grid[NO_GRID]),
+            per(grid[UNORDERED_OFF])
+        )
+    };
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; LEONIDA_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept{fed}",
         asked as f64 / frames,
         made as f64 / frames
     );

@@ -6291,6 +6291,9 @@ fn buffer_srv(
         if element == 0 || offset % element != 0 {
             let grid = (typed && element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
+                if typed && element > 0 && shadow.has_grids() {
+                    crate::shadow::GRID_VIEWS[crate::shadow::NO_GRID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 once!(
                     offset,
                     element,
@@ -6347,6 +6350,9 @@ fn buffer_srv(
         } else {
             null_buffer_view(twin);
         }
+    }
+    if on_grid.is_some() {
+        crate::shadow::GRID_VIEWS[crate::shadow::ON_GRID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Some(Some(on.clone()))
 }
@@ -6413,6 +6419,10 @@ fn buffer_uav(
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
         if element == 0 || offset % element != 0 {
+            // (The fed heap's: none is made on its grid, the model's answer.)
+            if kind.0 == 0 && !kind.1 && element > 0 && shadow.has_grids() {
+                crate::shadow::GRID_VIEWS[crate::shadow::UNORDERED_OFF].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }

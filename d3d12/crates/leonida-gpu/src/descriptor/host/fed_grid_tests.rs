@@ -430,3 +430,27 @@ fn the_tests_fed_heaps_copy_lies_lead_up_its_heap_as_in_a_run() {
     // SAFETY: a live buffer.
     assert_eq!(unsafe { grid.GetDesc() }.Width, bytes);
 }
+
+/// The fed heap's typed views off the copy's elements are counted for the frame line (`crate::shadow::exact_line`):
+/// a shader view made on the element's grid, one left null for want of a grid (8-byte elements 4 bytes past one of
+/// the copy's), an unordered one left null; a view on an element of the copy itself is none of them. Taken, the counts
+/// start again from none. Red before: nothing counted them.
+#[test]
+fn the_fed_heaps_typed_views_off_their_element_are_counted_for_the_frame_line() {
+    if !alone("descriptor::host::fed_grid_tests::the_fed_heaps_typed_views_off_their_element_are_counted_for_the_frame_line", true) {
+        return;
+    }
+    let Some((start, _fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    let base = start + BASE;
+    let (_heap, cpu, _, step) = slots(false, 4);
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + i * step };
+    assert!(make(&typed(false, base, R32G32B32_FLOAT, 0, 16), at(0), None).is_some(), "made on the grid");
+    assert!(make(&typed(false, base, R32G32_FLOAT, 0, 16), at(1), None).is_none(), "no grid: null");
+    assert!(make(&typed(true, base, R32G32_FLOAT, 0, 16), at(2), None).is_none(), "unordered: null");
+    // 65,544 bytes into the copy: on one of its 12-byte elements.
+    assert!(make(&typed(false, base + 4, R32G32B32_FLOAT, 0, 16), at(3), None).is_some(), "made on the copy");
+    assert_eq!(crate::shadow::take_grid_views(), [1, 1, 1], "made on a grid, null for want of one, unordered null");
+    assert_eq!(crate::shadow::take_grid_views(), [0; 3], "taken");
+}
