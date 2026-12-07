@@ -820,8 +820,16 @@ system reported no budget, and the account's streamed pool read 0 (the figures "
     have no texture for any placed view.
   - The model also notes the texture for its reports of host objects (`host::note_texture`); ours has none (`host`,
     no private data on host objects, as for `watch_shown` above).
+  - A heap made for a placed texture is waited for until it is mapped into the card's address space before the
+    texture is handed out (`texheap::texture` calls `host::mapped`, as ours' blocks and committed textures did on the
+    old path; `LEONIDA_WAIT_RESIDENT=0`: not). The model does not wait. Ours' runtime has to: lists sent before a heap
+    is made read our view heaps as they are, so a slot made with a texture in the new heap is a page fault for them
+    until the heap is mapped (the device losses that `host::wait_resident` tells of). A heap made is seen as the
+    heaps' bytes grown across the making (the allocator's own count, which takes in a texture's heap of its own); a
+    texture another thread places while such a wait runs waits too, since it may be in that heap.
 - Tests: `resource` `a_placed_texture_is_cut_from_the_texture_heap` (on the card the test's host takes; red before:
-  `texheap::bytes` none), `shadow` `a_card_copy_asks_the_layers_budget_with_event_memory_only` (red before: the copy
+  `texheap::bytes` none), `a_texture_in_a_new_heap_is_handed_out_once_the_heap_is_mapped` (red before the wait),
+  `shadow` `a_card_copy_asks_the_layers_budget_with_event_memory_only` (red before: the copy
   was made past four fifths of the layer's budget), `cardmem` `tests` (the target, the reserve and the two words, as
   `Figures::grows_within` and `places_within`; characterization, the code was the model's already) and `mips`
   `store_tests` (the reserve's drops and no figures, through `Store::trim_by`, which takes the frame and the three

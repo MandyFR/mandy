@@ -5914,6 +5914,32 @@ mod tests {
         }
     }
 
+    /// A texture placed in a heap made for it is handed out only once the
+    /// heap is mapped into the card's address space (`crate::host::mapped`,
+    /// `LEONIDA_WAIT_RESIDENT`): lists sent before the heap was made read our
+    /// view heaps as they are, and a slot made with the texture is a page
+    /// fault for them until then (the device losses `host::wait_resident`
+    /// tells of). A texture larger than a heap has a heap of its own, so this
+    /// one always makes one.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_in_a_new_heap_is_handed_out_once_the_heap_is_mapped() {
+        if crate::host::host().is_none() || !cfg!(d3d12ma) {
+            return; // no host GPU here, or no texture heap in this build
+        }
+        println!("the host card's vendor: {:x?}", crate::host::host_card_vendor());
+        // 8192x4096, one level, R8G8B8A8_UNORM: 128 MiB, past a heap's 64.
+        let desc: [u32; 14] = [3, 0, 0, 0, 8192, 0, 4096, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let heaps_before = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        let asked_before = crate::host::MAPPED_ASKED.get();
+        let texture = placed_host_texture(&desc).expect("a host texture for a placed texture");
+        let asked = crate::host::MAPPED_ASKED.get() - asked_before;
+        let [heaps, _] = crate::texheap::bytes().expect("the texture heap's allocator is made");
+        assert!(heaps > heaps_before, "a heap was made for it: {heaps_before} then {heaps} bytes of heaps");
+        assert!(asked >= 1, "the new heap was waited for until it is mapped before the texture was handed out");
+        drop(texture);
+    }
+
     /// A 4x4 texture filled from a title buffer through our list and queue,
     /// then read back from the host GPU.
     #[cfg(windows)]

@@ -39,6 +39,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -163,6 +164,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
+    let heaps_before = heap_bytes(allocator);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -201,7 +203,39 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    if let Err(e) = mapped_if_new(host, heap_bytes(allocator) > heaps_before) {
+        tracing::warn!(error = %e, "placed textures: a new heap of host textures is not mapped: its texture is not made");
+        return None;
+    }
+    Some(texture)
+}
+
+/// The bytes of the allocator's heaps on the card ([`bytes`]' first figure).
+fn heap_bytes(allocator: &Allocator) -> u64 {
+    let (mut heaps, mut taken) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    heaps
+}
+
+/// The waits for a new heap's mapping running now ([`mapped_if_new`]).
+static MAPPING: AtomicU64 = AtomicU64::new(0);
+
+/// Ours, not the model's: a texture is handed out only once the memory it is in is mapped into the card's address
+/// space (`crate::host::mapped`; `LEONIDA_WAIT_RESIDENT=0`: not), as ours' blocks and committed textures are. Lists
+/// sent before a heap is made read our view heaps as they are: a slot made with a texture in the new heap is a page
+/// fault for them until the heap is mapped (`crate::host` `wait_resident`). `grew`: the heaps' bytes grew across
+/// this texture's making, a heap was made (the allocator's own count, a texture's heap of its own with them). A
+/// texture placed while another making waits for its heap waits too: it may be in that heap.
+fn mapped_if_new(host: &crate::host::Host, grew: bool) -> windows::core::Result<()> {
+    if !grew {
+        return if MAPPING.load(Relaxed) == 0 { Ok(()) } else { crate::host::mapped(&host.device) };
+    }
+    MAPPING.fetch_add(1, Relaxed);
+    let mapped = crate::host::mapped(&host.device);
+    MAPPING.fetch_sub(1, Relaxed);
+    mapped
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
