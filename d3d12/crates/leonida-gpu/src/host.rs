@@ -1354,6 +1354,9 @@ fn reaper_limit_from(value: Option<&str>) -> u64 {
 #[cfg(test)]
 mod reaper_tests;
 
+#[cfg(test)]
+mod copyback_tests;
+
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -7459,6 +7462,8 @@ fn late_line(frames: f64) {
     crate::copyback::readbacks::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::copyback::report(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::barriers::stats::report(frames);
     if crate::event_memory::on() {
         crate::hostmem::second();
         crate::pager::line(frames);
@@ -7560,7 +7565,7 @@ mod late_tests {
         producer.defer_read_back(readback, title.as_mut_ptr(), [16, 2, 32]);
         producer.close();
 
-        let (submitted, sent) = host.submit(&[&producer], &[], true).unwrap();
+        let (submitted, sent) = host.submit(&[&producer], &[], true, false).unwrap();
         // SAFETY: the submission lock is held and the event and fence are
         // ours. The test keeps the producer, upload and destination alive.
         unsafe {
@@ -9657,7 +9662,7 @@ impl Host {
         let (caller, began) = (std::panic::Location::caller(), std::time::Instant::now());
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, false);
         #[cfg(feature = "diagnostics")]
         sync_callers::note(caller, began.elapsed());
     }
@@ -9670,7 +9675,7 @@ impl Host {
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
         #[cfg(feature = "diagnostics")]
         let (caller, began) = (std::panic::Location::caller(), std::time::Instant::now());
-        let _ = self.submit(&[list], &[], false);
+        let _ = self.submit(&[list], &[], false, false);
         #[cfg(feature = "diagnostics")]
         sync_callers::note(caller, began.elapsed());
     }
@@ -9790,7 +9795,7 @@ impl Host {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             let overlap = crate::asked!("LEONIDA_SUBMIT_SENDER") && relay_exact() && relay_copy()
                 && send::own() && self.relay_copying().is_some() && sender_ready();
-            self.submit_for(&runs, parts, true, overlap)
+            self.submit_for(&runs, parts, true, overlap, false)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -9956,7 +9961,7 @@ impl Host {
     /// submission, given the host fence's value that follows it on the card.
     fn execute_own_then(&self, list: &HostList, then: impl FnOnce(u64)) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, true) else {
             return 0;
         };
         then(*submitted);
@@ -10194,11 +10199,27 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        self.submit_for(runs, parts, late, false)
+    ///
+    /// `own_list`: `runs` is a list of the layer's own ([`Host::execute_own`]; the model's `own`), behind which
+    /// nothing is copied back (`crate::copyback::behind`).
+    fn submit<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        own_list: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        self.submit_for(runs, parts, late, false, own_list)
     }
 
-    fn submit_for<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, overlap: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit_for<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        overlap: bool,
+        own_list: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -10544,9 +10565,9 @@ impl Host {
             // a null entry in `ExecuteCommandLists`, so it is not expected to happen.
             lists.push(list.list.cast().ok());
         }
-        // The readback objects' ranges the lists wrote (`crate::copyback`), copied into their read-back buffers
-        // behind the lists.
-        if let Some(behind) = crate::copyback::behind(self, runs, this_submission) {
+        // The textures read through a readback buffer and the readback objects' ranges the lists wrote
+        // (`crate::copyback`), copied into their buffers behind the lists; nothing behind a list of the layer's own.
+        if !own_list && let Some(behind) = crate::copyback::behind(self, runs, this_submission) {
             lists.push(Some(behind));
         }
         let ticket = (!prelude_jobs.is_empty()).then(|| prelude_worker().start(std::mem::take(&mut prelude_jobs)));
@@ -11544,6 +11565,24 @@ impl HostList {
         self.transition_queued(resource, wanted, None)
     }
 
+    /// A command of the title's about to be recorded uses title texture `resource` in a way that needs host state
+    /// `wanted` (a target, a depth target read or written, a shader's read or unordered access, a copy's or resolve's
+    /// side). Noted, with `LEONIDA_EVENT_MEMORY`: a write for the copy back (`crate::copyback`), as the model's
+    /// `HostList::uses`. Its host copy is moved to that state in this list ([`HostList::transition`]; the model's host
+    /// has the title's layouts and records no change at a use).
+    pub(crate) fn uses(&self, resource: crate::object::This, wanted: u32) -> Option<(&'static ID3D12Resource, u32)> {
+        let copy = crate::resource::host_copy(resource)?;
+        let legal = legal_for(copy.flags(), wanted);
+        if crate::event_memory::on() && crate::copyback::writes(legal) {
+            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            // Diagnostics: a GPU writer of a texture whose lock writes go
+            // into its host copy (`crate::texevents` `lock_written`).
+            #[cfg(feature = "diagnostics")]
+            copy.note_list_write();
+        }
+        self.move_copy(copy, wanted, None)
+    }
+
     /// [`HostList::transition`], with the aliasing work of a shared copy's first use put in `queue` instead of
     /// recorded at once: a title's batch of barriers is recorded as a whole after this returns, and that work
     /// must come after the batch (the copy it follows may still change state in it), see
@@ -11555,13 +11594,20 @@ impl HostList {
         queue: Option<&mut Vec<AliasWork<ID3D12Resource>>>,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        self.move_copy(copy, wanted, queue)
+    }
+
+    /// [`HostList::transition_queued`] of a title texture's host copy `copy`.
+    fn move_copy(
+        &self,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+        queue: Option<&mut Vec<AliasWork<ID3D12Resource>>>,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
-        if crate::event_memory::on() && crate::copyback::writes(wanted) {
-            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
-        }
         let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The shared copies this list used before, for the first use of one (`alias_in_list`).

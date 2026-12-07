@@ -3768,7 +3768,7 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            crate::list::uses(list, t as This, RENDER_TARGET);
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
@@ -3788,7 +3788,7 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            crate::list::uses(list, self.depth as This, state);
         }
         true
     }
@@ -9280,7 +9280,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
                 } else {
                     SHADER_RESOURCE
                 };
-                crate::list::ensure_state(list, source, state);
+                crate::list::uses(list, source, state);
                 return true;
             }
             // A view the title placed, in another format, in the memory of
@@ -9317,7 +9317,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::uses(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -9340,7 +9340,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                crate::list::uses(list, *resource as This, UNORDERED_ACCESS);
             }
         }
         _ => {}

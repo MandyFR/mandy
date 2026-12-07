@@ -118,7 +118,7 @@ pub(crate) fn mapped(resource: crate::object::This, read: *const std::ffi::c_voi
             return None;
         }
     }
-    if crate::resource::title_fills(resource) && !crate::texture::host_wrote(resource as usize) {
+    if crate::resource::title_fills(resource) && !crate::resource::host_wrote(resource) {
         add(MAP_READ_TITLE, 1);
         return None;
     }
@@ -235,7 +235,11 @@ pub(crate) fn report(frames: f64) {
     };
     let per = |i: usize| d[i] as f64 / frames;
     tracing::debug!(
-        "  texture Maps per frame: of a read lock of a texture the host writes or wrote {:.2}: answered with its          readback buffer {:.2}, with title memory as the buffer was refused {:.2}, as the lock's offset is not 0          {:.2}; of a read lock of one the title fills and the host never wrote, left alone {:.2}; of a lock that may          write {:.2}; not through a lock of the title's, mode not known {:.2}; since the start answered with the          buffer {}, refused {}, an offset {}; the Map waits for no copy (0 ms)",
+        "  texture Maps per frame: of a read lock of a texture the host writes or wrote {:.2}: answered with its \
+         readback buffer {:.2}, with title memory as the buffer was refused {:.2}, as the lock's offset is not 0 \
+         {:.2}; of a read lock of one the title fills and the host never wrote, left alone {:.2}; of a lock that may \
+         write {:.2}; not through a lock of the title's, mode not known {:.2}; since the start answered with the \
+         buffer {}, refused {}, an offset {}; the Map waits for no copy (0 ms)",
         per(MAP_READ),
         per(MAP_BUFFER),
         per(MAP_REFUSED),
