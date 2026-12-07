@@ -1494,8 +1494,10 @@ pub(crate) fn left(view: &View) {
 }
 
 /// The entry at `address` is another's, or none, from now on: a staged view
-/// of it (`crate::descriptor::stage`) is made again at its next use. (No
-/// slot that holds a view of a mip handle: see [`handle_shows`].)
+/// of it (`crate::descriptor::stage`) is made again at its next use, a view
+/// of a mip handle's too (its entry in the stage's table of placed views
+/// lies over `handle..handle + 1`). (No title slot that holds a view of a
+/// mip handle: see [`handle_shows`].)
 fn told(address: u64) {
     crate::descriptor::stage::changed(address, address + 1);
 }

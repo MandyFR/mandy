@@ -646,9 +646,11 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 pub(crate) fn changed(start: u64, end: u64) {
     // Ours makes the title's slots that show a placed texture at `start` again at the next texture pass of its
     // heaps (`super::host::levels_changed`), the slots of a view of a single address.
-    // A mip handle (`crate::mips`) is no such start: its slots have no span of memory
+    // A mip handle (`crate::mips`) is no such start: its title slots have no span of memory
     // ([`super::host::is_handle_slot`]), and the drain that sends the handle's texture makes again those that show it
-    // (`crate::texevents::slots_showing`).
+    // (`crate::texevents::slots_showing`). Its staged views are met below as any placed texture's: their entries of
+    // [`PLACED_TABLE`] lie in [`RANGED_ENTRIES`] over `handle..handle + 1` ([`range`]), which
+    // `crate::texevents`' change of the handle's entry tells here.
     if end == start.wrapping_add(1) {
         super::host::levels_changed(start);
     }
@@ -3005,5 +3007,93 @@ pub(crate) mod tests {
     fn the_binds_take_staged_views_but_on_a_host_with_raw_twins() {
         assert!(bound_for(false));
         assert!(!bound_for(true));
+    }
+
+    /// The host texture a staged view holds (0: none).
+    fn shown(taken: &Taken) -> usize {
+        match &taken.shows {
+            Shows::Kept(k) => {
+                live_ref(*k).staged.resource.as_ref().map_or(0, |r| windows::core::Interface::as_raw(r) as usize)
+            }
+            Shows::Framed(_) => 0,
+        }
+    }
+
+    /// A view of a mip handle (`crate::mips`, with the event memory on) is staged by the entry its record carries
+    /// ([`PLACED_TABLE`], its range the handle's value). When the registry's texture of the handle is replaced
+    /// (`crate::texevents::handle_shows` of a texture sent already) or a texture that waited becomes the entry at the
+    /// drain that sends it (`crate::texevents::handle_sent`), the staged view answers no more and the next take makes
+    /// it again, in another slot, of the new texture: a list built after names no view of the old one. A texture
+    /// that only waits changes nothing. (The drain makes the title's slots of the handle again,
+    /// `crate::texevents::slots_showing`; a staged view is no title slot.) Red with `crate::texevents`' `told` telling
+    /// the stage nothing.
+    #[test]
+    fn a_mip_handles_staged_view_is_made_again_when_its_texture_changes() {
+        use crate::texevents::{Hosted, Maker};
+        let _one = ONE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(_heap) = super::super::host::staged_test_heap() else {
+            return; // no host GPU
+        };
+        struct EventMemory;
+        impl Drop for EventMemory {
+            fn drop(&mut self) {
+                crate::event_memory::ON_IN_TEST.set(false);
+            }
+        }
+        crate::event_memory::ON_IN_TEST.set(true);
+        let _on = EventMemory;
+        // A handle of this test's own (generation 0x7a6: the handle slots' tests of `super::super::host` take 0x7a5).
+        let handle = crate::mips::HANDLE | 0x7a6 << 24 | 0x00f0_0000 | 1;
+        // A 2D texture of one level, 64 texels square (BC7), and its shader view of the handle.
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..6].copy_from_slice(&[98, 4, 5768, 0, 0, 1]);
+        (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+        let view = View::Placed(false, resource, desc);
+        let key = crate::resource::placed_desc_key(&resource);
+        // A host texture of the view's description at the handle, its copies sent by a drain already or not.
+        let exchanged = |sent: bool| {
+            let shape = crate::texevents::handle_shape(&key, 0).expect("the texture's shape");
+            let hosted = Hosted::for_handle(&shape).expect("described");
+            if sent {
+                hosted.set_sent(1);
+            }
+            crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+            hosted
+        };
+        let texture =
+            |hosted: &Arc<Hosted>| windows::core::Interface::as_raw(hosted.texture(Maker::Slot).expect("made")) as usize;
+        let first = exchanged(true);
+        let [i, generation] = super::super::words_for(view.clone());
+        assert_eq!(generation >> KIND_SHIFT, MIP, "a view of a mip handle");
+        let r = Record { i, generation, carried: carry(&view, i, generation) };
+        assert!(carried_entry(&r).is_some(), "its record carries an entry");
+        let mut live = Live::default();
+        let mut taken = |what: &str| {
+            live.begin();
+            let Got::Staged(t) = take(&r, &live) else {
+                panic!("staged: {what}");
+            };
+            let got = (t.index(), shown(&t), t.made);
+            live.end();
+            got
+        };
+        let (slot, shows, made) = taken("the first");
+        assert!(made, "made at its first take");
+        assert_eq!(shows, texture(&first), "of the handle's texture");
+        // Replaced at once: a texture a drain sent already.
+        let second = exchanged(true);
+        let (again, shows, made) = taken("after the texture was replaced");
+        assert!(made && again != slot, "made again in another slot");
+        assert_eq!(shows, texture(&second), "of the new texture");
+        // A texture no drain sent yet waits behind the entry: the view stays.
+        let third = exchanged(false);
+        assert_eq!(taken("while a texture waits"), (again, texture(&second), false), "found, of the entry's texture");
+        // The drain that sends it makes it the entry.
+        third.set_sent(2);
+        crate::texevents::handle_sent(handle, &third);
+        let (last, shows, made) = taken("after the drain sent the texture that waited");
+        assert!(made && last != again, "made again in another slot");
+        assert_eq!(shows, texture(&third), "of the texture sent");
     }
 }
