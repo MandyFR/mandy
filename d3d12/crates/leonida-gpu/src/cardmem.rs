@@ -427,16 +427,16 @@ mod tests {
     }
 
     #[test]
-    fn with_event_memory_off_every_copy_may_be_placed_and_nothing_is_counted() {
+    fn with_event_memory_off_the_cards_figures_decide_nothing() {
+        // `PLACED_SINCE` is global and other tests may run `may_place` beside
+        // this one; the off path returns before it reads that counter, which
+        // `may` alone checks.
         crate::event_memory::ON_IN_TEST.set(false);
         FIGURES_IN_TEST.set(Some(card(8192 * MB, 8192 * MB)));
-        let before = PLACED_SINCE.load(Relaxed);
         let may = may_place(MB);
         FIGURES_IN_TEST.set(None);
         assert!(may || crate::event_memory::on(), "off, the card's figures decide nothing");
-        if !crate::event_memory::on() {
-            assert_eq!(PLACED_SINCE.load(Relaxed), before);
-        }
+        crate::event_memory::ON_IN_TEST.set(false);
     }
 
     #[test]
