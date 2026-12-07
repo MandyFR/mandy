@@ -74,12 +74,44 @@ pub(crate) struct Heap {
 /// Tells the translator what the host's view heaps are, before any shader is translated: their null slot `null`
 /// (`leonida_shader::emit::set_view_heap_limit`) and the end of the title's slots before it, where the heap view
 /// follows (`set_view_title_limit`, `host::reserved_slots`). A translation made otherwise (a replay, a warm-up of the
-/// cache) differs from the run's.
-#[cfg(windows)]
+/// cache) differs from the run's. On every platform: `leonida translate` calls it.
 pub fn tell_view_limit(null: u32) {
-    let (heap, title) = host::view_limits(null);
+    let (heap, title) = view_limits(null);
     leonida_shader::emit::set_view_heap_limit(heap);
     leonida_shader::emit::set_view_title_limit(title);
+}
+
+/// The slots of ours at the end of a view heap whose last slot, the null one every view index is clamped to, is
+/// `null` (`leonida_shader::emit::view_heap_limit`), before it ([`reserved_slots`]).
+#[cfg_attr(not(windows), allow(dead_code))] // (the heaps that hold them are Windows-only)
+pub(crate) struct Reserved {
+    /// The raw view of the lists of view slots (`host::ListTables::lists`), the one-view table `t<SLOT_TABLES>` is.
+    pub(crate) lists: u32,
+    /// A null slot: the end of the title's slots for the translator, which stops a pick from the heap there
+    /// (`leonida_shader::emit::set_view_title_limit`).
+    pub(crate) title_limit: u32,
+    /// The heap view (`leonida_shader::emit::heap_view_slot`, the slot after `title_limit`), null until a list
+    /// names bytes in it.
+    #[allow(dead_code)] // made by the binds' second part (`HostHeap::heap_view`), not yet
+    pub(crate) heap_view: u32,
+}
+
+/// What the translator is told of a view heap whose null slot is `null` (0: none): that slot, and the end of the
+/// title's slots ([`Reserved::title_limit`]; 0: none).
+pub(crate) fn view_limits(null: u32) -> (u32, u32) {
+    (null, if null < RESERVED { 0 } else { reserved_slots(null).title_limit })
+}
+
+/// How many slots [`Reserved`] takes.
+const RESERVED: u32 = 3;
+
+/// The [`Reserved`] slots before the null slot `null`. The model has a null slot past the title's and its heap view
+/// right after it; ours has its dynamic slots right after the title's, and the title's count is known only when its
+/// heap is made, after its first shaders are translated (`host::probe_view_limit`): so ours are fixed at the heap's
+/// end.
+pub(crate) fn reserved_slots(null: u32) -> Reserved {
+    let lists = null.saturating_sub(RESERVED);
+    Reserved { lists, title_limit: lists + 1, heap_view: lists + 2 }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {

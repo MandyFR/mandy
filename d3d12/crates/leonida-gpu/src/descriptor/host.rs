@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::{VIEW_TAG, View, view_at};
+use super::{VIEW_TAG, View, reserved_slots, view_at};
 use crate::host::host;
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -2551,37 +2551,6 @@ pub(crate) fn lists_tables() -> Option<&'static ListTables> {
             })
         })
         .as_ref()
-}
-
-/// The slots of ours at the end of a view heap whose last slot, the null one every view index is clamped to, is
-/// `null` (`leonida_shader::emit::view_heap_limit`), before it ([`reserved_slots`]).
-pub(crate) struct Reserved {
-    /// The raw view of the lists of view slots (`ListTables::lists`), the one-view table `t<SLOT_TABLES>` is.
-    pub(crate) lists: u32,
-    /// A null slot: the end of the title's slots for the translator, which stops a pick from the heap there
-    /// (`leonida_shader::emit::set_view_title_limit`).
-    pub(crate) title_limit: u32,
-    /// The heap view (`leonida_shader::emit::heap_view_slot`, the slot after `title_limit`), null until a list
-    /// names bytes in it.
-    #[allow(dead_code)] // made by the binds' second part (`HostHeap::heap_view`), not yet
-    pub(crate) heap_view: u32,
-}
-
-/// What the translator is told of a view heap whose null slot is `null` (0: none): that slot, and the end of the
-/// title's slots ([`Reserved::title_limit`]; 0: none).
-pub(crate) fn view_limits(null: u32) -> (u32, u32) {
-    (null, if null < RESERVED { 0 } else { reserved_slots(null).title_limit })
-}
-
-/// How many slots [`Reserved`] takes.
-const RESERVED: u32 = 3;
-
-/// The [`Reserved`] slots before the null slot `null`. The model has a null slot past the title's and its heap view
-/// right after it; ours has its dynamic slots right after the title's, and the title's count is known only when its
-/// heap is made, after its first shaders are translated (`probe_view_limit`): so ours are fixed at the heap's end.
-pub(crate) fn reserved_slots(null: u32) -> Reserved {
-    let lists = null.saturating_sub(RESERVED);
-    Reserved { lists, title_limit: lists + 1, heap_view: lists + 2 }
 }
 
 /// The slots of the staged region taken at the end of `dynamic` dynamic slots: the model's [`STAGED`], or where
@@ -8085,6 +8054,7 @@ pub(crate) mod buffer_null {
 
 #[cfg(test)]
 mod tests {
+    use super::super::view_limits;
     use super::*;
 
     /// The lists our tables are read through name, for descriptor `i` of the heap, host slot `i` (our draw makes a
