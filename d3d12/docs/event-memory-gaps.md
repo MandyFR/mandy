@@ -73,9 +73,23 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   because a test of the send (`host::texsend`) makes a `Queued` itself; `can_coalesce_span` lets clippy's
   `too_many_arguments` through (its nine arguments are the model's; our clippy denies warnings). In effect, with the
   exact pieces above, every two adjacent announcements cut one after the other join, where the model's join only
-  where the first piece's length is a multiple of 16. The copy queue's own join (above) stays: what it sends was
-  already one copy for such a run; the feed's join hands it one copy instead of one an announcement, so its runs,
-  sorts and joins go over fewer copies. The model's tests are ported as they are
+  where the first piece's length is a multiple of 16. The copy queue's own join (above) stays. For a plain run of
+  adjacent announcements it sent one copy already: the feed's join sends the same copy and bytes, and hands the copy
+  queue one copy instead of one an announcement, so its runs, sorts and joins go over fewer copies. It is not the
+  same in every case: the feed joins before the copy queue leaves out the copies later ones cover. Where a later
+  announcement covers part of a joined copy (a range announced again before the submission), the whole joined copy is
+  sent, and the later copy, which meets it, begins a run of its own: A and B adjacent, then A again, are 2 copies of
+  30 bytes in 2 runs (a barrier between them in one list, or a second list where the list takes no barrier), where
+  they were 2 copies of 20 bytes in 1 run (`host::texsend`,
+  `a_joined_copy_that_a_later_announcement_covers_in_part_is_sent_whole_in_a_run_before_it`); A, B, C, then B again
+  are 2 copies of 40 bytes in 2 runs, where they were 3 copies of 30 bytes in 1. Where an earlier copy overlapping
+  the second of two adjacent pieces made the copy queue split them into two runs, the join makes one copy fewer. The
+  card holds the same bytes in every case. The model's feed and copy queue do the same (its `push_queued` joins onto
+  the copy queued last whatever is announced after it, and its `copy_send_refs` leaves out covered copies after
+  that), only less often, its pieces touching only after a length that is a multiple of 16; ours follows it (no way
+  of not joining a copy that a later announcement will cover is known when it is joined). So an A/B of the join reads
+  the copy queue line's megabytes sent, copies left out, lists and sends, not only its copies. The model's tests are
+  ported as they are
   (`heapfeed::queue_tests`, their simulated cuts rounded to 16 as the model's staging rounds), with tests of ours on
   the feed itself (`staging_tests`: adjacent ranges as one copy, a range apart or before as its own; each piece of a
   joined copy taken by a submission's `take_for_send`, so that its arena is cut from again; those that use the

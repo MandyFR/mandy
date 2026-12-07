@@ -651,6 +651,16 @@ pub(crate) mod tests {
         COUNTS[QUEUED].load(Ordering::Relaxed)
     }
 
+    /// The copies [`send`] left out since the last line, all of their bytes written by later copies of their send.
+    pub(crate) fn left_out() -> u64 {
+        COUNTS[LEFT_OUT].load(Ordering::Relaxed)
+    }
+
+    /// The runs [`send`] makes of `copies` (a barrier, or a list of its own, between two).
+    pub(crate) fn runs_of(copies: &[CopyRef<'_>]) -> usize {
+        runs(&copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect::<Vec<_>>()).len()
+    }
+
     /// The copies and bytes sent by class since the last line ([`CLASS_COUNTS`]).
     pub(crate) fn classes() -> [u64; 2 * COPY_CLASSES] {
         std::array::from_fn(|i| CLASS_COUNTS[i].load(Ordering::Relaxed))

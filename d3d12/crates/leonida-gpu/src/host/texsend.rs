@@ -731,6 +731,42 @@ mod tests {
         assert!(back[..37].iter().chain(&back[end..]).all(|&b| b == 0), "nothing else written");
     }
 
+    /// What the feed's join costs where a range is announced again before the submission: the feed joins before the
+    /// copy queue leaves out the copies later ones cover. A and B adjacent, then A again: the joined copy AB (20 bytes),
+    /// which the later A does not cover whole, and A, which meets it and so begins a second run: 2 copies handed, none
+    /// left out, 2 runs, 2 copies of 30 bytes sent (without the join: 3 handed, the first A left out, 1 run, 2 copies of
+    /// 20 bytes). A, B, C adjacent, then B again: 2 copies of 40 bytes in 2 runs (without: 4 handed, B left out, 1 run,
+    /// 3 copies of 30 bytes). The card holds the same bytes either way. (The model's feed and copy queue do the same.)
+    #[test]
+    fn a_joined_copy_that_a_later_announcement_covers_in_part_is_sent_whole_in_a_run_before_it() {
+        use crate::copy_queue::tests::{classes, copies_queued, left_out, read_back, run_all, runs_of, warp_buffer};
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let title: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
+        let start = title.as_ptr() as usize;
+        for (ranges, end, expected) in [
+            (&[(100, 110), (110, 120), (100, 110)][..], 120, (2, 0, 2, 2, 30)),
+            (&[(100, 110), (110, 120), (120, 130), (110, 120)][..], 130, (2, 0, 2, 2, 40)),
+        ] {
+            let arena = crate::staging::tests::warp_arena(&device).0;
+            let queued = crate::heapfeed::queued_for_test(start, ranges, arena);
+            let card = warp_buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+            let refs: Vec<CopyRef<'_>> = queued
+                .iter()
+                .map(|q| CopyRef { class: CopyClass::Heap, to: &card, from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
+                .collect();
+            let (handed, left, before) = (copies_queued(), left_out(), classes());
+            assert!(copies_send(&device, u64::MAX, &[], &[], Some((&queued, &card))));
+            let now = classes();
+            let counts = (copies_queued() - handed, left_out() - left, runs_of(&refs), now[0] - before[0], now[1] - before[1]);
+            assert_eq!(counts, expected, "copies handed, left out, runs, the heap's copies and bytes sent, of {ranges:?}");
+            run_all();
+            let back = read_back(&device, &card, 256);
+            assert_eq!(back[100..end], title[100..end], "the title's bytes");
+            assert!(back[..100].iter().chain(&back[end..]).all(|&b| b == 0), "nothing else written");
+        }
+    }
+
     /// With `LEONIDA_EVENT_MEMORY` on, a texture of the layer's own that the list moves (`HostList::settle`, as for a
     /// twin's or a copy's side) is moved by `own_use` in the list itself: noted away, out of the list's states (no
     /// prelude moves it), and taken back by `own_back`.
