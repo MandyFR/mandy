@@ -797,11 +797,16 @@ fn raw_view_of(data: u64) -> crate::descriptor::View {
 /// A table's layout as the title's fill has it: `count` slots, shader resource views at the entries `srvs`, a constant
 /// view at entry 3. Kept for the run (the readers keep its address).
 fn listed_layout(count: u8, srvs: &[u32]) -> u64 {
-    let mut bytes = vec![0u8; 24 + 4 * (srvs.len() + 1)];
+    layout_with(count, srvs, &[3])
+}
+
+/// The same, with constant views at the entries `constants`.
+fn layout_with(count: u8, srvs: &[u32], constants: &[u32]) -> u64 {
+    let mut bytes = vec![0u8; 24 + 4 * (srvs.len() + constants.len())];
     bytes[8] = count;
     bytes[11] = srvs.len() as u8;
-    bytes[15] = 1;
-    for (i, &k) in srvs.iter().chain(&[3]).enumerate() {
+    bytes[15] = constants.len() as u8;
+    for (i, &k) in srvs.iter().chain(constants).enumerate() {
         bytes[24 + 4 * i..28 + 4 * i].copy_from_slice(&(k << 16).to_le_bytes());
     }
     Box::leak(bytes.into_boxed_slice()).as_ptr() as u64
@@ -1074,10 +1079,59 @@ fn a_fill_at_the_same_root_slot_carries_the_words_of_records_that_stay() {
     crate::descriptor::record_for_test(next + 3 * 32, crate::descriptor::View::Constant(s.data + 256, 16));
     crate::tablefill::filled(next, layout);
     state.set_table(true, 1, next);
+    let total = crate::tablefill::total;
+    let (carries, carried) = (total(crate::tablefill::N::Carries), total(crate::tablefill::N::Carried));
     assert!(state.bind(&list, &p, true));
     let after = &state.table_slots[1][1].built.words;
     assert_eq!(after[1], before[1], "the same record: its word carried");
     assert_ne!(after[2], before[2], "another record: found anew");
+    // (Counted where a report is printed: diagnostics builds.)
+    if cfg!(feature = "diagnostics") {
+        assert_eq!(total(crate::tablefill::N::Carries) - carries, 1, "one list built from the list before");
+        assert_eq!(total(crate::tablefill::N::Carried) - carried, 1, "one word carried: entry 1's");
+    }
+    list.close();
+    state.tables_done();
+}
+
+/// A fill at the same root slot, of the same layout, whose records are all the ones of the fill before: its list is
+/// the list before, every word carried, and stands where that one lies (nothing written again).
+#[test]
+fn a_fill_whose_records_all_stay_keeps_the_list_before_where_it_lies() {
+    const NAME: &str = "draw::lists::tests::a_fill_whose_records_all_stay_keeps_the_list_before_where_it_lies";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "1")]);
+    }
+    let Some(s) = scene() else {
+        return;
+    };
+    // Shader resource views at entries 1 and 2, no constants (a constant view's bytes are taken anew at each build).
+    let layout = layout_with(4, &[1, 2], &[]);
+    let p = listed_pipeline(&s.dxil, &[1], &[(1, ResourceType::Srv, 8), (1, ResourceType::Srv, 16)]);
+    let first = crate::descriptor::heap(s.h).handle(4).expect("slot 4");
+    crate::descriptor::record_for_test(first + 32, raw_view_of(title_memory(4096)));
+    crate::descriptor::record_for_test(first + 2 * 32, raw_view_of(s.data));
+    let list = s.device.new_list().expect("a host list");
+    let mut state = super::super::State::default();
+    state.set_heaps(&[s.h]);
+    crate::tablefill::filled(first, layout);
+    state.set_table(true, 1, first);
+    state.set_view(true, 2, s.out, 256);
+    // (Taken again once at the second bind, as the first takes' copies were made while they were made.)
+    assert!(state.bind(&list, &p, true) && state.bind(&list, &p, true));
+    let placed = |state: &super::super::State| {
+        let built = &state.table_slots[1][1].built;
+        (built.words.clone(), built.chunk, built.offset)
+    };
+    let before = placed(&state);
+    // The next fill at the slot: both records copied as the title's fill copies them.
+    let next = crate::descriptor::heap(s.h).handle(12).expect("slot 12");
+    // SAFETY: two records of the test's view heap, 32 bytes each.
+    unsafe { std::ptr::copy_nonoverlapping((first + 32) as *const u8, (next + 32) as *mut u8, 64) };
+    crate::tablefill::filled(next, layout);
+    state.set_table(true, 1, next);
+    assert!(state.bind(&list, &p, true));
+    assert_eq!(placed(&state), before, "the same words, where they lay");
     list.close();
     state.tables_done();
 }
