@@ -232,6 +232,8 @@ mod safecopy;
 #[cfg(windows)]
 mod mip_bias;
 #[cfg(windows)]
+mod rolltrim;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 mod stall;
