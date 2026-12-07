@@ -1341,6 +1341,8 @@ impl Menu {
                 mark: Mark::Info,
                 changed: false,
                 disabled: Vec::new(),
+                impact: None,
+                default: None,
             }));
         }
         for (item, group) in self.page_entries(page) {
@@ -1368,6 +1370,8 @@ impl Menu {
                     mark: Mark::Info,
                     changed: false,
                     disabled: Vec::new(),
+                    impact: None,
+                    default: None,
                 }));
             }
         }
@@ -1396,6 +1400,8 @@ impl Menu {
             detail,
             hover: self.hover,
             first: self.first,
+            summary: Vec::new(),
+            pending: None,
         }
     }
 
@@ -1419,7 +1425,7 @@ impl Menu {
             lines.extend(memory_advice(crate::host::host().and_then(|h| h.adapter_name()).map(|(_, memory)| memory)));
         }
         let disabled = avail.iter().map(|a| a.greyed()).collect();
-        Detail { title: card.label, text: card.help, choices: card.values, chosen: card.chosen, disabled, status: lines }
+        Detail { title: card.label, text: card.help, choices: card.values, chosen: card.chosen, disabled, default: None, status: lines }
     }
     /// A key of the launcher's look while the menu is open.
     fn styled_key(&mut self, vk: u16) {
@@ -2102,6 +2108,8 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
         changed: value != started,
         // What this card cannot run is the menu's to say (`Menu::disabled`).
         disabled: Vec::new(),
+        impact: None,
+        default: None,
     }
 }
 

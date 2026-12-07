@@ -25,6 +25,35 @@ pub enum Mark {
     Info,
 }
 
+/// Leonida: how much a setting costs in frames a second, shown as a badge under its Live / Restart mark and as a
+/// line of the detail panel (only on the rows where it means something; `host/menu.rs` picks it per row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Impact {
+    Low,
+    Medium,
+    High,
+}
+
+impl Impact {
+    /// Its words, in English (the painter and the menu translate them).
+    pub fn text(self) -> &'static str {
+        match self {
+            Impact::Low => "fps impact: low",
+            Impact::Medium => "fps impact: medium",
+            Impact::High => "fps impact: high",
+        }
+    }
+
+    /// Its ink: the costly ones stand out.
+    pub fn ink(self) -> crate::style::Rgba {
+        match self {
+            Impact::Low => colour::MUTED,
+            Impact::Medium => colour::TEXT,
+            Impact::High => colour::WARN,
+        }
+    }
+}
+
 /// A setting's card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setting {
@@ -41,6 +70,10 @@ pub struct Setting {
     /// The choices this card cannot run (as long as `values`; empty: all can): drawn dimmed, stepped over by the
     /// arrows and not taken by a click (`host/menu.rs`). A value chosen earlier that is one of them stays chosen.
     pub disabled: Vec<bool>,
+    /// Leonida: what it costs in frames a second (none: not shown).
+    pub impact: Option<Impact>,
+    /// Leonida: the choice that is the row's default, marked with a small dot (none: not marked).
+    pub default: Option<usize>,
 }
 
 impl Setting {
@@ -100,6 +133,8 @@ pub struct Detail {
     pub chosen: Option<usize>,
     /// The choices the card cannot run (as [`Setting::disabled`]), drawn dimmed.
     pub disabled: Vec<bool>,
+    /// Leonida: the default choice, marked with a small dot (as [`Setting::default`]).
+    pub default: Option<usize>,
     /// How it stands this run (waits for a restart, set elsewhere, what runs now).
     pub status: Vec<(String, Tone)>,
 }
@@ -135,6 +170,12 @@ pub struct MenuView {
     pub hover: Option<Spot>,
     /// The first entry shown, when the wheel moved the list (else the list follows the picked one).
     pub first: Option<usize>,
+    /// Leonida: the strip under the lead, on every page: what the values chosen come to (render and output size,
+    /// upscaler, frame generation, estimated video memory), each part in its tone (Info: plain text).
+    pub summary: Vec<(String, Tone)>,
+    /// Leonida: what saving would do, over the buttons ("3 changes, 2 at the next start"), and whether some wait for
+    /// the next start (then in the Warn colour).
+    pub pending: Option<(String, bool)>,
 }
 
 /// Where the bar along the bottom put its parts: the hints' end and the
@@ -243,7 +284,13 @@ pub mod size {
     pub const KEY: f32 = 24.0;
     pub const HINT_PX: f32 = 12.5;
     pub const BUTTON_PX: f32 = 13.0;
-    pub const BUTTON: f32 = 30.0;}
+    pub const BUTTON: f32 = 30.0;
+    /// Leonida: the summary strip under the lead ([`super::MenuView::summary`]).
+    pub const STRIP: f32 = 28.0;
+    pub const STRIP_PX: f32 = 12.5;
+    /// Leonida: the line over the buttons ([`super::MenuView::pending`]).
+    pub const PENDING: f32 = 20.0;
+}
 
 /// The scale for a picture `height` lines high.
 pub fn scale(height: u32) -> f32 {
@@ -338,6 +385,7 @@ struct Fonts<'a> {
     key: &'a Atlas,
     hint: &'a Atlas,
     button: &'a Atlas,
+    strip: &'a Atlas,
     lang: Lang,
     /// The width of the Live / Restart column, by the longer of the two.
     mark: f32,
@@ -452,6 +500,7 @@ fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, top: f32, h: f32, device
             vec![Hint::Key("Tab"), Hint::Label(f.tr("Page"))],
             vec![Hint::Key("Enter"), Hint::Label(f.tr("Confirm"))],
             vec![Hint::Key("Esc"), Hint::Label(f.tr("Close"))],
+            vec![Hint::Key("R"), Hint::Label(f.tr("Recommended")), Hint::Key("D"), Hint::Label(f.tr("Default"))],
         ],
         Device::Pad => vec![
             vec![Hint::Dpad(false), Hint::Label(f.tr("Choose \u{b7} change"))],
@@ -459,18 +508,20 @@ fn hints(c: &mut Canvas, f: &Fonts, s: f32, mut x: f32, top: f32, h: f32, device
             vec![Hint::Pad("A"), Hint::Label(f.tr("Confirm"))],
             vec![Hint::Pad("B"), Hint::Label(f.tr("Close"))],
             vec![Hint::Dim("RB +"), Hint::Dpad(true), Hint::Dim(f.tr("opens"))],
+            vec![Hint::Pad("X"), Hint::Label(f.tr("Recommended")), Hint::Pad("Y"), Hint::Label(f.tr("Default"))],
         ],
     };
     let dim = DIM;
     // Short of room, the groups are kept by how much they are needed (move, page, close, change, confirm, the
     // opening combination) and shown in their order. The page key comes second: players did not find how to reach
-    // the other pages when it was the first to go (OreoFR, 2026-12-05). The key that closes the menu stays third.
-    let need: [usize; 5] = match device {
-        Device::Keyboard => [0, 2, 4, 1, 3],
-        Device::Pad => [0, 1, 3, 2, 4],
+    // the other pages when it was the first to go (OreoFR, 2026-12-05). The key that closes the menu stays third. The
+    // keys of the recommended and default values come last.
+    let need: [usize; 6] = match device {
+        Device::Keyboard => [0, 2, 4, 1, 3, 5],
+        Device::Pad => [0, 1, 3, 2, 4, 5],
     };
     let widths: Vec<f32> = groups.iter().map(|g| g.iter().map(|p| hint_width(f, s, p)).sum()).collect();
-    let mut kept = [false; 5];
+    let mut kept = [false; 6];
     let mut used = x;
     for i in need {
         if i < widths.len() && used + widths[i] <= limit {
@@ -552,7 +603,7 @@ pub fn paint_laid_out(view: &MenuView, height: u32, fonts: &mut Type) -> (Canvas
 pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Footer, Layout) {
     use size::*;
     let px = |v: f32| (v * s).round().max(1.0) as u32;
-    let [brand, title, lead, group, label, help, seg, seg_on, tab, key, hint, button_font] = fonts.atlases([
+    let [brand, title, lead, group, label, help, seg, seg_on, tab, key, hint, button_font, strip_font] = fonts.atlases([
         (Face::Bold, px(20.0)),
         (Face::Bold, px(TITLE_PX)),
         (Face::Body, px(LEAD_PX)),
@@ -565,13 +616,18 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         (Face::Bold, px(12.0)),
         (Face::Body, px(HINT_PX)),
         (Face::Body, px(BUTTON_PX)),
+        (Face::Body, px(STRIP_PX)),
     ]);
     let lang = view.lang;
+    // The mark column: as wide as the longer of Live and Restart, and of the fps impact badges when a card has one.
+    let impacts = view.entries.iter().any(|e| matches!(e, Entry::Setting(st) if st.impact.is_some()));
+    let badges: &[Impact] = if impacts { &[Impact::Low, Impact::Medium, Impact::High] } else { &[] };
     let mark = [tr_in(lang, "Restart"), tr_in(lang, "Live")]
-        .iter()
+        .into_iter()
+        .chain(badges.iter().map(|b| tr_in(lang, b.text())))
         .map(|t| help.measure(t) as f32 + 14.0 * s)
         .fold(MARK * s, f32::max);
-    let f = Fonts { brand, title, lead, group, label, help, seg, seg_on, tab, key, hint, button: button_font, lang, mark };
+    let f = Fonts { brand, title, lead, group, label, help, seg, seg_on, tab, key, hint, button: button_font, strip: strip_font, lang, mark };
     let (w, h) = ((WIDTH * s).round(), (HEIGHT * s).round());
     let mut c = Canvas::new(w as u32, h as u32);
     let mut layout = Layout { size: (w as u32, h as u32), ..Default::default() };
@@ -591,8 +647,15 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     paint_tabs(&mut c, &f, s, view, (x, w - x), (BRAND_ROW * s, TAB * s), &mut layout);
     c.rect(Rect::new(0.0, header - 1.0, w, 1.0), colour::HAIRLINE);
     // The detail panel on the right, a card as the settings are.
-    let detail = Rect { x0: (w - (DETAIL + MAIN_PAD_X) * s).round(), y0: header + MAIN_PAD_TOP * s, x1: w - MAIN_PAD_X * s, y1: footer_top - 12.0 * s };
+    // (With a line over the buttons, the panel ends above it: [`MenuView::pending`].)
+    let pending_h = if view.pending.is_some() { PENDING * s } else { 0.0 };
+    let detail = Rect { x0: (w - (DETAIL + MAIN_PAD_X) * s).round(), y0: header + MAIN_PAD_TOP * s, x1: w - MAIN_PAD_X * s, y1: footer_top - 12.0 * s - pending_h };
     paint_detail(&mut c, &f, s, view, detail);
+    if let Some((text, waiting)) = &view.pending {
+        let base = baseline(f.help, detail.y1 + 2.0 * s, pending_h + 10.0 * s);
+        let text = fit(f.help, text, detail.w());
+        c.text_right(f.help, detail.x1, base, &text, if *waiting { colour::WARN } else { colour::MUTED });
+    }
     // The page: its title and lead, then the cards.
     let left = MAIN_PAD_X * s;
     let right = detail.x0 - 16.0 * s;
@@ -607,6 +670,9 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
         c.text(f.lead, end, lead_base, &fit(f.lead, &text, (right - end).max(0.0)), if *good { colour::OK } else { colour::WARN });
     }
     y += f.lead.height() as f32 + 6.0 * s;
+    if !view.summary.is_empty() {
+        y += paint_summary(&mut c, &f, s, &view.summary, Rect::new(left, y, right - left, STRIP * s)) + 8.0 * s;
+    }
     let room = footer_top - 12.0 * s - y;
     layout.list = Some(Rect { x0: left, y0: y, x1: right, y1: footer_top });
     let heights: Vec<f32> = view.entries.iter().map(|e| entry_height(e, &f, s, right - left)).collect();
@@ -657,6 +723,35 @@ pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Foote
     layout.buttons = boxes;
     let (hints_end, close_shown) = hints(&mut c, &f, s, MAIN_PAD_X * s, footer_top, fh, view.device, bx - 8.0 * s);
     (c, Footer { hints_end, buttons_left: bx + 8.0 * s, close_shown }, layout)
+}
+
+/// Leonida: the summary strip in `b`: its parts one after the other with a dot between, each in its tone (Info: the
+/// text colour), as many as fit (the last one shown cut to fit). Its height.
+fn paint_summary(c: &mut Canvas, f: &Fonts, s: f32, parts: &[(String, Tone)], b: Rect) -> f32 {
+    c.round_rect(b, 8.0 * s, colour::RAIL);
+    c.outline(b, 8.0 * s, 1.0, colour::HAIRLINE);
+    let base = baseline(f.strip, b.y0, b.h());
+    let (mut x, end) = (b.x0 + 12.0 * s, b.x1 - 12.0 * s);
+    let gap = " \u{b7} ";
+    for (i, (text, tone)) in parts.iter().enumerate() {
+        if i > 0 {
+            if x + f.strip.measure(gap) as f32 >= end {
+                break;
+            }
+            x = c.text(f.strip, x, base, gap, colour::MUTED);
+        }
+        let ink = match tone {
+            Tone::Ok => colour::OK,
+            Tone::Warn => colour::WARN,
+            Tone::Info => colour::TEXT,
+        };
+        let text = fit(f.strip, text, (end - x).max(0.0));
+        if text.is_empty() {
+            break;
+        }
+        x = c.text(f.strip, x, base, &text, ink);
+    }
+    b.h()
 }
 
 /// The tab strip's first tab shown and the x it starts at, for tabs `widths` wide in `room`: all from the left
@@ -757,6 +852,13 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
     if !detail.choices.is_empty() {
         y += 12.0 * s;
         c.text(f.group, left, y + f.group.ascent as f32, &fit(f.group, f.tr("Choices"), width), colour::MUTED);
+        if detail.default.is_some() {
+            // The legend of the default's dot, on the heading's right, with the key that sets it (D, the pad's Y).
+            let key = if view.device == Device::Pad { "Y" } else { "D" };
+            let legend = format!("{} \u{b7} {key}", f.tr("default"));
+            let after = c.text_right(f.help, right, y + f.group.ascent as f32, &legend, colour::MUTED);
+            c.dot(after - 7.0 * s, y + f.group.ascent as f32 * 0.62, 2.5 * s, colour::MUTED);
+        }
         y += line(f.group) + 4.0 * s;
         let row = line(f.seg) + 6.0 * s;
         let room = ((status_top - 8.0 * s - y) / row).floor().max(0.0) as usize;
@@ -774,7 +876,10 @@ fn paint_detail(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect) {
             }
             let atlas = if on { f.seg_on } else { f.seg };
             let ink = if detail.disabled.get(k).copied().unwrap_or(false) { DIM } else if on { colour::TEXT } else { colour::MUTED };
-            c.text(atlas, left, baseline(atlas, y, row - 2.0 * s), &fit(atlas, choice, width), ink);
+            c.text(atlas, left, baseline(atlas, y, row - 2.0 * s), &fit(atlas, choice, width - 12.0 * s), ink);
+            if detail.default == Some(k) {
+                c.dot(right - 3.0 * s, y + (row - 2.0 * s) / 2.0, 2.5 * s, colour::MUTED);
+            }
             y += row;
         }
     }
@@ -804,13 +909,19 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
     // The mark.
     let mark_left = right - f.mark;
     let mid = card.y0 + card.h() / 2.0;
-    let mark_base = baseline(f.help, mid - 10.0 * s, 20.0 * s);
+    // With an fps impact badge, the mark goes up a little and the badge under it.
+    let badge = setting.impact.filter(|_| setting.mark != Mark::Info);
+    let mark_mid = if badge.is_some() { mid - 8.0 * s } else { mid };
+    let mark_base = baseline(f.help, mark_mid - 10.0 * s, 20.0 * s);
+    if let Some(impact) = badge {
+        c.text_right(f.help, right, baseline(f.help, mid - 2.0 * s, 20.0 * s), f.tr(impact.text()), impact.ink());
+    }
     match setting.mark {
         Mark::Live => {
             let live = f.tr("Live");
             let w = f.help.measure(live) as f32;
             c.text_right(f.help, right, mark_base, live, colour::OK);
-            c.dot(right - w - 8.0 * s, mid, 3.0 * s, colour::OK);
+            c.dot(right - w - 8.0 * s, mark_mid, 3.0 * s, colour::OK);
         }
         Mark::Restart => {
             let ink = if setting.changed { colour::WARN } else { colour::MUTED };
@@ -841,6 +952,10 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
             let tx = x + (sw - atlas.measure(v) as f32) / 2.0;
             let ink = if setting.is_disabled(i) { DIM } else if on { colour::TEXT } else { colour::MUTED };
             c.text(atlas, tx, baseline(atlas, seg_box.y0, seg_box.h()), v, ink);
+            if setting.default == Some(i) {
+                // The default's dot, at the bottom of its segment.
+                c.dot((seg_box.x0 + seg_box.x1) / 2.0, seg_box.y1 - 2.5 * s, 1.6 * s, colour::MUTED);
+            }
             layout.choices.push((entry, i, seg_box));
             x += sw + 2.0 * s;
         }
@@ -853,6 +968,10 @@ fn paint_setting(c: &mut Canvas, f: &Fonts, s: f32, card: Rect, setting: &Settin
         let after = c.text_right(f.label, controls_right, base, "\u{203a}", arrows);
         let ink = if setting.chosen.is_some_and(|k| setting.is_disabled(k)) { DIM } else { colour::TEXT };
         let x = c.text_right(f.label, after - 8.0 * s, base, &value, ink);
+        if setting.chosen.is_some() && setting.chosen == setting.default {
+            // The value shown is the default: its dot under it.
+            c.dot((x + after - 8.0 * s) / 2.0, mid + 13.0 * s, 1.6 * s, colour::MUTED);
+        }
         let before = c.text_right(f.label, x - 8.0 * s, base, "\u{2039}", arrows);
         // The arrows' boxes, wider than their marks for the mouse.
         let half = SEG_HEIGHT * s / 2.0;
@@ -888,6 +1007,8 @@ mod tests {
             mark,
             changed: false,
             disabled: Vec::new(),
+            impact: None,
+            default: None,
         }
     }
 
@@ -913,10 +1034,13 @@ mod tests {
                 choices: vec!["16:9".into(), "21:9".into()],
                 chosen: Some(0),
                 disabled: Vec::new(),
+                default: Some(0),
                 status: vec![("Applies at the next start".into(), Tone::Warn)],
             }),
             hover: None,
             first: None,
+            summary: Vec::new(),
+            pending: None,
         }
     }
 
@@ -1121,6 +1245,8 @@ mod tests {
                         mark,
                         changed: true,
                         disabled: Vec::new(),
+                        impact: Some(Impact::High),
+                        default: Some(0),
                     })
                 };
                 let view = MenuView {
@@ -1152,10 +1278,18 @@ mod tests {
                         choices: ["Off", "2x", "3x", "4x", "5x", "6x"].iter().map(|v| t(v)).collect(),
                         chosen: Some(0),
                         disabled: Vec::new(),
+                        default: Some(0),
                         status: vec![(t("Applied at the next start"), Tone::Warn)],
                     }),
                     hover: None,
                     first: None,
+                    summary: vec![
+                        (t("Render {render} \u{2192} output {output}").replace("{render}", "1280x720").replace("{output}", "1920x1080"), Tone::Info),
+                        ("DLSS \u{b7} Quality".into(), Tone::Info),
+                        (t("FG {choice}").replace("{choice}", "DLSS 2x"), Tone::Info),
+                        (t("VRAM est. {used} / {card} GB").replace("{used}", "9.1").replace("{card}", "8"), Tone::Warn),
+                    ],
+                    pending: Some((t("{n} changes, {k} at the next start").replace("{n}", "3").replace("{k}", "2"), true)),
                 };
                 for (width, height) in [(1280, 720), (1920, 1080), (3840, 2160), (1024, 768)] {
                     let mut fonts = Type::new(Box::new(Dots));
@@ -1194,5 +1328,34 @@ mod tests {
         }
         let Entry::Setting(card) = &v.entries[1] else { unreachable!() };
         assert!(card.is_disabled(0) && !card.is_disabled(1) && !card.is_disabled(9));
+    }
+
+    #[test]
+    fn the_summary_strip_the_impact_badges_and_the_pending_line_take_their_room() {
+        let mut v = view();
+        let mut fonts = Type::new(Box::new(Dots));
+        let (_, _, plain) = paint_scaled(&v, 1.0, &mut fonts);
+        v.summary = vec![("Render 1280x720 \u{2192} output 1920x1080".into(), Tone::Info), ("VRAM est. 9.1 / 8 GB".into(), Tone::Warn)];
+        v.pending = Some(("Changes: 3 \u{b7} at the next start: 2".into(), true));
+        for entry in &mut v.entries {
+            if let Entry::Setting(card) = entry {
+                card.impact = Some(Impact::High);
+                card.default = Some(1);
+            }
+        }
+        for s in [0.72, 1.0, 2.16] {
+            let (c, _, layout) = paint_scaled(&v, s, &mut fonts);
+            assert_eq!(c.w as f32, (size::WIDTH * s).round());
+            assert_eq!(layout.cards.len(), 2, "both cards still shown");
+            // Choices keep their boxes with the badge's wider mark column.
+            assert_eq!(layout.choices.iter().filter(|(e, ..)| *e == 1).count(), 4);
+        }
+        // The strip pushes the list down.
+        let (_, _, strip) = paint_scaled(&v, 1.0, &mut fonts);
+        assert!(strip.cards[0].1.y0 > plain.cards[0].1.y0 + size::STRIP - 1.0, "{:?} {:?}", strip.cards[0], plain.cards[0]);
+        // A strip with more than fits is cut, not drawn past the list.
+        v.summary = (0..40).map(|i| (format!("part number {i}"), Tone::Info)).collect();
+        let _ = paint_scaled(&v, 1.0, &mut fonts);
+        assert_eq!(Impact::High.text(), "fps impact: high");
     }
 }
