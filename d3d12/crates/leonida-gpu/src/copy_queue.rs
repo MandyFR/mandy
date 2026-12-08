@@ -208,8 +208,9 @@ static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
 /// Since the last line: copies queued by the callers, copies and bytes sent (after the ones covered are left out
 /// and neighbours are joined), lists, `ExecuteCommandLists` calls (sends), fence signals; then submissions put
 /// behind the copies, and of them those the copy queue had not reached; then values seen reached, the
-/// microseconds from their signal to being seen so, and the longest.
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// microseconds from their signal to being seen so, and the longest; the copies left out; the runs of the sends
+/// ([`runs`]: one barrier, or one list more, between two).
+static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const QUEUED: usize = 0;
 const COPIES: usize = 1;
 const BYTES: usize = 2;
@@ -222,6 +223,7 @@ const SEEN: usize = 8;
 const SEEN_US: usize = 9;
 const SEEN_MAX_US: usize = 10;
 const LEFT_OUT: usize = 11;
+const RUNS: usize = 12;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -828,6 +830,7 @@ fn send_on(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Ki
     if all.is_empty() {
         return false;
     }
+    count(RUNS, all.len() as u64);
     let (kind, mut steps, scatter) = choose(q, copies, all, asked);
     let Some(queue) = q.of(kind) else { return false };
     turn(q, queue, kind);
@@ -1289,12 +1292,12 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
 /// ([`wanted`]): per frame, the copies queued by the title's announcements (in diagnostics builds, the fed graphics
 /// heap's part, `heap_words`), those sent
 /// (after the covered ones are left out and neighbours joined) and their megabytes, the lists and
-/// `ExecuteCommandLists` calls, the fence signals; the submissions put behind the copies and of them those it had not
+/// `ExecuteCommandLists` calls and the sends' runs, the fence signals; the submissions put behind the copies and of them those it had not
 /// reached when the wait was put (the lists' queue then waits on the card); and how long the fence took, from its
 /// signal to being seen reached at the next submission, on average and the longest. (The render's wait itself is not
 /// told apart on the PC: the time from the signal is what the copy queue took to run what it was sent.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
     let rows: [u64; 15] = std::array::from_fn(|i| SCATTER[i].swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
@@ -1323,9 +1326,9 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "the fed graphics heap's copy queue per frame: copies queued {:.0}{heap}, sent {:.0} ({:.2} MB; {:.0} covered by later \
          copies left out; sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} ({:.2}), of taken \
-         buffers {:.1} ({:.2}), of pieces {:.1} ({:.2})), {:.1} lists, {:.1} sends, {:.1} fence signals; submissions put \
-         behind it {:.1}, of them {:.1} with the copies not run yet; fence signal to seen done {:.2} ms on average, \
-         {:.2} ms longest ({} seen){rows}",
+         buffers {:.1} ({:.2}), of pieces {:.1} ({:.2})), {:.1} lists, {:.1} sends ({:.1} runs), {:.1} fence signals; \
+         submissions put behind it {:.1}, of them {:.1} with the copies not run yet; fence signal to seen done {:.2} ms on \
+         average, {:.2} ms longest ({} seen){rows}",
         n(c[QUEUED]),
         n(c[COPIES]),
         c[BYTES] as f64 / 1e6 / frames,
@@ -1340,6 +1343,7 @@ pub(crate) fn line(frames: f64) {
         w.1,
         n(c[LISTS]),
         n(c[SENDS]),
+        n(c[RUNS]),
         n(c[SIGNALS]),
         n(c[BEHIND]),
         n(c[NOT_REACHED]),
@@ -1492,6 +1496,11 @@ pub(crate) mod tests {
     /// The copies handed to [`send`] since the last line, before the covered ones are left out and neighbours joined.
     pub(crate) fn copies_queued() -> u64 {
         COUNTS[QUEUED].load(Ordering::Relaxed)
+    }
+
+    /// The runs of the sends since the last line ([`RUNS`]).
+    pub(crate) fn runs_counted() -> u64 {
+        COUNTS[RUNS].load(Ordering::Relaxed)
     }
 
     /// The copies [`send`] left out since the last line, all of their bytes written by later copies of their send.
@@ -1651,11 +1660,12 @@ pub(crate) mod tests {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).expect("a list")
         };
         let barrier = probe.cast::<ID3D12GraphicsCommandList7>().is_ok();
-        let (sends, lists) = sends_and_lists();
+        let ((sends, lists), runs_before) = (sends_and_lists(), runs_counted());
         assert!(send(&device, u64::MAX, &copies));
         let (sends_now, lists_now) = sends_and_lists();
         let one = if barrier { 1 } else { 2 };
         assert_eq!((sends_now - sends, lists_now - lists), (one, one), "barrier between runs: {barrier}");
+        assert_eq!(runs_counted() - runs_before, 2, "the send's runs counted");
         run_all();
     }
 
