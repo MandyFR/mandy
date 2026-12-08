@@ -52,6 +52,10 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(self.kind("LEONIDA_SLOW"), "off unless set and not `0`")
         self.assertEqual(self.kind("LEONIDA_SIZE_MB"), "see the code")
 
+    def test_a_switch_read_by_a_helper_that_wants_one_is_off_unless_one(self):
+        uses = ['    on_off(std::env::var("LEONIDA_CLASS_TABLE").ok().as_deref())']
+        self.assertEqual(ds.kind(uses, "LEONIDA_CLASS_TABLE"), "off unless `1`")
+
     def test_only_a_name_the_ab_macros_take_is_marked_for_ab(self):
         self.assertTrue(self.found["LEONIDA_OLD_WAY"]["ab"])
         self.assertTrue(self.found["LEONIDA_FAST"]["ab"])
