@@ -73,7 +73,7 @@ fn pause(tries: u32) -> Duration {
     Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
 }
 
-/// `LEONIDA_WARM_BAD_FP=1` (off by default, [`known::bad_fp_on`]): a pipeline that ended a process is
+/// `LEONIDA_WARM_BAD_FP` (on unless `0`, [`known::bad_fp_on`]): a pipeline that ended a process is
 /// quarantined in `warm-bad.txt` under the translator and driver it ended it on
 /// (`<key> fp=<fingerprint> <why>`; the key stays first), and the next precompile, and the game's
 /// guard (`pipeline/guard.rs`), skip it only under that fingerprint: after a translator or driver

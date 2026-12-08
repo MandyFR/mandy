@@ -499,14 +499,20 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
-/// `LEONIDA_WARM_BAD_FP=1` (off by default): `warm-bad.txt` lines carry the fingerprint
+/// `LEONIDA_WARM_BAD_FP` (on unless `0`): `warm-bad.txt` lines carry the fingerprint
 /// ([`fingerprint`]) a pipeline ended a process on, and [`bad_keys`] keeps it out only under that
-/// one; the game's guard reads it the same way. Off: every line is out for good, as before.
+/// one; the game's guard reads it the same way. Lines without one stay out whatever it is.
+/// `LEONIDA_WARM_BAD_FP=0`: no fingerprint is written and every line is out for good, as before.
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; author of that file in
 /// Darner's history: trustno1-coder; Darner at https://git.gtahub.st/TrustNo1/Darner), GPL-3.0.
 pub fn bad_fp_on() -> bool {
-    std::env::var_os("LEONIDA_WARM_BAD_FP").is_some_and(|v| v == "1")
+    bad_fp_from(std::env::var_os("LEONIDA_WARM_BAD_FP").as_deref())
+}
+
+/// [`bad_fp_on`] for the switch's `value` (unset: `None`).
+fn bad_fp_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
@@ -1057,6 +1063,17 @@ mod tests {
         assert!(!interrupted("hung for: 0xc000013a"));
         assert!(!interrupted(": 0xc000013a"));
         assert!(!interrupted(""));
+    }
+
+    /// `LEONIDA_WARM_BAD_FP` is on unless `0`: a line of `warm-bad.txt` keeps its pipeline out
+    /// only under the translator and driver it was written under.
+    #[test]
+    fn the_fingerprint_on_bad_lines_is_on_unless_0() {
+        use std::ffi::OsStr;
+        assert!(bad_fp_from(None));
+        assert!(bad_fp_from(Some(OsStr::new("1"))));
+        assert!(bad_fp_from(Some(OsStr::new(""))));
+        assert!(!bad_fp_from(Some(OsStr::new("0"))));
     }
 
     /// A `warm-bad.txt` line of a process that was interrupted keeps no pipeline out, with a

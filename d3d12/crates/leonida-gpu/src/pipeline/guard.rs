@@ -343,9 +343,9 @@ fn add_bad(listed: &mut HashMap<String, String>, dir: &Path, key: &str, note: &s
     true
 }
 
-/// The fingerprint `LEONIDA_WARM_BAD_FP=1` reads `warm-bad.txt` under: this run's translator and
-/// driver ([`super::known::fingerprint`]); none when the switch is off or the host is not up yet
-/// (then every line counts, the safe side).
+/// The fingerprint `LEONIDA_WARM_BAD_FP` (on unless `0`) reads `warm-bad.txt` under: this run's
+/// translator and driver ([`super::known::fingerprint`]); none when the switch is `0` or the host
+/// is not up yet (then every line counts, the safe side).
 fn current_fingerprint() -> Option<String> {
     (super::known::bad_fp_on() && crate::host::host().is_some()).then(super::known::fingerprint)
 }
@@ -406,7 +406,7 @@ mod tests {
         assert!(!handles(EXCEPTION_ACCESS_VIOLATION, 1, 0x8, true));
     }
 
-    /// Under `LEONIDA_WARM_BAD_FP=1` a line of another fingerprint no longer keeps its pipeline out
+    /// Under `LEONIDA_WARM_BAD_FP` a line of another fingerprint no longer keeps its pipeline out
     /// of the run; one of this fingerprint, or without one, does.
     #[test]
     fn warm_bad_lines_of_another_fingerprint_do_not_keep_a_pipeline_out() {
