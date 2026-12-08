@@ -136,6 +136,8 @@ mod sparse;
 #[cfg(windows)]
 #[allow(dead_code)] // the model's calls not made here yet (pieces, ray tracing)
 pub mod pager;
+// Ported page tracking (shadPS4/Xenia): which 4 KiB pages the CPU or the card wrote.
+pub mod page_tracker;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod event_bilan;
