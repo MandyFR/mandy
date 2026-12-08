@@ -1925,11 +1925,12 @@ impl Stamps {
         };
         let mut piece = place.load(Acquire);
         if piece.is_null() {
-            let made: Box<StampsPiece> = std::iter::repeat_with(|| std::sync::atomic::AtomicU32::new(0))
-                .take(Stamps::BLOCKS)
-                .collect::<Box<[_]>>()
-                .try_into()
-                .expect("a piece's length");
+            let made: Box<StampsPiece> =
+                std::iter::repeat_with(|| std::sync::atomic::AtomicU32::new(0))
+                    .take(Stamps::BLOCKS)
+                    .collect::<Box<[_]>>()
+                    .try_into()
+                    .expect("a piece's length");
             let made = Box::into_raw(made);
             piece = match place.compare_exchange(std::ptr::null_mut(), made, AcqRel, Acquire) {
                 Ok(_) => made,
@@ -2515,7 +2516,11 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     told();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     // (And what `LEONIDA_HOLES_KEPT=check` noted.)
-    let blocks: Vec<usize> = g.held.range(range.clone()).chain(g.kept.range(range)).collect();
+    let blocks: Vec<usize> = g
+        .held
+        .range(range.clone())
+        .chain(g.kept.range(range))
+        .collect();
     for block in blocks {
         g.held.remove(block);
         g.kept.remove(block);
@@ -2597,10 +2602,12 @@ fn published(start: usize, end: usize) -> bool {
 /// filled with nobody telling, questions asked again with the lock held;
 /// questions looking at the holes it holds, once a frame ([`LOOKED`]).
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
+static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// What of [`ASKS`] the frame line took.
 #[cfg(feature = "diagnostics")]
-static ASKS_TAKEN: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
+static ASKS_TAKEN: [std::sync::atomic::AtomicU64; ASK_COUNTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// How many [`ASKS`] there are.
 #[cfg(feature = "diagnostics")]
 const ASK_COUNTS: usize = 23;
@@ -3525,7 +3532,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             (uncommitted_until, asked) = (hole.end, block);
         }
         if remember {
-            note_answer(block, if block < uncommitted_until { now } else { FILLED });
+            note_answer(
+                block,
+                if block < uncommitted_until {
+                    now
+                } else {
+                    FILLED
+                },
+            );
         }
         if block >= uncommitted_until {
             // The hole may have been given up, and its address be the
@@ -3558,7 +3572,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
     let rest = rest();
     stage.next("watch: guard protect");
-    let found = Found { came: &came, keep: &keep, kept, told, frame };
+    let found = Found {
+        came: &came,
+        keep: &keep,
+        kept,
+        told,
+        frame,
+    };
     if port_guard() {
         // (Renderer port #6: known for a view from now on.)
         if !VIEWS.all(first, last) {
@@ -3660,7 +3680,11 @@ fn held_to_look_at(g: &Guards, first: usize, last: usize, frame: u32) -> Vec<usi
     let mut due = Vec::new();
     for word in first / 64..last.div_ceil(64) {
         let held = g.held.word(word) & g.kept.word(word) & in_word(word * 64, first, last);
-        due.extend(BitsOf(held).map(|bit| word * 64 + bit).filter(|&block| LOOKED.claim(block, frame)));
+        due.extend(
+            BitsOf(held)
+                .map(|bit| word * 64 + bit)
+                .filter(|&block| LOOKED.claim(block, frame)),
+        );
     }
     due
 }
@@ -3685,7 +3709,8 @@ fn keep_holes(g: &Guards, keep: &[(usize, usize)], kept: Kept, told: u64, frame:
                 tally(9, 1);
                 tally(HOLES_ASKED_LOCKED, 1);
             }
-            let keeps = hole.end > at && (kept != Kept::Placeholders || (!hole.free && placeholder(at)));
+            let keeps =
+                hole.end > at && (kept != Kept::Placeholders || (!hole.free && placeholder(at)));
             (asked, until) = (at, if keeps { hole.end } else { at });
         }
         // (Let go of meanwhile, or found filled under the lock: as any other.)
@@ -3752,7 +3777,12 @@ fn asked_again(block: usize, kept: Kept) -> (Hole, u8, bool) {
 /// never in between; a block whose claim another holds (a fault, a cover of
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
-fn guard_shared(first: usize, last: usize, found: &Found<'_>, rest: std::time::Duration) -> Vec<usize> {
+fn guard_shared(
+    first: usize,
+    last: usize,
+    found: &Found<'_>,
+    rest: std::time::Duration,
+) -> Vec<usize> {
     if !found.came.is_empty() || !found.keep.is_empty() {
         // (Changes no block's protection: the sets of what is where.)
         found.note(&mut guards_timed());
@@ -4080,7 +4110,11 @@ fn hole_at(block: usize) -> Hole {
             mapped: info.Type == MEM_MAPPED,
         }
     } else {
-        Hole { end: block, free: false, mapped: false }
+        Hole {
+            end: block,
+            free: false,
+            mapped: false,
+        }
     }
 }
 
@@ -6121,7 +6155,14 @@ mod tests {
     /// A plain reservation of `blocks` blocks: no placeholder, nothing committed.
     fn reserved(blocks: usize) -> usize {
         // SAFETY: a fresh reservation.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                blocks * BLOCK,
+                MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as usize;
         assert_ne!(at, 0);
         at
     }
@@ -6143,8 +6184,14 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn the_hole_questions_are_counted_by_their_answer() {
-        let at = |name: &str| ASK_NAMES.iter().position(|n| *n == name).unwrap_or_else(|| panic!("no {name}"));
-        let (placeholders, plain, same) = (at("holes_placeholder"), at("holes_plain"), at("holes_same"));
+        let at = |name: &str| {
+            ASK_NAMES
+                .iter()
+                .position(|n| *n == name)
+                .unwrap_or_else(|| panic!("no {name}"))
+        };
+        let (placeholders, plain, same) =
+            (at("holes_placeholder"), at("holes_plain"), at("holes_same"));
         let (p, r) = (placeholder(2), reserved(2));
         guard(p, p + 2 * BLOCK).expect("as a view");
         guard(r, r + 2 * BLOCK).expect("as a view");
@@ -6158,7 +6205,11 @@ mod tests {
         let after = ask_totals();
         let came = |i: usize| after[i] - before[i];
         // (At least: other tests' guards count as well.)
-        assert!(came(placeholders) >= 4, "{} in placeholders", came(placeholders));
+        assert!(
+            came(placeholders) >= 4,
+            "{} in placeholders",
+            came(placeholders)
+        );
         assert!(came(plain) >= 2, "{} in plain reservations", came(plain));
         assert!(came(same) >= 3, "{} the same as last time", came(same));
         given_back(p, 2, true);
@@ -6198,7 +6249,9 @@ mod tests {
         assert_eq!(kept_from(Some(OsStr::new("1"))), Kept::Placeholders);
         assert_eq!(kept_from(Some(OsStr::new("all"))), Kept::All);
         assert_eq!(kept_from(Some(OsStr::new("check"))), Kept::Check);
-        if std::env::var_os("LEONIDA_HOLES_KEPT").is_none() && std::env::var_os("LEONIDA_AB").is_none() {
+        if std::env::var_os("LEONIDA_HOLES_KEPT").is_none()
+            && std::env::var_os("LEONIDA_AB").is_none()
+        {
             assert_eq!(holes_kept(), Kept::Off, "not set");
         }
     }
@@ -6233,7 +6286,8 @@ mod tests {
     #[test]
     fn a_held_hole_the_runtime_maps_is_asked_again() {
         use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, MEM_REPLACE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, UnmapViewOfFile,
+            CreateFileMappingW, MEM_REPLACE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
+            MapViewOfFile3, UnmapViewOfFile,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         if !known_holes() {
@@ -6249,8 +6303,14 @@ mod tests {
         // A view in place of the second placeholder, written, and told.
         // SAFETY: a pagefile section of a block, mapped over our placeholder.
         let view = unsafe {
-            let section =
-                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            );
             assert!(!section.is_null());
             MapViewOfFile3(
                 section,
@@ -6269,12 +6329,18 @@ mod tests {
         unsafe { ((p + BLOCK + 8) as *mut u8).write(7) };
         title_memory_remapped(p + BLOCK, BLOCK);
         let written = look();
-        assert!(written.contains(&(p / BLOCK + 1)), "the view's bytes are taken: {written:?}");
+        assert!(
+            written.contains(&(p / BLOCK + 1)),
+            "the view's bytes are taken: {written:?}"
+        );
         // Private memory in place of the third, and told.
         private_at(p + 2 * BLOCK, PAGE_READWRITE);
         title_memory_allocated(p + 2 * BLOCK, BLOCK);
         let (asked, written) = questions(look);
-        assert!(asked > 0 && written.contains(&(p / BLOCK + 2)), "{asked} questions, {written:?}");
+        assert!(
+            asked > 0 && written.contains(&(p / BLOCK + 2)),
+            "{asked} questions, {written:?}"
+        );
         assert!(guards().held.contains(p / BLOCK), "the first is held still");
         title_memory_unmapping(p, 3 * BLOCK);
         // SAFETY: our view, our placeholder and our allocation.
@@ -6323,13 +6389,30 @@ mod tests {
         let untold = UNTOLD_IN_TEST.get();
         // Committed, with no word of the runtime's.
         // SAFETY: our reservation.
-        assert!(!unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(
+            !unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }
+                .is_null()
+        );
         let written = look();
         assert!(written.contains(&(r / BLOCK + 1)), "{written:?}");
-        assert_eq!(UNTOLD_IN_TEST.get() - untold, 1, "a hole held would have been missed");
+        assert_eq!(
+            UNTOLD_IN_TEST.get() - untold,
+            1,
+            "a hole held would have been missed"
+        );
         // Committed, and told.
         // SAFETY: our reservation.
-        assert!(!unsafe { VirtualAlloc((r + 2 * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(
+            !unsafe {
+                VirtualAlloc(
+                    (r + 2 * BLOCK) as *const _,
+                    BLOCK,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            }
+            .is_null()
+        );
         title_memory_allocated(r + 2 * BLOCK, BLOCK);
         let written = look();
         assert!(written.contains(&(r / BLOCK + 2)), "{written:?}");
@@ -6349,10 +6432,19 @@ mod tests {
         let told = TOLD.load(std::sync::atomic::Ordering::SeqCst);
         // Between the question (one region of two holes) and the hold: the second committed, and told.
         // SAFETY: our reservation.
-        assert!(!unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(
+            !unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }
+                .is_null()
+        );
         title_memory_allocated(r + BLOCK, BLOCK);
         let first = r / BLOCK;
-        keep_holes(&guards(), &[(first, first), (first, first + 1)], Kept::All, told, this_frame());
+        keep_holes(
+            &guards(),
+            &[(first, first), (first, first + 1)],
+            Kept::All,
+            told,
+            this_frame(),
+        );
         {
             let g = guards();
             assert!(g.held.contains(first), "still a hole");
@@ -6394,8 +6486,13 @@ mod tests {
     /// A view of a section of `blocks` blocks reserved (`SEC_RESERVE`, as `xmem` makes its page pool), the blocks
     /// `committed` committed: the section, and the view's address. The rest are holes in a plain reservation of a
     /// view, as nearly all a refresh asks about again in game.
-    fn reserved_view(blocks: usize, committed: &[usize]) -> (windows_sys::Win32::Foundation::HANDLE, usize) {
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, SEC_RESERVE};
+    fn reserved_view(
+        blocks: usize,
+        committed: &[usize],
+    ) -> (windows_sys::Win32::Foundation::HANDLE, usize) {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, SEC_RESERVE,
+        };
         // SAFETY: a section of our own, its view, and commits in it.
         unsafe {
             let section = CreateFileMappingW(
@@ -6410,7 +6507,15 @@ mod tests {
             let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, blocks * BLOCK).Value as usize;
             assert_ne!(at, 0);
             for &block in committed {
-                assert!(!VirtualAlloc((at + block * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+                assert!(
+                    !VirtualAlloc(
+                        (at + block * BLOCK) as *const _,
+                        BLOCK,
+                        MEM_COMMIT,
+                        PAGE_READWRITE
+                    )
+                    .is_null()
+                );
             }
             (section, at)
         }
@@ -6422,7 +6527,9 @@ mod tests {
         title_memory_unmapping(at, blocks * BLOCK);
         // SAFETY: our view and our section.
         unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ });
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut _,
+            });
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
     }
@@ -6433,7 +6540,9 @@ mod tests {
     /// commits the page at every view of it with no word to the runtime.
     #[test]
     fn a_held_hole_filled_with_nobody_telling_is_found_the_next_frame() {
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        };
         if !known_holes() {
             return;
         }
@@ -6446,15 +6555,35 @@ mod tests {
         look();
         assert_eq!(questions(look).0, 0, "held");
         // SAFETY: our reservation.
-        assert!(!unsafe { VirtualAlloc((r + 2 * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(
+            !unsafe {
+                VirtualAlloc(
+                    (r + 2 * BLOCK) as *const _,
+                    BLOCK,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            }
+            .is_null()
+        );
         // SAFETY: the page just committed.
         unsafe { ((r + 2 * BLOCK + 8) as *mut u8).write(7) };
         let untold = UNTOLD_IN_TEST.get();
         next_frame();
         let written = look();
-        assert!(written.contains(&(r / BLOCK + 2)), "the committed block's bytes are taken: {written:?}");
-        assert!(!guards().held.contains(r / BLOCK + 2), "no hole held any more");
-        assert_eq!(UNTOLD_IN_TEST.get() - untold, 1, "counted as filled with nobody telling");
+        assert!(
+            written.contains(&(r / BLOCK + 2)),
+            "the committed block's bytes are taken: {written:?}"
+        );
+        assert!(
+            !guards().held.contains(r / BLOCK + 2),
+            "no hole held any more"
+        );
+        assert_eq!(
+            UNTOLD_IN_TEST.get() - untold,
+            1,
+            "counted as filled with nobody telling"
+        );
         given_back(r, 3, false);
         // A reserved section's view, its first block committed; its third committed through another view.
         let (section, at) = reserved_view(3, &[0]);
@@ -6466,21 +6595,51 @@ mod tests {
         let other = unsafe {
             let other = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 3 * BLOCK).Value as usize;
             assert_ne!(other, 0);
-            assert!(!VirtualAlloc((other + 2 * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(
+                !VirtualAlloc(
+                    (other + 2 * BLOCK) as *const _,
+                    BLOCK,
+                    MEM_COMMIT,
+                    PAGE_READWRITE
+                )
+                .is_null()
+            );
             ((other + 2 * BLOCK + 8) as *mut u8).write(9);
             other
         };
-        assert_eq!(protection(at + 2 * BLOCK), PAGE_READWRITE, "committed at the first view too");
+        assert_eq!(
+            protection(at + 2 * BLOCK),
+            PAGE_READWRITE,
+            "committed at the first view too"
+        );
         // SAFETY: the page, committed at every view of it.
-        assert_eq!(unsafe { ((at + 2 * BLOCK + 8) as *const u8).read() }, 9, "the same page at the first view");
+        assert_eq!(
+            unsafe { ((at + 2 * BLOCK + 8) as *const u8).read() },
+            9,
+            "the same page at the first view"
+        );
         let untold = UNTOLD_IN_TEST.get();
         next_frame();
         let written = look();
-        assert!(written.contains(&(at / BLOCK + 2)), "the committed block's bytes are taken: {written:?}");
-        assert!(!guards().held.contains(at / BLOCK + 2), "no hole held any more");
-        assert_eq!(UNTOLD_IN_TEST.get() - untold, 1, "counted as filled with nobody telling");
+        assert!(
+            written.contains(&(at / BLOCK + 2)),
+            "the committed block's bytes are taken: {written:?}"
+        );
+        assert!(
+            !guards().held.contains(at / BLOCK + 2),
+            "no hole held any more"
+        );
+        assert_eq!(
+            UNTOLD_IN_TEST.get() - untold,
+            1,
+            "counted as filled with nobody telling"
+        );
         // SAFETY: our second view.
-        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: other as *mut _ }) };
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: other as *mut _,
+            })
+        };
         view_given_back(section, at, 3);
     }
 
@@ -6513,7 +6672,10 @@ mod tests {
         }
         #[cfg(feature = "diagnostics")]
         {
-            let held_asked = ASK_NAMES.iter().position(|n| *n == "holes_held_asked").expect("no holes_held_asked");
+            let held_asked = ASK_NAMES
+                .iter()
+                .position(|n| *n == "holes_held_asked")
+                .expect("no holes_held_asked");
             // (At least: other tests' guards count as well.)
             let came = ask_totals()[held_asked] - before[held_asked];
             assert!(came >= 6, "{came} counted");
@@ -6540,7 +6702,10 @@ mod tests {
         assert!(written.is_empty(), "{written:?}");
         {
             let g = guards();
-            assert!((0..2).all(|block| g.held.contains(r / BLOCK + block)), "held still");
+            assert!(
+                (0..2).all(|block| g.held.contains(r / BLOCK + block)),
+                "held still"
+            );
         }
         assert_eq!(UNTOLD_IN_TEST.get(), untold, "nothing filled");
         given_back(r, 2, false);
@@ -6561,15 +6726,26 @@ mod tests {
         plain();
         for frame in 0..2 {
             next_frame();
-            assert_eq!(questions(in_placeholder).0, 0, "frame {frame}: the placeholder is held, as before");
+            assert_eq!(
+                questions(in_placeholder).0,
+                0,
+                "frame {frame}: the placeholder is held, as before"
+            );
             for _ in 0..2 {
-                assert_eq!(questions(plain).0, 1, "frame {frame}: the plain hole is asked about at every refresh");
+                assert_eq!(
+                    questions(plain).0,
+                    1,
+                    "frame {frame}: the plain hole is asked about at every refresh"
+                );
             }
         }
         {
             let g = guards();
             assert!((0..2).all(|block| g.held.contains(p / BLOCK + block)));
-            assert!((0..2).all(|block| !g.held.contains(r / BLOCK + block)), "plain holes are never held");
+            assert!(
+                (0..2).all(|block| !g.held.contains(r / BLOCK + block)),
+                "plain holes are never held"
+            );
         }
         given_back(p, 2, true);
         given_back(r, 2, false);
@@ -6590,12 +6766,21 @@ mod tests {
         look();
         // An asking that took the blocks before they were held publishes them after.
         publish([r / BLOCK, r / BLOCK + 1]);
-        assert!(!published(r, r + 2 * BLOCK), "held by the switch: not known by its bits");
+        assert!(
+            !published(r, r + 2 * BLOCK),
+            "held by the switch: not known by its bits"
+        );
         // SAFETY: our reservation.
-        assert!(!unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert!(
+            !unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }
+                .is_null()
+        );
         next_frame();
         let (now, written) = writes(r, r + 2 * BLOCK, true).expect("as a view");
-        assert!(written.contains(&(r / PAGE + 1, now)), "the committed block is taken: {written:?}");
+        assert!(
+            written.contains(&(r / PAGE + 1, now)),
+            "the committed block is taken: {written:?}"
+        );
         given_back(r, 2, false);
     }
 

@@ -18888,7 +18888,15 @@ mod refresh_tests {
             let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
             assert_ne!(at, 0);
             for block in (0..blocks).filter(|b| b % 4 != 3) {
-                assert!(!VirtualAlloc((at + block * PAGE) as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+                assert!(
+                    !VirtualAlloc(
+                        (at + block * PAGE) as *const _,
+                        PAGE,
+                        MEM_COMMIT,
+                        PAGE_READWRITE
+                    )
+                    .is_null()
+                );
             }
             crate::title_memory_section(section as usize, len as u64, true);
             crate::title_memory_remapped(at, len);
