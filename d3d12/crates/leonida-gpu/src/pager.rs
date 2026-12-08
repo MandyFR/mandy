@@ -1375,9 +1375,14 @@ mod tests {
     fn lowered_categories_keep_the_ratio_in_64_kib_pages() {
         const MIB: u64 = 1 << 20;
         let before = [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(|mb| mb * MIB);
-        let after = lowered(6236 * MIB, 2500 * MIB, before).map(|b| b / 65536);
-        // (The run's line, in MB: 743.6, 98.6, 80.1, 32.1, 40.1, 25.6, 3.2, 25.6, 0.4, 0.0.)
-        assert_eq!(after, [11898, 1577, 1282, 513, 641, 410, 51, 410, 6, 0]);
+        let after = lowered(6236 * MIB, 2500 * MIB, before);
+        // The run's line, in MB: 743.6, 98.6, 80.1, 32.1, 40.1, 25.6, 3.2, 25.6, 0.4, 0.0 — and in bytes here,
+        // not in pages: a 4 KiB alignment (`& !0xFFF`) or any other leaves the page counts below unchanged, so
+        // the bytes are what this test must hold.
+        assert_eq!(
+            after,
+            [779_747_328, 103_350_272, 84_017_152, 33_619_968, 42_008_576, 26_869_760, 3_342_336, 26_869_760, 393_216, 0]
+        );
     }
 
     /// Every budget comes back a whole number of the title's 64 KiB pages, none is ever raised, and one
