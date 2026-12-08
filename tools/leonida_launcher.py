@@ -3107,6 +3107,22 @@ def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
 NV_PROFILE_SET, NV_PROFILE_NOT_SET, NV_PROFILE_NO_NVIDIA = 0, 1, 2
 
 
+def nv_heap_mark() -> str:
+    """The file a declined shader heap prompt leaves (the launcher's, or Windows' own in play-nvidia.ps1): while it
+    is there neither asks again; deleting it asks again at the next start."""
+    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Leonida", "nv-heap-declined.txt")
+
+
+def nv_heap_decline() -> None:
+    """Remembers a No to the shader heap prompt (see nv_heap_mark); a folder that cannot be written asks again."""
+    try:
+        os.makedirs(os.path.dirname(nv_heap_mark()), exist_ok=True)
+        with open(nv_heap_mark(), "w", encoding="utf-8", newline="\n") as f:
+            f.write("declined\n")
+    except OSError:
+        pass
+
+
 def nv_profile_answer(repo: str, flag: str, run=subprocess.run) -> int | None:
     """What `leonida nv-profile <flag>` (`--cache` or `--check`) answers with its exit code: NV_PROFILE_SET (0),
     NV_PROFILE_NOT_SET (1) or NV_PROFILE_NO_NVIDIA (2); None without a runtime built here, on a runtime too old to
@@ -7893,7 +7909,7 @@ def run_gui() -> int:
             # Beta, an AMD card FSR 4 is made for, and the FSR 4 switch off: the picture stretched as before.
             if CHANNEL == "beta" and not settings.get("fsr4", True) and any(fsr4_card(n) for n in card.get("names") or []):
                 extra = {**(extra or {}), "LEONIDA_UPSCALE": "stretch"}
-            # Ray tracing on an NVIDIA card: why its shader heap matters, asked before the script's own prompt.
+            # An NVIDIA card: why its shader heap matters, asked before the script's own prompt.
             heap = self.ask_shader_heap(settings, card)
             if heap:
                 extra = {**(extra or {}), **heap}
@@ -8437,11 +8453,15 @@ def run_gui() -> int:
                               "graphics when no upscaler was chosen. Off: the picture is stretched as before."))
 
         def ask_shader_heap(self, settings, card):
-            """PLAY with ray tracing on an NVIDIA card whose shader heap is still the driver's 512 MiB: says why it
-            matters and asks. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
+            """PLAY on an NVIDIA card whose shader heap is still the driver's 512 MiB, with ray tracing or without:
+            says why it matters and asks. Other cards answer NV_PROFILE_NO_NVIDIA and are never asked, nor is a player who said No
+            before (nv_heap_mark) or set LEONIDA_NV_PROFILE=0 or LEONIDA_NV_HEAP_ASK=0 in the advanced variables. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
             rights to raise it (`leonida nv-profile --mb`). No: this start goes on without asking (LEONIDA_NV_PROFILE=0).
             The extra variables for the start (None: nothing to add)."""
-            if not WINDOWS or not (settings.get("hardware_rt") or settings.get("ray_tracing")):
+            if not WINDOWS or os.path.isfile(nv_heap_mark()):
+                return None
+            typed = parse_advanced(settings.get("advanced", ""))[0]
+            if "0" in (typed.get("LEONIDA_NV_PROFILE", "").strip(), typed.get("LEONIDA_NV_HEAP_ASK", "").strip()):
                 return None
             if card.get("known") and not card.get("nvidia"):
                 return None
@@ -8449,12 +8469,17 @@ def run_gui() -> int:
                 return None
             size = "2 GB" if (card.get("vram") or 0) > 8 * 1024 ** 3 else "1 GB"
             yes = messagebox.askyesno(
-                t("Ray tracing"),
-                t("Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a "
-                  "lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of "
-                  "its own. Windows asks for administrator rights once; nothing else changes, and a start without "
-                  "ray tracing takes it away again.\n\nRaise it now?", size=size))
-            return None if yes else {"LEONIDA_NV_PROFILE": "0"}
+                t("NVIDIA shader memory"),
+                t("NVIDIA's driver keeps the game's compiled shaders in a shader memory of 512 MB by default. Ray "
+                  "tracing fills it above all, and a long session without it can fill it too. Once it is full, the "
+                  "game stops with a lost device (0x887A0005).\n\nMandy can raise this memory to {size} for this "
+                  "game, in a driver profile of its own. Windows asks for administrator rights once and nothing else "
+                  "changes.\n\nRaise it now? (No: Mandy does not ask again.)", size=size))
+            if yes:
+                return None
+            # Not LEONIDA_NV_PROFILE=0: that one also turns off the shader cache size check before the precompile.
+            nv_heap_decline()
+            return {"LEONIDA_NV_HEAP_ASK": "0"}
 
         def build_d3d12_row(self, card):
             px = self.px
