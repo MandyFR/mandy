@@ -5,6 +5,13 @@ in the launcher, so this file goes by day (UTC), newest first, one section per d
 adds its line here ([CONTRIBUTING.md](CONTRIBUTING.md#maintainer-quick-guide)). Setup installer versions are noted
 on the day they were made.
 
+## December 8, 2026
+
+### Shader compiling
+- Beta: the game now keeps a list of which pipelines it used and which ones were slow to compile, as pipeline
+  keys only (no shader). The list stays on your PC until you choose to send it; merged from many players' lists,
+  it lets a later release precompile more before you play. `LEONIDA_PIPELINE_TAGS=0` turns it off.
+
 ## December 6, 2026
 
 ### Crashes and device losses
