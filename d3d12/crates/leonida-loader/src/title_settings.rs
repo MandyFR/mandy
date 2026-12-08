@@ -270,14 +270,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_fields_lie_in_the_block() {
-        for at in [BVH_QUALITY, SUN_SHADOWS, LAMP_SHADOWS] {
-            assert!(at + 4 <= BLOCK_SIZE);
-        }
+    // The fields lie in the block, and the entry fits a detour.
+    const _: () = {
+        assert!(BVH_QUALITY + 4 <= BLOCK_SIZE && SUN_SHADOWS + 4 <= BLOCK_SIZE && LAMP_SHADOWS + 4 <= BLOCK_SIZE);
         assert!(MOVING_SHADOWS < BLOCK_SIZE && DISTANT_LIGHT_SHADOWS < BLOCK_SIZE);
-        assert!((5..=crate::detour::MAX_DISPLACED).contains(&APPLY_ENTRY.len()));
-    }
+        assert!(APPLY_ENTRY.len() >= 5 && APPLY_ENTRY.len() <= crate::detour::MAX_DISPLACED);
+    };
 
     #[test]
     fn the_first_apply_line_names_before_and_after() {
