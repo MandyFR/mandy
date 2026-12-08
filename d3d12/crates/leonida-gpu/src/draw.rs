@@ -4240,13 +4240,15 @@ impl State {
                         } else {
                             crate::descriptor::host::lists_tables().map(|tables| tables.shifts.1)
                         };
-                        let Some(shifts) = shifts else {
-                            once!("a stage reads the shifts of raw views without the table of them: the draw is dropped");
-                            return false;
-                        };
-                        // An open list; the table lives as long as the heap
-                        // the list holds, or for the run.
-                        self.put_view(l, compute, crate::rootcache::Kind::Srv, param, shifts);
+                        match shifts {
+                            // An open list; the table lives as long as the
+                            // heap the list holds, or for the run.
+                            Some(gpu) => self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu),
+                            // The model's (`view_shifts`), as the table of
+                            // strides below: the draw goes on, the parameter
+                            // as it was.
+                            None => once!("a shader reads raw views through a view heap that is not set"),
+                        }
                         continue;
                     }
                     if srv && slot == leonida_shader::emit::SLOT_STRIDES {

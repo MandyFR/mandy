@@ -3466,6 +3466,53 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
     }
 
+    /// A stage that picks raw views from the view heap reads the shifts of raw views (`t<SLOT_SHIFTS>`) with the
+    /// table of strides (`t<SLOT_STRIDES>`). With no view heap to give them (none bound, none lent:
+    /// `LEONIDA_LENT_HEAP=0`, alone in a child process with no heap made), the stage is bound all the same and its
+    /// draw goes on, the shifts' parameter left as it was, as the model's `view_shifts` and ours' table of strides only
+    /// warn. Red before: on a host without raw twins, where the shifts are the bound view heap's table of strides, the
+    /// draw was dropped.
+    #[cfg(windows)]
+    #[test]
+    fn a_stage_reading_the_shifts_with_no_view_heap_is_bound_all_the_same() {
+        use leonida_shader::emit::{HostShader, SLOT_SHIFTS, SLOT_STRIDES};
+        const NAME: &str = "descriptor::tests::a_stage_reading_the_shifts_with_no_view_heap_is_bound_all_the_same";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_LENT_HEAP", "0")]);
+        }
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        host::probe_view_limit();
+        // A compute stage that reads both and nothing else; its code does nothing, and no dispatch is made.
+        let code = crate::host::compile("[numthreads(1, 1, 1)] void main() {}", windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("an empty program");
+        let shader = crate::pipeline::Shader::translated_for_test(
+            "compute",
+            HostShader {
+                stage: leonida_shader::HwStage::Cs,
+                dxil: code,
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: vec![SLOT_STRIDES, SLOT_SHIFTS],
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                slot_views: Vec::new(),
+                constant_reads: Vec::new(),
+                mesh_out: None,
+                ray_queries: Default::default(),
+            },
+        );
+        let p = crate::pipeline::host::HostPipeline::new(&[shader], None).expect("a host pipeline");
+        let list = device.new_list().expect("a host list");
+        let mut state = crate::draw::State::default();
+        assert!(lent_heap().is_none(), "no view heap is lent");
+        assert!(state.bind(&list, &p, true), "the stage is bound: its draw is not dropped");
+    }
+
     /// The list of ours ahead of a frame (`crate::draw::passes_ahead`) is
     /// recorded for the view heap a draw had set while the title has it, and
     /// a heap the title lets go of is no longer looked at.
