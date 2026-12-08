@@ -7360,7 +7360,7 @@ impl State {
                         // exclusive: a written piece has returned above with its own count, and a taken
                         // buffer is counted as the GPU's before flights are asked.
                         if crate::fresh_stats::on()
-                            && crate::fresh_stats::constant_from_card(src, address)
+                            && crate::fresh_stats::from_title_memory(src, address)
                         {
                             let (at, len) = (address as usize, size as usize);
                             // A view that straddles two taken buffers is left out: `in_taken` wants the

@@ -34,7 +34,7 @@ pub(crate) const FROM_OWNED: usize = 0;
 pub(crate) const FROM_WRITTEN_PIECE: usize = 1;
 pub(crate) const FROM_FLIGHTS: usize = 2;
 /// The number of reasons above.
-pub(crate) const FROM: usize = 3;
+pub(crate) const REASONS: usize = 3;
 
 /// Sizes: 1, 2-4, 5-16, 17-64, more.
 pub(crate) const BUCKETS: usize = 5;
@@ -73,8 +73,8 @@ pub(crate) struct Counters {
     elsewhere: AtomicU64,
     /// Table constant buffers read from title memory, by [`FROM`] reason, and
     /// their bytes.
-    constant_unread: [AtomicU64; FROM],
-    constant_unread_bytes: [AtomicU64; FROM],
+    constant_unread: [AtomicU64; REASONS],
+    constant_unread_bytes: [AtomicU64; REASONS],
     seen: [AtomicU64; SEEN],
 }
 
@@ -89,8 +89,8 @@ pub(crate) struct Snapshot {
     pub cbv_copied: u64,
     pub submit_copies: u64,
     pub elsewhere: u64,
-    pub constant_unread: [u64; FROM],
-    pub constant_unread_bytes: [u64; FROM],
+    pub constant_unread: [u64; REASONS],
+    pub constant_unread_bytes: [u64; REASONS],
 }
 
 impl Counters {
@@ -105,8 +105,8 @@ impl Counters {
             cbv_copied: AtomicU64::new(0),
             submit_copies: AtomicU64::new(0),
             elsewhere: AtomicU64::new(0),
-            constant_unread: [const { AtomicU64::new(0) }; FROM],
-            constant_unread_bytes: [const { AtomicU64::new(0) }; FROM],
+            constant_unread: [const { AtomicU64::new(0) }; REASONS],
+            constant_unread_bytes: [const { AtomicU64::new(0) }; REASONS],
             seen: [const { AtomicU64::new(0) }; SEEN],
         }
     }
@@ -213,12 +213,16 @@ pub(crate) fn submit_copy() {
     COUNTERS.submit_copy();
 }
 pub(crate) fn constant_unread(why: usize, bytes: u32) {
+    if !on() {
+        return;
+    }
     COUNTERS.constant_unread(why, bytes);
 }
 
-/// Whether a constant read is served from the piece's own bytes at `address` (one of the three
-/// cases) rather than from its system copy, which is none of them.
-pub(crate) fn constant_from_card(src: *const u8, address: u64) -> bool {
+/// Whether the copy at `src` still reads title memory at `address` rather than the piece's system
+/// copy, which is none of the three cases. This says nothing about the memory itself: a read of
+/// ordinary title memory is "from title memory" too, and is left to the caller's other tests.
+pub(crate) fn from_title_memory(src: *const u8, address: u64) -> bool {
     std::ptr::eq(src, address as *const u8)
 }
 
@@ -270,8 +274,8 @@ pub(crate) fn format(s: &Snapshot, frames: f64) -> String {
         "fresh descriptor tables (LEONIDA_FRESH_TABLE_STATS=1) per frame: {:.0} built (by size {}), {:.0} found again in the list (by size {}); \
          built for: [{}]; {:.0} too big; constant buffers {:.0} in place, {:.0} copied; {:.0} constant copies at submission; \
          {:.0} built that another list of the frame had built; table constants read from title memory where the card's \
-         bytes are the only ones: {} reads the GPU owns ({} MB read), {} reads in a piece a program writes ({} MB, \
-         zeros), {} reads under flights' writes ({} MB)",
+         bytes are the only ones: {} reads the GPU owns ({} MiB read), {} reads in a piece a program writes ({} MiB, \
+         zeros), {} reads under flights' writes ({} MiB)",
         built as f64 / f,
         hist(&s.built),
         found as f64 / f,
@@ -283,11 +287,11 @@ pub(crate) fn format(s: &Snapshot, frames: f64) -> String {
         s.submit_copies as f64 / f,
         s.elsewhere as f64 / f,
         s.constant_unread[FROM_OWNED] as f64 / f,
-        s.constant_unread_bytes[FROM_OWNED] as f64 / 1e6 / f,
+        s.constant_unread_bytes[FROM_OWNED] as f64 / 1048576.0 / f,
         s.constant_unread[FROM_WRITTEN_PIECE] as f64 / f,
-        s.constant_unread_bytes[FROM_WRITTEN_PIECE] as f64 / 1e6 / f,
+        s.constant_unread_bytes[FROM_WRITTEN_PIECE] as f64 / 1048576.0 / f,
         s.constant_unread[FROM_FLIGHTS] as f64 / f,
-        s.constant_unread_bytes[FROM_FLIGHTS] as f64 / 1e6 / f,
+        s.constant_unread_bytes[FROM_FLIGHTS] as f64 / 1048576.0 / f,
     )
 }
 
@@ -384,11 +388,11 @@ mod tests {
     }
 
     #[test]
-    fn a_read_served_from_the_system_copy_is_not_the_card_s() {
+    fn a_read_served_from_the_system_copy_is_not_one_of_the_three() {
         let piece = [0u8; 256];
         let copy = [0u8; 256];
         let address = piece.as_ptr() as u64;
-        assert!(constant_from_card(piece.as_ptr(), address), "the piece's bytes are one of the cases");
-        assert!(!constant_from_card(copy.as_ptr(), address), "the system copy is not");
+        assert!(from_title_memory(piece.as_ptr(), address), "a read of title memory is the caller's to classify");
+        assert!(!from_title_memory(copy.as_ptr(), address), "the system copy is not");
     }
 }
