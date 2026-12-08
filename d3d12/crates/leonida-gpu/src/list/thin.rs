@@ -23,9 +23,12 @@
 //! the list has run, and no fence behind the list is set before. What D3D12
 //! reads at the call is copied at the call: the arrays and structures passed,
 //! and the render target and depth views, whose slots may be written again
-//! right after. Objects named (pipelines, resources) must live until the list
-//! has run; a recording the title resets or releases without submitting it is
-//! not run any further.
+//! right after. So is what the title's thread noted for the call, which a
+//! thread of ours has not: a root view's size (`crate::rootsize`,
+//! `crate::event_rootsize`), the fill of a descriptor table bound
+//! (`crate::tablefill`). Objects named (pipelines, resources) must live until
+//! the list has run; a recording the title resets or releases without
+//! submitting it is not run any further.
 
 use super::*;
 use std::collections::VecDeque;
@@ -592,8 +595,6 @@ plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
     DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
-    COMPUTE_TABLE compute_table = state::compute_table, (slot: u32, handle: u64);
-    GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
@@ -647,6 +648,20 @@ const UPSCALE: u64 = after(17);
 const EXTERNAL: u64 = after(18);
 const COMPUTE_VIEW: u64 = after(19);
 const GRAPHICS_VIEW: u64 = after(20);
+const COMPUTE_TABLE: u64 = after(21);
+const GRAPHICS_TABLE: u64 = after(22);
+
+/// Descriptor tables: the layout of the fill the title's thread noted for the table (`crate::tablefill`) is taken on
+/// that thread, at the call (`crate::draw::State::fill_noted`), and written down with it (0: none). The bind is made
+/// on a thread of ours, where no fill was noted, after the title's thread may have filled other tables.
+extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+    let layout = crate::draw::State::fill_noted(handle).unwrap_or(0);
+    front(this).put(COMPUTE_TABLE, &[u64::from(slot), handle, layout]);
+}
+extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+    let layout = crate::draw::State::fill_noted(handle).unwrap_or(0);
+    front(this).put(GRAPHICS_TABLE, &[u64::from(slot), handle, layout]);
+}
 
 /// Root views: the engine's size for the view is taken on the title's thread, where its setter ran
 /// (`crate::rootsize::bound`), and written down with the call.
@@ -967,6 +982,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             COMPUTE_VIEW => state::compute_view_sized(list, w[0] as u32, w[1], w[2]),
             GRAPHICS_VIEW => state::graphics_view_sized(list, w[0] as u32, w[1], w[2]),
+            COMPUTE_TABLE => state::compute_table_noted(list, w[0] as u32, w[1], w[2]),
+            GRAPHICS_TABLE => state::graphics_table_noted(list, w[0] as u32, w[1], w[2]),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
@@ -1180,6 +1197,60 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// A descriptor table bound in a list whose calls are written down is described where the calls are translated,
+    /// on a thread of ours that filled nothing, as the title's thread had it at the call (`crate::tablefill`): by the
+    /// fill noted on the title's thread just before the bind, not by what that thread filled after it. A table bound
+    /// again with no fill stays what it was; one no fill was noted for is nothing described.
+    #[test]
+    fn a_table_bind_translated_on_a_thread_of_ours_is_described_by_the_fill_before_its_call() {
+        use crate::tablefill::{Described, filled};
+        if crate::host::host().is_none() {
+            return; // no host GPU: a list of ours has no host list to translate into
+        }
+        // Layouts of the title's shape, of no entry (a fill reads +10 and +12 of each).
+        let layouts = [24, 32].map(|n| Box::leak(vec![0u8; n].into_boxed_slice()).as_ptr() as u64);
+        let tables = [0x7A10_0000u64, 0x7A10_1000, 0x7A10_2000];
+        // The title's thread: a fill, its bind; another fill, its bind, and that table bound again; a table no fill
+        // was noted for.
+        crate::event_memory::ON_IN_TEST.set(true);
+        let mut title = boxed(0, std::ptr::null(), true);
+        title.thin.recording = Some(Arc::new(Recording::new(0)));
+        // (Written through as the title's list: the calls take its stream by this pointer.)
+        let this: This = std::ptr::from_mut(&mut *title).cast_const().cast();
+        filled(tables[0], layouts[0]);
+        graphics_table(this, 2, tables[0]);
+        filled(tables[1], layouts[1]);
+        compute_table(this, 0, tables[1]);
+        compute_table(this, 0, tables[1]);
+        graphics_table(this, 3, tables[2]);
+        let stream = std::mem::take(&mut title.thin.words);
+        crate::event_memory::ON_IN_TEST.set(false);
+        // A thread of ours translates them into a list of ours.
+        let described = std::thread::spawn(move || {
+            crate::event_memory::ON_IN_TEST.set(true);
+            let back = boxed(0, std::ptr::null(), false);
+            assert!(back.host.is_some(), "a list of ours with a host list");
+            let list: This = std::ptr::from_ref(&*back).cast();
+            translate(list, &stream, || false);
+            let got = {
+                let state = back.state.lock().unwrap_or_else(|e| e.into_inner());
+                [(false, 2), (true, 0), (false, 3)].map(|(compute, slot)| state.described_for_test(compute, slot))
+            };
+            let _ = close(list);
+            got
+        })
+        .join()
+        .expect("the thread that translates");
+        assert_eq!(
+            described,
+            [
+                Some((tables[0], Described::Transient(layouts[0]))),
+                Some((tables[1], Described::Transient(layouts[1]))),
+                Some((tables[2], Described::None)),
+            ]
+        );
     }
 
     /// A recording the line stands with is hurried, once; one translated to

@@ -3175,6 +3175,24 @@ mod state {
             |_, s| s.set_table(false, slot, handle)
         );
     }
+    /// A table's bind written down (`super::thin`), made on a thread of ours: with `layout`, the fill the title's
+    /// thread noted for the table at the call (`crate::draw::State::fill_noted`; 0: none).
+    pub(super) fn compute_table_noted(this: This, slot: u32, handle: u64, layout: u64) {
+        with_state!(
+            this,
+            "a long list call: SetComputeRootDescriptorTable",
+            [self::compute_table as *const () as usize, 0],
+            |_, s| s.set_table_noted(true, slot, handle, (layout != 0).then_some(layout))
+        );
+    }
+    pub(super) fn graphics_table_noted(this: This, slot: u32, handle: u64, layout: u64) {
+        with_state!(
+            this,
+            "a long list call: SetGraphicsRootDescriptorTable",
+            [self::graphics_table as *const () as usize, 0],
+            |_, s| s.set_table_noted(false, slot, handle, (layout != 0).then_some(layout))
+        );
+    }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
         with_state!(
             this,

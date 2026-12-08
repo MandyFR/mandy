@@ -11,7 +11,9 @@
 //! the title forgets its cached tables at every list begin and kick.
 //! The front end detours both fill functions; after the
 //! title's own fill each leaves a note for its thread ([`filled`]), which
-//! the bind call of that very address takes ([`noted`]).
+//! the bind call of that very address takes ([`noted`]): at the call, on the
+//! title's thread, also where the call is written down and made later on a
+//! thread of ours (`crate::list::thin`; `crate::draw::State::fill_noted`).
 //!
 //! The persistent tables of the title's global blocks are bound by address
 //! with no fill before the bind. Each is a table object made once at the

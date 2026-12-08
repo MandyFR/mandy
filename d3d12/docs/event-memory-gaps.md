@@ -1583,6 +1583,19 @@ but one with raw twins, where the first part stays.
     near it, no reach, no write access), the first is given its bytes back (`undo_detour`). The model places each
     alone, and a failure there leaves one bind locked and the other's rewrites unordered. A layout and a table
     object are title data read where the title keeps them; the tests make their shapes in memory of their own.
+  - With `LEONIDA_THIN` (ours: the title's list calls written down and made later on threads of ours, `list::thin`),
+    a bind's note of the fill (`tablefill::noted`) is taken at the title's call, on its thread, and written down with
+    the call; the bind made on our thread takes that layout (`draw::State::fill_noted`, `set_table_noted`). A gap
+    forced by our runtime: the model has no such recording, its binds are made at the title's call. Taken where the
+    bind is made, a thread of ours finds no note of its own (and the title's thread has filled other tables by then):
+    every transient table was nothing described, and nearly every draw and dispatch dropped (a black picture from
+    the first frame). What the binds and draws read beside the note is read where they are made, as before: the
+    layouts, the tables' records, and the persistent tables' counts of writes (`tablefill::writes`) read with the
+    records they stand for (the thin recording takes the descriptor heaps to stay as they are until the list has run,
+    as the card reads them then); and the thread's set of views of per-frame memory (`stage::Mine`) is the
+    translating thread's, its life held by the lists that name its slots (`stage::Live`), not by the thread. Tested
+    (`list::thin` tests): binds written down on one thread and translated on another are described by the fill
+    noted before each call, not by a later one.
   - The lists' bookkeeping, the model's (`draw::lists`: `Built`, `Counts`, `Reads`, `SlotTable`, `Own`, `OWED`,
     `Lasts::of`, `Entry`, `At`, `Placed`, `Source`, `Seen`, `Sight`, `Bits`, `SINGLES_AT_ONCE`, `LIST_MOST`,
     `entries_in`, `entry_kind`, `walked`, `Built::owe`/`owes`), `descriptor::Heap::end`, and the state's fields
