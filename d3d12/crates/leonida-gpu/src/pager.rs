@@ -155,6 +155,14 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
+/// The pool budget the launch asked for (`LEONIDA_EVENT_STREAM_BUDGET_MB`),
+/// in whole 64 KiB pages, if it asked for one: the kept mip levels' ceiling
+/// follows it (`crate::mips`).
+pub(crate) fn asked_budget() -> Option<u64> {
+    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    (asked != 0).then_some(asked)
+}
+
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
