@@ -3412,21 +3412,39 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, State::fill_noted(handle));
+    }
+
+    /// The layout of the fill the calling thread noted for the table at `handle`, taken for its bind
+    /// (`crate::tablefill::noted`), with the event memory on; none otherwise. Taken on the title's thread at its call,
+    /// not where the bind is made: a call written down (`crate::list::thin`) is made later on a thread of ours, where
+    /// no fill was noted, and the title's thread may have filled other tables meanwhile.
+    pub(crate) fn fill_noted(handle: u64) -> Option<u64> {
+        if !crate::event_memory::on() {
+            return None;
+        }
+        crate::tablefill::noted(handle)
+    }
+
+    /// [`State::set_table`] with `noted`, the layout of the fill noted for the table at the title's call
+    /// ([`State::fill_noted`]).
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         #[cfg(feature = "diagnostics")]
         {
             self.root_calls += 1;
         }
         // With the event memory on, the slot takes what describes the table (`crate::tablefill`), the model's.
         if crate::event_memory::on() {
-            self.describe_table(compute, slot, handle);
+            self.describe_table(compute, slot, handle, noted);
         }
         set(self.roots(compute), slot, Root::Table(handle));
         self.mark_root_dirty(compute, slot);
     }
 
     /// The title binds the view table at `handle` at root parameter `slot`:
-    /// the slot takes what describes it (`crate::tablefill`). A table the
-    /// thread has just filled is a new table with that fill's layout,
+    /// the slot takes what describes it (`crate::tablefill`). A table its
+    /// thread has just filled (`noted`, the fill's layout, taken at the
+    /// title's call) is a new table with that fill's layout,
     /// whatever the slot had. With no fill before it, the address the slot
     /// had last is the table it had (the title binds a table again with no
     /// fill only within the list it filled it in) and nothing changes;
@@ -3435,7 +3453,7 @@ impl State {
     /// persistent tables are read once the title has made them). The model's
     /// `set_table`. (By the title's side: a mesh program run as compute reads
     /// the graphics side's, [`State::table_side`].)
-    fn describe_table(&mut self, compute: bool, slot: u32, handle: u64) {
+    fn describe_table(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         use crate::tablefill::Described;
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
@@ -3443,13 +3461,20 @@ impl State {
             slots.resize_with(s + 1, lists::SlotTable::default);
         }
         let at = &mut slots[s];
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
+    }
+
+    /// The table root parameter `slot` of `compute`'s side has, as the title last bound it there, and what describes
+    /// it (none: nothing kept there), for a test outside this module.
+    #[cfg(test)]
+    pub(crate) fn described_for_test(&self, compute: bool, slot: u32) -> Option<(u64, crate::tablefill::Described)> {
+        self.table_slots[usize::from(compute)].get(slot as usize).map(|s| (s.table, s.described))
     }
 
     /// The side of [`State::table_slots`] a bind of `compute` reads: the title's, as [`State::roots_ref`] has it.
