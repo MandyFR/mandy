@@ -29,6 +29,10 @@ its commit), plus the build below.
 - Updated on 2026-12-08 (later): #3649 (a reusable `Scratch` for BCPack decodes) and #3655 (the shadow snapshot pool
   drops a small return without taking its lock) added. #3429 (naming the module behind a missed heap view record) is
   already in beta by its content: merging it adds nothing.
+- Updated on 2026-12-08 (later still): #3630 (the autopilot benchmark follows a recorded line; the mod ships disabled)
+  and #3631 (the loader's budgets for a pinned render scale of 1.0 at 3840x2160, DLAA) added. #3645 is left out: it
+  touches the shader translator, so it would force one more full recompile; it comes in with T8, in the same
+  translator change.
 - The lines below are the beta of 2026-12-04, kept as its history.
 - Updated on 2026-12-04: #3420 (LDS exact-first, enlighted) added on top at OreoFR's request, before its in-game run on the RTX 3090.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
@@ -88,6 +92,8 @@ its commit), plus the build below.
 | #3657 | `cae39020` | tools: verify recorded replay capture archives before advancing a run series | tools only | no switch |
 | #3649 | `333181d0` | leonida-formats: a reusable `Scratch` buffer for BCPack decodes, so the histories and lane records are resized instead of allocated again | yes (an allocation cut; `decode` keeps its exact answer) | no switch |
 | #3655 | `e0881d3b` | the shadow snapshot pool drops a small return without taking its lock once the pool is full | yes (it is the fix) | no switch |
+| #3630 | `0b840a99` | mods/autopilot: the benchmark follows a recorded line, with a full tank, no traffic and a smooth indicator | no: the mod ships disabled (`"enabled": false` in `mods/autopilot/mod.json`); turn it on in the launcher | turn it off again in the launcher, or `"enabled": false` |
+| #3631 | `42dc1f05` | the loader gives a pinned render scale of 1.0 at 3840x2160 (DLAA) the budgets it needs, so the title no longer stops a few seconds after start | yes, when the start asks for that render scale (DLAA) | do not pin the render scale to 1 at 4K |
 | #3404 | `aa858e69f` | AMD's FSR 4 upscaler (AMD's signed PC DLL, FidelityFX SDK v2.4.0) makes the picture on AMD cards instead of the stretch to the screen | yes, on supported AMD cards only (see below); unchanged on NVIDIA and Intel | `LEONIDA_UPSCALE=stretch` |
 | #3403 | `a079dd5cf` | the relay is off on AMD cards when `LEONIDA_RELAY` is not set (Darner's players saw fewer device losses on AMD with it off) | yes on AMD cards (see below); unchanged on NVIDIA and Intel | `LEONIDA_RELAY=2` turns the relay back on |
 | #3420 | `6b3ad1688` | shader translation: programs that share work memory (LDS) take the exact path first (about 10 of 2,734 programs change; the two costliest drop from 417/427 barriers to 14/24). The shader cache is rebuilt once on the first start | yes (on by default in the PR itself) | `LEONIDA_LDS_EXACT_FIRST=0` |
