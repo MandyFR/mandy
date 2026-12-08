@@ -206,8 +206,8 @@ enum Root {
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
     Constants(Vec<u32>),
-    /// A root view's GPU address.
-    View(u64),
+    /// A root view's GPU address, and the engine's size for it (`crate::rootsize`; 0: none).
+    View(u64, u64),
 }
 
 #[repr(C)]
@@ -929,7 +929,7 @@ pub(crate) fn record_passes_ahead_part(list: &HostList, part: AheadPart) -> bool
     let mut stage = crate::timeline::span("ahead of a frame: the heap's buffer views");
     if do_buffers {
         for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-            shadow.refresh(list, from, to - from);
+            shadow.refresh(list, from, to - from, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, to - from));
         }
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
     }
@@ -979,6 +979,21 @@ pub(crate) fn test_record_passes_ahead(heap: Option<(usize, u32)>, list: &HostLi
     }
     let recorded = record_passes_ahead(list);
     (recorded, AHEAD_HEAP.lock().unwrap_or_else(|e| e.into_inner()).0)
+}
+
+/// For a test: one texture pass of a list's own ([`State::heap_textures`]) over `heap`'s slots, with a budget of its
+/// own (as an early pass has: not the frame's time, which other tests' passes share); whether it served all that
+/// was due.
+#[cfg(test)]
+pub(crate) fn test_heap_textures(
+    list: &HostList,
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+) -> bool {
+    PASS_BUDGET.set(Some((250, 64 << 20, false)));
+    let served = State::default().heap_textures(list, heap, host, None);
+    PASS_BUDGET.set(None);
+    served
 }
 
 /// Frames ahead the pass before a bake takes slots from that are due only
@@ -1166,9 +1181,12 @@ fn windows() -> bool {
 }
 
 /// Whether indirect executions whose arguments or count lie in title memory
-/// the card reads in place (renderer port 1, `LEONIDA_PORT_CONSTANTS=1`) are
-/// clamped alone, right before they run (`LEONIDA_PORT_CONSTANTS_ORDER`; `=0`:
-/// in batches and windows as any other; it matters only with port 1 on).
+/// the card reads in place (renderer port 1, `LEONIDA_PORT_CONSTANTS=1`, or
+/// `crate::inplace`) are clamped alone, right before they run
+/// (`LEONIDA_PORT_CONSTANTS_ORDER`; `=0`: in batches and windows as any other;
+/// it matters only with one of those on, or with [`card_side_alone`]).
+/// Event memory's card-side copies have the placed form but are no such
+/// memory: their records are batched ([`clamped_alone`]).
 ///
 /// A batch or a window clamps records ahead, in the pass recorded where it
 /// was opened, before the commands between it and the execution that reads
@@ -1182,6 +1200,78 @@ fn windows() -> bool {
 /// Ported from Belobug/VIctory-Belobug-AMD 631400f (Renderer port 1 ordering).
 fn in_place_order() -> bool {
     crate::toggled!("LEONIDA_PORT_CONSTANTS_ORDER")
+}
+
+/// Whether the indirect records of a card-side copy in place are clamped alone, as those of title memory in place are
+/// (`LEONIDA_CLAMP_CARD_SIDE_ALONE=1`; off by default; `LEONIDA_AB` can name it): the rule from before the two were
+/// told apart, for measuring one against the other ([`clamped_alone`]).
+///
+/// Event memory gives the fed graphics heap and the buffer objects card-side copies of the placed form
+/// (`crate::heapfeed`, `crate::objfeed`; `crate::heap_feed` and `crate::heap_twin` do too), so they are in place
+/// (`crate::shadow::Shadow::in_place`) but not title memory the card reads where the title has it. Taken for such
+/// memory ([`in_place_order`]), every execution whose record lay there was clamped alone: a pass of its own, two full
+/// waits and a scratch transition between two draws. RTX 3090, event memory on: 1,000 to 2,300 clamp passes a frame
+/// against 134 to 145 with it off, and 32.9 ms a frame of card time for the indirect commands against 14.3 for the
+/// same commands.
+///
+/// Off, their records go to the batches ([`batches`]) as a host copy's do, with settings 1 and 4; 2 and 3 keep them
+/// alone all the same ([`card_side_kept_alone`]). Their bytes from the CPU go up on the copy queue before the
+/// submission that reads them, which waits for those copies (`crate::copy_queue::behind`), and the feeds assume the
+/// title does not rewrite bytes a list it submitted still reads; what shaders write into them is declared to the list
+/// before the copy's in-place return (`crate::shadow::Shadow::gpu_writes`), so a record a shader was bound to write
+/// since a batch's pass ends that batch by address, as in a host copy. Of the title's copies into them, those the list
+/// makes on the card (`crate::host::HostList::copy_on_card`, event memory's copies between card sides) end the batch
+/// in every setting ([`State::copied`]); the others are not placed in the list (`crate::host::HostList::place_copy`
+/// refuses a destination in place) but done on the CPU at submission (`crate::host::HostList::defer_copy`), before the
+/// copies that go up ahead of the list's submission, so the batch's pass and the execution both read what they wrote,
+/// and they end no batch.
+fn card_side_alone() -> bool {
+    crate::asked!("LEONIDA_CLAMP_CARD_SIDE_ALONE")
+}
+
+/// Whether an indirect execution whose arguments lie in the copy `args`, and its count (if it has one) in `count`, is
+/// clamped alone, right before it runs, with `order` [`in_place_order`]: where either is title memory the card reads
+/// in place (`crate::shadow::Shadow::title_in_place`). A card-side copy in place is batched as a host copy is, unless
+/// `card_side` ([`card_side_alone`]) brings back the rule that took it for title memory.
+fn clamped_alone(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>, order: bool, card_side: bool) -> bool {
+    let ordered = |s: &crate::shadow::Shadow| s.title_in_place() || (card_side && s.in_place());
+    order && (ordered(args) || count.is_some_and(ordered))
+}
+
+/// [`clamped_alone`] by the process's switches, as `State::execute_indirect` asks it for an execution whose arguments
+/// lie in `args` and its count (if it has one) in `count`: [`in_place_order`], and card-side copies clamped alone by
+/// [`card_side_alone`] or by the batch setting as it is now ([`batches`], which `LEONIDA_AB` can change while the title
+/// runs; [`card_side_kept_alone`]).
+fn alone_now(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>) -> bool {
+    clamped_alone(args, count, in_place_order(), card_side_alone() || card_side_kept_alone(batches()))
+}
+
+/// For the census (`crate::indirect::census`, `LEONIDA_INDIRECT_CENSUS=1`): why [`alone_now`] clamps alone an execution
+/// whose arguments lie in `args` and its count (if it has one) in `count`. `in_place` where either is title memory in
+/// place, `card_side` where they are card-side copies only (kept alone by [`card_side_alone`] or by the batch setting,
+/// [`card_side_kept_alone`]), so that the line says which of the two an A/B of those measured.
+fn alone_reason(args: &crate::shadow::Shadow, count: Option<&crate::shadow::Shadow>) -> crate::indirect::census::Why {
+    if args.title_in_place() || count.is_some_and(crate::shadow::Shadow::title_in_place) {
+        crate::indirect::census::Why::InPlace
+    } else {
+        crate::indirect::census::Why::CardSide
+    }
+}
+
+/// Whether the batch setting `mode` ([`batches`]) keeps the records of card-side copies in place out of its batches,
+/// clamped alone as they were before they were told apart from title memory in place ([`alone_now`]): 2 and 3.
+///
+/// A batch of 2 stays open past a dispatch that stores to buffers until the title waits or draws, and one of 3 past
+/// any shader that stores, for every record no view the list was told of covers (stores by address, or through views
+/// a program picks from the heap, are not told). That is how 2 clamped the title's culling passes' arguments before
+/// they were written (the sea's surface missing for a frame: `d3d12/scripts/play-nvidia.ps1`,
+/// `d3d12/docs/findings.md`); the clamp-alone rule kept card-side records out of it, and host copies are in it with 2
+/// and 3 as they were (2 is `d3d12/scripts/play.ps1`'s setting and the first the F1 menu offers). 1 (unset) ends a
+/// batch at every shader that can store to buffers, and 4 (`d3d12/scripts/play-nvidia.ps1`'s) at one whose stores are
+/// not all declared and for a record a shader was bound to write since the batch's pass: card-side records are batched
+/// with those.
+fn card_side_kept_alone(mode: u8) -> bool {
+    matches!(mode, 2 | 3)
 }
 
 /// Whether indirect executions of one record are clamped in batches
@@ -1659,9 +1749,40 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// What [`State::heap_buffers`] ([0]) and [`State::heap_strides`] ([1])
+    /// last gave, by the host list's recording (its serial and resets) and
+    /// the heaps bound: a draw that asks again with the same takes no lock
+    /// of the list's (`LEONIDA_HEAP_TABLE_CACHE=1`, [`heap_table_cache`]).
+    /// Emptied when heaps are set.
+    heap_tables: [std::cell::Cell<HeapTable>; 2],
     /// The root arguments and the vertex and index buffers the host list
     /// has, so that equal ones are not recorded again (`crate::rootcache`).
     cache: crate::rootcache::Cache,
+    /// [`fast_bind`] as the last bind saw it: a change drops what the roots'
+    /// bookkeeping below holds ([`State::invalidate_roots`]).
+    fast_bind_was: bool,
+    /// Per bind point (graphics, compute): bit `slot` is set when the title
+    /// set root slot `slot` since the last bind that ran to the end
+    /// ([`fast_bind`]).
+    dirty_roots: [u64; 2],
+    /// Per bind point: what the roots' resolution stood on when the last
+    /// bind that ran to the end began ([`BindEpoch`]).
+    last_bind_epoch: [BindEpoch; 2],
+    /// Per bind point: the host pipeline of that bind.
+    last_bind_pso: [usize; 2],
+    /// Per bind point: the root UAVs that bind bound, with the copy each
+    /// showed, so that one left as it was still declares what its shader
+    /// writes ([`CachedUav`]).
+    cached_uavs: [Vec<CachedUav>; 2],
+    /// The pipelines [`HostList::bind_pipeline`] was told of in the host
+    /// list's recording `kept_psos_list` (serial, resets): the list keeps a
+    /// pipeline once, so another bind of it asks nothing under the list's
+    /// lock ([`fast_bind`]).
+    kept_psos_list: (u64, u64),
+    kept_psos: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Binds, root views bound, root views left as they were and
+    /// nanoseconds in bind, not yet added to [`BIND_STATS`].
+    bind_stats: [u64; 4],
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1799,6 +1920,7 @@ pub(crate) fn indirect_runs_line(frames: f64) {
 impl Drop for State {
     fn drop(&mut self) {
         crate::descriptor::release_dynamic_many(&self.dynamic);
+        self.flush_bind_stats();
     }
 }
 
@@ -1827,6 +1949,8 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        // (The one-view tables of root views were among the slots.)
+        self.invalidate_roots();
         self.tables_gone = true;
     }
 }
@@ -1973,6 +2097,79 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// A host list's recording (its serial and its resets) and the heaps bound
+/// ([`State::heap_tables`]).
+type HeapTableKey = (u64, u64, [usize; 2]);
+
+/// A [`HeapTableKey`] and the table's GPU address it found (0: none).
+type HeapTable = (HeapTableKey, u64);
+
+/// Whether a draw that binds the view heap's table of strides
+/// ([`State::heap_buffers`], [`State::heap_strides`]) takes it from what the
+/// last draw of the same host list's recording with the same heaps found
+/// (`LEONIDA_HEAP_TABLE_CACHE=1`; off by default). Without, each such draw
+/// looks the title's heap up in the registry and asks the host list, under
+/// its lock, whether it has had the table: the same answer for every draw of
+/// the recording after its first. The table cache per list and bound heaps of
+/// another port of this build, measured there at 99.4 % of lookups (7.7 ms a
+/// frame in its profile on the recording threads); not measured on this tree.
+fn heap_table_cache() -> bool {
+    crate::asked!("LEONIDA_HEAP_TABLE_CACHE")
+}
+
+/// Since the last frame-rate line: [`State::heap_tables`] lookups that found
+/// the table, and those that did not ([`heap_table_cache`]).
+pub(crate) static HEAP_TABLE_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Whether a bind leaves the root views the title has not set since the
+/// last bind of the same pipeline as that bind left them
+/// (`LEONIDA_FAST_BIND=1`; off by default). Without, every bind finds each
+/// root view's host copy again, asks its refresh and sets it: some 75,000
+/// times a frame on the title's recording threads, nearly all of them to
+/// what the bind before found. With it, a bind point keeps a bit per root
+/// slot the title set since its last bind that ran to the end, and what
+/// that bind stood on ([`BindEpoch`]): the host list's recording and its
+/// refreshes, the answers of the host copies' tables and the frame. While
+/// all of them and the pipeline stand, a root view whose bit is clear is
+/// left as it is: its copy, its refresh and its argument are those of the
+/// bind before (a root UAV still declares what its shader writes,
+/// [`CachedUav`]). A root signature or heaps set, a pass of ours on the
+/// list, a new host list and the list's tables given back mark every root
+/// again. Also: a pipeline is told to the list once per recording.
+/// After the dirty-root fast bind of another port of this build (its bind
+/// cost 49 ms a frame on the recording threads before). Not measured on
+/// this tree. The frame-rate line counts binds, root views bound and left
+/// as they were, and the time in bind (with the variable set, either way).
+pub(crate) fn fast_bind() -> bool {
+    crate::asked!("LEONIDA_FAST_BIND")
+}
+
+/// Whether binds are counted and timed for the frame-rate line
+/// ([`BIND_STATS`]): `LEONIDA_FAST_BIND` set, whatever its value (so both
+/// halves of an A/B have the line), and in diagnostics builds.
+fn bind_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") || std::env::var_os("LEONIDA_FAST_BIND").is_some())
+}
+
+/// Since the last frame-rate line ([`bind_stats_on`]): binds, root views
+/// bound, root views left as they were ([`fast_bind`]) and nanoseconds in
+/// bind, all threads.
+pub(crate) static BIND_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What the roots of a bind stood on ([`fast_bind`]): the host list's
+/// serial, resets and refreshes ([`HostList::refresh_key`]), the answers of
+/// the host copies' tables ([`crate::shadow::answers`]) and the frame.
+type BindEpoch = (u64, u64, u64, u64, u64);
+
+/// A root UAV a bind bound ([`State::cached_uavs`]): its root slot and
+/// parameter, and the copy, address and bytes it showed (none: a null
+/// view).
+struct CachedUav {
+    slot: u8,
+    param: u32,
+    shadow: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+}
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
 /// the spans and refreshes of their copies, the texture side.
@@ -2800,7 +2997,10 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `LEONIDA_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+///
+/// A shader resource view with the engine's `size` (`crate::rootsize`; 0: none) is brought up to date for that
+/// many bytes only; the view itself still runs to the copy's end.
+fn root_view(list: &HostList, address: u64, srv: bool, size: u64) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("LEONIDA_ROOT_VIEW_MB")
@@ -2812,9 +3012,10 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
+    let len = if size == 0 { len } else { crate::rootsize::refresh_len(size, len) };
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
-        shadow.refresh(list, address, len);
+        shadow.refresh(list, address, len, crate::askwhy::Ask::new(if !srv { crate::askwhy::Who::RootCbv } else if size == 0 { crate::askwhy::Who::RootSrv } else { crate::askwhy::Who::RootSrvSized }, (size != 0).then_some(size)));
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
@@ -3018,6 +3219,40 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Every root of both bind points is bound in full at their next binds
+    /// ([`fast_bind`]).
+    fn invalidate_roots(&mut self) {
+        self.invalidate_roots_bp(0);
+        self.invalidate_roots_bp(1);
+    }
+
+    /// Every root of bind point `bp` (0 graphics, 1 compute) is bound in full
+    /// at its next bind ([`fast_bind`]).
+    fn invalidate_roots_bp(&mut self, bp: usize) {
+        self.dirty_roots[bp] = !0;
+        self.last_bind_epoch[bp] = (0, 0, 0, 0, 0);
+        self.last_bind_pso[bp] = 0;
+        self.cached_uavs[bp].clear();
+    }
+
+    /// The title set root slot `slot` of a bind point ([`fast_bind`]).
+    #[inline]
+    fn mark_root_dirty(&mut self, compute: bool, slot: u32) {
+        if slot < 64 {
+            self.dirty_roots[usize::from(compute)] |= 1u64 << slot;
+        }
+    }
+
+    /// Adds what [`State::bind_stats`] holds to [`BIND_STATS`].
+    fn flush_bind_stats(&mut self) {
+        if self.bind_stats[0] == 0 {
+            return;
+        }
+        for (total, n) in BIND_STATS.iter().zip(std::mem::take(&mut self.bind_stats)) {
+            total.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
@@ -3095,6 +3330,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -3123,14 +3359,17 @@ impl State {
             self.root_calls += 1;
         }
         set(self.roots(compute), slot, Root::Table(handle));
+        self.mark_root_dirty(compute, slot);
     }
 
-    pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+    /// A root view at `address`, with the engine's `size` for it (`crate::rootsize`; 0: none).
+    pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         #[cfg(feature = "diagnostics")]
         {
             self.root_calls += 1;
         }
-        set(self.roots(compute), slot, Root::View(address));
+        set(self.roots(compute), slot, Root::View(address, size));
+        self.mark_root_dirty(compute, slot);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -3150,6 +3389,7 @@ impl State {
             }
             c[offset as usize..end].copy_from_slice(values);
         }
+        self.mark_root_dirty(compute, slot);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -3339,6 +3579,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        crate::cardzones::own(list, crate::cardzones::START);
         // Another host list, or one a pass of ours wrote in (an upscale).
         self.waited = false;
         self.host_pipeline = 0;
@@ -3346,6 +3587,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.cache.clear();
+        self.invalidate_roots();
+        self.kept_psos_list = (0, 0);
+        self.kept_psos.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3430,8 +3674,8 @@ impl State {
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
-                Some(&Root::View(address)) => (address >> 32) as u32,
+                Some(&Root::View(address, _)) if kind == USER_ROOT_ADDRESS => address as u32,
+                Some(&Root::View(address, _)) => (address >> 32) as u32,
                 _ => 0,
             };
         }
@@ -3440,7 +3684,7 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+                Some(&Root::View(address, _)) => crate::shadow::find(address, 1).map_or(0, |s| {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                     ((s.gpu(address) - base) & 15) as u32
@@ -3505,7 +3749,7 @@ impl State {
             .iter()
             .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
             .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
+                Some(&Root::View(address, _)) => Some(address),
                 _ => None,
             })
             .collect();
@@ -3513,7 +3757,7 @@ impl State {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
-                Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
+                Root::View(address, _) if use_ != crate::memory::Use::Reads => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
@@ -3580,7 +3824,7 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            shadow.refresh(list, v.address, u64::from(v.size), crate::askwhy::Ask::sized(crate::askwhy::Who::Vertex, u64::from(v.size)));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -3602,7 +3846,7 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            shadow.refresh(list, v.address, u64::from(v.size), crate::askwhy::Ask::sized(crate::askwhy::Who::Index, u64::from(v.size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -3615,7 +3859,7 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            crate::list::uses(list, t as This, RENDER_TARGET);
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
@@ -3635,7 +3879,7 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            crate::list::uses(list, self.depth as This, state);
         }
         true
     }
@@ -3648,6 +3892,46 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if crate::cardzones::enabled() {
+            if compute || crate::cardzones::draws_by_pipeline() {
+                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            } else {
+                crate::cardzones::mark(list, self.targets_key(), || self.targets_name());
+            }
+        }
+        if !bind_stats_on() {
+            return self.bind_all(list, p, compute);
+        }
+        let started = std::time::Instant::now();
+        let bound = self.bind_all(list, p, compute);
+        self.bind_stats[0] += 1;
+        self.bind_stats[3] += started.elapsed().as_nanos() as u64;
+        if self.bind_stats[0] >= 256 {
+            self.flush_bind_stats();
+        }
+        bound
+    }
+
+    /// A key for the render targets and depth bound now, for `crate::cardzones`.
+    fn targets_key(&self) -> u64 {
+        self.targets.iter().fold(0xcbf2_9ce4_8422_2325, |key, &t| (key ^ t as u64).wrapping_mul(0x100_0000_01b3))
+            ^ self.depth as u64
+    }
+
+    /// What the targets bound now are, for `crate::cardzones`.
+    fn targets_name(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Owned(format!("targets: {} colour, depth {}", self.targets.len(), self.depth))
+    }
+
+    /// [`State::bind`], not counted.
+    fn bind_all(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // One reading of the switch for the whole bind; a change since the
+        // last drops what the roots' bookkeeping holds.
+        let fast_bind = fast_bind();
+        if fast_bind != self.fast_bind_was {
+            self.fast_bind_was = fast_bind;
+            self.invalidate_roots();
+        }
         // What the dynamic slots made from here on show is this list's to keep
         // (`crate::descriptor::host::keep_by_list`).
         let _keeping = crate::descriptor::host::keeping(list);
@@ -3740,7 +4024,9 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
             self.cache.heaps_changed();
+            self.invalidate_roots();
         }
+        let bp = usize::from(compute);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -3754,6 +4040,7 @@ impl State {
             self.host_roots[usize::from(compute)] = root;
             // A root signature set drops the arguments of its side.
             self.cache.side_changed(compute);
+            self.invalidate_roots_bp(bp);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -3761,15 +4048,46 @@ impl State {
             (Some((amplified, _)), true) => amplified,
             _ => &p.pso,
         };
-        if self.host_pipeline != pso.as_raw() as usize {
+        let pso_raw = pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(pso) };
-            self.host_pipeline = pso.as_raw() as usize;
+            self.host_pipeline = pso_raw;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, pso, &p.root);
+            if fast_bind {
+                // Told to the list once per recording: it keeps a pipeline
+                // once ([`HostList::bind_pipeline`]), under its lock.
+                let id = (list.serial(), list.resets());
+                if self.kept_psos_list != id {
+                    self.kept_psos.clear();
+                    self.kept_psos_list = id;
+                }
+                if self.kept_psos.insert(pso_raw) {
+                    list.bind_pipeline(&p.name, pso, &p.root);
+                }
+            } else {
+                list.bind_pipeline(&p.name, pso, &p.root);
+            }
         }
+        // What the roots stand on, sampled before any is resolved: a change
+        // while they are (a copy made) leaves the next bind's roots dirty.
+        let epoch: BindEpoch = if fast_bind {
+            let (serial, resets, refreshes) = list.refresh_key();
+            (serial, resets, refreshes, crate::shadow::answers(), crate::frame::current())
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        if !fast_bind || self.last_bind_pso[bp] != pso_raw || self.last_bind_epoch[bp] != epoch {
+            self.dirty_roots[bp] = !0;
+            self.cached_uavs[bp].clear();
+        }
+        let dirty_mask = self.dirty_roots[bp];
+        // The roots to bind in full again at the next bind whatever it finds.
+        let mut keep_dirty: u64 = 0;
         let _written_cast_sources = self.begin_written_cast_sources(p, compute);
         for stage in &p.stages {
+            #[cfg(feature = "diagnostics")]
+            let _binding = crate::heapfeed::Binding::stage(if compute { "compute" } else { "graphics stage" }, &stage.shader.hash);
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
@@ -3918,12 +4236,19 @@ impl State {
                         }
                         continue;
                     }
+                    // Not set by the title since a bind that stands: as that
+                    // bind left it ([`fast_bind`]).
+                    if fast_bind && slot < 64 && dirty_mask & (1u64 << slot) == 0 {
+                        self.bind_stats[2] += 1;
+                        continue;
+                    }
+                    self.bind_stats[1] += 1;
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, 0, param, compute, false) {
                             return false;
                         }
                         continue;
@@ -3933,12 +4258,18 @@ impl State {
                     // at every draw).
                     let biased = srv && stage.root_srv_biased(at);
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), size, param, compute, biased) {
                             return false;
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    // The engine's size bounds a shader resource view's refresh only.
+                    let size = if srv { size } else { 0 };
+                    let Some(mut gpu) = root_view(list, address, srv, size) else {
+                        // Nothing bound: looked at again next time.
+                        if slot < 64 {
+                            keep_dirty |= 1u64 << slot;
+                        }
                         continue;
                     };
                     if biased {
@@ -3968,17 +4299,47 @@ impl State {
                     }
                     continue;
                 }
+                // Not set by the title since a bind that stands: as that bind
+                // left it, its shader's writes declared again ([`fast_bind`]).
+                if fast_bind
+                    && slot < 64
+                    && dirty_mask & (1u64 << slot) == 0
+                    && let Some(cached) = self.cached_uavs[bp].iter().find(|c| c.slot == slot && c.param == param)
+                {
+                    if writes && let Some((s, a, len)) = &cached.shadow {
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::wide_write(*a, *len, self.pipeline);
+                        s.gpu_writes(list, *a, *len);
+                    }
+                    self.bind_stats[2] += 1;
+                    continue;
+                }
+                self.bind_stats[1] += 1;
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::View(address)) => Some(address),
+                    Some(&Root::View(address, _)) => Some(address),
                     _ => {
                         once!(slot, "a shader writes through a root view the title did not set");
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                let Some(bound_uav) = self.root_uav(list, address, param, compute, writes) else {
                     return false;
+                };
+                if fast_bind && slot < 64 {
+                    if let Some(kept) = self.cached_uavs[bp].iter_mut().find(|c| c.slot == slot && c.param == param) {
+                        kept.shadow = bound_uav;
+                    } else {
+                        self.cached_uavs[bp].push(CachedUav { slot, param, shadow: bound_uav });
+                    }
                 }
             }
+        }
+        if fast_bind {
+            // The epoch sampled at the start: a change while the roots were
+            // resolved leaves the next bind's roots dirty.
+            self.last_bind_epoch[bp] = epoch;
+            self.last_bind_pso[bp] = pso_raw;
+            self.dirty_roots[bp] = keep_dirty;
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -3996,6 +4357,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.cache.side_changed(true);
+        self.invalidate_roots_bp(1);
     }
 
     /// Sets a root view (`kind`: constant buffer, shader resource or
@@ -4039,8 +4401,11 @@ impl State {
     /// address not on 16 bytes), or as a root descriptor with
     /// `LEONIDA_ROOT_SRV_DIRECT=1` (the dispatch is dropped then if there
     /// is nothing to bind). With `writes`, what the shader stored is copied
-    /// back into title memory when the list has run. False if the draw
-    /// must be dropped.
+    /// back into title memory when the list has run. `None` if the draw
+    /// must be dropped; else the copy, address and bytes bound (none: a null
+    /// view), for a later bind that leaves the root as it is
+    /// ([`CachedUav`]).
+    ///
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer
     /// (`LEONIDA_ROOT_UAV_MB` sets a limit for all three).
@@ -4051,7 +4416,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
-    ) -> bool {
+    ) -> Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
@@ -4070,28 +4435,29 @@ impl State {
             }
             Some(s)
         };
-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| -> u64 {
             let len = s.left(a).min(limit);
-            s.refresh(list, a, len);
+            s.refresh(list, a, len, crate::askwhy::Ask::sizeless(crate::askwhy::Who::RootUav));
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
                 s.gpu_writes(list, a, len);
             }
+            len
         };
         if !crate::pipeline::host::bounded_root_srvs() {
             let Some((a, s)) = address.and_then(|a| Some((a, find(a)?))) else {
                 once!("a root UAV with nothing to bind: the draw is dropped");
-                return false;
+                return None;
             };
-            ready(a, &s);
+            let len = ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
             // An open list; the address is in a live buffer.
             self.put_view(&list.list, compute, crate::rootcache::Kind::Uav, param, gpu);
-            return true;
+            return Some(Some((s, a, len)));
         }
         let heap = match self.heaps[0] {
             0 => None,
@@ -4099,7 +4465,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
-            return false;
+            return None;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
@@ -4108,7 +4474,7 @@ impl State {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = crate::host::table_slots(host, 1) else {
                     crate::drops::note(host.refusal(1));
-                    return false;
+                    return None;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
@@ -4131,13 +4497,14 @@ impl State {
                 (index, shadow)
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
+        let bound = shadow.map(|(a, s)| {
+            let len = ready(a, &s);
+            (s, a, len)
+        });
         let handle = host.gpu_handle(index);
         // An open list; the slot is in the bound view heap.
         self.put_table(&list.list, compute, param, handle);
-        true
+        Some(bound)
     }
 
     /// Binds a root SRV as a one-view table
@@ -4150,6 +4517,7 @@ impl State {
         &mut self,
         list: &HostList,
         address: Option<u64>,
+        size: u64,
         param: u32,
         compute: bool,
         biased: bool,
@@ -4209,8 +4577,11 @@ impl State {
         // As for root descriptors (`root_view`): all that is left of the
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
+        // With the engine's size (`crate::rootsize`), only that many bytes.
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+            let left = s.left(*a);
+            let len = if size == 0 { left } else { crate::rootsize::refresh_len(size, left) };
+            s.refresh(list, *a, len, crate::askwhy::Ask::new(if size == 0 { crate::askwhy::Who::RootSrv } else { crate::askwhy::Who::RootSrvSized }, (size != 0).then_some(size)));
         }
         let handle = host.gpu_handle(index);
         // An open list; the slot is in the bound view heap.
@@ -4230,6 +4601,37 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+        let cached = self.heap_table(0, list);
+        if let Ok(gpu) = cached {
+            return Some(gpu);
+        }
+        let gpu = self.heap_buffers_looked(list)?;
+        if let Err(Some(key)) = cached {
+            self.heap_tables[0].set((key, gpu));
+        }
+        Some(gpu)
+    }
+
+    /// What [`State::heap_tables`] holds for `which` and `list`'s recording
+    /// with the heaps bound now: `Ok`, the table's address; `Err` with the
+    /// key to note the address under once it is looked up (`None`: the
+    /// cache is off, [`heap_table_cache`]).
+    fn heap_table(&self, which: usize, list: &HostList) -> Result<u64, Option<HeapTableKey>> {
+        if !heap_table_cache() {
+            return Err(None);
+        }
+        let key = (list.serial(), list.resets(), self.heaps);
+        let (held, gpu) = self.heap_tables[which].get();
+        if held == key && gpu != 0 {
+            HEAP_TABLE_LOOKS[0].fetch_add(1, Ordering::Relaxed);
+            return Ok(gpu);
+        }
+        HEAP_TABLE_LOOKS[1].fetch_add(1, Ordering::Relaxed);
+        Err(Some(key))
+    }
+
+    /// [`State::heap_buffers`] without [`State::heap_tables`].
+    fn heap_buffers_looked(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -4276,7 +4678,7 @@ impl State {
             });
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+                shadow.refresh(list, from, to - from, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, to - from));
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4295,6 +4697,19 @@ impl State {
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
     fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        let cached = self.heap_table(1, list);
+        if let Ok(gpu) = cached {
+            return Some(gpu);
+        }
+        let gpu = self.heap_strides_looked(list)?;
+        if let Err(Some(key)) = cached {
+            self.heap_tables[1].set((key, gpu));
+        }
+        Some(gpu)
+    }
+
+    /// [`State::heap_strides`] without [`State::heap_tables`].
+    fn heap_strides_looked(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -5067,7 +5482,16 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            let recorded = heap.handle(index).and_then(crate::descriptor::view);
+            // A view of a mip handle is made through the registry: nothing is mapped at a handle, nor uploaded from
+            // it, and it is never found away.
+            if recorded.as_ref().is_some_and(crate::descriptor::host::is_handle_slot)
+                && let Some(handle) = heap.handle(index)
+            {
+                host.texture_slot_of_handle(index, handle, write, frame, most);
+                continue;
+            }
+            if let Some(View::Placed(false, resource, desc)) = recorded {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
@@ -5431,7 +5855,7 @@ impl State {
                     Root::Constants(v) => {
                         let _ = write!(text, " {slot}=constants {:x?}", &v[..v.len().min(48)]);
                     }
-                    Root::View(a) => {
+                    Root::View(a, _) => {
                         let _ = write!(text, " {slot}=view {a:#x}");
                         match crate::shadow::extent(*a) {
                             Some((start, len)) => {
@@ -5584,6 +6008,7 @@ impl State {
             let recorded = self.ambient(list, p, role);
             // Its passes set a compute root signature and pipeline of their own.
             self.cache.side_changed(true);
+            self.invalidate_roots_bp(1);
             if recorded {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
@@ -5767,7 +6192,7 @@ impl State {
                 }
             }
             for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
-                if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
+                if let Some(Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
@@ -6143,6 +6568,7 @@ impl State {
                 }
                 Err(_) => false,
             };
+        crate::query::on_host::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drops::count_noted(Kind::Draw, Why::Other);
@@ -6902,7 +7328,28 @@ impl State {
                             }
                         }
                         let slot = (std::ptr::from_ref(heap) as usize, index);
-                        let src = address as *const u8;
+                        let mut src = address as *const u8;
+                        // A view inside a piece (`crate::pieces`, `LEONIDA_EVENT_MEMORY`): on 256 bytes of its buffer it
+                        // reads the card's bytes where they are; else, where no program was declared to write the piece,
+                        // its system copy is read into the list's scratch memory (the piece's bytes are final while it
+                        // lives); where one was, nothing reads it.
+                        if crate::event_memory::on() && crate::pieces::holds(address, u64::from(size)) {
+                            if let Some(shadow) = crate::shadow::find(address, u64::from(size)) {
+                                let gpu = shadow.gpu(address);
+                                if gpu % 256 == 0 {
+                                    list.keep_once(&shadow.buffer);
+                                    host.constant_at(index, &shadow.buffer, gpu, size);
+                                    continue;
+                                }
+                            }
+                            match crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) {
+                                Some(system) => src = system as *const u8,
+                                None => {
+                                    host.make_null(index);
+                                    continue;
+                                }
+                            }
+                        }
                         let Some((buffer, gpu)) = list.constants(src, size as usize, slot) else {
                             host.make_null(index);
                             continue;
@@ -7059,6 +7506,7 @@ impl State {
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::query::on_host::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drops::count_noted(Kind::Draw, Why::Other);
@@ -7126,9 +7574,38 @@ impl State {
             let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
                 return false;
             };
+            // A piece's address is not memory: its system copy is read (`crate::pieces`, `LEONIDA_EVENT_MEMORY`).
+            let address = from;
+            let from = if crate::event_memory::on() {
+                crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects)
+            } else {
+                from
+            };
+            // No live piece behind a piece's address: nothing to read.
+            if crate::event_memory::on() && crate::pieces::holds(from, 1) {
+                once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
+                return false;
+            }
+            // A piece's system copy lies in the streaming allocator's arena, whose blocks' pages are decommitted at
+            // their release (`crate::pager`), which nothing orders with the submission that reads them.
+            let system_copy = from != address;
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
             list.defer_host_read(from, n * 3 * stride, move || {
+                if system_copy {
+                    // The system copy may be gone by now: copied with a read that fails instead of faulting. Gone, the
+                    // vertices are zeros: every vertex the same, triangles of no area, nothing drawn.
+                    let mut src = vec![0u8; n * 3 * stride];
+                    // SAFETY: the scratch memory is the list's.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
+                    if crate::host::read_into(from as *const u8, &mut src) {
+                        crate::primitive::expand_rects(&src, dst, stride, &elements);
+                    } else {
+                        dst.fill(0);
+                        crate::pieces::rects_gone();
+                    }
+                    return;
+                }
                 // The vertices are read through the kernel, at submission; in
                 // place only if that fails, with no change of mapping under
                 // the read (see `crate::watch::title_memory_reading`): while
@@ -7197,6 +7674,7 @@ impl State {
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::query::on_host::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drops::count_noted(Kind::Draw, Why::Other);
@@ -7517,7 +7995,7 @@ impl State {
                         changed += 1;
                         let at = match roots.get(i) {
                             Some(Root::Table(_)) => 10,
-                            Some(Root::View(_)) => 11,
+                            Some(Root::View(..)) => 11,
                             Some(Root::Constants(_)) => 12,
                             _ => 13,
                         };
@@ -7690,9 +8168,10 @@ impl State {
         }
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before their
-        // execution, never ahead in a batch or window.
+        // execution, never ahead in a batch or window. Not event memory's
+        // card-side copies ([`alone_now`]).
         // Ported from Belobug/VIctory-Belobug-AMD 631400f.
-        let alone = (args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place())) && in_place_order();
+        let alone = alone_now(&args, counter.as_ref().map(|(s, _)| &**s));
         if alone {
             self.batch = None;
             self.window = None;
@@ -7710,7 +8189,7 @@ impl State {
         {
             let at = args.offset(arguments);
             if at % 4 == 0 {
-                args.refresh(list, arguments, len);
+                args.refresh(list, arguments, len, crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, len));
                 return self.amplified_mesh(list, p, (&args.buffer, at), *root_at, (arguments, len), mode);
             }
         }
@@ -7718,7 +8197,7 @@ impl State {
         // keeps why, for the census.
         let mut refused = None;
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
-            args.refresh(list, arguments, len);
+            args.refresh(list, arguments, len, crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, len));
             match self.batched(list, &args, arguments, kind, pack_k, len) {
                 Ok(hit) => Some(hit),
                 Err(why) => {
@@ -7780,9 +8259,9 @@ impl State {
                     }
                     _ => (stride, max),
                 };
-                args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                { let asked = len.max(u64::from(step) * u64::from(records)); args.refresh(list, arguments, asked, crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, asked)); }
                 if let Some((s, at)) = &counter {
-                    s.refresh(list, *at, 4);
+                    s.refresh(list, *at, 4, crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, 4));
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
@@ -7805,6 +8284,7 @@ impl State {
                 // (A clamp of no record records barriers but no dispatch: not a pass counted.)
                 if records > 0 {
                     crate::indirect::census::single(kind, count.is_some(), || {
+                        let alone = alone.then(|| alone_reason(&args, counter.as_ref().map(|(s, _)| &**s)));
                         crate::indirect::census::why(alone, batches(), max, count.is_some())
                             .or(refused)
                             .expect("a single pass has a reason: a condition, or the batch that refused it")
@@ -7908,6 +8388,7 @@ impl State {
                 SAID.call_once(|| tracing::info!(?role, "a stand-in's program is dispatched indirectly: the pass follows it there"));
                 let recorded = self.ambient(list, p, role);
                 self.cache.side_changed(true);
+                self.invalidate_roots_bp(1);
                 if recorded {
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
@@ -8133,6 +8614,300 @@ mod batch_tests {
         assert_eq!(spans.runs(), [(50, 400)]);
         spans.add(0, 1000);
         assert_eq!(spans.runs(), [(0, 1000)]);
+    }
+}
+
+#[cfg(test)]
+mod card_side_tests {
+    use super::{
+        Batch, State, alone_now, alone_reason, batch_spans, batch_stale, batches, card_side_alone, clamped_alone,
+        in_place_order,
+    };
+    use crate::indirect::census::Why;
+    use crate::inplace::tests::{warp, warp_placed};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+
+    const START: u64 = 0x7300_0000_0000;
+    const LEN: u64 = 1 << 16;
+
+    /// The rule before card-side copies were told apart: anything in place, arguments or count, with the order on.
+    fn before(args: &Shadow, count: Option<&Shadow>, order: bool) -> bool {
+        (args.in_place() || count.is_some_and(Shadow::in_place)) && order
+    }
+
+    /// An indirect execution is clamped alone, right before it runs, only where the card reads title memory in place
+    /// (renderer port 1, `crate::inplace`), arguments or count. Event memory's card-side copies (the fed heap, buffer
+    /// objects) are batched as host copies are, unless `LEONIDA_CLAMP_CARD_SIDE_ALONE` brings back the rule that took
+    /// them for title memory; with memory off (host copies) nothing changes, whatever the switches.
+    #[test]
+    fn only_title_memory_in_place_is_clamped_alone() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let fed = Shadow::fed_for_test(warp_placed(&device, true), START, LEN);
+        let object = Shadow::placed_for_test(warp_placed(&device, true), START, LEN);
+        let title = Shadow::placed_for_test(warp_placed(&device, false), START, LEN);
+        let mut bytes = vec![0u8; 256];
+        let copy = Shadow::unbacked(START, bytes.as_mut_ptr(), 256, false);
+        // Memory off: host copies are never clamped alone, with either switch either way.
+        for (order, card_side) in [(true, false), (true, true), (false, false), (false, true)] {
+            assert!(!clamped_alone(&copy, None, order, card_side));
+            assert!(!clamped_alone(&copy, Some(&*copy), order, card_side));
+        }
+        // Card-side copies: batched by default.
+        assert!(!clamped_alone(&fed, None, true, false), "the fed heap's records");
+        assert!(!clamped_alone(&object, None, true, false), "a buffer object's records");
+        assert!(!clamped_alone(&copy, Some(&*fed), true, false), "a count in the fed heap");
+        // Title memory in place: still alone, by its arguments or by its count.
+        assert!(clamped_alone(&title, None, true, false));
+        assert!(clamped_alone(&copy, Some(&*title), true, false));
+        assert!(clamped_alone(&fed, Some(&*title), true, false));
+        // `LEONIDA_PORT_CONSTANTS_ORDER=0`: nothing alone.
+        assert!(!clamped_alone(&title, Some(&*title), false, false));
+        // The switch on: exactly the rule before, for every pair.
+        let all = [&copy, &fed, &object, &title];
+        for args in all {
+            for count in [None, Some(&copy), Some(&fed), Some(&object), Some(&title)] {
+                for order in [true, false] {
+                    assert_eq!(clamped_alone(args, count.map(|c| &**c), order, true), before(args, count.map(|c| &**c), order));
+                }
+            }
+        }
+    }
+
+    /// Unset, the switches give the fix: card-side copies batched, title memory in place still ordered.
+    #[test]
+    fn by_default_card_side_records_are_batched_and_title_ones_ordered() {
+        assert!(!card_side_alone(), "LEONIDA_CLAMP_CARD_SIDE_ALONE is off by default");
+        assert!(in_place_order(), "LEONIDA_PORT_CONSTANTS_ORDER is on by default");
+    }
+
+    /// What `State::execute_indirect` asks ([`alone_now`]), with the process's switches unset: a record in a card-side
+    /// copy (the fed heap, a buffer object) goes to the batches, one in title memory in place is clamped alone, and so
+    /// is a card-side record whose count lies in title memory in place; a count in a card-side copy changes nothing.
+    #[test]
+    fn as_an_execution_asks_card_side_records_are_batched_and_title_ones_alone() {
+        assert!(in_place_order() && !card_side_alone(), "the switches unset");
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let fed = Shadow::fed_for_test(warp_placed(&device, true), START, LEN);
+        let object = Shadow::placed_for_test(warp_placed(&device, true), START, LEN);
+        let title = Shadow::placed_for_test(warp_placed(&device, false), START, LEN);
+        assert!(!alone_now(&fed, None), "a record in the fed heap is batched");
+        assert!(!alone_now(&object, None), "a record in a buffer object is batched");
+        assert!(alone_now(&title, None), "a record in title memory in place is clamped alone");
+        assert!(alone_now(&fed, Some(&*title)), "a card-side record counted in title memory in place");
+        assert!(!alone_now(&fed, Some(&*object)), "a card-side record counted in a card-side copy");
+    }
+
+    /// For `LEONIDA_INDIRECT_CENSUS` an execution clamped alone counts under `in_place` when its arguments or its count
+    /// lie in title memory in place, and under `card_side` when they lie in card-side copies only (kept alone by
+    /// `LEONIDA_CLAMP_CARD_SIDE_ALONE` or by batch setting 2 or 3), so that an A/B of the switch says what it measured.
+    #[test]
+    fn a_card_side_record_clamped_alone_is_counted_apart() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        let [fed, object, title, _] = places(&device);
+        assert_eq!(alone_reason(&fed, None), Why::CardSide, "the fed heap");
+        assert_eq!(alone_reason(&object, None), Why::CardSide, "a buffer object");
+        assert_eq!(alone_reason(&fed, Some(&*object)), Why::CardSide, "counted in a card-side copy");
+        assert_eq!(alone_reason(&title, None), Why::InPlace, "title memory in place");
+        assert_eq!(alone_reason(&fed, Some(&*title)), Why::InPlace, "counted in title memory in place");
+        assert_eq!(alone_reason(&title, Some(&*fed)), Why::InPlace, "title memory in place, counted in the fed heap");
+    }
+
+    /// Whether this is the child process that runs test `name` alone, with `env` set; in the parent, runs it there
+    /// (and panics unless it passed). Batch settings and switches are read once a process.
+    fn in_child(name: &str, env: &[(&str, &str)]) -> bool {
+        if crate::shadow::alone::is_child(name) {
+            return true;
+        }
+        crate::shadow::alone::run(name, env);
+        false
+    }
+
+    /// A record's four places: the fed heap, a buffer object (both card-side copies in place), title memory in place,
+    /// and a host copy.
+    fn places(device: &ID3D12Device) -> [Arc<Shadow>; 4] {
+        let bytes = Box::leak(vec![0u8; 256].into_boxed_slice());
+        [
+            Shadow::fed_for_test(warp_placed(device, true), START, LEN),
+            Shadow::placed_for_test(warp_placed(device, true), START, LEN),
+            Shadow::placed_for_test(warp_placed(device, false), START, LEN),
+            Shadow::unbacked(START, bytes.as_mut_ptr(), 256, false),
+        ]
+    }
+
+    /// [`alone_now`] for a record without a count in each of [`places`], by the process's switches.
+    fn alone_in(places: &[Arc<Shadow>; 4]) -> [bool; 4] {
+        places.each_ref().map(|s| alone_now(s, None))
+    }
+
+    /// Fed heap, buffer object, title memory in place, host copy: with card-side copies batched ...
+    const BATCHED: [bool; 4] = [false, false, true, false];
+    /// ... and with them clamped alone.
+    const ALONE: [bool; 4] = [true, true, true, false];
+
+    /// A batch of setting 2 or 3 stays open past a dispatch that stores to buffers, marked: 2 until the title waits or
+    /// draws, 3 for any record no view the list was told of covers. So card-side records are clamped alone there, as
+    /// they were before they were told apart from title memory in place ([`alone_now`]).
+    fn a_storing_shader_leaves_the_batch_open() {
+        let mut s = State::default();
+        s.batch = Some(Batch { clamp: None, wrote: false });
+        s.buffers_written();
+        assert!(s.batch.as_ref().is_some_and(|b| b.wrote), "the batch stays open, marked");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=2` (`d3d12/scripts/play.ps1`'s): card-side records are clamped alone.
+    #[test]
+    fn with_batch_setting_2_card_side_records_are_clamped_alone() {
+        const NAME: &str = "draw::card_side_tests::with_batch_setting_2_card_side_records_are_clamped_alone";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "2")]) {
+            return;
+        }
+        assert_eq!(batches(), 2);
+        a_storing_shader_leaves_the_batch_open();
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), ALONE, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=3`: card-side records are clamped alone.
+    #[test]
+    fn with_batch_setting_3_card_side_records_are_clamped_alone() {
+        const NAME: &str = "draw::card_side_tests::with_batch_setting_3_card_side_records_are_clamped_alone";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "3")]) {
+            return;
+        }
+        assert_eq!(batches(), 3);
+        a_storing_shader_leaves_the_batch_open();
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), ALONE, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=4` (`d3d12/scripts/play-nvidia.ps1`'s): card-side records are batched.
+    #[test]
+    fn with_batch_setting_4_card_side_records_are_batched() {
+        const NAME: &str = "draw::card_side_tests::with_batch_setting_4_card_side_records_are_batched";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "4")]) {
+            return;
+        }
+        assert_eq!(batches(), 4);
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), BATCHED, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=1` (what unset gives): card-side records are batched.
+    #[test]
+    fn with_batch_setting_1_card_side_records_are_batched() {
+        const NAME: &str = "draw::card_side_tests::with_batch_setting_1_card_side_records_are_batched";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "1")]) {
+            return;
+        }
+        assert_eq!(batches(), 1);
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), BATCHED, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_INDIRECT_BATCH=1`, the runtime's own setting (unset): a card-side record goes to the batch path, and
+    /// what ends a batch there for it is the mark, not an address. A shader that can store to buffers (a dispatch, or
+    /// a draw, whose pipeline stores or is not known) and a title's copy on the card each end the open batch, so the
+    /// next execution opens a pass behind them; a wait with nothing stored since keeps it. A shader write into the fed
+    /// heap is not kept by address with 1 (nothing asks for it).
+    #[test]
+    fn with_the_default_setting_a_storing_shader_or_a_copy_ends_the_batch() {
+        const NAME: &str = "draw::card_side_tests::with_the_default_setting_a_storing_shader_or_a_copy_ends_the_batch";
+        if !in_child(NAME, &[("LEONIDA_INDIRECT_BATCH", "1")]) {
+            return;
+        }
+        assert_eq!(batches(), 1);
+        assert!(!batch_spans(), "no spans kept with 1");
+        let open = || Some(Batch { clamp: None, wrote: false });
+        let mut s = State::default();
+        s.batch = open();
+        s.drew(None);
+        assert!(s.batch.is_none(), "a draw whose pipeline is not known");
+        s.batch = open();
+        s.buffers_written();
+        assert!(s.batch.is_none(), "a dispatch or a draw that can store to buffers");
+        s.batch = open();
+        s.copied();
+        assert!(s.batch.is_none(), "a title's copy on the card");
+        s.batch = open();
+        s.synced();
+        assert!(s.batch.is_some(), "a wait with nothing stored since");
+        let Some(device) = warp() else { return };
+        let places = places(&device);
+        assert_eq!(alone_in(&places), BATCHED, "fed heap, buffer object, title memory in place, host copy");
+        let Some(host) = crate::host::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        list.batch_opened();
+        places[0].gpu_writes(&list, START, LEN);
+        assert!(!list.shaders_wrote_since(START, 12), "nothing kept by address with 1");
+    }
+
+    /// `LEONIDA_CLAMP_CARD_SIDE_ALONE=1` with the batch setting unset: card-side records are clamped alone.
+    #[test]
+    fn with_the_switch_card_side_records_are_clamped_alone() {
+        const NAME: &str = "draw::card_side_tests::with_the_switch_card_side_records_are_clamped_alone";
+        if !in_child(NAME, &[("LEONIDA_CLAMP_CARD_SIDE_ALONE", "1")]) {
+            return;
+        }
+        assert!(card_side_alone());
+        assert_eq!(batches(), 1);
+        let Some(device) = warp() else { return };
+        assert_eq!(alone_in(&places(&device)), ALONE, "fed heap, buffer object, title memory in place, host copy");
+    }
+
+    /// `LEONIDA_AB=<s>,LEONIDA_INDIRECT_BATCH_2` (diagnostics builds) turns setting 2 on and off while the title runs:
+    /// card-side records are clamped alone in its phases and batched in the others, as the setting is now.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_batch_setting_switched_while_the_title_runs_is_followed() {
+        const NAME: &str = "draw::card_side_tests::a_batch_setting_switched_while_the_title_runs_is_followed";
+        if !in_child(NAME, &[("LEONIDA_AB", "2,LEONIDA_INDIRECT_BATCH_2")]) {
+            return;
+        }
+        let Some(device) = warp() else { return };
+        let places = places(&device);
+        assert_eq!(batches(), 1, "the first phase: the switch off");
+        assert_eq!(alone_in(&places), BATCHED);
+        crate::ab::set_on_for_test(1);
+        assert_eq!(batches(), 2, "the switch on");
+        assert_eq!(alone_in(&places), ALONE);
+        crate::ab::set_on_for_test(0);
+        assert_eq!(alone_in(&places), BATCHED, "off again");
+    }
+
+    /// With `LEONIDA_INDIRECT_BATCH=4` (the launcher's), a shader bound to write the fed heap behind a batch's pass
+    /// declares what it may write to the list before the copy's in-place return, as a host copy's does: an execution
+    /// whose record lies there leaves the batch and is clamped behind that shader, so batching the fed heap's records
+    /// misses no shader write. A root view declares from its address to the heap's end. Alone in a child process: the
+    /// setting is read once.
+    #[test]
+    fn a_shader_write_into_the_fed_heap_ends_the_batch_for_its_records() {
+        const NAME: &str = "draw::card_side_tests::a_shader_write_into_the_fed_heap_ends_the_batch_for_its_records";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_INDIRECT_BATCH", "4")]);
+        }
+        let Some(device) = warp() else { return };
+        let Some(host) = crate::host::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        assert!(batch_spans());
+        let fed = Shadow::fed_for_test(warp_placed(&device, true), START, LEN);
+        let no = || -> bool { panic!("not asked with 4") };
+        // A culling pass before the batch's pass: its records are read as the pass left them.
+        fed.gpu_writes(&list, START, 0x100);
+        list.batch_opened();
+        let record = START + 0x2000;
+        assert!(!batch_stale(4, true, no, || list.shaders_wrote_since(record, 12)));
+        assert!(!batch_stale(4, true, no, || list.shaders_wrote_since(START, 12)), "written before the pass");
+        // A root view of the fed heap behind the pass, from below the record.
+        let at = START + 0x1000;
+        fed.gpu_writes(&list, at, fed.left(at));
+        assert!(batch_stale(4, true, no, || list.shaders_wrote_since(record, 12)), "a record a shader may have written since");
+        assert!(batch_stale(4, true, no, || list.shaders_wrote_since(START + LEN - 12, 12)), "to the heap's end");
+        assert!(!batch_stale(4, true, no, || list.shaders_wrote_since(START, 12)), "below the view");
     }
 }
 
@@ -8378,6 +9153,31 @@ mod cache_tests {
         s.cache.on_for_test();
         assert!(s.cache.constants(false, 0, &[1, 2]));
         assert_eq!(s.host_roots, [0; 2]);
+    }
+
+    /// `LEONIDA_FAST_BIND`: the title's root sets mark their slot on their
+    /// bind point only; our passes on the compute side and a list's tables
+    /// given back mark every root again.
+    #[test]
+    fn fast_bind_marks_the_roots_the_title_sets_and_drops_them_with_the_list() {
+        let mut s = State::default();
+        s.dirty_roots = [0; 2];
+        s.last_bind_pso = [5, 6];
+        s.last_bind_epoch = [(1, 2, 3, 4, 5); 2];
+        s.set_view(false, 3, 0x1000, 0);
+        s.set_table(true, 1, 0x2000);
+        s.set_constants(true, 70, &[1], 0);
+        assert_eq!(s.dirty_roots, [1 << 3, 1 << 1]);
+        s.cached_uavs[1].push(CachedUav { slot: 2, param: 0, shadow: None });
+        s.clamped();
+        assert_eq!((s.dirty_roots[0], s.dirty_roots[1]), (1 << 3, !0));
+        assert_eq!((s.last_bind_pso, s.last_bind_epoch[0]), ([5, 0], (1, 2, 3, 4, 5)));
+        assert!(s.cached_uavs[1].is_empty());
+        s.dirty_roots = [0; 2];
+        s.dynamic.clear();
+        s.tables_done();
+        assert_eq!(s.dirty_roots, [!0; 2]);
+        assert_eq!(s.last_bind_pso, [0; 2]);
     }
 }
 
@@ -8864,7 +9664,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
-        shadow.refresh(list, address, len);
+        shadow.refresh(list, address, len, crate::askwhy::Ask::sizeless(match kind { ResourceType::Srv => crate::askwhy::Who::TableSrv, ResourceType::Uav => crate::askwhy::Who::TableUav, ResourceType::Cbv => crate::askwhy::Who::TableCbv, _ => crate::askwhy::Who::TableOther }));
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
@@ -8894,7 +9694,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
                 } else {
                     SHADER_RESOURCE
                 };
-                crate::list::ensure_state(list, source, state);
+                crate::list::uses(list, source, state);
                 return true;
             }
             // A view the title placed, in another format, in the memory of
@@ -8931,7 +9731,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::uses(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -8954,7 +9754,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                crate::list::uses(list, *resource as This, UNORDERED_ACCESS);
             }
         }
         _ => {}

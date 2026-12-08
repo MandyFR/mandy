@@ -24,6 +24,28 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+/// The TLS index the OS gave the title's image, once [`redirect`] has read it.
+static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The TLS index of the title's image (its static block is that slot of a
+/// thread's TLS array), if the image has static TLS and was mapped.
+pub fn title_tls_index() -> Option<u32> {
+    let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    (index != u32::MAX).then_some(index)
+}
+
+/// The calling thread's static TLS block of the title's image: the loader maps the title as a library with a TLS index
+/// of its own and redirects the title's loads of it, so code of ours that does what a title function does takes the
+/// block from that index. (Slot 0 is another module's block: a write at a title offset there lands past its end.)
+pub fn title_tls_block() -> usize {
+    let array: usize;
+    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let index = title_tls_index().unwrap_or(0) as usize;
+    // SAFETY: the array has a slot for every TLS index of the process.
+    unsafe { ((array + index * 8) as *const usize).read() }
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -38,6 +60,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }

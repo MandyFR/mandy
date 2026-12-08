@@ -3,6 +3,7 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod advisor;
 mod agility;
 mod census;
 mod inspect;
@@ -13,6 +14,14 @@ mod native_scan;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 #[cfg(windows)]
+mod event_detours;
+#[cfg(windows)]
+mod event_mips;
+#[cfg(windows)]
+mod event_pieces;
+#[cfg(windows)]
+mod event_tables;
+#[cfg(windows)]
 mod game_actions;
 #[cfg(windows)]
 mod player;
@@ -22,6 +31,8 @@ mod player_context;
 mod player_find;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -145,7 +156,7 @@ enum Command {
         exes: Vec<String>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `LEONIDA_PIPELINE_BOOK=1` write them down), so that the
+    /// (runs write them down unless `LEONIDA_PIPELINE_BOOK=0`), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
@@ -168,6 +179,17 @@ enum Command {
         /// (With --these: the process that puts them into the pipeline library.)
         #[arg(long, hide = true)]
         store: bool,
+    },
+    /// Write the shippable list of pipeline keys (`LEONIDA_PIPELINE_TAGS`): the keys of the data folders'
+    /// `pipeline-tags.txt`, with their settings, runs, compile times and flags, merged. Keys only: no shader,
+    /// no compiled pipeline, no record of the book is read.
+    #[cfg(windows)]
+    PipelineList {
+        /// The file to write (`pipeline-list.txt`).
+        out: PathBuf,
+        /// Pipeline cache folders (`cache-2/pipelines`), one per PC or run.
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -192,7 +214,7 @@ enum Command {
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(replay::Replay),
+    Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -255,6 +277,9 @@ fn main() -> Result<()> {
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     let renamed = leonida::apply_settings_names();
     leonida_core::logging::init("info");
+    // With the `tracy` feature, the profiler client (nothing without it).
+    leonida_tracy::start();
+    leonida_tracy::thread_name("leonida: main");
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if leonida_hle::modules::audio::capture::child() {
@@ -303,6 +328,13 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
         #[cfg(windows)]
+        Command::PipelineList { out, dirs } => {
+            let dirs: Vec<&std::path::Path> = dirs.iter().map(PathBuf::as_path).collect();
+            let n = leonida_hle::pipeline_tags::export(&dirs, &out).map_err(|e| anyhow::anyhow!("writing {}: {e}", out.display()))?;
+            println!("{n} pipeline keys written to {} (keys and their numbers only)", out.display());
+            Ok(())
+        }
+        #[cfg(windows)]
         Command::NvProfile { mb, remove, check, cache, exes } => {
             use leonida_gpu::nvprofile;
             let exes = nvprofile::exe_names(&exes);
@@ -344,13 +376,17 @@ fn main() -> Result<()> {
             // library in the process takes them (`LEONIDA_TITLE_RANGE`).
             #[cfg(windows)]
             leonida_gpu::title_range::keep();
+            // Early write-watched arena space in [2^37, 2^40) (`LEONIDA_LOW_EARLY_MB`) and
+            // low-window upload pool fallback when `title_range` is not holding the range.
+            #[cfg(windows)]
+            leonida_hle::reserve_upload_space();
             leonida_hle::runtime::set_title_args(title_args);
             // What this run was started with, in its log.
             leonida_hle::runtime::log_settings(&leonida::settings_line(std::env::vars(), &renamed));
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(options),
+        Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
     }
 }

@@ -31,7 +31,7 @@ pub const CHECK_ENV: &str = "LEONIDA_STREAMED_FINALS_CHECK";
 /// Whether the switch is on (read once).
 pub(crate) fn asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on(STREAMED_FINALS_ENV))
+    *ON.get_or_init(|| crate::switch::on(STREAMED_FINALS_ENV) || crate::event_memory::on())
 }
 
 /// A final range: title addresses `[start, end)` (for a streamed chunk, the address the GPU is given).
@@ -143,6 +143,23 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
     v
 }
 
+/// The classes of final ranges. Here every final range is a streamed resource's physical chunk
+/// (`crate::streamed`): the write-combined heap's buffers are not final ranges ([`docs/event-memory-gaps.md`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Class {
+    /// A streamed resource's physical chunk.
+    Streamed = 0,
+    /// A buffer of the write-combined heap (none are kept here).
+    #[allow(dead_code)]
+    WcHeap = 1,
+}
+
+/// Whether the byte at `at` lies in a final range of `class`.
+pub(crate) fn in_class(class: Class, at: usize) -> bool {
+    class == Class::Streamed && touches(at, at + 1) && !overlapping(&finals(), at, at + 1).is_empty()
+}
+
 /// Why final ranges stopped being final.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
@@ -151,6 +168,8 @@ pub(crate) enum Ended {
     Released,
     /// A write of ours: a file or storage read, a title copy, what shaders wrote put back.
     Written,
+    /// The title opened a write lock over it (`crate::bufobj`, counted there).
+    Opened,
 }
 
 /// Takes the final ranges sharing a byte with `[from, to)` out of the registry and counts them under `why`.
@@ -163,7 +182,7 @@ fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize, why: Op
         match why {
             Some(Ended::Released) => COUNTS[ENDED_BY_TITLE].fetch_add(1, Relaxed),
             Some(Ended::Written) => COUNTS[ENDED_BY_US].fetch_add(1, Relaxed),
-            None => 0,
+            Some(Ended::Opened) | None => 0,
         };
     }
 }

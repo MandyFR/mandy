@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::{AcqRel, Acq
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// The texture events' and the pieces' word to the descriptor layer, and the per-list maps' hasher.
+#[cfg(windows)]
+#[allow(dead_code)] // used by the texture block, not wired yet
+pub(crate) mod stage;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -171,7 +175,7 @@ fn pending_taken(bits: &mut Vec<u64>) -> Vec<u32> {
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
-fn mirror(handle: u64) {
+fn mirror(handle: u64, by: host::By) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -193,7 +197,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                host.mirror_by(index, handle, by);
             }
         }
     }
@@ -1151,7 +1155,7 @@ impl View {
     /// of resources or of memory) or memory the title placed a texture in:
     /// such views get host slots only for draws.
     #[cfg(windows)]
-    fn is_buffer(&self) -> bool {
+    pub(crate) fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
@@ -2116,6 +2120,42 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Textures the title fills and has stated written whose view a slot made inside a submission's drain was found to
+/// hold, with no host copy ([`stated_late`]): the next submission makes their copies. (Taken from the other PC port of
+/// the same title, GPL-3.0-or-later, credited in the README.)
+#[cfg(windows)]
+static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// A slot made inside a submission's drain holds a view of `resource`, a texture the title fills and has stated
+/// written, which has no host copy. Made there, the copy's fill (`crate::texevents` `object_made`) would be sent with
+/// the next submission, behind the lists this one sends: the slot waits ([`wait_for`]) and the next submission makes
+/// the copy, then the slot, then sends the fill ([`make_waiting`], `Host::object_send`). So does a slot whose write
+/// found no statement and whose texture was stated written before the slot was waiting: that statement found no slot
+/// (`host::HostHeap::mirror_by`).
+#[cfg(windows)]
+pub(crate) fn stated_late(resource: usize) {
+    STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()).push(resource);
+}
+
+/// Diagnostics, since the start: what the title's statements made (`crate::texevents`): host copies of textures the
+/// title fills made at a view's write because the title had stated them written, and such views found by a slot made
+/// inside a drain (left to the next submission); host copies made at a statement because slots waited for them are
+/// the fifth.
+#[cfg(feature = "diagnostics")]
+pub(crate) static MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "diagnostics")]
+pub(crate) const COPY_AT_WRITE: usize = 2;
+#[cfg(feature = "diagnostics")]
+pub(crate) const COPY_LEFT_BY_DRAIN: usize = 3;
+#[cfg(feature = "diagnostics")]
+pub(crate) const COPY_AT_STATEMENT: usize = 4;
+
+/// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
+#[cfg(windows)]
+pub(crate) fn waits(resource: usize) -> bool {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get(&resource).is_some_and(|slots| !slots.is_empty())
+}
+
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
@@ -2156,6 +2196,12 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
+    // The copies a drain left to this submission ([`stated_late`]), first: each making notes its texture made, for
+    // the slots below.
+    let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    for resource in stated {
+        crate::resource::host_copy_stated(resource as This);
+    }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
         let handles = WAITING
@@ -2199,13 +2245,236 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    // A view's slot is 32 bytes: with the event memory on, its record is eight words, the five after the first three
+    // zero for a view that carries nothing ([`Record::carried`]); a sampler's slot is 16 bytes.
+    let carried = (crate::event_memory::on() && !matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    write_words(handle, i, generation, carried);
     #[cfg(windows)]
-    crate::tablewrites::written(handle, 12);
+    mirror(handle, host::By::Write);
+}
+
+/// Writes the record words of view entry `i` of `generation` at `handle` (not 0), and tells the table writes: the
+/// three words of a record, or, in a view's slot (32 bytes) with the event memory on, with the five words `carried`
+/// after them ([`Record::carried`]). Differs from the model, which writes the eight words always (imposed: with the
+/// switch off the record stays three words, as before it).
+fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    // Counted in the record's guard word with the event memory on ([`writing`], read by [`read_record`]); without
+    // it nothing reads a record while it is written that a torn read could mislead (imposed fork, as the eight words).
+    let _writing = crate::event_memory::on().then(|| writing(handle));
+    match carried {
+        Some([a, b, c, d, e]) => {
+            // SAFETY: the handle is a view's descriptor slot, 32 bytes.
+            unsafe { (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, a, b, c, d, e]) };
+            #[cfg(windows)]
+            crate::tablewrites::written(handle, 32);
+        }
+        None => {
+            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+            unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+            #[cfg(windows)]
+            crate::tablewrites::written(handle, 12);
+        }
+    }
+}
+
+/// A view's record as [`write_words`] wrote it into its 32-byte slot (the event memory on): the words `i` and
+/// `generation`, and the five after them. Those carry the staging slot of the host view of a view of per-frame memory,
+/// made when the title made the view, or the address and length of the bytes of the fed heap such a view reads (no host
+/// view made), or the entry of a shader view of a placed texture or a mip handle (`stage::carry`), for a bind to name
+/// without a lookup; zero for any other view. The title's table fill copies a slot's 32 bytes whole and its device
+/// calls copy slots whole ([`copy_simple`]); bytes 12 to 32 are the layer's alone.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // read by the staged views, which come with the next steps of the views' port
+pub(crate) struct Record {
+    pub(crate) i: u32,
+    pub(crate) generation: u32,
+    pub(crate) carried: [u32; 5],
+}
+
+/// The record at `handle` (a slot of a view heap), if it names a view that is no constant buffer view (those name host
+/// memory of the draw's own): what a staged view is found by (`stage`).
+#[allow(dead_code)] // as [`Record`]
+pub(crate) fn staged_record(handle: u64) -> Option<Record> {
+    // (The handle is a view's descriptor slot the title passes back, 32 bytes.)
+    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Makes the host slot for the record at `handle` now, inside a submission's drain (`crate::texevents`: after the
+/// copy of what it shows is submitted, or once a slot held on what it showed may show it), or, on the thread that
+/// does it, as `crate::slotfree` gives a freed slot back to the title's pool: made [`host::By::Drain`].
+#[cfg(windows)]
+pub(crate) fn mirror_now(handle: u64) {
+    mirror(handle, host::By::Drain);
+}
+
+/// Makes the host slot behind `handle` null if it shows `texture`, a texture whose memory the title released, at the end
+/// of the slot's linger (`crate::texevents::lingered`), and the linger is still over (`HostHeap::unmake_shown`). True
+/// if it did.
+#[cfg(windows)]
+pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    with_view_slot(handle, |host, index| host.unmake_shown(index, handle, texture)).unwrap_or(false)
+}
+
+/// Makes the host slot for the record at `handle` again, whatever it was made from (a submission's drain: a slot that
+/// shows a loaded handle whose levels it sent), as `by` makes it.
+#[cfg(windows)]
+pub(crate) fn remake(handle: u64, by: host::By) {
+    let _ = with_view_slot(handle, |host, index| host.remake(index, handle, by));
+}
+
+/// `crate::slotfree` is about to give the view slot at `handle` back to the title's pool: a host slot that still
+/// holds a host resource is made from its record, which names no view (null), and lets the resource go
+/// ([`view_slot_return`] does it; its answer is not needed here).
+#[cfg(windows)]
+#[allow(dead_code)] // the texture block's, not wired yet
+pub(crate) fn view_slot_returning(handle: u64) {
+    let _ = view_slot_return(handle);
+}
+
+/// The record of `view`, a view of a mip handle (`crate::mips`), written at the title slot `handle`, as a texture
+/// event's ([`event_record`]).
+pub(crate) fn write_mip_view(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
+    event_record(handle, view);
+}
+
+/// The record of a texture event's `view` (a placed texture of `crate::texevents`, [`create_placed_srv`], or a view of a
+/// mip handle, [`write_mip_view`]) written at the title slot `handle`, its slot made at the next drain after the texture's
+/// copies (`mirror_now`).
+///
+/// The record is the slot's own (`crate::texevents::slot_writing`): a making judges a record of the registry by whether it
+/// is the slot's own or copied into it (`crate::texevents::hold`), so the record it reads and the slot's own record it
+/// compares with must be of one time. Every making holds the slot's lock from its read of the record to the end of its
+/// judgement ([`host::HostHeap::mirror`]); the record and its note are written under that lock
+/// ([`apart_from_makings`]).
+///
+/// Differs from the model: its record kind for a mip handle's view is a table entry here (`words_for`: the handle's
+/// address does not fit a placed view's record).
+fn event_record(handle: u64, view: View) {
+    let host = view.clone();
+    let [i, generation] = words_for(view);
+    let carried = crate::event_memory::on().then(|| stage::carry(&host, i, generation));
+    apart_from_makings(handle, || {
+        crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+        write_words(handle, i, generation, carried);
+    });
+    crate::texevents::slot_written(handle);
+}
+
+/// [`record`] of a view of placed memory with the event memory on: the record carries what a bind names without a
+/// lookup (`stage::carry`), and the slot is made now.
+fn placed_record(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
+    let host = view.clone();
+    let [i, generation] = words_for(view);
+    let carried = stage::carry(&host, i, generation);
+    write_words(handle, i, generation, Some(carried));
     #[cfg(windows)]
-    mirror(handle);
+    mirror(handle, host::By::Write);
+}
+
+/// Runs `f`, a write at `handle`, while no making of the slot's host slot runs: under its host heap's lock over the slot
+/// ([`host::HostHeap::apart`]), or at once where there is no host heap yet. `f` may take the texture registry's lock
+/// (after the slot's, as every making does).
+fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
+    let mut f = Some(f);
+    #[cfg(windows)]
+    if let Some(r) = with_view_slot(handle, |host, index| host.apart(index, f.take().expect("once"))) {
+        return r;
+    }
+    (f.take().expect("not run yet"))()
+}
+
+/// Guards against a torn read of a record (event memory on). A record is written by the title's threads (view
+/// creation, slot copies, the layer's own writes) while recording threads and the submitting thread read it to make
+/// host slots ([`staged_record`]); a reader that caught a write half done could pair one record's index with
+/// another's generation, and name the wrong view.
+///
+/// Each record address falls in one of [`GUARDS`] guard words, one cache line each (neighbouring 32-byte slots fall
+/// in neighbouring words). A writer adds 1 to the word before its stores ([`writing`]) and, when its guard drops,
+/// turns that 1 into one [`GUARD_DONE`]: the low bits count writes in progress, the high bits writes finished. A
+/// reader ([`read_record`]) takes a value with no write in progress, reads the words, and keeps them only if the
+/// guard word has not moved meanwhile; otherwise it reads again. Neither side takes a lock.
+///
+/// The title's own stores into a record are not counted: `crate::slotfree`'s pool writes one word over the tag, and
+/// the table fill moves a slot's 32 bytes in one store. Against those a reader is safe by reading the first 16 bytes
+/// (tag, index, generation) in one aligned 16-byte load ([`load_words`]).
+#[repr(align(128))]
+struct Guard(std::sync::atomic::AtomicU64);
+const GUARDS: usize = 64;
+static GUARD: [Guard; GUARDS] = [const { Guard(std::sync::atomic::AtomicU64::new(0)) }; GUARDS];
+/// One finished write in a guard word; the writes in progress count below it.
+const GUARD_DONE: u64 = 1 << 16;
+
+/// The guard word of the record at `handle`, by its 32-byte slot.
+fn guard_of(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
+    &GUARD[(handle >> 5) as usize % GUARDS].0
+}
+
+/// A write of a record in progress ([`writing`]); finished when dropped.
+pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        // Release: the record's stores are visible before the write counts as finished.
+        self.0.fetch_add(GUARD_DONE - 1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The layer is about to store into the record at `handle` until the returned guard drops; readers of its guard
+/// word retry meanwhile ([`Guard`]). Takes no lock: nothing may be waited on while the guard is held.
+pub(crate) fn writing(handle: u64) -> Writing {
+    use std::sync::atomic::{Ordering, fence};
+    let word = guard_of(handle);
+    word.fetch_add(1, Ordering::Relaxed);
+    // The count is visible before any store into the record.
+    fence(Ordering::Release);
+    Writing(word)
+}
+
+/// The first `N` words of the record at `handle` (3: tag, index and generation; 8: a view's whole record), all
+/// from one write of the layer's ([`Guard`]).
+pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    use std::sync::atomic::{Ordering, fence};
+    let word = guard_of(handle);
+    loop {
+        let seen = word.load(Ordering::Acquire);
+        if seen.is_multiple_of(GUARD_DONE) {
+            let words = load_words::<N>(handle);
+            // The record's loads complete before the guard word is checked again.
+            fence(Ordering::Acquire);
+            if word.load(Ordering::Relaxed) == seen {
+                return words;
+            }
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// The first `N` words at `handle`; where it is 16-byte aligned (the title's heap slots), in 16-byte loads, each
+/// a single access.
+fn load_words<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(target_arch = "x86_64")]
+    if handle.is_multiple_of(16) {
+        let mut words = [0u32; N];
+        for (k, chunk) in words.chunks_mut(4).enumerate() {
+            // SAFETY: within the slot (16 bytes at least, 32 for a whole view record) and aligned; a volatile
+            // 16-byte load is one access.
+            let four: [u32; 4] = unsafe {
+                std::mem::transmute(((handle + 16 * k as u64) as *const core::arch::x86_64::__m128i).read_volatile())
+            };
+            chunk.copy_from_slice(&four[..chunk.len()]);
+        }
+        return words;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u32; N]).read_unaligned() }
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -2284,8 +2553,7 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let words = record_words(handle);
     (words[0] == VIEW_TAG).then_some(words)
 }
 
@@ -2313,17 +2581,65 @@ fn view_of_words([tag, i, generation]: [u32; 3]) -> Option<View> {
     view_at(i, generation)
 }
 
+/// Diagnostics: what the record at a handle names ([`named`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) enum Named {
+    /// The handle is no slot of a shader-visible view heap.
+    Outside,
+    /// No record of ours: the record's first word (0 from the title's free of the slot until its pool has it back,
+    /// `crate::view_slot_return`).
+    None(u32),
+    /// A record of a view that has ended (its resource was released).
+    Ended,
+    View(View),
+}
+
+/// Diagnostics: what the record at `handle` names, for a reader of slot numbers the title wrote into data
+/// (`crate::tableslots`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn named(handle: u64) -> Named {
+    // (The record is read under the heap list's lock, which keeps the heap.)
+    let record = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)).and_then(|&(_, _, at)| {
+            // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the `SHADER_HEAPS` lock we hold here.
+            let heap = unsafe { &*(at as *const Heap) };
+            if heap.samplers() || heap.index(handle).is_none() {
+                return None;
+            }
+            // SAFETY: the handle is a descriptor slot of a live heap, at least 12 bytes.
+            Some(unsafe { (handle as *const [u32; 3]).read_unaligned() })
+        })
+    };
+    let Some([tag, i, generation]) = record else {
+        return Named::Outside;
+    };
+    if tag != VIEW_TAG {
+        return Named::None(tag);
+    }
+    view_at(i, generation).map_or(Named::Ended, Named::View)
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = record_words(handle);
     if tag != VIEW_TAG {
         return None;
     }
     view_at(i, generation)
+}
+
+/// The first three words of the record at `handle` (a descriptor slot the title passes back): through the record
+/// guard with the event memory on ([`read_record`]), as before without it (imposed fork: ours unchanged when off).
+pub(crate) fn record_words(handle: u64) -> [u32; 3] {
+    if crate::event_memory::on() {
+        return read_record::<3>(handle);
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u32; 3]).read_unaligned() }
 }
 
 /// A description of `N` words, if the title passes one.
@@ -2380,6 +2696,26 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = if placed_normal() { normal_placed(false, resource, desc) } else { (resource, desc) };
+        if crate::event_memory::on() {
+            // A mip handle where the address was: the view of the handle's texture (`crate::mips`).
+            if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+                crate::mips::view_of(&resource, &desc, handle, true);
+                return;
+            }
+            let view = View::Placed(false, resource, desc);
+            // A texture of `crate::texevents`: its levels go up now, and the slot is made after their copy, at the next
+            // submission.
+            if crate::texevents::takes(&view) {
+                crate::texevents::placed(&view);
+                if handle != 0 {
+                    event_record(handle, view);
+                }
+                return;
+            }
+            crate::texevents::left(&view);
+            placed_record(handle, view);
+            return;
+        }
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -2392,6 +2728,10 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = if placed_normal() { normal_placed(true, resource, desc) } else { (resource, desc) };
+        if crate::event_memory::on() {
+            placed_record(handle, View::Placed(true, resource, desc));
+            return;
+        }
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -2489,11 +2829,21 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
-        // SAFETY: both ranges are descriptor slots the title owns.
+        // With the event memory on, slot by slot, each write counted in the record guard ([`writing`]); from the
+        // last slot back where the destination overlaps the source past its start, as one copy of the range would.
         #[cfg(windows)]
-        unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
-        };
+        if crate::event_memory::on() {
+            let back = dst > src && dst < src + len;
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { crate::titlewrite::put((dst + at) as *mut u8, (src + at) as *const u8, step as usize) };
+            }
+        } else {
+            // SAFETY: both ranges are descriptor slots the title owns.
+            unsafe { crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize) };
+        }
         // SAFETY: as above.
         #[cfg(not(windows))]
         unsafe {
@@ -2503,7 +2853,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         crate::tablewrites::written(dst, len);
         #[cfg(windows)]
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror(dst + i * step, host::By::Write);
         }
     }
 }
@@ -2691,6 +3041,45 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn a_record_is_three_words_or_eight_with_what_it_carries() {
+        let mut slot = [0xAAAA_AAAAu32; 8];
+        write_words(slot.as_mut_ptr() as u64, 5, 7, None);
+        assert_eq!(slot, [VIEW_TAG, 5, 7, 0xAAAA_AAAA, 0xAAAA_AAAA, 0xAAAA_AAAA, 0xAAAA_AAAA, 0xAAAA_AAAA]);
+        write_words(slot.as_mut_ptr() as u64, 5, 7, Some([1, 2, 3, 4, 5]));
+        assert_eq!(slot, [VIEW_TAG, 5, 7, 1, 2, 3, 4, 5]);
+        let r = staged_record(slot.as_ptr() as u64).expect("a view's record");
+        assert_eq!((r.i, r.generation, r.carried), (5, 7, [1, 2, 3, 4, 5]));
+    }
+
+    /// A record read through its guard word is one write's, never parts of two, while another thread rewrites it.
+    #[test]
+    fn a_guarded_read_never_mixes_two_writes() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+        let slot = Box::leak(Box::new(Slot([0; 8])));
+        let at = slot.0.as_mut_ptr() as u64;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n = n.wrapping_add(1);
+                    let _writing = writing(at);
+                    // SAFETY: the leaked slot, written by this thread alone.
+                    unsafe { (at as *mut [u32; 8]).write_volatile([n; 8]) };
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            let words = read_record::<8>(at);
+            assert!(words.iter().all(|&w| w == words[0]), "a torn read: {words:?}");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+    }
 
     /// A round asked for ends one round, or with the switch every round asked for when it began.
     #[test]

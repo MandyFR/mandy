@@ -22,6 +22,10 @@
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod commit_breakdown;
+#[cfg(all(windows, feature = "aftermath"))]
+mod aftermath;
+#[cfg(all(windows, feature = "aftermath"))]
+mod pix;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -31,6 +35,8 @@ mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod shown;
 pub mod classes;
+#[cfg(windows)]
+mod compiler;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -43,6 +49,21 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+mod drivercache;
+#[cfg(windows)]
+mod cardzones;
+/// What the title records on this thread, for the card-time zones (`cardzones::title_records`): the title's
+/// phases around a stretch of its recording, as the model's application hooks them.
+#[cfg(windows)]
+pub use cardzones::title_records;
+
+/// The host queue `cardzones` numbers: the graphics queue. The copy queue
+/// has no lists and carries no timestamps.
+#[cfg(windows)]
+pub(crate) mod queues {
+    pub(crate) const GRAPHICS: usize = 0;
+}
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 mod mesh_fallback;
@@ -52,6 +73,8 @@ mod drops;
 mod rootcache;
 pub mod dxgi;
 pub mod fence;
+#[cfg(windows)]
+pub mod fillclose;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
@@ -117,9 +140,88 @@ mod port_journal;
 mod port;
 #[cfg(windows)]
 mod heap_twin;
+pub mod event_memory;
+#[cfg(windows)]
+#[allow(dead_code)] // until the pieces (`LEONIDA_EVENT_MEMORY`) take them
+mod made;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod hostmem;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod heaps;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod sparse;
+#[cfg(windows)]
+#[allow(dead_code)] // the model's calls not made here yet (pieces, ray tracing)
+pub mod pager;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod event_bilan;
+// Leonida: the texture block of the title's own announcements (`LEONIDA_EVENT_MEMORY`).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod mips;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod texevents;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod cardmem;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod texheap;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod pieces;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod slotfree;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod shows;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod titleviews;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod formatviews;
+#[cfg(windows)]
+#[allow(dead_code)]
+pub mod wcdemand;
+#[cfg(windows)]
+pub use hostmem::title_wc_heap;
+#[cfg(all(windows, feature = "diagnostics"))]
+#[allow(dead_code)]
+mod texlevels;
+#[cfg(all(windows, feature = "diagnostics"))]
+#[allow(dead_code)]
+mod nullviews;
+#[cfg(all(windows, feature = "diagnostics"))]
+#[allow(dead_code)]
+mod writers;
+pub(crate) mod regions;
+pub(crate) mod event_bufobj;
+pub mod wcheap;
+pub mod event_rootsize;
+#[cfg(windows)]
+mod objfeed;
+#[cfg(windows)]
+mod staging;
+#[cfg(windows)]
+mod copy_queue;
+pub mod copyback;
+#[cfg(windows)]
+mod barriers;
+#[cfg(windows)]
+mod heapfeed;
+mod askwhy;
 mod fresh_stats;
 #[cfg(windows)]
 pub mod view_slot_return;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod tableslots;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
@@ -129,6 +231,8 @@ mod land;
 pub mod list;
 #[cfg(windows)]
 pub mod nvprofile;
+// Leonida: LEONIDA_TEX_EVENTS=check, texture memory read against the title's streaming events (phase 0).
+pub mod texcheck;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -149,6 +253,11 @@ mod residency;
 mod low_commit;
 pub mod resource;
 pub mod root;
+pub mod rootsize;
+pub mod bufobj;
+pub mod heapevents;
+#[cfg(windows)]
+pub mod heap_feed;
 #[cfg(windows)]
 mod stretch;
 #[cfg(all(windows, feature = "dlss"))]
@@ -201,6 +310,12 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Reserves early write-watched arena space in [2^37, 2^40) and, when
+/// [`title_range::keep`] is not holding [4 GiB, 2^37 - 64 KiB), the low-window
+/// upload pool fallback; call after [`title_range::keep`] and before libraries
+/// load.
+#[cfg(windows)]
+pub use upload::reserve_space as reserve_upload_space;
 
 /// Leonida: the display's luminance `[min, max, max_full_frame]` in nits when `LEONIDA_HDR=1` and Windows shows
 /// the display in HDR (the title is then told HDR is enabled); `None` otherwise, and with the switch off the
@@ -255,6 +370,27 @@ pub fn heap_twin_wanted(kind: u32, size: usize) -> bool {
 #[cfg(windows)]
 pub fn title_heap_private(at: usize, len: usize) {
     heap_twin::heap_private(at, len);
+}
+
+/// The title reserved `size` bytes at `at` with allocation type `kind` in its 32-bit space (`xmem`): with
+/// `LEONIDA_EVENT_MEMORY`, the known graphics heap's part to be fed by the title's announcements is noted
+/// (`heapfeed`). Nothing without the switch.
+#[cfg(windows)]
+pub fn event_heap_reserved(kind: u32, at: usize, size: usize) {
+    heapfeed::reserved(kind, at, size);
+}
+
+/// The title reserved `size` bytes at `at` with these arguments of `XMemVirtualAlloc`: with `LEONIDA_EVENT_MEMORY`,
+/// the write-combined heap's and the GPU coherent reservations are noted for the buffer objects (`regions`).
+pub fn title_memory_reserved(at: usize, size: usize, kind: u32, flags: u64, protect: u32) {
+    regions::reserved(at, size, kind, flags, protect);
+}
+
+/// What the loader's detours of the title's announcements that its graphics heap is written call
+/// (`LEONIDA_EVENT_MEMORY`, `leonida_loader::heap_events`; each returns at once without the switch).
+#[cfg(windows)]
+pub mod event_feed {
+    pub use crate::heapfeed::{Event, Region, cards_own, flipped, hooked, on, regions, transient_pool, written};
 }
 
 #[cfg(windows)]

@@ -35,10 +35,17 @@ impl Console {
 }
 
 static SERIES_S: AtomicBool = AtomicBool::new(false);
+static CHOSEN: AtomicBool = AtomicBool::new(false);
 
 /// Set before the title starts.
 pub fn set(console: Console) {
     SERIES_S.store(console == Console::SeriesS, Ordering::Relaxed);
+    CHOSEN.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`set`] chose one (a process that runs no title, `leonida warm`, has none).
+pub fn chosen() -> bool {
+    CHOSEN.load(Ordering::Relaxed)
 }
 
 pub fn current() -> Console {

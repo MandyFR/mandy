@@ -316,6 +316,58 @@ minimum and maximum and an LDS count over the lanes that go on, a wave OR and `v
 data, the console threads of an 8 x 8 group: all as the console computes them. Not yet measured in
 the game (`LEONIDA_WATER_TRANSMISSION=1` with GPU timing).
 
+**The paired form beside the split one and a model of the console's wave (2026-12-02).** After
+the report that six heavy compute programs draw differently once named in `LEONIDA_PAIRED_FOR` (a
+stepped shadow on a wall, the eyebrows and a garment of a cut scene), the form was run beside the
+split one on an RTX 3090 (driver 610.88): hand-written programs (`paired/lane_tests.rs`,
+`paired/barrier_tests.rs`) and seeded random ones (`paired/fuzz_tests.rs`: ballots as numbers and
+through the 64-bit scalar operations, counts, ranks, first-lane and lane reads and writes, the
+compiler's DPP reductions and prefix sums, under lane branches, scalar branches and a loop the
+lanes leave apart, in groups of one to sixteen console waves), each against what a model of the
+console's 64 lanes stores. Three things the paired form did not keep, each failing before and
+passing now:
+
+- `v_writelane_b32` to a lane outside EXEC was lost. The instruction writes the lane it names
+  whatever EXEC is (`docs/design.md`, "Lane select"); the form guarded it as it guards a lane's
+  own write.
+- A program named in `LEONIDA_LDS_BOUNDS_EXEMPT` (the face programs) was held to its header's LDS
+  all the same: the form checks every access against the group's own array, so past the header a
+  read gave 0 and a write was dropped, which is what left the faces undrawn before the exemption.
+  Such a program has the group's 32 KiB in the paired form now (one whose header gives more is
+  refused, as before). None of the launcher's 44 paired programs is one of the 25: a face program
+  meets this only where it takes the paired form, named in the list, by `LEONIDA_PAIRED_LANES`, or
+  when the chain tries the form itself because no form before it took the program.
+- A group of several waves that uses all 32 KiB of LDS was refused for a counter dword the form
+  no longer keeps there.
+
+With these, 300 random programs store the model's dwords in the paired form, half of them without
+the split form's restrictions and half held to what the split form keeps too (141 of those 150
+match in the split form, which refuses the other 9). Hand-written programs show both forms exact
+for `s_bcnt1_i32_b64` and `s_ff1_i32_b64` of EXEC with its SCC, for `v_permlane16_b32` and
+`v_permlanex16_b32` with sources outside EXEC (`fi` 0 and 1) and for a DPP row mask; forward
+`ds_permute_b32` is refused by both. What the runs showed that is left as it is (none of it in
+`paired.rs`):
+
+- In the paired form a lane mask made of a 64-bit number whose dwords two instructions wrote (two
+  `s_mov_b32`, which is how a 64-bit constant is loaded) gives lanes 32 to 63 the low dword's bits:
+  the mask is named by its low dword and the high one is looked for beside it (`structure.rs`,
+  the shortcut in `mask`). With 5 and 0 in `s[18:19]`, `s_xor_b64 vcc, vcc, s[18:19]` turned lanes
+  32 and 34 as well as 0 and 2; the split form refused the same program ("an opaque lane mask").
+  Read back as a number (`s_mov_b32 s19, vcc_hi`), the high dword was 5 in both forms. Written by
+  one 64-bit instruction the number is taken whole.
+- In both forms `s_wqm_b64` gives every lane: an empty ballot became a full EXEC. And a source
+  lane outside EXEC is read as it is by a DPP16 operand with `fi` 0, where the console leaves the
+  lane unwritten (`bound_ctrl` 0) or reads 0 (`bound_ctrl` 1), and by `ds_swizzle_b32`, where the
+  console reads 0 (the rules `tools/crosslane_fuzz.py` and `docs/design.md`'s `ds_swizzle_b32` row
+  give, measured on RDNA 2).
+- The split form guards `v_writelane_b32` by EXEC, takes a lane select past 63 as it is (the
+  console its low six bits), and gives a lane that went its own way in a branch or a loop its own
+  value of a scalar or of SCC written there, where the console's wave has one. The compiler's
+  prefix sums (`row_shr` by 1, 2, 4 and 8, the rows joined by `v_readlane_b32`) come out wrong in
+  it inside a loop the lanes leave apart and, in a group of two waves, inside a branch in a branch.
+- In both forms a wave's sum of f32 values is joined in the host's order: the same bits in the two
+  forms, one unit in the last place off the console's tree in 5 of 8 cases tried.
+
 ## Group packing (`LEONIDA_GROUP_PACK`, off by default)
 
 The card's time barely moves between 1080p and 1440p and is far above what the instructions of
@@ -690,6 +742,45 @@ masked-twin pipeline was made, and #2821, after 5 to 46 minutes, both RTX 4070 S
 the report of #2789 whose run held 35 of these refusals): a driver that refuses the library's
 loads leaves a compile storm at every start, and what a removal there sits behind is worth a look
 with the notes above.
+
+## What driver 621.24 does with those places (2026-12-01)
+
+RTX 4090, driver 621.24 (32.0.16.2124), without the game, with the tests making their device on that
+card (`D3D12CreateDevice(None, ..)` takes the machine's Radeon iGPU otherwise, and then the NVIDIA
+branch of these tests never runs - see #2995):
+
+    cargo test -p leonida-gpu --features diagnostics --lib pipeline::places -- --ignored --nocapture
+
+**The places no longer follow the process.** `the_table_of_static_samplers` reads a sixteen-sampler
+root signature's places back, before and after three other static samplers have been made:
+
+    host:                places 0 to 15 hold [0, 1, 2, 3, …, 15]
+    host;make=22,20,21:  places 0 to 15 hold [0, 1, 2, 3, …, 15]
+    on 616.64:           [22, 20, 21, 0, 1, …, 12]
+
+Three samplers made first take no place in this list's table, so a list's samplers are numbered within
+the list and another run's order cannot move them. Four of the eight `#[ignore]`d tests fail here for
+that reason, and each is asserting 616.64: `a_stored_pipeline_reads_through_the_places_of_the_run_that_stored_it`
+reads `[[6, 7], [43, 44], [1, 2, 3]]` (its own) where it expects `[[45, 46], [43, 44], [40, 41, 42]]`
+(another run's), and `the_check_looks_at_every_kind_of_sampler` gets `places: "same", wrong: 0,
+read: [1, 2]` from a run that made fifty samplers before the host, where it expects `"differ"`.
+
+**What it costs**, store run first and then the run held against it, the child process run with two
+lists (`LEONIDA_PLACES_RUN`):
+
+    samplers   the check   loaded   wrong   read    places
+      25        75.0 ms    made      0      1, 2    same
+     320       257.8 ms    loaded    0      1, 2    same
+
+Some 0.62 ms for each sampler past the first few and about 60 ms that does not move, which is what one
+probe pipeline per listed sampler costs. The 25 is the title's own count (the note above); the 320 is
+the list `the_check_looks_at_every_kind_of_sampler` builds, and its 258 ms is what that list costs, not
+what a start of the title does. If places cannot differ, the check confirms what cannot be otherwise;
+`LEONIDA_LIBRARY_STATIC_SAMPLERS=0` skips it - for about **75 ms** of a start on this driver, not 258.
+
+**Not settled**: whether it is per root signature, per pipeline or per device with another rule (the
+test reads one list at a time), and it is one card. `the_table_of_static_samplers` models the driver's
+table and a model of a driver that changed has to be measured again, not relaxed.
 
 ## What is next
 

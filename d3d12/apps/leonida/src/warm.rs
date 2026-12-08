@@ -272,8 +272,14 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+/// A first run's cache has no pipelines folder yet (the game makes it), and the files below are opened in it.
+fn ensure_folder(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
     let dir = folder()?;
+    ensure_folder(&dir)?;
     if let Some(these) = these {
         return if store { store_these(&dir, &these) } else { make(&dir, &these) };
     }
@@ -289,6 +295,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
+    // `LEONIDA_PIPELINE_LEARN`: the pipelines the game learned (made, never created by the title) are numbered
+    // after the book's ([`known::learned_from`]).
+    let learned_from = if known::learn_on() { known::learned_from(&dir) } else { keys.len() };
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -318,7 +327,17 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    if schedule_on() {
+    if leonida_hle::pipeline_tags::on() {
+        // `LEONIDA_PIPELINE_TAGS=1`: the slow ones, those that stuttered, then the most drawn go first; the rest keep
+        // the order above, and the list's keys of other settings come last. Nothing is left out.
+        let ranker = leonida_hle::pipeline_tags::Ranker::of(&dir);
+        let last = ranker.arrange(&keys, &mut all);
+        say!(
+            "LEONIDA_PIPELINE_TAGS: {} keys in the list, settings {:04x}: slow and most drawn first, {last} pipelines of other settings last",
+            ranker.listed(),
+            leonida_hle::pipeline_tags::current()
+        );
+    } else if schedule_on() {
         let text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
         let ms = recorded_ms(&text);
         let split = all.partition_point(|&n| early.contains(keys[n].as_str()));
@@ -392,6 +411,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
+    if known::learn_on() {
+        let (held, to_make) = learned_counts(keys.len(), learned_from, &all);
+        say!("LEONIDA_PIPELINE_LEARN: {held} pipelines learned in the game are in the list, {to_make} of them to make");
+    }
+    let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -418,6 +442,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
                                 lock(&answered).insert(n);
+                                if there && n >= learned_from {
+                                    made_learned.fetch_add(1, Ordering::Relaxed);
+                                }
                                 let mut state = lock(&state);
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
@@ -487,6 +514,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if known::learn_on() {
+        say!("LEONIDA_PIPELINE_LEARN: {} made from the list of pipelines learned in the game", made_learned.into_inner());
+    }
     // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
     // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
     // under this name (with `again`: all of them, its cache was emptied); in the order they were made in.
@@ -508,6 +538,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     todo.truncate(limit.unwrap_or(usize::MAX));
     store_in_library(&dir, &fingerprint, &mark, &keys, &todo);
     Ok(())
+}
+
+/// How many of the `keys` pipelines known were learned in the game (those numbered from `learned_from` on), and
+/// how many of those `todo` holds.
+fn learned_counts(keys: usize, learned_from: usize, todo: &[usize]) -> (usize, usize) {
+    (keys.saturating_sub(learned_from), todo.iter().filter(|&&n| n >= learned_from).count())
 }
 
 /// Leonida: whether a pipeline goes through the library step: made here or kept there, not both unless `again`
@@ -584,9 +620,12 @@ fn without_twins(
 }
 
 /// Leonida: the keys `library-done.txt` notes in the pipeline library for this translation; none
-/// where the library's file is gone (one begun anew holds none of them).
+/// where the library's file is gone (one begun anew holds none of them). None either with the pipeline
+/// blobs on (`LEONIDA_PIPELINE_BLOBS`): their folder is the card's and the driver's, so a note says
+/// nothing of the blobs this one has; the store step passes over each pipeline whose blob is there
+/// (a look at its file), and makes the others.
 fn library_done(dir: &Path, fingerprint: &str) -> HashSet<String> {
-    if !dir.join("host-pipelines.bin").exists() {
+    if known::blobs_on() || !dir.join("host-pipelines.bin").exists() {
         return HashSet::new();
     }
     std::fs::read_to_string(dir.join("library-done.txt"))
@@ -1293,6 +1332,13 @@ d x
     }
 
     #[test]
+    fn learned_pipelines_are_counted_after_the_book() {
+        assert_eq!(learned_counts(10, 7, &[0, 6, 7, 9]), (3, 2));
+        assert_eq!(learned_counts(10, 10, &[0, 9]), (0, 0), "nothing learned");
+        assert_eq!(learned_counts(0, 0, &[]), (0, 0));
+    }
+
+    #[test]
     fn rounds_are_one_unless_asked_and_at_most_five() {
         assert_eq!(rounds_from(None), 1);
         assert_eq!(rounds_from(Some("")), 1);
@@ -1515,5 +1561,27 @@ d x
         let started = Instant::now();
         assert_eq!(run_fixture("inherited", Duration::from_secs(8)), (2, None));
         assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn ensure_folder_makes_keeps_and_names_the_path() {
+        let root = std::env::temp_dir().join(format!("leonida-warm-folder-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("pipelines");
+
+        // Fresh: made, parents included.
+        ensure_folder(&dir).unwrap();
+        assert!(dir.is_dir());
+        // Already there: left as it is.
+        std::fs::write(dir.join("warm-done.txt"), "x").unwrap();
+        ensure_folder(&dir).unwrap();
+        assert!(dir.join("warm-done.txt").is_file());
+        // A file in the way: the error says which path.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        let err = format!("{:#}", ensure_folder(&dir).unwrap_err());
+        assert!(err.contains(&format!("creating {}", dir.display())), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

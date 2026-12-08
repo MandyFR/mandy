@@ -357,7 +357,84 @@ pub(crate) fn release_held(all: bool) {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+    let one = lock(&RELEASING);
+    passes_held(all, one);
+}
+
+/// A look at what waiting queues hold from a thread that only checks
+/// whether something moved (the helper of flights in the air): with
+/// `LEONIDA_RELEASE_ASIDE=1` ([`release_aside`]) it does not wait while
+/// another thread looks, but leaves it a note ([`RECHECK`]) to look again
+/// once it is done. As [`release_held`]`(false)` otherwise.
+#[cfg(windows)]
+pub(crate) fn release_held_aside() {
+    if behind::on() || !release_aside() {
+        release_held(false);
+        return;
+    }
+    if lock(&WAITING).is_empty() {
+        return;
+    }
+    let _looking = crate::timeline::span("looking at what queues hold");
+    // (Before the try: a thread that holds the lock now and is past its
+    // last look sees the note in the loop of `passes_held`.)
+    RECHECK.store(true, Ordering::SeqCst);
+    let one = match RELEASING.try_lock() {
+        Ok(one) => one,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            RELEASES_ASIDE.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    passes_held(false, one);
+}
+
+/// Whether the helper of flights in the air goes on when another thread is
+/// looking at what queues hold, instead of waiting for it to finish
+/// (`LEONIDA_RELEASE_ASIDE=1`; off by default): the one looking looks again
+/// before it lets go. Fence signals, submissions, presents and a queue's last
+/// release still wait their turn. After the non-blocking speculative pass of
+/// another port of this build (measured there at 4-14 ms a frame of its
+/// submitting thread waiting for the same lock); not measured on this tree.
+/// Nothing changes with `LEONIDA_ASYNC_SUBMIT=1`, whose thread looks at
+/// what queues hold itself.
+#[cfg(windows)]
+fn release_aside() -> bool {
+    crate::asked!("LEONIDA_RELEASE_ASIDE")
+}
+
+/// A look [`release_held_aside`] left to the thread that held the lock.
+#[cfg(windows)]
+static RECHECK: AtomicBool = AtomicBool::new(false);
+
+/// Since the start: looks [`release_held_aside`] left to another thread.
+#[cfg(windows)]
+pub(crate) static RELEASES_ASIDE: AtomicU64 = AtomicU64::new(0);
+
+/// [`release_held`]'s passes, under `one` ([`RELEASING`]); again while
+/// [`release_held_aside`] left a note meanwhile and the lock is free.
+#[cfg(windows)]
+fn passes_held(all: bool, mut one: std::sync::MutexGuard<'static, ()>) {
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        pass_held(all);
+        drop(one);
+        if !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        one = match RELEASING.try_lock() {
+            Ok(one) => one,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            // (The thread that has it looks after its pass.)
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        };
+    }
+}
+
+/// [`release_held`]'s passes over the queues, with [`RELEASING`] held.
+#[cfg(windows)]
+fn pass_held(all: bool) {
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -397,6 +474,10 @@ pub(crate) fn release_held(all: bool) {
                         }
                     }
                     Held::Run(lists, order) => {
+                        #[cfg(feature = "diagnostics")]
+                        let _released = crate::heapfeed::Released::part();
+                        #[cfg(feature = "diagnostics")]
+                        let _submitting = crate::heapfeed::Submitting::to(q);
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
@@ -921,11 +1002,17 @@ extern "system" fn release(this: This) -> u32 {
     // of waiting queues with this one in it, so the queue is freed and taken
     // off the list between passes, never during one.
     #[cfg(windows)]
-    let _between = (!this.is_null() && object::refs(this) == 1).then(|| lock(&RELEASING));
+    let between = (!this.is_null() && object::refs(this) == 1).then(|| lock(&RELEASING));
     let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
     if left == 0 {
         lock(&WAITING).retain(|&q| q != this as usize);
+    }
+    // A look [`release_held_aside`] left while the lock was held here.
+    #[cfg(windows)]
+    if between.is_some() && RECHECK.load(Ordering::SeqCst) {
+        drop(between);
+        release_held(false);
     }
     left
 }
@@ -946,6 +1033,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if !this.is_null() && queue(this).kind == DIRECT {
         crate::fg::title_submits();
     }
+    // With `LEONIDA_EVENT_MEMORY=check`: the title queue this submission is made to, for the reads' report.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _submitting = crate::heapfeed::Submitting::to(this as usize);
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -1248,12 +1338,33 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The tally of a title occlusion query at this address
+    /// (`crate::query`, `LEONIDA_OCCLUSION=1`) as it stands then.
+    Tally(usize),
+    /// Into one of our own qwords (a tally), not title memory: this value.
+    OwnSet(u64),
+    /// Into one of our own qwords: the qword at this address of a mapped
+    /// read-back buffer the list keeps (a host segment's count) added.
+    OwnAdd(usize),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
+            Written::OwnSet(v) => {
+                // SAFETY: a tally of `crate::query`, aligned, which the list keeps.
+                unsafe { &*at.cast::<std::sync::atomic::AtomicU64>() }.store(v, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            Written::OwnAdd(from) => {
+                // SAFETY: a qword of a read-back mapping, written by the list that has run.
+                let n = unsafe { std::ptr::read_volatile(from as *const u64) };
+                // SAFETY: as above.
+                unsafe { &*at.cast::<std::sync::atomic::AtomicU64>() }.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            Written::Tally(from) => crate::query::tally(from),
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 let now = gpu_clock();
@@ -1275,6 +1386,8 @@ impl Written {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
         }
+        // Into the heap fed in the card's memory: it goes up to the card buffer too (`crate::heapfeed`).
+        crate::heapfeed::layer_wrote(at as usize, bytes);
     }
 }
 
@@ -1318,7 +1431,6 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }

@@ -109,6 +109,13 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// When the stats line was said last, in [`crate::host::coarse_ms`].
 static SAID_AT: AtomicU64 = AtomicU64::new(0);
 
+/// Diagnostics: whether the title freed the view slot at `handle` and the host has not looked at it again yet (a slot held
+/// back from the title's pool, as `crate::tableslots` says).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn waits(handle: u64) -> bool {
+    LINE.lock().unwrap_or_else(|e| e.into_inner()).times.contains_key(&handle)
+}
+
 /// How many view slots the host let go of since the start (a post of `LEONIDA_COMMIT_BREAKDOWN`).
 pub fn released() -> u64 {
     COUNT[RELEASED].load(Relaxed)
@@ -118,6 +125,21 @@ pub fn released() -> u64 {
 /// Called on any thread of the title; the slot is only noted.
 #[cfg(windows)]
 pub fn freed(handle: u64) {
+    // With `LEONIDA_EVENT_MEMORY` the slot is held back from the title's pool (`crate::slotfree`): the registry's hold on
+    // what the slot showed ends first, the record reads as no view, and the slot is pushed when no list can name it.
+    if crate::event_memory::on() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if !crate::slotfree::push_placed() {
+            WARNED.call_once(|| {
+                tracing::warn!("view slots are deferred but the push of the title's pool is not placed (slotfree): they stay held back");
+            });
+        }
+        let _ = std::panic::catch_unwind(|| {
+            crate::texevents::slot_freed(handle);
+            crate::slotfree::defer(handle);
+        });
+        return;
+    }
     if !on() {
         return;
     }

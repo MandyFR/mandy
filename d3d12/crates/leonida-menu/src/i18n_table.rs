@@ -256,6 +256,7 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("{n} compiling", ["{n} en compilation", "{n} compilando", "{n} a compilar", "{n} werden kompiliert"]),
     ("{n} threads", ["{n} threads", "{n} hilos", "{n} threads", "{n} Threads"]),
     ("HDR {n} nits", ["HDR {n} nits", "HDR {n} nits", "HDR {n} nits", "HDR {n} Nits"]),
+    ("not in effect: the title's band choice is not the layer's on this build", ["inactif : choix de bande du titre non remplacé dans cette version", "sin efecto: la elección de banda del juego no es la de la capa en esta versión", "sem efeito: a escolha de banda do jogo não é a da camada nesta build", "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt"]),
     ("Diagnostic mode: the game runs slower", ["Mode diagnostic : le jeu tourne plus lentement", "Modo diagnóstico: el juego va más lento", "Modo diagnóstico: o jogo corre mais devagar", "Diagnosemodus: Das Spiel läuft langsamer"]),
     // Leonida: the F1 menu's wording after leonida-notes' PROPOSITION_LIBELLES (06/12): player's words, one word per
     // idea in F1 and the launcher.

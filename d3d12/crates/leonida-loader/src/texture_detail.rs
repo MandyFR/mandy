@@ -23,6 +23,13 @@ const RVA: usize = 0x4F5_0520;
 const ENTRY: [u8; 5] = [0x45, 0x85, 0xC0, 0x74, 0x2C];
 
 static DROP: AtomicU32 = AtomicU32::new(0);
+/// Whether the title's band choice is this module's ([`place`] replaced it).
+static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the title's band choice was replaced, so the levels [`set`] takes off reach it.
+pub fn placed() -> bool {
+    PLACED.load(Ordering::Relaxed)
+}
 
 /// The levels asked for in [`TEXTURE_DETAIL_ENV`]'s value: `None` for what is not 0, 1 or 2.
 pub fn parse(text: &str) -> Option<u32> {
@@ -94,6 +101,7 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
         )
     };
     if placed {
+        PLACED.store(true, Ordering::Relaxed);
         set(levels);
     } else {
         tracing::warn!("{TEXTURE_DETAIL_ENV}={levels} does nothing: the title's band choice was not replaced");

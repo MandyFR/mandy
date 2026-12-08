@@ -188,11 +188,17 @@ def prop(obj, name):
     return obj.get(name) if hasattr(obj, "get") else getattr(obj, name)
 
 
+class Dictionary(dict):
+    def __init__(self, weak=False):
+        super().__init__()
+        self.weak = weak
+
+
 class VM:
     def __init__(self, abc, main):
         self.abc = abc
         self.main = ClassObject(self, abc.classes[main][1])
-        self.globals = {"Main": self.main}
+        self.globals = {"Main": self.main, "Dictionary": Dictionary}
         self.run(abc.classes[main][0], self.main, [])  # the static initialiser
 
     def run(self, method, this, args):
@@ -218,6 +224,11 @@ class VM:
                     stack.pop()
                 elif op == live.CONSTRUCTSUPER:
                     del stack[len(stack) - a[0] - 1:]
+                elif op == live.CONSTRUCT:
+                    argv = stack[len(stack) - a[0]:]
+                    del stack[len(stack) - a[0]:]
+                    cls = stack.pop()
+                    stack.append(cls(*argv))
                 elif op == live.RETURNVOID:
                     return None
                 elif op == live.LABEL:
@@ -225,16 +236,24 @@ class VM:
                 elif op == live.GETLEX:
                     stack.append(self.globals[name(a[0])])
                 elif op == live.GETPROPERTY:
-                    obj = stack.pop()
-                    if obj is None:
-                        raise Thrown("TypeError: null")
-                    stack.append(prop(obj, name(a[0])))
-                elif op == live.SETPROPERTY:
-                    value, obj = stack.pop(), stack.pop()
-                    if isinstance(obj, Child) and name(a[0]) == "visible":
-                        obj.visible = bool(value)
+                    if self.abc.multinames[a[0]][0] in (0x1B, 0x1C):
+                        key, obj = stack.pop(), stack.pop()
+                        stack.append(obj.get(key))
                     else:
-                        obj.set(name(a[0]), value)
+                        obj = stack.pop()
+                        if obj is None:
+                            raise Thrown("TypeError: null")
+                        stack.append(prop(obj, name(a[0])))
+                elif op == live.SETPROPERTY:
+                    if self.abc.multinames[a[0]][0] in (0x1B, 0x1C):
+                        value, key, obj = stack.pop(), stack.pop(), stack.pop()
+                        obj[key] = value
+                    else:
+                        value, obj = stack.pop(), stack.pop()
+                        if isinstance(obj, Child) and name(a[0]) == "visible":
+                            obj.visible = bool(value)
+                        else:
+                            obj.set(name(a[0]), value)
                 elif op in (live.CALLPROPERTY, live.CALLPROPVOID):
                     argv = stack[len(stack) - a[1]:]
                     del stack[len(stack) - a[1]:]
@@ -246,6 +265,8 @@ class VM:
                     stack.append(a[0] - 256 if a[0] > 127 else a[0])
                 elif op == live.PUSHSTRING:
                     stack.append(self.abc.text(a[0]))
+                elif op == live.PUSHTRUE:
+                    stack.append(True)
                 elif op == live.PUSHDOUBLE:
                     stack.append(struct.unpack("<d", self.abc.doubles[a[0]])[0])
                 elif op == live.MULTIPLY:
@@ -284,9 +305,9 @@ class VM:
         raise AssertionError("the method did not return")
 
 
-def hooked():
+def hooked(splits=None):
     abc = title_like_abc()
-    added = live.hook(abc)
+    added = live.hook(abc, splits)
     vm = VM(abc, abc.find_class(live.MAIN))
     ctor = abc.instances[abc.find_class("Main_Button_30")].iinit
     return abc, added, vm, ctor
@@ -338,7 +359,8 @@ class Code(unittest.TestCase):
         again = A.parse(abc.serialize())
         main = again.find_class(live.MAIN)
         names = [again.text(again.multinames[t.name][2]) for t in again.classes[main][1]]
-        self.assertEqual(names[-11:], ["lnLo", "lnFamily", "lnHi", "lnMade", "lnShown", "lnTickFn", "lnAddedFn",
+        self.assertEqual(names[-12:], ["lnLo", "lnFamily", "lnHi", "lnMade", "lnShown",
+                                       "lnTickFn", "lnAddedFn", "lnSplits",
                                        "lnShow", "lnInit", "lnTick", "lnAdded"])
         self.assertEqual(names[:len(N)], ["Button_%d" % n for n in N], "the title's constants stay first")
 
@@ -393,12 +415,13 @@ class Code(unittest.TestCase):
 
 
 class Behaviour(unittest.TestCase):
-    NAMES = [None, None, None, "p", None, None]  # bounds, two keyboard pieces, three pad pieces on top
+    NAMES = [None] * 6  # bounds, two unnamed keyboard shapes, three unnamed pad shapes on top
+    SPLITS = {n: 3 for n in N}
     PAD = [True, False, False, True, True, True]
     KEYS = [True, True, True, False, False, False]
 
     def test_a_new_prompt_shows_the_family_in_the_slot(self):
-        _, _, vm, ctor = hooked()
+        _, _, vm, ctor = hooked(self.SPLITS)
         vm.main.slots["lnFamily"] = 1.0
         pad = FakeSprite(self.NAMES)
         vm.run(ctor, pad, [])
@@ -415,7 +438,7 @@ class Behaviour(unittest.TestCase):
         self.assertEqual(other.shown(), self.PAD)
 
     def test_a_prompt_on_the_stage_follows_a_switch_and_one_off_it_stops_listening(self):
-        _, _, vm, ctor = hooked()
+        _, _, vm, ctor = hooked(self.SPLITS)
         vm.main.slots["lnFamily"] = 0.0
         s = FakeSprite(self.NAMES)
         vm.run(ctor, s, [])
@@ -446,7 +469,7 @@ class Behaviour(unittest.TestCase):
         self.assertIs(t.listeners["enterFrame"][0], s.listeners["enterFrame"][0])
 
     def test_nothing_is_changed_when_it_is_already_right(self):
-        _, _, vm, ctor = hooked()
+        _, _, vm, ctor = hooked(self.SPLITS)
         vm.main.slots["lnFamily"] = 2.0
         s = FakeSprite(self.NAMES)
         vm.run(ctor, s, [])
@@ -454,13 +477,13 @@ class Behaviour(unittest.TestCase):
         real = s.call
         s.call = lambda name, args: (calls.append(name), real(name, args))[1]
         s.dispatch("enterFrame")
-        self.assertNotIn("getChildIndex", calls, "the loop is skipped")
+        self.assertEqual(calls.count("getChildAt"), 2, "only the two state checks run, not the loop")
 
     def test_whatever_goes_wrong_the_prompt_is_still_made(self):
-        _, _, vm, ctor = hooked()
-        plain = FakeSprite([None, None, None])  # no named piece (children not made yet, or another sprite)
+        _, _, vm, ctor = hooked(self.SPLITS)
+        plain = FakeSprite([None, None])  # too few children (children not made yet, or another sprite)
         vm.run(ctor, plain, [])
-        self.assertEqual(plain.shown(), [True, True, True])
+        self.assertEqual(plain.shown(), [True, True])
         broken = FakeSprite(self.NAMES)
         broken.call = lambda name, args: (_ for _ in ()).throw(Thrown("broken"))
         vm.run(ctor, broken, [])  # caught inside lnInit
@@ -487,31 +510,31 @@ class Movie(unittest.TestCase):
         _, spare = live.room(self.data, self.base)
         self.assertGreater(spare, 0)
 
-    def test_every_sprite_holds_both_pictures_and_names_its_first_key(self):
+    def test_every_sprite_holds_both_pictures_and_records_its_split(self):
         movie = ps.Movie(compact=True)
         m, _ = ps.read_tags(self.data)
         ids = ps.exports_of(m)
         self.assertEqual(sorted(ids.values()), N)
         sprites = {struct.unpack_from("<H", body)[0]: body for code, body in m if code == 39}
         shapes = {struct.unpack_from("<H", body)[0] for code, body in m if code == 32}
+        body = [b for code, b in m if code == 82][0]
+        abc = A.parse(body[body.index(b"\0", 4) + 1:])
         for cid, n in ids.items():
             placed = []
-            for code, body in sprite_tags(sprites[cid]):
+            for code, tag_body in sprite_tags(sprites[cid]):
                 if code == 26:
-                    flags = body[0]
-                    depth, shape = struct.unpack_from("<HH", body, 1)
-                    # The name is the last field (no clip depth): its letter and a zero end the tag.
-                    name = body[-2:-1].decode() if flags & 0x20 and body[-1] == 0 else None
-                    placed.append((depth, shape, name))
+                    depth, shape = struct.unpack_from("<HH", tag_body, 1)
+                    placed.append((depth, shape))
             self.assertEqual([p[0] for p in placed], list(range(1, len(placed) + 1)), n)
-            named = [i for i, p in enumerate(placed) if p[2]]
-            self.assertEqual(len(named), 1, n)
-            self.assertEqual(placed[named[0]][2], live.FIRST_PAD)
             self.assertTrue({p[1] for p in placed} <= shapes)
             # The bounds, the keyboard drawing, then the PlayStation drawing on top (shape counts).
             keys = [i for i in glyphs().sprite(movie, n).items if i != live.bounds_shape_pc(movie, n)]
-            self.assertEqual(named[0], 1 + len(keys), n)
-            self.assertEqual(len(placed) - named[0], len(ps.build_sprite(movie, n).items) - 1, n)
+            expected_split = 1 + len(keys)
+            self.assertEqual(len(placed) - expected_split, len(ps.build_sprite(movie, n).items) - 1, n)
+            ctor = abc.body_of(abc.instances[abc.find_class("Main_Button_%d" % n)].iinit)
+            steps = live.walk(ctor.code)
+            pushbytes = [args[0] for _, op, args, _ in steps if op == live.PUSHBYTE]
+            self.assertIn(expected_split, pushbytes, n)
 
     def test_the_added_code_is_in_the_movie(self):
         m, _ = ps.read_tags(self.data)

@@ -457,6 +457,7 @@ fn start() {
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("leonida-list");
+            leonida_tracy::thread_name(&format!("leonida-list-{i}"));
             crate::queue::no_drain_here();
             loop {
                 if parked(i, threads) {
@@ -595,8 +596,6 @@ plain! {
     GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
-    COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
-    GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
     SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
@@ -646,6 +645,29 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const UPSCALE: u64 = after(17);
 const EXTERNAL: u64 = after(18);
+const COMPUTE_VIEW: u64 = after(19);
+const GRAPHICS_VIEW: u64 = after(20);
+
+/// Root views: the engine's size for the view is taken on the title's thread, where its setter ran
+/// (`crate::rootsize::bound`), and written down with the call.
+extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+    let size = crate::rootsize::bound(true, address);
+    front(this).put(COMPUTE_VIEW, &[u64::from(slot), address, size]);
+}
+extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+    let size = crate::rootsize::bound(false, address);
+    front(this).put(GRAPHICS_VIEW, &[u64::from(slot), address, size]);
+}
+/// Root shader resource views: as above, with the size the engine's setter stored for the view
+/// (`crate::event_rootsize`) taken first.
+extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+    let size = state::srv_size(true, address);
+    front(this).put(COMPUTE_VIEW, &[u64::from(slot), address, size]);
+}
+extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+    let size = state::srv_size(false, address);
+    front(this).put(GRAPHICS_VIEW, &[u64::from(slot), address, size]);
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -943,6 +965,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
             }
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+            COMPUTE_VIEW => state::compute_view_sized(list, w[0] as u32, w[1], w[2]),
+            GRAPHICS_VIEW => state::graphics_view_sized(list, w[0] as u32, w[1], w[2]),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
@@ -1056,8 +1080,8 @@ const MINE: [(usize, *const ()); 50] = [
     (40, graphics_constants as *const ()),
     (41, compute_view as *const ()),
     (42, graphics_view as *const ()),
-    (43, compute_view as *const ()),
-    (44, graphics_view as *const ()),
+    (43, compute_srv as *const ()),
+    (44, graphics_srv as *const ()),
     (45, compute_view as *const ()),
     (46, graphics_view as *const ()),
     (47, index_buffer as *const ()),
