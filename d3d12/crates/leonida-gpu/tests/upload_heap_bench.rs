@@ -13,6 +13,17 @@
 //! median of 20 tries, in GB/s (10^9 bytes a second, as `tests/heap_probe.rs`
 //! counts them) and in milliseconds.
 //!
+//! A second write pass, reported on a `stream` line below each heap's `memcpy`
+//! line, writes the same 16 MiB with non-temporal stores aligned on cache lines
+//! (AVX2 `_mm256_stream_si256` when the CPU has AVX2, otherwise SSE2
+//! `_mm_stream_si128`, then `_mm_sfence`). It skips the read-for-ownership of a
+//! normal store and leaves nothing of the destination in the cache. The source
+//! is the same in-process 16 MiB and stays warm from the `memcpy` tries, so this
+//! line measures the store side alone. Median of 20 tries too.
+//!
+//! The test runs in an optimized build as
+//! `cargo test --release -p leonida-gpu --test upload_heap_bench -- --ignored --nocapture`.
+//!
 //! The device is made on the first hardware adapter DXGI lists for high
 //! performance, and the test prints its name and vendor id so a number says
 //! which card answered. Without GPU upload heaps (driver or no resizable BAR)
@@ -45,6 +56,8 @@ struct Card {
 struct Row {
     write_gbs: f64,
     write_ms: f64,
+    stream_gbs: f64,
+    stream_ms: f64,
     read_gbs: f64,
     read_ms: f64,
 }
@@ -72,6 +85,68 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn gbs(bytes: u64, seconds: f64) -> f64 {
     bytes as f64 / seconds / 1e9
+}
+
+/// Writes every byte of `host` into `data` with AVX2 non-temporal stores, 32
+/// bytes at a time, then an `sfence` so the writes have drained before the
+/// caller's clock stops.
+///
+/// # Safety
+/// `data` must map at least `host.len()` bytes, be 32-byte aligned, and have no
+/// GPU work running over it. The CPU must support AVX2 (the caller checks).
+#[target_feature(enable = "avx2")]
+unsafe fn stream_avx2(data: *mut u8, host: &[u8]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256, _mm_sfence};
+    let mut off = 0;
+    // SAFETY: the caller guarantees `data` covers `host.len()` bytes and is
+    // 32-byte aligned; `off + 32 <= host.len()` keeps the load in bounds.
+    unsafe {
+        while off + 32 <= host.len() {
+            let v: __m256i = _mm256_loadu_si256(host.as_ptr().add(off).cast());
+            _mm256_stream_si256(data.add(off).cast(), v);
+            off += 32;
+        }
+        // SAFETY: `data` also covers these tail bytes (16-byte stores need 16).
+        if off + 16 <= host.len() {
+            stream_tail(data.add(off), host.as_ptr().add(off), host.len() - off);
+        }
+        _mm_sfence();
+    }
+}
+
+/// Writes `len` bytes of `src` into `dst` with SSE2 non-temporal stores, one
+/// 16-byte store per step and a plain store for any trailing bytes.
+///
+/// # Safety
+/// `dst` must map `len` bytes, be 16-byte aligned, and have no GPU work running.
+unsafe fn stream_tail(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::x86_64::{_mm_loadu_si128, _mm_stream_si128};
+    let mut off = 0;
+    // SAFETY: `dst` covers `len` bytes and is 16-byte aligned; bounds checked.
+    unsafe {
+        while off + 16 <= len {
+            let v = _mm_loadu_si128(src.add(off).cast());
+            _mm_stream_si128(dst.add(off).cast(), v);
+            off += 16;
+        }
+        std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off);
+    }
+}
+
+/// Writes `host` into `data` with non-temporal stores: AVX2 when the CPU has
+/// it, SSE2 otherwise, followed by an `sfence`.
+///
+/// # Safety
+/// `data` must map at least `host.len()` bytes, be 64-byte aligned, and have no
+/// GPU work running over it.
+unsafe fn stream_write(data: *mut u8, host: &[u8]) {
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was just detected on this CPU; the other bounds hold.
+        unsafe { stream_avx2(data, host) };
+    } else {
+        // SAFETY: SSE2 is baseline on x86_64; the other bounds hold.
+        unsafe { stream_tail(data, host.as_ptr(), host.len()) };
+    }
 }
 
 /// The first hardware adapter by performance, or `None`.
@@ -216,6 +291,24 @@ fn bench(
     }
     std::hint::black_box(&writes);
 
+    // One untimed non-temporal pass, so its TLB entry and code path are warm
+    // before the timed tries (the destination pages are already resident from
+    // the `memcpy` warm-up above).
+    // SAFETY: as for the `memcpy`: `data` maps `WRITE_SIZE` bytes, is 64 KiB
+    // aligned from `Map`, and no GPU work is running on the buffer.
+    unsafe { stream_write(data, host) };
+
+    // Non-temporal stores skip the destination read-for-ownership; `host` stays
+    // warm from the `memcpy` tries, so this is the store side alone.
+    let mut streams = Vec::with_capacity(TRIALS);
+    for _ in 0..TRIALS {
+        let t = Instant::now();
+        // SAFETY: as above.
+        unsafe { stream_write(data, host) };
+        streams.push(t.elapsed().as_secs_f64());
+    }
+    std::hint::black_box(&streams);
+
     // SAFETY: as above, `READ_SIZE` <= `WRITE_SIZE`.
     unsafe { std::ptr::copy_nonoverlapping(data, read_host.as_mut_ptr(), READ_SIZE as usize) };
 
@@ -242,10 +335,13 @@ fn bench(
     unsafe { buffer.Unmap(0, None) };
 
     let write = median(writes);
+    let stream = median(streams);
     let read = median(reads);
     Some(Row {
         write_gbs: gbs(WRITE_SIZE, write),
         write_ms: write * 1e3,
+        stream_gbs: gbs(WRITE_SIZE, stream),
+        stream_ms: stream * 1e3,
         read_gbs: gbs(READ_SIZE, read),
         read_ms: read * 1e3,
     })
@@ -276,7 +372,7 @@ fn upload_heaps_cpu_copy() {
     let mut host = vec![0xa5u8; WRITE_SIZE as usize];
     let mut read_host = vec![0u8; READ_SIZE as usize];
     println!(
-        "{:<10} {:>10} {:>12} {:>10} {:>12}",
+        "{:<18} {:>10} {:>10} {:>10} {:>10}",
         "heap", "write GB/s", "write ms", "read GB/s", "read ms"
     );
     for (label, heap, state) in [
@@ -292,11 +388,21 @@ fn upload_heaps_cpu_copy() {
         ),
     ] {
         match bench(&card.device, label, heap, state, &mut host, &mut read_host) {
-            Some(r) => println!(
-                "{:<10} {:>10.2} {:>12.2} {:>10.2} {:>12.3}",
-                label, r.write_gbs, r.write_ms, r.read_gbs, r.read_ms
-            ),
-            None => println!("{label:<10} unavailable (the heap or its mapping could not be made)"),
+            Some(r) => {
+                println!(
+                    "{:<18} {:>10.2} {:>10.2} {:>10.2} {:>10.3}",
+                    label, r.write_gbs, r.write_ms, r.read_gbs, r.read_ms
+                );
+                println!(
+                    "{:<18} {:>10.2} {:>10.2} {:>10} {:>10}",
+                    format!("{label} stream"),
+                    r.stream_gbs,
+                    r.stream_ms,
+                    "-",
+                    "-"
+                );
+            }
+            None => println!("{label:<18} unavailable (the heap or its mapping could not be made)"),
         }
     }
     std::hint::black_box(&host);
