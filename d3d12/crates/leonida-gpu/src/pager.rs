@@ -287,7 +287,7 @@ fn lower_budget() {
             );
         }
     }
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let asked = ASKED.load(Relaxed) & !(PAGE as u64 - 1);
     if asked == 0 {
         return;
     }
@@ -344,7 +344,7 @@ fn lower_budget() {
 fn lowered(own: u64, asked: u64, categories: [u64; CATEGORIES]) -> [u64; CATEGORIES] {
     let mut lowered = [0u64; CATEGORIES];
     for (at, &budget) in categories.iter().enumerate() {
-        lowered[at] = ((u128::from(budget) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+        lowered[at] = ((u128::from(budget) * u128::from(asked) / u128::from(own)) as u64) & !(PAGE as u64 - 1);
     }
     lowered
 }
@@ -1377,8 +1377,8 @@ mod tests {
         let before = [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(|mb| mb * MIB);
         let after = lowered(6236 * MIB, 2500 * MIB, before);
         // The run's line, in MB: 743.6, 98.6, 80.1, 32.1, 40.1, 25.6, 3.2, 25.6, 0.4, 0.0 — and in bytes here,
-        // not in pages: a 4 KiB alignment (`& !0xFFF`) or any other leaves the page counts below unchanged, so
-        // the bytes are what this test must hold.
+        // not in pages: a 4 KiB alignment (`& !0xFFF`) divides to the same page counts, so only the bytes hold
+        // what the test is about.
         assert_eq!(
             after,
             [779_747_328, 103_350_272, 84_017_152, 33_619_968, 42_008_576, 26_869_760, 3_342_336, 26_869_760, 393_216, 0]
@@ -1393,7 +1393,7 @@ mod tests {
         let after = lowered(6236 << 20, 2500 << 20, before);
         assert_eq!(after[0], 0, "none stays none");
         assert_eq!(after[1], 0, "40 KiB of a 64 KiB page is none");
-        assert!(after.iter().all(|&b| b % 65536 == 0), "{after:?}");
+        assert!(after.iter().all(|&b| b % PAGE as u64 == 0), "{after:?}");
         for (i, &was) in before.iter().enumerate() {
             assert!(after[i] <= was, "raised budget {i}: {was} -> {}", after[i]);
         }
