@@ -14121,7 +14121,10 @@ fn split_line(frames: f64) {
     }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
-         written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
+         written, {:.0} askings refused); {:.0} questions about holes ({:.0} asked again by refreshes: {:.0} in placeholders, \
+         {:.0} in plain reservations ({:.0} of views), {:.0} free, {:.0} no hole any more; {:.0} the block's last answer again; \
+         LEONIDA_HOLES_KEPT is {}: {:.0} blocks held, {:.0} asked looking at the held blocks (each once in {} frames), {:.0} \
+         found filled with nobody telling, {:.0} asked again under the lock); view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
          as they were, {:.1} MB to go up in {:.0} runs (LEONIDA_SEND_CHANGED)",
@@ -14131,6 +14134,19 @@ fn split_line(frames: f64) {
         a[12],
         a[10],
         a[9],
+        a[13] + a[14] + a[15] + a[16],
+        a[14],
+        a[15],
+        a[18],
+        a[16],
+        a[13],
+        a[17],
+        crate::watch::holes_kept_name(),
+        a[19],
+        a[22],
+        crate::watch::holes_look_every(),
+        a[20],
+        a[21],
         a[2],
         a[3],
         a[4],
@@ -18855,6 +18871,41 @@ mod refresh_tests {
         }
     }
 
+    /// Title memory of `blocks` pages in a view of a section reserved (`SEC_RESERVE`, as `xmem` makes its page pool),
+    /// every fourth page not committed: holes in a plain reservation, no placeholders.
+    fn with_reserved_holes(blocks: usize) -> usize {
+        use windows_sys::Win32::System::Memory::SEC_RESERVE;
+        let len = blocks * PAGE;
+        // SAFETY: a section of our own, its view, and commits in it.
+        unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (len >> 32) as u32,
+                len as u32,
+                std::ptr::null(),
+            );
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+            assert_ne!(at, 0);
+            for block in (0..blocks).filter(|b| b % 4 != 3) {
+                assert!(
+                    !VirtualAlloc(
+                        (at + block * PAGE) as *const _,
+                        PAGE,
+                        MEM_COMMIT,
+                        PAGE_READWRITE
+                    )
+                    .is_null()
+                );
+            }
+            crate::title_memory_section(section as usize, len as u64, true);
+            crate::title_memory_remapped(at, len);
+            crate::title_memory_view(at, len, section as usize, 0);
+            at
+        }
+    }
+
     fn memory(len: usize) -> *mut u8 {
         // SAFETY: a plain allocation.
         unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() }
@@ -19413,9 +19464,15 @@ mod refresh_tests {
         const EACH: usize = 224 << 10;
         const BIG: usize = 174 << 20;
         let watched = title(3000 * EACH, false);
-        // `LEONIDA_BENCH_HOLES=0`: views without holes.
-        let holes = std::env::var_os("LEONIDA_BENCH_HOLES").is_none_or(|v| v != "0");
-        let views = if holes { with_holes(1400 * EACH / PAGE) } else { title(1400 * EACH, true) };
+        // `LEONIDA_BENCH_HOLES=0`: views without holes; `=reserved`: holes in a plain reservation, not placeholders
+        // (what `LEONIDA_HOLES_KEPT=all` holds, and `1` does not).
+        let bench = std::env::var("LEONIDA_BENCH_HOLES").ok();
+        let holes = bench.as_deref() != Some("0");
+        let views = match bench.as_deref() {
+            Some("0") => title(1400 * EACH, true),
+            Some("reserved") => with_reserved_holes(1400 * EACH / PAGE),
+            _ => with_holes(1400 * EACH / PAGE),
+        };
         let there = |at: usize| !holes || (at - views) / PAGE % 4 != 3;
         let big = title(BIG, true);
         // SAFETY: the test's own memory.
