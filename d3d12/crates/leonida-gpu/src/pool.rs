@@ -1393,3 +1393,7 @@ mod tests {
         assert!(!UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&raw));
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "staging_prefix_fence_readback.rs"]
+mod staging_prefix_fence_readback;
