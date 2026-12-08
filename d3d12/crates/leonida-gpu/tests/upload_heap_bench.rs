@@ -1,0 +1,235 @@
+//! CPU write and read rates of a 16 MiB buffer in a GPU upload heap next to
+//! the same buffer in an upload heap, without the game (not run by default:
+//! `cargo test -p leonida-gpu --test upload_heap_bench -- --ignored --nocapture`).
+//!
+//! Each heap gets a committed buffer of 16 MiB, mapped whole. Per try a
+//! sequential `memcpy` of 16 MiB goes from the process's memory into the
+//! mapping; then 1 MiB comes back out of the mapping into the process. Both
+//! are the median of 20 tries, in GB/s (10^9 bytes a second, as
+//! `tests/heap_probe.rs` counts them) and in milliseconds.
+//!
+//! The device is made on the first hardware adapter DXGI lists for high
+//! performance, and the test prints its name and vendor id so a number says
+//! which card answered. Without GPU upload heaps (driver or no resizable BAR)
+//! it prints `GPUUploadHeapSupported: false` and returns.
+//!
+//! No game files, no shaders: only the host's D3D12 runtime.
+#![cfg(windows)]
+
+use std::time::Instant;
+
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::*;
+
+const MIB: u64 = 1 << 20;
+/// The buffer each heap holds, and the CPU write pass over it.
+const WRITE_SIZE: u64 = 16 * MIB;
+/// The CPU read pass out of each mapping.
+const READ_SIZE: u64 = MIB;
+const TRIALS: usize = 20;
+
+struct Card {
+    device: ID3D12Device,
+}
+
+/// One heap's measured rates.
+struct Row {
+    write_gbs: f64,
+    write_ms: f64,
+    read_gbs: f64,
+    read_ms: f64,
+}
+
+fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    }
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+fn gbs(bytes: u64, seconds: f64) -> f64 {
+    bytes as f64 / seconds / 1e9
+}
+
+/// The first hardware adapter by performance, or `None`.
+fn open_card() -> Option<Card> {
+    // SAFETY: plain creation; every out pointer is a live local.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                i,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
+                && let Some(device) = device
+            {
+                let name = String::from_utf16_lossy(&desc.Description);
+                println!(
+                    "adapter: {} (vendor {:#06x}, {} MiB dedicated)",
+                    name.trim_end_matches('\0'),
+                    desc.VendorId,
+                    desc.DedicatedVideoMemory / MIB as usize
+                );
+                return Some(Card { device });
+            }
+        }
+        None
+    }
+}
+
+/// A committed buffer of `WRITE_SIZE` bytes in `heap`, in `state`.
+fn committed(
+    device: &ID3D12Device,
+    heap: D3D12_HEAP_TYPE,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a buffer over `WRITE_SIZE` bytes.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: heap,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &buffer_desc(WRITE_SIZE),
+                state,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+    }
+    buffer
+}
+
+/// Maps a buffer of `heap`, writes `WRITE_SIZE` and reads `READ_SIZE` from the
+/// CPU, and returns both medians.
+fn bench(
+    device: &ID3D12Device,
+    heap: D3D12_HEAP_TYPE,
+    state: D3D12_RESOURCE_STATES,
+    host: &mut [u8],
+    read_host: &mut [u8],
+) -> Option<Row> {
+    let buffer = committed(device, heap, state)?;
+    let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a CPU-visible buffer, mapped whole for the CPU's passes.
+    unsafe { buffer.Map(0, None, Some(&mut p)) }.ok()?;
+    let data = p.cast::<u8>();
+
+    // An untimed pass first, so the mapping's first touch (page tables,
+    // write-combined setup) is not one of the 20 tries.
+    // SAFETY: `data` maps `WRITE_SIZE` bytes and `host` holds as many; no GPU
+    // work is running on the buffer.
+    unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), data, WRITE_SIZE as usize) };
+
+    let mut writes = Vec::with_capacity(TRIALS);
+    for _ in 0..TRIALS {
+        let t = Instant::now();
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), data, WRITE_SIZE as usize) };
+        writes.push(t.elapsed().as_secs_f64());
+    }
+    std::hint::black_box(&writes);
+
+    // SAFETY: as above, `READ_SIZE` <= `WRITE_SIZE`.
+    unsafe { std::ptr::copy_nonoverlapping(data, read_host.as_mut_ptr(), READ_SIZE as usize) };
+
+    let mut reads = Vec::with_capacity(TRIALS);
+    for _ in 0..TRIALS {
+        let t = Instant::now();
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(data, read_host.as_mut_ptr(), READ_SIZE as usize) };
+        reads.push(t.elapsed().as_secs_f64());
+    }
+    std::hint::black_box(&read_host);
+    // SAFETY: mapped above and the CPU is done with it.
+    unsafe { buffer.Unmap(0, None) };
+
+    let write = median(writes);
+    let read = median(reads);
+    Some(Row {
+        write_gbs: gbs(WRITE_SIZE, write),
+        write_ms: write * 1e3,
+        read_gbs: gbs(READ_SIZE, read),
+        read_ms: read * 1e3,
+    })
+}
+
+#[test]
+#[ignore = "measures the PC's adapter; run by hand with --ignored --nocapture"]
+fn upload_heaps_cpu_copy() {
+    let Some(card) = open_card() else {
+        println!("no hardware D3D12 adapter: skipped");
+        return;
+    };
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: writes `options` of the given size.
+    let support = unsafe {
+        card.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    let supported = support.is_ok() && options.GPUUploadHeapSupported.as_bool();
+    println!("D3D12_OPTIONS16.GPUUploadHeapSupported: {supported}");
+    if !supported {
+        return;
+    }
+
+    let mut host = vec![0xa5u8; WRITE_SIZE as usize];
+    let mut read_host = vec![0u8; READ_SIZE as usize];
+    println!(
+        "{:<10} {:>10} {:>12} {:>10} {:>12}",
+        "heap", "write GB/s", "write ms", "read GB/s", "read ms"
+    );
+    for (label, heap, state) in [
+        (
+            "UPLOAD",
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        ),
+        (
+            "GPU_UPLOAD",
+            D3D12_HEAP_TYPE_GPU_UPLOAD,
+            D3D12_RESOURCE_STATE_COMMON,
+        ),
+    ] {
+        match bench(&card.device, heap, state, &mut host, &mut read_host) {
+            Some(r) => println!(
+                "{:<10} {:>10.2} {:>12.2} {:>10.2} {:>12.3}",
+                label, r.write_gbs, r.write_ms, r.read_gbs, r.read_ms
+            ),
+            None => println!("{label:<10} unavailable (the heap or its mapping could not be made)"),
+        }
+    }
+    std::hint::black_box(&host);
+}
