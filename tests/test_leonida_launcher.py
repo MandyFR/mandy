@@ -5178,5 +5178,37 @@ class StopMarkerTest(unittest.TestCase):
             self.assertEqual(popen.call_args.kwargs["env"]["LEONIDA_STOP_MARKER"], launcher.STOP_MARKER)
 
 
+class ShaderHeapAskAgainTests(unittest.TestCase):
+    # A player who said No to the shader heap prompt was never asked again: only deleting
+    # %LOCALAPPDATA%\Leonida\nv-heap-declined.txt by hand brought the question back.
+    def test_ask_again_removes_the_no(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            launcher.nv_heap_decline()
+            self.assertTrue(os.path.isfile(launcher.nv_heap_mark()))
+            self.assertTrue(launcher.nv_heap_ask_again())
+            self.assertFalse(os.path.exists(launcher.nv_heap_mark()))
+
+    def test_ask_again_without_a_no(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            self.assertFalse(launcher.nv_heap_ask_again())
+
+    def test_the_tools_page_has_the_button_in_every_language(self):
+        source = Path(launcher.__file__).read_text(encoding="utf-8")
+        self.assertIn('t("Ask again about NVIDIA shader memory")', source)
+        # The question is a warning with Yes as the default button (a player said No and lost the device, 08/12).
+        self.assertIn('icon="warning", default="yes")', source)
+        for lang in ("de", "es", "fr", "pt"):
+            table = json.loads((Path(launcher.__file__).parent / "launcher_i18n" / f"{lang}.json").read_text(
+                encoding="utf-8"))
+            for text in ("IMPORTANT: NVIDIA shader memory",
+                         "Not raised: a lost device (0x887A0005) is to be expected, above all with ray tracing.\n\nTo be "
+                         "asked again: Tools > Ask again about NVIDIA shader memory.",
+                         "Ask again about NVIDIA shader memory",
+                         "Brings back the question about raising NVIDIA's shader memory at the next PLAY",
+                         "The next PLAY asks again about NVIDIA's shader memory.",
+                         "Mandy was not told No: it asks at PLAY while NVIDIA's shader memory is still 512 MB."):
+                self.assertIn(text, table, lang)
+
+
 if __name__ == "__main__":
     unittest.main()

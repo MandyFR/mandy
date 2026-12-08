@@ -616,8 +616,6 @@
   "Limited: set Unlimited": "Limitado: coloque Ilimitado",
   "No NVIDIA driver": "Sem driver da NVIDIA",
   "Unknown (build Mandy first)": "Desconhecido (compile o Mandy antes)",
-  "NVIDIA's driver keeps the game's compiled shaders in a shader memory of 512 MB by default. Ray tracing fills it above all, and a long session without it can fill it too. Once it is full, the game stops with a lost device (0x887A0005).\n\nMandy can raise this memory to {size} for this game, in a driver profile of its own. Windows asks for administrator rights once and nothing else changes.\n\nRaise it now? (No: Mandy does not ask again.)": "O driver da NVIDIA guarda os shaders compilados do jogo numa memória de shaders de 512 MB por padrão. O ray tracing a enche sobretudo, e uma sessão longa sem ele também pode enchê-la. Quando fica cheia, o jogo para com um dispositivo perdido (0x887A0005).\n\nO Mandy pode aumentar essa memória para {size} neste jogo, num perfil de driver próprio. O Windows pede direitos de administrador uma vez e nada mais muda.\n\nAumentar agora? (Não: o Mandy não pergunta de novo.)",
-  "NVIDIA shader memory": "Memória de shaders da NVIDIA",
   "FSR 4 (AMD)": "FSR 4 (AMD)",
   "On supported AMD cards, not tested yet": "Nas placas AMD compatíveis, ainda não testado",
   "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. Off: the picture is stretched as before.": "A beta usa sozinha o FSR 4 da AMD nas Radeon RX 6000, 7000 e 9000 e gráficos Radeon recentes quando nenhum upscaler foi escolhido. Desligado: a imagem é esticada como antes.",
@@ -643,5 +641,12 @@
   "Saving the logs ...": "A guardar os registos ...",
   "Could not save the logs: {error}": "Não foi possível guardar os registos: {error}",
   "Saved: {path}": "Guardado: {path}",
-  "The logs may name folders of your PC: send this zip privately (a DM), not in a public channel.": "Os registos podem indicar pastas do teu PC: envia este zip em privado (MP), não num canal público."
+  "The logs may name folders of your PC: send this zip privately (a DM), not in a public channel.": "Os registos podem indicar pastas do teu PC: envia este zip em privado (MP), não num canal público.",
+  "Ask again about NVIDIA shader memory": "Voltar a perguntar sobre a memória de shaders da NVIDIA",
+  "Brings back the question about raising NVIDIA's shader memory at the next PLAY": "Volta a fazer a pergunta para aumentar a memória de shaders da NVIDIA no próximo JOGAR",
+  "The next PLAY asks again about NVIDIA's shader memory.": "O próximo JOGAR volta a perguntar sobre a memória de shaders da NVIDIA.",
+  "Mandy was not told No: it asks at PLAY while NVIDIA's shader memory is still 512 MB.": "O Mandy não recebeu um Não: pergunta ao JOGAR enquanto a memória de shaders da NVIDIA for de 512 MB.",
+  "IMPORTANT: NVIDIA shader memory": "IMPORTANTE: memória de shaders da NVIDIA",
+  "IMPORTANT: without this, the game is likely to crash.\n\nNVIDIA's driver gives this game only 512 MB of shader memory. The game fills it (with ray tracing within minutes, without it after a longer session) and then stops with a lost device (0x887A0005).\n\nMandy raises it to {size} for this game only. Click Yes, then Yes again when Windows asks for administrator rights. Nothing else on your PC changes.\n\nRaise it now? (Strongly recommended)": "IMPORTANTE: sem esta definição, é provável que o jogo falhe.\n\nO controlador da NVIDIA dá a este jogo apenas 512 MB de memória de shaders. O jogo enche-a (em poucos minutos com ray tracing, após uma sessão mais longa sem ele) e depois para com uma perda do dispositivo (0x887A0005).\n\nO Mandy aumenta-a para {size} só para este jogo. Clique em Sim e outra vez em Sim quando o Windows pedir direitos de administrador. Nada mais muda no seu PC.\n\nAumentar agora? (Muito recomendado)",
+  "Not raised: a lost device (0x887A0005) is to be expected, above all with ray tracing.\n\nTo be asked again: Tools > Ask again about NVIDIA shader memory.": "Não aumentada: é de esperar uma perda do dispositivo (0x887A0005), sobretudo com ray tracing.\n\nPara voltar a ser perguntado: Ferramentas > Voltar a perguntar sobre a memória de shaders da NVIDIA."
 }

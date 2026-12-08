@@ -1538,7 +1538,8 @@ if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $env:LEONIDA_NV_HEAP_
                 New-Item -ItemType Directory -Force (Split-Path $nvDeclined) | Out-Null
                 Set-Content -Path $nvDeclined -Value 'declined' -Encoding ascii
             }
-            Write-Host "  Not raised (declined or refused): the game starts as before. A declined prompt is not asked again (delete $nvDeclined to be asked)."
+            Write-Host "  IMPORTANT: Not raised (declined or refused). A lost device (0x887A0005) is to be expected, above all with ray tracing." -ForegroundColor Yellow
+            Write-Host "  A declined prompt is not asked again: the launcher's Tools > Ask again about NVIDIA shader memory (or deleting $nvDeclined) brings it back." -ForegroundColor Yellow
         }
     }
 }

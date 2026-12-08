@@ -3142,6 +3142,16 @@ def nv_heap_decline() -> None:
         pass
 
 
+def nv_heap_ask_again() -> bool:
+    """The tools page's "Ask again about NVIDIA shader memory": takes the remembered No away (nv_heap_mark), so the
+    next PLAY asks again. True when there was a No to take away."""
+    try:
+        os.remove(nv_heap_mark())
+        return True
+    except OSError:
+        return False
+
+
 def nv_profile_answer(repo: str, flag: str, run=subprocess.run) -> int | None:
     """What `leonida nv-profile <flag>` (`--cache` or `--check`) answers with its exit code: NV_PROFILE_SET (0),
     NV_PROFILE_NOT_SET (1) or NV_PROFILE_NO_NVIDIA (2); None without a runtime built here, on a runtime too old to
@@ -8545,18 +8555,35 @@ def run_gui() -> int:
             if nv_profile_answer(REPO, "--check") != NV_PROFILE_NOT_SET:
                 return None
             size = "2 GB" if (card.get("vram") or 0) > 8 * 1024 ** 3 else "1 GB"
+            # A player who said No here lost the device after 31 minutes (08/12): the question says plainly what
+            # No costs, Yes is the default button, and a No gets one warning that says how to be asked again.
             yes = messagebox.askyesno(
-                t("NVIDIA shader memory"),
-                t("NVIDIA's driver keeps the game's compiled shaders in a shader memory of 512 MB by default. Ray "
-                  "tracing fills it above all, and a long session without it can fill it too. Once it is full, the "
-                  "game stops with a lost device (0x887A0005).\n\nMandy can raise this memory to {size} for this "
-                  "game, in a driver profile of its own. Windows asks for administrator rights once and nothing else "
-                  "changes.\n\nRaise it now? (No: Mandy does not ask again.)", size=size))
+                t("IMPORTANT: NVIDIA shader memory"),
+                t("IMPORTANT: without this, the game is likely to crash.\n\nNVIDIA's driver gives this game only "
+                  "512 MB of shader memory. The game fills it (with ray tracing within minutes, without it after a "
+                  "longer session) and then stops with a lost device (0x887A0005).\n\nMandy raises it to {size} for "
+                  "this game only. Click Yes, then Yes again when Windows asks for administrator rights. Nothing "
+                  "else on your PC changes.\n\nRaise it now? (Strongly recommended)", size=size),
+                icon="warning", default="yes")
             if yes:
                 return None
+            messagebox.showwarning(
+                t("IMPORTANT: NVIDIA shader memory"),
+                t("Not raised: a lost device (0x887A0005) is to be expected, above all with ray tracing.\n\nTo be "
+                  "asked again: Tools > Ask again about NVIDIA shader memory."))
             # Not LEONIDA_NV_PROFILE=0: that one also turns off the shader cache size check before the precompile.
             nv_heap_decline()
             return {"LEONIDA_NV_HEAP_ASK": "0"}
+
+        def ask_heap_again(self):
+            """Tools page: a player who said No to ask_shader_heap's question gets it again at the next PLAY."""
+            if nv_heap_ask_again():
+                messagebox.showinfo(t("Ask again about NVIDIA shader memory"),
+                                    t("The next PLAY asks again about NVIDIA's shader memory."))
+            else:
+                messagebox.showinfo(t("Ask again about NVIDIA shader memory"),
+                                    t("Mandy was not told No: it asks at PLAY while NVIDIA's shader memory is still "
+                                      "512 MB."))
 
         def build_d3d12_row(self, card):
             px = self.px
@@ -11062,6 +11089,9 @@ def run_gui() -> int:
                       self.save_logs),
                      (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
                       self.clear_cache),
+                     (t("Ask again about NVIDIA shader memory"),
+                      t("Brings back the question about raising NVIDIA's shader memory at the next PLAY"),
+                      self.ask_heap_again),
                      (t("Check game files (full, a few minutes)"),
                       t("Reads every game file and compares its SHA-256 with the list; the result goes in Copy info"),
                       self.full_check),
