@@ -6,14 +6,13 @@ Windows' own ETW traces (the video memory manager's provider, Microsoft-Windows-
 does the two halves for our runs with the tools Windows and the Windows ADK already provide; it never downloads
 anything.
 
-    python -I scripts/vidmm_trace.py start [--profile GPU.light]
+    python -I scripts/vidmm_trace.py start [--profile GPU]
     python -I scripts/vidmm_trace.py stop [--out vidmm-20261208-101500.etl]
     python -I scripts/vidmm_trace.py report <trace.etl> [--process leonida.exe | --pid N] [--bucket 10]
 
 start / stop
-    `start` runs `wpr.exe -start <profile> -filemode`; `stop` runs `wpr.exe -stop <file>`. The default `GPU.light`
-    profile is the light variant that still records the graphics/memory activity (DxgKrnl); pass `--profile GPU` for
-    the fuller one, or `--profile path.wprp!Name` for a custom WPR profile that
+    `start` runs `wpr.exe -start <profile> -filemode`; `stop` runs `wpr.exe -stop <file>`. The default `GPU` profile
+    records the graphics and memory activity (DxgKrnl); pass `--profile path.wprp!Name` for a custom WPR profile that
     collects Microsoft-Windows-DxgKrnl. Both need `wpr.exe` (Windows Performance Recorder, shipped with Windows 10/11;
     otherwise part of the Windows ADK) and, on almost every PC, an elevated terminal: the script says so and does not
     try to get the rights itself. Nothing is captured unless you run `start`; do not run either command while a
@@ -395,8 +394,8 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     start = sub.add_parser("start", help="start a lightweight WPR capture (needs wpr.exe and administrator)")
-    start.add_argument("--profile", default="GPU.light",
-                       help="WPR built-in profile (default GPU.light) or path.wprp!ProfileName")
+    start.add_argument("--profile", default="GPU",
+                       help="WPR built-in profile (default GPU) or path.wprp!ProfileName")
     start.set_defaults(func=cmd_start)
 
     stop = sub.add_parser("stop", help="stop the capture and write the .etl (needs administrator)")

@@ -2497,7 +2497,7 @@ tools: `wpr.exe` to record, `tracerpt.exe` (or `wpaexporter.exe` with `--wpa-pro
 Microsoft-Windows-DxgKrnl / VidMm eviction and demotion events of the game process.
 
 ```
-python -I scripts/vidmm_trace.py start          # elevated terminal; WPR's built-in GPU.light profile
+python -I scripts/vidmm_trace.py start          # elevated terminal; WPR's built-in GPU profile
 python -I scripts/vidmm_trace.py stop --out run.etl
 python -I scripts/vidmm_trace.py report run.etl --process leonida.exe
 ```
@@ -2506,5 +2506,5 @@ python -I scripts/vidmm_trace.py report run.etl --process leonida.exe
 moved. The output is numbers only (no path, resource name or game content). `tracerpt` exports a process id but not
 the image name; when the CSV has only a pid, pass `--pid <game pid>`. The 8 GB cards of `d3d12/README.md` are the case
 this is for: a rising `bytes_moved` with the frame rate falling is the demotion the old logs missed. The built-in
-`GPU.light` profile (the default) records the graphics and memory activity; pass `--profile GPU` for the fuller one, or a
-custom `.wprp` that adds the DxgKrnl provider as `--profile path.wprp!Name`. Nothing is captured unless `start` is run, and not during a measured run.
+`GPU` profile (the default) records the graphics and memory activity; a custom `.wprp` that adds the DxgKrnl provider
+is passed as `--profile path.wprp!Name`. Nothing is captured unless `start` is run, and not during a measured run.
