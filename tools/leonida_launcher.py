@@ -182,7 +182,7 @@ ADAPTER = re.compile(r"^[\w #.()+-]{0,64}$")                         # part of a
 ASPECTS = ("", "auto", "21:9", "32:9", "16:10")
 # The Ray tracing choice: play-nvidia.ps1's LEONIDA_RT_QUALITY (off, the default; auto: off on cards of 8 GB or less,
 # medium above; low to ultra: the title's ray-traced shadows at that quality on the card's ray-tracing cores, the sun's
-# and the lamps' never below Medium: leonida-loader title_settings.rs).
+# never below Medium, the lamps at the chosen level: leonida-loader title_settings.rs).
 RT_QUALITIES = ("off", "auto", "low", "medium", "high", "ultra")
 RT_QUALITY_VARIABLE = "LEONIDA_RT_QUALITY"
 # What play-nvidia.ps1's auto comes to: medium on a card of more than 8.5 GiB, off otherwise (and when unknown).

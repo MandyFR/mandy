@@ -1,4 +1,5 @@
-//! The title's ray-traced shadows at a chosen quality (`LEONIDA_RT_QUALITY=low|medium|high|ultra`, off by default).
+//! The title's ray-traced shadows at a chosen quality (`LEONIDA_RT_QUALITY=low|medium|high|ultra`, off by default; `auto` is resolved
+//! by play-nvidia.ps1 before the runtime starts).
 //!
 //! The title keeps its graphics settings in one block of 0x6F8 bytes; `frame_settings_mgr_apply(manager, block,
 //! flag)` copies a block over the manager's current one and applies it, the boot one included, before anything reads
@@ -7,9 +8,9 @@
 //! in the block alone. So the function is detoured and, at its entry, the block it is given gets the preset's values,
 //! then the function runs as it was. Off, unset or not a value: nothing is placed and the title's own values run.
 //!
-//! The sun's and the lamps' ray-traced shadows are never written below Medium: the sun's Low draws the shadows as
-//! blocky tiles (run N12-122-sunLow of the dilih fork). The first apply logs once what the title had and what was
-//! written.
+//! The sun's ray-traced shadows are never written below Medium: the sun's Low draws the shadows as blocky tiles (run
+//! N12-122-sunLow of the dilih fork). The lamps follow the chosen level. The first apply logs once what the title had
+//! and what was written.
 //!
 //! Only offsets and short entry bytes of the 1.0.2.1 build are here (asset policy); the entry is compared before it is
 //! written.
@@ -75,7 +76,7 @@ pub fn parse(value: Option<&str>) -> Result<Option<Quality>, String> {
     }
 }
 
-/// The sun's and the lamps' shadows held at Medium at least.
+/// The sun's shadows held at Medium at least.
 pub fn floor(level: i32) -> i32 {
     level.max(MEDIUM)
 }
@@ -262,7 +263,7 @@ mod tests {
         block[DISTANT_LIGHT_SHADOWS] = 1;
         let before = block;
         let now = write(&mut block, &preset(Quality::Low));
-        assert_eq!(now, Fields { sun: MEDIUM, lamps: MEDIUM, bvh: LOW, moving: true, distant_lights: false });
+        assert_eq!(now, Fields { sun: MEDIUM, lamps: LOW, bvh: LOW, moving: true, distant_lights: false });
         let touched = |i: usize| {
             [SUN_SHADOWS, LAMP_SHADOWS, BVH_QUALITY].iter().any(|&at| (at..at + 4).contains(&i)) || i == DISTANT_LIGHT_SHADOWS
         };

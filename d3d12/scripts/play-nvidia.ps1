@@ -824,6 +824,7 @@ if ($betaApplied) { Write-Host "Beta defaults (beta-defaults.txt; a value you se
 # title's rays then run on the card's ray-tracing cores, as with -HardwareRT.
 $rtQuality = if ($settings.ContainsKey('LEONIDA_RT_QUALITY')) { "$($settings.LEONIDA_RT_QUALITY)" } else { "$env:LEONIDA_RT_QUALITY" }
 $rtQuality = $rtQuality.Trim().ToLowerInvariant()
+# Begin of the ray tracing quality auto block.
 # auto: off on cards of 8 GB or less (an RTX 4070 Laptop, 2026-12-08: the Medium floor took 14.8 to 11.4-11.9
 # frames/s, 1 GB more of shared GPU memory and three times the frames over 100 ms), medium above; off when the card's
 # memory is unknown.
@@ -832,6 +833,7 @@ if ($rtQuality -eq 'auto') {
     Write-Host "Ray tracing quality auto: $rtQuality ($([math]::Round($vram / 1GB, 1)) GB card)."
     if ($rtQuality -eq 'off') { $settings.Remove('LEONIDA_RT_QUALITY') }
 }
+# End of the ray tracing quality auto block.
 if ($rtQuality -in 'low', 'medium', 'high', 'ultra') {
     $settings.LEONIDA_RT_QUALITY = $rtQuality
     if ($settings.LEONIDA_HW_RT -ne '1') {
