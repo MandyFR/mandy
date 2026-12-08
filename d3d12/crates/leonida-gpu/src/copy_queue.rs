@@ -212,13 +212,15 @@ fn runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     plain_runs(copies)
 }
 
-/// `LEONIDA_COPY_RUNS_GROUPED` (off by default; `LEONIDA_AB` can switch it, diagnostics builds): the copy queue's runs
-/// by the model's grouping, where a copy that overlaps no other copy of its send goes through no span map; off, every
-/// copy goes through them twice, as before. The same runs either way. The variable is read once in the process (its
+/// `LEONIDA_COPY_RUNS_GROUPED` (on by default, as the model always runs; `=0` the old path; `LEONIDA_AB` can switch
+/// it, diagnostics builds): the copy queue's runs by the model's grouping, where a copy that overlaps no other copy of
+/// its send goes through no span map; at `0`, every copy goes through them twice, as before. The same runs either way.
+/// On by default since an in-run A/B on an RTX 3090 (two drives of 480 s): about 3 ms a frame less work on the
+/// submitting thread and a median frame 2 ms shorter, the card as busy. The variable is read once in the process (its
 /// value kept); named in `LEONIDA_AB`, the switch is the phase's at each ask instead. [`runs`] asks once a send, so a
 /// send never takes both paths.
 fn runs_grouped() -> bool {
-    crate::asked!("LEONIDA_COPY_RUNS_GROUPED")
+    crate::toggled!("LEONIDA_COPY_RUNS_GROUPED")
 }
 
 /// [`runs`] with every copy through the span maps: a pass from the last copy that leaves out those the later ones
@@ -1488,11 +1490,11 @@ pub(crate) mod tests {
         case
     }
 
-    /// [`runs`] takes the grouped path where `LEONIDA_COPY_RUNS_GROUPED` is on and the plain one where it is off, told
-    /// apart by the span maps' additions (the runs are the same). Run with the variable set and unset.
+    /// [`runs`] takes the grouped path where `LEONIDA_COPY_RUNS_GROUPED` is on, which it is unless it is `0`, and the
+    /// plain one where it is `0`, told apart by the span maps' additions (the runs are the same).
     #[test]
     fn runs_take_the_grouped_path_where_the_switch_is_on() {
-        let on = std::env::var_os("LEONIDA_COPY_RUNS_GROUPED").is_some_and(|v| v != "0");
+        let on = std::env::var_os("LEONIDA_COPY_RUNS_GROUPED").is_none_or(|v| v != "0");
         SPANS_ADDED.with(|n| n.set(0));
         let runs = runs(&apart_and_a_pair());
         let added = SPANS_ADDED.with(|n| n.get());
