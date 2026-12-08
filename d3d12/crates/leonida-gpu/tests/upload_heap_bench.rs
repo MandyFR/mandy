@@ -36,6 +36,16 @@
 //! per-buffer bookkeeping), and the way around it is to write with several
 //! threads rather than one.
 //!
+//! A second, automatic "busy" pass repeats the GPU_UPLOAD and CUSTOM L1 WC
+//! writes while the card is kept at work, so a measurement of the real link can
+//! be told from one of a link the driver parked while idle. A separate COPY
+//! queue on its own thread loops `CopyBufferRegion` between two 64 MiB default
+//! buffers from ~200 ms before the first write until after the last; the thread
+//! waits on a fence after every submission and the main thread waits for the
+//! thread before freeing the buffers. The table's `busy` column says which case
+//! a line is. `LEONIDA_BENCH_GPU_BUSY=0` turns the second pass off; any other
+//! value, or no value at all, keeps it on.
+//!
 //! For each buffer the test prints the heap's real `CPUPageProperty` and
 //! `MemoryPoolPreference` (the device's `GetCustomHeapProperties` for the type,
 //! then the resource's own `GetHeapProperties`), and it prints
@@ -54,12 +64,16 @@
 //! No game files, no shaders: only the host's D3D12 runtime.
 #![cfg(windows)]
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use windows::core::Interface;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
 const MIB: u64 = 1 << 20;
 /// The buffer each heap holds, and the CPU write pass over it.
@@ -71,6 +85,13 @@ const READ_STRIDE: u64 = 3 * MIB / 4;
 const TRIALS: usize = 20;
 /// Thread counts of the GPU upload write pass.
 const THREAD_COUNTS: [usize; 4] = [1, 2, 4, 8];
+/// Bytes in each of the two default buffers the busy pass copies between.
+const CHURN_SIZE: u64 = 64 * MIB;
+/// Copies queued per churn submission, so the card is still copying while the
+/// CPU records and waits for the next one.
+const CHURN_COPIES: usize = 64;
+/// How long the churn runs before the first busy measurement.
+const CHURN_WARMUP_MS: u64 = 200;
 
 struct Card {
     device: ID3D12Device,
@@ -95,6 +116,25 @@ struct Spec {
     placed: bool,
     state: D3D12_RESOURCE_STATES,
 }
+
+/// What the busy pass runs the card with: a copy queue looping
+/// `CopyBufferRegion` between two default buffers, and the fence its thread
+/// waits on after every submission. It moves to one thread and comes back by
+/// `join`, so the buffers are never freed while the card is still copying.
+struct Churn {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    src: ID3D12Resource,
+    dst: ID3D12Resource,
+}
+
+// SAFETY: the whole `Churn` moves to one thread at a time and returns through
+// `join`, which waits for that thread; no two threads touch its objects at once
+// and the buffers outlive every copy.
+unsafe impl Send for Churn {}
 
 fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
@@ -594,6 +634,212 @@ fn run_thread_bench(label: &str, buffer: &ID3D12Resource, host: &[u8]) {
     unsafe { buffer.Unmap(0, None) };
 }
 
+/// Prints one `Row` and, when the non-temporal pass ran, its `stream` line,
+/// both tagged with the `busy` column (whether the card was kept at work).
+fn print_row(label: &str, busy: bool, row: &Row) {
+    let busy = if busy { "yes" } else { "no" };
+    println!(
+        "{:<18} {:>4} {:>10.2} {:>10.2} {:>10.2} {:>10.3}",
+        label, busy, row.write_gbs, row.write_ms, row.read_gbs, row.read_ms
+    );
+    if let (Some(gbs), Some(ms)) = (row.stream_gbs, row.stream_ms) {
+        println!(
+            "{:<18} {:>4} {:>10.2} {:>10.2} {:>10} {:>10}",
+            format!("{label} stream"),
+            busy,
+            gbs,
+            ms,
+            "-",
+            "-"
+        );
+    }
+}
+
+/// Builds the copy queue, its allocator/list, the fence and its event, and the
+/// two 64 MiB default buffers the churn copies between, or `None` after saying
+/// which step failed.
+fn make_churn(device: &ID3D12Device) -> Option<Churn> {
+    // SAFETY: plain creation; every object created here is kept in the returned
+    // `Churn` until it is dropped.
+    unsafe {
+        let queue: ID3D12CommandQueue = match device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            ..Default::default()
+        }) {
+            Ok(queue) => queue,
+            Err(e) => {
+                println!("GPU busy: CreateCommandQueue(COPY) failed: {e}");
+                return None;
+            }
+        };
+        let allocator: ID3D12CommandAllocator =
+            match device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) {
+                Ok(allocator) => allocator,
+                Err(e) => {
+                    println!("GPU busy: CreateCommandAllocator failed: {e}");
+                    return None;
+                }
+            };
+        let list: ID3D12GraphicsCommandList =
+            match device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None) {
+                Ok(list) => list,
+                Err(e) => {
+                    println!("GPU busy: CreateCommandList failed: {e}");
+                    return None;
+                }
+            };
+        let fence: ID3D12Fence = match device.CreateFence(0, D3D12_FENCE_FLAG_NONE) {
+            Ok(fence) => fence,
+            Err(e) => {
+                println!("GPU busy: CreateFence failed: {e}");
+                return None;
+            }
+        };
+        let event = match CreateEventW(None, false, false, None) {
+            Ok(event) => event,
+            Err(e) => {
+                println!("GPU busy: CreateEventW failed: {e}");
+                return None;
+            }
+        };
+        let properties = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut src: Option<ID3D12Resource> = None;
+        if let Err(e) = device.CreateCommittedResource(
+            &properties,
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc(CHURN_SIZE),
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            None,
+            &mut src,
+        ) {
+            println!("GPU busy: source buffer creation failed: {e}");
+            let _ = CloseHandle(event);
+            return None;
+        }
+        let mut dst: Option<ID3D12Resource> = None;
+        if let Err(e) = device.CreateCommittedResource(
+            &properties,
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc(CHURN_SIZE),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut dst,
+        ) {
+            println!("GPU busy: destination buffer creation failed: {e}");
+            let _ = CloseHandle(event);
+            return None;
+        }
+        let (Some(src), Some(dst)) = (src, dst) else {
+            println!("GPU busy: a churn buffer came back empty");
+            let _ = CloseHandle(event);
+            return None;
+        };
+        Some(Churn {
+            queue,
+            allocator,
+            list,
+            fence,
+            event,
+            src,
+            dst,
+        })
+    }
+}
+
+/// Keeps the card copying until `stop` is set, then returns the `Churn` so its
+/// buffers are freed by the waiting thread and not before. Every submission is
+/// followed by a fence wait, so the allocator and list are idle when the loop
+/// resets them and no GPU work is still reading the buffers when this returns.
+fn spin(stop: &AtomicBool, churn: Churn) -> Churn {
+    let mut value = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        // SAFETY: the previous submission was waited on before this iteration,
+        // so the allocator and list are idle; every object is held by `churn`.
+        let recorded = unsafe {
+            churn
+                .allocator
+                .Reset()
+                .and_then(|()| churn.list.Reset(&churn.allocator, None))
+                .and_then(|()| {
+                    for _ in 0..CHURN_COPIES {
+                        churn
+                            .list
+                            .CopyBufferRegion(&churn.dst, 0, &churn.src, 0, CHURN_SIZE);
+                    }
+                    churn.list.Close()
+                })
+        };
+        if let Err(e) = recorded {
+            println!("GPU busy: recording the churn failed: {e}");
+            break;
+        }
+        let list: ID3D12CommandList = match churn.list.cast() {
+            Ok(list) => list,
+            Err(e) => {
+                println!("GPU busy: casting the churn list failed: {e}");
+                break;
+            }
+        };
+        // SAFETY: `list` is closed, holds copies, and was made for this queue's
+        // type; it is submitted once.
+        unsafe { churn.queue.ExecuteCommandLists(&[Some(list)]) };
+        value += 1;
+        // SAFETY: the queue and fence are live and the event is set for the
+        // value this submission signals.
+        let signalled = unsafe { churn.queue.Signal(&churn.fence, value) }
+            .and_then(|()| unsafe { churn.fence.SetEventOnCompletion(value, churn.event) });
+        if let Err(e) = signalled {
+            println!("GPU busy: the churn fence signal failed: {e}");
+            break;
+        }
+        // SAFETY: the event is set on the fence value just signalled; a plain
+        // wait for the card to reach it.
+        let waited = unsafe { WaitForSingleObject(churn.event, INFINITE) };
+        if waited != WAIT_OBJECT_0 {
+            println!("GPU busy: the churn fence wait did not reach its value");
+            break;
+        }
+    }
+    churn
+}
+
+/// Runs the busy pass: starts the churn on its own thread, lets the queue fill
+/// for `CHURN_WARMUP_MS`, measures each target with the card at work, then stops
+/// the churn and joins it before the buffers are freed.
+fn measure_busy(
+    device: &ID3D12Device,
+    targets: &[(&'static str, &ID3D12Resource)],
+    host: &mut [u8],
+    read_host: &mut [u8],
+) {
+    let Some(churn) = make_churn(device) else {
+        println!("GPU busy pass skipped: the churn queue could not be made");
+        return;
+    };
+    let stop = AtomicBool::new(false);
+    let stop_ref = &stop;
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || spin(stop_ref, churn));
+        std::thread::sleep(Duration::from_millis(CHURN_WARMUP_MS));
+        for &(label, buffer) in targets {
+            match run_bench(label, buffer, host, read_host) {
+                Some(row) => print_row(label, true, &row),
+                None => println!("{label:<18} {:>4} unavailable", "yes"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let churn = handle.join().expect("the GPU busy thread");
+        // SAFETY: the thread waited on the fence before returning, so all of its
+        // GPU work is done and nothing still uses the event.
+        unsafe {
+            let _ = CloseHandle(churn.event);
+        }
+    });
+}
+
 #[test]
 #[ignore = "measures the PC's adapter; run by hand with --ignored --nocapture"]
 fn upload_heaps_cpu_copy() {
@@ -716,28 +962,40 @@ fn upload_heaps_cpu_copy() {
     }
 
     println!(
-        "{:<18} {:>10} {:>10} {:>10} {:>10}",
-        "heap", "write GB/s", "write ms", "read GB/s", "read ms"
+        "{:<18} {:>4} {:>10} {:>10} {:>10} {:>10}",
+        "heap", "busy", "write GB/s", "write ms", "read GB/s", "read ms"
     );
+    // Quiet pass first: every heap measured with the card as the driver left it.
     for &(label, ref buffer) in &created {
         match run_bench(label, buffer, &mut host, &mut read_host) {
-            Some(r) => {
-                println!(
-                    "{:<18} {:>10.2} {:>10.2} {:>10.2} {:>10.3}",
-                    label, r.write_gbs, r.write_ms, r.read_gbs, r.read_ms
-                );
-                if let (Some(gbs), Some(ms)) = (r.stream_gbs, r.stream_ms) {
-                    println!(
-                        "{:<18} {:>10.2} {:>10.2} {:>10} {:>10}",
-                        format!("{label} stream"),
-                        gbs,
-                        ms,
-                        "-",
-                        "-"
-                    );
-                }
-            }
-            None => println!("{label:<18} unavailable (the mapping could not be made)"),
+            Some(row) => print_row(label, false, &row),
+            None => println!(
+                "{label:<18} {:>4} unavailable (the mapping could not be made)",
+                "no"
+            ),
+        }
+    }
+
+    // The busy pass repeats the GPU-visible heaps' writes with the card at work,
+    // so a low rate can be told apart from a link the driver parked while idle.
+    // LEONIDA_BENCH_GPU_BUSY=0 turns it off; the default and =1 keep it on.
+    let busy_switch = std::env::var("LEONIDA_BENCH_GPU_BUSY").ok();
+    let run_busy = busy_switch.as_deref() != Some("0");
+    println!(
+        "GPU busy second pass: {} (LEONIDA_BENCH_GPU_BUSY={})",
+        if run_busy { "on" } else { "off" },
+        busy_switch.as_deref().unwrap_or("unset"),
+    );
+    if run_busy {
+        let targets: Vec<(&'static str, &ID3D12Resource)> = created
+            .iter()
+            .filter(|(label, _)| *label != "UPLOAD")
+            .map(|(label, buffer)| (*label, buffer))
+            .collect();
+        if targets.is_empty() {
+            println!("GPU busy pass: nothing to remeasure");
+        } else {
+            measure_busy(&card.device, &targets, &mut host, &mut read_host);
         }
     }
 
