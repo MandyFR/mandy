@@ -2219,6 +2219,143 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+/// What `LEONIDA_HOLES_KEPT` does with the holes a refresh looks at again ([`guard`]); off by default.
+///
+/// A hole found at the first look ([`protect_here`]) is held ([`Guards::held`]: no question to Windows about it
+/// until the runtime tells of a change there) only if it is a placeholder. Any other, and a placeholder whose hold
+/// the runtime let go (an allocation told there), is asked about again at every refresh of a copy over it: 14,570
+/// questions a frame of all threads in a profile of the driving benchmark, 13.45 ms of guard time, 6.9 % of the
+/// submitting thread's preparing and most of what it waits for its wide helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// As before.
+    Off,
+    /// `1`: a hole found again in a placeholder is held too, the rule of the first look at the second.
+    Placeholders,
+    /// `all`: any hole found again is held, in a plain reservation or free. That takes every commit and every
+    /// change of mapping there to be told ([`title_memory_allocated`], the remap, unmap and free hooks); one that
+    /// is not leaves the block taken for absent, its bytes not copied, until [`look_at_holes`] finds it.
+    All,
+    /// `check`: asked as when off; the holes `all` would hold are noted ([`Guards::kept`]), and one found filled
+    /// with nobody telling is counted (`holes_filled_untold`) and warned of once. To read 0 in a run before `all`
+    /// is trusted.
+    Check,
+}
+
+/// [`Kept`] by the variable's value: not set or `0`, off; `all`; `check`; any other value, `1`.
+fn kept_from(value: Option<&std::ffi::OsStr>) -> Kept {
+    let Some(value) = value.filter(|v| *v != "0") else {
+        return Kept::Off;
+    };
+    match value.to_str().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("all") => Kept::All,
+        Some(v) if v.eq_ignore_ascii_case("check") => Kept::Check,
+        _ => Kept::Placeholders,
+    }
+}
+
+/// `LEONIDA_HOLES_KEPT` ([`Kept`]), read once. Named in `LEONIDA_AB` (diagnostics builds) it is on and off while
+/// the title runs, with its value (`1` if it has none) in the phases it is on. Off with `LEONIDA_KNOWN_HOLES=0`,
+/// under which nothing is held.
+fn holes_kept() -> Kept {
+    if !known_holes() {
+        return Kept::Off;
+    }
+    #[cfg(test)]
+    if let Some(kept) = KEPT_IN_TEST.get() {
+        return kept;
+    }
+    if !crate::asked!("LEONIDA_HOLES_KEPT") {
+        return Kept::Off;
+    }
+    static VALUE: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
+    match *VALUE.get_or_init(|| kept_from(std::env::var_os("LEONIDA_HOLES_KEPT").as_deref())) {
+        Kept::Off => Kept::Placeholders,
+        kept => kept,
+    }
+}
+
+/// [`holes_kept`] for a [`guard`]. Named in `LEONIDA_AB`, it lets go of what it held when it turns off, so that a
+/// phase without it asks as a run without it does. (A guard that read it on just before may still hold a few.)
+fn holes_kept_now() -> Kept {
+    let kept = holes_kept();
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        static NAMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static WAS_ON: AtomicBool = AtomicBool::new(false);
+        let on = kept != Kept::Off;
+        if *NAMED.get_or_init(|| crate::ab::bit("LEONIDA_HOLES_KEPT").is_some())
+            && WAS_ON.load(Relaxed) != on
+            && WAS_ON.swap(on, Relaxed)
+            && !on
+        {
+            let_go_of_kept(0..usize::MAX);
+        }
+    }
+    kept
+}
+
+/// The value of `LEONIDA_HOLES_KEPT` now, for the frame line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn holes_kept_name() -> &'static str {
+    match holes_kept() {
+        Kept::Off => "off",
+        Kept::Placeholders => "1",
+        Kept::All => "all",
+        Kept::Check => "check",
+    }
+}
+
+/// What `LEONIDA_HOLES_KEPT` held or noted of `blocks` ([`Guards::kept`]) is let go: asked about again at the next
+/// refresh. What was held without it stays held.
+#[cfg(any(test, feature = "diagnostics"))]
+fn let_go_of_kept(blocks: std::ops::Range<usize>) {
+    let g = guards();
+    let kept: Vec<usize> = g.kept.range(blocks).collect();
+    for block in kept {
+        g.kept.remove(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
+}
+
+/// Counted up, with the guards held alone, by what the runtime tells that lets go of holes held
+/// ([`title_memory_allocated`], [`kernel_writing`], [`title_memory_freed`], [`title_memory_changed`]). A refresh
+/// asks Windows about holes with the lock not held; a hole it found is held only if nothing was told since, or once
+/// it is asked again with the lock held, when nothing can be ([`keep_holes`]).
+static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`TOLD`]; the guards held alone.
+fn told() {
+    TOLD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A hole that `LEONIDA_HOLES_KEPT` held or noted was found filled with nobody telling: one `all` leaves out.
+fn untold(block: usize) {
+    #[cfg(test)]
+    UNTOLD_IN_TEST.set(UNTOLD_IN_TEST.get() + 1);
+    #[cfg(feature = "diagnostics")]
+    tally(HOLES_UNTOLD, 1);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            address = format_args!("{:#x}", block * BLOCK),
+            "a hole LEONIDA_HOLES_KEPT held, or would hold with `all`, was filled with nobody telling: with `all` its \
+             bytes are not taken until it is looked at again"
+        );
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`holes_kept`], for this thread's guards.
+    static KEPT_IN_TEST: std::cell::Cell<Option<Kept>> = const { std::cell::Cell::new(None) };
+    /// [`untold`]s on this thread.
+    static UNTOLD_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The answers about a block's hole, as [`ANSWERS`] keeps them: none, or no hole (committed); in a placeholder;
 /// in a plain reservation; free.
 const FILLED: u8 = 0;
@@ -2226,9 +2363,11 @@ const IN_PLACEHOLDER: u8 = 1;
 const IN_RESERVATION: u8 = 2;
 const FREE: u8 = 3;
 
-/// The last answer about each block's hole that a refresh had ([`asked_again`]), two bits a block, for the count of
-/// answers that are the block's last again (diagnostics). Noted only of blocks noted absent, and forgotten with
-/// them ([`Guards::forget_hole`]).
+/// The last answer about each block's hole that a refresh had ([`asked_again`]), two bits a block: for the count of
+/// answers that are the block's last again (diagnostics), and for `LEONIDA_HOLES_KEPT=1`, which asks whether a hole
+/// is a placeholder only if its last answer was not a plain reservation (a placeholder is asked so each time it is
+/// to be held: a hold on a stale answer could be of a hole an ordinary commit fills). Noted only of blocks noted
+/// absent, and forgotten with them ([`Guards::forget_hole`]).
 static ANSWERS: [Bits; 2] = [Bits::new(), Bits::new()];
 
 /// [`ANSWERS`]' of `block`.
@@ -2303,9 +2442,13 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    told();
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    // (And what `LEONIDA_HOLES_KEPT=check` noted.)
+    let blocks: Vec<usize> = g.held.range(range.clone()).chain(g.kept.range(range)).collect();
     for block in blocks {
         g.held.remove(block);
+        g.kept.remove(block);
         PUBLISHED.clear(block);
     }
 }
@@ -2337,6 +2480,9 @@ pub(crate) fn look_at_holes() {
             let g = guards();
             if g.held.remove(block) {
                 PUBLISHED.clear(block);
+                if g.kept.remove(block) {
+                    untold(block);
+                }
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(
@@ -2376,7 +2522,9 @@ fn published(start: usize, end: usize) -> bool {
 /// asked again ([`asked_again`]) by their answer: in a placeholder, in a plain
 /// reservation, free, no hole any more; of those that found a hole, the ones
 /// whose answer was the block's last again ([`ANSWERS`]); of the plain
-/// reservations, the ones of views (a section's pages not committed).
+/// reservations, the ones of views (a section's pages not committed). Then
+/// what `LEONIDA_HOLES_KEPT` did: blocks held, holes it held or noted found
+/// filled with nobody telling, questions asked again with the lock held.
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// What of [`ASKS`] the frame line took.
@@ -2384,7 +2532,7 @@ static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::at
 static ASKS_TAKEN: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// How many [`ASKS`] there are.
 #[cfg(feature = "diagnostics")]
-const ASK_COUNTS: usize = 19;
+const ASK_COUNTS: usize = 22;
 /// [`ASKS`]' places of the questions asked again, by their answer.
 #[cfg(feature = "diagnostics")]
 const HOLES_BY_ANSWER: usize = 13;
@@ -2392,6 +2540,13 @@ const HOLES_BY_ANSWER: usize = 13;
 const HOLES_SAME: usize = 17;
 #[cfg(feature = "diagnostics")]
 const HOLES_OF_VIEWS: usize = 18;
+/// [`ASKS`]' places of what `LEONIDA_HOLES_KEPT` did ([`keep_holes`], [`untold`]).
+#[cfg(feature = "diagnostics")]
+const HOLES_HELD: usize = 19;
+#[cfg(feature = "diagnostics")]
+const HOLES_UNTOLD: usize = 20;
+#[cfg(feature = "diagnostics")]
+const HOLES_ASKED_LOCKED: usize = 21;
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
 pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
@@ -2415,6 +2570,9 @@ pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
     "holes_free",
     "holes_same",
     "holes_plain_of_views",
+    "holes_held",
+    "holes_filled_untold",
+    "holes_asked_locked",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -2592,8 +2750,11 @@ struct Guards {
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: Blocks,
-    /// Of those, the ones in placeholders ([`known_holes`]).
+    /// Of those, the ones in placeholders ([`known_holes`]), and those `LEONIDA_HOLES_KEPT` holds ([`Kept`]).
     held: Blocks,
+    /// Of the absent blocks, those `LEONIDA_HOLES_KEPT` held (`1`, `all`) or noted (`check`) ([`keep_holes`]):
+    /// let go of with the others, and all at once when it turns off ([`let_go_of_kept`]).
+    kept: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
@@ -2668,6 +2829,7 @@ impl Guards {
     /// `block` is no known hole any more (the runtime told of it): whether it was held.
     fn forget_hole(&self, block: usize) -> bool {
         self.absent.remove(block);
+        self.kept.remove(block);
         note_answer(block, FILLED);
         self.held.remove(block)
     }
@@ -2752,6 +2914,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
+    kept: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -3235,12 +3398,21 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
-        let of = |g: &Guards| -> Option<Vec<usize>> {
+    // (With whether `LEONIDA_HOLES_KEPT=check` noted it already.)
+    let kept = holes_kept_now();
+    let told = TOLD.load(std::sync::atomic::Ordering::SeqCst);
+    let unsure: Vec<(usize, bool)> = {
+        let of = |g: &Guards| -> Option<Vec<(usize, bool)>> {
             if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
                 return None;
             }
-            Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
+            Some(
+                g.absent
+                    .range(first..last)
+                    .filter(|block| !g.held.contains(*block))
+                    .map(|block| (block, g.kept.contains(block)))
+                    .collect(),
+            )
         };
         // (Renderer port #6: shared, a look only. A block a fault opens
         // meanwhile was clean, read-only and unwritten when looked at.)
@@ -3256,40 +3428,43 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
-    let (mut uncommitted_until, mut now) = (first, FILLED);
-    for block in unsure {
+    // The holes found again that `LEONIDA_HOLES_KEPT` keeps: the block asked
+    // about, and the block.
+    let mut keep: Vec<(usize, usize)> = Vec::new();
+    let remember = kept == Kept::Placeholders || cfg!(feature = "diagnostics");
+    let (mut uncommitted_until, mut asked, mut now, mut keeps) = (first, first, FILLED, false);
+    for (block, noted) in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
             let hole;
-            (hole, now) = asked_again(block);
-            uncommitted_until = hole.end;
+            (hole, now, keeps) = asked_again(block, kept);
+            (uncommitted_until, asked) = (hole.end, block);
         }
-        if cfg!(feature = "diagnostics") {
+        if remember {
             note_answer(block, if block < uncommitted_until { now } else { FILLED });
         }
         if block >= uncommitted_until {
             // The hole may have been given up, and its address be the
             // title's heap's, or code's, now: not ours to guard.
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+        } else if keeps && !noted {
+            keep.push((asked, block));
         }
     }
     let rest = rest();
     stage.next("watch: guard protect");
+    let found = Found { came: &came, keep: &keep, kept, told };
     if port_guard() {
         // (Renderer port #6: known for a view from now on.)
         if !VIEWS.all(first, last) {
             (first..last).for_each(|block| VIEWS.set(block));
         }
-        return Some(guard_shared(first, last, &came, rest));
+        return Some(guard_shared(first, last, &found, rest));
     }
     let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
-    for &(block, view) in &came {
-        if g.absent.remove(block) && !view {
-            g.foreign.insert(block);
-        }
-    }
+    found.note(&mut g);
     // The range's blocks that are neither clean nor known to be holes. A
     // frame asks about some 10 GB of view memory, 150,000 blocks, nearly all
     // clean.
@@ -3342,13 +3517,74 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
-/// A question about the hole at `block` that a refresh looks at again ([`guard`]): what Windows says, and the
-/// answer's kind ([`FILLED`] and the others). Diagnostics builds count it by that kind, and by whether it is the
-/// block's last again ([`ANSWERS`]); a reservation is told a placeholder or not by asking only when its last answer
-/// was neither, so that the count adds no question in the long run.
-fn asked_again(block: usize) -> (Hole, u8) {
+/// What a [`guard`]'s questions found, noted with the guards held alone ([`Found::note`]).
+struct Found<'a> {
+    /// The blocks that are no holes any more, and whether they are view memory.
+    came: &'a [(usize, bool)],
+    /// The holes to keep ([`keep_holes`]): the block asked about, and the block.
+    keep: &'a [(usize, usize)],
+    kept: Kept,
+    /// [`TOLD`] before the questions.
+    told: u64,
+}
+
+impl Found<'_> {
+    fn note(&self, g: &mut Guards) {
+        for &(block, view) in self.came {
+            // Noted by `check`, and not let go of: filled with nobody telling.
+            if g.kept.remove(block) {
+                untold(block);
+            }
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+            }
+        }
+        keep_holes(g, self.keep, self.kept, self.told);
+    }
+}
+
+/// With the guards held alone: the holes `keep` (the block asked about, and the block) that a refresh found again,
+/// held as `LEONIDA_HOLES_KEPT` asks ([`Kept`]; with `check`, noted only). They were asked about with the lock not
+/// held: if the runtime told anything since (`told`, [`TOLD`]), each region is asked about again first, under the
+/// lock, where nothing can be told meanwhile. What the runtime tells after lets go of them ([`Guards::forget_hole`],
+/// [`title_memory_allocated`]).
+fn keep_holes(g: &Guards, keep: &[(usize, usize)], kept: Kept, told: u64) {
+    if keep.is_empty() {
+        return;
+    }
+    let again = TOLD.load(std::sync::atomic::Ordering::SeqCst) != told;
+    let (mut asked, mut until) = (usize::MAX, 0);
+    for &(at, block) in keep {
+        if again && at != asked {
+            let hole = hole_at(at);
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(9, 1);
+                tally(HOLES_ASKED_LOCKED, 1);
+            }
+            let keeps = hole.end > at && (kept != Kept::Placeholders || (!hole.free && placeholder(at)));
+            (asked, until) = (at, if keeps { hole.end } else { at });
+        }
+        // (Let go of meanwhile, or found filled under the lock: as any other.)
+        if (again && block >= until) || !g.absent.contains(block) {
+            continue;
+        }
+        g.kept.insert(block);
+        if kept != Kept::Check && g.held.insert(block) {
+            #[cfg(feature = "diagnostics")]
+            tally(HOLES_HELD, 1);
+        }
+    }
+}
+
+/// A question about the hole at `block` that a refresh looks at again ([`guard`]): what Windows says, the
+/// answer's kind ([`FILLED`] and the others), and whether `kept` keeps the hole ([`keep_holes`]). Diagnostics
+/// builds count it by that kind, and by whether it is the block's last again ([`ANSWERS`]). A reservation is told
+/// a placeholder or not by asking only when its last answer was neither, so that the count adds no question in the
+/// long run; with `LEONIDA_HOLES_KEPT=1`, a placeholder is asked so each time it is to be held.
+fn asked_again(block: usize, kept: Kept) -> (Hole, u8, bool) {
     let hole = hole_at(block);
-    let told_apart = cfg!(feature = "diagnostics");
+    let told_apart = kept == Kept::Placeholders || cfg!(feature = "diagnostics");
     let last = if told_apart { answer(block) } else { FILLED };
     let now = if hole.end <= block {
         FILLED
@@ -3356,12 +3592,17 @@ fn asked_again(block: usize) -> (Hole, u8) {
         FREE
     } else if !told_apart {
         IN_RESERVATION
-    } else if matches!(last, IN_PLACEHOLDER | IN_RESERVATION) {
+    } else if last == IN_RESERVATION || (last == IN_PLACEHOLDER && kept != Kept::Placeholders) {
         last
     } else if placeholder(block) {
         IN_PLACEHOLDER
     } else {
         IN_RESERVATION
+    };
+    let keeps = match kept {
+        Kept::Off => false,
+        Kept::Placeholders => now == IN_PLACEHOLDER,
+        Kept::All | Kept::Check => now != FILLED,
     };
     #[cfg(feature = "diagnostics")]
     {
@@ -3374,7 +3615,7 @@ fn asked_again(block: usize) -> (Hole, u8) {
             tally(HOLES_OF_VIEWS, 1);
         }
     }
-    (hole, now)
+    (hole, now, keeps)
 }
 
 /// The rest of [`guard`] with renderer port #6: the lock shared, and a
@@ -3383,15 +3624,10 @@ fn asked_again(block: usize) -> (Hole, u8) {
 /// never in between; a block whose claim another holds (a fault, a cover of
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
-fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
-    if !came.is_empty() {
+fn guard_shared(first: usize, last: usize, found: &Found<'_>, rest: std::time::Duration) -> Vec<usize> {
+    if !found.came.is_empty() || !found.keep.is_empty() {
         // (Changes no block's protection: the sets of what is where.)
-        let mut g = guards_timed();
-        for &(block, view) in came {
-            if g.absent.remove(block) && !view {
-                g.foreign.insert(block);
-            }
-        }
+        found.note(&mut guards_timed());
     }
     port6_count(P6_GUARDS, 1);
     let g = guards_timed_shared();
@@ -3909,6 +4145,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
+        told();
         open(&g, at, at.saturating_add(len));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
@@ -4754,6 +4991,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         forget_views(at / BLOCK, resolve_end(&mut alloc_end).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
     let mut g = guards();
+    told();
     let first = at / BLOCK;
     if len != 0 {
         g.forget_opened(first..at.saturating_add(len).div_ceil(BLOCK));
@@ -4831,6 +5069,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
+    told();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
@@ -5752,7 +5991,6 @@ mod tests {
     }
 
     /// A plain reservation of `blocks` blocks: no placeholder, nothing committed.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn reserved(blocks: usize) -> usize {
         // SAFETY: a fresh reservation.
         let at = unsafe { VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
@@ -5762,7 +6000,6 @@ mod tests {
 
     /// What was noted of the `blocks` blocks at `at` is forgotten, and they are given back (`each`: allocations
     /// of a block each).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn given_back(at: usize, blocks: usize, each: bool) {
         title_memory_unmapping(at, blocks * BLOCK);
         // SAFETY: the test's own memory.
@@ -5798,6 +6035,227 @@ mod tests {
         assert!(came(same) >= 3, "{} the same as last time", came(same));
         given_back(p, 2, true);
         given_back(r, 2, false);
+    }
+
+    /// `LEONIDA_HOLES_KEPT` for this thread's guards, until dropped.
+    struct KeptHere;
+
+    impl KeptHere {
+        fn set(kept: Kept) -> KeptHere {
+            KEPT_IN_TEST.set(Some(kept));
+            KeptHere
+        }
+    }
+
+    impl Drop for KeptHere {
+        fn drop(&mut self) {
+            KEPT_IN_TEST.set(None);
+        }
+    }
+
+    /// The questions about holes this thread put to Windows while `f` ran, and what `f` gave.
+    fn questions<R>(f: impl FnOnce() -> R) -> (usize, R) {
+        let before = QUESTIONS_IN_TEST.get();
+        let got = f();
+        (QUESTIONS_IN_TEST.get() - before, got)
+    }
+
+    /// `LEONIDA_HOLES_KEPT` is off unless it is set; `1` holds placeholders, `all` every hole, `check` holds none
+    /// and counts.
+    #[test]
+    fn the_holes_kept_switch_is_off_by_default() {
+        use std::ffi::OsStr;
+        assert_eq!(kept_from(None), Kept::Off);
+        assert_eq!(kept_from(Some(OsStr::new("0"))), Kept::Off);
+        assert_eq!(kept_from(Some(OsStr::new("1"))), Kept::Placeholders);
+        assert_eq!(kept_from(Some(OsStr::new("all"))), Kept::All);
+        assert_eq!(kept_from(Some(OsStr::new("check"))), Kept::Check);
+        if std::env::var_os("LEONIDA_HOLES_KEPT").is_none() && std::env::var_os("LEONIDA_AB").is_none() {
+            assert_eq!(holes_kept(), Kept::Off, "not set");
+        }
+    }
+
+    /// `LEONIDA_HOLES_KEPT=1`: a hole that is a placeholder still when a refresh looks at it again is held, and
+    /// the refreshes after put no question to Windows about it.
+    #[test]
+    fn a_hole_found_again_is_held_and_not_asked_again() {
+        if !known_holes() {
+            return;
+        }
+        let p = placeholder(3);
+        let _kept = KeptHere::set(Kept::Placeholders);
+        let look = || guard(p, p + 3 * BLOCK).expect("as a view");
+        look();
+        // Told of an allocation there: what was held is let go, and the holes are holes still.
+        title_memory_allocated(p, 3 * BLOCK);
+        let (first, _) = questions(look);
+        assert!(first >= 3, "looked at again: {first} questions");
+        let (again, written) = questions(look);
+        assert_eq!(again, 0, "held since");
+        assert!(written.is_empty(), "{written:?}");
+        {
+            let g = guards();
+            assert!((0..3).all(|block| g.held.contains(p / BLOCK + block)));
+        }
+        given_back(p, 3, true);
+    }
+
+    /// A hole held so is asked about again once the runtime maps a view there, or tells of an allocation, and
+    /// its bytes are taken (told written); the others stay held.
+    #[test]
+    fn a_held_hole_the_runtime_maps_is_asked_again() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_REPLACE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, UnmapViewOfFile,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if !known_holes() {
+            return;
+        }
+        let p = placeholder(3);
+        let _kept = KeptHere::set(Kept::Placeholders);
+        let look = || guard(p, p + 3 * BLOCK).expect("as a view");
+        look();
+        title_memory_allocated(p, 3 * BLOCK);
+        look();
+        assert_eq!(questions(look).0, 0, "held");
+        // A view in place of the second placeholder, written, and told.
+        // SAFETY: a pagefile section of a block, mapped over our placeholder.
+        let view = unsafe {
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile3(
+                section,
+                GetCurrentProcess(),
+                (p + BLOCK) as *const _,
+                0,
+                BLOCK,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value as usize, p + BLOCK);
+        // SAFETY: the view just mapped.
+        unsafe { ((p + BLOCK + 8) as *mut u8).write(7) };
+        title_memory_remapped(p + BLOCK, BLOCK);
+        let written = look();
+        assert!(written.contains(&(p / BLOCK + 1)), "the view's bytes are taken: {written:?}");
+        // Private memory in place of the third, and told.
+        private_at(p + 2 * BLOCK, PAGE_READWRITE);
+        title_memory_allocated(p + 2 * BLOCK, BLOCK);
+        let (asked, written) = questions(look);
+        assert!(asked > 0 && written.contains(&(p / BLOCK + 2)), "{asked} questions, {written:?}");
+        assert!(guards().held.contains(p / BLOCK), "the first is held still");
+        title_memory_unmapping(p, 3 * BLOCK);
+        // SAFETY: our view, our placeholder and our allocation.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree((p + 2 * BLOCK) as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// A hole in a plain reservation (no placeholder: an ordinary commit fills it with no word of the runtime's)
+    /// is asked about at every refresh with `LEONIDA_HOLES_KEPT=1`, and held with `all`.
+    #[test]
+    fn a_plain_hole_is_held_only_with_all() {
+        if !known_holes() {
+            return;
+        }
+        for (kept, held) in [(Kept::Placeholders, false), (Kept::All, true)] {
+            let r = reserved(2);
+            let _kept = KeptHere::set(kept);
+            let look = || guard(r, r + 2 * BLOCK).expect("as a view");
+            look();
+            let (first, _) = questions(look);
+            assert!(first > 0, "{kept:?}: looked at again");
+            let (again, written) = questions(look);
+            assert_eq!(again == 0, held, "{kept:?}: {again} questions");
+            assert!(written.is_empty(), "{kept:?}: {written:?}");
+            given_back(r, 2, false);
+        }
+    }
+
+    /// `LEONIDA_HOLES_KEPT=check` asks as before and counts a hole `all` would have held that was filled with
+    /// nobody telling; one filled and told is no difference.
+    #[test]
+    fn check_counts_a_changed_hole() {
+        if !known_holes() {
+            return;
+        }
+        // (The first block stays a hole: the range is known for a view by it.)
+        let r = reserved(3);
+        let _kept = KeptHere::set(Kept::Check);
+        let look = || guard(r, r + 3 * BLOCK).expect("as a view");
+        look();
+        look();
+        assert!(questions(look).0 > 0, "asked still");
+        let untold = UNTOLD_IN_TEST.get();
+        // Committed, with no word of the runtime's.
+        // SAFETY: our reservation.
+        assert!(!unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let written = look();
+        assert!(written.contains(&(r / BLOCK + 1)), "{written:?}");
+        assert_eq!(UNTOLD_IN_TEST.get() - untold, 1, "a hole held would have been missed");
+        // Committed, and told.
+        // SAFETY: our reservation.
+        assert!(!unsafe { VirtualAlloc((r + 2 * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        title_memory_allocated(r + 2 * BLOCK, BLOCK);
+        let written = look();
+        assert!(written.contains(&(r / BLOCK + 2)), "{written:?}");
+        assert_eq!(UNTOLD_IN_TEST.get() - untold, 1, "told: no difference");
+        given_back(r, 3, false);
+    }
+
+    /// A hole found by a question asked with the lock not held is asked again under the lock before it is held if
+    /// the runtime told anything meanwhile: one filled and told in between is not held.
+    #[test]
+    fn a_hole_told_of_meanwhile_is_asked_again_before_it_is_held() {
+        if !known_holes() {
+            return;
+        }
+        let r = reserved(2);
+        guard(r, r + 2 * BLOCK).expect("as a view");
+        let told = TOLD.load(std::sync::atomic::Ordering::SeqCst);
+        // Between the question (one region of two holes) and the hold: the second committed, and told.
+        // SAFETY: our reservation.
+        assert!(!unsafe { VirtualAlloc((r + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        title_memory_allocated(r + BLOCK, BLOCK);
+        let first = r / BLOCK;
+        keep_holes(&guards(), &[(first, first), (first, first + 1)], Kept::All, told);
+        {
+            let g = guards();
+            assert!(g.held.contains(first), "still a hole");
+            assert!(!g.held.contains(first + 1), "filled: not held");
+        }
+        given_back(r, 2, false);
+    }
+
+    /// When `LEONIDA_HOLES_KEPT` turns off (`LEONIDA_AB`), what it held is let go, and what is held without it
+    /// (a placeholder found at the first look) stays held.
+    #[test]
+    fn what_the_switch_held_is_let_go_when_it_turns_off() {
+        if !known_holes() {
+            return;
+        }
+        let (r, p) = (reserved(2), placeholder(1));
+        let look = || guard(r, r + 2 * BLOCK).expect("as a view");
+        {
+            let _kept = KeptHere::set(Kept::All);
+            look();
+            look();
+            assert_eq!(questions(look).0, 0, "held");
+            guard(p, p + BLOCK).expect("as a view");
+            assert!(guards().held.contains(p / BLOCK));
+        }
+        let_go_of_kept(r / BLOCK..r / BLOCK + 2);
+        let_go_of_kept(p / BLOCK..p / BLOCK + 1);
+        assert!(questions(look).0 > 0, "asked again");
+        assert!(guards().held.contains(p / BLOCK), "held without the switch");
+        given_back(r, 2, false);
+        given_back(p, 1, true);
     }
 
     /// A refresh during a change of mapping guards nothing the runtime has
