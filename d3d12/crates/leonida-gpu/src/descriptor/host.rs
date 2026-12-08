@@ -4350,7 +4350,13 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned_info(view, self.at(index), self.twin(index)).0;
+        // A sampler's record in a heap of views reads null: never a
+        // CreateSampler in a view heap (see [`sampler_in_views`]).
+        let kept = if sampler_in_views(self.sampler, view, "a dynamic slot") {
+            None
+        } else {
+            make_twinned_info(view, self.at(index), self.twin(index)).0
+        };
         let bias = take_twin_bias();
         let is_made = kept.is_some();
         self.write_stride(index, if is_made { with_twin_bias(view_stride_word(view), bias) } else { 0 });
@@ -5161,6 +5167,19 @@ impl HostHeap {
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
             let stale = self.note_buffer(index, Some(&view), for_draw);
+            // A sampler's record in a heap of views reads null instead of
+            // making a sampler there (see [`sampler_in_views`]). The slot is
+            // not marked made, so the remaking paths never try `CreateSampler`
+            // in this heap either.
+            if sampler_in_views(self.sampler, &view, "a title slot") {
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                self.make_null(index);
+                self.note_tlas_slot(index, None);
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -6646,6 +6665,34 @@ pub(crate) fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// A sampler's record in a heap of views: the title's view heap lies in its
+/// frame allocator's memory, so a slot can hold a sampler record left from
+/// earlier use. D3D12 allows `CreateSampler` only in a sampler heap; on AMD
+/// (RX 9070 XT) it wrote sampler state over a CPU descriptor entry in a
+/// GPU-invisible heap, and the later copy faulted inside amdxc64.dll. A
+/// sampler is never read through a view slot, so such a slot gets a null
+/// view instead. `sampler_heap`: the heap at hand is the title's sampler
+/// heap, where a sampler is made as one.
+///
+/// Ported from the model's fix.
+fn sampler_in_views(sampler_heap: bool, view: &View, place: &'static str) -> bool {
+    if sampler_heap || !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    // One line, then rarer ones: a title that rewrites the slot must not
+    // flood the log.
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::debug!(
+            seen,
+            place,
+            "a sampler's record in a heap of views: a null view there instead"
+        );
+    }
+    true
+}
+
 /// Renderer port 5 ([`crate::port_cbv`]): the constant buffer of `size` bytes
 /// at `gpu` of `buffer` as a constant buffer view at `at` where it can be (on
 /// 256 bytes; else a null one) and a raw view of its bytes at `twin`, which
@@ -7795,6 +7842,34 @@ mod tests {
         assert_eq!(ask(Duration::from_millis(2001), false), Some(7), "kept: not made again");
         assert_eq!(clock_reads.get(), reads, "once made, neither the clock nor the lock is taken");
         assert_eq!(tries, 3);
+    }
+
+    /// A sampler's record in a heap of views becomes a null view there, and
+    /// stays a sampler in a sampler heap; nothing else is taken for one.
+    #[test]
+    fn a_sampler_record_nulls_out_only_in_a_heap_of_views() {
+        assert!(sampler_in_views(false, &View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(
+            false,
+            &View::ConsoleSampler([0; 27]),
+            "test"
+        ));
+        assert!(
+            !sampler_in_views(true, &View::Sampler([0; 13]), "test"),
+            "a sampler heap keeps its sampler"
+        );
+        assert!(!sampler_in_views(
+            true,
+            &View::ConsoleSampler([0; 27]),
+            "test"
+        ));
+        assert!(!sampler_in_views(false, &View::Constant(0, 256), "test"));
+        assert!(!sampler_in_views(false, &View::Shader(0, None), "test"));
+        assert!(!sampler_in_views(
+            false,
+            &View::Unordered(0, 0, None),
+            "test"
+        ));
     }
 
     /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
