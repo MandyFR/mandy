@@ -2537,15 +2537,7 @@ fn spawn_worker(slot: usize, screens_only: bool, extra: bool) -> bool {
                     p.make();
                 }
                 p.maker.store(0, Ordering::SeqCst);
-                let (slow, sibling) = (p.was_slow.load(Ordering::Relaxed), p.was_sibling.swap(false, Ordering::Relaxed));
-                if slow || sibling {
-                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    if slow {
-                        queue.slow_now -= 1;
-                    }
-                    queue.siblings_now -= usize::from(sibling);
-                    AVAILABLE.notify_all();
-                }
+                give_back(&QUEUE, &p);
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {
@@ -2558,6 +2550,25 @@ fn spawn_worker(slot: usize, screens_only: bool, extra: bool) -> bool {
         false
     } else {
         true
+    }
+}
+
+/// A worker has made `p`: the place it held among the slow ones being made
+/// ([`slow_limit`]) or the siblings being made ([`sibling_limit`]) goes back
+/// to `queue`, and the workers waiting for one are woken. Once: a pipeline
+/// let go ([`Pending::lets_go`]) is made again when a draw asks for it, from
+/// the requested list, and that making held no place. Given back twice, the
+/// count of slow ones wrapped (no overflow checks in release) and the slow
+/// list was never served again.
+fn give_back(queue: &Mutex<Queue>, p: &Pending) {
+    let (slow, sibling) = (p.was_slow.swap(false, Ordering::Relaxed), p.was_sibling.swap(false, Ordering::Relaxed));
+    if slow || sibling {
+        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if slow {
+            queue.slow_now = queue.slow_now.saturating_sub(1);
+        }
+        queue.siblings_now -= usize::from(sibling);
+        AVAILABLE.notify_all();
     }
 }
 
@@ -3696,6 +3707,71 @@ mod tests {
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    fn keyed_arc(key: &str) -> Arc<Pending> {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = key.to_owned();
+        Arc::new(p)
+    }
+
+    /// A slow pipeline made, let go ([`Pending::lets_go`]) and made again when a draw asks for it (from the
+    /// requested list) gives its place among the slow ones back once: its second making held none. Two slow
+    /// ones are being made here, so giving it back twice would leave the other one uncounted.
+    #[test]
+    fn a_slow_pipeline_made_twice_gives_its_place_back_once() {
+        let (long, longer) = (keyed_arc("slow-made-twice-long"), keyed_arc("slow-made-twice-longer"));
+        let queue = Mutex::new(Queue::new());
+        {
+            let mut q = queue.lock().unwrap();
+            for p in [&long, &longer] {
+                assert_eq!(q.push_as(p, EARLY, true), Some(true));
+            }
+            assert!(Arc::ptr_eq(&q.pop(false, 2).unwrap(), &long));
+            assert!(Arc::ptr_eq(&q.pop(false, 2).unwrap(), &longer));
+            assert_eq!(q.slow_now, 2);
+        }
+        // Made ahead of any ask, and let go.
+        assert!(long.lets_go());
+        give_back(&queue, &long);
+        assert_eq!(queue.lock().unwrap().slow_now, 1, "`longer` is still being made");
+        // A draw asks for it: made again, taken from the requested list.
+        {
+            let mut q = queue.lock().unwrap();
+            assert_eq!(q.push_as(&long, REQUESTED, true), Some(true));
+            assert!(Arc::ptr_eq(&q.pop(false, 2).unwrap(), &long));
+        }
+        give_back(&queue, &long);
+        assert_eq!(queue.lock().unwrap().slow_now, 1, "`longer` is still being made");
+    }
+
+    /// The slow list is still served after a slow pipeline was made twice (let go, then asked for by a draw):
+    /// a second give-back took the count of those being made below zero, which wraps in a build without
+    /// overflow checks, and the slow list was never served again for the rest of the run.
+    #[test]
+    fn the_slow_list_is_still_served_after_a_slow_pipeline_is_made_twice() {
+        let (long, next) = (keyed_arc("slow-served-after-long"), keyed_arc("slow-served-after-next"));
+        let queue = Mutex::new(Queue::new());
+        {
+            let mut q = queue.lock().unwrap();
+            for p in [&long, &next] {
+                assert_eq!(q.push_as(p, EARLY, true), Some(true));
+            }
+            assert!(Arc::ptr_eq(&q.pop(false, 1).unwrap(), &long));
+            assert!(q.pop(false, 1).is_none(), "one slow one at a time");
+        }
+        assert!(long.lets_go());
+        give_back(&queue, &long);
+        {
+            let mut q = queue.lock().unwrap();
+            assert_eq!(q.push_as(&long, REQUESTED, true), Some(true));
+            assert!(Arc::ptr_eq(&q.pop(false, 1).unwrap(), &long));
+        }
+        give_back(&queue, &long);
+        let mut q = queue.lock().unwrap();
+        assert_eq!(q.slow_now, 0);
+        assert!(Arc::ptr_eq(&q.pop(false, 1).unwrap(), &next), "the slow list is served");
+        assert_eq!(q.slow_now, 1);
     }
 
     /// Passes over the screen go before all others, and workers of their own
