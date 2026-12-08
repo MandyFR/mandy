@@ -240,6 +240,12 @@ const FOV_FALLBACK_DEGREES: f32 = 60.0;
 /// The camera handed to ray reconstruction: world to view, view to clip, row-major with row vectors (translation in
 /// the fourth row, as the title and NGX's samples have them).
 ///
+/// The view space is right-handed, the camera looking down its negative third axis, as the title's camera record
+/// has it and as the working port hands it to NGX (after the dilih fork (GPL): their `dlssfg.rs` `View::of`, whose
+/// `to_clip` has `-1` in `[2][3]`). With `DLSS.Use.HW.Depth` NGX takes a pixel's view position back from the depth
+/// through this matrix: a left-handed one (`+1` there, as this was first) puts every pixel behind the camera for
+/// NGX, against the right-handed normals and view it reasons with.
+///
 /// The title gives its upscale no camera matrices (`crate::fg`'s note): the view is the identity and the projection
 /// is made from the dispatch's vertical field of view, near and far planes and the render size's aspect. Their port
 /// reads the title's camera record from its memory and falls back to Super Resolution without it; this layer has no
@@ -252,9 +258,10 @@ pub(crate) fn camera(near: f32, far: f32, fov: f32, render: [u32; 2]) -> [[[f32;
     let (w, h) = (render[0].max(1) as f32, render[1].max(1) as f32);
     let ys = 1.0 / (fov / 2.0).tan();
     let xs = ys / (w / h);
-    let (c, d) = if inverted { (n / (n - f), -n * f / (n - f)) } else { (f / (f - n), -n * f / (f - n)) };
+    // Depth from 0 at the near plane to 1 at the far one, or the other way round (`z` negative in front).
+    let (a, b) = if inverted { (n / (f - n), n * f / (f - n)) } else { (f / (n - f), n * f / (n - f)) };
     let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let to_clip = [[xs, 0.0, 0.0, 0.0], [0.0, ys, 0.0, 0.0], [0.0, 0.0, c, 1.0], [0.0, 0.0, d, 0.0]];
+    let to_clip = [[xs, 0.0, 0.0, 0.0], [0.0, ys, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
     [identity, to_clip]
 }
 
@@ -347,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn the_camera_projects_like_frame_generation() {
+    fn the_camera_is_right_handed_as_the_working_port() {
         let [view, clip] = camera(0.1, 1000.0, 60f32.to_radians(), [1920, 1080]);
         for (i, row) in view.iter().enumerate() {
             for (j, v) in row.iter().enumerate() {
@@ -357,15 +364,25 @@ mod tests {
         let ys = 1.0 / 30f32.to_radians().tan();
         assert!((clip[1][1] - ys).abs() < 1e-5);
         assert!((clip[0][0] - ys * 1080.0 / 1920.0).abs() < 1e-5);
-        assert_eq!((clip[2][3], clip[3][3]), (1.0, 0.0));
-        // A point on the near plane lands at depth 0, on the far plane at 1 (z * c + d over z).
-        let depth = |z: f32, m: &[[f32; 4]; 4]| (z * m[2][2] + m[3][2]) / z;
-        assert!(depth(0.1, &clip).abs() < 1e-4);
-        assert!((depth(1000.0, &clip) - 1.0).abs() < 1e-4);
+        // Right-handed, as the working port's: w is minus the view z.
+        assert_eq!((clip[2][3], clip[3][3]), (-1.0, 0.0));
+        // A point in front of the camera (z negative) on the near plane lands at depth 0, on the far plane at 1
+        // (z * a + b over w), with a positive w.
+        let w = |z: f32, m: &[[f32; 4]; 4]| z * m[2][3] + m[3][3];
+        let depth = |z: f32, m: &[[f32; 4]; 4]| (z * m[2][2] + m[3][2]) / w(z, m);
+        assert!(w(-0.1, &clip) > 0.0);
+        assert!(depth(-0.1, &clip).abs() < 1e-4);
+        assert!((depth(-1000.0, &clip) - 1.0).abs() < 1e-4);
+        assert!(depth(-10.0, &clip) > 0.0 && depth(-10.0, &clip) < 1.0);
         // Inverted depth (near > far, as the title passes it then): near at 1, far at 0.
         let [_, inv] = camera(1000.0, 0.1, 60f32.to_radians(), [1920, 1080]);
-        assert!((depth(0.1, &inv) - 1.0).abs() < 1e-4);
-        assert!(depth(1000.0, &inv).abs() < 1e-4);
+        assert!((depth(-0.1, &inv) - 1.0).abs() < 1e-4);
+        assert!(depth(-1000.0, &inv).abs() < 1e-4);
+        assert_eq!(inv[2][3], -1.0);
+        // The working port's matrix for its camera (`View::of`), entry by entry.
+        let (n, f) = (0.1f32, 1000.0f32);
+        assert!((clip[2][2] - f / (n - f)).abs() < 1e-6 && (clip[3][2] - n * f / (n - f)).abs() < 1e-3);
+        assert!((inv[2][2] - n / (f - n)).abs() < 1e-6 && (inv[3][2] - n * f / (f - n)).abs() < 1e-3);
         // No field of view given: 60 degrees, as frame generation takes it.
         assert_eq!(camera(0.1, 1000.0, 0.0, [1920, 1080])[1], clip);
         assert_eq!(camera(0.1, 1000.0, f32::NAN, [1920, 1080])[1], clip);
