@@ -350,6 +350,11 @@ without the switch nothing is placed). Where ours differs from the model followe
   ranges are not ported: a write is told as inside an open lock or outside any, and `AT_FINAL`/`AT_OURS` stay zero.
   The check hashes that need those final ranges are still not here; the frame lines (`event_bufobj::line`,
   `wcheap::line`) count creations, uploads and leaves, and the buffers taken.
+  - Imposed: the walk of a guard fault's chain (`writers::chain_from`) stops at code outside every module and
+    where the stack pointer leaves the thread's stack or does not move up. The model's `fault` takes the top of the
+    stack as the return address wherever no unwind data covers the pc; it has no port #2 stubs. Ours has them
+    (`port_descriptors`, outside any module, entered by a jump from the middle of a title function), so a guard fault
+    there unwound title data, the walk faulted, and diagnostics builds died about a minute into the world.
 - **The per-creation table and the ring watch** (`event_bufobj::seen`, `event_bufobj::rings`, diagnostics builds
   only, ported from the model's `bufobj::seen` and `bufobj::rings` as they are at 459db13). `seen` keeps every
   creation in the two heaps with what became of it (registered in a heap, left out and why, a texture, not decided),
