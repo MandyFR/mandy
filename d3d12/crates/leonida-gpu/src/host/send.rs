@@ -119,26 +119,23 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept while host memory is not pressured.
-const KEPT_CARD: u64 = 256 << 20;
 const KEPT_HOST: u64 = 768 << 20;
 /// Cap under host memory pressure (keeps the hot working send buffer without pinning hundreds of MiB).
 const KEPT_PRESSURED: u64 = 64 << 20;
 
-fn kept_for(card: bool, pressured: bool, critical_commit: bool) -> u64 {
+fn kept_for(pressured: bool, critical_commit: bool) -> u64 {
     if critical_commit {
         0
     } else if pressured {
         KEPT_PRESSURED
-    } else if card {
-        KEPT_CARD
     } else {
         KEPT_HOST
     }
 }
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept.
 fn kept() -> u64 {
-    kept_for(on_card(), crate::residency::pressured(), crate::residency::critical_commit())
+    kept_for(crate::residency::pressured(), crate::residency::critical_commit())
 }
 
 /// Evicts the largest items from `spare` until total bytes are at or below `limit`,
@@ -175,18 +172,6 @@ fn return_and_trim<T>(spare: &mut Vec<T>, item: T, limit: u64, size_of: impl Fn(
     evict_over_limit(spare, limit, size_of)
 }
 
-/// Whether the memory lies in the card's memory, written by the CPU through
-/// the bus (`LEONIDA_SEND_BAR=1`): the copies on the card's drawing queue, which
-/// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
-/// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
-/// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
-fn on_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_SEND_BAR").is_some_and(|v| v == "1"))
-}
-
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,11 +183,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
-    };
+    let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
@@ -505,13 +486,10 @@ mod tests {
 
     #[test]
     fn kept_for_scales_down_under_pressure_and_zeroes_on_critical_commit() {
-        assert_eq!(kept_for(false, false, false), 768 << 20);
-        assert_eq!(kept_for(true, false, false), 256 << 20);
-        assert_eq!(kept_for(false, true, false), 64 << 20);
-        assert_eq!(kept_for(true, true, false), 64 << 20);
-        assert_eq!(kept_for(false, false, true), 0);
-        assert_eq!(kept_for(false, true, true), 0);
-        assert_eq!(kept_for(true, true, true), 0);
+        assert_eq!(kept_for(false, false), 768 << 20);
+        assert_eq!(kept_for(true, false), 64 << 20);
+        assert_eq!(kept_for(false, true), 0);
+        assert_eq!(kept_for(true, true), 0);
     }
 
     #[test]
