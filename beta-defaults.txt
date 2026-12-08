@@ -117,3 +117,16 @@ LEONIDA_PIPELINE_TAGS=1
 # turned on here so that an AMD card tests it. On a card whose driver does not give the interface it only writes one
 # line in the log. LEONIDA_ANTILAG2=0 turns it off.
 LEONIDA_ANTILAG2=1
+
+# Rays-off lighting, the combo on by default (2026-12-08, OreoFR; vote of OreoFR, MoonEyes and Enlighted on the six
+# fixed-place captures): reflection rays that miss take a share of the sky, not all of it (white cars no longer glow),
+# reflections are bounded by the local estimate, the ambient estimate weighs its cells by the point's facing, and the
+# ambient takes the air, alpha and most-of-the-screen terms. To be measured on the RTX 4070 and a big card before it
+# stays. Each switch set to its old value turns its part off.
+LEONIDA_REFLECT_MISS=0.3
+LEONIDA_REFLECT_LOCAL=1
+LEONIDA_AMBIENT_COSINE=1
+LEONIDA_AMBIENT_MOST=1
+LEONIDA_AMBIENT_ALPHA=1
+LEONIDA_AMBIENT_AIR=1
+LEONIDA_REFLECT_MOST=0
