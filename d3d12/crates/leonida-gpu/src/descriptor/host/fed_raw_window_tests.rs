@@ -96,6 +96,14 @@ fn twins() -> bool {
     leonida_shader::emit::raw_views() != 0
 }
 
+/// The word of slot `index` in `heap`'s table of strides (`SLOT_STRIDES`; on a host without raw twins also
+/// `t<SLOT_SHIFTS>`, the shift in its bias bits).
+fn stride_word(heap: &HostHeap, index: u32) -> u32 {
+    let (_, _, data) = heap.strides.as_ref().expect("the view heap's table of strides");
+    // SAFETY: inside the mapping of `SLOT_STRIDES_COUNT` dwords.
+    unsafe { (*data as *const u32).add(index as usize).read_volatile() }
+}
+
 /// `view` made at a slot of the test's and, by hand, the raw view of the fed heap's copy from dword `first`, `count`
 /// dwords: the slot shows it, on the copy's buffer, and the making gives `shift`.
 fn made_as_raw(view: &View, fed: &crate::shadow::Shadow, first: u64, count: u32, shift: u32) {
@@ -259,14 +267,68 @@ fn with_the_event_memory_off_a_raw_view_off_16_bytes_gets_a_copy_of_its_own_byte
     assert_eq!(shift, 0, "no shift");
 }
 
+/// A title slot made from its record for a draw ([`HostHeap::mirror`]: how a draw and the heap pass make the title's
+/// slots a program picks from the heap by index) of a raw view 4 bytes past 16 in the fed heap's copy says the view's
+/// shift, 4, in the bias bits of its word in the heap's table of strides, as a slot made in place or copied from a
+/// list's own does. `note_buffer` writes that word first with no shift; the making writes it again with the shift.
+/// Red with that second write dropped: the word said no shift, and a pick of the slot read 4 bytes early.
+#[test]
+fn a_title_slot_made_from_its_record_says_the_shift_of_a_raw_view_off_16_bytes_in_the_fed_heap() {
+    if !alone(
+        "descriptor::host::fed_raw_window_tests::a_title_slot_made_from_its_record_says_the_shift_of_a_raw_view_off_16_bytes_in_the_fed_heap",
+        true,
+    ) {
+        return;
+    }
+    let Some((start, _fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    if twins() {
+        return; // there a slot's bias bits are its twin's (above)
+    }
+    let view = untyped(false, start + BASE, 0, 0, 8);
+    let heap = HostHeap::new(false, 4).expect("a host view heap");
+    let mut record = [0u32; 8];
+    crate::descriptor::record(record.as_mut_ptr() as u64, view.clone());
+    assert_eq!(heap.mirror(0, record.as_ptr() as u64, true), Some(view.clone()), "the record's view, made for a draw");
+    assert_eq!(stride_word(&heap, 0), with_twin_bias(view_stride_word(&view), 4), "the slot's word says the shift");
+}
+
+/// A list's single slot ([`HostHeap::make_held`]: how a list names a view it stages no view of, `crate::draw`'s lists)
+/// made from a raw view 4 bytes past 16 in the fed heap's copy shows the copy's buffer and says the view's shift, 4, in
+/// the bias bits of its word in the heap's table of strides, which a list's raw reads through the slot add. Red with
+/// the shift left out of that word: a list's raw read of the slot read 4 bytes early.
+#[test]
+fn a_lists_single_slot_says_the_shift_of_a_raw_view_off_16_bytes_in_the_fed_heap() {
+    if !alone(
+        "descriptor::host::fed_raw_window_tests::a_lists_single_slot_says_the_shift_of_a_raw_view_off_16_bytes_in_the_fed_heap",
+        true,
+    ) {
+        return;
+    }
+    let Some((start, fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    if twins() {
+        return;
+    }
+    let view = untyped(false, start + BASE, 0, 0, 8);
+    let heap = HostHeap::new(false, 4).expect("a host view heap");
+    let slot = heap.dynamic(1).expect("a dynamic slot");
+    let kept = heap.make_held(slot, &view).expect("made on a buffer");
+    assert_eq!(kept.as_raw(), fed.buffer.as_raw(), "made on the fed heap's copy");
+    assert_eq!(stride_word(&heap, slot), with_twin_bias(view_stride_word(&view), 4), "the slot's word says the shift");
+}
+
 /// End to end on the card: a program that reads a raw view of the fed heap 4 bytes past 16 through the slot of a view
 /// heap that shows it, adding the shift held in the bias bits of the slot's word in the heap's table of strides (what a
 /// translated program does on a host without raw twins: `t<SLOT_SHIFTS>` is that table there), reads the card
 /// buffer's bytes at the view's place (those the feed brought up and shaders wrote there), not title memory's: title
-/// memory holds other bytes there. A slot made in place ([`HostHeap::make_at`]) and one copied from a list's own
-/// descriptors ([`HostHeap::make_listed`]) read the same. Red before: the view was made on a copy of its own bytes (a
-/// mirror of title memory, never brought up to date here); with the raw window but a copied slot's word without its
-/// shift, the copied slot read 4 bytes early.
+/// memory holds other bytes there. A slot made in place ([`HostHeap::make_at`]), one copied from a list's own
+/// descriptors ([`HostHeap::make_listed`]), a list's single slot ([`HostHeap::make_held`]) and a title slot made from
+/// its record for a draw ([`HostHeap::mirror`]) read the same. Red before: the view was made on a copy of its own bytes
+/// (a mirror of title memory, never brought up to date here); with the raw window but a copied slot's word without its
+/// shift, the copied slot read 4 bytes early, and so did the title slot with `mirror`'s write of the shift dropped.
 #[test]
 fn a_dispatch_reads_a_raw_view_off_16_bytes_in_the_fed_heap_where_the_card_holds_it() {
     const PROGRAM: &str = r#"
@@ -317,13 +379,18 @@ void main() {
     host.execute(&[&list]);
     let view = untyped(false, start + BASE, 0, 0, 8);
     let heap = HostHeap::new(false, 4).expect("a host view heap");
-    let first = heap.dynamic(3).expect("three visible descriptor slots");
+    let first = heap.dynamic(4).expect("four visible descriptor slots");
+    // The result's slot.
+    let out_at = first + 3;
     // In place, and from a list's own descriptors (the same recording and record: made, then copied).
     heap.make_at(first, &view);
     let mut record = [0u32; 8];
     crate::descriptor::record(record.as_mut_ptr() as u64, view.clone());
     assert!(heap.make_listed(1, [record[0], record[1], record[2]], first + 1).is_some(), "the view made from the list's own");
     flush_listed();
+    // A list's single slot, and title slot 0 made from the record for a draw.
+    let _held = heap.make_held(first + 2, &view).expect("the single slot made on a buffer");
+    assert_eq!(heap.mirror(0, record.as_ptr() as u64, true), Some(view.clone()), "the title slot made from its record");
     let raw_out = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -335,12 +402,12 @@ void main() {
     let strides = heap.strides_gpu().expect("the view heap's table of strides");
     let at = (BASE / 4) as usize;
     let title_there: [u32; 8] = std::array::from_fn(|i| title(at + i));
-    for slot in [first, first + 1] {
+    for slot in [first, first + 1, first + 2, 0] {
         // SAFETY: live objects; the code holds its root signature and lives through the pipeline's creation; the
         // mapped result is written by the dispatch that has run.
         let got = unsafe {
             result.cast::<[u32; 8]>().write([0xDEAD_BEEF; 8]);
-            host.device.CreateUnorderedAccessView(&out, None::<&ID3D12Resource>, Some(&raw_out), heap.cpu(first + 2));
+            host.device.CreateUnorderedAccessView(&out, None::<&ID3D12Resource>, Some(&raw_out), heap.cpu(out_at));
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("the root signature");
             let pipeline: ID3D12PipelineState = host
                 .device
@@ -355,7 +422,7 @@ void main() {
             list.list.SetComputeRootSignature(&root);
             list.list.SetPipelineState(&pipeline);
             list.list.SetComputeRootDescriptorTable(0, heap.gpu_handle(slot));
-            list.list.SetComputeRootDescriptorTable(1, heap.gpu_handle(first + 2));
+            list.list.SetComputeRootDescriptorTable(1, heap.gpu_handle(out_at));
             list.list.SetComputeRoot32BitConstants(2, 1, std::ptr::from_ref(&slot).cast(), 0);
             list.list.SetComputeRootShaderResourceView(3, strides);
             list.list.Dispatch(1, 1, 1);
