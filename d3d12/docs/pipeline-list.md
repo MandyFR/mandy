@@ -103,3 +103,68 @@ output is sorted by key, so the same inputs give the same bytes on every PC.
 warm-up's log then says how many keys the list holds, the settings it filtered with and how many pipelines of
 other settings it put last. No key is left out: a tag says where a key was seen, not that other settings never
 draw it, so keys of other settings are still made before the game starts, only after the others. Without the switch, nothing reads the list.
+
+## 7. Pipeline recipes: a new player's first start
+
+The list above only sorts the pipelines a player's own book holds, and a new player's book is empty until the
+title has created pipelines in a session: the first session is nearly cold. `pipeline-recipes.bin` carries the
+*descriptions* of the pipelines our tours made, so that the first `leonida warm` makes them before the game starts,
+from the player's own copy, on the player's card. Design and format: `crates/leonida-gpu/src/pipeline/known/recipes.rs`.
+
+**Where the shaders come from.** The book names each shader by the BLAKE3 of the container the title passes at
+creation (`known.rs`, `encode`). The launcher already runs `leonida shaders <shaders.rpf>` before the warm-up
+(`play-nvidia.ps1`, the precompile block): it walks every container of the player's archive, unpacked as the title
+gets it, and the translator's cache and logs name each by the same BLAKE3 (`apps/leonida/src/translate.rs`,
+`translate`). The start looks up each recipe's containers by that hash in the player's `shaders.rpf`, writes them
+into the player's `known-shaders.bin` and the recipe into the book; the warm-up then makes them like any book entry.
+A container the title builds or changes at run time is not in the archive: those recipes are counted as left out
+(`leonida pipeline-recipes check` gives the share before a release).
+
+### What ships: the exact fields
+
+A file starting with `LNPRCP01`, then per pipeline, sorted by key, one per key:
+
+| Field | Size |
+|---|---|
+| length of what follows | u32 |
+| origin: 0 created by the title, 1 learned in the game | u8 |
+| tags (section 2; 0 for none), from the folders' `pipeline-tags.txt`, merged | u16 |
+| key | 16 bytes |
+| number of shaders (1 to 8) | u8 |
+| per shader: stage number (0 to 7; bit 7 a masked twin) | u8 |
+| per shader: BLAKE3 of the title's container | 32 bytes |
+| per masked shader: the row of its form (`u32::MAX` for none) | u32 |
+| graphics state follows (0 or 1) | u8 |
+| graphics state: depth bounds (0/1), depth bias clamp, slope-scaled depth bias, then as u32: blend (alpha to coverage, independent blend, 8 targets x 10 values), sample mask, rasterizer (9 values), depth-stencil (6 values and 2 faces x 4), strip cut, topology, number of targets, 8 target formats, depth format, sample count and quality | fixed |
+| input layout: count, then per element its semantic name (1 to 64 letters, digits or `_`), semantic index, format, slot, offset, class, step rate | variable |
+
+The exporter checks every record against this list (`check_record`): one with a byte more, a value the book would
+not write back the same, or a name that is not an identifier is refused; the whole file is read back as a player's
+start reads it and refused if it holds the start of a `DXBC`, `XBCH`, `FSSM` or SPIR-V file anywhere.
+
+**Never ships:** `known-shaders.bin` (it holds the title's containers), translations, the pipeline library or blobs,
+the driver's cache, logs. The export reads `known-pipelines.bin`, `learned-pipelines.bin` and `pipeline-tags.txt`
+and nothing else. Check what you send with `python -I scripts/check_no_game_data.py pipeline-recipes.bin`.
+
+### Making the file
+
+```powershell
+leonida pipeline-recipes export <cache>\pipelines <other PC's cache>\pipelines -o pipeline-recipes.bin
+leonida pipeline-recipes check pipeline-recipes.bin "<game>\shaders.rpf"   # how many a copy can describe
+```
+
+### A new player's first start
+
+`LEONIDA_PIPELINE_RECIPES=1` (the file beside `leonida.exe`) or `=<file>`; off by default. With the launcher:
+`-More @{LEONIDA_PIPELINE_RECIPES='1'}`, which also passes the archive to the warm-up (`warm --shaders`).
+
+1. `leonida shaders` translates the archive, as before.
+2. `leonida warm` reads the recipes, keeps those its book lacks under the player's settings (tags, section 2) and,
+   with `LEONIDA_PIPELINE_LEARN=0`, leaves the learned ones out; finds their containers in the archive; appends
+   them to the book, and logs one line: `LEONIDA_PIPELINE_RECIPES: <n> recipes: <a> put into the book (<c>
+   containers found in the player's files), <m> left out (a container not found), <k> known already, <o> of other
+   settings, <l> learned ones left out`.
+3. The warm-up makes them with the rest of the book (longer the first time), then the game starts.
+
+A later start finds them in the book (`known already`) and does not read the archive again; a change of settings
+adds the recipes of the new settings.

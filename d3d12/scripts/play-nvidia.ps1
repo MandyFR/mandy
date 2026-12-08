@@ -1283,6 +1283,11 @@ if (-not $NoPrecompile) {
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
         # Pipelines recorded in known-pipelines.bin that have yet to be drawn go into the driver's cache only.
         $warmArgs = @('warm')
+        # LEONIDA_PIPELINE_RECIPES (off by default): the shipped pipeline recipes are put into this PC's book first,
+        # with the containers found in the player's own shader archive (d3d12\docs\pipeline-list.md).
+        if ($env:LEONIDA_PIPELINE_RECIPES -and $env:LEONIDA_PIPELINE_RECIPES -ne '0') {
+            $warmArgs += @('--shaders', $from)
+        }
         if ($precompileUsedOnly) {
             $warmArgs += '--used'
             Write-Host 'Precompiling the pipelines earlier runs drew with ...'
@@ -1343,7 +1348,7 @@ if (-not $NoPrecompile) {
             }
         }
         try {
-            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
+            & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library|PIPELINE_RECIPES' } |
                 ForEach-Object { Write-Host "  $_" }
         } catch {
             # As for `shaders` above: a runtime that cannot be run is reported by the start, not here.
