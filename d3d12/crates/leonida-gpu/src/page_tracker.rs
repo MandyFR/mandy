@@ -1,6 +1,6 @@
 //! Logic ported from shadPS4 (memory_tracker.h, region_manager.h, page_manager.cpp), Copyright
-//! shadPS4 Emulator Project, GPL-2.0-or-later ; invalidation élargie d'après Xenia
-//! (shared_memory.cc), Copyright 2020 Ben Vanik, licence BSD 3 clauses.
+//! shadPS4 Emulator Project, GPL-2.0-or-later; the widened invalidation follows Xenia
+//! (shared_memory.cc), Copyright 2020 Ben Vanik, BSD 3-Clause license.
 //!
 //! Which 4 KiB pages of a title buffer were touched by the CPU, and which by the card, so only
 //! those are watched and copied. Nothing is tracked up front: a region is a 16 MiB span that holds
@@ -674,6 +674,10 @@ mod tests {
         assert_eq!(t.protector.calls.len(), 1, "a watcher is still counting");
     }
 
+    /// A removal with no watcher left must trip the counter's `debug_assert`.
+    /// That assert is compiled out under `--release`, so keep this test to debug
+    /// builds: it expects the removed assert to panic.
+    #[cfg(debug_assertions)]
     #[test]
     fn removing_a_watcher_at_zero_debug_asserts_without_a_protection_call() {
         let mut t = tracker();
