@@ -165,9 +165,32 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The budget the launch asked for (`LEONIDA_EVENT_STREAM_BUDGET_MB`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// The pool budget to lower the title's to: the launch's own where it asked
+/// for one (`LEONIDA_EVENT_STREAM_BUDGET_MB`), else, on a card whose
+/// dedicated memory is under 10 GiB, a third of the smaller of that and the
+/// process's current card budget, else none (the title's stands). The card is
+/// classed by its physical memory, not the process budget (which moves with
+/// other processes): a large card under pressure is not a small card. The
+/// title's budgets are sized for a console's memory, so on an 8 GB card the
+/// unasked-for budget streams past what the card holds beside the title's
+/// other memory and the layer's heaps; a third leaves that memory its room.
+/// [`lower_budget`] still only ever lowers.
+///
+/// Ported from the model runtime's `pager::auto_stream_budget` (GPL-3.0,
+/// credited in the README).
+fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    if asked != 0 {
+        return asked;
+    }
+    if physical == 0 || physical >= (10 << 30) {
+        return 0;
+    }
+    (process_budget.min(physical) / 3) & !0xFFFF
+}
+
+/// The budget the launch asked for (`LEONIDA_EVENT_STREAM_BUDGET_MB`), or the
+/// automatic one for a small card ([`auto_stream_budget`]), takes the place of
+/// the title's, with the category budgets lowered in its ratio.
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (the pager's budget setter: the pool's and one for each
@@ -188,6 +211,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let source = if asked != 0 { "LEONIDA_EVENT_STREAM_BUDGET_MB" } else { "automatic for this card's memory" };
+    let physical = crate::host::host().and_then(|h| h.card_memory()).unwrap_or(0);
+    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
         return;
     }
@@ -198,7 +225,8 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (LEONIDA_EVENT_STREAM_BUDGET_MB) is not below the title's, which stays"
+            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+            source
         );
         return;
     }
@@ -218,9 +246,10 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (LEONIDA_EVENT_STREAM_BUDGET_MB), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
+        source,
         mb(0),
         mb(1)
     );
@@ -1050,6 +1079,25 @@ pub(crate) fn committed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_automatic_budget_lowers_only_small_cards_that_asked_for_none() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // A budget asked for at launch stands on any card.
+        assert_eq!(auto_stream_budget(2200 * MIB, 8 * GIB, 8 * GIB), 2200 * MIB);
+        assert_eq!(auto_stream_budget(2200 * MIB, 24 * GIB, 24 * GIB), 2200 * MIB);
+        // None asked on an 8 GB card: a third of the smaller of the process budget
+        // and the card's memory, in whole 64 KiB.
+        assert_eq!(auto_stream_budget(0, 8 * GIB, 8 * GIB), (8 * GIB / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 7 * GIB, 8 * GIB), (7 * GIB / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 6 * GIB, 8 * GIB), 2 * GIB);
+        // A card of 10 GiB or more keeps the title's, even under pressure.
+        assert_eq!(auto_stream_budget(0, 4 * GIB, 10 * GIB), 0);
+        assert_eq!(auto_stream_budget(0, 8 * GIB, 24 * GIB), 0);
+        // No figure for the card's memory: nothing lowered.
+        assert_eq!(auto_stream_budget(0, 8 * GIB, 0), 0);
+    }
 
     #[test]
     fn a_buddy_gives_the_lowest_block_and_joins_what_comes_back() {
