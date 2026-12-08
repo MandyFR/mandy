@@ -1490,10 +1490,21 @@ pub(crate) mod tests {
         case
     }
 
+    /// Whether `LEONIDA_AB` names the switch: the switch then follows the A/B phase, never the variable (in a test
+    /// binary no frame is presented, so the phase stays off), and a test that expects what the variable asks for
+    /// cannot hold. An A/B session proves the wiring itself.
+    fn ab_names_the_switch() -> bool {
+        std::env::var("LEONIDA_AB")
+            .is_ok_and(|v| v.split(',').skip(1).any(|s| s.trim() == "LEONIDA_COPY_RUNS_GROUPED"))
+    }
+
     /// [`runs`] takes the grouped path where `LEONIDA_COPY_RUNS_GROUPED` is on, which it is unless it is `0`, and the
     /// plain one where it is `0`, told apart by the span maps' additions (the runs are the same).
     #[test]
     fn runs_take_the_grouped_path_where_the_switch_is_on() {
+        if ab_names_the_switch() {
+            return;
+        }
         let on = std::env::var_os("LEONIDA_COPY_RUNS_GROUPED").is_none_or(|v| v != "0");
         SPANS_ADDED.with(|n| n.set(0));
         let runs = runs(&apart_and_a_pair());
@@ -1581,6 +1592,8 @@ pub(crate) mod tests {
         let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
             .args(["--exact", test, "--nocapture"])
             .env(CHILD, "1")
+            // Never in an A/B session, whatever the parent's: an empty `LEONIDA_AB` names nothing.
+            .env("LEONIDA_AB", "")
             .envs(vars.iter().copied())
             .output()
             .expect("the child test run");
