@@ -114,6 +114,10 @@ const RESOLUTION: &str = "LEONIDA_RESOLUTION";
 /// this PC, `WIDTHxHEIGHT`.
 const RESOLUTION_AUTO: &str = "LEONIDA_RESOLUTION_AUTO";
 
+/// The ray-traced shadows' quality (`leonida_loader::title_settings::RT_QUALITY_ENV`; play-nvidia.ps1 resolves its
+/// `auto`), the launcher's Ray tracing choice.
+const RT_QUALITY: &str = "LEONIDA_RT_QUALITY";
+
 const OFF_ON: &[(&str, &str)] = &[("0", "Off"), ("1", "On")];
 const UNSET_ON: &[(&str, &str)] = &[("", "Off"), ("1", "On")];
 const INDIRECT: &str = "How indirect draws are clamped. For testing.";
@@ -142,6 +146,12 @@ const ITEMS: &[Item] = &[
     Item { var: RESOLUTION, label: "Output resolution", help: "The size of the picture the game makes for the screen. Auto: your screen's size. Native: the console's own. The render resolution is a part of it. Applies at the next start: the game makes its window once.", values: &[("", "Auto (your screen)"), ("native", "Native (console)"), ("3840x2160", "3840x2160"), ("3440x1440", "3440x1440"), ("2560x1440", "2560x1440"), ("1920x1080", "1920x1080"), ("1664x936", "1664x936"), ("1280x720", "1280x720")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
     // Frame generation runs with it when asked for (play-nvidia.ps1, `settings_rules`), not on Series X under 20 GB.
     Item { var: "LEONIDA_HW_RT", label: "Ray tracing", help: "The game's rays on the card's ray-tracing cores. The one to use.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
+    // Leonida: the title's ray-traced shadows at a quality (the play script's [`RT_QUALITY`]; leonida-loader
+    // title_settings.rs writes them at each settings apply, the sun's and the lamps' never below Medium). Auto: off on
+    // cards of 8 GB or less, Medium above; Low to Ultra turn the rays on (the card's ray-tracing cores), as Ray tracing
+    // On does. A restart: the script turns the rays on at the start and the loader takes the quality when it places its
+    // detour, so no choice applies while running. The launcher's Ray tracing choice is the same setting.
+    Item { var: RT_QUALITY, label: "Ray tracing quality", help: "Auto: off on cards with 8 GB or less, Medium above. Sun and lamp shadows never below Medium. Applies at the next start.", values: &[("", "Off"), ("auto", "Auto (recommended)"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")], live: false, page: Page::Picture, group: "Ray tracing", impact: Some(Impact::High) },
     // DLSS's model by its version: K is DLSS 4.0, M and L DLSS 4.5. Greyed unless the upscale is DLSS (`Avail::Needs`).
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS version", help: "Which DLSS model draws the picture. NVIDIA's advice is below.", values: &[("", "4.0 (K, default)"), ("K", "4.0 (K)"), ("M", "4.5 (M)"), ("L", "4.5 (L)"), ("J", "J (older)")], live: false, page: Page::Picture, group: "Image", impact: Some(Impact::Medium) },
     // The picture's sharpening (`crate::compose`, LEONIDA_SHARPEN): DLSS 2.5.1 and later ignore their own sharpness, so
@@ -456,7 +466,10 @@ fn vram_estimate(values: &[String]) -> u64 {
     if !fg.is_empty() && fg != "smooth" {
         gb += 0.4;
     }
-    if !value_in(values, "LEONIDA_HW_RT").is_empty() {
+    // Ray tracing On, or a quality that turns the rays on (Auto depends on the card: not counted).
+    if !value_in(values, "LEONIDA_HW_RT").is_empty()
+        || matches!(value_in(values, RT_QUALITY), "low" | "medium" | "high" | "ultra")
+    {
         gb += 1.2;
     }
     (gb * GB) as u64
@@ -3718,6 +3731,24 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
 
     fn resolution_row() -> usize {
         ITEMS.iter().position(|i| i.var == RESOLUTION).unwrap()
+    }
+
+    #[test]
+    fn the_ray_tracing_quality_row_is_the_launchers_choice_and_waits_for_a_restart() {
+        let row = row_of(RT_QUALITY);
+        let item = &ITEMS[row];
+        // The loader takes the quality when it places its detour, so not live.
+        assert_eq!((item.label, item.page, item.group, item.live), ("Ray tracing quality", Page::Picture, "Ray tracing", false));
+        let values: Vec<&str> = item.values.iter().map(|(v, _)| *v).collect();
+        // The launcher's choices (tools/leonida_launcher.py RT_QUALITIES), Off unset.
+        assert_eq!(values, ["", "auto", "low", "medium", "high", "ultra"]);
+        assert_eq!(item.values[default_index(item)], ("", "Off"));
+        // Not a row the preset sets: the Quick page's Ray tracing row stays as it was.
+        assert!(!KEY_ROWS.contains(&item.var));
+        // Changed, it waits for the next start.
+        let card = setting_card(item, "medium", "");
+        assert_eq!((card.chosen, card.changed), (Some(3), true));
+        assert_ne!(card.mark, Mark::Live);
     }
 
     #[test]

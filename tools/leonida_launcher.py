@@ -180,13 +180,19 @@ ADAPTER = re.compile(r"^[\w #.()+-]{0,64}$")                         # part of a
 # The window shapes Settings offers (-Aspect); "" is the script's default, 16:9. A shape saved otherwise (W:H, a
 # decimal) is kept and shown as it is.
 ASPECTS = ("", "auto", "21:9", "32:9", "16:10")
+# The Ray tracing choice: play-nvidia.ps1's LEONIDA_RT_QUALITY (off, the default; auto: off on cards of 8 GB or less,
+# medium above; low to ultra: the title's ray-traced shadows at that quality on the card's ray-tracing cores, the sun's
+# and the lamps' never below Medium: leonida-loader title_settings.rs).
+RT_QUALITIES = ("off", "auto", "low", "medium", "high", "ultra")
+RT_QUALITY_VARIABLE = "LEONIDA_RT_QUALITY"
+# What play-nvidia.ps1's auto comes to: medium on a card of more than 8.5 GiB, off otherwise (and when unknown).
+RT_AUTO_MEMORY = int(8.5 * 1024 ** 3)
 DEFAULTS: dict = {
     "game_dir": "",
     "data_dir": "",
     "mods_dir": "",
     "dlss": True,            # off = -NoDlss
-    "ray_tracing": False,    # -RayTracing
-    "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
+    "rt_quality": "off",     # LEONIDA_RT_QUALITY (-More); an older launcher.json's ray_tracing/hardware_rt: normalise
     "fsr4": True,            # beta, AMD cards fsr4_card names: off = LEONIDA_UPSCALE=stretch (no FSR 4)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
@@ -242,7 +248,7 @@ CHANNELS = ("", "main", "beta")   # the status corner's branch menu (channel_rep
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
                  "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS,
-                 "channel": CHANNELS}
+                 "channel": CHANNELS, "rt_quality": RT_QUALITIES}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER,
                   "mouse_speed": re.compile(r"^(\d{1,2}(\.\d{1,2})?)?$")}
 
@@ -276,6 +282,11 @@ def normalise(data: object) -> dict:
             settings[key] = value.strip() if isinstance(value, str) and PATTERNS[key].match(value.strip()) else default
         else:
             settings[key] = value if isinstance(value, str) else default
+    if "rt_quality" not in data:
+        # A launcher.json from before the Ray tracing choice: its -RayTracing or -HardwareRT checkbox on is Medium
+        # (the sun's and the lamps' floor), both off is Off.
+        settings["rt_quality"] = "medium" if data.get("hardware_rt") is True or data.get("ray_tracing") is True \
+            else "off"
     if settings["series_s"]:
         settings["series_x"] = False
     if not settings["precompile"]:
@@ -735,10 +746,6 @@ def switch_args(settings: dict) -> list[str]:
         args.append("-FsrFrameGen")
     elif settings["frame_gen"]:
         args += ["-FrameGen", str(settings["frame_gen"])]
-    if settings.get("hardware_rt"):
-        args.append("-HardwareRT")
-    elif settings["ray_tracing"]:
-        args.append("-RayTracing")
     if settings["smooth_motion"]:
         args.append("-SmoothMotion")
     if not settings["precompile"]:
@@ -862,6 +869,8 @@ def extra_variables(settings: dict, extra: dict | None = None) -> dict:
         values["LEONIDA_MOUSE_SENSITIVITY"] = settings["mouse_speed"]
     if settings.get("mouse_invert_y"):
         values["LEONIDA_MOUSE_INVERT_Y"] = "1"
+    if settings.get("rt_quality", "off") != "off":   # Ray tracing: play-nvidia.ps1 resolves auto and turns the rays on
+        values[RT_QUALITY_VARIABLE] = settings["rt_quality"]
     values.update(parse_advanced(settings.get("advanced", ""))[0])
     if settings.get("dred"):
         values["LEONIDA_D3D12_DRED"] = "light"
@@ -1418,6 +1427,7 @@ MENU_LABELS = {
     "LEONIDA_FPS_CAP": "Frame rate cap",
     "LEONIDA_BVH_BUILDER": "Ray tracing (real lighting)",
     "LEONIDA_HW_RT": "Hardware ray tracing (trial)",
+    "LEONIDA_RT_QUALITY": "Ray tracing",
     "LEONIDA_DLSS_PRESET": "DLSS model",
     "LEONIDA_DLSS_SHARPNESS": "DLSS sharpness",
     "LEONIDA_MENU_SMOOTH_MOTION": "Smooth Motion",
@@ -1432,7 +1442,7 @@ MENU_ON_OFF = {"LEONIDA_FSR_FRAMEGEN", "LEONIDA_FULLSCREEN", "LEONIDA_FPS_LINE",
 MENU_NAMED_VALUES = {"dlss": "DLSS", "series-s": "Series S", "series-x": "Series X"}
 # The Settings controls whose choice a variable of the menu file also makes (play-nvidia.ps1's $switchSettings).
 MENU_FOR_OPTION = {"fg_mode": ("LEONIDA_FRAME_GEN", "LEONIDA_FSR_FRAMEGEN"), "dlss": ("LEONIDA_UPSCALE",),
-                   "rt": ("LEONIDA_BVH_BUILDER", "LEONIDA_HW_RT"), "profile": ("LEONIDA_MENU_CONSOLE",),
+                   "rt": ("LEONIDA_RT_QUALITY", "LEONIDA_HW_RT", "LEONIDA_BVH_BUILDER"), "profile": ("LEONIDA_MENU_CONSOLE",),
                    "smooth_motion": ("LEONIDA_MENU_SMOOTH_MOTION",), "aspect": ("LEONIDA_ASPECT",),
                    "present_scale": ("LEONIDA_PRESENT_SCALE",)}
 
@@ -1558,7 +1568,7 @@ MENU_SYNC_KEYS = {
     "dlss": ("dlss",),
     "smooth_motion": ("smooth_motion",),
     "fg_mode": ("no_frame_gen", "fsr_frame_gen", "frame_gen"),
-    "rt": ("hardware_rt", "ray_tracing"),
+    "rt": ("rt_quality",),
     "aspect": ("aspect",),
     "present_scale": ("present_scale",),
 }
@@ -1568,7 +1578,7 @@ MENU_SYNC_SWITCHES = {
     "dlss": ("NoDlss", "Dlss"),
     "smooth_motion": ("SmoothMotion",),
     "fg_mode": ("FrameGen", "NoFrameGen", "FsrFrameGen"),
-    "rt": ("HardwareRT", "RayTracing"),
+    "rt": (),   # LEONIDA_RT_QUALITY goes through -More, no switch: without a time kept, the menu's
     "aspect": ("Aspect",),
     "present_scale": ("PresentScale",),
 }
@@ -1630,13 +1640,18 @@ def menu_to_launcher(option: str, menu: dict, settings: dict) -> dict | None:
             return {"fsr_frame_gen": False}
         return None
     if option == "rt":
-        hw, bvh = get("LEONIDA_HW_RT"), get("LEONIDA_BVH_BUILDER")
+        quality, hw, bvh = get(RT_QUALITY_VARIABLE), get("LEONIDA_HW_RT"), get("LEONIDA_BVH_BUILDER")
+        quality = quality.lower() if quality is not None else None
+        if quality in RT_QUALITIES and quality != "off":
+            return {"rt_quality": quality}
+        if quality not in (None, "", "off", "0"):
+            return None   # a value play-nvidia.ps1 does not take
         if hw == "1":
-            return {"hardware_rt": True, "ray_tracing": False}
+            return {"rt_quality": "medium"}   # the menu's Ray tracing On: Settings' Medium, as an older launcher.json
         if bvh == "1":
             return None   # software ray tracing: no longer a choice of Settings
-        if hw in ("", "0") or (hw is None and bvh in ("", "0")):
-            return {"hardware_rt": False, "ray_tracing": False}
+        if quality is not None or hw in ("", "0") or (hw is None and bvh in ("", "0")):
+            return {"rt_quality": "off"}
         return None
     if option == "aspect":
         value = get("LEONIDA_ASPECT")
@@ -1673,7 +1688,11 @@ def launcher_to_menu(option: str, settings: dict, card: dict | None = None) -> d
             n = settings.get("frame_gen") or 0
             out = {"LEONIDA_FRAME_GEN": str(n) if n else None, "LEONIDA_FSR_FRAMEGEN": ""}
     elif option == "rt":
-        out = {"LEONIDA_HW_RT": "1" if settings.get("hardware_rt") else "", "LEONIDA_BVH_BUILDER": ""}
+        # The quality's line (out for Off); the menu's Ray tracing row off, since play-nvidia.ps1 turns the rays on
+        # itself for low to ultra (and auto above 8 GB), and nothing of the older software path.
+        quality = settings.get("rt_quality", "off")
+        out = {RT_QUALITY_VARIABLE: None if quality == "off" else quality, "LEONIDA_HW_RT": "",
+               "LEONIDA_BVH_BUILDER": ""}
     elif option == "aspect":
         out = {"LEONIDA_ASPECT": settings.get("aspect", "")}
     elif option == "present_scale":
@@ -3913,7 +3932,7 @@ def launch_snapshot(settings: dict, card: dict | None = None) -> str:
 
 # The settings play-nvidia.ps1 decides frame generation with ray tracing from (after the menu merge and -More).
 LAUNCH_KEYS = ("LEONIDA_HW_RT", "LEONIDA_BVH_BUILDER", "LEONIDA_FG_WITH_RT", "LEONIDA_FRAME_GEN",
-               "LEONIDA_FSR_FRAMEGEN")
+               "LEONIDA_FSR_FRAMEGEN", RT_QUALITY_VARIABLE)
 # play-nvidia.ps1's $switchSettings for those keys and the console: a switch named in -Chosen (changed since the last
 # PLAY) takes them from the F1 menu's file. A switch not listed takes none: -HardwareRT is not in the script's table,
 # so the menu file's LEONIDA_HW_RT wins over the Ray tracing control even when it was changed since the last PLAY.
@@ -3947,10 +3966,8 @@ def launch_values(settings: dict, menu: dict, windows: bool = WINDOWS) -> dict:
             values.pop(name, None)
         sources[name] = source
 
-    if "HardwareRT" in passed:   # the script's -HardwareRT, else -RayTracing
-        put("LEONIDA_HW_RT", "1", "launcher")
-    elif "RayTracing" in passed:
-        put("LEONIDA_BVH_BUILDER", "1", "launcher")
+    if settings.get("rt_quality", "off") != "off":   # Ray tracing's choice, passed in -More (extra_variables)
+        put(RT_QUALITY_VARIABLE, settings["rt_quality"], "launcher")
     if passed.get("FrameGen") not in (None, True):
         put("LEONIDA_FRAME_GEN", str(passed["FrameGen"]), "launcher")
     if "FsrFrameGen" in passed:
@@ -3963,9 +3980,11 @@ def launch_values(settings: dict, menu: dict, windows: bool = WINDOWS) -> dict:
     for name, value in menu.items():
         if name in LAUNCH_KEYS and name not in chosen and name not in more:
             put(name, str(value).strip(), "menu")
+    typed = parse_advanced(settings.get("advanced", ""))[0]
     for name, value in more.items():
         if name in LAUNCH_KEYS:
-            put(name, str(value), "advanced")
+            # Ray tracing's own -More entry stays the launcher's; the same name typed in the advanced options wins.
+            put(name, str(value), "launcher" if name == RT_QUALITY_VARIABLE and name not in typed else "advanced")
     # A -More name counts as chosen now in the script too: the menu's value of it is dropped (the console's as well).
     kept = {k: v for k, v in menu.items() if k not in more}
     return {"console": effective_console(settings, kept, windows), **values, "from": sources}
@@ -4020,10 +4039,17 @@ def saved_fg_mode(settings: dict) -> str:
     return "off" if settings.get("no_frame_gen") else ("fsr" if settings.get("fsr_frame_gen") else "dlss")
 
 
+def rt_quality_runs(quality: str | None, vram: int) -> bool:
+    """Whether play-nvidia.ps1 turns the rays on for LEONIDA_RT_QUALITY=`quality` on a card of `vram` bytes: low to
+    ultra always, auto above RT_AUTO_MEMORY (0, unknown: off, as the script)."""
+    quality = (quality or "").strip().lower()
+    return quality in ("low", "medium", "high", "ultra") or (quality == "auto" and vram > RT_AUTO_MEMORY)
+
+
 def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     """Settings' greying and notes from the controls' values, the card (card_facts) and what the next PLAY's script
     will hold (launch_values: the console, ray tracing, frame generation and LEONIDA_FG_WITH_RT after the F1 menu's
-    file and Advanced), so that the greying, the notes and the launch agree. `values`: rt ("off"/"hw"), dlss (bool),
+    file and Advanced), so that the greying, the notes and the launch agree. `values`: rt (RT_QUALITIES), dlss (bool),
     dlss_mode ("" = Auto), fg_mode ("dlss"/"fsr"/"off"), aspect, precompile_all. Returns ({control: enabled}, notes):
     "fg_dlss" is the DLSS button of the frame generation mode, and the notes are {"fg": (text, warning) or None,
     "nvidia": text or None, "rt": text or None}. Nothing here changes a value: a greyed control keeps its own."""
@@ -4031,7 +4057,8 @@ def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     dlss_on = bool(values.get("dlss"))
     fg_mode = values.get("fg_mode", "dlss")
     sources = launch.get("from", {})
-    hardware = launch.get("LEONIDA_HW_RT") == "1"
+    hw_set = launch.get("LEONIDA_HW_RT") == "1"
+    hardware = hw_set or rt_quality_runs(launch.get(RT_QUALITY_VARIABLE), card.get("vram", 0))
     software = launch.get("LEONIDA_BVH_BUILDER") == "1"
     state = fg_with_rt(hardware or software, launch.get("console", ""), card.get("vram", 0),
                        launch.get("LEONIDA_FG_WITH_RT"))
@@ -4066,14 +4093,10 @@ def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     # Muted notes under the Ray tracing control when the F1 menu's file or Advanced decides it, not the control.
     rt_lines = []
     where = sources.get("LEONIDA_HW_RT")
-    if where == "menu" and hardware:
+    if where == "menu" and hw_set:
         rt_lines.append(t("Hardware ray tracing is on from the F1 menu"))
-    elif where == "advanced" and hardware:
+    elif where == "advanced" and hw_set:
         rt_lines.append(t("Hardware ray tracing is on from Advanced"))
-    elif where == "menu" and values.get("rt") == "hw":
-        rt_lines.append(t("Hardware ray tracing is off from the F1 menu"))
-    elif where == "advanced" and values.get("rt") == "hw":
-        rt_lines.append(t("Hardware ray tracing is off from Advanced"))
     where = sources.get("LEONIDA_BVH_BUILDER")
     if software and where in ("menu", "advanced"):
         rt_lines.append(t("Ray tracing is on from the F1 menu") if where == "menu"
@@ -7438,7 +7461,7 @@ def run_gui() -> int:
                 v["fg_mode"].set(saved_fg_mode(s))
                 self.set_choice_value("frame_gen", str(s["frame_gen"]))
             elif option == "rt" and "rt" in v:
-                v["rt"].set("hw" if s["hardware_rt"] else "off")
+                self.set_choice_value("rt", s["rt_quality"])
             elif option in ("aspect", "present_scale"):
                 self.set_choice_value(option, s[option])
 
@@ -9416,9 +9439,17 @@ def run_gui() -> int:
             self.card_end(frames)
 
             rays = self.card(inner, 2, 0, t("Ray tracing"), t("Off by default"))
-            self.segmented(rays, "rt", "hw" if s["hardware_rt"] else "off", t("Ray tracing"),
-                           [("off", t("Off")), ("hw", t("Hardware"))],
-                           tip=t("On the card's ray-tracing cores (-HardwareRT). Needs a card that has them."))
+            # LEONIDA_RT_QUALITY (extra_variables): play-nvidia.ps1 resolves Auto and runs the rays on the card's
+            # ray-tracing cores for Low to Ultra.
+            rt_help = t("Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), "
+                        "Medium above. Sun and lamp shadows never below Medium.")
+            self.select(rays, "rt", s["rt_quality"], t("Ray tracing"),
+                        [("off", t("Off")), ("auto", t("Auto (recommended)")), ("low", t("Low")),
+                         ("medium", t("Medium")), ("high", t("High")), ("ultra", t("Ultra"))],
+                        width=16, tip=rt_help)
+            help_line = self.rule_note(rays)
+            help_line.configure(text=rt_help)
+            help_line.grid()
             self.rt_note = self.rule_note(rays)
             self.card_end(rays)
 
@@ -9645,7 +9676,7 @@ def run_gui() -> int:
             v = getattr(self, "vars", {})
             if "rt" not in v or "precompile_all" not in v:
                 return
-            values = {"rt": v["rt"].get(), "dlss": bool(v["dlss"].get()),
+            values = {"rt": self.choices.get("rt", {}).get(v["rt"].get(), "off"), "dlss": bool(v["dlss"].get()),
                       "dlss_mode": self.choices.get("dlss_mode", {}).get(v["dlss_mode"].get(), ""),
                       "fg_mode": v["fg_mode"].get(),
                       "aspect": self.choices.get("aspect", {}).get(v["aspect"].get(), "") if "aspect" in v else "",
@@ -9759,9 +9790,7 @@ def run_gui() -> int:
                 elif key == "frame_gen":
                     settings["frame_gen"] = int(value) if value.isdigit() else 0
                 elif key == "rt":
-                    # Software ray tracing is no longer offered: a choice saved by an older launcher is dropped.
-                    settings["hardware_rt"] = value == "hw"
-                    settings["ray_tracing"] = False
+                    settings["rt_quality"] = value if value in RT_QUALITIES else "off"
                 else:
                     settings[key] = value.strip() if isinstance(value, str) else value
             return normalise(settings)

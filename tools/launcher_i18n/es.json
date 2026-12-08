@@ -65,7 +65,6 @@
   "Lines the game renders. Left out with a DLSS mode.": "Líneas que renderiza el juego. Se ignora con un modo DLSS.",
   "Auto follows your PC": "Auto sigue a tu PC",
   "Auto: the limit follows what your PC holds, so frames come evenly. A number holds the frames shown to it; No limit leaves them free.": "Auto: el límite sigue lo que aguanta tu PC, para fotogramas regulares. Un número fija los fotogramas mostrados; Sin límite los deja libres.",
-  "On the card's ray-tracing cores (-HardwareRT). Needs a card that has them.": "En los núcleos de trazado de rayos de la tarjeta (-HardwareRT). Necesita una tarjeta que los tenga.",
   "Compiles what the game needs first, so it stutters less. Off: -NoPrecompile.": "Compila primero lo que necesita el juego, para que tenga menos tirones. Desactivado: -NoPrecompile.",
   "The launcher's language. Automatic follows Windows.": "El idioma del lanzador. Automático sigue a Windows.",
   "Writes the game's output to the logs folder (-Log). A normal start runs the release build, whose log has no debug lines: Diagnostic mode writes them.": "Escribe la salida del juego en la carpeta de registros (-Log). Un inicio normal usa la build release, cuyo registro no tiene líneas de depuración: el modo diagnóstico las escribe.",
@@ -111,7 +110,6 @@
   "Off": "No",
   "Auto": "Auto",
   "No limit": "Sin límite",
-  "Hardware": "Hardware",
   "Save": "Guardar",
   "Found {exe}": "{exe} encontrado",
   "{exe} is not in this folder": "{exe} no está en esta carpeta",
@@ -213,8 +211,6 @@
   "Frame generation with ray tracing: unlocked in the F1 menu's file (LEONIDA_FG_WITH_RT=1)": "Generación de fotogramas con trazado de rayos: desbloqueada en el archivo del menú F1 (LEONIDA_FG_WITH_RT=1)",
   "Hardware ray tracing is on from the F1 menu": "Trazado de rayos por hardware activado desde el menú F1",
   "Hardware ray tracing is on from Advanced": "Trazado de rayos por hardware activado desde Avanzado",
-  "Hardware ray tracing is off from the F1 menu": "Trazado de rayos por hardware desactivado desde el menú F1",
-  "Hardware ray tracing is off from Advanced": "Trazado de rayos por hardware desactivado desde Avanzado",
   "Ray tracing is on from the F1 menu": "Trazado de rayos activado desde el menú F1",
   "Ray tracing is on from Advanced": "Trazado de rayos activado desde Avanzado",
   "DLSS and Smooth Motion need an NVIDIA RTX card": "DLSS y Smooth Motion necesitan una tarjeta NVIDIA RTX",
@@ -636,5 +632,10 @@
   "F9 saves the frame and the pictures it drew (-Capture). Only the diag build can, so PLAY runs it while this is on, and Diagnostic mode is shown.": "F9 guarda el fotograma y las imágenes que dibujó (-Capture). Solo la build diag puede hacerlo, así que JUGAR la usa mientras esto está activo, y se muestra el modo diagnóstico.",
   "Capture (F9) is on in Settings · it needs the diag build": "Captura (F9) está activada en Ajustes · necesita la build diag",
   "The normal build does not trace crashes: to report it, Run in diagnostic mode and send the newest log.": "La build normal no rastrea los fallos: para informar de este, inicia en modo diagnóstico y envía el registro más reciente.",
-  "not at start in the normal build: F1 turns it on in the game": "no al inicio en la build normal: F1 lo activa en el juego"
+  "not at start in the normal build: F1 turns it on in the game": "no al inicio en la build normal: F1 lo activa en el juego",
+  "Low": "Bajo",
+  "Medium": "Medio",
+  "High": "Alto",
+  "Ultra": "Ultra",
+  "Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), Medium above. Sun and lamp shadows never below Medium.": "Auto: desactivado en tarjetas de 8 GB o menos (allí cuesta cerca de una quinta parte de la tasa de fotogramas), Medio por encima. Las sombras del sol y de las lámparas nunca por debajo de Medio."
 }

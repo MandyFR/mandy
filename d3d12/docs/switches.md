@@ -627,6 +627,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_ROOT_SRV_DIRECT` | see the code |  |  |  | `leonida-gpu/draw.rs` +1 | `LEONIDA_ROOT_SRV_DIRECT=1` goes back to root descriptors; `=0`, as unset, keeps the tables (before, any value set, `0` too, went back to root descriptors: after TrustNo1/Darner #413). |
 | `LEONIDA_ROOT_UAV_MB` | see the code |  |  |  | `leonida-gpu/draw.rs` | ...he copy back cover all that is left of the title's buffer (`LEONIDA_ROOT_UAV_MB` sets a limit for all three).... |
 | `LEONIDA_ROOT_VIEW_MB` | see the code |  |  |  | `leonida-gpu/draw.rs` | ...ht up to date - meshes without bodies, exploded triangles. `LEONIDA_ROOT_VIEW_MB` sets a limit again.)... |
+| `LEONIDA_RT_QUALITY` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +4 | The title's ray-traced shadows at a chosen quality (`LEONIDA_RT_QUALITY=low\|medium\|high\|ultra`, off by default). |
 | `LEONIDA_RT_RESOLVE` | see the code |  | yes |  | `leonida-gpu/pipeline/make.rs` +1 | Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while clogging the cold compiler queue; skip unless LEONIDA_RT_RESOLVE=1. |
 | `LEONIDA_RT_WHOLE` | see the code |  |  |  | `leonida-gpu/sparse.rs` | `LEONIDA_RT_WHOLE`: the buffers are made whole whatever the device has, for a frame capture: a replay builds the structures again in buffers it maps itself, and one of a capture with reserved buffers stopped the card in... |
 | `LEONIDA_SAFE_COPY` | see the code |  |  |  | `leonida-gpu/host.rs` +2 | `LEONIDA_SAFE_COPY=0`: through the kernel, as before. |
@@ -881,7 +882,6 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PATCH_WAITS` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_WAITS=0` emulates each time, as before. |
 | `LEONIDA_PROFILE_ONLY` | see the code |  |  | yes | `leonida-loader/profile.rs` | `LEONIDA_PROFILE_ONLY=&lt;name&gt;[,&lt;name&gt;..]` samples only the threads whose name or start (`module+rva`) holds one of them, which makes the rounds short. |
 | `LEONIDA_RAIN_RANGE` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | The path is never taken while the title has an output, so normal runs are unchanged. **The rain height range** (`LEONIDA_RAIN_RANGE=1`, off by default). |
-| `LEONIDA_RT_QUALITY` | see the code |  | yes |  | `leonida-loader/lib.rs` +3 | The title's ray-traced shadows at a chosen quality (`LEONIDA_RT_QUALITY=low\|medium\|high\|ultra`, off by default). |
 | `LEONIDA_SIM_MAX_STEP_MS` | see the code |  |  |  | `leonida-loader/hooks.rs` +1 | The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them. |
 | `LEONIDA_STACKS` | see the code |  |  |  | `leonida-loader/profile.rs` +1 | `LEONIDA_STACKS=&lt;seconds&gt;[,&lt;seconds&gt;...]` prints each thread's unwound stack as `module+rva` that many seconds after [`dump_stacks_on_schedule`], to find what a title waits on. |
 

@@ -458,4 +458,11 @@ pub(crate) const TABLE: &[(&str, [&str; 4])] = &[
     ("fps impact: medium", ["impact fps : moyen", "impacto en fps: medio", "impacto nos fps: médio", "FPS-Einfluss: mittel"]),
     ("fps impact: high", ["impact fps : fort", "impacto en fps: alto", "impacto nos fps: alto", "FPS-Einfluss: hoch"]),
     ("One choice sets the rows below for this card.", ["Un seul choix règle les lignes ci-dessous pour cette carte.", "Una sola elección fija las filas de abajo para esta tarjeta.", "Uma só escolha ajusta as linhas abaixo para esta placa.", "Eine Wahl setzt die Zeilen darunter für diese Karte."]),
+    ("Ray tracing quality", ["Qualité du ray tracing", "Calidad del trazado de rayos", "Qualidade do ray tracing", "Raytracing-Qualität"]),
+    ("Auto: off on cards with 8 GB or less, Medium above. Sun and lamp shadows never below Medium. Applies at the next start.", ["Auto : désactivé sur les cartes de 8 Go ou moins, Moyen au-delà. Les ombres du soleil et des lampes jamais en dessous de Moyen. S'applique au prochain démarrage.", "Auto: desactivado en tarjetas de 8 GB o menos, Medio por encima. Las sombras del sol y de las lámparas nunca por debajo de Medio. Se aplica en el próximo inicio.", "Auto: desligado em placas de 8 GB ou menos, Médio acima disso. As sombras do sol e das lâmpadas nunca abaixo de Médio. Aplica-se no próximo arranque.", "Auto: aus auf Karten mit 8 GB oder weniger, darüber Mittel. Schatten von Sonne und Lampen nie unter Mittel. Gilt ab dem nächsten Start."]),
+    ("Auto (recommended)", ["Auto (recommandé)", "Auto (recomendado)", "Auto (recomendado)", "Auto (empfohlen)"]),
+    ("Low", ["Faible", "Bajo", "Baixo", "Niedrig"]),
+    ("Medium", ["Moyen", "Medio", "Médio", "Mittel"]),
+    ("High", ["Élevé", "Alto", "Alto", "Hoch"]),
+    ("Ultra", ["Ultra", "Ultra", "Ultra", "Ultra"]),
 ];
