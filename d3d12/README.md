@@ -114,7 +114,9 @@ On a Radeon RX 9070 XT with driver 32.0.32029.2010, some compute pipelines fault
 `LEONIDA_SEPARATE_SIZE_HANDLES=1` gives buffer size queries their own heap handles.
 The shader cache distinguishes this setting and rebuilds translations on the next run.
 A prior warm run can leave failed keys in `pipelines/warm-bad.txt` under the cache directory.
-With Leonida closed, move that file aside to retry those pipelines with the new setting.
+With `LEONIDA_WARM_BAD_FP` on, a line with `fp=` is tried again by itself under the new setting, and a
+line of a precompile that was stopped (`exit code: 0xc000013a`) keeps nothing out. To retry the
+pipelines of the other lines with the new setting, move that file aside with Leonida closed.
 
 ## Game runs with the same input every time
 
