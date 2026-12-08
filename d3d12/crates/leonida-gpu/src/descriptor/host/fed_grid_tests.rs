@@ -489,6 +489,63 @@ fn the_fed_heaps_typed_views_off_their_element_are_counted_for_the_frame_line() 
     assert_eq!(crate::shadow::take_grid_views(), [0; 3], "taken");
 }
 
+/// The frame line (`crate::shadow::exact_line`) says the fed heap's typed views off their element when no view asked
+/// for a copy of its own bytes, as with the event memory on, where the fed heap's typed views ask for none: here one
+/// made on the element's grid. (It fails where the line is said only when copies of their own bytes were asked for.)
+#[test]
+fn the_frame_line_says_the_fed_heaps_views_when_none_asked_for_its_own_bytes() {
+    if !alone("descriptor::host::fed_grid_tests::the_frame_line_says_the_fed_heaps_views_when_none_asked_for_its_own_bytes", true) {
+        return;
+    }
+    let Some((start, _fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
+        return; // no host GPU
+    };
+    let (_heap, cpu, _, _) = slots(false, 1);
+    let made = make(&typed(false, start + BASE, R32G32B32_FLOAT, 0, 16), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
+    assert!(made.is_some(), "made on the grid");
+    let output = tempfile::NamedTempFile::new().expect("a file for the lines");
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(output.reopen().expect("the file again"))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || crate::shadow::exact_line(1.0));
+    let said = std::fs::read_to_string(output.path()).expect("the lines");
+    assert!(
+        said.contains("1.0 made on the element's grid, 0.0 left null for want of a grid, 0.0 unordered left null"),
+        "the fed heap's views said: {said:?}"
+    );
+    assert!(said.contains(" 0.0 asked for per frame"), "no copy of its own bytes asked for: {said:?}");
+}
+
+/// With the event memory off and no copies of a view's own bytes (`LEONIDA_VIEW_BYTES=0`), a typed view off its copy's
+/// elements is null, as before, and is not counted for the frame line as one of the fed heap's: its copy has no grids.
+/// (It fails where every typed view off its element is counted, the copy's grids not asked.)
+#[test]
+fn with_the_event_memory_off_a_typed_view_left_null_off_its_element_is_not_counted_as_the_fed_heaps() {
+    const NAME: &str =
+        "descriptor::host::fed_grid_tests::with_the_event_memory_off_a_typed_view_left_null_off_its_element_is_not_counted_as_the_fed_heaps";
+    if !crate::shadow::alone::is_child(NAME) {
+        return crate::shadow::alone::run(NAME, &[(crate::event_memory::EVENT_MEMORY_ENV, "0"), ("LEONIDA_VIEW_BYTES", "0")]);
+    }
+    assert!(!crate::event_memory::on());
+    if host().is_none() {
+        return; // no host GPU
+    }
+    let memory: &'static [u8] = vec![0u8; (PART + K64) as usize].leak();
+    let start = (memory.as_ptr() as u64).next_multiple_of(K64);
+    crate::shadow::register(start as usize, start, PART);
+    let base = start + BASE;
+    let copy = crate::shadow::find(base, WIDTH).expect("a host copy");
+    assert!(!copy.has_grids(), "no grids with the event memory off");
+    assert_ne!(copy.offset(base) % 12, 0, "off the copy's 12-byte elements");
+    let (_heap, cpu, _, _) = slots(false, 1);
+    let made = make(&typed(false, base, R32G32B32_FLOAT, 0, 16), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
+    assert!(made.is_none(), "null, as before, not made on {made:?}");
+    assert_eq!(crate::shadow::take_grid_views(), [0; 3], "none of the fed heap's");
+}
+
 /// In diagnostics builds, the heap's pass counts the slots that show another host buffer than the copy it brings up
 /// to date for them (`crate::draw::HEAP_VIEWS_ELSEWHERE`, `HostHeap::shows`): a slot of a typed view made on the fed
 /// heap's grid shows that copy's bytes, on a buffer of its own, and is not counted; one made on a copy of the view's own
