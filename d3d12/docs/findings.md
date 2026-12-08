@@ -2039,4 +2039,3 @@ and only then removes the older versions, under the saves lock.
   A run before it, of the port as it was applied (`20261207-124415-xgamesave-flush`): committed in 7 ms each, flushed
   in 3 ms and 7 ms. The thread's own line says 3 to 9 ms for four files in the two runs, so they show the two steps
   where they happen and not the stall the change removes: that takes a disk as slow as the dual-die VM's.
-
