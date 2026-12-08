@@ -7356,7 +7356,9 @@ impl State {
                         }
                         // Where the bytes the card holds are the only ones, the copy below reads title
                         // memory instead: counted per frame with `LEONIDA_FRESH_TABLE_STATS=1`, so that a run
-                        // says how often the card's own path would have to serve them.
+                        // says how often the card's own path would have to serve them. The three cases are
+                        // exclusive: a written piece has returned above with its own count, and a taken
+                        // buffer is counted as the GPU's before flights are asked.
                         if crate::fresh_stats::on()
                             && crate::fresh_stats::constant_from_card(src, address)
                         {
