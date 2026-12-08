@@ -11,11 +11,8 @@
 //! blocky tiles (run N12-122-sunLow of the dilih fork). The first apply logs once what the title had and what was
 //! written.
 //!
-//! After the dilih fork (GPL-3.0): the function, its entry bytes and the block's offsets from
-//! `crates/*-game/src/hooks.rs` (`SettingsManager::apply`) and `crates/*-game/src/settings.rs` (the block's fields);
-//! the sun's floor from `crates/*-hle/src/settings.rs` (`floor`); the preset table from `launcher/Launcher.cs` (the
-//! Ray tracing row). Only offsets and short entry bytes of the 1.0.2.1 build are here (asset policy); the entry is
-//! compared before it is written.
+//! Only offsets and short entry bytes of the 1.0.2.1 build are here (asset policy); the entry is compared before it is
+//! written.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -83,8 +80,7 @@ pub fn floor(level: i32) -> i32 {
     level.max(MEDIUM)
 }
 
-/// The preset of `q`, after the dilih fork's launcher table, with the sun and the lamps at Medium at least (the
-/// dilih fork's Low leaves the lamps Low; here they stay Medium). Medium and Low leave the moving shadows the title's;
+/// The preset of `q`, with the sun and the lamps at Medium at least (at Low too). Medium and Low leave the moving shadows the title's;
 /// Low turns the distant lights' off.
 pub fn preset(q: Quality) -> Preset {
     let (level, moving, distant_lights) = match q {

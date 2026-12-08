@@ -751,7 +751,11 @@ commits taken from elsewhere name the commit and its author.
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
   known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (larp-DILIH, GPL-3.0): the NVIDIA
-  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).
+  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`); the title's ray-traced
+  shadow quality (`LEONIDA_RT_QUALITY`, `leonida-loader/src/title_settings.rs`): the settings block's apply function,
+  its entry bytes and the ray-tracing fields' offsets, the sun's Medium floor and the preset table, from its
+  `crates/larp-game/src/hooks.rs`, `crates/larp-game/src/settings.rs`, `crates/larp-hle/src/settings.rs` and
+  `launcher/Launcher.cs` (written anew here; the lamps also held at Medium).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (GPL-3.0-or-later), by gamingwithhomie and cnf:
   the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue,
   with the owner's written agreement to credit them here and in no file header.
