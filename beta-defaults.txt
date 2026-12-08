@@ -96,3 +96,8 @@ LEONIDA_EVENT_MEMORY=1
 # (0x887A0005) or a wrong picture, LEONIDA_WAIT_RESIDENT=1 puts it back. To be measured 0 against 1 once the port
 # (views included) is complete.
 LEONIDA_WAIT_RESIDENT=0
+# Pipeline tags on by default (2026-12-08, OreoFR): every run writes pipeline-tags.txt (keys and four numbers, no
+# shader) in the pipelines cache folder, so the list shipped with a release can be merged from many PCs
+# (d3d12/docs/pipeline-list.md). Nothing changes when the game starts: everything is still precompiled first. The lock
+# is taken once per new key and twice a frame (Enlighted, 4853). LEONIDA_PIPELINE_TAGS=0 turns it off.
+LEONIDA_PIPELINE_TAGS=1
