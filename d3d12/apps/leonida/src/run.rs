@@ -35,28 +35,47 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 /// keeps its own recipe over auto.
 #[cfg(windows)]
 fn resolution(console: Console) {
-    use leonida_loader::resolution::{AUTO_ENV, Asked, ENV, Plan, ask, asked_size, for_screen, plan};
+    use leonida_loader::resolution::{AUTO_CAP_ENV, AUTO_ENV, Asked, ENV, Plan, ask, asked_size, for_screen_on, plan, whole_gb};
     let var = |name: &str| std::env::var(name).ok();
     let dlss = cfg!(feature = "dlss") && var("LEONIDA_UPSCALE").as_deref() == Some("dlss");
     let own = var("LEONIDA_OWN_UPSCALER").is_some_and(|v| v != "0");
     let alias = var(leonida_loader::series_s_output::ENV);
     let series_s = matches!(console, Console::SeriesS);
     let screen = leonida_hle::modules::lifecycle::screen_size();
+    // The card the host device will be made on: auto is capped at 1440 lines on 8 GB or less (unknown: no cap).
+    let card_memory = leonida_gpu::chosen_card_memory();
     // What auto comes to on this PC, for the F1 menu's Auto choice and the mip bias, whatever is asked this start.
-    match screen.map(for_screen) {
-        // SAFETY: set before the title's threads start (as `output_aspect_size` sets its own).
-        Some((w, h)) => unsafe { std::env::set_var(AUTO_ENV, format!("{w}x{h}")) },
-        // SAFETY: as above.
-        None => unsafe { std::env::remove_var(AUTO_ENV) },
+    match screen.map(|s| for_screen_on(s, card_memory)) {
+        Some(((w, h), capped)) => {
+            // SAFETY: set before the title's threads start (as `output_aspect_size` sets its own).
+            unsafe { std::env::set_var(AUTO_ENV, format!("{w}x{h}")) };
+            match card_memory.filter(|_| capped) {
+                // SAFETY: as above.
+                Some(memory) => unsafe { std::env::set_var(AUTO_CAP_ENV, whole_gb(memory).to_string()) },
+                // SAFETY: as above.
+                None => unsafe { std::env::remove_var(AUTO_CAP_ENV) },
+            }
+        }
+        None => {
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var(AUTO_ENV);
+                std::env::remove_var(AUTO_CAP_ENV);
+            }
+        }
     }
     let set = |name: &'static str| var(name).filter(|v| !v.trim().is_empty() && v.trim() != "0").map(|_| name);
     let older = set("LEONIDA_OUTPUT")
         .or_else(|| set("LEONIDA_OUTPUT_1440"))
         .or_else(|| set(leonida_loader::output_aspect::ENV));
-    let asked = asked_size(var(ENV).as_deref(), alias.as_deref(), older, screen);
+    let asked = asked_size(var(ENV).as_deref(), alias.as_deref(), older, screen, card_memory);
     match &asked {
-        Asked::Auto { size: (w, h), screen: (sw, sh) } => {
-            println!("display        your screen {sw}x{sh}: output {w}x{h} ({ENV} unset or auto; F1 > Output resolution changes it)")
+        Asked::Auto { size: (w, h), screen: (sw, sh), capped } => {
+            let cap = match card_memory.filter(|_| *capped) {
+                Some(memory) => format!(", capped for a {} GB card", whole_gb(memory)),
+                None => String::new(),
+            };
+            println!("display        your screen {sw}x{sh}: output {w}x{h}{cap} ({ENV} unset or auto; F1 > Output resolution changes it)")
         }
         Asked::Older(name) => println!("display        {name} is set: it decides the output, not your screen's size ({ENV} auto)"),
         Asked::Unset => println!("display        your screen's size was not read: the console's own output ({ENV} auto)"),

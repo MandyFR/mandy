@@ -1900,7 +1900,7 @@ mod tests {
     #[test]
     fn the_resolution_patches_by_console_and_size() {
         use crate::resolution::{Plan, asked_size, plan};
-        let out = |size: &str, series_s: bool, dlss: bool| match plan(&asked_size(Some(size), None, None, None), series_s, dlss, false, None) {
+        let out = |size: &str, series_s: bool, dlss: bool| match plan(&asked_size(Some(size), None, None, None, None), series_s, dlss, false, None) {
             Plan::On(o) => o,
             other => panic!("{other:?}"),
         };

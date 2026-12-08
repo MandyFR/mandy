@@ -310,6 +310,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::chosen_card_memory;
 /// Reserves early write-watched arena space in [2^37, 2^40) and, when
 /// [`title_range::keep`] is not holding [4 GiB, 2^37 - 64 KiB), the low-window
 /// upload pool fallback; call after [`title_range::keep`] and before libraries

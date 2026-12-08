@@ -361,11 +361,22 @@ fn auto_size() -> Option<(u32, u32)> {
     std::env::var(RESOLUTION_AUTO).ok().as_deref().and_then(parse_size)
 }
 
-/// Leonida: the name of [`RESOLUTION`]'s Auto choice, with the size it comes to when known ([`auto_size`]).
+/// Leonida: the name of [`RESOLUTION`]'s Auto choice, with the size it comes to when known ([`auto_size`]), and the
+/// card's memory when that size was capped for it (`LEONIDA_RESOLUTION_AUTO_CAP`, leonida-loader's
+/// `resolution::for_screen_on`: 1440 lines at most on 8 GB or less).
 fn auto_label() -> String {
-    match auto_size() {
-        Some((w, h)) => trf("Auto (your screen: {size})", &[("size", &format!("{w}x{h}"))]),
-        None => tr("Auto (your screen)").to_owned(),
+    let cap = std::env::var("LEONIDA_RESOLUTION_AUTO_CAP").ok().filter(|v| !v.trim().is_empty());
+    auto_name(auto_size(), cap.as_deref())
+}
+
+/// [`auto_label`] of the size `size` auto comes to, capped for a card of `cap_gb` GB.
+fn auto_name(size: Option<(u32, u32)>, cap_gb: Option<&str>) -> String {
+    match (size, cap_gb) {
+        (Some((w, h)), Some(gb)) => {
+            trf("Auto (your screen, capped at {size} for {gb} GB)", &[("size", &format!("{w}x{h}")), ("gb", gb.trim())])
+        }
+        (Some((w, h)), None) => trf("Auto (your screen: {size})", &[("size", &format!("{w}x{h}"))]),
+        (None, _) => tr("Auto (your screen)").to_owned(),
     }
 }
 
@@ -656,6 +667,25 @@ fn screen_lines(screen: Option<(u32, u32)>) -> Vec<(String, Tone)> {
     lines
 }
 
+/// Leonida: the output the loader's auto picks for a screen of `screen` pixels on a card of `vram` bytes (0: not read)
+/// (`leonida_loader::resolution::for_screen_on`, which leonida-gpu does not depend on): on 8 GB or less (whole GB), at
+/// most 1440 lines; with the memory not read, uncapped.
+fn screen_output_on(screen: (u32, u32), vram: u64) -> (u32, u32) {
+    let full = screen_output(screen);
+    if vram == 0 || (vram + GIB / 2) / GIB > 8 || full.1 <= 1440 {
+        return full;
+    }
+    // At most 1440 lines; 3440x1440 only on a screen of its shape (the loader's `is_wide`).
+    let wide = u64::from(screen.0) * 1440 * 101 >= 3440 * u64::from(screen.1) * 100;
+    let row = ITEMS.iter().find(|i| i.var == RESOLUTION).expect("the Output resolution row");
+    row.values
+        .iter()
+        .filter_map(|(v, _)| parse_size(v))
+        .filter(|&(w, h)| h <= 1440 && w <= screen.0 && h <= screen.1 && ((w, h) != (3440, 1440) || wide))
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+        .unwrap_or((1280, 720))
+}
+
 /// Leonida: the output the loader's auto picks for a screen of `screen` pixels (`leonida_loader::resolution::for_screen`,
 /// which leonida-gpu does not depend on): the largest of the row's sizes that fits in the screen both ways, by area;
 /// none fits: the smallest, 1280x720.
@@ -679,7 +709,7 @@ fn screen_output(screen: (u32, u32)) -> (u32, u32) {
 ///   rounds). Otherwise Native, its own 1920x1080: without DLSS the scene is 2/3 of the output, above what Series S
 ///   holds; any other size (3440x1440 among them) was not run on Series S here.
 fn auto_output(pick: &AutoPick, dlss: bool, vram: u64, screen: Option<(u32, u32)>) -> &'static str {
-    let Some(size) = screen.map(screen_output).filter(|_| pick.series_s) else {
+    let Some(size) = screen.map(|s| screen_output_on(s, vram)).filter(|_| pick.series_s) else {
         return "";
     };
     if size.1 <= 1080 {
@@ -2328,8 +2358,10 @@ impl Menu {
         // The output: Auto with the size it comes to for this screen, else Native.
         what.push(match (output, screen) {
             ("", Some(screen)) => {
-                let (w, h) = screen_output(screen);
-                trf("Auto (your screen: {size})", &[("size", &format!("{w}x{h}"))])
+                let size = screen_output_on(screen, vram);
+                let gb = (vram + GIB / 2) / GIB;
+                let capped = (size != screen_output(screen)).then(|| gb.to_string());
+                auto_name(Some(size), capped.as_deref())
             }
             ("", None) => tr("Auto (your screen)").to_owned(),
             _ => tr("Native (console)").to_owned(),
@@ -3751,6 +3783,26 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
     }
 
     #[test]
+    fn auto_is_capped_at_1440_lines_on_8_gb_and_says_so() {
+        let s4k = (3840, 2160);
+        assert_eq!(screen_output_on(s4k, 8 * GIB), (2560, 1440));
+        assert_eq!(screen_output_on(s4k, 8 * GIB - 200 * (1 << 20)), (2560, 1440));
+        assert_eq!(screen_output_on(s4k, 12 * GIB), (3840, 2160));
+        assert_eq!(screen_output_on(s4k, 0), (3840, 2160), "memory not read: uncapped");
+        assert_eq!(screen_output_on((5120, 2160), 8 * GIB), (3440, 1440));
+        assert_eq!(screen_output_on((3840, 2400), 8 * GIB), (2560, 1440));
+        assert_eq!(
+            auto_name(Some((2560, 1440)), Some("8")),
+            trf("Auto (your screen, capped at {size} for {gb} GB)", &[("size", "2560x1440"), ("gb", "8")])
+        );
+        assert_eq!(auto_name(Some((3840, 2160)), None), trf("Auto (your screen: {size})", &[("size", "3840x2160")]));
+        // The Auto action on an 8 GB card and a 4K screen names the cap.
+        let mut menu = menu_on(Some("NVIDIA GeForce RTX 4060"), "");
+        menu.auto("NVIDIA GeForce RTX 4060", 8 * GIB, Some(32 * GIB), Some(s4k));
+        assert!(menu.note.contains("2560x1440"), "{}", menu.note);
+    }
+
+    #[test]
     fn auto_picks_the_screen_on_series_x_and_on_series_s_with_dlss_from_the_right_memory() {
         let (s4k, s1440) = (Some((3840, 2160)), Some((2560, 1440)));
         let rtx = |name: &str, gb: u64, screen| auto_output(&auto_pick(gb * GIB, Some(32 * GIB), name), true, gb * GIB, screen);
@@ -3759,7 +3811,8 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, s1440), "");
         // 8 GB: 2560x1440 yes, 3840x2160 never (Native); 6 GB: neither.
         assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s1440), "");
-        assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s4k), "native");
+        // 8 GB and a 4K screen: auto is capped at 2560x1440, which has room.
+        assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s4k), "");
         assert_eq!(rtx("NVIDIA GeForce RTX 3060 Laptop GPU", 6, s1440), "native");
         // A 12 GB card on a 16 GB PC: the launcher caps it at tier 1, so no 3840x2160.
         let pick = auto_pick(12 * GIB, Some(16 * GIB), "NVIDIA GeForce RTX 4070");
@@ -3782,7 +3835,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         menu.auto("NVIDIA GeForce RTX 4070", 12 * GIB, Some(32 * GIB), s1440);
         assert_eq!(menu.values[resolution_row()], "");
         assert!(menu.note.contains("2560x1440"), "{}", menu.note);
-        menu.auto("NVIDIA GeForce RTX 4060", 8 * GIB, Some(32 * GIB), s4k);
+        menu.auto("NVIDIA GeForce RTX 3060 Laptop GPU", 6 * GIB, Some(32 * GIB), s1440);
         assert_eq!(menu.values[resolution_row()], "native");
     }
 

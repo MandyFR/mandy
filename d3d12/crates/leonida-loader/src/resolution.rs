@@ -1,7 +1,8 @@
 //! Leonida: the title's output size on either console (`LEONIDA_RESOLUTION=<width>x<height>`), with any upscaler.
 //! Unset, empty or `auto`: the size of the player's screen ([`for_screen`]: the screen the title's window opens on,
 //! read by leonida.exe at the start), as the closest size the loader can write; `native`: the console's own output
-//! (1920x1080 on Series S, 3840x2160 on Series X), as before. The order ([`asked_size`]): an explicit size or `native`,
+//! (1920x1080 on Series S, 3840x2160 on Series X), as before. On a card of 8 GB or less auto is capped at 1440 lines
+//! ([`for_screen_on`]). The order ([`asked_size`]): an explicit size or `native`,
 //! then the older `LEONIDA_SERIES_S_OUTPUT`, then an older output switch set by hand (`LEONIDA_OUTPUT`,
 //! `LEONIDA_OUTPUT_1440`, `LEONIDA_OUTPUT_ASPECT`: auto stands aside for it), then the screen, then the console's own
 //! when the screen is not read.
@@ -67,6 +68,47 @@ pub fn for_screen(screen: (u32, u32)) -> (u32, u32) {
         .filter(|&(w, h)| w <= screen.0 && h <= screen.1)
         .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
         .unwrap_or(SIZES[SIZES.len() - 1])
+}
+
+/// Cards with this much dedicated memory or less (whole GB, rounded as the F1 menu's memory advice rounds) get auto's
+/// output capped at [`CAP_LINES`] ([`for_screen_on`]): the maintainer's rule for 8 GB cards, whose memory a 3840x2160
+/// output and its targets crowd out.
+pub const CAP_GB: u64 = 8;
+/// The most lines auto outputs on a card of [`CAP_GB`] or less: 2560x1440 on a 16:9 screen of 1440 lines or more.
+pub const CAP_LINES: u32 = 1440;
+
+/// Set by leonida.exe beside [`AUTO_ENV`] when auto's size was capped for the card: its memory in whole GB.
+pub const AUTO_CAP_ENV: &str = "LEONIDA_RESOLUTION_AUTO_CAP";
+
+/// A card's dedicated memory `bytes` in whole GB (rounded to the nearest).
+pub fn whole_gb(bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    (bytes + GIB / 2) / GIB
+}
+
+/// [`for_screen`] on a card with `card_memory` bytes of its own memory: on a card of [`CAP_GB`] or less, the largest
+/// size of [`SIZES`] of at most [`CAP_LINES`] lines that fits in the screen, 3440x1440 only on a screen of its shape
+/// (a 3840x2160 or 3840x2400 screen gets 2560x1440, a 5120x2160 one 3440x1440), else 1280x720; with more memory or the memory not known, uncapped. The size, and whether
+/// the cap changed it. Only auto is capped: a size set by hand and `native` are written as asked.
+pub fn for_screen_on(screen: (u32, u32), card_memory: Option<u64>) -> ((u32, u32), bool) {
+    let full = for_screen(screen);
+    if card_memory.is_none_or(|m| whole_gb(m) > CAP_GB) || full.1 <= CAP_LINES {
+        return (full, false);
+    }
+    let wide = is_wide(screen);
+    let capped = SIZES
+        .iter()
+        .copied()
+        .filter(|&(w, h)| h <= CAP_LINES && w <= screen.0 && h <= screen.1 && ((w, h) != ULTRAWIDE || wide))
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+        .unwrap_or(SIZES[SIZES.len() - 1]);
+    (capped, capped != full)
+}
+
+/// Whether `screen` is at least as wide in shape as [`ULTRAWIDE`] (1% short allowed: 5120x2160 is): under the cap a
+/// 16:9 or 16:10 4K screen gets 2560x1440, not the ultrawide 3440x1440 that also fits in it.
+fn is_wide(screen: (u32, u32)) -> bool {
+    u64::from(screen.0) * u64::from(ULTRAWIDE.1) * 101 >= u64::from(ULTRAWIDE.0) * u64::from(screen.1) * 100
 }
 
 /// Whether `text` (of [`ENV`]) leaves the size to the screen: unset, empty or `auto`.
@@ -139,8 +181,9 @@ pub enum Asked {
     Native,
     /// A size set by hand ([`ENV`] or `LEONIDA_SERIES_S_OUTPUT`).
     Size((u32, u32)),
-    /// [`ENV`] unset or `auto`: the size for the screen of `screen` pixels ([`for_screen`]).
-    Auto { size: (u32, u32), screen: (u32, u32) },
+    /// [`ENV`] unset or `auto`: the size for the screen of `screen` pixels ([`for_screen_on`]), `capped` for the card's
+    /// memory.
+    Auto { size: (u32, u32), screen: (u32, u32), capped: bool },
     /// Auto stands aside for an older output switch set by hand (its name), which the loader writes as before.
     Older(&'static str),
     /// A value not taken; the console's own output stays. Why, in a sentence.
@@ -150,12 +193,14 @@ pub enum Asked {
 /// The output size asked for, in this order: [`ENV`] set to a size or `native` (`asked`); else
 /// `LEONIDA_SERIES_S_OUTPUT` (`alias`); else, with [`ENV`] unset or `auto`, an older output switch set by hand
 /// (`older`: the name of the first of `LEONIDA_OUTPUT`, `LEONIDA_OUTPUT_1440`, `LEONIDA_OUTPUT_ASPECT` set) keeps its
-/// own recipe; else the size for the `screen` read ([`for_screen`]); else (screen not read) the console's own.
+/// own recipe; else the size for the `screen` read on a card of `card_memory` bytes ([`for_screen_on`]); else (screen
+/// not read) the console's own.
 pub fn asked_size(
     asked: Option<&str>,
     alias: Option<&str>,
     older: Option<&'static str>,
     screen: Option<(u32, u32)>,
+    card_memory: Option<u64>,
 ) -> Asked {
     let alias = alias.filter(|t| !t.trim().is_empty());
     match (asked.filter(|t| !is_auto(Some(t))), alias) {
@@ -182,7 +227,10 @@ pub fn asked_size(
         },
         (None, None) => match (older, screen) {
             (Some(name), _) => Asked::Older(name),
-            (None, Some(screen)) => Asked::Auto { size: for_screen(screen), screen },
+            (None, Some(screen)) => {
+                let (size, capped) = for_screen_on(screen, card_memory);
+                Asked::Auto { size, screen, capped }
+            }
             (None, None) => Asked::Unset,
         },
     }
@@ -250,7 +298,7 @@ mod tests {
 
     /// [`plan`] of a size set by hand (`asked`, `alias`), the screen not read: the rules before auto.
     fn p(asked: Option<&str>, alias: Option<&str>, series_s: bool, dlss: bool, own: bool, scale: Option<&str>) -> Plan {
-        plan(&asked_size(asked, alias, None, None), series_s, dlss, own, scale)
+        plan(&asked_size(asked, alias, None, None, None), series_s, dlss, own, scale)
     }
 
     #[test]
@@ -282,33 +330,62 @@ mod tests {
     }
 
     #[test]
+    fn auto_is_capped_at_1440_lines_on_cards_of_8_gb_or_less() {
+        const GIB: u64 = 1 << 30;
+        let s4k = (3840, 2160);
+        // 8 GB (as DXGI reports one, a little under) and a 4K screen: 2560x1440, said capped.
+        assert_eq!(for_screen_on(s4k, Some(8 * GIB)), ((2560, 1440), true));
+        assert_eq!(for_screen_on(s4k, Some(8 * GIB - 200 * (1 << 20))), ((2560, 1440), true));
+        assert_eq!(for_screen_on(s4k, Some(6 * GIB)), ((2560, 1440), true));
+        // 12 GB: uncapped; memory not known: uncapped.
+        assert_eq!(for_screen_on(s4k, Some(12 * GIB)), ((3840, 2160), false));
+        assert_eq!(for_screen_on(s4k, Some(10 * GIB)), ((3840, 2160), false));
+        assert_eq!(for_screen_on(s4k, None), ((3840, 2160), false));
+        // A wide screen keeps its shape under the cap; a screen at 1440 lines or under is not changed.
+        assert_eq!(for_screen_on((5120, 2160), Some(8 * GIB)), ((3440, 1440), true));
+        assert_eq!(for_screen_on((3840, 2400), Some(8 * GIB)), ((2560, 1440), true), "16:10: not the ultrawide size");
+        assert_eq!(for_screen_on((2560, 1440), Some(8 * GIB)), ((2560, 1440), false));
+        assert_eq!(for_screen_on((1920, 1080), Some(4 * GIB)), ((1920, 1080), false));
+        // Through the order: auto capped on either console; a size set by hand and native are not.
+        let auto = asked_size(None, None, None, Some(s4k), Some(8 * GIB));
+        assert_eq!(auto, Asked::Auto { size: (2560, 1440), screen: s4k, capped: true });
+        for series_s in [false, true] {
+            let o = on(plan(&auto, series_s, true, false, None));
+            assert_eq!((o.width, o.height), (2560, 1440), "{series_s}");
+        }
+        assert_eq!(asked_size(Some("3840x2160"), None, None, Some(s4k), Some(8 * GIB)), Asked::Size((3840, 2160)));
+        assert_eq!(asked_size(Some("native"), None, None, Some(s4k), Some(8 * GIB)), Asked::Native);
+        assert_eq!(plan(&asked_size(None, None, None, Some(s4k), Some(12 * GIB)), false, true, false, None), Plan::Native((3840, 2160)));
+    }
+
+    #[test]
     fn a_size_set_by_hand_wins_then_the_alias_then_an_older_switch_then_the_screen() {
         let screen = Some((2560, 1440));
-        let auto = Asked::Auto { size: (2560, 1440), screen: (2560, 1440) };
+        let auto = Asked::Auto { size: (2560, 1440), screen: (2560, 1440), capped: false };
         // Unset, empty and auto: the screen's.
         for asked in [None, Some(""), Some(" auto "), Some("AUTO")] {
             assert!(is_auto(asked));
-            assert_eq!(asked_size(asked, None, None, screen), auto, "{asked:?}");
+            assert_eq!(asked_size(asked, None, None, screen, None), auto, "{asked:?}");
         }
         // A size or native set by hand wins over everything.
-        assert_eq!(asked_size(Some("1920x1080"), Some("2160"), Some("LEONIDA_OUTPUT"), screen), Asked::Size((1920, 1080)));
-        assert_eq!(asked_size(Some("native"), None, Some("LEONIDA_OUTPUT"), screen), Asked::Native);
+        assert_eq!(asked_size(Some("1920x1080"), Some("2160"), Some("LEONIDA_OUTPUT"), screen, None), Asked::Size((1920, 1080)));
+        assert_eq!(asked_size(Some("native"), None, Some("LEONIDA_OUTPUT"), screen, None), Asked::Native);
         assert!(!is_auto(Some("native")));
         // The alias next, over an older switch and the screen.
-        assert_eq!(asked_size(Some("auto"), Some("2160"), Some("LEONIDA_OUTPUT"), screen), Asked::Size((3840, 2160)));
-        assert_eq!(asked_size(None, Some("1080"), None, screen), Asked::Native);
+        assert_eq!(asked_size(Some("auto"), Some("2160"), Some("LEONIDA_OUTPUT"), screen, None), Asked::Size((3840, 2160)));
+        assert_eq!(asked_size(None, Some("1080"), None, screen, None), Asked::Native);
         // An older output switch set by hand: auto stands aside, its own recipe is written.
-        assert_eq!(asked_size(None, None, Some("LEONIDA_OUTPUT"), screen), Asked::Older("LEONIDA_OUTPUT"));
+        assert_eq!(asked_size(None, None, Some("LEONIDA_OUTPUT"), screen, None), Asked::Older("LEONIDA_OUTPUT"));
         assert_eq!(p_auto(None, Some("LEONIDA_OUTPUT"), screen, false), Plan::Off);
         // The screen not read: the console's own.
-        assert_eq!(asked_size(None, None, None, None), Asked::Unset);
+        assert_eq!(asked_size(None, None, None, None, None), Asked::Unset);
         assert_eq!(p_auto(None, None, None, false), Plan::Off);
         // A size not offered is refused, never taken for auto.
-        assert!(matches!(asked_size(Some("2560x1600"), None, None, screen), Asked::Refused(why) if why.contains("auto")));
+        assert!(matches!(asked_size(Some("2560x1600"), None, None, screen, None), Asked::Refused(why) if why.contains("auto")));
     }
 
     fn p_auto(asked: Option<&str>, older: Option<&'static str>, screen: Option<(u32, u32)>, series_s: bool) -> Plan {
-        plan(&asked_size(asked, None, older, screen), series_s, true, false, Some("0.6667"))
+        plan(&asked_size(asked, None, older, screen, None), series_s, true, false, Some("0.6667"))
     }
 
     #[test]
@@ -317,7 +394,7 @@ mod tests {
         let o = on(p_auto(None, None, Some((2560, 1440)), false));
         assert_eq!((o.width, o.height, o.series_s, o.scale), (2560, 1440, false, None));
         for (series_s, dlss, own) in [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (false, false, true)] {
-            let o = on(plan(&asked_size(None, None, None, Some((2560, 1440))), series_s, dlss, own, None));
+            let o = on(plan(&asked_size(None, None, None, Some((2560, 1440)), None), series_s, dlss, own, None));
             assert_eq!((o.width, o.height), (2560, 1440), "{series_s} {dlss} {own}");
         }
         // Written as the same size set by hand.
