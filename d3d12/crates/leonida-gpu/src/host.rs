@@ -5916,8 +5916,58 @@ enum Late {
     Run(Box<Flight>),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it, with a reference held on it so the title releasing it
+    /// meanwhile cannot free it under the line.
+    Signal(HeldFence, u64),
+}
+
+/// A fence of the line with a reference of its own: taken when the signal goes behind the flights, dropped once
+/// the line is done with it (set, or the line thrown away).
+struct HeldFence(usize);
+
+impl HeldFence {
+    fn new(fence: usize) -> HeldFence {
+        crate::object::add_ref(fence as crate::object::This);
+        HeldFence(fence)
+    }
+}
+
+impl Drop for HeldFence {
+    fn drop(&mut self) {
+        crate::fence::release_ref(self.0 as crate::object::This);
+    }
+}
+
+#[cfg(test)]
+mod held_fence_tests {
+    use super::HeldFence;
+    use crate::object::{This, refs};
+
+    /// The title may release a fence right after signalling it on a queue; a signal still waiting behind the
+    /// flights holds its own reference, so the fence is still there when the line sets it.
+    #[test]
+    fn a_fence_behind_the_line_outlives_the_titles_release() {
+        let f = crate::fence::new_from_host(0) as This;
+        assert!(!f.is_null());
+        assert_eq!(refs(f), 1);
+        let held = HeldFence::new(f as usize);
+        assert_eq!(refs(f), 2, "the line holds a reference of its own");
+        crate::fence::release_ref(f);
+        assert_eq!(refs(f), 1, "the title's release leaves the line's reference");
+        crate::fence::set(f, 3);
+        assert_eq!(crate::fence::completed(f), 3);
+        drop(held);
+    }
+
+    /// The reference goes with the signal, whether the line sets it or is thrown away.
+    #[test]
+    fn a_held_fence_gives_its_reference_back_when_dropped() {
+        let f = crate::fence::new_from_host(0) as This;
+        let held = HeldFence::new(f as usize);
+        drop(held);
+        assert_eq!(refs(f), 1);
+        crate::fence::release_ref(f);
+    }
 }
 
 struct Line {
@@ -6634,7 +6684,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(HeldFence::new(fence), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6674,7 +6724,7 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
         if crate::list::values::extended()
             && line.line.iter().any(|item| {
                 matches!(item, Late::Signal(fence, value)
-                    if crate::list::values::signal_meets(wait, crate::fence::address(*fence as crate::object::This), *value))
+                    if crate::list::values::signal_meets(wait, crate::fence::address(fence.0 as crate::object::This), *value))
             })
         {
             LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
@@ -9402,7 +9452,7 @@ impl Host {
                         }
                     }
                     &Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    &Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => crate::fence::set(fence.0 as crate::object::This, *value),
                 }
             }
         }
@@ -9504,7 +9554,7 @@ impl Host {
                 }
                 Late::Signal(fence, value) => {
                     if !early {
-                        crate::fence::set(fence as crate::object::This, value);
+                        crate::fence::set(fence.0 as crate::object::This, value);
                     }
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
@@ -10234,7 +10284,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => crate::fence::set(fence.0 as crate::object::This, value),
                 }
             }
             if last > 0 {
