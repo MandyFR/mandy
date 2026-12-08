@@ -1146,8 +1146,10 @@ go through `view_home` in a title slot" of the section above on such a host.
 
 - Runtime (`descriptor::host`): `view_home` answers the fed heap's copy for raw and structured views (`shifted_views`),
   so `buffer_copy_by` does too (the copy a list refreshes and keeps, a staged view's `resolved`); `buffer_srv` and
-  `buffer_uav` make the raw window there (`shifted_window`, the model's `raw_window` as it is; ours' `raw_window` stays
-  for every other copy, the same function at a shift of 0). The shift goes where a twin's bias goes (`shifted_by` sets
+  `buffer_uav` make the raw window there (`shifted_window`, the model's `raw_window` as it is). Every other copy keeps
+  ours' `raw_window`, which is not the model's at a shift of 0: it windows a structured view alone (none of the title's
+  raw views), and only one whose bytes begin on 16 of the copy; a view off 16 bytes takes a copy of its own bytes
+  there (`view_home`) or stays structured. The shift goes where a twin's bias goes (`shifted_by` sets
   `TWIN_BIAS`; a twin made from that view begins on its 16 bytes, as early), so every maker writes it in the bias bits
   of the slot's word in the view heap's table of strides as it does a twin's bias (`make_at`, `make_held`, the title's
   writer, and through `make` and `write_shift` `stage::make_kept` and `Mine::frame`); a list's own descriptor keeps it
@@ -1156,35 +1158,55 @@ go through `view_home` in a title slot" of the section above on such a host.
   `write_shift`), bound as `t<SLOT_SHIFTS>`. Ours keeps the shift in the bias bits of the slot's word in the view heap's
   table of strides (`SLOT_STRIDES`), as the staged region already wrote it ("Views made once per record"), and on a host
   without raw twins binds that table as `t<SLOT_SHIFTS>` (`draw.rs`, `heap_strides`); the translator takes bits 24..27 of
-  the dword there (`shift_at`). Imposed: that table is the one every maker of ours writes per heap, and the word with its
-  bias travels with a descriptor's copies (`make_listed`); a table of shifts of its own would be a second store per
-  slot made. On a host with twins `t<SLOT_SHIFTS>` stays the table of zeros (`ListTables::shifts`) and the dword is
-  taken whole, as before.
+  the dword there (`shift_at`). With no view heap to give the table (none bound, none lent), the stage is bound all the
+  same and its draw goes on, the parameter as it was, as the model's `view_shifts` and ours' `t<SLOT_STRIDES>` only
+  warn (before, ours dropped the draw). Imposed: that table is the one every maker of ours writes per heap, and the
+  word with its bias travels with a descriptor's copies (`make_listed`); a table of shifts of its own would be a second
+  store per slot made. On a host with twins `t<SLOT_SHIFTS>` stays the table of zeros (`ListTables::shifts`) and the
+  dword is taken whole; the translation there changes too: a table's raw unordered view through the lists now reads
+  that table and adds its zero through `add_bias` (below), which reads and writes what it did but in one corner (see
+  "With the event memory off").
 - Translator (`lower.rs`): `shift_at` as above; a pick from the view heap read as raw bytes on a host without twins
   (`raw_twin`) adds its slot's shift (the model's `view_shift` of a heap slot; its index stays the title's and its
   handle still stops it at the heap's null slot, `raw_handle_at`); a table's raw unordered view through the lists adds
-  its slot's shift too (`listed`: the model's `view_shift` covers every raw access through a table, ours took a UAV's
-  word as a slot alone with none). The shift is added by ours' `add_bias` (`buffer_op`, the size query), not the
-  model's `shifted`, as declared in "The heap view, translator side" above. The cache of translated shaders keys on
-  the translator's sources (`build.rs`, `LEONIDA_TRANSLATOR`) and on whether the host has twins (`host_settings`), so
-  every program is translated again.
+  its slot's shift too, on every host, twins or not (`listed`: the model's `view_shift` covers every raw access through
+  a table, ours took a UAV's word as a slot alone with none). The shift is added by ours' `add_bias` (`buffer_op`, the
+  size query), not the model's `shifted`, as declared in "The heap view, translator side" above. The cache of
+  translated shaders keys on the translator's sources (`build.rs`, `LEONIDA_TRANSLATOR`) and on whether the host has
+  twins (`host_settings`), so every program is translated again.
 - Where ours differs:
   - On a host with raw twins (2^22 views a heap: not the 3090 or the 4070) these views keep the copy of their own bytes,
     as before (`shifted_views` false; imposed): there the draws make their tables themselves and read them through the
     same list for every table (`stage::bound` false), whose shifts are all zero, so a table's raw read takes a slot's own
     view with no shift; and a slot's bias bits there are its twin's, which differ from its own view's for a view ours
     leaves structured (on its stride, off 16 bytes), with the event memory off too.
+  - The model makes every raw and structured view as a raw window, on whatever copy; ours on the fed heap's copy alone
+    (`has_grids`, which only that copy has, and only with the switch). With the switch off that is imposed: the run
+    stays as it was, and no copy has grids then. With it on, for the other copies, it is the scope of this port, not
+    imposed: the window is needed where ours' copy of a view's own bytes reads wrong, and that is the fed part alone
+    (title memory there is not what the card holds: nothing brings such a copy up to date, and what shaders write goes
+    to the card buffer). Outside it, title memory holds the bytes, and a copy of a view's own bytes is brought up to
+    date and written back like its buffer's copy (`shadow::exact`), so it reads what the window would. The window on
+    every copy would change the making of every untyped view off 16 bytes in the run (and turn raw a structured view
+    on its stride and off 16 bytes, which stays structured there: `LEONIDA_STRUCTURED_BYTES`); not done here.
   - The model's `elements_inside` (a view cut to its buffer) is not ported, as in the section above: a raw window past
     the copy's end is refused (`buffer_view_ok`), null.
   - The model's diagnostics here (`made_how`, `left_null`, the `SHIFTS_SET` line) are not made.
 - With the event memory off: no copy has grids, so `view_home`, `buffer_srv`, `buffer_uav` and `make_listed` do what
-  they did (guard tests below). The translation changes for every program on a host without twins, with the event
-  memory on or off (the model's does the same): a pick read as raw bytes reads `t<SLOT_SHIFTS>` (one more root view for
-  a program that picks buffers, one more load per picked descriptor), a table's raw unordered view too, and the shift
-  of a list's slot is taken from the bias bits. The runtime binds the heap's table of strides there, whose bias bits are
-  all zero on such a host without the event memory (only a twin's bias wrote them, and it has none: a list's own
-  descriptor's is cleared when copied), so programs read and write what they did. Not measured: an A/B of the draw
-  with the event memory off, as for the lists' first part.
+  they did (guard tests below). The translation changes with the event memory on or off (the model's does the same).
+  On a host without twins a pick read as raw bytes reads `t<SLOT_SHIFTS>` (one more root view for a program that picks
+  buffers, one more load per picked descriptor), and the shift of a list's slot is taken from the bias bits. On every
+  host, twins or not, a table's raw unordered view through the lists reads `t<SLOT_SHIFTS>` too (one more root view
+  for such a program, one more load per access; on a host with twins the table of zeros). The runtime binds the heap's
+  table of strides on a host without twins, whose bias bits are all zero there without the event memory (only a twin's
+  bias wrote them, and it has none: a list's own descriptor's is cleared when copied), so programs read and write what
+  they did, but in one corner: a shift of 0 now goes through `add_bias`, which takes an offset above 0xFFFFFFD0 to
+  0xFFFFFFE0. Both lie outside the view; only a load or store of several dwords at such an offset that wrapped past
+  2^32 into the view's first bytes reads or writes otherwise (nothing now). Not measured: an A/B of the draw with the
+  event memory off, as for the lists' first part. Not checked: the root signature's 64 dwords with the extra root view
+  (2 dwords a stage that reads it; `pipeline::host` builds the signature with no count of its own, and the title's
+  builder stages sit near the limit, `lower.rs` `user_first`): a stage past it is refused and its draws dropped. The
+  game run's log is read for "host root signature refused" before and after.
 - Device safety: the raw window begins on 16 bytes of the copy's buffer and its dwords lie inside it
   (`buffer_view_ok` against the buffer's width); the program's offset plus the shift lies inside the host's view where
   the console's offset lies inside the console's, and an offset that would pass 2^32 goes out of the view
@@ -1193,17 +1215,22 @@ go through `view_home` in a title slot" of the section above on such a host.
 - Tests: `descriptor::host::fed_raw_window_tests`, each alone in a child process with the switch on over a fed heap of
   the test's (`heapfeed::fed_alone`), or off: a raw view 12 bytes past 16 is the raw view of the heap's copy from the 16
   bytes below with shift 12 (descriptor made by hand), a structured view off its elements and one on its element but
-  off 16 bytes likewise (shifts 4 and 8), an unordered raw view likewise; a dispatch through a view heap's slot made in
-  place and one copied from a list's own descriptors, adding the bias bits of the heap's strides word, reads the card
-  buffer's bytes at the view's place, not title memory's (all red before: a copy of its own bytes, or a structured view
-  with no shift; the copied slot red with the window but without `ListView::shift`, checked by undoing it); guards that
-  pass before and after: with the event memory off, and on a host told it has raw twins, such a view keeps a copy of its
-  own bytes with no shift. `descriptor::tests::a_stage_reading_tables_is_given_the_lists_and_the_shifts`: on a host
-  without twins `t<SLOT_SHIFTS>` is the bound heap's table of strides (red before). `leonida-shader`
-  `emit::raw_shift_tests`, lowered and run on the host GPU and WARP: a pick of a raw SRV and of a raw UAV reads and
-  writes the views' own dwords at shifts 0 to 12 (red before), a table's raw UAV through the lists likewise (red
-  before), and a pick that takes its shift still stops at the heap's null slot (red with the clamp dropped);
-  `lists_tests` gives the shift in the bias bits on a host without twins.
+  off 16 bytes likewise (shifts 4 and 8), an unordered raw view likewise; a title slot made from its record for a draw
+  (`mirror`) and a list's single slot (`make_held`) say the shift in their word (red with `mirror`'s second write of
+  the word dropped, and with `make_held`'s word written without the shift, checked by undoing each); a dispatch through
+  a view heap's slot made in place, one copied from a list's own descriptors, a single slot and a title slot made from
+  its record, adding the bias bits of the heap's strides word, reads the card buffer's bytes at the view's place, not
+  title memory's (all red before: a copy of its own bytes, or a structured view with no shift; the copied slot red with
+  the window but without `ListView::shift`, the title slot red without `mirror`'s second write, checked by undoing
+  each); guards that pass before and after: with the event memory off, and on a host told it has raw twins, such a view
+  keeps a copy of its own bytes with no shift. `descriptor::tests`:
+  `a_stage_reading_tables_is_given_the_lists_and_the_shifts`, on a host without twins `t<SLOT_SHIFTS>` is the bound
+  heap's table of strides (red before); `a_stage_reading_the_shifts_with_no_view_heap_is_bound_all_the_same`, with no
+  view heap bound or lent a stage that reads `t<SLOT_STRIDES>` and `t<SLOT_SHIFTS>` is bound (red before: dropped).
+  `leonida-shader` `emit::raw_shift_tests`, lowered and run on the host GPU and WARP: a pick of a raw SRV and of a raw
+  UAV reads and writes the views' own dwords at shifts 0 to 12 (red before), a table's raw UAV through the lists
+  likewise (red before), and a pick that takes its shift still stops at the heap's null slot (red with the clamp
+  dropped); `lists_tests` gives the shift in the bias bits on a host without twins.
 - Not tested: a translated program over the runtime's own binds end to end (the runtime's dispatch adds the bias bits
   by hand), a host with raw twins on the device, and no game run.
 

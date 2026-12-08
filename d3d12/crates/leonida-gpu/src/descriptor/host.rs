@@ -6123,7 +6123,9 @@ fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, 
 /// offset through the slot and takes it from the sizes it reports ([`shifted_by`]): it reads the view's own bytes, and
 /// the ones before them are outside it. `None` where the bytes do not start on 4 or are not whole dwords. A view of no
 /// elements has no dwords (and is refused). Ours makes such a view on the fed heap's copy alone ([`shifted_views`]);
-/// elsewhere [`raw_window`], which is this at a shift of 0.
+/// every other copy keeps [`raw_window`], which is not this at a shift of 0: it windows a structured view alone, and
+/// only one whose bytes begin on 16 (a view off 16 bytes takes a copy of its own bytes there, [`view_home`], or stays
+/// structured).
 ///
 /// From the model (`descriptor/host.rs` `raw_window`, GPL-3.0-or-later), as it is.
 fn shifted_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64, u32, u32)> {
