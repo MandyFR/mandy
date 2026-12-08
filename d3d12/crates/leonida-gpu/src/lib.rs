@@ -27,6 +27,8 @@ mod aftermath;
 #[cfg(all(windows, feature = "aftermath"))]
 mod pix;
 #[cfg(windows)]
+mod antilag;
+#[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
