@@ -1707,7 +1707,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap(), card_memory());
+        self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1745,48 +1745,28 @@ impl Store {
     }
 }
 
-/// The kept store's ceiling for a card as big as its large cards.
-const KEPT_LARGE: u64 = 3072 << 20;
-
-/// The kept store's ceiling. An explicit launch limit (`LEONIDA_KEPT_MIPS_MB`)
-/// takes precedence. Otherwise the card is classed by its physical memory
-/// (`physical`, the adapter's dedicated memory), not by the budget, which
-/// moves with other processes:
-/// - more than 12 GiB (16 GB cards and up): a fixed 3 GiB. The model's ceiling
-///   (a twenty-fourth of the target, at most 512 MiB) held large cards back:
-///   on a 24 GB card (07/12) 512 MiB gave 24.1 fps, 2048 MiB 32.0, 4096 MiB
-///   31.8, 8192 MiB 32.2; on a 32 GB card (08/12) 512 MiB 27.9 fps with 82
-///   frames over 100 ms, 4096 MiB 32.4 with 9;
-/// - 12 GiB and less, or no figure for the card (the 12 GB cards report a
-///   little under 12 GiB): a twelfth of the target, at least 128 MiB, so the
-///   store follows what the card really has free (about 560 MiB on an 8 GB
-///   card, where 512 MiB gave 18.6/19.7 fps against 17.1/17.5 with the
-///   model's ceiling, 07/12).
+/// The kept store's ceiling: a sixth of the target (the budget less its
+/// margin, `crate::cardmem::Figures::target`), at least 128 MiB, on every
+/// card; an explicit launch limit (`LEONIDA_KEPT_MIPS_MB`) takes precedence.
+///
+/// The model's ceiling (a twenty-fourth of the target, at most 512 MiB) left
+/// 8 GB cards with about 270 MiB: under a lowered stream budget the title
+/// drops and asks again for the same mips, and each one missing from the
+/// store is read, detiled, uploaded and copied to the card again. On an RTX
+/// 4070 Laptop with a 2200 MB stream budget (08/12), 2048 MiB kept gave 21.9
+/// fps and 24 frames over 100 ms in the first 135 s against 17.1 and 95 with
+/// the model's ceiling. On large cards the store did not hold the frame back
+/// once it was big enough: 24 GB, 512 MiB 24.1 fps, 2048 MiB 32.0, 4096 MiB
+/// 31.8 (07/12); 32 GB, 512 MiB 27.9 fps with 82 frames over 100 ms, 4096 MiB
+/// 32.4 with 9 (08/12). A sixth follows what engines with a texture pool
+/// keep as a cache of streamed mips (the pool's surplus over what is shown):
+/// about 1.1 GiB on an 8 GB card, 1.8 GiB on 12 GB, 3.5 GiB on 24 GB.
 ///
 /// The store still gives its oldest textures back first when the card's
-/// memory is short (the frame's look above).
-fn kept_limit(target: u64, cap: Option<u64>, physical: u64) -> u64 {
-    cap.unwrap_or_else(|| {
-        if physical > 12 << 30 {
-            KEPT_LARGE
-        } else {
-            (target / 12).clamp(128 << 20, KEPT_LARGE)
-        }
-    })
-}
-
-/// The card's physical memory, read once (0 where the device gives none).
-#[cfg(not(test))]
-fn card_memory() -> u64 {
-    static MEMORY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MEMORY.get_or_init(|| crate::host::host().and_then(|h| h.card_memory()).unwrap_or(0))
-}
-
-/// In a test, no device is made: the card's memory is unknown (the small
-/// cards' ceiling), so a test's figures alone set the store's ceiling.
-#[cfg(test)]
-fn card_memory() -> u64 {
-    0
+/// memory nears the target (`Store::trim_by`), so a high ceiling costs no
+/// room the frame needs.
+fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+    cap.unwrap_or_else(|| (target / 6).max(128 << 20))
 }
 
 /// `LEONIDA_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1811,29 +1791,25 @@ mod kept_cap_tests {
     use super::{kept_limit, parse_kept_cap};
 
     #[test]
-    fn the_mip_ceiling_follows_small_cards_and_is_fixed_on_large_ones() {
+    fn the_mip_ceiling_is_a_sixth_of_the_target_and_honours_explicit_limits() {
         const MIB: u64 = 1 << 20;
-        // No figure for the card: a twelfth of the target, at least 128 MiB.
-        assert_eq!(kept_limit(0, None, 0), 128 * MIB);
-        assert_eq!(kept_limit(7680 * MIB, None, 0), 640 * MIB);
-        assert_eq!(kept_limit(u64::MAX, None, 0), 3072 * MIB);
-        // Small cards follow their budget: 6 GB, 8 GB (an RTX 4070 Laptop
-        // reports 8188 MiB, its budget here 6.7 GB), 12 GB (reports 12282 MiB).
-        assert_eq!(kept_limit(4800 * MIB, None, 6144 * MIB), 400 * MIB);
-        assert_eq!(kept_limit(6720 * MIB, None, 8188 * MIB), 560 * MIB);
-        assert_eq!(kept_limit(1200 * MIB, None, 8188 * MIB), 128 * MIB);
-        assert_eq!(kept_limit(11040 * MIB, None, 12282 * MIB), 920 * MIB);
-        // Large cards: a fixed 3 GiB, whatever the budget this moment.
-        assert_eq!(kept_limit(15000 * MIB, None, 16376 * MIB), 3072 * MIB);
-        assert_eq!(kept_limit(23000 * MIB, None, 24564 * MIB), 3072 * MIB);
-        assert_eq!(kept_limit(8000 * MIB, None, 32607 * MIB), 3072 * MIB);
-        // The boundary: exactly 12 GiB is a small card, a byte more a large one.
-        assert_eq!(kept_limit(11040 * MIB, None, 12288 * MIB), 920 * MIB);
-        assert_eq!(kept_limit(11040 * MIB, None, (12 << 30) + 1), 3072 * MIB);
+        // At least 128 MiB.
+        assert_eq!(kept_limit(0, None), 128 * MIB);
+        assert_eq!(kept_limit(600 * MIB, None), 128 * MIB);
+        // A sixth of the target: 6 GB, 8 GB (an RTX 4070 Laptop's target near
+        // 6.7 GB), 12 GB, 24 GB, 32 GB cards.
+        assert_eq!(kept_limit(4800 * MIB, None), 800 * MIB);
+        assert_eq!(kept_limit(6720 * MIB, None), 1120 * MIB);
+        assert_eq!(kept_limit(11040 * MIB, None), 1840 * MIB);
+        assert_eq!(kept_limit(21504 * MIB, None), 3584 * MIB);
+        assert_eq!(kept_limit(28800 * MIB, None), 4800 * MIB);
+        // Not the model's twenty-fourth nor its 512 MiB cap.
+        assert!(kept_limit(6720 * MIB, None) > 512 * MIB);
+        assert_eq!(kept_limit(u64::MAX, None), u64::MAX / 6);
         // LEONIDA_KEPT_MIPS_MB wins on any card.
-        assert_eq!(kept_limit(7680 * MIB, Some(0), 8188 * MIB), 0);
-        assert_eq!(kept_limit(7680 * MIB, Some(1024 * MIB), 8188 * MIB), 1024 * MIB);
-        assert_eq!(kept_limit(23000 * MIB, Some(256 * MIB), 24564 * MIB), 256 * MIB);
+        assert_eq!(kept_limit(6720 * MIB, Some(0)), 0);
+        assert_eq!(kept_limit(6720 * MIB, Some(1024 * MIB)), 1024 * MIB);
+        assert_eq!(kept_limit(21504 * MIB, Some(256 * MIB)), 256 * MIB);
     }
 
     #[test]
@@ -1863,7 +1839,7 @@ mod store_tests {
     }
 
     /// A card with a budget of 4,096 MB: its target is 3,840 MB, and the kept
-    /// store's ceiling one twelfth of the target, 320 MB.
+    /// store's ceiling a sixth of the target, 640 MB.
     fn small_card(used: u64) -> Figures {
         Figures { budget: 4096 * MB, system: 4096 * MB, used }
     }
@@ -1887,14 +1863,14 @@ mod store_tests {
     #[test]
     fn the_kept_store_is_held_under_its_ceiling_while_the_card_is_under_its_target() {
         let mut store = Store::default();
-        for path in 1..=4 {
+        for path in 1..=7 {
             keep(&mut store, path, 128 * MB);
         }
         // Far under the target: the heaps' free space is not asked for.
         store.trim_by(1, || 0, || Some(small_card(1024 * MB)), || panic!("the heaps are asked only near the target"));
-        assert_eq!(kept(&store), [3, 4], "the least recently kept leave first, down to the ceiling");
-        assert_eq!(store.kept_bytes, 256 * MB);
-        assert!(store.by_name.len() == 2, "the dropped leave the store");
+        assert_eq!(kept(&store), [3, 4, 5, 6, 7], "the least recently kept leave first, down to the ceiling");
+        assert_eq!(store.kept_bytes, 640 * MB);
+        assert!(store.by_name.len() == 5, "the dropped leave the store");
     }
 
     #[test]
@@ -1902,12 +1878,12 @@ mod store_tests {
         let mut store = Store::default();
         keep(&mut store, 1, 128 * MB);
         store.trim_by(1, || 0, || Some(small_card(1024 * MB)), || None);
-        for path in 2..=4 {
+        for path in 2..=7 {
             keep(&mut store, path, 128 * MB);
             store.trim_by(1, || 0, || panic!("the card is asked once a frame"), || None);
         }
-        assert_eq!(kept(&store), [3, 4]);
-        assert_eq!(store.kept_bytes, 256 * MB);
+        assert_eq!(kept(&store), [3, 4, 5, 6, 7]);
+        assert_eq!(store.kept_bytes, 640 * MB);
     }
 
     #[test]
