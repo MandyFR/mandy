@@ -6,6 +6,10 @@
 //! a hook, `fn(address) -> class index`, at its first measure ([`register`]). Until then [`on`] is
 //! `false` and every call site costs one relaxed load.
 //!
+//! The table is also kept without the measure (`LEONIDA_FILL_AT_CLOSE`, `LEONIDA_CLASS_TABLE=1`): the hook
+//! is then only published ([`publish`]), [`class_of`] serves it, and [`on`] stays `false` so nothing is
+//! counted.
+//!
 //! What is counted, per class, is what the copy layer does with an address range and how many of its
 //! bytes lie in the class (a range that crosses classes is split every 64 KiB):
 //! - [`Kind::Refresh`]: bytes a refresh step asks to bring up to date (`Step::Refresh`);
@@ -159,16 +163,54 @@ pub(crate) fn format(taken: &([[u64; NAMES.len()]; KINDS], u64)) -> String {
 
 static ON: AtomicBool = AtomicBool::new(false);
 static CHECK: AtomicBool = AtomicBool::new(false);
+/// Said by `leonida-hle` when it can publish no more snapshots: the classes [`class_of`] answers are the last
+/// published ones.
+static FROZEN: AtomicBool = AtomicBool::new(false);
 static HOOK: OnceLock<fn(u64) -> u8> = OnceLock::new();
 static COUNTERS: Counters = Counters::new();
 
 /// Registered by `leonida-hle` when `LEONIDA_CLASS_STATS` is `1` or `check`: `hook` says the class
-/// index (into [`NAMES`]) of a title address. Once; a second call changes nothing.
+/// index (into [`NAMES`]) of a title address, and the copy layer counts per class from then on. The first
+/// hook kept is the one served: a later call with another hook turns counting on and keeps the first.
 pub fn register(hook: fn(u64) -> u8, check: bool) {
-    if HOOK.set(hook).is_ok() {
-        CHECK.store(check, Relaxed);
-        ON.store(true, Relaxed);
+    let _ = HOOK.set(hook);
+    CHECK.store(check, Relaxed);
+    ON.store(true, Relaxed);
+}
+
+/// Registered by `leonida-hle` when it keeps the table without counting (`LEONIDA_FILL_AT_CLOSE`,
+/// `LEONIDA_CLASS_TABLE=1`): [`class_of`] serves `hook` and [`on`] stays `false`. The first hook kept is
+/// the one served, as for [`register`].
+pub fn publish(hook: fn(u64) -> u8) {
+    let _ = HOOK.set(hook);
+}
+
+/// The class index (into [`NAMES`]) of the title `address`; `None` while no table is published and `None`
+/// once it has stopped being published ([`frozen`]) — a stale class is a wrong answer, so the answer says
+/// it is gone rather than an old one. Served without counting and without the lock the table is kept under.
+pub fn class_of(address: u64) -> Option<u8> {
+    if frozen() {
+        return None;
     }
+    served(HOOK.get().copied(), address)
+}
+
+/// Said by `leonida-hle` when the snapshots' budget is spent and it publishes no more: from then on
+/// [`class_of`] answers nothing, since the last snapshot may not hold ranges reserved since. One way:
+/// there is no thaw, because the publisher has no budget left to publish one.
+pub fn freeze() {
+    FROZEN.store(true, Relaxed);
+}
+
+/// Whether the table has stopped being published ([`freeze`]): read it to know why [`class_of`] answers
+/// nothing — no table was ever published, or the one that was is stale and is no longer served.
+pub fn frozen() -> bool {
+    FROZEN.load(Relaxed)
+}
+
+/// [`class_of`]'s answer from an optional hook: the part a test can exercise without the global.
+fn served(hook: Option<fn(u64) -> u8>, address: u64) -> Option<u8> {
+    hook.map(|hook| hook(address).min((NAMES.len() - 1) as u8))
 }
 
 /// Whether the hook is registered (the one test of the call sites).
@@ -177,9 +219,13 @@ pub(crate) fn on() -> bool {
     ON.load(Relaxed)
 }
 
-/// [`Counters::note`] of the registered hook.
+/// [`Counters::note`] of the registered hook. Counts only with counting on: a table published without
+/// the measure ([`publish`]) answers [`class_of`] and counts nothing, whatever a call site asks.
 #[inline]
 pub(crate) fn note(kind: Kind, at: usize, len: usize, bytes: usize) {
+    if !on() {
+        return;
+    }
     if let Some(hook) = HOOK.get() {
         COUNTERS.note(*hook, CHECK.load(Relaxed), kind, at, len, bytes);
     }
@@ -341,9 +387,32 @@ mod tests {
         assert_eq!(got, [(0x5000, 0x1000)]);
     }
 
+    // This one takes the crate's `HOOK` and `FROZEN` for good: it publishes a hook and freezes the
+    // table, and neither can be undone, so no other test of this crate may expect a virgin state.
+    #[test]
+    fn a_published_table_answers_a_class_without_counting() {
+        assert_eq!(served(None, 0x1000), None, "no table, no answer");
+        // Class by the address's 4 GiB window, as `leonida-hle` numbers them.
+        assert_eq!(served(Some(|a| (a >> 32) as u8), 2 << 32), Some(2));
+        assert_eq!(served(Some(|_| 200), 0), Some(NAMES.len() as u8 - 1), "an answer past the names is the last");
+        // The published API itself: a hook handed over without the measure answers and counts nothing.
+        assert_eq!(class_of(2 << 32), None, "nothing published before this test");
+        publish(|a| (a >> 32) as u8);
+        assert_eq!(class_of(2 << 32), Some(2), "the published hook answers");
+        assert!(!on(), "publishing a hook counts nothing");
+        note(Kind::Copy, 0x10000, 0x1000, 0x1000);
+        presented();
+        assert!(line().is_none(), "a published table records nothing");
+        // The stop is carried by the answer: a stale class is a wrong answer, not an old one.
+        assert!(!frozen(), "published until told otherwise");
+        freeze();
+        assert!(frozen());
+        assert_eq!(class_of(2 << 32), None, "a frozen table answers nothing");
+    }
+
     #[test]
     fn without_a_hook_nothing_is_counted() {
-        // (No test registers the global hook.)
+        // (One test publishes the global hook; counting is what `on()` says, and it is off here.)
         assert!(!on());
         note(Kind::Copy, 0x10000, 0x1000, 0x1000);
         presented();

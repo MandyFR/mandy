@@ -14,6 +14,14 @@
 //! thread says it in a `MEMCLASS_COPIES` line each [`PERIOD`] (`leonida_gpu::classes`).
 //! `LEONIDA_CLASS_STATS=check` counts the same and logs, once, each range the copy layer touches in a
 //! `cpu` or `noaccess` class (`MEMCLASS_CHECK`). Neither changes what is done with the memory.
+//!
+//! `LEONIDA_FILL_AT_CLOSE` (`leonida_gpu::fillclose`) keeps the same table without the lines: the
+//! snapshot also says which ranges are GPU execute-read ([`execute_read`]), the memory whose table
+//! constant fills that switch does at the list's close.
+//!
+//! `LEONIDA_CLASS_TABLE=1` keeps the table for its classes alone, with no measure and no line: what a
+//! counter of the copy layer's reads, or the page tracking, needs to ask the class of an address
+//! (`leonida_gpu::classes::class_of`). Off, `enabled()` is the two switches above, as before.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -256,9 +264,44 @@ fn mode(value: Option<&str>) -> Option<bool> {
 }
 
 /// Whether the measure is on (`LEONIDA_CLASS_STATS=1` or `check`).
-pub(crate) fn enabled() -> bool {
+fn stats() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| mode(std::env::var("LEONIDA_CLASS_STATS").ok().as_deref()).is_some());
     *ON
+}
+
+/// Whether `LEONIDA_FILL_AT_CLOSE` asks which memory is GPU execute-read.
+fn fill_at_close() -> bool {
+    #[cfg(windows)]
+    return leonida_gpu::fillclose::mode() != leonida_gpu::fillclose::Mode::Off;
+    #[cfg(not(windows))]
+    false
+}
+
+/// What an on/off variable says: `1` or `true`.
+fn on_off(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1") | Some("true"))
+}
+
+/// Whether `LEONIDA_CLASS_TABLE=1` asks the table for its classes alone.
+fn class_table() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| on_off(std::env::var("LEONIDA_CLASS_TABLE").ok().as_deref()));
+    *ON
+}
+
+/// Whether the table is kept: the measure, `LEONIDA_FILL_AT_CLOSE`, or `LEONIDA_CLASS_TABLE` (read once: this
+/// is asked on every allocation and free of the title).
+pub(crate) fn enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| stats() || fill_at_close() || class_table());
+    *ON
+}
+
+/// The bit of a snapshot's class byte that says the range is GPU execute-read: the console's
+/// `0x8000` label with no GPU write bit (on the graphics heap, the transient pool's `0x8404`).
+const EXECUTE_READ_BIT: u8 = 0x80;
+
+/// Whether a protection is GPU execute-read with no GPU write.
+fn is_execute_read(protect: u32) -> bool {
+    protect & 0x8000 != 0 && protect & GPU_WRITES == 0
 }
 
 /// Whether `LEONIDA_CLASS_STATS=check`.
@@ -281,7 +324,13 @@ const SNAPSHOT_BUDGET: usize = 64 << 20;
 
 impl Table {
     fn snapshot(&self) -> Snap {
-        self.map.iter().map(|(s, (e, f, p))| (*s, *e, classify(*f, *p).index() as u8)).collect()
+        self.map
+            .iter()
+            .map(|(s, (e, f, p))| {
+                let er = if is_execute_read(*p) { EXECUTE_READ_BIT } else { 0 };
+                (*s, *e, classify(*f, *p).index() as u8 | er)
+            })
+            .collect()
     }
 }
 
@@ -316,8 +365,9 @@ impl Publisher {
         let size = snap.len() * size_of::<(usize, usize, u8)>();
         if self.bytes + size > self.budget {
             self.full = true;
+            leonida_gpu::classes::freeze();
             tracing::warn!(
-                "MEMCLASS: {} MiB of table snapshots published, no more: the classes the copy layer reads stay as they were",
+                "MEMCLASS: {} MiB of table snapshots published, no more: the classes the copy layer reads are no longer served, class_of answers nothing",
                 self.bytes >> 20
             );
             return false;
@@ -335,7 +385,38 @@ fn lookup(snap: &Snap, address: u64) -> u8 {
     let other = (CLASSES.len() - 1) as u8;
     let Ok(address) = usize::try_from(address) else { return other };
     let i = snap.partition_point(|r| r.0 <= address);
-    i.checked_sub(1).map(|i| snap[i]).filter(|r| address < r.1).map_or(other, |r| r.2)
+    i.checked_sub(1).map(|i| snap[i]).filter(|r| address < r.1).map_or(other, |r| r.2 & !EXECUTE_READ_BIT)
+}
+
+/// Whether all of `[at, at + len)` lies in execute-read ranges of `snap` (neighbours that meet count
+/// as one).
+fn lookup_execute_read(snap: &Snap, at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len.max(1)) else { return false };
+    let Some(mut i) = snap.partition_point(|r| r.0 <= at).checked_sub(1) else { return false };
+    let mut from = at;
+    loop {
+        let r = snap[i];
+        if from < r.0 || from >= r.1 || r.2 & EXECUTE_READ_BIT == 0 {
+            return false;
+        }
+        if end <= r.1 {
+            return true;
+        }
+        from = r.1;
+        i += 1;
+        if i >= snap.len() {
+            return false;
+        }
+    }
+}
+
+/// Whether `[at, at + len)` lies whole in GPU execute-read memory, from the snapshot (up to a second
+/// old: a range reserved since reads as not): the hook of `leonida_gpu::fillclose`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn execute_read(at: usize, len: usize) -> bool {
+    let snap = SNAP.load(Ordering::Acquire);
+    // SAFETY: published by `Publisher`, which never frees a snapshot.
+    unsafe { snap.as_ref() }.is_some_and(|s| lookup_execute_read(s, at, len))
 }
 
 /// The class of `address` as an index into [`CLASSES`]: the hook `leonida-gpu` calls, from the
@@ -361,9 +442,11 @@ pub(crate) fn asked(ask: Ask, at: usize, len: usize, flags: u64, protect: u32) {
         return;
     }
     start_log();
-    let class = classify(flags, protect).index();
-    COUNTERS.calls[class].fetch_add(1, Ordering::Relaxed);
-    COUNTERS.asked[class].fetch_add(len as u64, Ordering::Relaxed);
+    if stats() {
+        let class = classify(flags, protect).index();
+        COUNTERS.calls[class].fetch_add(1, Ordering::Relaxed);
+        COUNTERS.asked[class].fetch_add(len as u64, Ordering::Relaxed);
+    }
     let mut table = table();
     match ask {
         Ask::Set => table.set(at, len, flags, protect),
@@ -379,8 +462,10 @@ pub(crate) fn freed(at: usize, len: usize) {
     }
     let gone = table().remove(at, len);
     GENERATION.fetch_add(1, Ordering::Release);
-    for (class, bytes) in gone.iter().enumerate() {
-        COUNTERS.freed[class].fetch_add(*bytes as u64, Ordering::Relaxed);
+    if stats() {
+        for (class, bytes) in gone.iter().enumerate() {
+            COUNTERS.freed[class].fetch_add(*bytes as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -407,14 +492,26 @@ pub(crate) fn line() -> String {
     text
 }
 
-/// Starts the thread that says [`line`] every [`PERIOD`] while it changes (a plain thread, no
-/// thread-local state).
+/// Starts the publisher and the thread, once: the thread publishes the table for [`class_index`] (and
+/// [`execute_read`]) and, while the measure runs, says [`line`] every [`PERIOD`] when it changes (a plain
+/// thread, no thread-local state).
 fn start_log() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let mut publisher = Publisher::new(SNAPSHOT_BUDGET);
         publisher.publish();
-        leonida_gpu::classes::register(class_index, checking());
+        let stats = stats();
+        if stats {
+            leonida_gpu::classes::register(class_index, checking());
+        } else {
+            // The table is kept for another consumer (`LEONIDA_FILL_AT_CLOSE`, `LEONIDA_CLASS_TABLE`): its
+            // classes are served (`class_of`), and nothing is counted.
+            leonida_gpu::classes::publish(class_index);
+        }
+        #[cfg(windows)]
+        if fill_at_close() {
+            leonida_gpu::fillclose::register(execute_read);
+        }
         let spawned = std::thread::Builder::new().name("memclass".into()).spawn(move || {
             let mut last = String::new();
             let mut tick = 0u64;
@@ -422,7 +519,7 @@ fn start_log() {
                 std::thread::sleep(SNAPSHOT_EVERY);
                 publisher.publish();
                 tick += 1;
-                if !tick.is_multiple_of(PERIOD.as_secs() / SNAPSHOT_EVERY.as_secs()) {
+                if !stats || !tick.is_multiple_of(PERIOD.as_secs() / SNAPSHOT_EVERY.as_secs()) {
                     continue;
                 }
                 let now = line();
@@ -448,6 +545,31 @@ mod tests {
     const MIB: usize = 1 << 20;
     /// The tests that publish the one global snapshot take turns.
     static SNAPSHOT_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_class_table_switch_reads_as_on_or_off() {
+        assert!(on_off(Some("1")));
+        assert!(on_off(Some("true")));
+        assert!(!on_off(Some("0")));
+        assert!(!on_off(None));
+        assert!(!on_off(Some("check")), "the measure's check is not this switch");
+    }
+
+    #[test]
+    fn execute_read_ranges_are_found_whole_and_across_neighbours() {
+        let er = EXECUTE_READ_BIT | 3;
+        let snap: Snap = vec![(0x1000, 0x2000, er), (0x2000, 0x3000, er), (0x3000, 0x4000, 3), (0x5000, 0x6000, er)];
+        assert!(lookup_execute_read(&snap, 0x1000, 0x100));
+        assert!(lookup_execute_read(&snap, 0x1f00, 0x200), "across two that meet");
+        assert!(!lookup_execute_read(&snap, 0x2f00, 0x200), "into one that is not");
+        assert!(!lookup_execute_read(&snap, 0x4800, 0x10), "in no range");
+        assert!(!lookup_execute_read(&snap, 0x5f00, 0x200), "past the last");
+        assert!(!lookup_execute_read(&snap, 0x800, 0x10), "before the first");
+        assert_eq!(lookup(&snap, 0x1000), 3, "the class index has no bit of its own");
+        assert!(is_execute_read(0x8404));
+        assert!(!is_execute_read(0x1_8404 | 0x2000));
+        assert!(!is_execute_read(0x1404));
+    }
 
     #[test]
     fn protections_of_the_known_build_fall_in_their_classes() {
@@ -592,6 +714,7 @@ mod tests {
         assert!(small.publish_at(2, copy));
         assert!(!small.publish_at(3, copy));
         assert!(small.full);
+        assert!(leonida_gpu::classes::frozen(), "the copy layer is told the classes stop moving");
         assert!(!small.publish_at(4, || panic!("copied after the budget")));
         assert_eq!(small.made, 2);
     }

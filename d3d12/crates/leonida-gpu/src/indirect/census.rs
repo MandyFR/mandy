@@ -9,7 +9,7 @@
 //! This counts them, and writes one line to the log every 300 presented frames:
 //!
 //! ```text
-//! indirect-clamp: frames=300 passes=284400 per_frame=948 batched=6000 single=278400 with_count=278400 by_reason{count=278400, records=0, in_place=0, off=0, no_batch=0, no_room=0} by_kind{draw=0, indexed=0, dispatch=284400, mesh=0}
+//! indirect-clamp: frames=300 passes=284400 per_frame=948 batched=6000 single=278400 with_count=278400 by_reason{count=278400, records=0, in_place=0, card_side=0, off=0, no_batch=0, no_room=0} by_kind{draw=0, indexed=0, dispatch=284400, mesh=0}
 //! ```
 //!
 //! Every number but `frames` and `per_frame` is the total over those `frames` (948 passes a
@@ -56,6 +56,11 @@ pub(crate) enum Why {
     /// The arguments (or the count) lie in title memory the card reads in place, and the list
     /// clamps such an execution alone (`in_place_order`).
     InPlace,
+    /// The arguments (and the count, if any) lie in card-side copies in place (event memory's fed
+    /// heap, buffer objects), which the list clamps alone only with `LEONIDA_CLAMP_CARD_SIDE_ALONE`
+    /// or batch setting 2 or 3 (`card_side_alone`, `card_side_kept_alone`); title memory in place
+    /// counts as [`Why::InPlace`].
+    CardSide,
     /// Batches are off (`LEONIDA_INDIRECT_BATCH=0`), so every pass is a single one.
     Off,
     /// The execution could have been batched, but no batch pass could be opened for it (no
@@ -67,7 +72,7 @@ pub(crate) enum Why {
 
 impl Why {
     /// Every reason, in the order the line gives them.
-    const ALL: [Why; 6] = [Why::Count, Why::Records, Why::InPlace, Why::Off, Why::NoBatch, Why::NoRoom];
+    const ALL: [Why; 7] = [Why::Count, Why::Records, Why::InPlace, Why::CardSide, Why::Off, Why::NoBatch, Why::NoRoom];
 
     /// Its index among [`Why::ALL`].
     fn index(self) -> usize {
@@ -75,9 +80,10 @@ impl Why {
             Why::Count => 0,
             Why::Records => 1,
             Why::InPlace => 2,
-            Why::Off => 3,
-            Why::NoBatch => 4,
-            Why::NoRoom => 5,
+            Why::CardSide => 3,
+            Why::Off => 4,
+            Why::NoBatch => 5,
+            Why::NoRoom => 6,
         }
     }
 
@@ -87,6 +93,7 @@ impl Why {
             Why::Count => "count",
             Why::Records => "records",
             Why::InPlace => "in_place",
+            Why::CardSide => "card_side",
             Why::Off => "off",
             Why::NoBatch => "no_batch",
             Why::NoRoom => "no_room",
@@ -97,13 +104,14 @@ impl Why {
 const REASONS: usize = Why::ALL.len();
 
 /// The reason an execution clamped alone is so, from the conditions `State::execute_indirect`
-/// tests, in its order: in place first (it clears the batch before asking), then batches off,
+/// tests, in its order: `alone`, the reason it is clamped alone right before it runs if it is
+/// ([`Why::InPlace`] or [`Why::CardSide`]; it clears the batch before asking), then batches off,
 /// then a call of several records, then a count buffer. `None` if no condition turned the
 /// execution away: whether it then got a batch is the batch attempt's answer ([`Why::NoBatch`],
 /// [`Why::NoRoom`]).
-pub(crate) fn why(alone: bool, batches: u8, max: u32, counted: bool) -> Option<Why> {
-    if alone {
-        Some(Why::InPlace)
+pub(crate) fn why(alone: Option<Why>, batches: u8, max: u32, counted: bool) -> Option<Why> {
+    if alone.is_some() {
+        alone
     } else if batches == 0 {
         Some(Why::Off)
     } else if max != 1 {
@@ -235,20 +243,23 @@ pub(crate) fn frame() {
 mod tests {
     use super::*;
 
-    /// The conditions `execute_indirect` tests, in its order: in place, batches off, several
-    /// records, a count buffer; an execution that fails none of them belongs in a batch.
+    /// The conditions `execute_indirect` tests, in its order: clamped alone (title memory in place,
+    /// or a card-side copy kept alone), batches off, several records, a count buffer; an execution
+    /// that fails none of them belongs in a batch.
     #[test]
     fn an_execution_alone_says_which_condition_kept_it_out_of_a_batch() {
-        assert_eq!(why(false, 1, 1, false), None, "one record, no count, batches on");
-        assert_eq!(why(false, 4, 1, false), None, "any batch setting above 0 batches it");
-        assert_eq!(why(true, 1, 1, false), Some(Why::InPlace));
-        assert_eq!(why(true, 0, 3, true), Some(Why::InPlace), "in place comes first");
-        assert_eq!(why(false, 0, 1, false), Some(Why::Off));
-        assert_eq!(why(false, 0, 3, true), Some(Why::Off), "off before the count buffer");
-        assert_eq!(why(false, 1, 1, true), Some(Why::Count));
-        assert_eq!(why(false, 1, 3, true), Some(Why::Records), "several records come first");
-        assert_eq!(why(false, 1, 3, false), Some(Why::Records));
-        assert_eq!(why(false, 1, 0, false), Some(Why::Records), "a call of no record is not one");
+        assert_eq!(why(None, 1, 1, false), None, "one record, no count, batches on");
+        assert_eq!(why(None, 4, 1, false), None, "any batch setting above 0 batches it");
+        assert_eq!(why(Some(Why::InPlace), 1, 1, false), Some(Why::InPlace));
+        assert_eq!(why(Some(Why::InPlace), 0, 3, true), Some(Why::InPlace), "in place comes first");
+        assert_eq!(why(Some(Why::CardSide), 2, 1, false), Some(Why::CardSide), "a card-side copy kept alone");
+        assert_eq!(why(Some(Why::CardSide), 0, 3, true), Some(Why::CardSide), "alone comes first");
+        assert_eq!(why(None, 0, 1, false), Some(Why::Off));
+        assert_eq!(why(None, 0, 3, true), Some(Why::Off), "off before the count buffer");
+        assert_eq!(why(None, 1, 1, true), Some(Why::Count));
+        assert_eq!(why(None, 1, 3, true), Some(Why::Records), "several records come first");
+        assert_eq!(why(None, 1, 3, false), Some(Why::Records));
+        assert_eq!(why(None, 1, 0, false), Some(Why::Records), "a call of no record is not one");
     }
 
     /// Dummy records through the classifier and the counters: the line's values, one per reason,
@@ -261,10 +272,11 @@ mod tests {
         c.batched(0);
         c.batched(10);
         // One execution per reason: kind, count buffer, and the reason.
-        let records: [(u32, bool, Why); 6] = [
+        let records: [(u32, bool, Why); 7] = [
             (1, true, Why::Count),
             (2, false, Why::Records),
             (0, false, Why::InPlace),
+            (1, false, Why::CardSide),
             (10, false, Why::Off),
             (2, false, Why::NoBatch),
             (2, false, Why::NoRoom),
@@ -274,14 +286,14 @@ mod tests {
         }
         assert_eq!(
             c.line(LINE_EVERY),
-            "indirect-clamp: frames=300 passes=8 per_frame=0 batched=2 single=6 with_count=1 \
-             by_reason{count=1, records=1, in_place=1, off=1, no_batch=1, no_room=1} \
-             by_kind{draw=2, indexed=1, dispatch=3, mesh=2}"
+            "indirect-clamp: frames=300 passes=9 per_frame=0 batched=2 single=7 with_count=1 \
+             by_reason{count=1, records=1, in_place=1, card_side=1, off=1, no_batch=1, no_room=1} \
+             by_kind{draw=2, indexed=2, dispatch=3, mesh=2}"
         );
         assert_eq!(
             c.line(LINE_EVERY),
             "indirect-clamp: frames=300 passes=0 per_frame=0 batched=0 single=0 with_count=0 \
-             by_reason{count=0, records=0, in_place=0, off=0, no_batch=0, no_room=0} \
+             by_reason{count=0, records=0, in_place=0, card_side=0, off=0, no_batch=0, no_room=0} \
              by_kind{draw=0, indexed=0, dispatch=0, mesh=0}"
         );
     }
@@ -311,7 +323,7 @@ mod tests {
             tick(&since),
             Some(
                 "indirect-clamp: frames=300 passes=0 per_frame=0 batched=0 single=0 with_count=0 \
-                 by_reason{count=0, records=0, in_place=0, off=0, no_batch=0, no_room=0} \
+                 by_reason{count=0, records=0, in_place=0, card_side=0, off=0, no_batch=0, no_room=0} \
                  by_kind{draw=0, indexed=0, dispatch=0, mesh=0}"
                     .to_owned()
             )

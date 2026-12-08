@@ -316,6 +316,58 @@ minimum and maximum and an LDS count over the lanes that go on, a wave OR and `v
 data, the console threads of an 8 x 8 group: all as the console computes them. Not yet measured in
 the game (`LEONIDA_WATER_TRANSMISSION=1` with GPU timing).
 
+**The paired form beside the split one and a model of the console's wave (2026-12-02).** After
+the report that six heavy compute programs draw differently once named in `LEONIDA_PAIRED_FOR` (a
+stepped shadow on a wall, the eyebrows and a garment of a cut scene), the form was run beside the
+split one on an RTX 3090 (driver 610.88): hand-written programs (`paired/lane_tests.rs`,
+`paired/barrier_tests.rs`) and seeded random ones (`paired/fuzz_tests.rs`: ballots as numbers and
+through the 64-bit scalar operations, counts, ranks, first-lane and lane reads and writes, the
+compiler's DPP reductions and prefix sums, under lane branches, scalar branches and a loop the
+lanes leave apart, in groups of one to sixteen console waves), each against what a model of the
+console's 64 lanes stores. Three things the paired form did not keep, each failing before and
+passing now:
+
+- `v_writelane_b32` to a lane outside EXEC was lost. The instruction writes the lane it names
+  whatever EXEC is (`docs/design.md`, "Lane select"); the form guarded it as it guards a lane's
+  own write.
+- A program named in `LEONIDA_LDS_BOUNDS_EXEMPT` (the face programs) was held to its header's LDS
+  all the same: the form checks every access against the group's own array, so past the header a
+  read gave 0 and a write was dropped, which is what left the faces undrawn before the exemption.
+  Such a program has the group's 32 KiB in the paired form now (one whose header gives more is
+  refused, as before). None of the launcher's 44 paired programs is one of the 25: a face program
+  meets this only where it takes the paired form, named in the list, by `LEONIDA_PAIRED_LANES`, or
+  when the chain tries the form itself because no form before it took the program.
+- A group of several waves that uses all 32 KiB of LDS was refused for a counter dword the form
+  no longer keeps there.
+
+With these, 300 random programs store the model's dwords in the paired form, half of them without
+the split form's restrictions and half held to what the split form keeps too (141 of those 150
+match in the split form, which refuses the other 9). Hand-written programs show both forms exact
+for `s_bcnt1_i32_b64` and `s_ff1_i32_b64` of EXEC with its SCC, for `v_permlane16_b32` and
+`v_permlanex16_b32` with sources outside EXEC (`fi` 0 and 1) and for a DPP row mask; forward
+`ds_permute_b32` is refused by both. What the runs showed that is left as it is (none of it in
+`paired.rs`):
+
+- In the paired form a lane mask made of a 64-bit number whose dwords two instructions wrote (two
+  `s_mov_b32`, which is how a 64-bit constant is loaded) gives lanes 32 to 63 the low dword's bits:
+  the mask is named by its low dword and the high one is looked for beside it (`structure.rs`,
+  the shortcut in `mask`). With 5 and 0 in `s[18:19]`, `s_xor_b64 vcc, vcc, s[18:19]` turned lanes
+  32 and 34 as well as 0 and 2; the split form refused the same program ("an opaque lane mask").
+  Read back as a number (`s_mov_b32 s19, vcc_hi`), the high dword was 5 in both forms. Written by
+  one 64-bit instruction the number is taken whole.
+- In both forms `s_wqm_b64` gives every lane: an empty ballot became a full EXEC. And a source
+  lane outside EXEC is read as it is by a DPP16 operand with `fi` 0, where the console leaves the
+  lane unwritten (`bound_ctrl` 0) or reads 0 (`bound_ctrl` 1), and by `ds_swizzle_b32`, where the
+  console reads 0 (the rules `tools/crosslane_fuzz.py` and `docs/design.md`'s `ds_swizzle_b32` row
+  give, measured on RDNA 2).
+- The split form guards `v_writelane_b32` by EXEC, takes a lane select past 63 as it is (the
+  console its low six bits), and gives a lane that went its own way in a branch or a loop its own
+  value of a scalar or of SCC written there, where the console's wave has one. The compiler's
+  prefix sums (`row_shr` by 1, 2, 4 and 8, the rows joined by `v_readlane_b32`) come out wrong in
+  it inside a loop the lanes leave apart and, in a group of two waves, inside a branch in a branch.
+- In both forms a wave's sum of f32 values is joined in the host's order: the same bits in the two
+  forms, one unit in the last place off the console's tree in 5 of 8 cases tried.
+
 ## Group packing (`LEONIDA_GROUP_PACK`, off by default)
 
 The card's time barely moves between 1080p and 1440p and is far above what the instructions of
@@ -690,6 +742,45 @@ masked-twin pipeline was made, and #2821, after 5 to 46 minutes, both RTX 4070 S
 the report of #2789 whose run held 35 of these refusals): a driver that refuses the library's
 loads leaves a compile storm at every start, and what a removal there sits behind is worth a look
 with the notes above.
+
+## What driver 621.24 does with those places (2026-12-01)
+
+RTX 4090, driver 621.24 (32.0.16.2124), without the game, with the tests making their device on that
+card (`D3D12CreateDevice(None, ..)` takes the machine's Radeon iGPU otherwise, and then the NVIDIA
+branch of these tests never runs - see #2995):
+
+    cargo test -p leonida-gpu --features diagnostics --lib pipeline::places -- --ignored --nocapture
+
+**The places no longer follow the process.** `the_table_of_static_samplers` reads a sixteen-sampler
+root signature's places back, before and after three other static samplers have been made:
+
+    host:                places 0 to 15 hold [0, 1, 2, 3, …, 15]
+    host;make=22,20,21:  places 0 to 15 hold [0, 1, 2, 3, …, 15]
+    on 616.64:           [22, 20, 21, 0, 1, …, 12]
+
+Three samplers made first take no place in this list's table, so a list's samplers are numbered within
+the list and another run's order cannot move them. Four of the eight `#[ignore]`d tests fail here for
+that reason, and each is asserting 616.64: `a_stored_pipeline_reads_through_the_places_of_the_run_that_stored_it`
+reads `[[6, 7], [43, 44], [1, 2, 3]]` (its own) where it expects `[[45, 46], [43, 44], [40, 41, 42]]`
+(another run's), and `the_check_looks_at_every_kind_of_sampler` gets `places: "same", wrong: 0,
+read: [1, 2]` from a run that made fifty samplers before the host, where it expects `"differ"`.
+
+**What it costs**, store run first and then the run held against it, the child process run with two
+lists (`LEONIDA_PLACES_RUN`):
+
+    samplers   the check   loaded   wrong   read    places
+      25        75.0 ms    made      0      1, 2    same
+     320       257.8 ms    loaded    0      1, 2    same
+
+Some 0.62 ms for each sampler past the first few and about 60 ms that does not move, which is what one
+probe pipeline per listed sampler costs. The 25 is the title's own count (the note above); the 320 is
+the list `the_check_looks_at_every_kind_of_sampler` builds, and its 258 ms is what that list costs, not
+what a start of the title does. If places cannot differ, the check confirms what cannot be otherwise;
+`LEONIDA_LIBRARY_STATIC_SAMPLERS=0` skips it - for about **75 ms** of a start on this driver, not 258.
+
+**Not settled**: whether it is per root signature, per pipeline or per device with another rule (the
+test reads one list at a time), and it is one card. `the_table_of_static_samplers` models the driver's
+table and a model of a driver that changed has to be measured again, not relaxed.
 
 ## What is next
 
@@ -2397,3 +2488,95 @@ launcher cannot tell which card that is: `-Adapter` may name several, `#N` is th
 PC's memory runs out first (the 16 GB PCs of `d3d12/README.md`), and they stay on the card. With `-HardwareRT` (main
 `5b1fff821`) the 10 GB card stayed over its budget for 190 of 300 s with the windows, for none without them.
 Not measured: 12 GB cards, and 8 GB cards on 32 GB PCs (the rule's guess is that they lack card memory more).
+
+## Memory by class: what the copy layer spends there, and why nothing is moved by class (2026-12-08)
+
+On the console the CPU and the card share one memory. Here the title's memory lives in the PC's RAM, and copies carry
+what the card reads into the card's memory, and what shaders write back. The question this page settles was whether
+that copy layer should be told apart by **class** of memory: the title asks for its ranges with its own flags and
+access bits, so a range says who reaches it, and memory only the CPU reaches need not be watched or copied at all.
+`leonida-hle` keeps the table of those ranges by class and counts what the copy layer does in each
+(`LEONIDA_CLASS_STATS=1` or `check`, off by default; `MEMCLASS_STATS`, `MEMCLASS_COPIES` and `MEMCLASS_CHECK` lines
+every 10 s). `LEONIDA_CLASS_TABLE=1` keeps the table without the counting, for whoever needs the class of an address
+(`leonida_gpu::classes::class_of`, which answers nothing once the snapshots stop: a stale class is a wrong answer).
+Nothing of this changes what is done with the memory.
+
+### The eight classes, and how an address is put in one
+
+The class of a range comes from the two values the title gives it: its XMem `flags` and its console `protect`. The
+console's GPU access bits are `0x800` none, `0x1000` read, `0x2000` read-write, `0x4000` execute, `0x8000`
+execute-read and `0x10000` execute-read-write; `0x20000` is coherence with the CPU's caches, `0x400` write-combined,
+and the flags' low three bits being 3 means graphics memory. The rules are read in this order, first match winning
+(`d3d12/crates/leonida-hle/src/modules/memclass.rs`, `classify`): no access, write-combined, writes (coherent or not),
+execute, then read-only.
+
+| Class | What it means | How it is recognised |
+|---|---|---|
+| `cpu` | only the CPU reaches it | no GPU access bit, and the flags' low bits are not 3 |
+| `noaccess` | graphics memory the GPU is not to touch | `0x800` as the only GPU bit |
+| `gpu_ro` | the GPU reads it, nothing writes it from there | `0x1000`, and nothing above matched |
+| `wc` | the CPU writes it and does not read it | `0x400`, whatever else the bits say (the CPU side is what a copy cares about, so this is read before writes and execute) |
+| `coherent` | the GPU writes it and sees the CPU's caches | a write bit (`0x2000` or `0x10000`) with `0x20000` |
+| `noncoherent_rw` | the GPU writes it, the CPU sees that after flushing its caches | a write bit alone |
+| `commands` | command and argument memory the GPU executes | `0x4000` or `0x8000`, with no write-combining and no write bit |
+| `other` | graphics flags with no GPU access bit, host memory, memory never reserved this way | what is left |
+
+The table is disjoint ranges, split and joined as the title replaces, commits and frees them. The copy layer asks the
+class of an address through a hook (it cannot depend on `leonida-hle`) and splits a range that crosses classes every
+64 KiB; it counts bytes per class and per kind of work: `refresh` (a refresh step), `copy` (title memory taken into a
+host copy), `whole` (copied whole because it is not write-watched), `titlecopy` (the title's own copies and fills the
+submission runs), `land` (what shaders wrote, put back into title memory), `watch` (pages asked of the write-watch)
+and `written` (pages it reported).
+
+### What it costs a frame (2026-12-08)
+
+- **Land plus the Copy of `wc` and `noncoherent_rw` together: 8.1 MB a frame on an RTX 3090** (`LEONIDA_CLASS_STATS=check`,
+  2026-12-08) **and 7.9 MB a frame on an RTX 4070 Laptop** (`=1`, the same day). This is the size of
+  what a per-class placement would have had to take off, and it is small beside the work of watching it.
+- **Decision: the memory is not moved by class.** Moving `wc` and `noncoherent_rw` into a heap of their own would
+  have replaced 8.1 MB of copies a frame with a second copy path per class, and would have left the watching that
+  costs the frame in place (below). The copy layer's time is in what it watches and in copying back what the CPU does
+  not read, not in where the title's memory lies. The class table stays: it is what answers the question, and the
+  copy layer's own counters use it.
+
+### Watching less, not moving: where the time was instead (2026-12-08)
+
+- **12,800 to 14,500 `VirtualQuery` a frame** are asked over views' reservations (RTX 3090, 2026-12-08). Each one asks
+  the host again what it already answered for the same hole.
+- **`LEONIDA_HOLES_KEPT=all` keeps the answer for a hole instead of asking again: -5 ms on the submitting thread and
+  -1 ms of the frame's median on an RTX 3090** (2026-12-08, n=1 each side). The guard is that a hole filled without a
+  hook goes back through "untold". In review when this was written, and not in this tree: it has no line in
+  [switches.md](switches.md) yet, and it waits for two judges and the 4070, 3090 and 5090 gates.
+- So the axis is how much is watched, not where watched memory lies: a class split would have moved memory the copy
+  layer already handles cheaply (8.1 MB a frame), and what the frame waits for is the asking.
+
+### Tried, and where each stands
+
+- **The graphics heap's twin** (`LEONIDA_HEAP_TWIN=1`, off by default): **lost**. It cost about 40 % of the frame rate
+  on an RTX 3090 (2026-12-04). It stays written down as measured and not worth it, not as a plan.
+- **Lists' scratch memory in the card's memory** (`LEONIDA_SCRATCH_CARD`): **kept**, on by default where the card's
+  budget is 9 GiB or more. The runs that decided it are in this file's 2026-11-29 and 2026-11-30 sections; the
+  counter-case (a 256 MiB pool letting go of every chunk given back, on an RTX 3090)
+  is why its spare chunks are capped to a sixteenth of the card's budget.
+- **Shader writes declared over the GPU read-only parts of a copy** (`LEONIDA_GPU_READ_ONLY_NO_BACK`, on since
+  2026-11-29): **kept**, on. Those parts are left out of what shaders are declared to write; the frame was 0.76 +- 0.72
+  ms shorter without them in turns of 3 s (2026-11-29; that note does not name the card).
+- **The write-combined part of a copy that is not write-combined whole** (`LEONIDA_WC_SUBRANGE_NO_BACK`, on since
+  2026-12-01): **kept**, on. The card and the submitting thread were 0.99 +- 0.40 ms a frame lighter each (RTX 3090,
+  run d317, 2026-11-30 to 2026-12-01), and a recorded tour showed no tearing new to it.
+- **Shader writes to non-coherent memory** (`LEONIDA_NONCOHERENT_NO_BACK=1`, off by default): **nothing to win**. The
+  control (`LEONIDA_NONCOHERENT_NO_BACK_CHECK=1`, which leaves nothing on the card and counts what would have been)
+  counted no page at all where a shader had written (RTX 3090, 2026-12-08), so the switch has nothing to leave
+  behind and stays off.
+
+What the three that were kept have in common: they stop copying back memory the CPU never reads, they do not move
+memory to another heap. That is the same axis the holes follow, and it is where the copy layer's milliseconds were.
+
+### PC rules kept
+
+- **No CPU read of the card's own copy of title memory.** A copy carries up what the card reads; nothing brings bytes
+  down from the card's memory into the title's, and a class placed in the card's memory would lose the write-watch's
+  reporting of writes there, so it must not depend on `GetWriteWatch`.
+- **A GPU upload heap falls back into the PC's memory without an error when the card's memory runs short**
+  (reference notes, not measured here). Anything placed by class there must watch `QueryVideoMemoryInfo` and the
+  budget, never a return code.

@@ -8,10 +8,10 @@ The title draws its prompts from one Scaleform movie of 38 sprites ``platform_xb
 movie carries two:
 
 * each ``Main_Button_<N>`` sprite places the keyboard picture (tools/pc_prompt_glyphs.py's built-in key caps, or
-  the player's pictures) and then, on top, the pad picture (tools/ps_prompt_glyphs.py's PlayStation set), the first
-  pad piece named ``p``; one invisible rectangle of the Xbox glyph's bounds under both keeps the sprite's size. If
-  the added code never runs, the PlayStation discs are drawn over the key caps and the prompts look PlayStation,
-  whatever the device: that is told apart from prompts stuck on the start family;
+  the player's pictures) and then, on top, the pad picture (tools/ps_prompt_glyphs.py's PlayStation set); one
+  invisible rectangle of the Xbox glyph's bounds under both keeps the sprite's size. If the added code never runs,
+  the PlayStation discs are drawn over the key caps and the prompts look PlayStation, whatever the device: that is
+  told apart from prompts stuck on the start family;
 * the title's own ActionScript block is kept and three things are added to it, on the player's PC from the player's
   movie (nothing of it is in the repository):
   - on the document class ``Main``, five static ``Number`` slots in a row: ``lnLo`` and ``lnHi`` hold two sentinels
@@ -21,17 +21,18 @@ movie carries two:
     the file is `FAMILY_UNSET`, which the runtime replaces with the family in use when it serves the movie. The
     sentinels are not in the file: ``Main``'s static initialiser computes them first thing (half of each, times 2),
     so only the class's live slots ever hold them, never a copy of the movie or of a slot default;
-  - static methods on ``Main``: ``lnShow(sprite)`` makes the keyboard pieces (children 1 .. before ``p``) or the pad
-    pieces (``p`` onwards) visible; ``lnInit(sprite)`` counts, shows and listens for ``enterFrame``, ``lnTick`` shows again
-    on each frame while the sprite is on the stage (a prompt already on screen follows a switch) and otherwise trades
-    the frame listener for an ``addedToStage`` one, ``lnAdded``, so a prompt taken off the stage costs nothing;
-  - the constructor of each of the 38 ``Main_Button_<N>`` classes calls ``Main.lnInit(this)`` after its own work,
-    inside a try block: whatever goes wrong there, the prompt is made as before. Each of the four methods is a try
-    block too. (A first version hooked their base, ``mx.core.SpriteAsset``, once: but the three movies that load this
-    one define ``mx.core.SpriteAsset`` too, the loader's definition is the one used, and in the title the hook never
-    ran: ``lnMade`` stayed 0, 2026-11-29. ``Main_Button_<N>`` and ``platform_xbsx.input_icons.Main`` are defined only
-    here; the other movies' document classes are ``platform_xbsx.generic_movie.Main``, ``...hud.Main`` and
-    ``...map_scripted_movie.Main``.)
+  - static methods on ``Main``: ``lnShow(sprite)`` makes the keyboard pieces (children 1 .. before the split) or the
+    pad pieces (from the split onwards) visible; ``lnInit(sprite, split)`` records the split in ``lnSplits``, counts,
+    shows and listens for ``enterFrame``, ``lnTick`` shows again on each frame while the sprite is on the stage (a
+    prompt already on screen follows a switch) and otherwise trades the frame listener for an ``addedToStage`` one,
+    ``lnAdded``, so a prompt taken off the stage costs nothing;
+  - the constructor of each of the 38 ``Main_Button_<N>`` classes calls ``Main.lnInit(this, split)`` after its own
+    work, inside a try block: whatever goes wrong there, the prompt is made as before. Each of the four methods is a
+    try block too. (A first version hooked their base, ``mx.core.SpriteAsset``, once: but the three movies that load
+    this one define ``mx.core.SpriteAsset`` too, the loader's definition is the one used, and in the title the hook
+    never ran: ``lnMade`` stayed 0, 2026-11-29. ``Main_Button_<N>`` and ``platform_xbsx.input_icons.Main`` are
+    defined only here; the other movies' document classes are ``platform_xbsx.generic_movie.Main``, ``...hud.Main``
+    and ``...map_scripted_movie.Main``.)
 * the runtime (leonida-hle, ``modules/glyphs.rs`` and ``glyphs/live.rs``) finds ``lnLo, lnFamily, lnHi`` in the
   title's memory by the sentinels, a few seconds after it served the movie, and writes ``lnFamily`` whenever the
   device in use changes.
@@ -68,7 +69,6 @@ KEYBOARD = 2  # Family::KeyboardMouse
 MAIN = "platform_xbsx.input_icons:Main"
 ASSET = "mx.core:SpriteAsset"
 BUTTON = "platform_xbsx.input_icons:Main_Button_"
-FIRST_PAD = "p"  # the name of the first pad piece in each sprite (drawn over the keyboard pieces)
 
 # The title's symbol class constructor: getlocal0, pushscope, getlocal0, constructsuper 0, returnvoid.
 PLAIN_CONSTRUCTOR = bytes.fromhex("d030d0490047")
@@ -78,24 +78,25 @@ PLAIN_CONSTRUCTOR = bytes.fromhex("d030d0490047")
 GETLOCAL0, GETLOCAL1, GETLOCAL2, GETLOCAL3 = 0xD0, 0xD1, 0xD2, 0xD3
 SETLOCAL2, SETLOCAL3 = 0xD6, 0xD7
 GETLOCAL, SETLOCAL, INCLOCAL_I = 0x62, 0x63, 0xC2
-PUSHSCOPE, CONSTRUCTSUPER, RETURNVOID, POP, LABEL = 0x30, 0x49, 0x47, 0x29, 0x09
+PUSHSCOPE, CONSTRUCTSUPER, CONSTRUCT, RETURNVOID, POP, LABEL = 0x30, 0x49, 0x42, 0x47, 0x29, 0x09
 GETLEX, GETPROPERTY, SETPROPERTY, CALLPROPERTY, CALLPROPVOID = 0x60, 0x66, 0x61, 0x46, 0x4F
-PUSHBYTE, PUSHSTRING = 0x24, 0x2C
+PUSHBYTE, PUSHSTRING, PUSHTRUE = 0x24, 0x2C, 0x26
 EQUALS, GREATEREQUALS = 0xAB, 0xB0
 NOT, PUSHDOUBLE, MULTIPLY, INCREMENT = 0x96, 0x2F, 0xA2, 0x91
 JUMP, IFTRUE, IFFALSE, IFEQ, IFNE, IFLT = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 
 # opcode -> (operands: "u" a u30, "b" a byte, "s" an s24 branch offset; stack change, or None when it depends on
-# an argument count; scope change)
+# an argument count or multiname; scope change)
 OPS = {
     GETLOCAL0: ("", 1, 0), GETLOCAL1: ("", 1, 0), GETLOCAL2: ("", 1, 0), GETLOCAL3: ("", 1, 0),
     SETLOCAL2: ("", -1, 0), SETLOCAL3: ("", -1, 0),
     GETLOCAL: ("u", 1, 0), SETLOCAL: ("u", -1, 0), INCLOCAL_I: ("u", 0, 0),
-    PUSHSCOPE: ("", -1, 1), CONSTRUCTSUPER: ("u", None, 0), RETURNVOID: ("", 0, 0), POP: ("", -1, 0),
-    LABEL: ("", 0, 0),
-    GETLEX: ("u", 1, 0), GETPROPERTY: ("u", 0, 0), SETPROPERTY: ("u", -2, 0),
+    PUSHSCOPE: ("", -1, 1), CONSTRUCTSUPER: ("u", None, 0), CONSTRUCT: ("u", None, 0),
+    RETURNVOID: ("", 0, 0), POP: ("", -1, 0), LABEL: ("", 0, 0),
+    GETLEX: ("u", 1, 0), GETPROPERTY: ("u", None, 0), SETPROPERTY: ("u", None, 0),
     CALLPROPERTY: ("uu", None, 0), CALLPROPVOID: ("uu", None, 0),
-    PUSHBYTE: ("b", 1, 0), PUSHSTRING: ("u", 1, 0), EQUALS: ("", -1, 0), GREATEREQUALS: ("", -1, 0),
+    PUSHBYTE: ("b", 1, 0), PUSHSTRING: ("u", 1, 0), PUSHTRUE: ("", 1, 0),
+    EQUALS: ("", -1, 0), GREATEREQUALS: ("", -1, 0),
     NOT: ("", 0, 0), PUSHDOUBLE: ("u", 1, 0), MULTIPLY: ("", -1, 0), INCREMENT: ("", 0, 0),
     JUMP: ("s", 0, 0), IFTRUE: ("s", -1, 0), IFFALSE: ("s", -1, 0),
     IFEQ: ("s", -2, 0), IFNE: ("s", -2, 0), IFLT: ("s", -2, 0),
@@ -184,13 +185,21 @@ def check_body(abc, body):
         _, opcode, args, nxt = steps[index[at]]
         kinds, change, scope_change = OPS[opcode]
         if change is None:
-            change = {CONSTRUCTSUPER: lambda: -(args[0] + 1), CALLPROPERTY: lambda: -args[1],
-                      CALLPROPVOID: lambda: -(args[1] + 1)}[opcode]()
-        if opcode in (CONSTRUCTSUPER, CALLPROPERTY, CALLPROPVOID):
-            need = args[-1] + 1  # the receiver and the arguments
+            if opcode in (GETPROPERTY, SETPROPERTY):
+                runtime_name = abc.multinames[args[0]][0] in (0x1B, 0x1C)
+                if opcode == GETPROPERTY:
+                    change, need = (-1, 2) if runtime_name else (0, 1)
+                else:
+                    change, need = (-3, 3) if runtime_name else (-2, 2)
+            elif opcode == CONSTRUCT:
+                change, need = -args[0], args[0] + 1
+            else:
+                change = {CONSTRUCTSUPER: lambda: -(args[0] + 1), CALLPROPERTY: lambda: -args[1],
+                          CALLPROPVOID: lambda: -(args[1] + 1)}[opcode]()
+                need = args[-1] + 1  # the receiver and the arguments
         else:
-            need = {SETPROPERTY: 2, IFEQ: 2, IFNE: 2, IFLT: 2, EQUALS: 2, GREATEREQUALS: 2, IFTRUE: 1, IFFALSE: 1,
-                    POP: 1, PUSHSCOPE: 1, SETLOCAL2: 1, SETLOCAL3: 1, SETLOCAL: 1, GETPROPERTY: 1,
+            need = {IFEQ: 2, IFNE: 2, IFLT: 2, EQUALS: 2, GREATEREQUALS: 2, IFTRUE: 1, IFFALSE: 1,
+                    POP: 1, PUSHSCOPE: 1, SETLOCAL2: 1, SETLOCAL3: 1, SETLOCAL: 1,
                     NOT: 1, INCREMENT: 1, MULTIPLY: 2}.get(opcode, 0)
         if stack < need:
             raise ValueError("stack underflow at %d" % at)
@@ -242,8 +251,9 @@ class Hooked:
         self.slots = {}
 
 
-def hook(abc):
+def hook(abc, splits=None):
     """Adds the slots, the four methods and the constructor call (see the docstring) to the title's ABC, in place.
+    `splits` maps each button number N to the 0-based child index of its first pad piece.
     Refuses a block that is not the one measured: the classes, their base and the plain constructor must be there."""
     main = abc.find_class(MAIN)
     asset = abc.find_class(ASSET)
@@ -285,19 +295,28 @@ def hook(abc):
         traits.append(abc_file.Trait(mn(name), abc_file.TRAIT_SLOT, data))
         out.slots[name] = slot
         slot += 1
-    for name in ("lnTickFn", "lnAddedFn"):
+    for name in ("lnTickFn", "lnAddedFn", "lnSplits"):
         traits.append(abc_file.Trait(mn(name), abc_file.TRAIT_SLOT, [slot, 0, 0]))
         out.slots[name] = slot
         slot += 1
 
-    family, tick_fn, added_fn = mn("lnFamily"), mn("lnTickFn"), mn("lnAddedFn")
+    if [public] not in abc.nssets[1:]:
+        abc.nssets.append([public])
+    ns_set = abc.nssets.index([public], 1)
+    index_mn = (0x1B, ns_set)
+    if index_mn not in abc.multinames[1:]:
+        abc.multinames.append(index_mn)
+    index_mn = abc.multinames.index(index_mn, 1)
+    dict_mn = abc.qname(abc.namespace(abc_file.NS_PACKAGE, "flash.utils"), "Dictionary")
+
+    family, tick_fn, added_fn, splits_slot = mn("lnFamily"), mn("lnTickFn"), mn("lnAddedFn"), mn("lnSplits")
     made, shown = mn("lnMade"), mn("lnShown")
     show, init, tick, added = mn("lnShow"), mn("lnInit"), mn("lnTick"), mn("lnAdded")
     visible, child_at = mn("visible"), mn("getChildAt")
     enter_frame, added_to_stage = abc.string("enterFrame"), abc.string("addedToStage")
 
-    def method(trait, locals_, max_stack, write):
-        index = abc.method(params=1, name=abc.string(abc.text(abc.multinames[trait][2])))
+    def method(trait, params, locals_, max_stack, write):
+        index = abc.method(params=params, name=abc.string(abc.text(abc.multinames[trait][2])))
         a = Asm()
         a.op(GETLOCAL0).op(PUSHSCOPE)
         write(a)
@@ -310,19 +329,20 @@ def hook(abc):
         return index
 
     def write_show(a):
-        # locals: 0 Main, 1 the sprite, 2 the first pad piece then its index, 3 pad wanted?, 4 i, 5 children
-        a.op(GETLOCAL1).op(PUSHSTRING, abc.string(FIRST_PAD)).op(CALLPROPERTY, mn("getChildByName"), 1)
+        # locals: 0 Main, 1 the sprite, 2 index of the first pad piece, 3 pad wanted?, 4 i, 5 children
+        a.op(GETLOCAL1).op(GETPROPERTY, mn("numChildren")).op(SETLOCAL, 5)
+        a.op(GETLOCAL, 5).op(PUSHBYTE, 3).op(IFLT, "end")
+        a.op(GETLOCAL0).op(GETPROPERTY, splits_slot).op(GETLOCAL1).op(GETPROPERTY, index_mn)
         a.op(SETLOCAL2).op(GETLOCAL2).op(IFFALSE, "end")
         a.op(GETLOCAL0).op(GETPROPERTY, family).op(PUSHBYTE, KEYBOARD).op(EQUALS).op(NOT).op(SETLOCAL3)
-        # Nothing to do when the first key piece is hidden exactly when the pad shows, and the pad shows.
+        # Nothing to do when the first key piece is hidden exactly when the pad shows, and the first pad piece shows.
         a.op(GETLOCAL1).op(PUSHBYTE, 1).op(CALLPROPERTY, child_at, 1).op(GETPROPERTY, visible)
         a.op(GETLOCAL3).op(IFEQ, "pass")
-        a.op(GETLOCAL2).op(GETPROPERTY, visible).op(GETLOCAL3).op(IFNE, "pass")
+        a.op(GETLOCAL1).op(GETLOCAL2).op(CALLPROPERTY, child_at, 1).op(GETPROPERTY, visible)
+        a.op(GETLOCAL3).op(IFNE, "pass")
         a.op(RETURNVOID)
         a.label("pass")
         a.op(GETLOCAL0).op(GETLOCAL0).op(GETPROPERTY, shown).op(INCREMENT).op(SETPROPERTY, shown)
-        a.op(GETLOCAL1).op(GETLOCAL2).op(CALLPROPERTY, mn("getChildIndex"), 1).op(SETLOCAL2)
-        a.op(GETLOCAL1).op(GETPROPERTY, mn("numChildren")).op(SETLOCAL, 5)
         a.op(PUSHBYTE, 1).op(SETLOCAL, 4).op(JUMP, "test")
         a.label("loop", mark=True)
         a.op(GETLOCAL1).op(GETLOCAL, 4).op(CALLPROPERTY, child_at, 1)
@@ -334,7 +354,12 @@ def hook(abc):
         a.op(RETURNVOID)
 
     def write_init(a):
+        # locals: 0 Main, 1 the sprite, 2 split index
         a.op(GETLOCAL0).op(GETLOCAL0).op(GETPROPERTY, made).op(INCREMENT).op(SETPROPERTY, made)
+        a.op(GETLOCAL0).op(GETPROPERTY, splits_slot).op(IFTRUE, "have_splits")
+        a.op(GETLOCAL0).op(GETLEX, dict_mn).op(PUSHTRUE).op(CONSTRUCT, 1).op(SETPROPERTY, splits_slot)
+        a.label("have_splits")
+        a.op(GETLOCAL0).op(GETPROPERTY, splits_slot).op(GETLOCAL1).op(GETLOCAL2).op(SETPROPERTY, index_mn)
         a.op(GETLOCAL0).op(GETLOCAL1).op(CALLPROPVOID, show, 1)
         a.op(GETLOCAL0).op(GETPROPERTY, tick_fn).op(IFTRUE, "have")
         a.op(GETLOCAL0).op(GETLOCAL0).op(GETPROPERTY, tick).op(SETPROPERTY, tick_fn)
@@ -360,28 +385,31 @@ def hook(abc):
         a.op(GETLOCAL1).op(GETPROPERTY, mn("currentTarget")).op(SETLOCAL2)
         a.op(GETLOCAL2).op(PUSHSTRING, added_to_stage).op(GETLOCAL0).op(GETPROPERTY, added_fn)
         a.op(CALLPROPVOID, mn("removeEventListener"), 2)
-        a.op(GETLOCAL0).op(GETLOCAL2).op(CALLPROPVOID, init, 1)
+        a.op(GETLOCAL0).op(GETLOCAL2).op(CALLPROPVOID, show, 1)
+        a.op(GETLOCAL2).op(PUSHSTRING, enter_frame).op(GETLOCAL0).op(GETPROPERTY, tick_fn)
+        a.op(CALLPROPVOID, mn("addEventListener"), 2)
         a.op(RETURNVOID)
 
-    method(show, 6, 4, write_show)
-    method(init, 2, 4, write_init)
-    method(tick, 3, 4, write_tick)
-    method(added, 3, 4, write_added)
+    method(show, 1, 6, 4, write_show)
+    method(init, 2, 3, 4, write_init)
+    method(tick, 1, 3, 4, write_tick)
+    method(added, 1, 3, 4, write_added)
 
-    # Each symbol class's constructor: its own work, then Main.lnInit(this) in a try block.
-    a = Asm()
-    a.out += PLAIN_CONSTRUCTOR[:-1]
-    start = a.here()
-    a.op(GETLEX, main_mn).op(GETLOCAL0).op(CALLPROPVOID, init, 1)
-    end = a.here()
-    a.op(RETURNVOID)
-    handler = a.here()
-    a.op(POP).op(RETURNVOID)
-    code = a.code()
-    for ctor in ctors:
-        ctor.code = code
+    # Each symbol class's constructor: its own work, then Main.lnInit(this, split) in a try block.
+    for i, ctor in zip(buttons, ctors):
+        n = int(abc.name(abc.instances[i].name)[len(BUTTON):])
+        split = splits.get(n, 2) if splits else 2
+        a = Asm()
+        a.out += PLAIN_CONSTRUCTOR[:-1]
+        start = a.here()
+        a.op(GETLEX, main_mn).op(GETLOCAL0).op(PUSHBYTE, split).op(CALLPROPVOID, init, 2)
+        end = a.here()
+        a.op(RETURNVOID)
+        handler = a.here()
+        a.op(POP).op(RETURNVOID)
+        ctor.code = a.code()
         ctor.exceptions = [(start, end, handler, 0, 0)]
-        ctor.max_stack = max(ctor.max_stack, 2)
+        ctor.max_stack = max(ctor.max_stack, 3)
         out.bodies.append(ctor)
 
     # Main's static initialiser: the sentinels first, made from their halves, then the title's own code.
@@ -408,11 +436,11 @@ def half(bits):
     return out
 
 
-def hook_block(body):
+def hook_block(body, splits=None):
     """A DoABC tag body (flags, name, ABC) with the live prompt code added."""
     end = body.index(b"\0", 4)
     abc = abc_file.parse(body[end + 1:])
-    hook(abc)
+    hook(abc, splits)
     return body[:end + 1] + abc.serialize()
 
 
@@ -436,12 +464,11 @@ def place(depth, cid, tx, ty, name=None):
 
 def sprite_tag(sid, pad_items, key_items):
     """DefineSprite `sid`: the bounds rectangle (the pad's first item), the keyboard pieces, then the other pad pieces
-    on top, the first of them named."""
+    on top."""
     body = struct.pack("<HH", sid, 1)
     items = list(pad_items[:1]) + list(key_items) + list(pad_items[1:])
     for depth, (cid, tx, ty) in enumerate(items, 1):
-        name = FIRST_PAD if depth == len(key_items) + 2 else None
-        body += place(depth, cid, tx, ty, name)
+        body += place(depth, cid, tx, ty)
     body += swf.tag(1, b"") + swf.tag(0, b"")
     return swf.tag(39, body)
 
@@ -458,8 +485,8 @@ def bounds_shape_pc(movie, n):
 
 
 def sprites(movie, ids, glyphs, pad_sprite=swf.build_sprite):
-    """{character id: DefineSprite tag} of both sets, sharing `movie`'s shapes."""
-    out = {}
+    """({character id: DefineSprite tag}, {button N: first pad child index}) of both sets, sharing `movie`'s shapes."""
+    out, splits = {}, {}
     for cid, n in ids.items():
         pad = pad_sprite(movie, n).items
         if pad[:1] != [bounds_shape(movie, n)]:
@@ -468,7 +495,8 @@ def sprites(movie, ids, glyphs, pad_sprite=swf.build_sprite):
         if not keys:
             raise ValueError("the keyboard picture of %d is empty" % n)
         out[cid] = sprite_tag(cid, pad, keys)
-    return out
+        splits[n] = 1 + len(keys)
+    return out, splits
 
 
 # ---------------------------------------------------------------- the movie
@@ -490,7 +518,7 @@ def build_over(base, glyphs=None, pad_sprite=swf.build_sprite):
     glyphs = glyphs or pc.trace(pc.builtin())
     movie = swf.Movie(compact=True)
     movie.next_id = 1 + max(struct.unpack_from("<H", body, 0)[0] for code, body in tags if code in (2, 22, 32, 39, 83))
-    drawn = sprites(movie, ids, glyphs, pad_sprite)
+    drawn, split_of = sprites(movie, ids, glyphs, pad_sprite)
     out, placed = [], False
     for code, body in tags:
         if code in (32, 39) and not placed:
@@ -505,7 +533,7 @@ def build_over(base, glyphs=None, pad_sprite=swf.build_sprite):
             out.append(drawn[cid])
             continue
         if code == 82:
-            body = hook_block(body)
+            body = hook_block(body, split_of)
         out.append(swf.tag(code, body))
     data = base[:4] + struct.pack("<I", 0) + base[8:start] + b"".join(out)
     if len(data) > len(base):

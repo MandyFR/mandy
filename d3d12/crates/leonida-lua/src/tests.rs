@@ -517,6 +517,73 @@ fn a_loop_that_never_ends_runs_out_of_time_even_inside_pcall() {
 }
 
 #[test]
+fn a_loop_of_native_calls_runs_out_of_time_too() {
+    // `string.rep` runs no VM instructions, and each loop runs fewer than the
+    // hook's 4000 (about 6 an iteration): only a look at the clock when a
+    // function is called sees the deadline. Unchecked, each loop takes many
+    // times the budget (about 70 times on a fast desktop, in a debug build).
+    let config = Config {
+        budget: Budget {
+            call: Duration::from_millis(20),
+            load: Duration::from_secs(2),
+        },
+    };
+    let native = "for i = 1, 200 do local s = string.rep('x', 4 << 20) end";
+    let plain = format!("leonida.on('frame', function() {native} leonida.log('done') end)");
+    let in_pcall = format!(
+        "leonida.on('frame', function() pcall(function() {native} end) leonida.log('done') end)"
+    );
+    let in_coroutine = format!(
+        "leonida.on('frame', function()
+             coroutine.resume(coroutine.create(function() {native} end))
+             leonida.log('done')
+         end)"
+    );
+    let (_d, fake, mut rt) = rig_with(
+        &[
+            ("a_native", &plain),
+            ("b_pcall", &in_pcall),
+            ("c_coroutine", &in_coroutine),
+            (
+                "d_ok",
+                "leonida.on('frame', function() leonida.log('ok') end)",
+            ),
+        ],
+        config,
+    );
+    pass(&mut rt, 1);
+    for name in ["a_native", "b_pcall", "c_coroutine"] {
+        assert!(
+            matches!(status(&rt, name), Status::Failed(w) if w.contains("time budget")),
+            "{name}: {:?}",
+            status(&rt, name)
+        );
+        assert!(
+            !fake.of(name).iter().any(|l| l == "done"),
+            "{name}: {:?}",
+            fake.of(name)
+        );
+    }
+    assert_eq!(fake.of("d_ok"), ["ok"]);
+}
+
+#[test]
+fn a_call_that_panics_leaves_no_deadline_behind() {
+    // Between calls nothing is timed: a call that ended by unwinding must not
+    // leave its deadline for what the host runs next (setting a mod up).
+    let guard = crate::sandbox::Guard::default();
+    let lua = crate::sandbox::new_lua(&guard).unwrap();
+    let setup: mlua::Function = lua.load("return function() end").eval().unwrap();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        guard.run(Duration::ZERO, || panic!("the host's own fault"))
+    }));
+    assert!(unwound.is_err());
+    std::thread::sleep(Duration::from_millis(2));
+    setup.call::<()>(()).unwrap();
+    assert!(!guard.tripped());
+}
+
+#[test]
 fn a_yield_still_goes_through_pcall() {
     let code = r#"
         local co = coroutine.create(function() local ok, v = pcall(coroutine.yield, 1); return v end)

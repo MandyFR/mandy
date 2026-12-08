@@ -133,6 +133,18 @@ fn whole_pages(start: usize, end: usize) -> (usize, usize) {
     (start.div_ceil(page).saturating_mul(page), end / page * page)
 }
 
+/// The title finished writing the vertices of a vertex-buffer editor copy
+/// whose vertex buffer is `len` bytes at `memory` (0 if the owner has no
+/// copy): its bytes go up into the buffer's piece (`crate::pieces`). Called
+/// by the loader's detours of the three fill functions, after each returns.
+pub fn filled(windows: Windows, memory: usize, len: usize) {
+    if memory == 0 || len == 0 {
+        return;
+    }
+    note_windows(windows);
+    crate::pieces::filled(memory, len);
+}
+
 /// Which of the title's releases a [`released`] is.
 #[derive(Clone, Copy, Debug)]
 pub enum Release {

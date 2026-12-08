@@ -126,6 +126,12 @@ pub(crate) unsafe fn place(base: usize, hash: &blake3::Hash) -> bool {
     if !asked() {
         return false;
     }
+    // Under `LEONIDA_EVENT_MEMORY` the application detours these two entries for the GPU layer's books
+    // (`leonida_gpu::wcdemand`): one book of the heap, so these are not placed.
+    if crate::heap_events::asked() {
+        tracing::info!("{WC_ON_DEMAND_ENV}: not placed: the event memory's detours of the allocator's entries keep the heap on demand ({})", crate::heap_events::EVENT_MEMORY_ENV);
+        return false;
+    }
     if !crate::hooks::is_build_1_0_2_1(hash) {
         tracing::debug!("{WC_ON_DEMAND_ENV}: not the 1.0.2.1 executable; the heap stays the title's own commit");
         return false;

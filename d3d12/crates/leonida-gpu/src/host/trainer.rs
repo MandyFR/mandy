@@ -24,8 +24,7 @@
 
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{IUnknown, Interface};
@@ -108,46 +107,18 @@ fn compile(
     source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
-) -> windows::core::Result<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers are ours.
-    let made = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
+) -> windows::core::Result<Vec<u8>> {
+    // SAFETY: callers pass static NUL-terminated HLSL names from `s!`.
+    let code = unsafe {
+        crate::compiler::compile_named(
+            source,
             windows::core::s!("leonida trainer menu"),
-            None,
-            None,
             entry,
             target,
             0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
+        )?
     };
-    if let Err(e) = made {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!(errors = %String::from_utf8_lossy(text), "trainer menu shader not compiled");
-        }
-        return Err(e);
-    }
-    code.ok_or_else(windows::core::Error::empty)
-}
-
-fn bytes(blob: &ID3DBlob) -> &[u8] {
-    // SAFETY: the blob's own bytes, alive as long as it is.
-    unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    }
+    Ok(code.bytes()?.to_vec())
 }
 
 /// The pipeline for one target format.
@@ -164,10 +135,10 @@ fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT, pq: bool) -> windows::co
     let vs = compile(&source, windows::core::s!("vs"), windows::core::s!("vs_5_1"))?;
     let entry = if pq { windows::core::s!("ps_pq") } else { windows::core::s!("ps") };
     let ps = compile(&source, entry, windows::core::s!("ps_5_1"))?;
-    // SAFETY: the blobs' own bytes (the root signature is inside them);
-    // plain object creation.
+    // SAFETY: `vs` and `ps` hold the compiled bytecode (and embedded root
+    // signature) through root-signature and PSO creation.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs)?;
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
             BlendEnable: true.into(),
@@ -186,12 +157,12 @@ fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT, pq: bool) -> windows::co
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: vs.GetBufferPointer(),
-                BytecodeLength: vs.GetBufferSize(),
+                pShaderBytecode: vs.as_ptr().cast(),
+                BytecodeLength: vs.len(),
             },
             PS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ps.GetBufferPointer(),
-                BytecodeLength: ps.GetBufferSize(),
+                pShaderBytecode: ps.as_ptr().cast(),
+                BytecodeLength: ps.len(),
             },
             BlendState: blend,
             SampleMask: u32::MAX,
@@ -1311,5 +1282,29 @@ mod hdr_source_tests {
         compile(&hdr, windows::core::s!("ps_pq"), windows::core::s!("ps_5_1")).expect("the HDR10 pixel program");
         compile(&hdr, windows::core::s!("vs"), windows::core::s!("vs_5_1")).expect("the vertex program");
         assert_eq!(source(false), SOURCE);
+    }
+
+    /// The menu's shaders compile with an embedded root signature, on FXC and, where it is there,
+    /// through DXC's Shader Model 6.0 path.
+    #[test]
+    fn trainer_menu_shaders_compile_with_embedded_root_signature() {
+        let sdr = source(false);
+        let vs = compile(&sdr, windows::core::s!("vs"), windows::core::s!("vs_5_1")).expect("trainer vs_5_1");
+        let ps = compile(&sdr, windows::core::s!("ps"), windows::core::s!("ps_5_1")).expect("trainer ps_5_1");
+        assert!(!vs.is_empty() && !ps.is_empty());
+        if let Some(dxc_vs) = crate::compiler::test_dxc_compile(&sdr, "vs", windows::core::w!("vs_6_0")) {
+            let dxc_vs = dxc_vs.expect("DXC compiles trainer vs_6_0");
+            let dxc_ps = crate::compiler::test_dxc_compile(&sdr, "ps", windows::core::w!("ps_6_0"))
+                .unwrap()
+                .expect("DXC compiles trainer ps_6_0");
+            assert!(!dxc_ps.is_empty());
+            if let Some(host) = crate::host::host() {
+                // SAFETY: signed DXIL blob with embedded root signature.
+                unsafe {
+                    let _root: ID3D12RootSignature =
+                        host.device.CreateRootSignature(0, &dxc_vs).expect("DXC trainer root signature");
+                }
+            }
+        }
     }
 }

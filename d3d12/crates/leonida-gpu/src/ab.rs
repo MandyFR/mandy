@@ -102,6 +102,12 @@ pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
 }
 
+/// For tests: the switches on from now, a bit each, as a phase's change sets them ([`presented`]).
+#[cfg(test)]
+pub(crate) fn set_on_for_test(bits: u32) {
+    BITS.store(bits, Relaxed);
+}
+
 /// What the run has seen of the phase under way.
 struct Phase {
     started: std::time::Instant,

@@ -40,8 +40,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -111,6 +109,11 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Whether the buffer is a card-side copy that the layer fills itself, ahead of the submissions that read it
+    /// (event memory's fed heap and buffer objects, `crate::heapfeed` and `crate::objfeed`; `crate::heap_feed`;
+    /// `crate::heap_twin`), rather than title memory the card reads where the title has it ([`place_part`],
+    /// renderer port 1's `crate::port::place_in`).
+    pub(crate) card_side: bool,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +130,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, card_side: false })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -368,6 +371,12 @@ pub(crate) fn pages_under(at: usize, end: usize, pool: impl Fn(usize) -> bool) -
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    // Taken from the model's `titleviews` table's feed: its `shown` is a condition of feeding the heap
+    // (`crate::heapfeed::feeding`). Ours tells the views to this table, so it tells that one too, only with
+    // `LEONIDA_EVENT_MEMORY` on (default unchanged).
+    if crate::event_memory::on() {
+        crate::titleviews::mapped(at, len, section, offset);
+    }
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -388,6 +397,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    if crate::event_memory::on() {
+        crate::titleviews::views_gone(at, len);
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -858,14 +870,11 @@ impl Rig {
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
     fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
-        const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; then the
-        // blob's own bytes, which hold the root signature too.
+        // SAFETY: literal names are NUL-terminated; `code` owns `bytes`
+        // through root-signature and PSO creation.
         let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
-            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
-            let code = code.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let code = crate::compiler::compile_named(SHADE_SOURCE, s!("inplace"), s!("main"), s!("cs_5_1"), 0)?;
+            let bytes = code.bytes()?;
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -903,6 +912,8 @@ impl Rig {
         Ok(best)
     }
 }
+
+const SHADE_SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
 
 fn fill(at: *mut u8, len: usize, seed: u8) {
     for i in 0..len {
@@ -1596,6 +1607,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// A buffer of 64 KiB placed at the start of a heap of its own in the software adapter's memory, in the form the
+    /// placements give: `card_side` as event memory's fed heap and buffer objects, not as title memory in place.
+    pub(crate) fn warp_placed(device: &ID3D12Device, card_side: bool) -> Placed {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: K64 as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let (mut heap, mut buffer): (Option<ID3D12Heap>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: plain creation on the software adapter, in the heap just made.
+        let gpu = unsafe {
+            device.CreateHeap(&desc, &mut heap).expect("a heap on the software adapter");
+            let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            device
+                .CreatePlacedResource(heap.as_ref().expect("a heap"), 0, &buffer_desc(K64 as u64, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .expect("a buffer placed in it");
+            buffer.as_ref().expect("a buffer").GetGPUVirtualAddress()
+        };
+        Placed { buffer: buffer.expect("a buffer"), heap: heap.expect("a heap"), gpu, bias: 0, card_side }
+    }
+
     /// The probe, whole, on the software adapter: the same calls the card
     /// gets. The runtime's and the kernel's rules hold there; the card's
     /// driver is what a run with `LEONIDA_INPLACE_PROBE=1` adds.
@@ -1635,6 +1668,7 @@ pub(crate) mod tests {
             let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
             let (start, len) = (base as u64 + K64 as u64 + 0x1230, 2 * K64 as u64 + 5);
             let placed = place_part(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert!(!placed.card_side, "the title's own memory, read by the card where the title has it");
             assert_eq!(placed.bias, 0x1230);
             assert_eq!(placed.gpu, placed.buffer.GetGPUVirtualAddress() + 0x1230);
             assert_eq!(placed.buffer.GetDesc().Width, 3 * K64 as u64, "the pages that hold the buffer");
@@ -1678,6 +1712,24 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn inplace_probe_shader_compiles_with_embedded_root_signature() {
+        // SAFETY: literal NUL-terminated names.
+        let fxc = unsafe { crate::compiler::compile_named(SHADE_SOURCE, s!("inplace"), s!("main"), s!("cs_5_1"), 0) }
+            .expect("inplace probe cs_5_1 compiles");
+        assert!(!fxc.bytes().unwrap().is_empty());
+        if let Some(dxc) = crate::compiler::test_dxc_compile(SHADE_SOURCE, "main", windows::core::w!("cs_6_0")) {
+            let bytes = dxc.expect("DXC compiles inplace probe cs_6_0");
+            if let Some(host) = crate::host::host() {
+                // SAFETY: signed DXIL blob with embedded root signature.
+                unsafe {
+                    let _root: ID3D12RootSignature =
+                        host.device.CreateRootSignature(0, &bytes).expect("DXC inplace probe root signature");
+                }
+            }
         }
     }
 }

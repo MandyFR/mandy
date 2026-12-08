@@ -125,6 +125,10 @@ impl Placed {
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
+        // The fed graphics heap is told, as of the title's own writes (`crate::heap_feed`).
+        crate::heap_feed::ours(self.dst, self.len, crate::heap_feed::Ours::Placed);
+        crate::event_bufobj::layer_writes(self.dst, self.len);
+        crate::heapfeed::layer_wrote(self.dst, self.len);
         if !free {
             return None;
         }
@@ -355,13 +359,13 @@ impl HostList {
         };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
-        to.refresh(self, dst as u64, len as u64);
+        to.refresh(self, dst as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len as u64));
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         unsafe { wait_for_all(host, &self.list) };
         match (&own, &scratch) {
             (Some(from), _) => {
-                from.refresh(self, src as u64, len as u64);
+                from.refresh(self, src as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len as u64));
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between(host, len as u64) else {
@@ -418,7 +422,7 @@ impl HostList {
         let host = host()?;
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
-        from.refresh(self, src as u64, len as u64);
+        from.refresh(self, src as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len as u64));
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
@@ -428,6 +432,68 @@ impl HostList {
             wait_for_all(host, &self.list);
         }
         Some(between)
+    }
+
+    /// Copies `len` bytes of title memory from `src` to `dst` on the card at this place of the list, from the
+    /// source's host copy into the destination's (`crate::shadow::find`: a piece's buffer, a copy the GPU owns, a
+    /// buffer object's copy, or a mirrored copy brought up to date at submission), for a title copy with a side whose
+    /// bytes are on the card (`LEONIDA_EVENT_MEMORY`, `list::event_memory_copy`). The destination is declared written
+    /// by the card (`Shadow::gpu_writes`: a mirrored one goes back to title memory after the submission). Unlike
+    /// [`HostList::place_copy`] it does not depend on the placed copies' switch. `false`, with nothing recorded, if
+    /// there is no host, a host copy does not hold its side whole, or no buffer between the copies can be made.
+    pub(crate) fn copy_on_card(&self, dst: usize, src: usize, len: usize) -> bool {
+        let Some(host) = host() else {
+            return false;
+        };
+        let (Some(from), Some(to)) = (crate::shadow::find(src as u64, len as u64), crate::shadow::find(dst as u64, len as u64))
+        else {
+            return false;
+        };
+        if from.left(src as u64) < len as u64 || to.left(dst as u64) < len as u64 {
+            return false;
+        }
+        // One buffer on both sides goes through a buffer of the list's own (a copy's ranges may overlap).
+        let between = if from.buffer.as_raw() == to.buffer.as_raw() {
+            match self.between(host, len as u64) {
+                Some(between) => Some(between),
+                None => return false,
+            }
+        } else {
+            None
+        };
+        from.refresh(self, src as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len as u64));
+        to.refresh(self, dst as u64, len as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len as u64));
+        let (at, into) = (from.offset(src as u64), to.offset(dst as u64));
+        // SAFETY (all): an open list; live buffers (the list keeps the copies and the buffer between), ranges inside
+        // them (checked above).
+        unsafe {
+            wait_for_all(host, &self.list);
+            match &between {
+                Some(between) => {
+                    self.list.CopyBufferRegion(between, 0, &from.buffer, at, len as u64);
+                    self.list.ResourceBarrier(&[
+                        transition(between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                    ]);
+                    wait_for_all(host, &self.list);
+                    self.list.CopyBufferRegion(&to.buffer, into, between, 0, len as u64);
+                }
+                None => {
+                    self.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len as u64);
+                    // The source was promoted to a copy's source, which holds to the end of the call: back to
+                    // common, so that a later use in the list may promote it again.
+                    self.list.ResourceBarrier(&[transition(
+                        &from.buffer,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+            }
+            dest_back_to_common(host, &self.list, &to.buffer);
+        }
+        to.gpu_writes(self, dst as u64, len as u64);
+        self.changed_something();
+        true
     }
 
     /// A buffer on the card for this recording alone.

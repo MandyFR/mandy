@@ -119,6 +119,25 @@ struct Last {
     quiet: u32,
 }
 
+impl Last {
+    /// Whether a read of a partly mapped texture has texels to detile, its
+    /// digest then kept. A read that catches only holes (all zeros) changes
+    /// nothing: the digest of the texels staged stays, so a later read of
+    /// those same texels does not detile and upload them again. After
+    /// a fix in TaynanGT/Vice-Tay (26aeded, GPL-3.0).
+    fn accept_partial(&mut self, bytes: &[u8]) -> bool {
+        if bytes.iter().all(|&b| b == 0) {
+            return false;
+        }
+        let hash = digest(bytes);
+        if self.hash == Some(hash) {
+            return false;
+        }
+        self.hash = Some(hash);
+        true
+    }
+}
+
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
@@ -824,7 +843,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
+    let before = list.uses(source, COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(texture, COPY_SOURCE);
         let barrier = crate::host::transition(
             texture,
@@ -843,7 +862,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     #[cfg(test)]
     TEST_ALIAS_COPIES.set(TEST_ALIAS_COPIES.get() + 1);
     card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    crate::list::uses(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1128,12 +1147,16 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
-/// A host copy or resolve writes `resource`.
+/// A host copy or resolve writes `resource`: its contents are on the host,
+/// not in title memory, which stays as it was (a flag on the resource,
+/// `crate::resource::host_wrote`, and the set of them, [`HOST_WRITTEN`]).
 pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
+    let new = crate::resource::note_host_written(resource);
+    HOST_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(resource as usize);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -2234,6 +2257,7 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        crate::texcheck::refreshed(read);
     }
 
     fn movie_plane(&self) -> bool {
@@ -2381,12 +2405,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
-                if last.hash == Some(hash) {
-                    return false;
-                }
-                last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                if !last.accept_partial(read) {
                     return false;
                 }
                 self.detile(read);
@@ -2773,6 +2792,38 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
     Some((s.read as u64, !ask || committed(s.memory, s.read)))
+}
+
+/// One subresource to detile into upload memory: the title's level and
+/// array slice, and where its rows go (the footprint's offset is from
+/// `data`) with their count.
+#[allow(dead_code)] // until the title's texture events (`texevents`) take them
+pub(crate) struct Part {
+    pub(crate) mip: u32,
+    pub(crate) slice: u32,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) rows: u32,
+}
+
+/// Detiles the subresources `parts` of a texture laid out as `layout` from
+/// `tiled` (its memory from the start, at least as far as the levels named
+/// reach) into upload memory at `data`. False if one could not be detiled
+/// (said once).
+#[allow(dead_code)] // until the title's texture events (`texevents`) take it
+pub(crate) fn detile_into(layout: &leonida_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+    let _zone = leonida_tracy::zone!("texture: detile");
+    for p in parts {
+        let f = p.footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * p.rows as usize * f.Depth as usize;
+        // SAFETY: the caller's upload memory holds every part's footprint.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+            once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
@@ -6020,7 +6071,25 @@ mod backoff_tests {
 
 #[cfg(test)]
 mod partial_tests {
-    use super::partial_due;
+    use super::{Last, digest, partial_due};
+
+    /// A partly mapped texture read once with its texels, then through
+    /// holes only (zeros), keeps the digest of the texels staged: reading
+    /// the same texels again detiles nothing.
+    #[test]
+    fn a_zero_sparse_read_keeps_the_digest_of_the_staged_texels() {
+        let mut last = Last::default();
+        let (holes, texels) = ([0u8; 128], [0x7au8; 128]);
+        assert!(!last.accept_partial(&holes));
+        assert_eq!(last.hash, None, "nothing staged yet: the next read with texels detiles");
+        assert!(last.accept_partial(&texels));
+        assert!(!last.accept_partial(&holes));
+        assert_eq!(last.hash, Some(digest(&texels)), "the staged texels' digest stays");
+        assert!(!last.accept_partial(&texels), "the same texels again: nothing to detile");
+        let others = [0x3cu8; 128];
+        assert!(last.accept_partial(&others), "other texels are detiled");
+        assert_eq!(last.hash, Some(digest(&others)), "and their digest is the one kept");
+    }
 
     /// A partly mapped texture read with the bytes its pages held before
     /// its texels landed is read again the frame after the guards see the
@@ -6034,5 +6103,37 @@ mod partial_tests {
         assert!(!partial_due(Some(100), 101, false));
         assert!(!partial_due(Some(100), 129, false));
         assert!(partial_due(Some(100), 130, false));
+    }
+}
+
+#[cfg(test)]
+mod host_written_tests {
+    use super::{HOST_WRITTEN, forget, host_written};
+
+    /// The read Map's check of whether the host wrote a texture (`crate::copyback::mapped`) loads the resource's own
+    /// flag (`crate::resource::host_wrote`, the model's): it is answered while another thread holds the set of the
+    /// textures the host wrote ([`HOST_WRITTEN`]), which it does not wait for.
+    #[test]
+    fn whether_the_host_wrote_a_texture_is_answered_without_the_sets_lock() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        assert!(!crate::resource::host_wrote(texture), "not written yet");
+        host_written(texture);
+        let held = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = texture as usize;
+        let asker = std::thread::spawn(move || {
+            let _ = tx.send(crate::resource::host_wrote(asked as crate::object::This));
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        asker.join().unwrap();
+        forget(texture as usize);
+        assert_eq!(answer, Ok(true), "answered with the set's lock held elsewhere");
     }
 }
