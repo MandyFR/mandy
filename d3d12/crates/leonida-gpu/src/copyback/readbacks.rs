@@ -1009,4 +1009,19 @@ mod tests {
         let all = joined(vec![(10, 20), (30, 40), (20, 30), (50, 60), (55, 70)]);
         assert_eq!(all, vec![(10, 40), (50, 70)]);
     }
+
+    /// A landing in the title's GPU heap left unwatched (`crate::gpu_heap`): a copy refreshed while its bytes go in
+    /// read the older ones, and takes the page again once they are in.
+    #[test]
+    fn a_landing_in_the_unwatched_gpu_heap_is_taken_again_once_its_bytes_are_in() {
+        let heap = crate::watch::gpu_heap_tests::Heap::of(1, 1, true);
+        let at = heap.at;
+        let mut taken = 0;
+        our_write(at + 8, 8, || {
+            taken = crate::watch::writes(at, heap.end(), true).expect("answered").0;
+            // SAFETY: the test's view.
+            unsafe { ((at + 8) as *mut u64).write_volatile(7) };
+        });
+        assert_eq!(heap.newer(taken), [at / crate::watch::PAGE]);
+    }
 }

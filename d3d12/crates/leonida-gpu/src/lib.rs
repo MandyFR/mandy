@@ -285,6 +285,9 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod watch;
+/// The title's GPU heap, left unwatched with `LEONIDA_GPU_HEAP_UNWATCHED=1`.
+#[cfg(windows)]
+mod gpu_heap;
 #[cfg(windows)]
 mod texback;
 
@@ -364,6 +367,14 @@ pub fn event_heap_reserved(kind: u32, at: usize, size: usize) {
 /// the write-combined heap's and the GPU coherent reservations are noted for the buffer objects (`regions`).
 pub fn title_memory_reserved(at: usize, size: usize, kind: u32, flags: u64, protect: u32) {
     regions::reserved(at, size, kind, flags, protect);
+}
+
+/// The title reserved `size` bytes at `at` with these arguments of `XMemVirtualAlloc`: `kind` as the host was asked
+/// for it (after `xmem`'s clean-up), `flags` and `protect` the title's own. Its GPU heap is kept, for
+/// `LEONIDA_GPU_HEAP_UNWATCHED=1` to leave unwatched (`gpu_heap`); another reservation over it gives it back.
+#[cfg(windows)]
+pub fn title_gpu_heap_reserved(at: usize, size: usize, kind: u32, flags: u64, protect: u32) {
+    gpu_heap::reserved(at, size, kind, flags, protect);
 }
 
 /// What the loader's detours of the title's announcements that its graphics heap is written call

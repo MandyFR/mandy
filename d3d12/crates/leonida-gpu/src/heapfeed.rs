@@ -715,8 +715,11 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// copy carried out in memory: `crate::watch::our_write`,
 /// `crate::queue::Written`): what of it lies in the fed heap goes up to the
 /// card buffer as an announcement does, since title memory is the truth of
-/// every byte the CPU writes there.
+/// every byte the CPU writes there. And the title's GPU heap left unwatched
+/// (`crate::gpu_heap`) has what of it lies there noted written, now that the
+/// bytes are in (`crate::watch::ours_landed`).
 pub(crate) fn layer_wrote(at: usize, len: usize) {
+    crate::watch::ours_landed(at, len);
     // Textures of the title's events (`crate::texevents`) there: what the card wrote through a view of the memory is in
     // title memory only now, so they are counted and uploaded again (the model tells this at its one point of our writes,
     // `watch::our_write`; ours has this one for all of them).

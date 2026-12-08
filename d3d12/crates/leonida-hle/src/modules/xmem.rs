@@ -461,6 +461,13 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // The title's GPU heap, by the kind the host was asked for and the title's own flags and protection, for
+    // `LEONIDA_GPU_HEAP_UNWATCHED=1` to leave unwatched (`leonida_gpu::gpu_heap`; without the switch it is only kept,
+    // and nothing else changes). Any other reservation over it gives it back.
+    #[cfg(windows)]
+    if !at.is_null() {
+        leonida_gpu::title_gpu_heap_reserved(at as usize, size, kind, flags, asked);
+    }
     // The write-combined heap and the GPU coherent reservations, for the buffer objects (`LEONIDA_EVENT_MEMORY`).
     leonida_gpu::title_memory_reserved(at as usize, size, kind, flags, protect);
     if at.is_null() && fallback_error_on() {

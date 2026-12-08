@@ -14127,7 +14127,9 @@ fn split_line(frames: f64) {
          found filled with nobody telling, {:.0} asked again under the lock); view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (LEONIDA_SEND_CHANGED)",
+         as they were, {:.1} MB to go up in {:.0} runs (LEONIDA_SEND_CHANGED); the title's GPU heap left unwatched \
+         (LEONIDA_GPU_HEAP_UNWATCHED is {}): {:.0} looks the journal answered over {:.0} MB, {:.1} pages of 64 KiB noted \
+         written by our own writes and mappings there",
         a[0],
         a[1] / 1024.0,
         a[11] / 1e6,
@@ -14158,6 +14160,10 @@ fn split_line(frames: f64) {
         s[1] / 1048576.0,
         s[2] / 1048576.0,
         s[3],
+        if crate::gpu_heap::switch_on() { "on" } else { "off" },
+        a[24],
+        a[25] / 1024.0,
+        a[26],
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
@@ -16649,6 +16655,8 @@ impl Meter {
         crate::tables_unchanged::line(frames);
         crate::descriptor::sync_line(frames);
         crate::port_descriptors::line(frames);
+        // `LEONIDA_GPU_HEAP_UNWATCHED`: what it did, every 20 s while it is set, in any build.
+        crate::gpu_heap::line();
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         constants_line(frames);

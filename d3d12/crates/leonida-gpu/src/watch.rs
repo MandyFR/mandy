@@ -869,9 +869,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .filter(|r| kernel_may_ask(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -941,6 +939,86 @@ fn note_shared(written: &[(usize, u16)]) -> u64 {
     }
     port7_count(P7_SHARED_NOTES, 1);
     now
+}
+
+/// Whether a submission's asking ([`ask_ahead`], [`ask_rest`]) asks the
+/// kernel about `[start, end)`. Not view memory known by its bits: the kernel
+/// would refuse the asking (and, asked together with others, theirs). Nor,
+/// with `LEONIDA_GPU_HEAP_UNWATCHED`, what meets the title's GPU heap
+/// (`crate::gpu_heap`): views too, which no guard marks known there. Such a
+/// range is left to [`writes`].
+fn kernel_may_ask(start: usize, end: usize) -> bool {
+    start < end
+        && !published(start, end)
+        && !refused_as_view(start, end)
+        && crate::gpu_heap::unwatched_part(start, end - start).is_none()
+}
+
+/// With `LEONIDA_GPU_HEAP_UNWATCHED` (`crate::gpu_heap`): the runtime wrote or
+/// mapped title memory `[at, at + len)` itself. Its pages in the title's GPU
+/// heap, and the heap's pages that show the same memory at other addresses
+/// (wherever `at` lies; [`elsewhere`], with `LEONIDA_VIEW_GUARD`), are noted
+/// written under an asking of their own, whole, as [`wrote`] notes them. No
+/// guard is on the heap's blocks to tell its copies, and this is what the
+/// guards would have told (they opened every view of a block written,
+/// [`open`]): the copies take those pages again. Elsewhere, nothing.
+fn unwatched_wrote(at: usize, len: usize) {
+    if len == 0 || !crate::gpu_heap::unwatched_now() {
+        return;
+    }
+    let mut pages: Vec<usize> = crate::gpu_heap::unwatched_part(at, len)
+        .map_or_else(Vec::new, |(from, to)| (from / PAGE..to.div_ceil(PAGE)).collect());
+    for (_, others) in elsewhere(at, len) {
+        pages.extend(
+            others.into_iter().filter(|&other| crate::gpu_heap::unwatched_part(other, PAGE).is_some()).map(|other| other / PAGE),
+        );
+    }
+    if pages.is_empty() {
+        return;
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    crate::gpu_heap::noted(pages.len() as u64);
+    #[cfg(feature = "diagnostics")]
+    tally(GPU_HEAP_NOTED, pages.len() as u64);
+    let written: Vec<(usize, u16)> = pages.into_iter().map(|page| (page, WHOLE)).collect();
+    if port_journal() {
+        // Renderer port #7: shared, their parts held.
+        note_shared(&written);
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    for (page, parts) in written {
+        j.notes.note(page, parts, now);
+    }
+}
+
+/// The layer's own bytes are in title memory at `[at, at + len)`
+/// (`crate::heapfeed::layer_wrote`, its one point after each of its writes:
+/// what the card wrote put back, a readback's landing, a texture copied back,
+/// a title copy, a value a list writes when it has run). With
+/// `LEONIDA_GPU_HEAP_UNWATCHED` its pages in the title's GPU heap are noted
+/// written again now that the bytes are there ([`unwatched_wrote`]): told
+/// before ([`writing`], [`landing`]), a copy refreshed in between read the
+/// older bytes under a number above that note's, and takes them now. (The
+/// guards had the next asking after the bytes find the block opened.)
+/// Elsewhere, nothing.
+pub(crate) fn ours_landed(at: usize, len: usize) {
+    unwatched_wrote(at, len);
+}
+
+/// A look at `[start, end)` of the title's GPU heap left unwatched, answered
+/// by the journal alone: counted in any build (`crate::gpu_heap::COUNTS`), and
+/// in diagnostics builds by the A/B counters of its phase too.
+fn unwatched_looked(start: usize, end: usize) {
+    let kib = (end - start).div_ceil(1024) as u64;
+    crate::gpu_heap::looked(kib);
+    #[cfg(feature = "diagnostics")]
+    {
+        tally(GPU_HEAP_LOOKS, 1);
+        tally(GPU_HEAP_KIB, kib);
+    }
 }
 
 /// Whether the kernel would refuse to ask about `[start, end)` for its view
@@ -1170,7 +1248,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // here, once; what is not write-watched stays with `writes`.
     let alone: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .filter(|r| kernel_may_ask(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| !ahead.holds(first, last))
         .collect();
@@ -1232,6 +1310,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    unwatched_wrote(at, len);
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1321,6 +1400,15 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let held = j.notes.hold(shards_of(first, last), false);
         (next_asking(), held.range(first, last))
     };
+    // The title's GPU heap with `LEONIDA_GPU_HEAP_UNWATCHED` (`crate::gpu_heap`):
+    // views, which the kernel does not watch, and the guards are not asked
+    // either. The journal answers, with what we wrote or mapped there ourselves
+    // ([`unwatched_wrote`]). (Asked without the guards, as a texture's first
+    // look is, view memory is none of the kernel's, as before.)
+    if guarded && crate::gpu_heap::left_unwatched(start, end) {
+        unwatched_looked(start, end);
+        return Some(fresh());
+    }
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -1440,8 +1528,14 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
+    // The title's GPU heap left unwatched (`crate::gpu_heap`): the journal is
+    // what [`writes`] answers there.
+    let unwatched = !known && crate::gpu_heap::left_unwatched(start, end);
+    if unwatched {
+        unwatched_looked(start, end);
+    }
     let j = journal();
-    if !known && !j.ahead.holds(first, last) {
+    if !known && !unwatched && !j.ahead.holds(first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -2711,7 +2805,9 @@ fn published(start: usize, end: usize) -> bool {
 /// filled with nobody telling, questions asked again with the lock held;
 /// questions looking at the holes it holds in their turn ([`Looks`]); frames
 /// they were looked at every frame in, since one was found filled with nobody
-/// telling ([`EVERY_FRAME`]).
+/// telling ([`EVERY_FRAME`]). Then the title's GPU heap left unwatched
+/// (`crate::gpu_heap`): looks at its ranges the journal answered alone, their
+/// KiB, and the 64 KiB pages our own writes and remaps noted written there.
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
@@ -2721,7 +2817,7 @@ static ASKS_TAKEN: [std::sync::atomic::AtomicU64; ASK_COUNTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// How many [`ASKS`] there are.
 #[cfg(feature = "diagnostics")]
-const ASK_COUNTS: usize = 24;
+const ASK_COUNTS: usize = 27;
 /// [`ASKS`]' places of the questions asked again, by their answer.
 #[cfg(feature = "diagnostics")]
 const HOLES_BY_ANSWER: usize = 13;
@@ -2742,6 +2838,14 @@ const HOLES_HELD_ASKED: usize = 22;
 /// [`ASKS`]' place of the frames those holes are looked at every frame in ([`EVERY_FRAME`]).
 #[cfg(feature = "diagnostics")]
 const HOLES_LOOK_FORCED: usize = 23;
+/// [`ASKS`]' places of the title's GPU heap left unwatched: looks the journal answered ([`writes`],
+/// [`nothing_new`]), their KiB, and pages noted written by what we wrote or mapped there ([`unwatched_wrote`]).
+#[cfg(feature = "diagnostics")]
+const GPU_HEAP_LOOKS: usize = 24;
+#[cfg(feature = "diagnostics")]
+const GPU_HEAP_KIB: usize = 25;
+#[cfg(feature = "diagnostics")]
+const GPU_HEAP_NOTED: usize = 26;
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
 pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
@@ -2770,6 +2874,9 @@ pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
     "holes_asked_locked",
     "holes_held_asked",
     "holes_look_forced",
+    "gpu_heap_unwatched_looks",
+    "gpu_heap_unwatched_kib",
+    "gpu_heap_unwatched_noted",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -4428,6 +4535,11 @@ pub(crate) static UNGUARD_RUNS: [std::sync::atomic::AtomicU64; 2] = [const { std
 pub fn writing(at: usize, len: usize) {
     // What the title said it would not write again is written, by us: it is not final any more.
     crate::finals::written(at, len);
+    // (Noted before the write too: what wrote it notes it again once its
+    // bytes are in, which is the note that counts: [`ours_landed`] from
+    // `crate::heapfeed::layer_wrote`, [`wrote`], a kernel read's end,
+    // [`title_memory_written`].)
+    unwatched_wrote(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -4481,6 +4593,8 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
+        // The kernel's write is there.
+        unwatched_wrote(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -4552,6 +4666,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    unwatched_wrote(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -5151,6 +5266,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // What the title said it would not write again is remapped, freed or written: not final any more.
     crate::finals::written(at, len);
     crate::texback::remapped(at, len);
+    // New pages, as the guards would tell them.
+    unwatched_wrote(at, len);
     // The fed graphics heap takes what the new pages hold (`crate::heap_feed`; nothing without it).
     #[cfg(windows)]
     crate::heap_feed::remapped(at, len);
@@ -5276,6 +5393,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // The title's GPU heap given back is watched again (`crate::gpu_heap`).
+    crate::gpu_heap::freed(at, len);
     // What the title said it would not write again is remapped, freed or written: not final any more. A length
     // of 0 is the whole allocation at `at` (a release): found only if a final range may lie there.
     if len != 0 {
@@ -9389,5 +9508,391 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod gpu_heap_tests {
+    //! The title's GPU heap left unwatched (`crate::gpu_heap`, `LEONIDA_GPU_HEAP_UNWATCHED`).
+    use super::*;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+        MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE,
+        UnmapViewOfFile, VirtualAlloc2, VirtualFree,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// Title memory of the test's own, of which the first `kept` bytes are kept as the GPU heap while it lives, with
+    /// the switch as given on this thread. The tests that keep one take turns, and no submission's asking stands
+    /// meanwhile (`TEST_STANDING_ASK_LOCK`): what `wrote` notes is the heap's alone.
+    pub(crate) struct Heap {
+        pub(crate) at: usize,
+        len: usize,
+        kept: usize,
+        /// Its views (address, bytes), unmapped when it goes; none for memory of its own.
+        views: Vec<(usize, usize)>,
+        /// The section of views told to `crate::inplace`, closed when they are unmapped (its handle is their name
+        /// there).
+        section: Option<usize>,
+        _turns: (std::sync::MutexGuard<'static, ()>, std::sync::MutexGuard<'static, ()>),
+    }
+
+    impl Heap {
+        /// One view of a fresh pagefile section of `blocks` blocks, read-write, as the title's heap is views.
+        pub(crate) fn of(blocks: usize, kept: usize, switch: bool) -> Heap {
+            let turns = Heap::turns();
+            let len = blocks * BLOCK;
+            // SAFETY: a pagefile section, mapped read-write; the view keeps it once its handle is closed.
+            let at = unsafe {
+                let section =
+                    CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+                CloseHandle(section);
+                at
+            };
+            assert_ne!(at, 0);
+            Heap::kept(Heap { at, len, kept: kept * BLOCK, views: vec![(at, len)], section: None, _turns: turns }, switch)
+        }
+
+        /// A placeholder of `shows.len()` blocks, block `i` a view of block `shows[i]` of one pagefile section: two
+        /// blocks that show the same one are two views of the same memory. The views are told as the runtime tells
+        /// those it maps (`crate::inplace::title_memory_view`).
+        fn showing(shows: &[usize], kept: usize, switch: bool) -> Heap {
+            let turns = Heap::turns();
+            let len = shows.len() * BLOCK;
+            let pages = (shows.iter().max().expect("a block") + 1) * BLOCK;
+            let mut views = Vec::new();
+            // SAFETY: a placeholder and a section of our own; each view takes the place of its block of the
+            // placeholder, split off first (the last block is the placeholder's rest, which stays whole).
+            let (at, section) = unsafe {
+                let process = GetCurrentProcess();
+                let at = VirtualAlloc2(
+                    process,
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                assert_ne!(at, 0);
+                let section =
+                    CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, pages as u32, std::ptr::null());
+                assert!(!section.is_null());
+                for (i, &shown) in shows.iter().enumerate() {
+                    let to = at + i * BLOCK;
+                    if i + 1 < shows.len() {
+                        VirtualFree(to as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                    }
+                    let view = MapViewOfFile3(
+                        section,
+                        process,
+                        to as *const _,
+                        (shown * BLOCK) as u64,
+                        BLOCK,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    assert_eq!(view.Value as usize, to);
+                    crate::inplace::title_memory_view(to, BLOCK, section as usize, (shown * BLOCK) as u64);
+                    views.push((to, BLOCK));
+                }
+                (at, section as usize)
+            };
+            Heap::kept(Heap { at, len, kept: kept * BLOCK, views, section: Some(section), _turns: turns }, switch)
+        }
+
+        /// Private memory of `blocks` blocks the kernel watches, read-write: no view, so that a submission's asking
+        /// can hold it when the heap is not left out of it.
+        fn watched(blocks: usize, kept: usize, switch: bool) -> Heap {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, VirtualAlloc};
+            const MEM_WRITE_WATCH: u32 = 0x20_0000;
+            let turns = Heap::turns();
+            let len = blocks * BLOCK;
+            // SAFETY: an allocation of our own.
+            let at = unsafe {
+                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize
+            };
+            assert_ne!(at, 0);
+            Heap::kept(Heap { at, len, kept: kept * BLOCK, views: Vec::new(), section: None, _turns: turns }, switch)
+        }
+
+        fn turns() -> (std::sync::MutexGuard<'static, ()>, std::sync::MutexGuard<'static, ()>) {
+            let turn = crate::gpu_heap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            (turn, TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        /// Its first `kept` bytes reserved as `xmem` tells the GPU heap: the kind the host was asked for, the title's
+        /// flags and protection.
+        fn kept(heap: Heap, switch: bool) -> Heap {
+            crate::title_gpu_heap_reserved(heap.at, heap.kept, 0x4_2000, 0x23, 0x2404);
+            crate::gpu_heap::UNWATCHED_IN_TEST.set(switch);
+            heap
+        }
+
+        pub(crate) fn end(&self) -> usize {
+            self.at + self.len
+        }
+
+        /// The pages of the journal's answer for the heap that were noted after `since`.
+        pub(crate) fn newer(&self, since: u64) -> Vec<usize> {
+            let (_, written) = writes(self.at, self.at + self.kept, true).expect("a view");
+            written.into_iter().filter(|w| w.1 > since).map(|w| w.0).collect()
+        }
+    }
+
+    impl Drop for Heap {
+        fn drop(&mut self) {
+            crate::gpu_heap::UNWATCHED_IN_TEST.set(false);
+            PORT_GUARD_IN_TEST.set(false);
+            PORT_JOURNAL_IN_TEST.set(false);
+            crate::gpu_heap::freed(self.at, self.kept);
+            if self.views.is_empty() {
+                // SAFETY: our allocation.
+                unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) };
+            }
+            for &(at, len) in &self.views {
+                title_memory_unmapping(at, len);
+                // SAFETY: our view.
+                unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }) };
+            }
+            if let Some(section) = self.section {
+                // SAFETY: the section's handle, which nothing else holds.
+                unsafe { CloseHandle(section as *mut std::ffi::c_void) };
+            }
+        }
+    }
+
+    /// With the switch, a refresh of the heap asks neither the kernel nor the guards: its blocks stay writable and
+    /// unknown to the guards, and the journal answers with a number of its own. Asked without the guards (a
+    /// texture's first look), view memory is still none of the kernel's, as before.
+    #[test]
+    fn a_refresh_of_the_unwatched_heap_asks_no_guard() {
+        for port in [false, true] {
+            let heap = Heap::of(2, 2, true);
+            PORT_GUARD_IN_TEST.set(port);
+            let (at, end) = (heap.at, heap.end());
+            let (first, last) = (at / BLOCK, end / BLOCK);
+            let (now, written) = writes(at, end, true).expect("answered");
+            assert!(written.iter().all(|w| w.1 < now), "{written:?}");
+            let (again, _) = writes(at + 8, at + BLOCK, true).expect("answered");
+            assert!(again > now);
+            assert!(writable(at) && writable(at + BLOCK), "no block made read-only");
+            assert!(!PROTECTED.any(first, last) && !published(at, end) && !VIEWS.any(first, last));
+            assert!(writes(at, end, false).is_none(), "a view, which the kernel does not watch");
+        }
+    }
+
+    /// The title releases the heap, or decommits a part of it (`title_memory_freed`): it is given back, and watched
+    /// as any memory from then on.
+    #[test]
+    fn the_heap_freed_by_the_title_is_watched_again() {
+        for (from, len) in [(0, 0), (BLOCK, BLOCK)] {
+            let heap = Heap::of(2, 2, true);
+            assert!(crate::gpu_heap::left_unwatched(heap.at, heap.end()));
+            title_memory_freed(heap.at + from, len);
+            assert!(!crate::gpu_heap::left_unwatched(heap.at, heap.end()), "freed at +{from:#x}, {len:#x} bytes");
+        }
+    }
+
+    /// Without the switch the heap is guarded as before: its blocks are new to the first asking, then read-only.
+    #[test]
+    fn without_the_switch_the_heap_is_guarded_as_before() {
+        let heap = Heap::of(2, 2, false);
+        let (at, end) = (heap.at, heap.end());
+        let (now, written) = writes(at, end, true).expect("a view");
+        assert_eq!(written.iter().filter(|w| w.1 == now).count(), 2, "{written:?}");
+        assert!(!writable(at) && !writable(at + BLOCK));
+        assert_eq!(heap.newer(now), Vec::<usize>::new());
+    }
+
+    /// A range that only meets the heap is asked as before, the guards and all.
+    #[test]
+    fn a_range_across_the_heaps_end_is_guarded_as_before() {
+        let heap = Heap::of(3, 2, true);
+        let (at, end) = (heap.at, heap.end());
+        assert!(writes(at + BLOCK, end, true).is_some());
+        assert!(!writable(at + BLOCK) && !writable(at + 2 * BLOCK));
+        assert!(writable(at), "outside the range asked");
+    }
+
+    /// The safety net: what the runtime writes or maps in the heap itself is noted written in the journal, so the
+    /// copies take it again, as the guards had them do. With renderer port #7 and without.
+    #[test]
+    fn our_writes_and_remaps_still_mark_the_unwatched_heap_written() {
+        for port in [false, true] {
+            let heap = Heap::of(4, 4, true);
+            PORT_JOURNAL_IN_TEST.set(port);
+            let at = heap.at;
+            let page = |i: usize| at / PAGE + i;
+            let now = || writes(at, heap.end(), true).expect("answered").0;
+            // A title copy of ours (no asking standing).
+            let before = now();
+            wrote(at + 8, 8);
+            assert_eq!(heap.newer(before), [page(0)]);
+            // Pages mapped there.
+            let before = now();
+            title_memory_remapped(at + BLOCK, BLOCK);
+            assert_eq!(heap.newer(before), [page(1)]);
+            // DirectStorage's bytes, landed through a view of ours.
+            let before = now();
+            title_memory_written(at + 2 * BLOCK + 4, 4, true);
+            assert_eq!(heap.newer(before), [page(2)]);
+            // A file read: told before and when it is done.
+            let before = now();
+            drop(kernel_writing(at + 3 * BLOCK + 100, 16));
+            assert_eq!(heap.newer(before), [page(3)]);
+            let before = now();
+            writing(at + 3 * BLOCK + 200, 4);
+            assert_eq!(heap.newer(before), [page(3)]);
+            assert!(writable(at) && writable(at + 3 * BLOCK), "and no guard");
+        }
+    }
+
+    /// With the switch a copy's look before its refresh answers from the journal, as `writes` would.
+    #[test]
+    fn nothing_new_answers_for_the_unwatched_heap_from_the_journal() {
+        let heap = Heap::of(2, 2, true);
+        let (at, end) = (heap.at, heap.end());
+        let (now, _) = writes(at, end, true).expect("answered");
+        let (base, copied) = (at / PAGE, [now, now]);
+        assert!(nothing_new(at, end, base, &copied, 0), "nothing noted since the copy");
+        wrote(at + BLOCK, 4);
+        assert!(!nothing_new(at, end, base, &copied, 0), "a page we wrote since");
+        assert!(nothing_new(at, at + BLOCK, base, &copied, 0), "the other one is as it was");
+        // Without the switch the guards would have to be asked.
+        crate::gpu_heap::UNWATCHED_IN_TEST.set(false);
+        assert!(!nothing_new(at, at + BLOCK, base, &copied, 0));
+    }
+
+    /// A submission's one asking leaves the heap, and a range that meets it, to `writes` with the switch on, and a
+    /// range beside it is in the asking as before. Without the switch they are all in it (memory the kernel watches
+    /// here, so that the heap can be).
+    #[test]
+    fn the_submissions_asking_leaves_the_unwatched_heap_out() {
+        let heap = Heap::watched(4, 2, true);
+        let at = heap.at;
+        let (inside, across, beside) = ((at, at + 2 * BLOCK), (at + BLOCK, at + 3 * BLOCK), (at + 3 * BLOCK, heap.end()));
+        let held = || [inside, across, beside].map(|(start, end)| asked(start, end).is_some());
+        ask_once(&[inside, across, beside]);
+        assert_eq!(held(), [false, false, true]);
+        ask_once_end();
+        crate::gpu_heap::UNWATCHED_IN_TEST.set(false);
+        ask_once(&[inside, across, beside]);
+        assert_eq!(held(), [true, true, true]);
+        ask_once_end();
+    }
+
+    /// A phase of `LEONIDA_AB` turns the switch on: the blocks the guards took before stay read-only (a write of the
+    /// title's there still faults), the journal answers, and a write of ours there still opens its block. The next
+    /// phase turns it off: the guards find the block we opened written, and the other one as it was.
+    #[test]
+    fn a_phase_with_the_switch_between_two_without_leaves_the_guards_right() {
+        let heap = Heap::of(2, 2, false);
+        let (at, end) = (heap.at, heap.end());
+        let (taken, _) = writes(at, end, true).expect("a view");
+        assert!(!writable(at) && !writable(at + BLOCK));
+        crate::gpu_heap::UNWATCHED_IN_TEST.set(true);
+        let (now, _) = writes(at, end, true).expect("answered");
+        assert!(now > taken);
+        assert!(!writable(at) && !writable(at + BLOCK), "still guarded");
+        writing(at + 8, 8);
+        assert!(writable(at) && !writable(at + BLOCK), "our write opened its block alone");
+        crate::gpu_heap::UNWATCHED_IN_TEST.set(false);
+        let (again, written) = writes(at, end, true).expect("a view");
+        assert_eq!(written.iter().filter(|w| w.1 == again).map(|w| w.0).collect::<Vec<_>>(), [at / PAGE]);
+        assert!(!writable(at), "guarded again");
+    }
+
+    /// A phase turns the switch off over blocks the guards never took: they are new to its first asking, as at the
+    /// start, and guarded from then on.
+    #[test]
+    fn a_phase_without_the_switch_after_one_with_it_guards_the_heap_anew() {
+        let heap = Heap::of(2, 2, true);
+        let (at, end) = (heap.at, heap.end());
+        let _ = writes(at, end, true).expect("answered");
+        assert!(writable(at) && writable(at + BLOCK));
+        crate::gpu_heap::UNWATCHED_IN_TEST.set(false);
+        let (now, written) = writes(at, end, true).expect("a view");
+        assert_eq!(written.iter().filter(|w| w.1 == now).count(), 2, "{written:?}");
+        assert!(!writable(at) && !writable(at + BLOCK));
+    }
+
+    /// Our put-backs (what the card wrote, a readback's landing, a texture copied back) are told before their bytes
+    /// go in (`landing`, `writing`), and once they are in (`crate::heapfeed::layer_wrote`, the layer's one point
+    /// after its own writes). A copy refreshed in between read the older bytes under a number above the first
+    /// note's: the note after the bytes makes it take the page again. With renderer port #7 and without.
+    #[test]
+    fn a_copy_refreshed_while_our_bytes_go_in_takes_them_after() {
+        for port in [false, true] {
+            let heap = Heap::of(2, 2, true);
+            PORT_JOURNAL_IN_TEST.set(port);
+            let at = heap.at;
+            landing(at + 8, 8);
+            let (taken, _) = writes(at, heap.end(), true).expect("answered");
+            // SAFETY: our view.
+            unsafe { ((at + 8) as *mut u64).write_volatile(7) };
+            crate::heapfeed::layer_wrote(at + 8, 8);
+            assert_eq!(heap.newer(taken), [at / PAGE], "port #7: {port}");
+        }
+    }
+
+    /// What we write at one view of the heap's memory is noted at its other views in the heap too, as the guards
+    /// opened every view of a block written. With renderer port #7 and without.
+    #[test]
+    fn our_write_is_noted_at_the_heaps_other_views_of_its_memory() {
+        for port in [false, true] {
+            // Blocks 0 and 2 show the same memory, block 1 its own.
+            let heap = Heap::showing(&[0, 1, 0], 3, true);
+            PORT_JOURNAL_IN_TEST.set(port);
+            let at = heap.at;
+            let (before, _) = writes(at, heap.end(), true).expect("answered");
+            wrote(at + 8, 8);
+            assert_eq!(heap.newer(before), [at / PAGE, at / PAGE + 2], "port #7: {port}");
+        }
+    }
+
+    /// The same from a view outside the heap: what we write there is noted at the heap's view of that memory.
+    #[test]
+    fn our_write_outside_the_heap_is_noted_at_its_view_in_the_heap() {
+        // Blocks 0 and 2 show the same memory, block 1 its own; the heap is blocks 0 and 1.
+        let heap = Heap::showing(&[0, 1, 0], 2, true);
+        let at = heap.at;
+        let (before, _) = writes(at, at + 2 * BLOCK, true).expect("answered");
+        wrote(at + 2 * BLOCK + 8, 8);
+        assert_eq!(heap.newer(before), [at / PAGE]);
+    }
+
+    /// Any build counts the looks the journal answered, their KiB, and the pages our writes noted, for the line that
+    /// tells a run with the switch from one without (`crate::gpu_heap::line`).
+    #[test]
+    fn the_unwatched_heap_is_counted_in_any_build() {
+        let heap = Heap::of(2, 2, true);
+        let (at, end) = (heap.at, heap.end());
+        let counts = || crate::gpu_heap::COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let before = counts();
+        let _ = writes(at, end, true);
+        wrote(at, 8);
+        let after = counts();
+        assert_eq!([0, 1, 2].map(|i| after[i] - before[i]), [1, 128, 1]);
+    }
+
+    /// Diagnostics builds count the looks the journal answered and the pages our writes noted.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_unwatched_heap_is_counted() {
+        let heap = Heap::of(2, 2, true);
+        let (at, end) = (heap.at, heap.end());
+        let before = ask_totals();
+        let _ = writes(at, end, true);
+        wrote(at, 8);
+        let after = ask_totals();
+        assert!(after[GPU_HEAP_LOOKS] > before[GPU_HEAP_LOOKS]);
+        assert!(after[GPU_HEAP_KIB] >= before[GPU_HEAP_KIB] + 128);
+        assert!(after[GPU_HEAP_NOTED] > before[GPU_HEAP_NOTED]);
     }
 }
