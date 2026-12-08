@@ -5,6 +5,13 @@ in the launcher, so this file goes by day (UTC), newest first, one section per d
 adds its line here ([CONTRIBUTING.md](CONTRIBUTING.md#maintainer-quick-guide)). Setup installer versions are noted
 on the day they were made.
 
+## December 8, 2026
+
+### Performance
+- Beta: the D3D12 layer keeps what Windows already told it about the game's unused memory and asks again only once
+  every 8 frames, instead of asking on every frame. The thread that sends work to the card gains 2.6 to 4.7 ms per
+  frame on the cards tested (RTX 3090, 4070 Laptop, 5090). Set `LEONIDA_HOLES_KEPT=0` to turn it off.
+
 ## December 6, 2026
 
 ### Crashes and device losses
