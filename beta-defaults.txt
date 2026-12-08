@@ -112,3 +112,8 @@ LEONIDA_HOLES_KEPT=all
 # (d3d12/docs/pipeline-list.md). Nothing changes when the game starts: everything is still precompiled first. The lock
 # is taken once per new key and twice a frame (Enlighted, 4853). LEONIDA_PIPELINE_TAGS=0 turns it off.
 LEONIDA_PIPELINE_TAGS=1
+
+# AMD Anti-Lag 2.0 on by default (2026-12-08, added with the beta batch of the day): the code has it opt-in; it is
+# turned on here so that an AMD card tests it. On a card whose driver does not give the interface it only writes one
+# line in the log. LEONIDA_ANTILAG2=0 turns it off.
+LEONIDA_ANTILAG2=1
