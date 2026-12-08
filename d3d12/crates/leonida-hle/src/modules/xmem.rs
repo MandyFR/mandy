@@ -3675,11 +3675,10 @@ fn set_pager_sink() {
         alloc_map: leonida_gpu::pager::alloc_map,
         free_map: leonida_gpu::pager::free_map,
         install: |l| {
-            let budget = std::env::var("LEONIDA_EVENT_STREAM_BUDGET_MB")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|&mb| mb > 0)
-                .map(|mb| mb << 20);
+            // Unset: the card's default (`pager::parse_budget`, `pager::lower_budget`).
+            let budget = leonida_gpu::pager::parse_budget(
+                std::env::var("LEONIDA_EVENT_STREAM_BUDGET_MB").ok().as_deref(),
+            );
             leonida_gpu::pager::install(
                 leonida_gpu::pager::Title {
                     lock: l.lock,
