@@ -875,6 +875,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PATCH_WAITS` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_WAITS=0` emulates each time, as before. |
 | `LEONIDA_PROFILE_ONLY` | see the code |  |  | yes | `leonida-loader/profile.rs` | `LEONIDA_PROFILE_ONLY=&lt;name&gt;[,&lt;name&gt;..]` samples only the threads whose name or start (`module+rva`) holds one of them, which makes the rounds short. |
 | `LEONIDA_RAIN_RANGE` | see the code |  |  |  | `leonida-loader/lib.rs` +2 | The path is never taken while the title has an output, so normal runs are unchanged. **The rain height range** (`LEONIDA_RAIN_RANGE=1`, off by default). |
+| `LEONIDA_RT_QUALITY` | see the code |  | yes |  | `leonida-loader/lib.rs` +2 | Leonida: LEONIDA_RT_QUALITY, the title's ray-traced shadows at a chosen quality (its settings block, at each apply). |
 | `LEONIDA_SIM_MAX_STEP_MS` | see the code |  |  |  | `leonida-loader/hooks.rs` +1 | The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them. |
 | `LEONIDA_STACKS` | see the code |  |  |  | `leonida-loader/profile.rs` +1 | `LEONIDA_STACKS=&lt;seconds&gt;[,&lt;seconds&gt;...]` prints each thread's unwound stack as `module+rva` that many seconds after [`dump_stacks_on_schedule`], to find what a title waits on. |
 
