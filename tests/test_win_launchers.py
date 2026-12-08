@@ -910,8 +910,8 @@ Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         lines = result.stdout.splitlines()
-        self.assertEqual([line for line in lines if line.startswith("LEONIDA_OUTPUT=")],
-                         ["LEONIDA_OUTPUT=2560x1440"] * 4)
+        # No output forced any more (the F1 rework): it follows the screen, or the menu's LEONIDA_RESOLUTION.
+        self.assertEqual([line for line in lines if line.startswith("LEONIDA_OUTPUT=")], [])
         self.assertEqual([line for line in lines if line.startswith("LEONIDA_RENDER_SCALE_MIN=")],
                          ["LEONIDA_RENDER_SCALE_MIN=0.75"] * 4)
         skips = [line for line in lines if line.startswith("PRESET_SKIPS=")]
@@ -1012,8 +1012,15 @@ class RuntimeExitTests(unittest.TestCase):
         agility.parent.mkdir()
         agility.touch()
         self.title.touch()
+        # The F1 menu's file pins the output at 3840x2160: since the F1 rework the output, which -Resolution's height
+        # is checked against, follows the screen of the PC running this (a 2560x1440 one turned these starts down).
+        self.menu = root / "d3d12" / "leonida-settings.txt"
+        self.pin_output("3840x2160")
         self.env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
         self.env.update(TEST_RUNTIME=str(runtime), LOCALAPPDATA=str(root))
+
+    def pin_output(self, size: str) -> None:
+        self.menu.write_text(f"LEONIDA_RESOLUTION={size}\r\n", encoding="utf-8", newline="")
 
     def play(self, script: Path, *args: str) -> subprocess.CompletedProcess[str]:
         script_args = ([str(self.launcher), "-Game", str(self.game), "-Data", str(self.data)] if script == self.launcher
@@ -1071,7 +1078,9 @@ public class FakeRuntime {
         Path(self.env["TEST_RUNTIME"]).touch()
         for script in (self.launcher, self.nvidia):
             series_s = ["-SeriesS"] if script == self.launcher else []
+            self.pin_output("1920x1080")   # the console's own on Series S
             rejected = self.play(script, *series_s, "-Resolution", "2160")
+            self.pin_output("3840x2160")
             self.assertEqual(rejected.returncode, 1, f"{script.name}\n{rejected.stdout}{rejected.stderr}")
             self.assertIn("That console outputs 1080p: 2160p is above it.", rejected.stdout)
             self.assertEqual(rejected.stderr, "")
