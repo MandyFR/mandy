@@ -38,8 +38,14 @@ title (GPL-3.0-or-later, credited in the README); this page lists where ours dif
   it to the sender thread). Copies the later ones cover are left out, those that touch in the card buffer and in
   their upload buffer are joined, and a copy that writes a byte an earlier one of the run writes begins the next run
   (a barrier between runs in one list). The buffer objects', taken buffers' and pieces' copies go there too, in the
-  same one send a submission (see "The copy queue's sends as the model's" below). Where ours differs: our runs take a quick
-  path when no two copies touch and the plain rule otherwise (same runs as the port's clustering); the copies' wait
+  same one send a submission (see "The copy queue's sends as the model's" below). Our runs are the port's clustering
+  (its `copy_runs_core` as `copy_queue::grouped_runs`: a copy that overlaps no other goes through no span map); with
+  `LEONIDA_COPY_RUNS_GROUPED=0`, the old path, a quick path when no two copies touch and the plain rule otherwise (the
+  same runs). Where ours differs: a copy of no length is left out before the clustering, as our plain rule leaves it
+  out, where the port clusters it with the others (it can join two groups that touch, and it stays in a run unless a
+  later copy reaches its place), so that both sides of the switch give the same runs and no copy of no length is
+  recorded; the port's cases for such copies (`any_zero`) are not ported. Its second pass saturates a copy's end as its
+  clustering does (the port adds), and debug builds refuse a copy whose end is past 2^64 (no buffer copy is). The copies' wait
   is not put before the card's own sends ahead of a submission, which do not read the heap. Nothing on the CPU waits
   for the copy queue: an upload arena or a recorded list is used again once the submission behind the copies has
   finished, as in the port. The
