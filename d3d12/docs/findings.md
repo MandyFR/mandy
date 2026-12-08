@@ -715,10 +715,10 @@ Lines without `fp=` keep their key out for good, in the precompile and in the ga
 every draw with it ("pipeline refused"). On an RTX 4070 laptop such a file held 21 lines, every one
 with that reason; some 40 draws a frame were dropped and shadows were missing, and with the file set
 aside the 21 pipelines compiled without a crash and no draw was dropped. An interrupted process is no
-pipeline's fault now: nothing is written and its worker takes no more work (the rest is for the next
-precompile); lines with that reason already in a file keep nothing out, for the precompile and for the
-game; and the game's warning for a listed pipeline gives the line's reason instead of saying the
-driver's compiler crashed on it. The store into the pipeline library counted an interrupted process
+pipeline's fault now: nothing is written, and no worker starts a process after it (no other chunk, no
+other round, no store into the library: the rest is for the next precompile); lines with that reason
+already in a file keep nothing out, for the precompile and for the game; and the game's warning for a
+listed pipeline gives the line's reason instead of saying the driver's compiler crashed on it. The store into the pipeline library counted an interrupted process
 as a failed store too (`library-failed.txt`; two of them and the library is not written for that
 translation again): it no longer does, its lines now give the reason, and the bare lines of older
 builds, where an interrupt cannot be told from a failure, no longer count.

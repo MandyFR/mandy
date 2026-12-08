@@ -224,8 +224,8 @@ fn next_round(todo: &mut Vec<usize>, answered: &HashSet<usize>) -> Round {
 enum Drive {
     /// The chunk is answered (or left as it was, for the next round).
     Done,
-    /// Too many starts in a row failed, or a process was interrupted: the worker takes no more
-    /// chunks in this round.
+    /// Too many starts in a row failed: the worker takes no more chunks in this round. Or a
+    /// process of the precompile was interrupted ([`drive`]): no worker starts another.
     Stop,
 }
 
@@ -235,10 +235,13 @@ enum Drive {
 /// (`LEONIDA_WARM_START_RETRY`) a process that ended before it began a pipeline is no pipeline's
 /// fault; without, the first one left is bad, as before. A process that was interrupted
 /// ([`known::interrupted`]: Ctrl+C, its console closed) is no pipeline's fault either way, not even
-/// of the one it had begun: the worker stops, and what is left is for the next precompile.
+/// of the one it had begun, and the whole precompile is being stopped: `interrupted`, which every
+/// worker shares, is set, and while it is set no process is started, for this chunk or another
+/// worker's. What is left is for the next precompile.
 fn drive(
     chunk: &[usize],
     retry: bool,
+    interrupted: &AtomicBool,
     mut make: impl FnMut(&[usize]) -> (usize, Option<String>, Option<usize>),
     mut bad: impl FnMut(usize, &str),
     mut wait: impl FnMut(Duration),
@@ -246,10 +249,16 @@ fn drive(
     let mut rest = chunk;
     let mut failed_starts = 0;
     while !rest.is_empty() {
+        if interrupted.load(Ordering::Relaxed) {
+            return Drive::Stop;
+        }
         let (made, ended, at) = make(rest);
         rest = &rest[made.min(rest.len())..];
         if let Some(why) = ended.as_deref().filter(|why| known::interrupted(why)) {
-            say!("a process to make pipelines was interrupted ({why}): no pipeline is noted bad; this worker stops");
+            interrupted.store(true, Ordering::Relaxed);
+            say!(
+                "a process to make pipelines was interrupted ({why}): no pipeline is noted bad, and no process is started after it"
+            );
             return Drive::Stop;
         }
         if retry {
@@ -442,6 +451,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // Rounds (`LEONIDA_WARM_ROUNDS`): the pipelines a pass left unanswered go round again.
     let rounds = rounds_from(std::env::var("LEONIDA_WARM_ROUNDS").ok().as_deref());
     let answered = Mutex::new(HashSet::<usize>::new());
+    let interrupted = AtomicBool::new(false);
     let mut todo = all.clone();
     for round in 1..=rounds {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
@@ -453,6 +463,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         let stop = drive(
                             chunk,
                             start_retry_on(),
+                            &interrupted,
                             |rest| {
                                 child(rest, None, |n, ms, there| {
                                 if ms >= SLOW_MS {
@@ -501,6 +512,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 });
             }
         });
+        if interrupted.load(Ordering::Relaxed) {
+            say!("the precompile was interrupted: no other round, what is left is for the next precompile");
+            break;
+        }
         if round == rounds {
             break;
         }
@@ -533,6 +548,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     if known::learn_on() {
         say!("LEONIDA_PIPELINE_LEARN: {} made from the list of pipelines learned in the game", made_learned.into_inner());
+    }
+    // An interrupted precompile is being stopped: its store would start a process too ([`drive`]).
+    if interrupted.into_inner() {
+        say!("the pipeline library is not written: the precompile was interrupted, the next one writes it");
+        return Ok(());
     }
     // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
     // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
@@ -1263,6 +1283,7 @@ abc fp=00000000000000aa
         let stop = drive(
             &[1, 2, 3],
             true,
+            &AtomicBool::new(false),
             |_| {
                 calls += 1;
                 (0, Some("exit code: 0xc0000142".into()), None)
@@ -1293,6 +1314,7 @@ abc fp=00000000000000aa
         let stop = drive(
             &[1, 2, 3, 4],
             true,
+            &AtomicBool::new(false),
             |rest| {
                 seen.push(rest.to_vec());
                 runs.next().unwrap()
@@ -1310,7 +1332,14 @@ abc fp=00000000000000aa
     fn without_the_switch_the_first_pipeline_left_is_blamed_whatever_ended_the_process() {
         let mut blamed = Vec::new();
         let mut runs = vec![(0, Some("exit code: 0xc0000142".to_owned()), None), (1, None, None)].into_iter();
-        let stop = drive(&[7, 8], false, |_| runs.next().unwrap(), |n, _| blamed.push(n), |_| panic!("no pause"));
+        let stop = drive(
+            &[7, 8],
+            false,
+            &AtomicBool::new(false),
+            |_| runs.next().unwrap(),
+            |n, _| blamed.push(n),
+            |_| panic!("no pause"),
+        );
         assert_eq!(stop, Drive::Done);
         assert_eq!(blamed, [7]);
     }
@@ -1328,6 +1357,7 @@ abc fp=00000000000000aa
             let stop = drive(
                 &[7, 8, 9],
                 retry,
+                &AtomicBool::new(false),
                 |_| {
                     calls += 1;
                     (0, Some(interrupted.clone()), at)
@@ -1353,12 +1383,66 @@ abc fp=00000000000000aa
             let stop = drive(
                 &[7, 8, 9],
                 retry,
+                &AtomicBool::new(false),
                 |_| runs.next().unwrap(),
                 |n, why| blamed.push((n, why.to_owned())),
                 |_| panic!("no pause"),
             );
             assert_eq!(stop, Drive::Done, "retry {retry}");
             assert_eq!(blamed, [(7, crashed.clone())], "retry {retry}");
+        }
+    }
+
+    /// A process that was interrupted (Ctrl+C, its console closed) means the whole precompile is
+    /// being stopped: its worker tells the others (`interrupted`), and from then on no worker
+    /// starts a process, for a new chunk or for the rest of the one it is at, with
+    /// `LEONIDA_WARM_START_RETRY` or without. What is left is for the next precompile.
+    #[test]
+    fn once_a_process_was_interrupted_no_worker_starts_another() {
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32| std::process::ExitStatus::from_raw(code).to_string();
+        for retry in [false, true] {
+            // Its own process was interrupted: the other workers are told.
+            let interrupted = AtomicBool::new(false);
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &interrupted,
+                |_| (0, Some(ended(0xC000_013A)), Some(7)),
+                |n, _| panic!("retry {retry}: {n} blamed"),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            assert!(interrupted.load(Ordering::Relaxed), "retry {retry}: the others were not told");
+            // Another worker's process was: none is started for a new chunk.
+            let stop = drive(
+                &[10, 11],
+                retry,
+                &interrupted,
+                |_| panic!("retry {retry}: a process was started for a new chunk"),
+                |n, _| panic!("retry {retry}: {n} blamed"),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            // Nor for the rest of a chunk: a crash, as another worker's process is interrupted.
+            let interrupted = AtomicBool::new(false);
+            let (mut calls, mut blamed) = (0, Vec::new());
+            let stop = drive(
+                &[7, 8, 9],
+                retry,
+                &interrupted,
+                |_| {
+                    calls += 1;
+                    interrupted.store(true, Ordering::Relaxed);
+                    (0, Some(ended(0xC000_0005)), Some(7))
+                },
+                |n, _| blamed.push(n),
+                |_| panic!("retry {retry}: a pause"),
+            );
+            assert_eq!(stop, Drive::Stop, "retry {retry}");
+            assert_eq!(calls, 1, "retry {retry}: a process was started for the rest of the chunk");
+            // The crash came first: its pipeline is still noted.
+            assert_eq!(blamed, [7], "retry {retry}");
         }
     }
 
