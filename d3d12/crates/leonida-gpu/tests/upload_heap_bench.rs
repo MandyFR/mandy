@@ -2,11 +2,16 @@
 //! the same buffer in an upload heap, without the game (not run by default:
 //! `cargo test -p leonida-gpu --test upload_heap_bench -- --ignored --nocapture`).
 //!
-//! Each heap gets a committed buffer of 16 MiB, mapped whole. Per try a
-//! sequential `memcpy` of 16 MiB goes from the process's memory into the
-//! mapping; then 1 MiB comes back out of the mapping into the process. Both
-//! are the median of 20 tries, in GB/s (10^9 bytes a second, as
-//! `tests/heap_probe.rs` counts them) and in milliseconds.
+//! The UPLOAD heap gets a committed buffer of 16 MiB, mapped whole; the
+//! GPU_UPLOAD heap gets its own heap of the same size with a placed buffer over
+//! it, as `tests/heap_probe.rs` does, so the bytes measured are the bytes the
+//! game would map. Per try a sequential `memcpy` of 16 MiB goes from the
+//! process's memory into the mapping; then 1 MiB comes back out of the mapping
+//! into the process. The read stays out of the CPU cache by taking its 1 MiB
+//! window from a different offset on every try (3/4 MiB steps, so 20 tries read
+//! 20 distinct windows and none repeats the same bytes). Both rates are the
+//! median of 20 tries, in GB/s (10^9 bytes a second, as `tests/heap_probe.rs`
+//! counts them) and in milliseconds.
 //!
 //! The device is made on the first hardware adapter DXGI lists for high
 //! performance, and the test prints its name and vendor id so a number says
@@ -28,6 +33,8 @@ const MIB: u64 = 1 << 20;
 const WRITE_SIZE: u64 = 16 * MIB;
 /// The CPU read pass out of each mapping.
 const READ_SIZE: u64 = MIB;
+/// How far the read window moves per try, so no try reads cached bytes.
+const READ_STRIDE: u64 = 3 * MIB / 4;
 const TRIALS: usize = 20;
 
 struct Card {
@@ -71,7 +78,13 @@ fn gbs(bytes: u64, seconds: f64) -> f64 {
 fn open_card() -> Option<Card> {
     // SAFETY: plain creation; every out pointer is a live local.
     unsafe {
-        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let factory: IDXGIFactory6 = match CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            Ok(factory) => factory,
+            Err(e) => {
+                println!("CreateDXGIFactory2 failed: {e}");
+                return None;
+            }
+        };
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
                 i,
@@ -86,9 +99,14 @@ fn open_card() -> Option<Card> {
                 continue;
             }
             let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
-                && let Some(device) = device
-            {
+            match D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
+                Ok(()) => {}
+                Err(e) => {
+                    println!("D3D12CreateDevice on adapter {i} failed: {e}");
+                    continue;
+                }
+            }
+            if let Some(device) = device {
                 let name = String::from_utf16_lossy(&desc.Description);
                 println!(
                     "adapter: {} (vendor {:#06x}, {} MiB dedicated)",
@@ -103,28 +121,63 @@ fn open_card() -> Option<Card> {
     }
 }
 
-/// A committed buffer of `WRITE_SIZE` bytes in `heap`, in `state`.
-fn committed(
+/// A buffer of `WRITE_SIZE` bytes in `heap`, in `state`: the UPLOAD heap takes a
+/// committed buffer, the GPU_UPLOAD heap its own buffers-only heap with a
+/// placed buffer over all of it (what `tests/heap_probe.rs` measures).
+fn make_buffer(
     device: &ID3D12Device,
+    label: &str,
     heap: D3D12_HEAP_TYPE,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer over `WRITE_SIZE` bytes.
     unsafe {
-        device
-            .CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES {
-                    Type: heap,
-                    ..Default::default()
-                },
+        let properties = D3D12_HEAP_PROPERTIES {
+            Type: heap,
+            ..Default::default()
+        };
+        let result = if heap == D3D12_HEAP_TYPE_GPU_UPLOAD {
+            let mut heap_obj: Option<ID3D12Heap> = None;
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: WRITE_SIZE,
+                Properties: properties,
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            if let Err(e) = device.CreateHeap(&desc, &mut heap_obj) {
+                println!("{label}: CreateHeap failed: {e}");
+                return None;
+            }
+            let heap_obj = match heap_obj {
+                Some(heap_obj) => heap_obj,
+                None => {
+                    println!("{label}: CreateHeap returned no heap");
+                    return None;
+                }
+            };
+            device.CreatePlacedResource(
+                &heap_obj,
+                0,
+                &buffer_desc(WRITE_SIZE),
+                state,
+                None,
+                &mut buffer,
+            )
+        } else {
+            device.CreateCommittedResource(
+                &properties,
                 D3D12_HEAP_FLAG_NONE,
                 &buffer_desc(WRITE_SIZE),
                 state,
                 None,
                 &mut buffer,
             )
-            .ok()?;
+        };
+        if let Err(e) = result {
+            println!("{label}: buffer creation failed: {e}");
+            return None;
+        }
     }
     buffer
 }
@@ -133,15 +186,19 @@ fn committed(
 /// CPU, and returns both medians.
 fn bench(
     device: &ID3D12Device,
+    label: &str,
     heap: D3D12_HEAP_TYPE,
     state: D3D12_RESOURCE_STATES,
     host: &mut [u8],
     read_host: &mut [u8],
 ) -> Option<Row> {
-    let buffer = committed(device, heap, state)?;
+    let buffer = make_buffer(device, label, heap, state)?;
     let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: a CPU-visible buffer, mapped whole for the CPU's passes.
-    unsafe { buffer.Map(0, None, Some(&mut p)) }.ok()?;
+    if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut p)) } {
+        println!("{label}: Map failed: {e}");
+        return None;
+    }
     let data = p.cast::<u8>();
 
     // An untimed pass first, so the mapping's first touch (page tables,
@@ -162,11 +219,22 @@ fn bench(
     // SAFETY: as above, `READ_SIZE` <= `WRITE_SIZE`.
     unsafe { std::ptr::copy_nonoverlapping(data, read_host.as_mut_ptr(), READ_SIZE as usize) };
 
+    // Each try takes its 1 MiB window from a different offset (3/4 MiB apart,
+    // wrapping before the last `READ_SIZE` bytes), so the bytes were not left in
+    // the CPU cache by the previous try and the rate is the mapping's, not the
+    // cache's.
     let mut reads = Vec::with_capacity(TRIALS);
-    for _ in 0..TRIALS {
+    for i in 0..TRIALS {
+        let offset = (i as u64 * READ_STRIDE) % (WRITE_SIZE - READ_SIZE);
         let t = Instant::now();
-        // SAFETY: as above.
-        unsafe { std::ptr::copy_nonoverlapping(data, read_host.as_mut_ptr(), READ_SIZE as usize) };
+        // SAFETY: `offset + READ_SIZE <= WRITE_SIZE`, and `data` maps them.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.add(offset as usize),
+                read_host.as_mut_ptr(),
+                READ_SIZE as usize,
+            )
+        };
         reads.push(t.elapsed().as_secs_f64());
     }
     std::hint::black_box(&read_host);
@@ -223,7 +291,7 @@ fn upload_heaps_cpu_copy() {
             D3D12_RESOURCE_STATE_COMMON,
         ),
     ] {
-        match bench(&card.device, heap, state, &mut host, &mut read_host) {
+        match bench(&card.device, label, heap, state, &mut host, &mut read_host) {
             Some(r) => println!(
                 "{:<10} {:>10.2} {:>12.2} {:>10.2} {:>12.3}",
                 label, r.write_gbs, r.write_ms, r.read_gbs, r.read_ms
