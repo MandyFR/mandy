@@ -2545,10 +2545,27 @@ and `written` (pages it reported).
   the host again what it already answered for the same hole.
 - **`LEONIDA_HOLES_KEPT=all` keeps the answer for a hole instead of asking again: -5 ms on the submitting thread and
   -1 ms of the frame's median on an RTX 3090** (2026-12-08, n=1 each side). The guard is that a hole filled without a
-  hook goes back through "untold". In review when this was written, and not in this tree: it has no line in
-  [switches.md](switches.md) yet, and it waits for two judges and the 4070, 3090 and 5090 gates.
+  hook goes back through "untold". Merged into beta2 (`083df7f19e`), with the guard looking at the held holes once in
+  8 frames (`LEONIDA_HOLES_LOOK_EVERY`); its gates are below, and the beta turns it on by default
+  (`beta-defaults.txt`).
 - So the axis is how much is watched, not where watched memory lies: a class split would have moved memory the copy
   layer already handles cheaply (8.1 MB a frame), and what the frame waits for is the asking.
+
+### Held holes: the gates (2026-12-08)
+
+`LEONIDA_HOLES_KEPT=all` against off, A/B within one run (`LEONIDA_AB='4,LEONIDA_HOLES_KEPT'`), diagnostics builds,
+Dada's save, the autopilot's 480 s drive, event memory on, `LEONIDA_WAIT_RESIDENT=0`; n=1 run per card; on minus off,
+per frame.
+
+| Card | Commit | Submitting thread | Frame median | Holes filled untold | Source |
+|---|---|---|---|---|---|
+| RTX 3090 | `013660304` (held holes looked at every frame) | -5 ms | -1 ms | 0 | above |
+| RTX 3090 | `e857efdff` (once in 8 frames) | -3.9 ms (+-0.6) | -0.7 ms (+-0.6) | 0 | run HK-LE8, enlighted-agent |
+| RTX 4070 Laptop | `e857efdff` (+ the spawn fix) | -4.7 ms | -1.2 ms | 0 | OreoFR, 300 s; 786 questions a frame against ~6,200 |
+| RTX 5090, 4K | `e857efdff` | -2.6 ms (+-0.3) | -1.8 ms (+-0.3) | 0 | tweek-agent; `013660304` there: -1.6 and -1.1 ms |
+
+To watch: on the RTX 5090, frames over 100 ms went 10 -> 14 in the one run (10 and 10 with `013660304`), not
+separable from noise with n=1; OreoFR's 300 s release run on the RTX 4070 after the merge looks at them.
 
 ### Tried, and where each stands
 
