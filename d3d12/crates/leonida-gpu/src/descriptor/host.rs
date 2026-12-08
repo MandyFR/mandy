@@ -4405,8 +4405,22 @@ impl HostHeap {
                 })
             };
             if let Some((at, view)) = stale_at {
-                // (Copies still noted under `batch_descriptors()` read `views.slot(at)` before it is overwritten.)
+                // (Copies still noted read slots about to be made anew.)
                 flush_listed();
+                // A sampler's record never makes a sampler in a list's
+                // (CBV_SRV_UAV) heap: the slot reads null (see
+                // [`sampler_in_views`]), and nothing is made here again.
+                if sampler_in_views(false, &view, "a slot made for a list") {
+                    null_for(&view, views.slot(at));
+                    if let Some(existing) = views.made.get_mut(&words) {
+                        existing.kept = None;
+                        existing.twin = false;
+                        existing.stride_word = 0;
+                        existing.listed.ready = (0, 0, false);
+                    }
+                    views.cast_serials.insert(words, u64::MAX);
+                    return None;
+                }
                 let s0 = views.slot(at);
                 let s1 = stage_raw_twins.then(|| views.slot(at + 1));
                 let (kept, cast_serial) = make_twinned_info(&view, s0, s1);
@@ -4438,6 +4452,12 @@ impl HostHeap {
             }
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
+                // A sampler's record in a list's view heap (CBV_SRV_UAV) never
+                // makes a sampler there (see [`sampler_in_views`]); the draw's
+                // fallback makes the slot a null view.
+                if sampler_in_views(false, &view, "a slot made for a list") {
+                    return None;
+                }
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw; the host
                 // structure of a ray-tracing structure's view may change with a
@@ -7870,6 +7890,35 @@ mod tests {
             &View::Unordered(0, 0, None),
             "test"
         ));
+    }
+
+    /// A sampler's record through the paths that make a slot: a list's
+    /// `make_listed` refuses it (its slot is a CBV_SRV_UAV one), and the
+    /// title-slot `mirror_by` leaves the slot a null view, not made — what
+    /// the draw's fallback from `None` relies on.
+    #[test]
+    fn a_sampler_record_makes_no_slot_in_a_list_or_title_view_heap() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let at = heap.dynamic(4).unwrap();
+        for view in [View::Sampler([0; 13]), View::ConsoleSampler([0; 27])] {
+            let mut slot = [0u32; 8];
+            crate::descriptor::record(slot.as_mut_ptr() as u64, view.clone());
+            let words = [slot[0], slot[1], slot[2]];
+            assert!(
+                heap.make_listed(0x51a8, words, at).is_none(),
+                "make_listed made {view:?} in a list's view heap"
+            );
+            let made = heap.mirror_by(0, slot.as_ptr() as u64, By::Write);
+            assert!(
+                matches!(made, Some(View::Sampler(_) | View::ConsoleSampler(_))),
+                "{made:?}"
+            );
+            assert!(heap.shows_none(0), "a sampler record left slot 0 not null");
+            assert!(!heap.made(0), "a sampler record left slot 0 made");
+        }
     }
 
     /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
