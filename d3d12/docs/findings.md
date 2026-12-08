@@ -2685,3 +2685,50 @@ before. A port of the V540 branch's `211f31aaa7`.
   making the blocks again shows in the frame times here.
 - **Not measured**: a card that is short of memory, where the 64 empty blocks are 4 GiB the card has not got (there the
   cap is what the switch is for); phases longer than 4 s, where the pool is not made again every few seconds.
+## A save returns when its version is visible; the flush follows in the background (2026-12-07)
+
+The title's save call (`XGameSaveSubmitUpdate`) ran `File::sync_all` on every file of the new version under the
+global save lock, on a task-queue thread of the title. On the dual-die VM one flush of the VM's disk took 1.5 s (ETW:
+`DiskFlush` ElapsedTime 1,534,882 us, on thread 308 at 09:02:11Z), and the title's other threads wait for their save,
+so the whole process stalled: its processor use went from 1350 % to between 100 % and 450 % for that time, every
+2 to 3 minutes of scene. Those numbers are the original's (Cursor with the original author, the dual-die branch's ``, of which
+this is a port); they were not measured again here.
+
+Now `commit` writes the version without a flush: the blobs, the `manifest`, and last a `check` file (each blob's
+length and 64-bit FNV-1a hash as `u64` little-endian, sealed by the hash of all of it), then renames the folder into
+place (`v<N>`), and the call returns. One thread, "save flush" (`xgamesave/flush.rs`), syncs the files afterwards
+and only then removes the older versions, under the saves lock.
+
+- **A crash of the process** (the cache of the host survives it) loses nothing it did not lose before: the files are
+  in the host's cache and reach its disk in time.
+- **A crash of the whole host before the flush** can leave a version whose files did not reach the disk whole (zeros,
+  or short files). Its `check` file does not match, so it is neither taken nor removed, and the version below it is
+  read; the next update is written above it. A container whose only version is torn has no save, and the next update
+  starts it again. A version from before the `check` file existed has none and is taken as it is, and the next
+  update's `check` file covers its kept blobs too.
+- **What is assumed**: that a version's folder is renamed on the disk only after the files in it, as the original's
+  comment says of the journal. No disk here could show the contrary, and no test makes a version of the new kind
+  without its `check` file: `intact` takes a version without one as from before the `check` file, so such a torn
+  version would be read as whole.
+- **The two steps are two lines of the log**: `game save committed` (the version, its blobs and bytes, the
+  milliseconds of the call) and `game save flushed in the background` (the version, its files, the milliseconds on
+  the thread).
+- **Deleting a container** waits first for a flush under way in it: Windows does not rename a folder with a file
+  open in it. Migrating the old layout still flushes before it removes the old one.
+- **The wait, by test**: the original's `a_deletion_after_an_update_waits_for_the_flush` is red without the wait on
+  the dual-die VM (its commit's message: 6 of 6 runs `NO_ACCESS`) and was green on this PC with the wait removed
+  (mutation, 2026-12-07). By the code, `delete` asks for the rename again for five seconds while Windows refuses
+  it, and a flush of four small files ends inside them on this disk. `a_deletion_waits_for_the_flush_under_way`
+  does not depend on the disk: it stops the flush thread with a file of the container open (`flush::hooks::hold_open`)
+  and asks `flush::cancel` of another thread, which returns only once the thread is let go; with the wait removed
+  it returns at once and the test fails.
+- **The old layout** goes only once its new version is on the disk. The original's test of it did not ask; an
+  assertion of the port does, and fails with that flush removed.
+- **Measured here** (RX 7900 XTX, Windows 11, `scripts/game-gate.ps1 run -WorldSeconds 60 -MaxMinutes 3`, `-SeriesX
+  -NoDlss -NoFrameGen -NoPrecompile`; `20261207-143901-xgamesave-flush2`, the change as committed, PASS with a clean
+  exit, 64.2 s in the world): the scene saved twice. `game save committed version=20 blobs=2 bytes=2308 ms=4`, and
+  11 ms later in the log `game save flushed in the background version=20 files=4 ms=9`; then `game save committed
+  version=8 blobs=2 bytes=276824 ms=6`, and 9 ms later `game save flushed in the background version=8 files=4 ms=8`.
+  A run before it, of the port as it was applied (`20261207-124415-xgamesave-flush`): committed in 7 ms each, flushed
+  in 3 ms and 7 ms. The thread's own line says 3 to 9 ms for four files in the two runs, so they show the two steps
+  where they happen and not the stall the change removes: that takes a disk as slow as the dual-die VM's.

@@ -5,10 +5,18 @@
 //!
 //! An update is all or nothing, as documented: each one writes a complete
 //! new version of the container (`v<N>.new/`, unchanged blobs hard-linked
-//! from the previous version), flushed to disk, and one directory rename
-//! commits it (`v<N>`); the highest committed version is the container.
-//! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! from the previous version) and one directory rename commits it
+//! (`v<N>`); the highest committed version is the container. A crash
+//! leaves the old version or the new one, never a mix; leftovers are
+//! removed on sight. Deleting a container renames it away first.
+//!
+//! The call returns once the new version is committed, not once it is on
+//! the disk: flushing it waited 1.5 s on a busy virtual disk, and the
+//! title's other threads wait for the save. The version is flushed in the
+//! background ([`flush`]) and the one it replaces stays until then; a
+//! version's `check` file (each blob's length and hash) tells a version
+//! torn by a crash of the whole host, whose data had not reached the disk,
+//! from a whole one, and the old version is read instead.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -19,8 +27,11 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod flush;
+
+use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_void};
-use std::io::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -65,6 +76,8 @@ const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
+/// A version's blob lengths and hashes, see [`check_bytes`].
+const CHECK: &str = "check";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -73,6 +86,102 @@ static SAVES: Mutex<()> = Mutex::new(());
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The version folders this process knows to match their `check` file: the
+/// ones it committed and the ones it read whole. They are not read again.
+static WHOLE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn whole_set() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    WHOLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+/// 64-bit FNV-1a of `bytes`, continuing from `hash` (stable across builds).
+fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
+}
+
+/// A blob's length and hash: what a version's `check` file keeps of it.
+type Sum = (u64, u64);
+
+fn sum_of(data: &[u8]) -> Sum {
+    (data.len() as u64, fnv(FNV_OFFSET, data))
+}
+
+/// The length and hash of the file at `path`, read in pieces.
+fn file_sum(path: &Path) -> std::io::Result<Sum> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    let (mut len, mut hash) = (0u64, FNV_OFFSET);
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok((len, hash));
+        }
+        len += n as u64;
+        hash = fnv(hash, &buffer[..n]);
+    }
+}
+
+/// A version's `check` file: each blob's length and hash (u64 LE each) in
+/// blob order, then the hash of all that, so a torn file is told too.
+fn check_bytes(sums: &[Sum]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sums.len() * 16 + 8);
+    for (len, hash) in sums {
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&hash.to_le_bytes());
+    }
+    let seal = fnv(FNV_OFFSET, &out);
+    out.extend_from_slice(&seal.to_le_bytes());
+    out
+}
+
+fn parse_check(bytes: &[u8]) -> Option<Vec<Sum>> {
+    let (body, seal) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
+    if body.len() % 16 != 0 || fnv(FNV_OFFSET, body) != u64::from_le_bytes(seal.try_into().ok()?) {
+        return None;
+    }
+    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+    Some(body.chunks_exact(16).map(|c| (word(&c[..8]), word(&c[8..]))).collect())
+}
+
+/// Whether the files of version `dir`, which has `blobs` blobs, are what
+/// its `check` file says. A version from before that file existed has
+/// none and passes; a missing or short blob, or one of other bytes (what a
+/// crash of the host leaves of data it had not written), does not.
+fn intact(dir: &Path, blobs: usize) -> std::io::Result<bool> {
+    let bytes = match std::fs::read(dir.join(CHECK)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let Some(sums) = parse_check(&bytes).filter(|s| s.len() == blobs) else {
+        return Ok(false);
+    };
+    for (i, want) in sums.iter().enumerate() {
+        match file_sum(&dir.join(i.to_string())) {
+            Ok(got) if got == *want => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// [`intact`], read once per version and process.
+fn whole(dir: &Path, blobs: usize) -> std::io::Result<bool> {
+    if whole_set().contains(dir) {
+        return Ok(true);
+    }
+    let matches = intact(dir, blobs)?;
+    if matches {
+        whole_set().insert(dir.to_path_buf());
+    }
+    Ok(matches)
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -107,9 +216,7 @@ fn decode(file: &str) -> Option<String> {
 /// The container's folder: its name made safe, cut short, then `~` and a
 /// hash of the exact name (64-bit FNV-1a, stable across builds).
 fn container_dir(root: &Path, name: &str) -> PathBuf {
-    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-    });
+    let hash = fnv(FNV_OFFSET, name.as_bytes());
     let mut readable = file_name(name);
     readable.truncate(READABLE); // ASCII only
     root.join(format!("{readable}~{hash:016x}"))
@@ -153,6 +260,16 @@ impl Version {
         let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
         let blobs = self.blobs.iter().enumerate();
         blobs.map(|(i, n)| (n.clone(), size(i))).collect()
+    }
+
+    /// The length and hash of each blob: from the `check` file, or, for a
+    /// version from before it, by reading the blobs.
+    fn sums(&self) -> std::io::Result<Vec<Sum>> {
+        let kept = std::fs::read(self.dir.join(CHECK)).ok();
+        if let Some(sums) = kept.and_then(|b| parse_check(&b)).filter(|s| s.len() == self.blobs.len()) {
+            return Ok(sums);
+        }
+        (0..self.blobs.len()).map(|i| file_sum(&self.blob(i))).collect()
     }
 }
 
@@ -202,10 +319,12 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     Ok(Some((name, display, blobs)))
 }
 
-/// The container's newest readable committed version, if any. Removes what
-/// a crash left: unfinished versions, and versions older than that one.
-/// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it.
+/// The container's newest readable committed version, if any. Removes
+/// unfinished versions, which a crash leaves; the versions older than the
+/// one it takes are removed once that one is flushed ([`flush::finish`]).
+/// An unreadable newer folder (a stray, a broken manifest, a version torn
+/// by a crash of the host) is neither taken nor removed, and never costs
+/// the version below it.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
@@ -225,13 +344,18 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     if committed.is_empty() {
         return Ok(None);
     }
+    let mut torn = Vec::new();
     for (at, &number) in committed.iter().enumerate() {
         let version = dir.join(format!("v{number}"));
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
-        for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+        if !whole(&version, blobs.len())? {
+            torn.push(number);
+            continue;
+        }
+        if at + 1 < committed.len() {
+            flush::finish(dir, number);
         }
         return Ok(Some(Version {
             dir: version,
@@ -241,11 +365,36 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             blobs,
         }));
     }
+    if torn.len() == committed.len() {
+        // All of them are torn: no save of this container reached the
+        // disk, so there is none; the next one starts it again.
+        for number in torn {
+            std::fs::remove_dir_all(dir.join(format!("v{number}")))?;
+        }
+        return Ok(None);
+    }
     // Versions exist but none reads: keep them all, and refuse.
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         "no save version has a readable manifest",
     ))
+}
+
+/// Removes the committed versions of the container in `dir` below
+/// `number`, if that one is still there. Called under the saves lock, once
+/// version `number` is on the disk: until then the older one is the save
+/// that survives a crash of the host.
+fn remove_below(dir: &Path, number: u64) {
+    if !dir.join(format!("v{number}")).is_dir() {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let older = version_number(&entry.file_name().to_string_lossy()).is_some_and(|n| n < number);
+        if older && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+            whole_set().remove(&entry.path());
+        }
+    }
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -264,13 +413,16 @@ fn step() {
     tests::crash_point();
 }
 
-/// A blob of a new version: new data, or the previous version's file.
+/// A blob of a new version: new data, or the previous version's file and
+/// its length and hash.
 enum Source<'a> {
     Data(&'a [u8]),
-    Kept(PathBuf),
+    Kept(PathBuf, Sum),
 }
 
-/// Writes version `number` of the container in `dir` and commits it.
+/// Writes version `number` of the container in `dir` and commits it. Writes
+/// nothing through to the disk: the caller makes the version durable, see
+/// [`flush`].
 fn commit(
     dir: &Path,
     number: u64,
@@ -283,26 +435,33 @@ fn commit(
         std::fs::remove_dir_all(&staged)?;
     }
     std::fs::create_dir_all(&staged)?;
-    let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(data)?;
-        file.sync_all()
-    };
+    let mut sums = Vec::with_capacity(blobs.len());
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
         match source {
-            Source::Data(data) => write(path, data)?,
+            Source::Data(data) => {
+                std::fs::write(&path, data)?;
+                sums.push(sum_of(data));
+            }
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+            Source::Kept(from, sum) => {
+                std::fs::hard_link(from, &path).or_else(|_| std::fs::write(&path, std::fs::read(from)?))?;
+                sums.push(*sum);
             }
         }
         step();
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    std::fs::write(staged.join(MANIFEST), manifest(name, display, &names))?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    // After a crash of the host this file tells whether the others reached
+    // the disk whole; the rename below is journaled after it, so a version
+    // that is there at all has the file, torn or not.
+    std::fs::write(staged.join(CHECK), check_bytes(&sums))?;
+    step();
+    let version = dir.join(format!("v{number}"));
+    std::fs::rename(&staged, &version)?;
+    whole_set().insert(version);
     step();
     Ok(())
 }
@@ -355,6 +514,8 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .collect();
         commit(&dir, 1, name, &display, &sources).ok()?;
     }
+    // The old layout goes only once the new one is on the disk.
+    flush::make_durable(&current_named(&dir, name).ok()??.dir).ok()?;
     std::fs::remove_dir_all(old).ok()?;
     tracing::info!(container = name, "game save moved to the versioned layout");
     Some(dir)
@@ -461,6 +622,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        let began = std::time::Instant::now();
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -471,12 +633,16 @@ impl Update {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
         }
+        let sums = match current.as_ref().map(Version::sums).transpose() {
+            Ok(sums) => sums.unwrap_or_default(),
+            Err(e) => return io_error(&self.dir, &e),
+        };
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
             .iter()
             .flat_map(|v| {
-                let kept = v.blobs.iter().enumerate();
-                kept.map(|(i, n)| (n.as_str(), Source::Kept(v.blob(i))))
+                let kept = v.blobs.iter().zip(&sums).enumerate();
+                kept.map(|(i, (n, sum))| (n.as_str(), Source::Kept(v.blob(i), *sum)))
             })
             .collect();
         for (name, data) in &self.changes {
@@ -490,7 +656,7 @@ impl Update {
             .iter()
             .map(|(_, s)| match s {
                 Source::Data(d) => d.len(),
-                Source::Kept(_) => 0,
+                Source::Kept(..) => 0,
             })
             .sum();
         if written > MAX_UPDATE {
@@ -512,19 +678,23 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
-        // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
-            step();
-        }
+        // Visible now. The flush, and with it the removal of the old
+        // version, follow in the background; a crash before leaves both.
+        flush::finish(&self.dir, number);
+        step();
+        let ms = began.elapsed().as_millis();
+        tracing::info!(version = number, blobs = blobs.len(), bytes = written, ms, "game save committed");
         S_OK
     }
 }
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
     let dir = container_dir(root, name);
+    // Before the lock, which the flush needs to finish: Windows does not
+    // rename a folder with a file open in it.
+    flush::cancel(&dir);
+    let _saves = saves_lock();
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
@@ -533,9 +703,19 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
     step();
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    let mut renamed = std::fs::rename(&dir, &gone);
+    // A flush that began after `cancel` has files open for its length.
+    for _ in 0..100 {
+        if !matches!(&renamed, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        renamed = std::fs::rename(&dir, &gone);
+    }
+    if let Err(e) = renamed {
         return io_error(&dir, &e);
     }
+    whole_set().retain(|version| !version.starts_with(&dir));
     step();
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
@@ -975,7 +1155,7 @@ static VTABLE: Methods<30> = Methods([
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufRead;
+    use std::io::{BufRead, Write as _};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -1018,7 +1198,8 @@ mod tests {
         assert_eq!(no_room(mb, 0, 0, mb), None);
     }
 
-    fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
+    /// Submits an update of `Slot`; the flush behind it is not waited for.
+    fn submit(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
         Update {
             name: "Slot".into(),
             dir: container_dir(root, "Slot"),
@@ -1029,6 +1210,13 @@ mod tests {
                 .collect(),
         }
         .submit()
+    }
+
+    /// [`submit`], then the flush and the removal of the old version.
+    fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
+        let hr = submit(root, display, changes);
+        flush::settle();
+        hr
     }
 
     /// The container `Slot`: display name and blobs.
@@ -1107,6 +1295,171 @@ mod tests {
         }
     }
 
+    /// The call returns with the new version visible and nothing flushed,
+    /// the old version still in place; the flush follows, then the old
+    /// version goes. Flushing in the call stalled the title for 1.5 s on a
+    /// busy virtual disk.
+    #[test]
+    fn a_save_returns_before_the_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+
+        let gate = flush::hooks::hold();
+        let flushed = flush::hooks::flushed_under(root);
+        let changes = [("a", Some("new a")), ("b", None), ("c", Some("new c"))];
+        assert_eq!(submit(root, "two", &changes), S_OK);
+        let new = Some(("two".into(), vec![("a".into(), "new a".into()), ("c".into(), "new c".into())]));
+        assert_eq!(state(root), new, "not visible at once");
+        assert_eq!(flush::hooks::flushed_under(root), flushed, "flushed in the call");
+        assert!(slot.join("v1").is_dir(), "the old version went before the new one was flushed");
+
+        drop(gate);
+        flush::settle();
+        assert!(flush::hooks::flushed_under(root) > flushed, "never flushed");
+        assert!(!slot.join("v1").exists(), "the old version stayed");
+        assert_eq!(state(root), new);
+    }
+
+    /// What a crash of the whole host can leave of a version whose files
+    /// had not reached the disk: it is not taken, the save before it is
+    /// read and kept, and the next update goes above it.
+    #[test]
+    fn a_version_torn_by_a_host_crash_is_not_taken() {
+        type Tear = fn(&Path);
+        let tears: [(&str, Tear); 5] = [
+            ("zeros", |v| std::fs::write(v.join("0"), [0u8; 5]).unwrap()),
+            ("short", |v| std::fs::write(v.join("1"), b"ne").unwrap()),
+            ("missing blob", |v| std::fs::remove_file(v.join("0")).unwrap()),
+            ("zeroed check", |v| std::fs::write(v.join(CHECK), [0u8; 40]).unwrap()),
+            ("short check", |v| std::fs::write(v.join(CHECK), [1u8; 3]).unwrap()),
+        ];
+        for (what, tear) in tears {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let slot = container_dir(root, "Slot");
+            assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+
+            let blobs = [("a", Source::Data(b"new a")), ("c", Source::Data(b"new c"))];
+            commit(&slot, 2, "Slot", "two", &blobs).unwrap();
+            tear(&slot.join("v2"));
+            whole_set().remove(&slot.join("v2")); // the process after the crash has not seen it
+
+            assert_eq!(state(root), old_state(), "{what}: read");
+            assert!(slot.join("v1").is_dir(), "{what}: v1 was removed");
+            assert!(slot.join("v2").is_dir(), "{what}: the torn version was removed at once");
+
+            assert_eq!(update(root, "three", &[("b", Some("b 3"))]), S_OK, "{what}: update");
+            assert!(slot.join("v3").is_dir(), "{what}: the update did not go above v2");
+            let after = Some(("three".into(), vec![("a".into(), "old a".into()), ("b".into(), "b 3".into())]));
+            assert_eq!(state(root), after, "{what}: after the update");
+            assert!(!slot.join("v1").exists() && !slot.join("v2").exists(), "{what}: garbage stayed");
+        }
+    }
+
+    /// A container whose only version is torn has no save; the next update
+    /// starts it again.
+    #[test]
+    fn a_torn_first_version_is_no_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        commit(&slot, 1, "Slot", "one", &[("a", Source::Data(b"old a"))]).unwrap();
+        std::fs::write(slot.join("v1").join("0"), [0u8; 5]).unwrap();
+        whole_set().remove(&slot.join("v1"));
+
+        assert_eq!(state(root), None);
+        assert!(!slot.join("v1").exists());
+        assert_eq!(update(root, "one", &[("a", Some("again"))]), S_OK);
+        assert_eq!(state(root), Some(("one".into(), vec![("a".into(), "again".into())])));
+    }
+
+    /// A version from before the `check` file is taken as it is, and the
+    /// next one covers its kept blobs too, so a torn kept blob is told.
+    #[test]
+    fn a_version_without_a_check_file_is_taken_and_its_blobs_are_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        std::fs::remove_file(slot.join("v1").join(CHECK)).unwrap();
+        whole_set().remove(&slot.join("v1"));
+        assert_eq!(state(root), old_state());
+
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+        let v = current_named(&slot, "Slot").unwrap().unwrap();
+        assert_eq!(v.sums().unwrap(), [sum_of(b"new a"), sum_of(b"old b")]);
+        assert!(intact(&v.dir, 2).unwrap());
+        std::fs::write(v.blob(1), b"old X").unwrap(); // the kept blob, torn
+        assert!(!intact(&v.dir, 2).unwrap());
+    }
+
+    #[test]
+    fn the_check_file_tells_a_torn_one() {
+        let sums = [sum_of(b"hello"), sum_of(b""), sum_of(&[7u8; 5000])];
+        let bytes = check_bytes(&sums);
+        assert_eq!(parse_check(&bytes), Some(sums.to_vec()));
+        assert_eq!(parse_check(&check_bytes(&[])), Some(Vec::new()));
+        assert_eq!(parse_check(&[]), None);
+        assert_eq!(parse_check(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(parse_check(&[0u8; 40]), None);
+        let mut flipped = bytes.clone();
+        flipped[3] ^= 1;
+        assert_eq!(parse_check(&flipped), None);
+        // The hash is FNV-1a, which the container folders are named by.
+        assert_eq!(fnv(FNV_OFFSET, b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    /// A deletion right after an update: the flush may have files of the
+    /// container open, and Windows does not rename a folder with one open.
+    #[test]
+    fn a_deletion_after_an_update_waits_for_the_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..40 {
+            assert_eq!(submit(root, "one", &[("a", Some("data")), ("b", Some("more data"))]), S_OK, "{i}");
+            assert_eq!(delete(root, "Slot"), S_OK, "{i}");
+            assert_eq!(state(root), None, "{i}");
+        }
+        flush::settle();
+    }
+
+    /// A deletion begins with `flush::cancel`, which waits for a flush under
+    /// way in the container: the flush may have a file of it open, and
+    /// Windows does not rename a folder with a file open in it.
+    #[test]
+    fn a_deletion_waits_for_the_flush_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        let held = flush::hooks::hold_open(&slot);
+        assert_eq!(submit(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let came = std::time::Instant::now();
+        while !flush::hooks::stopped() {
+            assert!(
+                came.elapsed() < std::time::Duration::from_secs(30),
+                "the flush never came to a file of the container"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (done, cancelled) = std::sync::mpsc::channel();
+        let under_way = slot.clone();
+        std::thread::spawn(move || {
+            flush::cancel(&under_way);
+            let _ = done.send(());
+        });
+        assert!(
+            cancelled.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "cancel returned while the flush was under way"
+        );
+        drop(held);
+        cancelled.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(delete(root, "Slot"), S_OK);
+        assert_eq!(state(root), None);
+        flush::settle();
+    }
+
     /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
     /// file) is copied into the new version with its exact bytes.
     #[cfg(windows)]
@@ -1134,6 +1487,7 @@ mod tests {
             vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
         );
         assert_eq!(state(root), Some(new));
+        flush::settle();
         assert!(!old_b.exists());
         assert_eq!(std::fs::read(links.path().join("0")).unwrap(), b"old b");
     }
@@ -1199,6 +1553,11 @@ mod tests {
         std::fs::write(old.join(".display"), b"Chapter 1").unwrap();
         let p = Provider::open(saves.path(), Some("scid")).unwrap();
         assert!(!old.exists());
+        // The old layout went only once its new version was on the disk.
+        assert!(
+            flush::hooks::flushed_under(&p.root) > 0,
+            "the old layout went before its new version was flushed"
+        );
         let c = p.container("Player");
         let blobs = read(&c, None).unwrap();
         assert_eq!(
