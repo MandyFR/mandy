@@ -818,6 +818,33 @@ foreach ($entry in (Read-SettingsFile (Join-Path (Split-Path $root) 'beta-defaul
     if (-not $settings.ContainsKey($entry.Key)) { $settings[$entry.Key] = $entry.Value; $betaApplied += "$($entry.Key)=$($entry.Value)" }
 }
 if ($betaApplied) { Write-Host "Beta defaults (beta-defaults.txt; a value you set yourself wins): $($betaApplied -join ', ')" }
+# Leonida: LEONIDA_RT_QUALITY=auto|low|medium|high|ultra (-More, the F1 menu's file or the environment; off by default): the
+# title's ray-traced shadows at that quality, the sun's and the lamps' never below Medium (leonida-loader
+# title_settings.rs writes them into the title's settings block at each apply; after the dilih fork, GPL-3.0). The
+# title's rays then run on the card's ray-tracing cores, as with -HardwareRT.
+$rtQuality = if ($settings.ContainsKey('LEONIDA_RT_QUALITY')) { "$($settings.LEONIDA_RT_QUALITY)" } else { "$env:LEONIDA_RT_QUALITY" }
+$rtQuality = $rtQuality.Trim().ToLowerInvariant()
+# auto: off on cards of 8 GB or less (an RTX 4070 Laptop, 2026-12-08: the Medium floor took 14.8 to 11.4-11.9
+# frames/s, 1 GB more of shared GPU memory and three times the frames over 100 ms), medium above; off when the card's
+# memory is unknown.
+if ($rtQuality -eq 'auto') {
+    $rtQuality = if ($vram -gt [uint64](8.5 * 1GB)) { 'medium' } else { 'off' }
+    Write-Host "Ray tracing quality auto: $rtQuality ($([math]::Round($vram / 1GB, 1)) GB card)."
+    if ($rtQuality -eq 'off') { $settings.Remove('LEONIDA_RT_QUALITY') }
+}
+if ($rtQuality -in 'low', 'medium', 'high', 'ultra') {
+    $settings.LEONIDA_RT_QUALITY = $rtQuality
+    if ($settings.LEONIDA_HW_RT -ne '1') {
+        $settings.LEONIDA_HW_RT = '1'; $settings.LEONIDA_AMBIENT = '0'; $settings.Remove('LEONIDA_AMBIENT_MOST')
+        $settings.LEONIDA_RT_RESOLVE = '1'; $settings.LEONIDA_ACTIVATE_RAYS = '1'
+        # The rays-off path's every-ray-a-miss, and -RayTracing's own builder, which -HardwareRT replaces too.
+        $settings.Remove('LEONIDA_BVH_MISS'); $settings.Remove('LEONIDA_BVH_BUILDER')
+    }
+    Write-Host "Ray tracing quality: $rtQuality (sun and lamp shadows Medium at least), on the card's ray-tracing cores."
+} elseif ($rtQuality -and $rtQuality -notin 'off', '0') {
+    Write-Host "LEONIDA_RT_QUALITY=$rtQuality is not off, auto, low, medium, high or ultra: ray tracing stays as the other settings say."
+    $settings.Remove('LEONIDA_RT_QUALITY')
+}
 # Beta branch only (BETA.md, #3403): the relay off on AMD cards. The play set above says LEONIDA_RELAY=2 on every card,
 # and a value set always wins in the runtime (shadow.rs, relay_wanted), so #3403's AMD default could never act: when an
 # AMD card is among the cards the title may run on (-Adapter's, else all) and nobody chose the relay (-Quality, -More or
@@ -1147,6 +1174,7 @@ if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LE
 if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') { $extras += ", FSR frame generation 2x ($($settings.LEONIDA_FSR_FRAMEGEN))" }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
 if ($settings.LEONIDA_HW_RT -eq '1') { $extras += ', hardware ray tracing (trial)' }
+if ($settings.LEONIDA_RT_QUALITY -in 'low', 'medium', 'high', 'ultra') { $extras += " at $($settings.LEONIDA_RT_QUALITY) quality" }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {
     $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }

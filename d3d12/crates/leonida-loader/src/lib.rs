@@ -94,6 +94,9 @@ pub mod upscaler_reset;
 // Leonida: LEONIDA_TEX_EVENTS=check, the title's texture streaming events counted (texture events, phase 0).
 #[cfg(windows)]
 pub mod mip_counts;
+// Leonida: LEONIDA_RT_QUALITY, the title's ray-traced shadows at a chosen quality (its settings block, at each apply).
+#[cfg(windows)]
+pub mod title_settings;
 // Leonida: LEONIDA_VIEW_FINISH_GUARD, the view finish job spared objects the frame's instance map lacks.
 #[cfg(windows)]
 pub mod view_finish_guard;

@@ -753,10 +753,15 @@ commits taken from elsewhere name the commit and its author.
 - **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
   known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (larp-DILIH, GPL-3.0): the NVIDIA
-  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`).
+  driver shader cache's views taken out of the working set (`LEONIDA_DRIVER_CACHE_TRIM`); for the title's ray-traced
+  shadow quality (`LEONIDA_RT_QUALITY`, `leonida-loader/src/title_settings.rs`), the sun's Medium floor
+  (`crates/larp-hle/src/settings.rs`) and the preset table (`launcher/Launcher.cs`), written anew here (the lamps
+  also held at Medium).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (GPL-3.0-or-later), by gamingwithhomie and cnf:
-  the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue,
-  with the owner's written agreement to credit them here and in no file header.
+  the title memory kept by the title's own announcements (`LEONIDA_EVENT_MEMORY`), including the heap's copy queue;
+  for `LEONIDA_RT_QUALITY` (`leonida-loader/src/title_settings.rs`, written anew here), the settings block's apply
+  function, its entry bytes and the ray-tracing fields' offsets (its `crates/larp-game/src/hooks.rs` and
+  `settings.rs`); with the owner's written agreement to credit them here and in no file header.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) by ivall and the XCL team: its decoder of the console
   CPU's instructions (`insn.rs`, unchanged as `leonida-loader/src/console_insn_decode.rs`) and its emulation of
   those a PC's CPU lacks (`eh.rs` `emulate_console_only`, in `console_insn.rs`) are ported here; it was also read
