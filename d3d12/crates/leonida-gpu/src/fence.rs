@@ -107,6 +107,11 @@ impl FenceRef {
         object::add_ref(fence);
         FenceRef(fence as usize)
     }
+    /// A reference that holds nothing: the place a line's entry leaves while
+    /// it is being moved out (never handed out).
+    pub(crate) fn none() -> FenceRef {
+        FenceRef(0)
+    }
     pub(crate) fn this(&self) -> This {
         self.0 as This
     }
@@ -115,7 +120,9 @@ impl FenceRef {
 #[cfg(windows)]
 impl Drop for FenceRef {
     fn drop(&mut self) {
-        release_ref(self.this());
+        if self.0 != 0 {
+            release_ref(self.this());
+        }
     }
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {

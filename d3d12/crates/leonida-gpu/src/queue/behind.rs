@@ -52,6 +52,8 @@ use std::time::{Duration, Instant};
 
 use super::This;
 
+use crate::fence::FenceRef;
+
 /// One thing in the line: what it stands at, if it does, and what it does.
 pub(super) trait Work: Send {
     /// What has to be met before it goes.
@@ -451,12 +453,38 @@ impl<W: Work> Lane<W> {
     }
 }
 
+/// The title's fence calls, put in the line with a reference of the fence's
+/// taken now (when the title calls), so the entry that waits for them keeps it
+/// alive until it goes even if the title releases the fence meanwhile.
+impl Lane<Job> {
+    fn signal_behind(&self, queue: usize, fence: This, value: u64) {
+        let at = fence as usize;
+        self.push_behind(
+            queue,
+            false,
+            Job::Signal(FenceRef::new(fence), value),
+            || {
+                if !crate::host::late_signal(at, value) {
+                    crate::fence::set(at as This, value);
+                }
+            },
+        );
+    }
+
+    fn wait_behind(&self, queue: usize, fence: This, value: u64) {
+        let always = crate::fence::completed(fence) < value;
+        self.push_behind(queue, always, Job::Wait(FenceRef::new(fence), value), || {});
+    }
+}
+
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
 
 /// What the title's queues put in the line.
 enum Job {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value. The lock entry holds
+    /// a reference of its own, so the title releasing the fence right after
+    /// its `Wait` cannot free it before the wait goes.
+    Wait(FenceRef, u64),
     /// A part of a submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
@@ -467,9 +495,17 @@ enum Job {
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
-    /// A signal of the queue's.
-    Signal(usize, u64),
+    Joined(
+        usize,
+        Vec<crate::list::Detached>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<(FenceRef, u64)>,
+    ),
+    /// A signal of the queue's, holding a reference of its own so the title
+    /// releasing the fence right after its `Signal` cannot free it before the
+    /// signal goes.
+    Signal(FenceRef, u64),
     /// Page mappings the title asked for before what follows ([`alias_later`]): the line stands
     /// here until the thread that maps has done them (their number).
     Alias(u64),
@@ -505,7 +541,7 @@ impl Work for Job {
 
     fn ask(&self) -> Option<Ask> {
         match self {
-            &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
+            Job::Wait(fence, value) => Some(Ask::Wait(fence.this() as usize, *value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             &Job::Alias(number) => Some(Ask::Alias(number)),
@@ -608,8 +644,12 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+            Job::Wait(fence, value) => {
+                if crate::fence::completed(fence.this()) < *value
+                    && !signals
+                        .iter()
+                        .any(|(f, v)| f.this() == fence.this() && *v >= *value)
+                {
                     return Err(next);
                 }
             }
@@ -622,7 +662,7 @@ impl Work for Job {
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Alias(..) => return Err(next),
         }
-        let taken = std::mem::replace(self, Job::Wait(0, 0));
+        let taken = std::mem::replace(self, Job::Wait(FenceRef::none(), 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
@@ -703,14 +743,14 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
-                    if !crate::host::late_signal(fence, value) {
-                        crate::fence::set(fence as This, value);
+                    if !crate::host::late_signal(fence.this() as usize, value) {
+                        crate::fence::set(fence.this(), value);
                     }
                 }
             }
             Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
-                    crate::fence::set(fence as This, value);
+                if !crate::host::late_signal(fence.this() as usize, value) {
+                    crate::fence::set(fence.this(), value);
                 }
             }
             Job::Present(texture, overlay, shown, presented) => {
@@ -1042,21 +1082,17 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 }
 
 /// A signal of queue `this`: behind what it has in the line; if that is
-/// nothing, behind the flights in the air, or now.
+/// nothing, behind the flights in the air, or now. The reference the line's
+/// entry keeps is taken here, while the title still holds its own.
 pub(super) fn signal(this: This, fence: This, value: u64) {
-    let fence = fence as usize;
-    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
-        if !crate::host::late_signal(fence, value) {
-            crate::fence::set(fence as This, value);
-        }
-    });
+    LANE.signal_behind(this as usize, fence, value);
 }
 
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
-/// the fence is there already.
+/// the fence is there already. As [`signal`], the entry keeps a reference of
+/// the fence's, taken here.
 pub(super) fn wait(this: This, fence: This, value: u64) {
-    let always = crate::fence::completed(fence) < value;
-    LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
+    LANE.wait_behind(this as usize, fence, value);
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
@@ -1275,7 +1311,66 @@ mod tests {
         crate::fence::completed(f as This)
     }
 
-    fn look(lane: &Lane<T>) {
+    /// The title may release a fence right after signalling it on a queue while the
+    /// signal waits behind a submission: the line's entry holds a reference of its own
+    /// until it goes, then gives it back.
+    #[test]
+    fn a_signal_behind_a_submission_keeps_the_fence_until_it_goes() {
+        let lane = Lane::new();
+        let f = fence();
+        let title = f as This;
+        let inspect = FenceRef::new(title);
+        // A submission is in the line: the signal goes behind it.
+        lane.push(1, [Job::Alias(0)]);
+        lane.signal_behind(1, title, 5);
+        assert_eq!(
+            crate::object::refs(title),
+            3,
+            "the title, the line's entry, and this test"
+        );
+        crate::fence::release_ref(title);
+        assert_eq!(
+            crate::object::refs(title),
+            2,
+            "the line keeps the fence alive"
+        );
+        look(&lane);
+        assert_eq!(crate::fence::completed(title), 5);
+        assert_eq!(
+            crate::object::refs(title),
+            1,
+            "only this test's reference is left"
+        );
+        drop(inspect);
+    }
+
+    /// As [`a_signal_behind_a_submission_keeps_the_fence_until_it_goes`], for a wait.
+    #[test]
+    fn a_wait_behind_a_submission_keeps_the_fence_until_it_goes() {
+        let lane = Lane::new();
+        let f = fence();
+        let title = f as This;
+        let inspect = FenceRef::new(title);
+        lane.push(1, [Job::Alias(0)]);
+        lane.wait_behind(1, title, 7);
+        assert_eq!(crate::object::refs(title), 3);
+        crate::fence::release_ref(title);
+        assert_eq!(
+            crate::object::refs(title),
+            2,
+            "the wait keeps the fence alive"
+        );
+        crate::fence::set(title, 7);
+        look(&lane);
+        assert_eq!(
+            crate::object::refs(title),
+            1,
+            "only this test's reference is left"
+        );
+        drop(inspect);
+    }
+
+    fn look<W: Work>(lane: &Lane<W>) {
         let limit = lane.lock().next;
         lane.look(limit);
     }
