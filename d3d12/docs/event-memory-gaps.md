@@ -701,7 +701,13 @@ Where ours differs:
   (`event_copyback::card_written`, see "The front end's replacements" under the readback objects): without it a texture
   the card writes reads the arena or the copy the title asks for, as before.
 - **`LEONIDA_EVENT_STREAM_BUDGET_MB`** is the model's launch option that lowers the title's pool budget (and its ten
-  category budgets in the same ratio), under our name; unset: the title's.
+  category budgets in the same ratio), under our name. Unset, a card with 12 GiB of dedicated memory or less gets
+  `pager::DEFAULT_BUDGET`, 2500 MB today (the title's pool is 6236 MB), and a larger card, or one whose memory is
+  not known, the title's (`pager::default_budget`); the log line says "default for a card of N GB". The kept mip
+  levels' ceiling sees the default as if it were asked for (`mips::kept_limit`). `0` (or any value that is not a
+  positive number) keeps the title's on any card. Measured on an RTX 4070 Laptop 8 GB (08/12): 2500 MB with the
+  raised ceiling gave 21.1 fps and 44 frames over 100 ms against 17 to 18.6 fps and 171 without; a third of the
+  card's memory (about 2222 MB) gave stalls of 2.6 s, hence a fixed figure.
 - **At the releases**: the pieces of buffers that lie in a freed block or slot run are released
   (`pieces::released`) and the texture events hear a GPU block unmapped (`texevents::unmapped`), as the model's. Not
   done: the end of ray-tracing structures named in a freed range (ours has no such registry in the pager's reach).
@@ -747,8 +753,8 @@ existing fix (budget and eviction, alias pool, `LEONIDA_HEAP_TWIN`, the view fin
 - `descriptor`: `mirror_now` is `mirror` (one way of making a slot); `view_slot_returning` is `view_slot_return`;
   `write_mip_view` writes the record and tells the table writes, without making the slot (the next drain does,
   `mirror_now`) and without the model's note of "the slot's own record"; `writing` tells the table writes on drop.
-- `LEONIDA_EVENT_STREAM_BUDGET_MB` (the model's stream budget, `pager::lower_budget`) was already ported, identical;
-  suggested values are in `switches.md`.
+- `LEONIDA_EVENT_STREAM_BUDGET_MB` (the model's stream budget, `pager::lower_budget`) was already ported, identical
+  when set; unset, ours defaults to 2500 MB on cards of 12 GiB or less (above).
 
 ### Not done, with what the first analysis missed
 

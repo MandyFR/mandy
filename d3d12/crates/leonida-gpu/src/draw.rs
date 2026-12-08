@@ -7345,9 +7345,32 @@ impl State {
                             match crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) {
                                 Some(system) => src = system as *const u8,
                                 None => {
+                                    crate::fresh_stats::constant_unread(
+                                        crate::fresh_stats::FROM_WRITTEN_PIECE,
+                                        size,
+                                    );
                                     host.make_null(index);
                                     continue;
                                 }
+                            }
+                        }
+                        // Where the bytes the card holds are the only ones, the copy below reads title
+                        // memory instead: counted per frame with `LEONIDA_FRESH_TABLE_STATS=1`, so that a run
+                        // says how often the card's own path would have to serve them. The three cases are
+                        // exclusive: a written piece has returned above with its own count, and a taken
+                        // buffer is counted as the GPU's before flights are asked.
+                        if crate::fresh_stats::on()
+                            && crate::fresh_stats::from_title_memory(src, address)
+                        {
+                            let (at, len) = (address as usize, size as usize);
+                            // A view that straddles two taken buffers is left out: `in_taken` wants the
+                            // whole range inside one.
+                            if crate::regions::in_taken(at, len) {
+                                crate::fresh_stats::constant_unread(crate::fresh_stats::FROM_OWNED, size);
+                            } else if let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                                && shadow.writes_pending_in(at, at + len)
+                            {
+                                crate::fresh_stats::constant_unread(crate::fresh_stats::FROM_FLIGHTS, size);
                             }
                         }
                         let Some((buffer, gpu)) = list.constants(src, size as usize, slot) else {

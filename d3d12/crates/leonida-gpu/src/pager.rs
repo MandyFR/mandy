@@ -88,7 +88,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -126,9 +126,14 @@ const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
-/// The pool budget the launch asked for, in bytes; 0 for the title's own
+/// The pool budget the launch asked for, in bytes, or the default for the
+/// card once [`lower_budget`] has resolved it; 0 for the title's own
 /// ([`install`], [`lower_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Whether the launch left `LEONIDA_EVENT_STREAM_BUDGET_MB` unset: then a card with 12 GiB of its own memory or less
+/// gets a pool budget of [`DEFAULT_BUDGET`], a larger or unknown card the title's own, and `0` keeps the title's on
+/// any card ([`lower_budget`], [`default_budget`]).
+static UNSET: AtomicBool = AtomicBool::new(false);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`leonida-hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -159,23 +164,98 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 /// in whole 64 KiB pages, if it asked for one: the kept mip levels' ceiling
 /// follows it (`crate::mips`).
 pub(crate) fn asked_budget() -> Option<u64> {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    as_asked(ASKED.load(Relaxed))
+}
+
+/// A budget in bytes as [`asked_budget`] says it: whole 64 KiB pages, none
+/// for 0.
+fn as_asked(bytes: u64) -> Option<u64> {
+    let asked = bytes & !0xFFFF;
     (asked != 0).then_some(asked)
+}
+
+/// The pool budget a card gets when the launch sets no
+/// `LEONIDA_EVENT_STREAM_BUDGET_MB` ([`default_budget`]), below the title's
+/// own 6236 MB. The one place the default's value is set (2500 MB today; not
+/// settled: 3977 MB is a candidate, and a freeze was seen at 2500 MB on an
+/// RTX 4060); the logic and the tests read it from here. On an RTX 4070 Laptop (8 GB) it gave 21.1 fps and 44
+/// frames over 100 ms against 17 to 18.6 fps and 171 without (08/12, with the
+/// kept mip levels' ceiling it raises, `crate::mips`); a third of the card's
+/// memory (about 2222 MB there) gave stalls of 2.6 s, so the default is a
+/// fixed figure, not a share of the card.
+// The pager, and so this default, runs only with the event memory on (`LEONIDA_EVENT_MEMORY=1`, which beta-defaults.txt
+// sets for the beta builds); without it nothing here is asked and the title keeps its own pool.
+const DEFAULT_BUDGET: u64 = 2500 << 20;
+// Never above the title's own pool, 6236 MB.
+const _: () = assert!(DEFAULT_BUDGET < 6236 << 20);
+
+/// The most dedicated memory a card has for [`DEFAULT_BUDGET`] to be its
+/// default: 12 GiB.
+const DEFAULT_UP_TO: u64 = 12 << 30;
+
+/// The default pool budget for a card with `card` bytes of its own memory
+/// (`DedicatedVideoMemory`): [`DEFAULT_BUDGET`] at [`DEFAULT_UP_TO`] or
+/// less, none (the title's own) above it or when the card's memory is not
+/// known (none or 0 reported).
+fn default_budget(card: Option<u64>) -> Option<u64> {
+    card.filter(|&c| c != 0 && c <= DEFAULT_UP_TO).map(|_| DEFAULT_BUDGET)
+}
+
+/// `LEONIDA_EVENT_STREAM_BUDGET_MB` as [`install`] takes it: `None` unset
+/// (or empty), so the card's default applies ([`default_budget`]); `Some(0)`
+/// for a value that is not a positive number of MB (`0`, `off`), the
+/// title's own budget; otherwise the budget in bytes.
+pub fn parse_budget(value: Option<&str>) -> Option<u64> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(value.parse::<u64>().ok().map_or(0, |mb| mb.saturating_mul(1 << 20)))
+}
+
+/// The budget the pool gets, in bytes (0: the title's own), from what the
+/// launch asked for ([`parse_budget`]) and the card's own memory, asked only
+/// when the launch set nothing; with the card's memory when it is the
+/// card's default.
+fn resolve_budget(asked: Option<u64>, card: impl FnOnce() -> Option<u64>) -> (u64, Option<u64>) {
+    match asked {
+        Some(bytes) => (bytes, None),
+        None => {
+            let card = card();
+            default_budget(card).map_or((0, None), |b| (b, card))
+        }
+    }
+}
+
+/// The card's own memory, in bytes, if known.
+#[cfg(not(test))]
+fn card_memory() -> Option<u64> {
+    crate::host::host().and_then(|h| h.card_memory())
+}
+
+/// No device in unit tests: the card's memory is not known.
+#[cfg(test)]
+fn card_memory() -> Option<u64> {
+    None
 }
 
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
-/// place of the title's ([`lower_budget`]). Call before the title runs.
+/// place of the title's ([`lower_budget`]), as [`parse_budget`] reads it
+/// (`None`: unset, the card's default). Call before the title runs.
 pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
     ASKED.store(budget.unwrap_or(0), Relaxed);
+    UNSET.store(budget.is_none(), Relaxed);
 }
 
 /// The budget the launch asked for (`LEONIDA_EVENT_STREAM_BUDGET_MB`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// ratio; unset, a card with 12 GiB of its own memory or less gets
+/// [`DEFAULT_BUDGET`] ([`default_budget`]), seen by the kept mip levels' ceiling as if asked
+/// for (`crate::mips`), and `0` keeps the title's on any card.
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (the pager's budget setter: the pool's and one for each
@@ -195,10 +275,29 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
+    let mut defaulted = None;
+    if UNSET.swap(false, Relaxed) {
+        let (bytes, card) = resolve_budget(None, card_memory);
+        ASKED.store(bytes, Relaxed);
+        defaulted = card;
+        if card.is_none() {
+            tracing::info!(
+                "streamed memory: no LEONIDA_EVENT_STREAM_BUDGET_MB and no default for this card (over 12 GB or not \
+                 known): the title's pool budget stays"
+            );
+        }
+    }
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     if asked == 0 {
         return;
     }
+    let source = defaulted.map_or_else(
+        || "LEONIDA_EVENT_STREAM_BUDGET_MB".to_owned(),
+        |card| {
+            let gb = (card + (1 << 29)) >> 30;
+            format!("default for a card of {gb} GB; LEONIDA_EVENT_STREAM_BUDGET_MB=0 keeps the title's")
+        },
+    );
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
@@ -206,32 +305,48 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (LEONIDA_EVENT_STREAM_BUDGET_MB) is not below the title's, which stays"
+            "streamed memory: the budget asked for ({source}) is not below the title's, which stays"
         );
         return;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    let mut before = [0u64; CATEGORIES];
+    for (i, budget) in before.iter_mut().enumerate() {
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        *budget = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+    }
+    let after = lowered(own, asked, before);
+    for (i, &budget) in after.iter().enumerate() {
+        // SAFETY: the title's ten budgets, as above.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(budget) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    let mb = |budgets: &[u64; CATEGORIES]| {
+        budgets.iter().map(|&b| format!("{:.1}", b as f64 / 1048576.0)).collect::<Vec<_>>().join(", ")
+    };
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (LEONIDA_EVENT_STREAM_BUDGET_MB), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
-        mb(0),
-        mb(1)
+        source,
+        mb(&before),
+        mb(&after)
     );
+}
+
+/// The category budgets `categories` become when the launch's pool budget `asked` takes the place
+/// of the title's `own`: each in the same ratio, rounded down to 64 KiB, as the title counts its use
+/// (a small page is refused where the use equals the budget). The pool itself becomes `asked`; that
+/// `own` is not zero and `asked` is below it is [`lower_budget`]'s to check, so this stays a function
+/// of numbers, tested without a title (`tests::lowered_*`).
+fn lowered(own: u64, asked: u64, categories: [u64; CATEGORIES]) -> [u64; CATEGORIES] {
+    let mut lowered = [0u64; CATEGORIES];
+    for (at, &budget) in categories.iter().enumerate() {
+        lowered[at] = ((u128::from(budget) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+    }
+    lowered
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1059,6 +1174,64 @@ pub(crate) fn committed() -> u64 {
 mod tests {
     use super::*;
 
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_card_of_twelve_gib_or_less_gets_the_default_budget_when_none_is_asked_for() {
+        let unasked = |card: Option<u64>| resolve_budget(None, || card);
+        // An 8 GB card (as it reports itself, a little under 8 GiB) and one of 12 GiB.
+        assert_eq!(unasked(Some(8188 * MIB)), (DEFAULT_BUDGET, Some(8188 * MIB)));
+        assert_eq!(unasked(Some(8 * GIB)), (DEFAULT_BUDGET, Some(8 * GIB)));
+        assert_eq!(unasked(Some(12 * GIB)), (DEFAULT_BUDGET, Some(12 * GIB)));
+        // Above 12 GiB, or the card's memory not known: the title's own.
+        assert_eq!(unasked(Some(12 * GIB + 1)), (0, None));
+        assert_eq!(unasked(Some(16 * GIB)), (0, None));
+        assert_eq!(unasked(None), (0, None));
+        assert_eq!(unasked(Some(0)), (0, None));
+    }
+
+    #[test]
+    fn an_explicit_budget_wins_over_the_cards_default() {
+        let card_never_asked = || -> Option<u64> { panic!("the card is asked only when nothing is set") };
+        assert_eq!(resolve_budget(Some(4000 * MIB), card_never_asked), (4000 * MIB, None));
+        // 0 (or off) keeps the title's even on a small card.
+        assert_eq!(resolve_budget(Some(0), card_never_asked), (0, None));
+        assert_eq!(resolve_budget(parse_budget(Some("0")), || Some(8 * GIB)), (0, None));
+        assert_eq!(resolve_budget(parse_budget(Some("off")), || Some(8 * GIB)), (0, None));
+        assert_eq!(resolve_budget(parse_budget(Some("3000")), || Some(8 * GIB)), (3000 * MIB, None));
+        assert_eq!(resolve_budget(parse_budget(None), || Some(8 * GIB)), (DEFAULT_BUDGET, Some(8 * GIB)));
+    }
+
+    #[test]
+    fn the_variable_reads_unset_off_or_megabytes() {
+        assert_eq!(parse_budget(None), None);
+        assert_eq!(parse_budget(Some("")), None);
+        assert_eq!(parse_budget(Some("  ")), None);
+        assert_eq!(parse_budget(Some("0")), Some(0));
+        assert_eq!(parse_budget(Some("off")), Some(0));
+        assert_eq!(parse_budget(Some("-1")), Some(0));
+        assert_eq!(parse_budget(Some(" 2500 ")), Some(2500 * MIB));
+        assert_eq!(parse_budget(Some("18446744073709551615")), Some(u64::MAX));
+    }
+
+    #[test]
+    fn the_kept_mips_ceiling_sees_the_default_as_the_same_value_set_explicitly() {
+        let (defaulted, _) = resolve_budget(None, || Some(8 * GIB));
+        let set = format!("{}", DEFAULT_BUDGET / MIB);
+        let (explicit, _) = resolve_budget(parse_budget(Some(&set)), || None);
+        assert_eq!(as_asked(defaulted), Some(DEFAULT_BUDGET));
+        assert_eq!(as_asked(defaulted), as_asked(explicit));
+        // An 8 GB card's target: the ceiling is the budget's, not the model's (280 MiB).
+        let target = 6720 * MIB;
+        let ceiling = crate::mips::kept_limit(target, None, as_asked(defaulted));
+        assert_eq!(ceiling, crate::mips::kept_limit(target, None, as_asked(explicit)));
+        assert_ne!(ceiling, crate::mips::kept_limit(target, None, None));
+        // Off or a large card: the model's ceiling.
+        assert_eq!(as_asked(resolve_budget(None, || Some(16 * GIB)).0), None);
+        assert_eq!(as_asked(resolve_budget(Some(0), || None).0), None);
+    }
+
     #[test]
     fn a_buddy_gives_the_lowest_block_and_joins_what_comes_back() {
         let mut b = Buddy::new(8);
@@ -1194,5 +1367,30 @@ mod tests {
         // SAFETY: as above.
         assert!(!unsafe { alloc_map(refused.as_mut_ptr().cast()) });
         assert_eq!(STARVED.load(Relaxed) & 0xff, 1);
+    }
+
+    /// The category budgets a run showed (SH-B2500: a `-SeriesX` profile's pool of 6236 MB, a launch
+    /// asking for 2500 MB) worked out in 64 KiB pages: the same ratio, rounded down.
+    #[test]
+    fn lowered_categories_keep_the_ratio_in_64_kib_pages() {
+        const MIB: u64 = 1 << 20;
+        let before = [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(|mb| mb * MIB);
+        let after = lowered(6236 * MIB, 2500 * MIB, before).map(|b| b / 65536);
+        // (The run's line, in MB: 743.6, 98.6, 80.1, 32.1, 40.1, 25.6, 3.2, 25.6, 0.4, 0.0.)
+        assert_eq!(after, [11898, 1577, 1282, 513, 641, 410, 51, 410, 6, 0]);
+    }
+
+    /// Every budget comes back a whole number of the title's 64 KiB pages, none is ever raised, and one
+    /// so small that its share is under a page becomes none.
+    #[test]
+    fn lowered_categories_are_pages_and_never_raised() {
+        let before = [0, 100 << 10, 1 << 20, 6236 << 20, 0, 0, 0, 0, 0, 0];
+        let after = lowered(6236 << 20, 2500 << 20, before);
+        assert_eq!(after[0], 0, "none stays none");
+        assert_eq!(after[1], 0, "40 KiB of a 64 KiB page is none");
+        assert!(after.iter().all(|&b| b % 65536 == 0), "{after:?}");
+        for (i, &was) in before.iter().enumerate() {
+            assert!(after[i] <= was, "raised budget {i}: {was} -> {}", after[i]);
+        }
     }
 }
