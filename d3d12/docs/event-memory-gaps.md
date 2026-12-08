@@ -1258,10 +1258,11 @@ A/B can justify it; until one does, the default stays the model's path.
 - Order: the runs are the copy queue's (`runs`), with one barrier between two and none per row; the two queues signal
   the one fence, and a send to the other queue than the last send's first waits for it (one wait a change of queue), so
   `behind` is unchanged. `behind_tiles` now asks the queue of the next send to wait for the tile mappings, whichever it
-  is, at that send.
+  is, at that send; as before, nothing before the copy queue is made.
 - Checks: rows past the card's last word or their source's are refused and counted (0 by construction);
-  `LEONIDA_HEAP_SCATTER=check` reads the rows' bytes back about once a second and counts those that differ (0 needed
-  before any default change).
+  `LEONIDA_HEAP_SCATTER=check` reads the card's words around the fed heap's copies back before a send and after it,
+  about once a second, and compares them with the copies' bytes (not the rows'): bytes a copy writes that differ, and
+  bytes beside the copies that changed, are counted (0 needed before any default change).
 - Not done: the rows' card time in `LEONIDA_CARD_TIMES` (its clocks are the host's two queues'; a third queue needs its
   own), the variant on the host queue, a size above which a copy stays a copy, and a faster shader (shifted words,
   `Load4` where source and place agree on 16).

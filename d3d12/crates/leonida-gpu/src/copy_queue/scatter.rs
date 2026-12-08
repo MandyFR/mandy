@@ -21,9 +21,10 @@ use windows::core::s;
 /// that the word's other bytes (another row's of the run, or the card's) stay. It loads only the one or two words of
 /// the source that hold the bytes it needs (`ByteAddressBuffer` reads whole words at multiples of 4), and never a word
 /// outside those that hold the row's bytes. The root views have no bounds: a row past the card's last word or its
-/// source's writes and reads nothing (the CPU refuses those already, [`plan`]).
+/// source's writes and reads nothing (the CPU refuses those already, [`plan`]). The sources are declared volatile: the
+/// CPU goes on writing other parts of the arenas while a dispatch reads them.
 pub(super) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0, flags = DATA_VOLATILE), SRV(t1, flags = DATA_VOLATILE), SRV(t2, flags = DATA_VOLATILE), SRV(t3, flags = DATA_VOLATILE), SRV(t4), UAV(u0)"
 // The dispatch's rows, from `first` (one group a row); the card's bytes and each source's, taken down to 4.
 cbuffer Part : register(b0) { uint first; uint rows; uint card_bytes; uint unused; uint4 source_bytes; };
 ByteAddressBuffer src0 : register(t0);
@@ -197,7 +198,8 @@ pub(super) enum Kept {
     /// buffer would be written as a copy's destination and as unordered access between two boundaries.
     Own,
     /// Another class's copy writes the card buffer, or the copies of the fed heap go to two buffers, or a buffer is
-    /// past 32-bit offsets. None of these is expected.
+    /// past 32-bit offsets (the card within a chunk of them: the shader's loop must not wrap). None of these is
+    /// expected.
     Other,
 }
 
@@ -273,7 +275,7 @@ pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths:
     }
     let card = kept().find(|it| it.heap).map(|it| it.to);
     if kept().any(|it| it.heap != (Some(it.to) == card))
-        || card_bytes > u64::from(u32::MAX)
+        || card_bytes > u64::from(u32::MAX) - CHUNK
         || widths.iter().any(|&w| w > u64::from(u32::MAX))
     {
         return Err(Kept::Other);
@@ -332,11 +334,18 @@ pub(super) fn plan(items: &[Item], runs: &[Vec<usize>], card_bytes: u64, widths:
     Ok(plan)
 }
 
-/// The card's ranges `rows` write, merged where they meet or touch, `(place, length)` each, in order of place: what
-/// the check reads back (`LEONIDA_HEAP_SCATTER=check`).
-pub(super) fn written(rows: &[Row]) -> Vec<(u64, u64)> {
-    let mut spans: Vec<(u64, u64)> =
-        rows.iter().map(|r| (u64::from(r.dst), u64::from(r.dst) + u64::from(r.len))).collect();
+/// The card's ranges the check reads back for the fed heap's copies `copies` (`(place, length)` each, in queue
+/// order): each copy's bytes widened to whole words, and one word more on each side, inside the card's first
+/// `card_bytes` (taken down to 4); merged where they meet or touch, `(place, length)` each, in order of place. Read before
+/// the send and after it, the words around the copies show a byte written where no copy writes.
+pub(super) fn check_ranges(copies: &[(u64, u64)], card_bytes: u64) -> Vec<(u64, u64)> {
+    let end = card_bytes & !3;
+    let mut spans: Vec<(u64, u64)> = copies
+        .iter()
+        .filter(|&&(_, len)| len != 0)
+        .map(|&(at, len)| ((at & !3).saturating_sub(4), ((at + len).next_multiple_of(4) + 4).min(end)))
+        .filter(|&(from, to)| from < to)
+        .collect();
     spans.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
     for (from, to) in spans {
@@ -348,66 +357,113 @@ pub(super) fn written(rows: &[Row]) -> Vec<(u64, u64)> {
     merged.into_iter().map(|(from, to)| (from, to - from)).collect()
 }
 
-/// The bytes the card holds in `ranges` ([`written`], one after the other) once `rows` have run in order (a later row's
-/// bytes over an earlier one's, as the runs keep them): each row's bytes are `bytes(row)`.
-pub(super) fn expected<'b>(rows: &[Row], ranges: &[(u64, u64)], mut bytes: impl FnMut(&Row) -> &'b [u8]) -> Vec<u8> {
+/// What the card holds in `ranges` ([`check_ranges`], one after the other) once `copies` have run in queue order (a
+/// later copy's bytes over an earlier one's): each copy's bytes are `bytes(i)`, of copy `i`. With, for each byte,
+/// whether a copy writes it: a byte none writes must be as it was before the send. Built from the copies, not from
+/// the rows, so that the check also sees a row that reads the wrong source or writes the wrong place.
+pub(super) fn expected<'b>(
+    copies: &[(u64, u64)],
+    ranges: &[(u64, u64)],
+    mut bytes: impl FnMut(usize) -> &'b [u8],
+) -> (Vec<u8>, Vec<bool>) {
     let mut packed = Vec::with_capacity(ranges.len());
     let mut total = 0;
     for &(_, len) in ranges {
         packed.push(total);
         total += len;
     }
-    let mut out = vec![0u8; total as usize];
-    for row in rows {
-        let dst = u64::from(row.dst);
-        // The range that holds the row (each row lies inside one).
-        let i = ranges.partition_point(|&(place, len)| place + len <= dst);
-        let at = (packed[i] + dst - ranges[i].0) as usize;
-        out[at..at + row.len as usize].copy_from_slice(bytes(row));
+    let (mut out, mut held) = (vec![0u8; total as usize], vec![false; total as usize]);
+    for (i, &(place, len)) in copies.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        // The range that holds the copy (each lies inside one).
+        let r = ranges.partition_point(|&(from, n)| from + n <= place);
+        let at = (packed[r] + place - ranges[r].0) as usize;
+        out[at..at + len as usize].copy_from_slice(bytes(i));
+        held[at..at + len as usize].fill(true);
     }
-    out
+    (out, held)
 }
 
-/// The bytes of `got` that differ from `expected`'s, and the place of the first.
-pub(super) fn differing(expected: &[u8], got: &[u8]) -> (u64, Option<usize>) {
-    let mut first = None;
-    let mut n = 0;
-    for (i, (a, b)) in expected.iter().zip(got).enumerate() {
-        if a != b {
-            n += 1;
-            first.get_or_insert(i);
+/// The check's comparison of what the card held before the send and after it with [`expected`]'s bytes and which of
+/// them a copy writes: the bytes a copy writes that differ from its bytes, the bytes no copy writes that changed, and
+/// the place of the first of either.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Compared {
+    pub(super) differing: u64,
+    pub(super) beside: u64,
+    pub(super) first: Option<usize>,
+}
+
+/// [`Compared`] of `before` and `after` (the read-backs) with `expected` and `held` ([`expected`]).
+pub(super) fn compare(before: &[u8], after: &[u8], expected: &[u8], held: &[bool]) -> Compared {
+    let mut seen = Compared::default();
+    for (i, (((&was, &now), &want), &written)) in before.iter().zip(after).zip(expected).zip(held).enumerate() {
+        if written && now != want {
+            seen.differing += 1;
+        } else if !written && now != was {
+            seen.beside += 1;
+        } else {
+            continue;
         }
+        seen.first.get_or_insert(i);
     }
-    (n, first)
+    seen
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The check's ranges are the rows' merged where they meet or touch, and its bytes the rows' last writes: a later
-    /// row's bytes over an earlier one's.
+    /// The check reads the copies' bytes widened to whole words and one word more on each side, inside the card (taken
+    /// down to 4), merged where they meet or touch.
     #[test]
-    fn the_checks_ranges_and_bytes_are_the_rows_last_writes() {
-        let sources: [Vec<u8>; 2] = [(0..64).collect(), (100..228).map(|b| b as u8).collect()];
-        let rows = [
-            Row { src: 0, dst: 10, len: 5, source: 0 },
-            Row { src: 100, dst: 12, len: 6, source: 1 },
-            Row { src: 7, dst: 30, len: 2, source: 0 },
-            Row { src: 20, dst: 18, len: 2, source: 0 },
-        ];
-        let ranges = written(&rows);
-        assert_eq!(ranges, [(10, 10), (30, 2)]);
-        let bytes = expected(&rows, &ranges, |r| &sources[r.source as usize][r.src as usize..(r.src + r.len) as usize]);
-        let one = &sources[1];
-        assert_eq!(bytes, [0, 1, one[100], one[101], one[102], one[103], one[104], one[105], 20, 21, 7, 8]);
+    fn the_checks_ranges_are_the_copies_words_and_one_more_on_each_side() {
+        assert_eq!(check_ranges(&[(10, 5)], 1 << 16), [(4, 16)]);
+        assert_eq!(check_ranges(&[(10, 5), (12, 6), (30, 2), (60, 1)], 1 << 16), [(4, 32), (56, 12)]);
+        assert_eq!(check_ranges(&[(2, 3), (61, 2)], 66), [(0, 12), (56, 8)], "inside the card's words");
+        assert_eq!(check_ranges(&[(40, 8), (16, 8)], 1 << 16), [(12, 16), (36, 16)], "in order of place");
     }
 
-    /// The bytes that differ are counted, with the place of the first.
+    /// The check's bytes are the copies' last writes, from the copies in queue order (a later copy's over an earlier
+    /// one's), and the bytes around them are marked as written by none.
     #[test]
-    fn differing_bytes_are_counted_with_the_first() {
-        assert_eq!(differing(&[1, 2, 3, 4], &[1, 2, 3, 4]), (0, None));
-        assert_eq!(differing(&[1, 2, 3, 4], &[1, 9, 3, 8]), (2, Some(1)));
+    fn the_checks_bytes_are_the_copies_last_writes_and_the_rest_is_marked_unwritten() {
+        let sources: [Vec<u8>; 3] = [(0..64).collect(), (100..164).collect(), (200..216).collect()];
+        let copies = [(10, 5), (12, 6), (30, 2)];
+        let ranges = check_ranges(&copies, 1 << 16);
+        assert_eq!(ranges, [(4, 32)]);
+        let from = [(0, 0), (1, 10), (2, 3)];
+        let (bytes, held) = expected(&copies, &ranges, |i| {
+            let (source, at) = from[i];
+            &sources[source][at..at + copies[i].1 as usize]
+        });
+        let mut want = vec![0u8; 32];
+        let mut written = vec![false; 32];
+        for (i, &(at, len)) in copies.iter().enumerate() {
+            let (source, from) = from[i];
+            for b in 0..len as usize {
+                want[at as usize - 4 + b] = sources[source][from + b];
+                written[at as usize - 4 + b] = true;
+            }
+        }
+        assert_eq!(bytes, want);
+        assert_eq!(held, written);
+        assert_eq!(&bytes[6..14], &[0, 1, 110, 111, 112, 113, 114, 115], "the later copy over the earlier one");
+    }
+
+    /// The comparison counts a byte a copy writes that differs from its bytes, and a byte no copy writes that changed
+    /// from before the send; the first place is the first of either.
+    #[test]
+    fn the_comparison_counts_wrong_bytes_and_bytes_written_beside_the_copies() {
+        let before = [9, 9, 9, 9, 9, 9];
+        let expected = [0, 1, 2, 3, 0, 0];
+        let held = [false, true, true, true, false, false];
+        assert_eq!(compare(&before, &[9, 1, 2, 3, 9, 9], &expected, &held), Compared::default());
+        assert_eq!(compare(&before, &[9, 1, 7, 3, 9, 9], &expected, &held), Compared { differing: 1, beside: 0, first: Some(2) });
+        assert_eq!(compare(&before, &[8, 1, 2, 3, 9, 5], &expected, &held), Compared { differing: 0, beside: 2, first: Some(0) });
+        assert_eq!(compare(&before, &[9, 1, 2, 4, 9, 0], &expected, &held), Compared { differing: 1, beside: 1, first: Some(3) });
     }
 
     /// xorshift, as `super::super::tests::runs_match_the_straightforward_rule_over_random_cases`.
@@ -641,6 +697,9 @@ mod tests {
         let two_cards = Item { to: 9, ..heap(0, 0, 128, 64) };
         assert_eq!(plan(&[heap(0, 0, 0, 64), two_cards], &[vec![0, 1]], card, &[1 << 20]).err(), Some(Kept::Other));
         assert_eq!(plan(&[heap(0, 0, 0, 64)], &[vec![0]], 1 << 32, &[1 << 20]).err(), Some(Kept::Other), "past 32 bits");
+        // The shader's loop steps 256 bytes a word at a time: a card within a chunk of 2^32 could wrap it.
+        let near = u64::from(u32::MAX) - CHUNK + 1;
+        assert_eq!(plan(&[heap(0, 0, 0, 64)], &[vec![0]], near, &[1 << 20]).err(), Some(Kept::Other), "a chunk from 2^32");
         let fine = plan(&[heap(0, 0, 0, 64), heap(0, 64, 64, 64)], &[vec![0, 1]], card, &[1 << 20]).expect("rows");
         assert_eq!((fine.copies, fine.rows.len(), fine.dispatches), (2, 2, 1));
     }

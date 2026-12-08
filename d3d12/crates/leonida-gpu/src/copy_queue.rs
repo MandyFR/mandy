@@ -242,8 +242,9 @@ pub(crate) enum Kind {
 /// as rows; sends with copies of the fed heap that went as copies, because one came from an upload buffer of its own,
 /// for another reason ([`scatter::Kept`]), or with no pass or compute queue made; the copies taken as rows, the rows
 /// and their bytes; dispatches; barriers between runs in those sends; words written in part; rows refused; bytes of
-/// rows written to the tables; changes of queue between two sends; bytes the check compared and those that differed.
-static SCATTER: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// rows written to the tables; changes of queue between two sends; bytes the check compared, those a copy writes that
+/// differed from its bytes, and those around the copies that no copy writes and that changed.
+static SCATTER: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 const S_SENDS: usize = 0;
 const S_KEPT_OWN: usize = 1;
 const S_KEPT_OTHER: usize = 2;
@@ -259,6 +260,7 @@ const S_TABLE: usize = 11;
 const S_CHANGES: usize = 12;
 const S_CHECKED: usize = 13;
 const S_DIFFERING: usize = 14;
+const S_BESIDE: usize = 15;
 
 /// Since the last line: per [`crate::host::CopyClass`], the copies the copy queue was sent and their bytes (the
 /// model's `COPY_COUNTS` by class).
@@ -831,12 +833,25 @@ fn send_on(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Ki
         return false;
     }
     count(RUNS, all.len() as u64);
-    let (kind, mut steps, scatter) = choose(q, copies, all, asked);
+    let (kind, steps, scatter) = choose(q, copies, all, asked);
+    send_chosen(device, q, number, copies, kind, steps, scatter.as_ref())
+}
+
+/// [`send_on`] once the queue, the steps and the rows are chosen ([`choose`]).
+fn send_chosen(
+    device: &ID3D12Device,
+    q: &Queue,
+    number: u64,
+    copies: &[CopyRef<'_>],
+    kind: Kind,
+    mut steps: Vec<Step>,
+    scatter: Option<&Scatter<'_>>,
+) -> bool {
     let Some(queue) = q.of(kind) else { return false };
     turn(q, queue, kind);
     let finished = crate::host::finished_submission();
     let mut recorders = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
-    let sent = record(device, q, queue, number, finished, &mut recorders, copies, kind, &mut steps, scatter.as_ref());
+    let sent = record(device, q, queue, number, finished, &mut recorders, copies, kind, &mut steps, scatter);
     drop(recorders);
     match sent {
         Ok(()) => {
@@ -853,7 +868,8 @@ fn send_on(device: &ID3D12Device, number: u64, copies: &[CopyRef<'_>], asked: Ki
 /// asked for ([`behind_tiles`]).
 fn turn(q: &Queue, queue: &ID3D12CommandQueue, kind: Kind) {
     let before = q.last.swap(kind as u8, Ordering::AcqRel);
-    if before != kind as u8 {
+    // (Before the first send the last queue is the copy queue, which was sent nothing.)
+    if before != kind as u8 && (q.sent.load(Ordering::Acquire) != 0 || q.unsignalled.load(Ordering::Acquire)) {
         if q.unsignalled.swap(false, Ordering::AcqRel) {
             let other = if before == Kind::Compute as u8 { Kind::Compute } else { Kind::Copy };
             if let Some(other) = q.of(other) {
@@ -875,8 +891,9 @@ fn turn(q: &Queue, queue: &ID3D12CommandQueue, kind: Kind) {
 
 /// `steps` recorded and sent to `queue`, of `kind`, for submission `number`: in one list where the list takes a
 /// barrier between runs (a group barrier of the copies' own sync and access, and of the rows' where there are rows),
-/// else in a list for each run. The rows' table goes in the first list's recorder. With the check on, the card's
-/// bytes the rows wrote are read back after them, about once a second ([`check_send`]).
+/// else in a list for each run. The rows' table goes in the first list's recorder. With the check on, about once a
+/// second, the card's bytes around the send's copies are read back before the send's lists and after them
+/// ([`check_begin`], [`check_end`]).
 #[allow(clippy::too_many_arguments)]
 fn record(
     device: &ID3D12Device,
@@ -890,6 +907,11 @@ fn record(
     steps: &mut [Step],
     scatter: Option<&Scatter<'_>>,
 ) -> windows::core::Result<()> {
+    // (Its list is sent before any recorder is taken for the send's.)
+    let check = match scatter {
+        Some(s) if checking() => check_begin(device, queue, number, finished, recorders, copies, s)?,
+        _ => None,
+    };
     let mut at = recorder(device, recorders, finished, kind)?;
     let table = match scatter {
         Some(s) => table_with(device, &mut recorders[at], &s.rows)?,
@@ -971,71 +993,40 @@ fn record(
             CLASS_COUNTS[at].fetch_add(n, Ordering::Relaxed);
         }
     }
-    if let Some(s) = scatter
-        && checking()
-    {
-        check_send(device, q, queue, number, finished, recorders, s)?;
+    if let (Some(s), Some(check)) = (scatter, check) {
+        check_end(device, q, queue, number, finished, recorders, s, check)?;
     }
     Ok(())
 }
 
-/// `LEONIDA_HEAP_SCATTER=check`: about once a second, a send of rows reads the card's bytes they wrote back, and once
-/// the fence has passed that send, a signal compares them with the rows' ([`compare`]): "differing" in the line must
-/// stay 0. Read once.
+/// `LEONIDA_HEAP_SCATTER=check`: about once a second, a send of rows reads the card's bytes around the fed heap's
+/// copies back before its lists and after them, and once the fence has passed that send, a signal compares them with
+/// the copies' bytes ([`compare`]): "differing" and "beside" in the line must stay 0. Read once.
 fn checking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LEONIDA_HEAP_SCATTER").is_ok_and(|v| v == "check"))
 }
 
-/// A read-back of the card's bytes a send's rows wrote (`ranges`, packed one after the other), the bytes the rows
-/// hold there, and the fence value after which the read-back holds them.
+/// The card's bytes in `ranges` (packed one after the other) read back before a send of rows and after it; the bytes
+/// the send's copies put there and which of them a copy writes ([`scatter::expected`]); and the fence value after
+/// which both read-backs hold them.
 struct Check {
-    readback: ID3D12Resource,
+    before: ID3D12Resource,
+    after: ID3D12Resource,
     ranges: Vec<(u64, u64)>,
     expected: Vec<u8>,
+    held: Vec<bool>,
     value: u64,
 }
 
-// SAFETY: a D3D12 object (free-threaded) and plain data.
+// SAFETY: D3D12 objects (free-threaded) and plain data.
 unsafe impl Send for Check {}
 
 /// The check waiting for its fence, and when the last was sent.
 static CHECK: Mutex<(Option<Check>, Option<Instant>)> = Mutex::new((None, None));
 
-/// [`checking`]: where no check waits and the last is a second old, the card's ranges `s`'s rows wrote are copied
-/// into a read-back buffer by a list of their own on `queue`, after the send's (whose writes its boundary makes
-/// seen), and the bytes the rows hold there are taken from their sources now.
-#[allow(clippy::too_many_arguments)]
-fn check_send(
-    device: &ID3D12Device,
-    q: &Queue,
-    queue: &ID3D12CommandQueue,
-    number: u64,
-    finished: u64,
-    recorders: &mut Vec<Recorder>,
-    s: &Scatter<'_>,
-) -> windows::core::Result<()> {
-    let mut check = CHECK.lock().unwrap_or_else(|e| e.into_inner());
-    if check.0.is_some() || check.1.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
-        return Ok(());
-    }
-    let ranges = scatter::written(&s.rows);
-    let total: u64 = ranges.iter().map(|&(_, len)| len).sum();
-    let mut mapped: Vec<*const u8> = Vec::with_capacity(s.sources.len());
-    for &(source, bytes) in &s.sources {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: an upload buffer, mapped for reading its first `bytes` (its rows' bytes are inside them).
-        unsafe { source.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut data))? };
-        mapped.push(data.cast_const().cast());
-    }
-    let expected = scatter::expected(&s.rows, &ranges, |row| {
-        // SAFETY: the row's bytes lie inside its source's mapping (`scatter::plan` refused the others).
-        unsafe { std::slice::from_raw_parts(mapped[row.source as usize].add(row.src as usize), row.len as usize) }
-    });
-    for &(source, _) in &s.sources {
-        // SAFETY: mapped above; nothing was written.
-        unsafe { source.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
-    }
+/// A read-back buffer of `bytes`.
+fn read_back_buffer(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain descriptions that outlive the call.
     unsafe {
@@ -1044,7 +1035,7 @@ fn check_send(
             D3D12_HEAP_FLAG_NONE,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: total.max(1),
+                Width: bytes.max(1),
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -1057,14 +1048,28 @@ fn check_send(
             &mut made,
         )?;
     }
-    let readback = made.ok_or_else(windows::core::Error::empty)?;
+    made.ok_or_else(windows::core::Error::empty)
+}
+
+/// The card's `ranges` copied into `into`, packed, by a list of their own sent to `queue` for submission `number`
+/// (the card is promoted to a copy's source by its first copy: it is common at a boundary).
+#[allow(clippy::too_many_arguments)]
+fn read_back_into(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    number: u64,
+    finished: u64,
+    recorders: &mut Vec<Recorder>,
+    card: &ID3D12Resource,
+    ranges: &[(u64, u64)],
+    into: &ID3D12Resource,
+) -> windows::core::Result<()> {
     let at = recorder(device, recorders, finished, Kind::Compute)?;
     let list = recorders[at].list.clone();
     let mut packed = 0;
-    for &(place, len) in &ranges {
-        // SAFETY: an open list; the card buffer lives until `number` has finished, the read-back until compared;
-        // the card is promoted to a copy's source at its first copy (it is common at a boundary).
-        unsafe { list.CopyBufferRegion(&readback, packed, s.card, place, len) };
+    for &(place, len) in ranges {
+        // SAFETY: an open list; the card lives until `number` has finished, the read-back until compared.
+        unsafe { list.CopyBufferRegion(into, packed, card, place, len) };
         packed += len;
     }
     // SAFETY: the list is open and recorded; a closed list of the queue's type.
@@ -1073,14 +1078,89 @@ fn check_send(
         queue.ExecuteCommandLists(&[Some(list.cast()?)]);
     }
     recorders[at].sent_in = number;
-    // The value the next signal gives, behind this send.
-    let value = q.sent.load(Ordering::Acquire) + 1;
-    *check = (Some(Check { readback, ranges, expected, value }), Some(Instant::now()));
     Ok(())
 }
 
-/// [`checking`]: the check waiting, once the fence has passed its value, compared and counted (a warning, once, at
-/// the first byte that differed).
+/// [`checking`], before a send of rows `s`: where no check waits and the last is a second old, the card's bytes around
+/// the send's copies of the fed heap ([`scatter::check_ranges`]) are read back before the send's lists, and the bytes
+/// the copies put there are taken from the copies' sources now, in queue order ([`scatter::expected`]: from the
+/// copies, not the rows). `None` where no check is due, or where a copy lies past its source or the card (its rows
+/// are refused and counted).
+#[allow(clippy::too_many_arguments)]
+fn check_begin(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    number: u64,
+    finished: u64,
+    recorders: &mut Vec<Recorder>,
+    copies: &[CopyRef<'_>],
+    s: &Scatter<'_>,
+) -> windows::core::Result<Option<Check>> {
+    let mut state = CHECK.lock().unwrap_or_else(|e| e.into_inner());
+    if state.0.is_some() || state.1.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+        return Ok(None);
+    }
+    let heap: Vec<&CopyRef<'_>> =
+        copies.iter().filter(|c| c.class == CopyClass::Heap && c.to.as_raw() == s.card.as_raw()).collect();
+    let card_bytes = u64::from(s.card_bytes);
+    // The sources, each mapped once for reading, with its bytes.
+    let mut mapped: Vec<(&ID3D12Resource, *const u8, u64)> = Vec::new();
+    for c in &heap {
+        if mapped.iter().any(|(m, ..)| m.as_raw() == c.from.as_raw()) {
+            continue;
+        }
+        let bytes = width(c.from);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer, mapped for reading whole.
+        unsafe { c.from.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut data))? };
+        mapped.push((c.from, data.cast_const().cast(), bytes));
+    }
+    let source = |c: &CopyRef<'_>| mapped.iter().find(|(m, ..)| m.as_raw() == c.from.as_raw()).map(|&(_, at, bytes)| (at, bytes));
+    let inside =
+        heap.iter().all(|&c| c.at + c.len <= card_bytes && source(c).is_some_and(|(_, bytes)| c.offset + c.len <= bytes));
+    let made = inside.then(|| {
+        let places: Vec<(u64, u64)> = heap.iter().map(|c| (c.at, c.len)).collect();
+        let ranges = scatter::check_ranges(&places, card_bytes);
+        let (expected, held) = scatter::expected(&places, &ranges, |i| {
+            let (at, _) = source(heap[i]).expect("mapped above");
+            // SAFETY: inside the source's mapping (`inside`).
+            unsafe { std::slice::from_raw_parts(at.add(heap[i].offset as usize), heap[i].len as usize) }
+        });
+        (ranges, expected, held)
+    });
+    for &(source, ..) in &mapped {
+        // SAFETY: mapped above; nothing was written.
+        unsafe { source.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+    }
+    let Some((ranges, expected, held)) = made else { return Ok(None) };
+    let total = expected.len() as u64;
+    let (before, after) = (read_back_buffer(device, total)?, read_back_buffer(device, total)?);
+    read_back_into(device, queue, number, finished, recorders, s.card, &ranges, &before)?;
+    state.1 = Some(Instant::now());
+    Ok(Some(Check { before, after, ranges, expected, held, value: 0 }))
+}
+
+/// [`check_begin`]'s check, after the send's lists: the second read-back, and the check waits for the fence value the
+/// next signal gives, behind this send.
+#[allow(clippy::too_many_arguments)]
+fn check_end(
+    device: &ID3D12Device,
+    q: &Queue,
+    queue: &ID3D12CommandQueue,
+    number: u64,
+    finished: u64,
+    recorders: &mut Vec<Recorder>,
+    s: &Scatter<'_>,
+    mut check: Check,
+) -> windows::core::Result<()> {
+    read_back_into(device, queue, number, finished, recorders, s.card, &check.ranges, &check.after)?;
+    check.value = q.sent.load(Ordering::Acquire) + 1;
+    CHECK.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(check);
+    Ok(())
+}
+
+/// [`checking`]: the check waiting, once the fence has passed its value, compared ([`scatter::compare`]) and counted
+/// (a warning, once, at the first byte that differed or changed).
 fn compare(q: &Queue) {
     let landed = {
         let mut check = CHECK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1090,19 +1170,23 @@ fn compare(q: &Queue) {
     };
     let Some(c) = landed else { return };
     let len = c.expected.len();
-    let mut data = std::ptr::null_mut();
-    // SAFETY: a read-back buffer of at least `len` bytes, which the card is done with.
-    if unsafe { c.readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: len }), Some(&mut data)) }.is_err() {
-        return;
-    }
-    // SAFETY: its mapping, `len` bytes.
-    let got = unsafe { std::slice::from_raw_parts(data.cast_const().cast::<u8>(), len) };
-    let (differing, first) = scatter::differing(&c.expected, got);
-    // SAFETY: mapped above; nothing was written.
-    unsafe { c.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+    let read = |buffer: &ID3D12Resource| -> Option<Vec<u8>> {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of at least `len` bytes, which the card is done with; its mapping, `len` bytes;
+        // nothing was written.
+        unsafe {
+            buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: len }), Some(&mut data)).ok()?;
+            let bytes = std::slice::from_raw_parts(data.cast_const().cast::<u8>(), len).to_vec();
+            buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            Some(bytes)
+        }
+    };
+    let (Some(before), Some(after)) = (read(&c.before), read(&c.after)) else { return };
+    let seen = scatter::compare(&before, &after, &c.expected, &c.held);
     scount(S_CHECKED, len as u64);
-    scount(S_DIFFERING, differing);
-    if let Some(first) = first {
+    scount(S_DIFFERING, seen.differing);
+    scount(S_BESIDE, seen.beside);
+    if let Some(first) = seen.first {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             let (mut packed, mut place) = (0u64, 0u64);
@@ -1114,8 +1198,10 @@ fn compare(q: &Queue) {
                 packed += n;
             }
             tracing::warn!(
-                "the fed graphics heap's rows: {differing} of {len} bytes read back differ from the rows', the first at \
-                 {place:#x} of the card buffer (LEONIDA_HEAP_SCATTER=check, said once)"
+                "the fed graphics heap's rows: of {len} bytes read back, {} differ from the copies' and {} beside them \
+                 changed, the first at {place:#x} of the card buffer (LEONIDA_HEAP_SCATTER=check, said once)",
+                seen.differing,
+                seen.beside
             );
         }
     }
@@ -1157,7 +1243,7 @@ fn dispatch(list: &ID3D12GraphicsCommandList, s: &Scatter<'_>, table: u64, first
 
 /// The scatter's part of the frame line ([`line`]): `c` the counts of [`SCATTER`] over `frames`; nothing where they
 /// are all 0 (the switch off).
-fn scatter_words(c: &[u64; 15], frames: f64) -> String {
+fn scatter_words(c: &[u64; 16], frames: f64) -> String {
     if c.iter().all(|&v| v == 0) {
         return String::new();
     }
@@ -1166,7 +1252,8 @@ fn scatter_words(c: &[u64; 15], frames: f64) -> String {
         "; as rows (LEONIDA_HEAP_SCATTER), per frame: {:.1} sends of rows, {:.1} kept as copies ({:.1} for an upload \
          buffer of its own, {:.1} for another reason, {:.1} with no pass), {:.0} copies as {:.0} rows ({:.2} MB) in \
          {:.1} dispatches, {:.1} barriers between runs, {:.0} words written in part, {:.2} KB of rows; since the last \
-         line: {} rows refused, {} changes of queue, {} bytes checked, {} of them differing",
+         line: {} rows refused, {} changes of queue, {} bytes checked, {} of them differing, {} beside the copies \
+         changed",
         n(S_SENDS),
         n(S_KEPT_OWN) + n(S_KEPT_OTHER) + n(S_KEPT_PASS),
         n(S_KEPT_OWN),
@@ -1183,6 +1270,7 @@ fn scatter_words(c: &[u64; 15], frames: f64) -> String {
         c[S_CHANGES],
         c[S_CHECKED],
         c[S_DIFFERING],
+        c[S_BESIDE],
     )
 }
 
@@ -1299,7 +1387,7 @@ pub(crate) fn behind(queue: &ID3D12CommandQueue, value: u64) {
 pub(crate) fn line(frames: f64) {
     let c: [u64; 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let k: [u64; 2 * COPY_CLASSES] = std::array::from_fn(|i| CLASS_COUNTS[i].swap(0, Ordering::Relaxed));
-    let rows: [u64; 15] = std::array::from_fn(|i| SCATTER[i].swap(0, Ordering::Relaxed));
+    let rows: [u64; 16] = std::array::from_fn(|i| SCATTER[i].swap(0, Ordering::Relaxed));
     #[cfg(feature = "diagnostics")]
     let taken = crate::heapfeed::taken_since();
     if c.iter().all(|&v| v == 0) || !crate::event_memory::on() {
@@ -1413,10 +1501,12 @@ pub(crate) fn tiles_sent(device: &ID3D12Device, host_queue: &ID3D12CommandQueue)
 
 /// The queue the next send goes to (the copy queue, or the compute queue with the fed heap's copies as rows) runs
 /// nothing sent to it from then on before the host's queue has mapped every chunk of the pieces' buffers whose
-/// mapping was sent so far: the send's queue waits for the mappings' fence ([`tiles_before`]). Under the submission
+/// mapping was sent so far: the send's queue waits for the mappings' fence ([`tiles_before`]). As before the rows,
+/// nothing is asked before the copy queue is made: the send that makes it waits for no mapping. Under the submission
 /// lock, as the sends are.
 pub(crate) fn behind_tiles(device: &ID3D12Device) {
-    let Some(t) = tiles(device) else { return };
+    // As the base: none before the copy queue is made (the send that makes it waits for no mapping).
+    let (Some(t), Some(Some(_))) = (tiles(device), QUEUE.get()) else { return };
     t.wanted.fetch_max(t.sent.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
@@ -2483,16 +2573,17 @@ pub(crate) mod tests {
         pub(crate) changes: u64,
         pub(crate) checked: u64,
         pub(crate) differing: u64,
+        pub(crate) beside: u64,
     }
 
     /// The scatter's counts as they are now ([`SCATTER`]), for [`scattered_since`].
-    pub(crate) fn scattered() -> [u64; 15] {
+    pub(crate) fn scattered() -> [u64; 16] {
         std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed))
     }
 
     /// The scatter's counts since `before` ([`scattered`]).
-    pub(crate) fn scattered_since(before: [u64; 15]) -> Scattered {
-        let d: [u64; 15] = std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed) - before[i]);
+    pub(crate) fn scattered_since(before: [u64; 16]) -> Scattered {
+        let d: [u64; 16] = std::array::from_fn(|i| SCATTER[i].load(Ordering::Relaxed) - before[i]);
         Scattered {
             sends: d[S_SENDS],
             kept_own: d[S_KEPT_OWN],
@@ -2509,6 +2600,7 @@ pub(crate) mod tests {
             changes: d[S_CHANGES],
             checked: d[S_CHECKED],
             differing: d[S_DIFFERING],
+            beside: d[S_BESIDE],
         }
     }
 
@@ -2614,6 +2706,7 @@ pub(crate) mod tests {
         }
         let Some(warp) = crate::inplace::tests::warp() else { return };
         let (gate, value, _buffers) = held_back_on(&warp, Kind::Compute);
+        assert_eq!(scattered_since([0; 16]).changes, 0, "the first send is no change of queue: none went before it");
         let direct = direct_queue(&warp);
         behind(&direct, value);
         // SAFETY: plain creation.
@@ -2686,7 +2779,7 @@ pub(crate) mod tests {
             let back = read_back(&warp, &card, 256);
             assert!(back.iter().all(|&b| b == 0x22), "{first:?} then {then:?}: the later bytes win");
         }
-        assert_eq!(scattered_since([0; 15]).changes, 2, "copy then compute, compute then copy: one change each");
+        assert_eq!(scattered_since([0; 16]).changes, 2, "copy then compute, compute then copy: one change each");
     }
 
     /// A send to the compute queue waits for the tile mappings sent before it, as one to the copy queue does
@@ -2719,9 +2812,10 @@ pub(crate) mod tests {
         run_all();
     }
 
-    /// `LEONIDA_HEAP_SCATTER=check`: a send of rows reads back the card's bytes the rows wrote, and once the fence has
-    /// passed the send, a signal compares them with the rows' (a later row's over an earlier one's): every byte of the
-    /// rows' ranges counted, none differing.
+    /// `LEONIDA_HEAP_SCATTER=check`: a send of rows reads back the card's words around its copies before the send and
+    /// after it, and once the fence has passed the send, a signal compares them with the copies' bytes (a later copy's
+    /// over an earlier one's): the 48 bytes of the words around the copies counted, none differing, none changed beside
+    /// them.
     #[test]
     fn the_check_compares_the_rows_bytes_once_the_fence_has_passed() {
         use crate::host::CopyClass;
@@ -2740,7 +2834,7 @@ pub(crate) mod tests {
         run_all();
         signal(&device);
         let d = scattered_since(before);
-        assert_eq!((d.checked, d.differing), (39, 0), "the rows' 39 bytes compared, none differing");
+        assert_eq!((d.checked, d.differing, d.beside), (48, 0, 0), "96..144 compared, none differing or changed");
     }
 
     /// The scatter's part of the frame line says, per frame, the sends of rows and those kept as copies by why, the
@@ -2748,7 +2842,7 @@ pub(crate) mod tests {
     /// the last line, the rows refused, the changes of queue and the check's bytes. Nothing with the counts all 0.
     #[test]
     fn the_lines_scatter_part_says_the_rows_per_frame_then_what_must_stay_0() {
-        let mut c = [0u64; 15];
+        let mut c = [0u64; 16];
         for (at, n) in [
             (S_SENDS, 4),
             (S_KEPT_OWN, 2),
@@ -2761,6 +2855,7 @@ pub(crate) mod tests {
             (S_TABLE, 512),
             (S_CHANGES, 1),
             (S_CHECKED, 1000),
+            (S_BESIDE, 3),
         ] {
             c[at] = n;
         }
@@ -2769,8 +2864,199 @@ pub(crate) mod tests {
             "; as rows (LEONIDA_HEAP_SCATTER), per frame: 2.0 sends of rows, 1.0 kept as copies (1.0 for an upload \
              buffer of its own, 0.0 for another reason, 0.0 with no pass), 15 copies as 16 rows (1.00 MB) in 3.0 \
              dispatches, 1.0 barriers between runs, 5 words written in part, 0.26 KB of rows; since the last line: 0 \
-             rows refused, 1 changes of queue, 1000 bytes checked, 0 of them differing"
+             rows refused, 1 changes of queue, 1000 bytes checked, 0 of them differing, 3 beside the copies changed"
         );
-        assert_eq!(scatter_words(&[0; 15], 2.0), "");
+        assert_eq!(scatter_words(&[0; 16], 2.0), "");
+    }
+
+    /// A send of the fed heap's copy as one row on the compute queue whose row is first changed by `wrong`, with the
+    /// check on: the check's counts once the fence has passed it.
+    fn check_of_a_wrong_row(wrong: impl FnOnce(&mut Row)) -> Scattered {
+        use crate::host::CopyClass;
+        let Some(device) = crate::inplace::tests::warp() else { panic!("the software adapter") };
+        let Some(q) = queue(&device) else { panic!("the copy queue was made") };
+        let bytes: Vec<u8> = (0..256).map(|i| (i % 251 + 1) as u8).collect();
+        let upload = upload_of(&device, &bytes);
+        let card = warp_uav_buffer(&device, 256);
+        let copies = [CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: true, offset: 0, at: 101, len: 30 }];
+        let all = runs(&[(card.as_raw() as usize, 101, 30)]);
+        let (kind, steps, scatter) = choose(q, &copies, all, Kind::Compute);
+        let Some(mut scatter) = scatter else { panic!("rows") };
+        wrong(&mut scatter.rows[0]);
+        let before = scattered();
+        assert!(send_chosen(&device, q, u64::MAX, &copies, kind, steps, Some(&scatter)));
+        run_all();
+        signal(&device);
+        scattered_since(before)
+    }
+
+    /// `LEONIDA_HEAP_SCATTER=check` sees a row that reads the wrong bytes: a row cut one byte further in its source than
+    /// its copy says writes 30 wrong bytes, and the check counts all 30 (it builds what the card must hold from the
+    /// copies, not from the rows).
+    #[test]
+    fn the_check_counts_a_row_that_reads_the_wrong_bytes() {
+        const NAME: &str = "copy_queue::tests::the_check_counts_a_row_that_reads_the_wrong_bytes";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_HEAP_SCATTER", "check")]);
+        }
+        let d = check_of_a_wrong_row(|row| row.src += 1);
+        assert_eq!((d.checked, d.differing, d.beside), (40, 30, 0), "96..136 read back");
+    }
+
+    /// `LEONIDA_HEAP_SCATTER=check` sees a row that writes the wrong place: a row one byte before its copy's place writes
+    /// a byte no copy writes (changed beside the copies) and leaves the copy's last byte as it was; the check reads the
+    /// words around the copies before the send and after it.
+    #[test]
+    fn the_check_counts_a_row_that_writes_beside_its_copy() {
+        const NAME: &str = "copy_queue::tests::the_check_counts_a_row_that_writes_beside_its_copy";
+        if !crate::shadow::alone::is_child(NAME) {
+            return crate::shadow::alone::run(NAME, &[("LEONIDA_HEAP_SCATTER", "check")]);
+        }
+        let d = check_of_a_wrong_row(|row| row.dst -= 1);
+        assert_eq!((d.checked, d.differing, d.beside), (40, 30, 1), "byte 100 changed beside, 101..131 wrong");
+    }
+
+    /// As the base: the tile mappings a send asks for before the copy queue is made are not waited for by the send that
+    /// makes it (no copy queue to tell yet). The switch off keeps the base's waits exactly; whether the base races
+    /// there is a finding of its own (`scatter-impl.md`), not changed here.
+    #[test]
+    fn as_the_base_the_send_that_makes_the_copy_queue_waits_for_no_tile_mapping() {
+        use crate::host::CopyClass;
+        if !in_a_child("copy_queue::tests::as_the_base_the_send_that_makes_the_copy_queue_waits_for_no_tile_mapping") {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        assert!(QUEUE.get().is_none(), "no copy queue in this process yet");
+        let host = direct_queue(&warp);
+        // SAFETY: plain creation.
+        let gate: ID3D12Fence = unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        // SAFETY: the queue and a fence of the same device.
+        unsafe { host.Wait(&gate, 1) }.expect("the host queue waits for the gate");
+        tiles_sent(&warp, &host);
+        behind_tiles(&warp);
+        let upload = upload_of(&warp, &[7; 256]);
+        let card = warp_buffer(&warp, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 0, at: 0, len: 256 };
+        assert!(send(&warp, u64::MAX, &[copy]));
+        let value = signal(&warp);
+        let Some(Some(q)) = QUEUE.get() else { panic!("the copy queue was made") };
+        let began = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { q.fence.GetCompletedValue() } < value {
+            assert!(began.elapsed().as_secs() < 10, "the send ran without waiting for the mappings, as the base's");
+            std::thread::yield_now();
+        }
+        // SAFETY: the test's own fence.
+        unsafe { gate.Signal(1) }.expect("the gate opens");
+    }
+
+    /// A send to the copy queue (the switch off) waits for the tile mappings sent before it once the copy queue is made
+    /// ([`behind_tiles`], [`tiles_before`]): with the mappings' fence signalled on a host queue held back by a gate, the
+    /// copies do not run before the gate opens.
+    #[test]
+    fn a_send_to_the_copy_queue_waits_for_the_tile_mappings() {
+        use crate::host::CopyClass;
+        if !in_a_child("copy_queue::tests::a_send_to_the_copy_queue_waits_for_the_tile_mappings") {
+            return;
+        }
+        let Some(warp) = crate::inplace::tests::warp() else { return };
+        let Some(q) = queue(&warp) else { panic!("the copy queue was made") };
+        let host = direct_queue(&warp);
+        // SAFETY: plain creation.
+        let gate: ID3D12Fence = unsafe { warp.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        // SAFETY: the queue and a fence of the same device.
+        unsafe { host.Wait(&gate, 1) }.expect("the host queue waits for the gate");
+        tiles_sent(&warp, &host);
+        behind_tiles(&warp);
+        let upload = upload_of(&warp, &[7; 256]);
+        let card = warp_buffer(&warp, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+        let copy = CopyRef { class: CopyClass::Heap, to: &card, from: &upload, arena: false, offset: 0, at: 0, len: 256 };
+        assert!(send_on(&warp, u64::MAX, &[copy], Kind::Copy));
+        let value = signal(&warp);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // SAFETY: a plain query.
+        assert!(unsafe { q.fence.GetCompletedValue() } < value, "the copies wait for the mappings");
+        // SAFETY: the test's own fence.
+        unsafe { gate.Signal(1) }.expect("the gate opens");
+        run_all();
+    }
+
+    /// Six arenas in one send: the rows of the first four sources are one dispatch, those of the last two another
+    /// (whose two empty slots are bound to its first source, with no bytes), and each row reads its own arena: the card
+    /// holds each copy's bytes and nothing else.
+    #[test]
+    fn rows_out_of_six_arenas_each_read_their_own() {
+        use crate::host::CopyClass;
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let pattern = |k: usize| -> Vec<u8> { (0..256).map(|i| ((k * 41 + i) % 251 + 1) as u8).collect() };
+        let uploads: Vec<ID3D12Resource> = (0..6).map(|k| upload_of(&device, &pattern(k))).collect();
+        let card = warp_uav_buffer(&device, 512);
+        let copies: Vec<CopyRef<'_>> = (0..6)
+            .map(|k| CopyRef {
+                class: CopyClass::Heap,
+                to: &card,
+                from: &uploads[k],
+                arena: true,
+                offset: 3 + k as u64,
+                at: 80 * k as u64 + 1,
+                len: 61,
+            })
+            .collect();
+        let before = scattered();
+        assert!(send_on(&device, u64::MAX, &copies, Kind::Compute));
+        let d = scattered_since(before);
+        assert_eq!((d.sends, d.rows, d.dispatches, d.barriers), (1, 6, 2, 0), "two dispatches of one run");
+        run_all();
+        let back = read_back(&device, &card, 512);
+        let mut expected = vec![0u8; 512];
+        for (k, c) in copies.iter().enumerate() {
+            let (from, at, len) = (c.offset as usize, c.at as usize, c.len as usize);
+            expected[at..at + len].copy_from_slice(&pattern(k)[from..from + len]);
+        }
+        assert_eq!(back, expected);
+    }
+
+    /// More rows than the table first made holds (64 KiB, 4,096 rows): 5,000 rows sent with the recorder of an earlier
+    /// send used again, whose table is made larger; every row lands.
+    #[test]
+    fn a_recorders_table_grows_past_64_kib_and_every_row_lands() {
+        use crate::host::CopyClass;
+        if !in_a_child("copy_queue::tests::a_recorders_table_grows_past_64_kib_and_every_row_lands") {
+            return;
+        }
+        let Some(device) = crate::inplace::tests::warp() else { return };
+        let bytes: Vec<u8> = (0..4096).map(|i| (i % 251 + 1) as u8).collect();
+        let upload = upload_of(&device, &bytes);
+        let card = warp_uav_buffer(&device, 5000 * 8);
+        let heap = |i: u64| CopyRef {
+            class: CopyClass::Heap,
+            to: &card,
+            from: &upload,
+            arena: true,
+            offset: (i * 5) % 4000,
+            at: i * 8 + 1,
+            len: 3,
+        };
+        let compute_recorders = || RECORDERS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|r| r.kind == Kind::Compute).count();
+        // Submission 0, which the host counts finished: its recorder is used again once the queue has run it.
+        let first: Vec<CopyRef<'_>> = (0..10).map(heap).collect();
+        assert!(send_on(&device, 0, &first, Kind::Compute));
+        run_all();
+        let made = compute_recorders();
+        let copies: Vec<CopyRef<'_>> = (0..5000).map(heap).collect();
+        let before = scattered();
+        assert!(send_on(&device, 0, &copies, Kind::Compute));
+        let d = scattered_since(before);
+        assert_eq!((d.rows, d.table), (5000, 5000 * 16));
+        assert_eq!(compute_recorders(), made, "the first send's recorder, used again");
+        run_all();
+        let back = read_back(&device, &card, 5000 * 8);
+        let mut expected = vec![0u8; 5000 * 8];
+        for c in &copies {
+            let (from, at, len) = (c.offset as usize, c.at as usize, c.len as usize);
+            expected[at..at + len].copy_from_slice(&bytes[from..from + len]);
+        }
+        assert_eq!(back, expected);
     }
 }
