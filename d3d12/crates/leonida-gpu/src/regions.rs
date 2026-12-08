@@ -227,10 +227,11 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     }
     heaps.push((base, len));
     ANY_WC_HEAP.store(true, Relaxed);
-    tracing::debug!(
+    // Said at info, once per reservation noted (one a run): a release run shows that the heap was seen.
+    tracing::info!(
         base = format_args!("{base:#x}"),
         len = format_args!("{len:#x}"),
-        "write-combined heap: its reservation (its buffers' objects)"
+        "write-combined heap: its reservation noted, for its buffers' objects (LEONIDA_WC_HEAP_SEEN)"
     );
 }
 
@@ -264,6 +265,12 @@ fn coherent(base: usize, len: usize, protect: u32) {
     }
     all.push((base, len));
     ANY_COHERENT.store(true, Relaxed);
+    // Said at info, once per reservation noted (three a run): a release run shows that they were seen.
+    tracing::info!(
+        base = format_args!("{base:#x}"),
+        len = format_args!("{len:#x}"),
+        "GPU coherent reservation noted, for its buffers' objects (LEONIDA_WC_HEAP_SEEN)"
+    );
 }
 
 /// The title reserved `[base, base + len)` with these arguments of `XMemVirtualAlloc` (`crate::title_memory_reserved`),
