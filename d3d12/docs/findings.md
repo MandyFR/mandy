@@ -2488,3 +2488,95 @@ launcher cannot tell which card that is: `-Adapter` may name several, `#N` is th
 PC's memory runs out first (the 16 GB PCs of `d3d12/README.md`), and they stay on the card. With `-HardwareRT` (main
 `5b1fff821`) the 10 GB card stayed over its budget for 190 of 300 s with the windows, for none without them.
 Not measured: 12 GB cards, and 8 GB cards on 32 GB PCs (the rule's guess is that they lack card memory more).
+
+## Memory by class: what the copy layer spends there, and why nothing is moved by class (2026-12-08)
+
+On the console the CPU and the card share one memory. Here the title's memory lives in the PC's RAM, and copies carry
+what the card reads into the card's memory, and what shaders write back. The question this page settles was whether
+that copy layer should be told apart by **class** of memory: the title asks for its ranges with its own flags and
+access bits, so a range says who reaches it, and memory only the CPU reaches need not be watched or copied at all.
+`leonida-hle` keeps the table of those ranges by class and counts what the copy layer does in each
+(`LEONIDA_CLASS_STATS=1` or `check`, off by default; `MEMCLASS_STATS`, `MEMCLASS_COPIES` and `MEMCLASS_CHECK` lines
+every 10 s). `LEONIDA_CLASS_TABLE=1` keeps the table without the counting, for whoever needs the class of an address
+(`leonida_gpu::classes::class_of`, which answers nothing once the snapshots stop: a stale class is a wrong answer).
+Nothing of this changes what is done with the memory.
+
+### The eight classes, and how an address is put in one
+
+The class of a range comes from the two values the title gives it: its XMem `flags` and its console `protect`. The
+console's GPU access bits are `0x800` none, `0x1000` read, `0x2000` read-write, `0x4000` execute, `0x8000`
+execute-read and `0x10000` execute-read-write; `0x20000` is coherence with the CPU's caches, `0x400` write-combined,
+and the flags' low three bits being 3 means graphics memory. The rules are read in this order, first match winning
+(`d3d12/crates/leonida-hle/src/modules/memclass.rs`, `classify`): no access, write-combined, writes (coherent or not),
+execute, then read-only.
+
+| Class | What it means | How it is recognised |
+|---|---|---|
+| `cpu` | only the CPU reaches it | no GPU access bit, and the flags' low bits are not 3 |
+| `noaccess` | graphics memory the GPU is not to touch | `0x800` as the only GPU bit |
+| `gpu_ro` | the GPU reads it, nothing writes it from there | `0x1000`, and nothing above matched |
+| `wc` | the CPU writes it and does not read it | `0x400`, whatever else the bits say (the CPU side is what a copy cares about, so this is read before writes and execute) |
+| `coherent` | the GPU writes it and sees the CPU's caches | a write bit (`0x2000` or `0x10000`) with `0x20000` |
+| `noncoherent_rw` | the GPU writes it, the CPU sees that after flushing its caches | a write bit alone |
+| `commands` | command and argument memory the GPU executes | `0x4000` or `0x8000`, with no write-combining and no write bit |
+| `other` | graphics flags with no GPU access bit, host memory, memory never reserved this way | what is left |
+
+The table is disjoint ranges, split and joined as the title replaces, commits and frees them. The copy layer asks the
+class of an address through a hook (it cannot depend on `leonida-hle`) and splits a range that crosses classes every
+64 KiB; it counts bytes per class and per kind of work: `refresh` (a refresh step), `copy` (title memory taken into a
+host copy), `whole` (copied whole because it is not write-watched), `titlecopy` (the title's own copies and fills the
+submission runs), `land` (what shaders wrote, put back into title memory), `watch` (pages asked of the write-watch)
+and `written` (pages it reported).
+
+### What it costs a frame (2026-12-08)
+
+- **Land plus the Copy of `wc` and `noncoherent_rw` together: 8.1 MB a frame on an RTX 3090** (`LEONIDA_CLASS_STATS=check`,
+  2026-12-08) **and 7.9 MB a frame on an RTX 4070 Laptop** (`=1`, the same day). This is the size of
+  what a per-class placement would have had to take off, and it is small beside the work of watching it.
+- **Decision: the memory is not moved by class.** Moving `wc` and `noncoherent_rw` into a heap of their own would
+  have replaced 8.1 MB of copies a frame with a second copy path per class, and would have left the watching that
+  costs the frame in place (below). The copy layer's time is in what it watches and in copying back what the CPU does
+  not read, not in where the title's memory lies. The class table stays: it is what answers the question, and the
+  copy layer's own counters use it.
+
+### Watching less, not moving: where the time was instead (2026-12-08)
+
+- **12,800 to 14,500 `VirtualQuery` a frame** are asked over views' reservations (counted 2026-12-08; that count was
+  not recorded beside a card). Each one asks the host again what it already answered for the same hole.
+- **`LEONIDA_HOLES_KEPT=all` keeps the answer for a hole instead of asking again: -5 ms on the submitting thread and
+  -1 ms of the frame's median on an RTX 3090** (2026-12-08, n=1 each side). The guard is that a hole filled without a
+  hook goes back through "untold". In review when this was written, and not in this tree: it has no line in
+  [switches.md](switches.md) yet, and it waits for two judges and the 4070, 3090 and 5090 gates.
+- So the axis is how much is watched, not where watched memory lies: a class split would have moved memory the copy
+  layer already handles cheaply (8.1 MB a frame), and what the frame waits for is the asking.
+
+### Tried, and where each stands
+
+- **The graphics heap's twin** (`LEONIDA_HEAP_TWIN=1`, off by default): **lost**. It cost about 40 % of the frame rate
+  on an RTX 3090 (2026-12-04). It stays written down as measured and not worth it, not as a plan.
+- **Lists' scratch memory in the card's memory** (`LEONIDA_SCRATCH_CARD`): **kept**, on by default where the card's
+  budget is 9 GiB or more. The runs that decided it are in this file's 2026-11-29 and 2026-11-30 sections; the
+  counter-case (a 256 MiB pool letting go of every chunk given back, on an RTX 3090)
+  is why its spare chunks are capped to a sixteenth of the card's budget.
+- **Shader writes declared over the GPU read-only parts of a copy** (`LEONIDA_GPU_READ_ONLY_NO_BACK`, on since
+  2026-11-29): **kept**, on. Those parts are left out of what shaders are declared to write; the frame was 0.76 +- 0.72
+  ms shorter without them in turns of 3 s (2026-11-29; that note does not name the card).
+- **The write-combined part of a copy that is not write-combined whole** (`LEONIDA_WC_SUBRANGE_NO_BACK`, on since
+  2026-12-01): **kept**, on. The card and the submitting thread were about 1 ms a frame lighter each (run d317,
+  2026-11-30 to 2026-12-01; that note does not name the card), and a recorded tour showed no tearing new to it.
+- **Shader writes to non-coherent memory** (`LEONIDA_NONCOHERENT_NO_BACK=1`, off by default): **nothing to win**. The
+  control (`LEONIDA_NONCOHERENT_NO_BACK_CHECK=1`, which leaves nothing on the card and counts what would have been)
+  counted no page at all where a shader had written (2026-12-08; that count was not recorded beside a card), so the
+  switch has nothing to leave behind and stays off.
+
+What the three that were kept have in common: they stop copying back memory the CPU never reads, they do not move
+memory to another heap. That is the same axis the holes follow, and it is where the copy layer's milliseconds were.
+
+### PC rules kept
+
+- **No CPU read of the card's own copy of title memory.** A copy carries up what the card reads; nothing brings bytes
+  down from the card's memory into the title's, and a class placed in the card's memory would lose the write-watch's
+  reporting of writes there, so it must not depend on `GetWriteWatch`.
+- **A GPU upload heap falls back into the PC's memory without an error when the card's memory runs short**
+  (reference notes, not measured here). Anything placed by class there must watch `QueryVideoMemoryInfo` and the
+  budget, never a return code.
