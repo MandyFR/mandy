@@ -2,10 +2,10 @@
 //! was seen under (console preset, hardware ray tracing, HDR, upscaler, frame generation), how many runs drew with
 //! it, the longest compile measured for it and whether it was compiled in the game (a draw waited for it) or while
 //! a long frame (over 100 ms) was on screen. The warm-up before the game (`leonida warm`) still makes every
-//! pipeline it made before and the game starts once it is done, as before; with the switch it leaves out only the
-//! list's keys that belong to other settings than the player's ([`Ranker::wanted`]), and makes the others in a
-//! better order ([`Ranker::rank`]): the slow ones and those that stuttered first, then the most drawn, then the
-//! rest of the book in the order it had.
+//! pipeline it made before and the game starts once it is done, as before; with the switch it leaves none out and
+//! only makes them in a better order ([`Ranker::rank`]): the slow ones and those that stuttered first, then the
+//! most drawn, then the rest of the book in the order it had, then the list's keys seen under other settings than
+//! the player's only.
 //!
 //! Only keys travel: `pipeline-tags.txt` (this PC's observations, beside `early-pipelines.txt`) and
 //! `pipeline-list.txt` (the list shipped beside the executable, or `LEONIDA_PIPELINE_LIST=<file>`) hold a key's
@@ -163,7 +163,7 @@ pub fn from_variables(
 
 /// This run's settings, read once (they change only at a restart). The preset is `LEONIDA_PIPELINE_TAGS_CONSOLE`
 /// (`s` or `x`), else the console chosen; in a process that chose none (`leonida warm`) it is not known, and no
-/// key is left out for it.
+/// key is put last for it.
 pub fn current() -> u16 {
     static CURRENT: OnceLock<u16> = OnceLock::new();
     *CURRENT.get_or_init(|| {
@@ -249,8 +249,10 @@ pub fn slow_ms(text: &str) -> HashMap<String, u32> {
     all
 }
 
-/// Where a key of the book goes in the precompilation: the list's slow ones that match first, then the list's
-/// others that match, then the rest of the book; the list's keys of other settings only are not made.
+/// Where a key of the book goes in the precompilation: the slow ones that match first (the list's, and those
+/// `slow-pipelines.txt` knows without the list), then the list's others that match, then the rest of the book,
+/// then the list's keys seen under other settings only. Nothing is left out: a tag says where a key was seen,
+/// not that the other settings never draw it, so those keys are made too, only last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
     Hot = 0,
@@ -262,6 +264,7 @@ pub enum Class {
 /// The class of a key of the list (`entry`) or not, with its time in `slow-pipelines.txt`, under `current`.
 pub fn class(entry: Option<&Entry>, slow: Option<u32>, current: u16) -> Class {
     match entry {
+        None if slow.is_some_and(|ms| ms >= SLOW_MS) => Class::Hot,
         None => Class::Rest,
         Some(e) if !matches(e.tags, current) => Class::Elsewhere,
         Some(e) if e.hot() || slow.is_some_and(|ms| ms >= SLOW_MS) => Class::Hot,
@@ -273,7 +276,7 @@ pub fn class(entry: Option<&Entry>, slow: Option<u32>, current: u16) -> Class {
 /// stuttered and the longest, within the others the most drawn. Keys of equal rank keep the order they had.
 pub type Rank = (Class, Reverse<u8>, Reverse<u32>, Reverse<u32>);
 
-/// The list and the slow times of a data folder under this run's settings, to rank and filter its book's keys.
+/// The list and the slow times of a data folder under this run's settings, to rank its book's keys.
 pub struct Ranker {
     list: HashMap<String, Entry>,
     slow: HashMap<String, u32>,
@@ -300,18 +303,11 @@ impl Ranker {
         class(self.list.get(key), self.slow.get(key).copied(), self.current)
     }
 
-    /// Whether `key` is precompiled under these settings: all but the list's keys of other settings.
-    pub fn wanted(&self, key: &str) -> bool {
-        self.class(key) != Class::Elsewhere
-    }
-
-    /// `picked` (numbers into `keys`, in the order they would be made) without the keys of other settings, ranked
-    /// ([`Ranker::rank`]; equal ranks keep their order); how many were left out.
-    pub fn arrange(&self, keys: &[String], picked: &mut Vec<usize>) -> usize {
-        let before = picked.len();
-        picked.retain(|&n| keys.get(n).is_some_and(|k| self.wanted(k)));
-        picked.sort_by_cached_key(|&n| self.rank(&keys[n]));
-        before - picked.len()
+    /// `picked` (numbers into `keys`, in the order they would be made) ranked ([`Ranker::rank`]; equal ranks keep
+    /// their order). No key is removed; how many keys of other settings only were put last.
+    pub fn arrange(&self, keys: &[String], picked: &mut [usize]) -> usize {
+        picked.sort_by_cached_key(|&n| keys.get(n).map_or((Class::Elsewhere, Reverse(0), Reverse(0), Reverse(0)), |k| self.rank(k)));
+        picked.iter().filter(|&&n| keys.get(n).is_some_and(|k| self.class(k) == Class::Elsewhere)).count()
     }
 
     pub fn rank(&self, key: &str) -> Rank {
@@ -513,7 +509,10 @@ pub fn export(dirs: &[&Path], out: &Path) -> std::io::Result<usize> {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a line that is not a key with its numbers"));
         }
     }
-    std::fs::write(out, &text)?;
+    // Written beside, then renamed: a list cut short by a crash is never read.
+    let part = out.with_extension("part");
+    std::fs::write(&part, &text)?;
+    std::fs::rename(&part, out)?;
     Ok(text.lines().count().saturating_sub(1))
 }
 
@@ -575,7 +574,7 @@ mod tests {
         assert!(matches(RT_ON, settings(Some(false), true, true, Upscaler::Fsr, FrameGen::Fsr)));
         assert!(!matches(RT_ON, x));
         assert!(!matches(X, settings(Some(false), false, true, Upscaler::Dlss, FrameGen::Off)));
-        // A preset not known (`leonida warm` without a console): a Series S key is not left out.
+        // A preset not known (`leonida warm` without a console): a Series S key is not put last.
         let unknown = settings(None, false, false, Upscaler::Dlss, FrameGen::Off);
         assert!(matches(SERIES_S | RT_OFF, unknown));
         assert!(!matches(SERIES_S | RT_ON, unknown));
@@ -603,18 +602,34 @@ mod tests {
         let ranker = Ranker::new(list, slow, X);
         // As the warm-up had them: 7 before 1 (the early list's first, say).
         let mut picked = vec![6, 0, 1, 2, 3, 4, 5];
-        let left_out = ranker.arrange(&keys, &mut picked);
+        let last = ranker.arrange(&keys, &mut picked);
         let names: Vec<usize> = picked.iter().map(|&n| n + 1).collect();
-        // The stutter first, then the slow one, then by runs, then the rest of the book in the order it had.
-        assert_eq!(names, [5, 4, 3, 2, 7, 1]);
-        // Another preset's key is not made under these settings.
-        assert_eq!(left_out, 1);
+        // The stutter first, then the slow ones (7 known only to slow-pipelines.txt), then by runs, then the rest
+        // of the book in the order it had, then another preset's key: still made, last.
+        assert_eq!(names, [5, 7, 4, 3, 2, 1, 6]);
+        assert_eq!(last, 1);
         assert_eq!(ranker.class(&key(6)), Class::Elsewhere);
-        // Under its own settings it is, first.
+        // Under its own settings it goes first, and the keys tagged for X come last, none removed.
         let s = Ranker::new(ranker.list.clone(), HashMap::new(), SERIES_S | RT_OFF | HDR_OFF | UPSCALE_DLSS | FG_OFF);
         let mut picked: Vec<usize> = (0..7).collect();
         assert_eq!(s.arrange(&keys, &mut picked), 4);
-        assert_eq!(picked, [5, 0, 6]);
+        assert_eq!(picked, [5, 0, 6, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_list_of_other_settings_removes_nothing() {
+        // A list made from runs without RT, a player who turns RT on: every listed key is of other settings, and
+        // the keys both modes share must still be made before the game starts.
+        let keys: Vec<String> = (1..=4).map(key).collect();
+        let mut list = HashMap::new();
+        for n in 1..=3 {
+            list.insert(key(n), Entry { tags: RT_OFF, runs: 5, ms: 2000, flags: STALLED });
+        }
+        let rt_on = settings(Some(false), true, false, Upscaler::Dlss, FrameGen::Off);
+        let ranker = Ranker::new(list, HashMap::new(), rt_on);
+        let mut picked = vec![0, 1, 2, 3];
+        assert_eq!(ranker.arrange(&keys, &mut picked), 3);
+        assert_eq!(picked, [3, 0, 1, 2]);
     }
 
     #[test]

@@ -62,9 +62,10 @@ combination, visit:
 - vehicles: car, bike, boat, aircraft if available, at speed (streaming);
 - cutscenes, combat (muzzle flashes, explosions, fire, smoke), crowds and traffic.
 
-There is no autopilot in this repository. `LEONIDA_TELEPORT=<delay s>,<x>,<y>,<z>[,<hold ms>]`
+The autopilot mod (`mods/autopilot`, off as shipped; see its `config.txt`) can skip the menus, spawn a vehicle and
+drive a circuit, so a run needs no person at the keys. `LEONIDA_TELEPORT=<delay s>,<x>,<y>,<z>[,<hold ms>]`
 (`apps/leonida/src/player.rs`) moves the player once after a delay, which helps to reach a place quickly; the rest
-is played by hand.
+can also be played by hand.
 
 ## 4. Checking that a run added keys
 
@@ -100,4 +101,5 @@ output is sorted by key, so the same inputs give the same bytes on every PC.
 
 `pipeline-list.txt` beside `leonida.exe`, or `LEONIDA_PIPELINE_LIST=<file>`, with `LEONIDA_PIPELINE_TAGS=1`. The
 warm-up's log then says how many keys the list holds, the settings it filtered with and how many pipelines of
-other settings it left out. Without the switch, nothing reads the list.
+other settings it put last. No key is left out: a tag says where a key was seen, not that other settings never
+draw it, so keys of other settings are still made before the game starts, only after the others. Without the switch, nothing reads the list.
