@@ -327,7 +327,17 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    if schedule_on() {
+    if leonida_hle::pipeline_tags::on() {
+        // `LEONIDA_PIPELINE_TAGS=1`: the list's keys of other settings are left out, and the slow ones, those that
+        // stuttered, then the most drawn go first; the rest keep the order above.
+        let ranker = leonida_hle::pipeline_tags::Ranker::of(&dir);
+        let left_out = ranker.arrange(&keys, &mut all);
+        say!(
+            "LEONIDA_PIPELINE_TAGS: {} keys in the list, settings {:04x}: {left_out} pipelines of other settings left out, slow and most drawn first",
+            ranker.listed(),
+            leonida_hle::pipeline_tags::current()
+        );
+    } else if schedule_on() {
         let text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
         let ms = recorded_ms(&text);
         let split = all.partition_point(|&n| early.contains(keys[n].as_str()));

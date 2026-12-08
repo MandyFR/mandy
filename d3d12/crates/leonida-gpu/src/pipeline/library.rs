@@ -1291,7 +1291,9 @@ pub(crate) fn save(now: bool) {
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
+        // Beside them, the keys' settings, counts and times (`LEONIDA_PIPELINE_TAGS`).
+        .and_then(|()| super::tags::take_text().map_or(Ok(()), |text| write_atomically(&dir.join(super::tags::FILE), text.as_bytes())));
     SAVE_OUTCOME.store(if written.is_err() { 2 } else { u8::from(bytes > 0) }, Ordering::Relaxed);
     match written {
         Ok(()) if blobs => tracing::info!(
@@ -1428,6 +1430,11 @@ pub(crate) fn note_time(key: &str, ms: u64) {
         // With the next save of the early list.
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
+}
+
+/// Something beside the early list changed (`LEONIDA_PIPELINE_TAGS`): written with the next save.
+pub(super) fn lists_changed() {
+    USED_CHANGED.store(true, Ordering::Relaxed);
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
