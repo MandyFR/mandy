@@ -267,9 +267,9 @@ mod tests {
         let touched = |i: usize| {
             [SUN_SHADOWS, LAMP_SHADOWS, BVH_QUALITY].iter().any(|&at| (at..at + 4).contains(&i)) || i == DISTANT_LIGHT_SHADOWS
         };
-        for i in 0..BLOCK_SIZE {
+        for (i, (now, was)) in block.iter().zip(before.iter()).enumerate() {
             if !touched(i) {
-                assert_eq!(block[i], before[i], "byte {i:#x}");
+                assert_eq!(now, was, "byte {i:#x}");
             }
         }
     }
