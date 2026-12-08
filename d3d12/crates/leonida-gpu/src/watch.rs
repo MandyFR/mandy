@@ -2219,6 +2219,38 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+/// The answers about a block's hole, as [`ANSWERS`] keeps them: none, or no hole (committed); in a placeholder;
+/// in a plain reservation; free.
+const FILLED: u8 = 0;
+const IN_PLACEHOLDER: u8 = 1;
+const IN_RESERVATION: u8 = 2;
+const FREE: u8 = 3;
+
+/// The last answer about each block's hole that a refresh had ([`asked_again`]), two bits a block, for the count of
+/// answers that are the block's last again (diagnostics). Noted only of blocks noted absent, and forgotten with
+/// them ([`Guards::forget_hole`]).
+static ANSWERS: [Bits; 2] = [Bits::new(), Bits::new()];
+
+/// [`ANSWERS`]' of `block`.
+fn answer(block: usize) -> u8 {
+    let bit = |bits: &Bits| u8::from(bits.word(block / 64) >> (block % 64) & 1 != 0);
+    bit(&ANSWERS[0]) | bit(&ANSWERS[1]) << 1
+}
+
+/// `answer` is `block`'s last ([`ANSWERS`]).
+fn note_answer(block: usize, answer: u8) {
+    for (n, bits) in ANSWERS.iter().enumerate() {
+        let on = answer >> n & 1 != 0;
+        if (bits.word(block / 64) >> (block % 64) & 1 != 0) != on {
+            if on {
+                bits.set(block);
+            } else {
+                bits.clear(block);
+            }
+        }
+    }
+}
+
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
@@ -2340,15 +2372,29 @@ fn published(start: usize, end: usize) -> bool {
 /// opened by ourselves; nanoseconds waiting for the guards' lock and
 /// nanoseconds of changing protections (all threads); questions to Windows
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
-/// 4 KiB pages they found written.
+/// 4 KiB pages they found written. Then the questions about holes a refresh
+/// asked again ([`asked_again`]) by their answer: in a placeholder, in a plain
+/// reservation, free, no hole any more; of those that found a hole, the ones
+/// whose answer was the block's last again ([`ANSWERS`]); of the plain
+/// reservations, the ones of views (a section's pages not committed).
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
 /// What of [`ASKS`] the frame line took.
 #[cfg(feature = "diagnostics")]
-static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS_TAKEN: [std::sync::atomic::AtomicU64; ASK_COUNTS] = [const { std::sync::atomic::AtomicU64::new(0) }; ASK_COUNTS];
+/// How many [`ASKS`] there are.
+#[cfg(feature = "diagnostics")]
+const ASK_COUNTS: usize = 19;
+/// [`ASKS`]' places of the questions asked again, by their answer.
+#[cfg(feature = "diagnostics")]
+const HOLES_BY_ANSWER: usize = 13;
+#[cfg(feature = "diagnostics")]
+const HOLES_SAME: usize = 17;
+#[cfg(feature = "diagnostics")]
+const HOLES_OF_VIEWS: usize = 18;
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
-pub(crate) const ASK_NAMES: [&str; 13] = [
+pub(crate) const ASK_NAMES: [&str; ASK_COUNTS] = [
     "kernel_asks",
     "kernel_kib",
     "ranges_by_bits",
@@ -2362,6 +2408,13 @@ pub(crate) const ASK_NAMES: [&str; 13] = [
     "kernel_asks_refused",
     "kernel_ask_ns",
     "pages_written",
+    // (In the order of `FILLED`, `IN_PLACEHOLDER`, `IN_RESERVATION`, `FREE`: `HOLES_BY_ANSWER` + the answer.)
+    "holes_filled",
+    "holes_placeholder",
+    "holes_plain",
+    "holes_free",
+    "holes_same",
+    "holes_plain_of_views",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -2371,13 +2424,13 @@ fn tally(what: usize, n: u64) {
 
 /// [`ASKS`] since the last take.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 13] {
+pub(crate) fn asks() -> [u64; ASK_COUNTS] {
     crate::ab::take(&ASKS, &ASKS_TAKEN)
 }
 
 /// [`ASKS`] since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn ask_totals() -> [u64; 13] {
+pub(crate) fn ask_totals() -> [u64; ASK_COUNTS] {
     crate::ab::load(&ASKS)
 }
 
@@ -2612,6 +2665,13 @@ impl Opened {
 }
 
 impl Guards {
+    /// `block` is no known hole any more (the runtime told of it): whether it was held.
+    fn forget_hole(&self, block: usize) -> bool {
+        self.absent.remove(block);
+        note_answer(block, FILLED);
+        self.held.remove(block)
+    }
+
     fn left_alone(&self, block: usize) -> bool {
         self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
     }
@@ -3196,13 +3256,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
-    let mut uncommitted_until = first;
+    let (mut uncommitted_until, mut now) = (first, FILLED);
     for block in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
+            let hole;
+            (hole, now) = asked_again(block);
+            uncommitted_until = hole.end;
+        }
+        if cfg!(feature = "diagnostics") {
+            note_answer(block, if block < uncommitted_until { now } else { FILLED });
         }
         if block >= uncommitted_until {
             // The hole may have been given up, and its address be the
@@ -3277,6 +3340,41 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written)
+}
+
+/// A question about the hole at `block` that a refresh looks at again ([`guard`]): what Windows says, and the
+/// answer's kind ([`FILLED`] and the others). Diagnostics builds count it by that kind, and by whether it is the
+/// block's last again ([`ANSWERS`]); a reservation is told a placeholder or not by asking only when its last answer
+/// was neither, so that the count adds no question in the long run.
+fn asked_again(block: usize) -> (Hole, u8) {
+    let hole = hole_at(block);
+    let told_apart = cfg!(feature = "diagnostics");
+    let last = if told_apart { answer(block) } else { FILLED };
+    let now = if hole.end <= block {
+        FILLED
+    } else if hole.free {
+        FREE
+    } else if !told_apart {
+        IN_RESERVATION
+    } else if matches!(last, IN_PLACEHOLDER | IN_RESERVATION) {
+        last
+    } else if placeholder(block) {
+        IN_PLACEHOLDER
+    } else {
+        IN_RESERVATION
+    };
+    #[cfg(feature = "diagnostics")]
+    {
+        tally(9, 1);
+        tally(HOLES_BY_ANSWER + usize::from(now), 1);
+        if now != FILLED && now == last {
+            tally(HOLES_SAME, 1);
+        }
+        if now == IN_RESERVATION && hole.mapped {
+            tally(HOLES_OF_VIEWS, 1);
+        }
+    }
+    (hole, now)
 }
 
 /// The rest of [`guard`] with renderer port #6: the lock shared, and a
@@ -3585,18 +3683,47 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
 fn uncommitted_end(block: usize) -> usize {
+    hole_at(block).end
+}
+
+/// What Windows says of the memory at a block ([`hole_at`]).
+struct Hole {
+    /// The end (exclusive) of the whole uncommitted blocks from that block on: the block itself if it is
+    /// committed.
+    end: usize,
+    /// Free: nothing reserved there.
+    free: bool,
+    /// Pages of a view not committed (a section reserved, mapped).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    mapped: bool,
+}
+
+/// A question to Windows about the hole at `block` (a "question about holes").
+fn hole_at(block: usize) -> Hole {
     use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_FREE, MEM_MAPPED, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
+    #[cfg(test)]
+    QUESTIONS_IN_TEST.set(QUESTIONS_IN_TEST.get() + 1);
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
-        (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
+        Hole {
+            end: (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK,
+            free: info.State == MEM_FREE,
+            mapped: info.Type == MEM_MAPPED,
+        }
     } else {
-        block
+        Hole { end: block, free: false, mapped: false }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The questions about holes this thread put ([`hole_at`]).
+    static QUESTIONS_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Gives write access back to the guarded blocks of `[start, end)` and
@@ -3787,8 +3914,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
+                if g.forget_hole(block) {
                     PUBLISHED.clear(block);
                 }
             }
@@ -4648,8 +4774,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
+        if g.forget_hole(block) {
             PUBLISHED.clear(block);
         }
     }
@@ -4709,8 +4834,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
+        if g.forget_hole(block) {
             PUBLISHED.clear(block);
         }
     }
@@ -5625,6 +5749,55 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    /// A plain reservation of `blocks` blocks: no placeholder, nothing committed.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn reserved(blocks: usize) -> usize {
+        // SAFETY: a fresh reservation.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        at
+    }
+
+    /// What was noted of the `blocks` blocks at `at` is forgotten, and they are given back (`each`: allocations
+    /// of a block each).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn given_back(at: usize, blocks: usize, each: bool) {
+        title_memory_unmapping(at, blocks * BLOCK);
+        // SAFETY: the test's own memory.
+        unsafe {
+            for block in 0..if each { blocks } else { 1 } {
+                VirtualFree((at + block * BLOCK) as *mut _, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// The questions about holes a refresh asks again are counted by their answer: in a placeholder, in a plain
+    /// reservation (`holes_*` among [`ASK_NAMES`]), and how many were the block's last answer again.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_hole_questions_are_counted_by_their_answer() {
+        let at = |name: &str| ASK_NAMES.iter().position(|n| *n == name).unwrap_or_else(|| panic!("no {name}"));
+        let (placeholders, plain, same) = (at("holes_placeholder"), at("holes_plain"), at("holes_same"));
+        let (p, r) = (placeholder(2), reserved(2));
+        guard(p, p + 2 * BLOCK).expect("as a view");
+        guard(r, r + 2 * BLOCK).expect("as a view");
+        // (What was held at the first look is let go: the holes are looked at again.)
+        title_memory_allocated(p, 2 * BLOCK);
+        let before = ask_totals();
+        for _ in 0..2 {
+            guard(p, p + 2 * BLOCK).expect("as a view");
+            guard(r, r + 2 * BLOCK).expect("as a view");
+        }
+        let after = ask_totals();
+        let came = |i: usize| after[i] - before[i];
+        // (At least: other tests' guards count as well.)
+        assert!(came(placeholders) >= 4, "{} in placeholders", came(placeholders));
+        assert!(came(plain) >= 2, "{} in plain reservations", came(plain));
+        assert!(came(same) >= 3, "{} the same as last time", came(same));
+        given_back(p, 2, true);
+        given_back(r, 2, false);
     }
 
     /// A refresh during a change of mapping guards nothing the runtime has

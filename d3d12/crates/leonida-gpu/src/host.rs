@@ -14071,7 +14071,9 @@ fn split_line(frames: f64) {
     }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
-         written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
+         written, {:.0} askings refused); {:.0} questions about holes ({:.0} asked again by refreshes: {:.0} in placeholders, \
+         {:.0} in plain reservations ({:.0} of views), {:.0} free, {:.0} no hole any more; {:.0} the block's last answer again); \
+         view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
          as they were, {:.1} MB to go up in {:.0} runs (LEONIDA_SEND_CHANGED)",
@@ -14081,6 +14083,13 @@ fn split_line(frames: f64) {
         a[12],
         a[10],
         a[9],
+        a[13] + a[14] + a[15] + a[16],
+        a[14],
+        a[15],
+        a[18],
+        a[16],
+        a[13],
+        a[17],
         a[2],
         a[3],
         a[4],
