@@ -1776,9 +1776,17 @@ fn kept_limit(target: u64, cap: Option<u64>, physical: u64) -> u64 {
 }
 
 /// The card's physical memory, read once (0 where the device gives none).
+#[cfg(not(test))]
 fn card_memory() -> u64 {
     static MEMORY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MEMORY.get_or_init(|| crate::host::host().and_then(|h| h.card_memory()).unwrap_or(0))
+}
+
+/// In a test, no device is made: the card's memory is unknown (the small
+/// cards' ceiling), so a test's figures alone set the store's ceiling.
+#[cfg(test)]
+fn card_memory() -> u64 {
+    0
 }
 
 /// `LEONIDA_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1845,11 +1853,16 @@ mod store_tests {
 
     const MB: u64 = 1 << 20;
 
-    /// A card with a budget of 8,192 MB: its target is 7,680 MB, its
-    /// reserve 512 MB, and the kept store's ceiling one twenty-fourth of
-    /// the target, 320 MB.
+    /// A card with a budget of 8,192 MB: its target is 7,680 MB and its
+    /// reserve 512 MB.
     fn card(used: u64) -> Figures {
         Figures { budget: 8192 * MB, system: 8192 * MB, used }
+    }
+
+    /// A card with a budget of 4,096 MB: its target is 3,840 MB, and the kept
+    /// store's ceiling one twelfth of the target, 320 MB.
+    fn small_card(used: u64) -> Figures {
+        Figures { budget: 4096 * MB, system: 4096 * MB, used }
     }
 
     /// A texture of `bytes` that no handle shows any more: the most
@@ -1875,7 +1888,7 @@ mod store_tests {
             keep(&mut store, path, 128 * MB);
         }
         // Far under the target: the heaps' free space is not asked for.
-        store.trim_by(1, || 0, || Some(card(1024 * MB)), || panic!("the heaps are asked only near the target"));
+        store.trim_by(1, || 0, || Some(small_card(1024 * MB)), || panic!("the heaps are asked only near the target"));
         assert_eq!(kept(&store), [3, 4], "the least recently kept leave first, down to the ceiling");
         assert_eq!(store.kept_bytes, 256 * MB);
         assert!(store.by_name.len() == 2, "the dropped leave the store");
@@ -1885,7 +1898,7 @@ mod store_tests {
     fn the_ceiling_holds_at_every_keep_of_a_frame_and_the_card_is_asked_once() {
         let mut store = Store::default();
         keep(&mut store, 1, 128 * MB);
-        store.trim_by(1, || 0, || Some(card(1024 * MB)), || None);
+        store.trim_by(1, || 0, || Some(small_card(1024 * MB)), || None);
         for path in 2..=4 {
             keep(&mut store, path, 128 * MB);
             store.trim_by(1, || 0, || panic!("the card is asked once a frame"), || None);
