@@ -637,5 +637,5 @@
   "Medium": "Medio",
   "High": "Alto",
   "Ultra": "Ultra",
-  "Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), Medium above. Sun and lamp shadows never below Medium.": "Auto: desactivado en tarjetas de 8 GB o menos (allí cuesta cerca de una quinta parte de la tasa de fotogramas), Medio por encima. Las sombras del sol y de las lámparas nunca por debajo de Medio."
+  "Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), Medium above. Sun shadows never below Medium.": "Auto: desactivado en tarjetas de 8 GB o menos (allí cuesta cerca de una quinta parte de la tasa de fotogramas), Medio por encima. Las sombras del sol nunca por debajo de Medio."
 }

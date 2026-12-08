@@ -819,7 +819,7 @@ foreach ($entry in (Read-SettingsFile (Join-Path (Split-Path $root) 'beta-defaul
 }
 if ($betaApplied) { Write-Host "Beta defaults (beta-defaults.txt; a value you set yourself wins): $($betaApplied -join ', ')" }
 # Leonida: LEONIDA_RT_QUALITY=auto|low|medium|high|ultra (-More, the F1 menu's file or the environment; off by default): the
-# title's ray-traced shadows at that quality, the sun's and the lamps' never below Medium (leonida-loader
+# title's ray-traced shadows at that quality, the sun's never below Medium (leonida-loader
 # title_settings.rs writes them into the title's settings block at each apply; after the dilih fork, GPL-3.0). The
 # title's rays then run on the card's ray-tracing cores, as with -HardwareRT.
 $rtQuality = if ($settings.ContainsKey('LEONIDA_RT_QUALITY')) { "$($settings.LEONIDA_RT_QUALITY)" } else { "$env:LEONIDA_RT_QUALITY" }
@@ -840,7 +840,7 @@ if ($rtQuality -in 'low', 'medium', 'high', 'ultra') {
         # The rays-off path's every-ray-a-miss, and -RayTracing's own builder, which -HardwareRT replaces too.
         $settings.Remove('LEONIDA_BVH_MISS'); $settings.Remove('LEONIDA_BVH_BUILDER')
     }
-    Write-Host "Ray tracing quality: $rtQuality (sun and lamp shadows Medium at least), on the card's ray-tracing cores."
+    Write-Host "Ray tracing quality: $rtQuality (sun shadows Medium at least), on the card's ray-tracing cores."
 } elseif ($rtQuality -and $rtQuality -notin 'off', '0') {
     Write-Host "LEONIDA_RT_QUALITY=$rtQuality is not off, auto, low, medium, high or ultra: ray tracing stays as the other settings say."
     $settings.Remove('LEONIDA_RT_QUALITY')

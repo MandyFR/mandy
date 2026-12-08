@@ -151,7 +151,7 @@ const ITEMS: &[Item] = &[
     // cards of 8 GB or less, Medium above; Low to Ultra turn the rays on (the card's ray-tracing cores), as Ray tracing
     // On does. A restart: the script turns the rays on at the start and the loader takes the quality when it places its
     // detour, so no choice applies while running. The launcher's Ray tracing choice is the same setting.
-    Item { var: RT_QUALITY, label: "Ray tracing quality", help: "Auto: off on cards with 8 GB or less, Medium above. Sun and lamp shadows never below Medium. Applies at the next start.", values: &[("", "Off"), ("auto", "Auto (recommended)"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")], live: false, page: Page::Picture, group: "Ray tracing", impact: Some(Impact::High) },
+    Item { var: RT_QUALITY, label: "Ray tracing quality", help: "Auto: off on cards with 8 GB or less, Medium above. Sun shadows never below Medium. Applies at the next start.", values: &[("", "Off"), ("auto", "Auto (recommended)"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")], live: false, page: Page::Picture, group: "Ray tracing", impact: Some(Impact::High) },
     // DLSS's model by its version: K is DLSS 4.0, M and L DLSS 4.5. Greyed unless the upscale is DLSS (`Avail::Needs`).
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS version", help: "Which DLSS model draws the picture. NVIDIA's advice is below.", values: &[("", "4.0 (K, default)"), ("K", "4.0 (K)"), ("M", "4.5 (M)"), ("L", "4.5 (L)"), ("J", "J (older)")], live: false, page: Page::Picture, group: "Image", impact: Some(Impact::Medium) },
     // The picture's sharpening (`crate::compose`, LEONIDA_SHARPEN): DLSS 2.5.1 and later ignore their own sharpness, so

@@ -80,8 +80,10 @@ pub fn floor(level: i32) -> i32 {
     level.max(MEDIUM)
 }
 
-/// The preset of `q`, with the sun and the lamps at Medium at least (at Low too). Medium and Low leave the moving shadows the title's;
-/// Low turns the distant lights' off.
+/// The preset of `q`, with the sun at Medium at least (at Low too: the sun's Low draws its shadows in blocks); the
+/// lamps follow the level, so Low keeps the title's own Low lamp shadows, which cost the most on cards of 8 GB (an
+/// RTX 4070 Laptop, 2026-12-08: sun and lamps both raised to Medium took 14.8 to 11.9 frames/s). Medium and Low leave
+/// the moving shadows the title's; Low turns the distant lights' off.
 pub fn preset(q: Quality) -> Preset {
     let (level, moving, distant_lights) = match q {
         Quality::Ultra => (ULTRA, Some(true), Some(true)),
@@ -89,7 +91,7 @@ pub fn preset(q: Quality) -> Preset {
         Quality::Medium => (MEDIUM, None, None),
         Quality::Low => (LOW, None, Some(false)),
     };
-    Preset { sun: floor(level), lamps: floor(level), bvh: level, moving, distant_lights }
+    Preset { sun: floor(level), lamps: level, bvh: level, moving, distant_lights }
 }
 
 /// The five fields as a block holds them.
@@ -236,18 +238,19 @@ mod tests {
         assert_eq!(preset(Quality::Ultra), p(ULTRA, ULTRA, ULTRA, Some(true), Some(true)));
         assert_eq!(preset(Quality::High), p(HIGH, HIGH, HIGH, Some(true), Some(true)));
         assert_eq!(preset(Quality::Medium), p(MEDIUM, MEDIUM, MEDIUM, None, None));
-        assert_eq!(preset(Quality::Low), p(MEDIUM, MEDIUM, LOW, None, Some(false)));
+        assert_eq!(preset(Quality::Low), p(MEDIUM, LOW, LOW, None, Some(false)));
     }
 
     #[test]
-    fn sun_and_lamps_never_below_medium() {
+    fn the_sun_never_below_medium_and_the_lamps_follow_the_level() {
         assert_eq!(floor(LOW), MEDIUM);
         assert_eq!(floor(-1), MEDIUM);
         assert_eq!(floor(MEDIUM), MEDIUM);
         assert_eq!(floor(ULTRA), ULTRA);
         for q in QUALITIES {
             let p = preset(q);
-            assert!(p.sun >= MEDIUM && p.lamps >= MEDIUM, "{q:?}");
+            assert!(p.sun >= MEDIUM, "{q:?}");
+            assert_eq!(p.lamps, p.bvh, "{q:?}");
         }
     }
 

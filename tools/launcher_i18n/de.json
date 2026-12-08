@@ -637,5 +637,5 @@
   "Medium": "Mittel",
   "High": "Hoch",
   "Ultra": "Ultra",
-  "Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), Medium above. Sun and lamp shadows never below Medium.": "Auto: aus auf Karten mit 8 GB oder weniger (es kostet dort etwa ein Fünftel der Bildrate), darüber Mittel. Schatten von Sonne und Lampen nie unter Mittel."
+  "Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), Medium above. Sun shadows never below Medium.": "Auto: aus auf Karten mit 8 GB oder weniger (es kostet dort etwa ein Fünftel der Bildrate), darüber Mittel. Sonnenschatten nie unter Mittel."
 }

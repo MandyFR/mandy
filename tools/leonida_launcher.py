@@ -9442,7 +9442,7 @@ def run_gui() -> int:
             # LEONIDA_RT_QUALITY (extra_variables): play-nvidia.ps1 resolves Auto and runs the rays on the card's
             # ray-tracing cores for Low to Ultra.
             rt_help = t("Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), "
-                        "Medium above. Sun and lamp shadows never below Medium.")
+                        "Medium above. Sun shadows never below Medium.")
             self.select(rays, "rt", s["rt_quality"], t("Ray tracing"),
                         [("off", t("Off")), ("auto", t("Auto (recommended)")), ("low", t("Low")),
                          ("medium", t("Medium")), ("high", t("High")), ("ultra", t("Ultra"))],
