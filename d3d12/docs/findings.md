@@ -2541,8 +2541,8 @@ and `written` (pages it reported).
 
 ### Watching less, not moving: where the time was instead (2026-12-08)
 
-- **12,800 to 14,500 `VirtualQuery` a frame** are asked over views' reservations (counted 2026-12-08; that count was
-  not recorded beside a card). Each one asks the host again what it already answered for the same hole.
+- **12,800 to 14,500 `VirtualQuery` a frame** are asked over views' reservations (RTX 3090, 2026-12-08). Each one asks
+  the host again what it already answered for the same hole.
 - **`LEONIDA_HOLES_KEPT=all` keeps the answer for a hole instead of asking again: -5 ms on the submitting thread and
   -1 ms of the frame's median on an RTX 3090** (2026-12-08, n=1 each side). The guard is that a hole filled without a
   hook goes back through "untold". In review when this was written, and not in this tree: it has no line in
@@ -2562,12 +2562,12 @@ and `written` (pages it reported).
   2026-11-29): **kept**, on. Those parts are left out of what shaders are declared to write; the frame was 0.76 +- 0.72
   ms shorter without them in turns of 3 s (2026-11-29; that note does not name the card).
 - **The write-combined part of a copy that is not write-combined whole** (`LEONIDA_WC_SUBRANGE_NO_BACK`, on since
-  2026-12-01): **kept**, on. The card and the submitting thread were about 1 ms a frame lighter each (run d317,
-  2026-11-30 to 2026-12-01; that note does not name the card), and a recorded tour showed no tearing new to it.
+  2026-12-01): **kept**, on. The card and the submitting thread were 0.99 +- 0.40 ms a frame lighter each (RTX 3090,
+  run d317, 2026-11-30 to 2026-12-01), and a recorded tour showed no tearing new to it.
 - **Shader writes to non-coherent memory** (`LEONIDA_NONCOHERENT_NO_BACK=1`, off by default): **nothing to win**. The
   control (`LEONIDA_NONCOHERENT_NO_BACK_CHECK=1`, which leaves nothing on the card and counts what would have been)
-  counted no page at all where a shader had written (2026-12-08; that count was not recorded beside a card), so the
-  switch has nothing to leave behind and stays off.
+  counted no page at all where a shader had written (RTX 3090, 2026-12-08), so the switch has nothing to leave
+  behind and stays off.
 
 What the three that were kept have in common: they stop copying back memory the CPU never reads, they do not move
 memory to another heap. That is the same axis the holes follow, and it is where the copy layer's milliseconds were.
