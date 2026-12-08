@@ -92,6 +92,32 @@ extern "system" fn release(this: This) -> u32 {
 pub(crate) fn release_ref(this: This) {
     release(this);
 }
+
+/// A reference a queue, or the line of what waits for the card, keeps on a
+/// fence: taken when it is made and given back when it is dropped, so a title
+/// that releases the fence right after its `Wait` or `Signal` leaves nothing
+/// freed behind.
+#[cfg(windows)]
+pub(crate) struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    /// Takes a reference of the caller's on `fence`.
+    pub(crate) fn new(fence: This) -> FenceRef {
+        object::add_ref(fence);
+        FenceRef(fence as usize)
+    }
+    pub(crate) fn this(&self) -> This {
+        self.0 as This
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release_ref(self.this());
+    }
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }

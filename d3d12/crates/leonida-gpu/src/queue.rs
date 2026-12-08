@@ -61,28 +61,9 @@ enum Held {
 }
 
 /// A fence a queue holds a wait or a signal for: a reference of its own, as
-/// a D3D12 queue keeps one, so a title that releases the fence right after
-/// its `Wait` or `Signal` does not leave the queue a freed one.
+/// a D3D12 queue keeps one ([`crate::fence::FenceRef`]).
 #[cfg(windows)]
-struct FenceRef(usize);
-
-#[cfg(windows)]
-impl FenceRef {
-    fn new(fence: This) -> Self {
-        object::add_ref(fence);
-        FenceRef(fence as usize)
-    }
-    fn this(&self) -> This {
-        self.0 as This
-    }
-}
-
-#[cfg(windows)]
-impl Drop for FenceRef {
-    fn drop(&mut self) {
-        crate::fence::release_ref(self.this());
-    }
-}
+use crate::fence::FenceRef;
 
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
@@ -536,7 +517,7 @@ fn pass_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.0, value) {
+                        if !crate::host::late_signal(fence.this() as usize, value) {
                             crate::fence::set(fence.this(), value);
                         }
                     }
