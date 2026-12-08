@@ -84,6 +84,15 @@ class EventTests(unittest.TestCase):
         self.assertIn("  ModuleName: ucrtbase.dll", text)
         self.assertIn("  FaultingOffset: 000000000009f2ee", text)
 
+    def test_event_text_hides_the_home_folder(self):
+        # A player's AppPath is C:\Users\<name>\...; the sample's D:\Mandy never holds the home folder, so the field
+        # went in whole. Every value keeps its text but the name, which becomes %USERPROFILE%.
+        text = info.event_text([{"AppName": "leonida.exe",
+                                 "AppPath": r"C:\Users\bob\AppData\Local\Programs\Mandy\leonida.exe",
+                                 "ExceptionCode": "c0000409", "time": NOW}])
+        self.assertNotIn("bob", text)
+        self.assertIn(r"AppPath: %USERPROFILE%\AppData\Local\Programs\Mandy\leonida.exe", text)
+
     def test_reader_fails_quietly(self):
         def refused(*a, **k):
             raise OSError("no wevtutil")

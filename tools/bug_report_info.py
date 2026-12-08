@@ -439,12 +439,13 @@ def crash_line(event: dict) -> str:
 
 
 def event_text(events: list[dict]) -> str:
-    """The zip's application-error.txt: every field of each event as "Name: value", newest first."""
+    """The zip's application-error.txt: every field of each event as "Name: value", newest first, with a home
+    folder in a value (AppPath is C:\\Users\\<name>\\... on a player's PC) shown as %USERPROFILE%."""
     out = []
     for i, event in enumerate(events):
         when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(event["time"])) if event.get("time") else "unknown"
         out.append(f"Event {i + 1} (Application Error, id 1000), logged {when}")
-        out += [f"  {k}: {v}" for k, v in event.items() if k not in ("time",)]
+        out += [f"  {k}: {HOME_FOLDER.sub(HOME, str(v))}" for k, v in event.items() if k not in ("time",)]
         out.append("")
     return "\n".join(out)
 
