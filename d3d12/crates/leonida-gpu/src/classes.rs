@@ -196,7 +196,8 @@ pub fn class_of(address: u64) -> Option<u8> {
 }
 
 /// Said by `leonida-hle` when the snapshots' budget is spent and it publishes no more: from then on
-/// [`class_of`] answers from the last snapshot, which may not hold ranges reserved since.
+/// [`class_of`] answers nothing, since the last snapshot may not hold ranges reserved since. One way:
+/// there is no thaw, because the publisher has no budget left to publish one.
 pub fn freeze() {
     FROZEN.store(true, Relaxed);
 }
