@@ -1297,6 +1297,38 @@ pub(crate) mod tests {
         assert!(grouped_added <= 4, "the grouped runs add the pair only: {grouped_added}");
     }
 
+    /// The model's own cases for its grouping (its `copy_runs_tests`: `repeated_copy_spans_keep_the_last_input_index`
+    /// and the fixed cases of `copy_runs_matches_reference_fuzz`), against our plain runs: a range repeated 32 times
+    /// in a group keeps its last copy whatever order the unstable sort leaves, and a tail that breaks the group of one
+    /// range is decided as the plain runs decide it.
+    #[test]
+    fn grouped_runs_of_the_models_own_cases_are_the_plain_runs() {
+        let mut batch: Vec<(usize, u64, u64)> = Vec::new();
+        for _ in 0..32 {
+            batch.extend([(1, 12, 7), (2, 12, 7), (1, 19, 7)]);
+        }
+        assert_eq!(grouped_runs(&batch), vec![vec![93, 94, 95]]);
+        assert_eq!(plain_runs(&batch), vec![vec![93, 94, 95]]);
+        for tail in [(1, 12, 5), (1, 18, 3), (1, 19, 0)] {
+            batch.push(tail);
+            assert_eq!(grouped_runs(&batch), plain_runs(&batch), "with {tail:?} last");
+            batch.pop();
+        }
+        let fixed: [&[(usize, u64, u64)]; 8] = [
+            &[],
+            &[(1, 0, 16)],
+            &[(1, 0, 20), (1, 0, 10), (1, 10, 10)],
+            &[(1, 5, 10), (1, 0, 10), (1, 10, 10)],
+            &[(1, 0, 10), (1, 10, 10), (1, 5, 10)],
+            &[(1, 5, 0), (1, 0, 5), (1, 5, 10)],
+            &[(1, 0, 5), (1, 5, 0), (1, 5, 10)],
+            &[(1, 0, 10), (2, 0, 10), (1, 0, 10), (3, 0, 10)],
+        ];
+        for case in fixed {
+            assert_eq!(grouped_runs(case), plain_runs(case), "{case:?}");
+        }
+    }
+
     /// 1,000 copies apart, then a pair that overlaps.
     fn apart_and_a_pair() -> Vec<(usize, u64, u64)> {
         let mut case: Vec<(usize, u64, u64)> = (0..1000).map(|i| (1, i * 32, 16)).collect();
