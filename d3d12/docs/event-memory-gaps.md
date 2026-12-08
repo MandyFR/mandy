@@ -1428,16 +1428,33 @@ but one with raw twins, where the first part stays.
   - With `LEONIDA_THIN` (ours: the title's list calls written down and made later on threads of ours, `list::thin`),
     a bind's note of the fill (`tablefill::noted`) is taken at the title's call, on its thread, and written down with
     the call; the bind made on our thread takes that layout (`draw::State::fill_noted`, `set_table_noted`). A gap
-    forced by our runtime: the model has no such recording, its binds are made at the title's call. Taken where the
-    bind is made, a thread of ours finds no note of its own (and the title's thread has filled other tables by then):
-    every transient table was nothing described, and nearly every draw and dispatch dropped (a black picture from
-    the first frame). What the binds and draws read beside the note is read where they are made, as before: the
-    layouts, the tables' records, and the persistent tables' counts of writes (`tablefill::writes`) read with the
-    records they stand for (the thin recording takes the descriptor heaps to stay as they are until the list has run,
-    as the card reads them then); and the thread's set of views of per-frame memory (`stage::Mine`) is the
-    translating thread's, its life held by the lists that name its slots (`stage::Live`), not by the thread. Tested
-    (`list::thin` tests): binds written down on one thread and translated on another are described by the fill
-    noted before each call, not by a later one.
+    forced by our runtime, and only with `LEONIDA_THIN` on: the model has no such recording, its binds are made at the
+    title's call, and so are ours with `LEONIDA_THIN` off (`State::set_table` takes the note there, as the model's).
+    Taken where the bind is made, a thread of ours finds no note of its own (and the title's thread has filled other
+    tables by then): every transient table was nothing described, and nearly every draw and dispatch dropped (a black
+    picture from the first frame). Tested (`list::thin` tests): on every machine, what the title's binds write down
+    (each note taken at its call: the layout of the fill noted for that table, 0 for a table bound again with no fill
+    and for one no fill was noted for); with a host GPU, those binds translated on another thread are described by
+    the fill noted for each table before its call, a table bound again with no fill keeps what its first bind took,
+    and one no fill was noted for is nothing described. What the binds and draws read beside the note is read where
+    they are made, on our thread, after the call and before the list runs; each is harmless:
+    - The layouts, the tables' records, and the persistent tables' counts of writes (`tablefill::writes`) read with
+      the records they stand for (the thin recording takes the descriptor heaps to stay as they are until the list
+      has run, as the card reads them then).
+    - The thread's set of views of per-frame memory (`stage::Mine`) is the translating thread's, its life held by the
+      lists that name its slots (`stage::Live`), not by the thread. The frame it goes by (`stage::frame`, the frames
+      begun so far) is read there too: a thread of ours behind the title's presents reads a later frame than the
+      call's, so it may begin a new set for binds of an earlier frame and note their views used a frame later. Views
+      then end later, never sooner, and the slots of a set that ended still wait for the lists that may name them
+      (`stage::retire`).
+    - Whether the title has made its persistent tables (their "made" byte, read by `tablefill::unfilled` for a bind
+      with no fill noted) is read there too: a persistent table bound before the title made them, nothing described
+      had the bind been made at the call (its draws dropped), may be found made by then and described. Toward fewer
+      drops only.
+    - The title's phase for the card-time zones (`cardzones::SCOPE`, set on the title's thread by
+      `cardzones::title_records`) is read where the draw is made (`cardzones::mark`), on a thread of ours, where it is
+      never set: with `LEONIDA_THIN` on, those zones lose the phase's name ("render phases"). A label of the
+      card-time diagnostics only.
   - The lists' bookkeeping, the model's (`draw::lists`: `Built`, `Counts`, `Reads`, `SlotTable`, `Own`, `OWED`,
     `Lasts::of`, `Entry`, `At`, `Placed`, `Source`, `Seen`, `Sight`, `Bits`, `SINGLES_AT_ONCE`, `LIST_MOST`,
     `entries_in`, `entry_kind`, `walked`, `Built::owe`/`owes`), `descriptor::Heap::end`, and the state's fields

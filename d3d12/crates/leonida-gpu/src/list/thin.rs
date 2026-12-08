@@ -1201,14 +1201,12 @@ mod tests {
 
     /// A descriptor table bound in a list whose calls are written down is described where the calls are translated,
     /// on a thread of ours that filled nothing, as the title's thread had it at the call (`crate::tablefill`): by the
-    /// fill noted on the title's thread just before the bind, not by what that thread filled after it. A table bound
-    /// again with no fill stays what it was; one no fill was noted for is nothing described.
+    /// fill noted on the title's thread for that table before the bind, the note taken there at the call. A table bound
+    /// again with no fill stays what it was; one no fill was noted for is nothing described. What the title's calls
+    /// write down is checked on every machine; its translation needs a host GPU.
     #[test]
     fn a_table_bind_translated_on_a_thread_of_ours_is_described_by_the_fill_before_its_call() {
         use crate::tablefill::{Described, filled};
-        if crate::host::host().is_none() {
-            return; // no host GPU: a list of ours has no host list to translate into
-        }
         // Layouts of the title's shape, of no entry (a fill reads +10 and +12 of each).
         let layouts = [24, 32].map(|n| Box::leak(vec![0u8; n].into_boxed_slice()).as_ptr() as u64);
         let tables = [0x7A10_0000u64, 0x7A10_1000, 0x7A10_2000];
@@ -1227,6 +1225,22 @@ mod tests {
         graphics_table(this, 3, tables[2]);
         let stream = std::mem::take(&mut title.thin.words);
         crate::event_memory::ON_IN_TEST.set(false);
+        // Each call took its note on the title's thread: the table bound again finds none left (0), as the table no
+        // fill was noted for. (A call that only looked at the note would write the layout down twice.)
+        let call = |op: u64, slot: u64, table: u64, layout: u64| [op | 3 << 16, slot, table, layout];
+        assert_eq!(
+            stream,
+            [
+                call(GRAPHICS_TABLE, 2, tables[0], layouts[0]),
+                call(COMPUTE_TABLE, 0, tables[1], layouts[1]),
+                call(COMPUTE_TABLE, 0, tables[1], 0),
+                call(GRAPHICS_TABLE, 3, tables[2], 0),
+            ]
+            .concat()
+        );
+        if crate::host::host().is_none() {
+            return; // no host GPU: a list of ours has no host list to translate into
+        }
         // A thread of ours translates them into a list of ours.
         let described = std::thread::spawn(move || {
             crate::event_memory::ON_IN_TEST.set(true);
