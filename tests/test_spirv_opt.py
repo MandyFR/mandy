@@ -41,6 +41,34 @@ def _validate(spvasm: str) -> None:
 
 
 class SpirvOptTests(unittest.TestCase):
+    def test_quotes_in_comments_do_not_hide_instructions(self):
+        module = (
+            'OpCapability Shader\n'
+            'OpMemoryModel Logical GLSL450\n'
+            'OpEntryPoint GLCompute %f "main"\n'
+            'OpExecutionMode %f LocalSize 1 1 1\n'
+            '%source = OpString "synthetic; source"\n'
+            'OpName %f "function; name"\n'
+            '%void = OpTypeVoid\n'
+            '%uint = OpTypeInt 32 0\n'
+            '%fty = OpTypeFunction %void\n'
+            '%zero = OpConstant %uint 0\n'
+            '%f = OpFunction %void None %fty\n'
+            '%entry = OpLabel\n'
+            '%dead = OpIAdd %uint %zero %zero\n'
+            'OpReturn\n'
+            'OpFunctionEnd\n'
+        )
+        for instruction in ('OpFunctionEnd', '%dead = OpIAdd %uint %zero %zero'):
+            with self.subTest(instruction=instruction):
+                annotated = module.replace(instruction + '\n', instruction + ' ; "main"\n')
+                optimized = spirv_opt.optimize(annotated)
+                self.assertNotIn('%dead', optimized)
+                self.assertIn('%source = OpString "synthetic; source"', optimized)
+                self.assertIn('OpName %f "function; name"', optimized)
+                self.assertIn('OpEntryPoint GLCompute %f "main"', optimized)
+                _validate(optimized)
+
     def test_alu_chain_bit_exact_and_shrinks_significantly(self):
         lines = [
             "v_mov_b32_e32 v1, 0x01020304",
