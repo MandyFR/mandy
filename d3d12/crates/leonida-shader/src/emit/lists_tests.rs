@@ -121,6 +121,8 @@ fn a_table_is_read_through_the_lists() {
 
 /// The lists name other slots than the table's own, and the raw SRV begins 0, 4, 8 and 12 bytes
 /// early (the shift at its slot; a UAV has none): every access lands on the views' own dwords.
+/// (No raw twins here: the host binds its view heap's table of strides as `t<SLOT_SHIFTS>`, the
+/// shift in a word's bias bits, `VIEW_BIAS_MASK`.)
 #[test]
 fn accesses_through_the_lists_begin_where_the_view_does() {
     let l = lowered(&raw_program());
@@ -140,7 +142,7 @@ fn accesses_through_the_lists_begin_where_the_view_does() {
                 View::RawUav(32),
             ];
             let mut roots = vec![(0, Root::Constants(vec![0; 5]))];
-            roots.extend(lists_root(&cs, vec![2, 3], vec![0, 0, source_shift, 0]));
+            roots.extend(lists_root(&cs, vec![2, 3], vec![0, 0, source_shift << super::VIEW_BIAS_SHIFT, 0]));
             let out = host
                 .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] })
                 .unwrap_or_else(|e| panic!("{backend}: {e}"));
@@ -283,9 +285,12 @@ fn a_pick_past_the_title_takes_the_end_of_its_slots() {
         code: PICK.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let cs = host_shader(&lowered(&native));
-    // (Every root view the program reads is bound below: the table of strides alone.)
+    // (Every root view the program reads is bound below: the table of strides, which is also the
+    // table of shifts on a host without raw twins, as here.)
+    let mut srvs = cs.root_srvs.clone();
+    srvs.sort_unstable();
     assert!(
-        cs.root_cbvs.is_empty() && cs.root_srvs == [super::SLOT_STRIDES] && cs.root_uavs.is_empty(),
+        cs.root_cbvs.is_empty() && srvs == [super::SLOT_SHIFTS, super::SLOT_STRIDES] && cs.root_uavs.is_empty(),
         "root views {:?} {:?} {:?}",
         cs.root_cbvs,
         cs.root_srvs,
@@ -309,6 +314,7 @@ fn a_pick_past_the_title_takes_the_end_of_its_slots() {
             let views = [View::RawUav(32), View::RawUav(32), View::RawUav(32), View::RawUav(32)];
             let mut roots = vec![(0, Root::Constants(user))];
             roots.extend(strides_root(&cs, strides.clone()));
+            roots.extend(lists_root(&cs, Vec::new(), strides.clone()));
             let out = host
                 .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] })
                 .unwrap_or_else(|e| panic!("{backend}: {e}"));

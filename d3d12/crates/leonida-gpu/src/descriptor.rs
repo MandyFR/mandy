@@ -3398,7 +3398,9 @@ mod tests {
     /// A stage that reads its tables through the lists is given, in the root signature the host makes for it, the
     /// lists at its parameter of `t<SLOT_TABLES>` as a one-view table of their raw view in the bound view heap
     /// (`host::HostHeap::lists_handle`), and the shifts of raw views at its parameter of `t<SLOT_SHIFTS>` as a root
-    /// view (`host::lists_tables`). Read from what the roots' cache knows the list was given: nothing runs.
+    /// view: on a host without raw twins the bound view heap's table of strides, whose words hold the shift in their
+    /// bias bits (`host::HostHeap::strides_gpu`; red before: the table of zeros), else the table of zeros
+    /// (`host::lists_tables`). Read from what the roots' cache knows the list was given: nothing runs.
     #[cfg(windows)]
     #[test]
     fn a_stage_reading_tables_is_given_the_lists_and_the_shifts() {
@@ -3454,7 +3456,12 @@ mod tests {
         assert!(state.bind(&list, &p, true), "the stage is bound");
         let cache = state.roots_cache();
         assert!(cache.holds(true, Kind::Table, param(SLOT_TABLES), lists.ptr), "the lists: a one-view table of their raw view");
-        assert!(cache.holds(true, Kind::Srv, param(SLOT_SHIFTS), tables.shifts.1), "the shifts: a root view of them");
+        let shifts = if leonida_shader::emit::raw_views() == 0 {
+            heap(h).host().and_then(|host| host.strides_gpu()).expect("the view heap's table of strides")
+        } else {
+            tables.shifts.1
+        };
+        assert!(cache.holds(true, Kind::Srv, param(SLOT_SHIFTS), shifts), "the shifts: a root view of them");
         drop(state);
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
     }

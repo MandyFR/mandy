@@ -2300,6 +2300,20 @@ fn structured_bytes() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_STRUCTURED_BYTES").is_some_and(|v| v == "1"))
 }
 
+/// Whether the raw and structured views of the fed heap's copy (the one copy with grids, `crate::heapfeed`) are made
+/// as the model makes them ([`shifted_window`]): a raw view from the 16 bytes at or below their bytes, the bytes it
+/// begins early by in the bias bits of the slot's word in the view heap's table of strides ([`shifted_by`]), which the
+/// host binds as `t<SLOT_SHIFTS>` (`crate::draw`) and translated programs add to every raw access through the slot (a
+/// pick from the heap, a table's list: `leonida_shader::emit` `shift_at`). On a host without raw twins (heaps capped at
+/// 1,000,000 views: NVIDIA). On one with them a table's raw reads take its slot's own view with no shift (the lists
+/// are the same for every table there, `super::stage::bound`, and their shifts all zero) and a slot's bias bits are
+/// its twin's: such a view keeps a copy of its own bytes there ([`off_elements`]), as before.
+fn shifted_views() -> bool {
+    // (Whether the host has twins is known once its view heaps' size is picked.)
+    probe_view_limit();
+    leonida_shader::emit::raw_views() == 0
+}
+
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
 /// its buffer has, or one of the view's own bytes ([`off_elements`]).
 ///
@@ -2309,6 +2323,10 @@ fn structured_bytes() -> bool {
 /// its unordered view is null ([`buffer_uav`]). A copy of its own bytes would be a mirror of title memory that nothing
 /// brings up to date there (the write watch says nothing written in the fed part, `crate::watch::writes`) and that
 /// holds nothing shaders wrote in the card buffer.
+///
+/// So does a raw or structured view of the fed heap where the host has no raw twins ([`shifted_views`]): it is made
+/// as the model makes it, a raw view of the heap's copy from the 16 bytes at or below its bytes, with the bytes it
+/// begins early by ([`shifted_window`]).
 fn view_home(
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     start: u64,
@@ -2316,6 +2334,9 @@ fn view_home(
     (stride, raw, format): (u32, bool, u32),
 ) -> std::sync::Arc<crate::shadow::Shadow> {
     if stride == 0 && !raw && shadow.has_grids() {
+        return shadow;
+    }
+    if (stride > 0 || raw) && shadow.has_grids() && shifted_views() {
         return shadow;
     }
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
@@ -2565,8 +2586,10 @@ const STAGED: u32 = 1 << 18;
 /// The model builds a list per table at each bind, naming its staged views (`super::stage`). Ours makes a table's
 /// views itself, in the title's own slots or in a fresh table's dynamic slots, and gives the shader the table's place
 /// in the heap as before (a table's user-data dword is its first slot times 32): so the list it reads is the same for
-/// every table, word `i` the host slot `i`, and no view of ours begins before the console's (a raw view's twin, which
-/// does, is not named: `shifts` is all zero). Made once, with the first view heap, and never written again.
+/// every table, word `i` the host slot `i`, and on a host with raw twins no view a list names begins before the
+/// console's (a raw view's twin, which does, is not named: `shifts` is all zero). Made once, with the first view heap,
+/// and never written again. (On a host without raw twins `t<SLOT_SHIFTS>` is the bound view heap's table of strides
+/// instead, whose words' bias bits hold the shift of a view of the fed heap: [`shifted_views`].)
 pub(crate) struct ListTables {
     pub(crate) lists: (ID3D12Resource, u64, usize),
     pub(crate) shifts: (ID3D12Resource, u64, usize),
@@ -4547,12 +4570,14 @@ impl HostHeap {
                 let s1 = stage_raw_twins.then(|| views.slot(at + 1));
                 let (kept, cast_serial) = make_twinned_info(&view, s0, s1);
                 let bias = take_twin_bias();
+                let shift = take_view_shift();
                 let Some(kept) = kept else {
                     null_for(&view, s0);
                     if let Some(existing) = views.made.get_mut(&words) {
                         existing.kept = None;
                         existing.twin = false;
                         existing.stride_word = 0;
+                        existing.shift = 0;
                         existing.listed.ready = (0, 0, false);
                     }
                     views.cast_serials.insert(words, u64::MAX);
@@ -4561,6 +4586,7 @@ impl HostHeap {
                 if let Some(existing) = views.made.get_mut(&words) {
                     existing.kept = kept;
                     existing.stride_word = with_twin_bias(view_stride_word(&view), bias);
+                    existing.shift = shift;
                     existing.listed.ready = (0, 0, false);
                     match cast_serial {
                         Some(cs) => {
@@ -4584,8 +4610,9 @@ impl HostHeap {
                 let twin_slot = stage_raw_twins.then(|| views.slot(at + 1));
                 let twin = twin_slot.is_some() && twinned(&view);
                 let (kept, cast_serial) = make_twinned_info(&view, views.slot(at), twin_slot);
-                // (The twin's bias goes with the record's copies.)
+                // (The twin's bias goes with the record's copies, and the view's shift.)
                 let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
+                let shift = take_view_shift();
                 let kept = kept?;
                 if let Some(cs) = cast_serial {
                     views.cast_serials.insert(words, cs);
@@ -4597,7 +4624,7 @@ impl HostHeap {
                     tabled: None,
                     aliased: false,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, stride_word, shift, kept, listed });
             }
             let made = &views.made[&words];
             self.copy_listed(index, views.slot(made.at));
@@ -4606,8 +4633,9 @@ impl HostHeap {
                 self.copy_listed(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
+                // (Without its twin: the bytes its own descriptor begins early by, none but a view of the fed heap's.)
                 self.clear_twin(index);
-                self.write_stride(index, with_twin_bias(made.stride_word, 0));
+                self.write_stride(index, with_twin_bias(made.stride_word, made.shift));
             }
             self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
@@ -6087,6 +6115,31 @@ fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, 
         .flatten()
 }
 
+/// An untyped buffer view (`first`, `count` elements of `element` bytes, `offset` bytes into its host copy: a
+/// structured view and its stride, or the title's raw view and 4) as a raw view: its first dword, its dwords, and the
+/// bytes (0, 4, 8 or 12) by which it begins before the view's own. A raw view must begin on 16 bytes of its buffer
+/// (`D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`); the console's untyped views begin on any dword. So the raw view begins on the
+/// 16 bytes at or below the view's start, with as many more dwords, and the shader adds that shift to every byte
+/// offset through the slot and takes it from the sizes it reports ([`shifted_by`]): it reads the view's own bytes, and
+/// the ones before them are outside it. `None` where the bytes do not start on 4 or are not whole dwords. A view of no
+/// elements has no dwords (and is refused). Ours makes such a view on the fed heap's copy alone ([`shifted_views`]);
+/// elsewhere [`raw_window`], which is this at a shift of 0.
+///
+/// From the model (`descriptor/host.rs` `raw_window`, GPL-3.0-or-later), as it is.
+fn shifted_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64, u32, u32)> {
+    if element == 0 {
+        return None;
+    }
+    let start = first.checked_mul(u64::from(element))?.checked_add(offset)?;
+    let bytes = u64::from(count) * u64::from(element);
+    if !start.is_multiple_of(4) || !bytes.is_multiple_of(4) {
+        return None;
+    }
+    let shift = start % 16;
+    let dwords = if bytes == 0 { 0 } else { u32::try_from((shift + bytes) / 4).ok()? };
+    Some(((start - shift) / 4, dwords, shift as u32))
+}
+
 /// Whether the host accepts a buffer view with these fields of a buffer of
 /// `width` bytes. It removes the device for one it does not (view creation
 /// returns nothing), and the console is laxer: the title's heap holds
@@ -6146,8 +6199,9 @@ fn twin_bias() -> bool {
 
 thread_local! {
     /// The bias of the raw twin this thread made last ([`twin_bias`]; 0:
-    /// none, or it begins with its view): set by [`buffer_srv`] and
-    /// [`buffer_uav`], taken by the maker of the slot with
+    /// none, or it begins with its view), or the shift of the view itself
+    /// where it begins before the title's ([`shifted_by`]): set by
+    /// [`buffer_srv`] and [`buffer_uav`], taken by the maker of the slot with
     /// [`take_twin_bias`]. (Plain data: no destructor.)
     static TWIN_BIAS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -6155,6 +6209,29 @@ thread_local! {
 /// [`TWIN_BIAS`], cleared.
 fn take_twin_bias() -> u32 {
     TWIN_BIAS.with(|b| b.replace(0))
+}
+
+thread_local! {
+    /// The bytes the view this thread made last begins before the title's view ([`shifted_window`]; 0: none), taken
+    /// by [`HostHeap::make_listed`] with [`take_view_shift`]. (Plain data: no destructor.)
+    static VIEW_SHIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`VIEW_SHIFT`], cleared.
+fn take_view_shift() -> u32 {
+    VIEW_SHIFT.with(|b| b.replace(0))
+}
+
+/// The view this thread just made begins `shift` bytes before the title's ([`shifted_window`]): the slot's word in its
+/// heap's table of strides says so in its bias bits, which translated programs add to every raw access through the
+/// slot (`t<SLOT_SHIFTS>` on a host without raw twins), as the model's `write_shift` stores it in its heap's table of
+/// shifts. The maker takes it with the twin's bias ([`take_twin_bias`]: a twin made from that view begins on its 16
+/// bytes, as early), and a list's own descriptor keeps it for the heap it is copied to ([`take_view_shift`]).
+fn shifted_by(shift: u32) {
+    if shift != 0 {
+        TWIN_BIAS.with(|b| b.set(shift));
+        VIEW_SHIFT.with(|b| b.set(shift));
+    }
 }
 
 /// The stride word `word` of a slot whose twin begins `bias` bytes before
@@ -6261,13 +6338,26 @@ fn buffer_srv(
         (shadow, offset) = (home, 0);
         own.FirstElement = 0;
     }
-    // A structured view as a raw view of the same bytes (see `raw_window`).
+    // A structured view as a raw view of the same bytes (see `raw_window`); on the fed heap's copy (`shifted_views`) a
+    // structured view, or the title's raw view, as a raw view from the 16 bytes at or below its bytes, with the bytes
+    // it begins early by (the model's `buffer_srv_on`, `shifted_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
-    let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| raw_window(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride))
-        .flatten();
-    if let Some((first, count)) = window {
+    let window = if shadow.has_grids() && shifted_views() {
+        let title_raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        let element = match () {
+            () if title_raw => 4,
+            () if desc.Format == DXGI_FORMAT_UNKNOWN => structured.StructureByteStride,
+            () => 0,
+        };
+        shifted_window(offset, structured.FirstElement, structured.NumElements, element)
+    } else {
+        (desc.Format == DXGI_FORMAT_UNKNOWN)
+            .then(|| raw_window(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride))
+            .flatten()
+            .map(|(first, count)| (first, count, 0))
+    };
+    if let Some((first, count, _)) = window {
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
         desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
             FirstElement: first,
@@ -6276,6 +6366,7 @@ fn buffer_srv(
             Flags: D3D12_BUFFER_SRV_FLAG_RAW,
         };
     }
+    let shift = window.map_or(0, |w| w.2);
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
@@ -6345,6 +6436,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    shifted_by(shift);
     Some(Some(on.clone()))
 }
 
@@ -6399,11 +6491,25 @@ fn buffer_uav(
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
     let offset = shadow.offset(address);
-    // A structured view as a raw view of the same bytes (see `raw_window`).
-    let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
-        .flatten();
-    if let Some((first, count)) = window {
+    // A structured view as a raw view of the same bytes (see `raw_window`); on the fed heap's copy, a structured view
+    // or the title's raw view from the 16 bytes at or below its bytes, with the bytes it begins early by (the model's
+    // `buffer_uav`, `shifted_window`), as `buffer_srv`.
+    let window = if shadow.has_grids() && shifted_views() {
+        let title_raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        let untyped = match () {
+            () if title_raw => 4,
+            () if desc.Format == DXGI_FORMAT_UNKNOWN => buffer.StructureByteStride,
+            () => 0,
+        };
+        shifted_window(offset, buffer.FirstElement, buffer.NumElements, untyped)
+    } else {
+        (desc.Format == DXGI_FORMAT_UNKNOWN)
+            .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
+            .flatten()
+            .map(|(first, count)| (first, count, 0))
+    };
+    let shift = window.map_or(0, |w| w.2);
+    if let Some((first, count, _)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;
         buffer.StructureByteStride = 0;
@@ -6466,6 +6572,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
+    shifted_by(shift);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -6958,8 +7065,9 @@ fn constant_twinned(
 
 /// Makes the host descriptor for `view` at `at`, and its raw twin at `twin` where the heap has twins
 /// ([`make_twinned_info`]): the host resource it views, and the bytes by which its raw twin begins before the
-/// title's view ([`take_twin_bias`]; 0 for any other view and without a twin), which the slot's word in its heap's
-/// table of strides must say ([`write_shift`], [`shift_word`]); or `None` if it cannot.
+/// title's view ([`take_twin_bias`]; 0 for any other view and without a twin), or for a view of the fed heap made from
+/// the 16 bytes at or below its bytes, by which the view itself does ([`shifted_by`], the model's shift), which the
+/// slot's word in its heap's table of strides must say ([`write_shift`], [`shift_word`]); or `None` if it cannot.
 pub(super) fn make(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -7017,8 +7125,9 @@ fn make_twinned_info(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> (Option<Kept>, Option<u64>) {
-    // (What a twin made here begins before its view by: [`take_twin_bias`].)
+    // (What a twin made here begins before its view by: [`take_twin_bias`]; and the view: [`take_view_shift`].)
     let _ = take_twin_bias();
+    let _ = take_view_shift();
     let Some(host) = host() else { return (None, None) };
     let device = &host.device;
     match view {
@@ -8237,6 +8346,9 @@ mod listed_raw_tests;
 
 #[cfg(test)]
 mod fed_grid_tests;
+
+#[cfg(test)]
+mod fed_raw_window_tests;
 
 /// Why a buffer view the layer made reads nothing, from [`NO_COPY`] on (`crate::nullviews`, which counts them
 /// by the numbers here; the numbers below it are its own).
@@ -11008,6 +11120,9 @@ struct ListView {
     at: u32,
     twin: bool,
     stride_word: u32,
+    /// The bytes its descriptor begins before the title's view ([`take_view_shift`]), which a heap's slot it is copied
+    /// to without its twin says in its word.
+    shift: u32,
     kept: Kept,
     listed: Listed,
 }

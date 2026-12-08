@@ -110,6 +110,8 @@ mod threading;
 mod lists_tests;
 #[cfg(all(test, windows))]
 mod twin_bias_tests;
+#[cfg(all(test, windows))]
+mod raw_shift_tests;
 #[cfg(test)]
 mod page_cross_tests;
 #[cfg(windows)]

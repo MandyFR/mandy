@@ -150,6 +150,13 @@ pub const SLOT_MESH_IN: u8 = 250;
 /// passes 2^32 (an offset the console finds outside the view stays outside
 /// it), and takes it from the bytes a size query reports. Root views have
 /// their own dword for it ([`USER_VIEW_BIAS`]).
+///
+/// Ours: on a host without raw twins ([`raw_views`] 0) the host binds here
+/// its view heap's table of strides ([`SLOT_STRIDES`]), whose dword `i`
+/// holds the shift in its bias bits ([`VIEW_BIAS_MASK`]), and the shader
+/// takes those bits (`lower.rs` `shift_at`); there a buffer picked from the
+/// heap and read as raw bytes adds its slot's shift too. On a host with
+/// twins the table is all zeros (`leonida-gpu` `ListTables`).
 pub const SLOT_SHIFTS: u8 = 248;
 
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view

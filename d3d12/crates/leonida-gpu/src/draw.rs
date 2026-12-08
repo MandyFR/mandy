@@ -4229,13 +4229,24 @@ impl State {
                     if srv && slot == leonida_shader::emit::SLOT_SHIFTS {
                         // Ours: the bytes each raw view of the bound view
                         // heap begins before the title's view, which the
-                        // shader adds to its offsets (none of ours does).
-                        let Some(tables) = crate::descriptor::host::lists_tables() else {
+                        // shader adds to its offsets. On a host without raw
+                        // twins the heap's table of strides, whose words hold
+                        // them in their bias bits (the views of the fed
+                        // heap's copy, `descriptor::host::shifted_window`;
+                        // none of ours else); on one with twins none of the
+                        // views a list names does: the table of zeros.
+                        let shifts = if leonida_shader::emit::raw_views() == 0 {
+                            self.heap_strides(list)
+                        } else {
+                            crate::descriptor::host::lists_tables().map(|tables| tables.shifts.1)
+                        };
+                        let Some(shifts) = shifts else {
                             once!("a stage reads the shifts of raw views without the table of them: the draw is dropped");
                             return false;
                         };
-                        // An open list; the table lives for the run.
-                        self.put_view(l, compute, crate::rootcache::Kind::Srv, param, tables.shifts.1);
+                        // An open list; the table lives as long as the heap
+                        // the list holds, or for the run.
+                        self.put_view(l, compute, crate::rootcache::Kind::Srv, param, shifts);
                         continue;
                     }
                     if srv && slot == leonida_shader::emit::SLOT_STRIDES {

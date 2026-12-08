@@ -10273,6 +10273,13 @@ impl<'a> Lower<'a> {
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
+    ///
+    /// On a host without twins a buffer picked from the heap and read as raw
+    /// bytes is read through its slot itself, whose raw view may begin before
+    /// the console's view (a view of the fed heap's copy, the model's
+    /// `raw_window`): the bytes it begins early by are its slot's shift, as
+    /// the model's `view_shift` of a heap slot ([`Self::shift_at`]); the
+    /// index stays the title's, bounded by its handle.
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, Option<V>) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
@@ -10289,7 +10296,12 @@ impl<'a> Lower<'a> {
                     p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
                 })
         };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
+        let all_picked = src.leaves().iter().all(picked);
+        if first == 0 {
+            let shifted = !sampler && props.0 & 0xFF == RAW && all_picked;
+            return (index, shifted.then(|| self.shift_at(index)));
+        }
+        if sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !all_picked {
             return (index, None);
         }
         let c = self.cur;
@@ -10356,7 +10368,9 @@ impl<'a> Lower<'a> {
             return (index, shift, false);
         }
         let (index, bias) = self.raw_twin(src, index, sampler, props);
-        (index, bias, bias.is_some())
+        // (A twin's index is clamped to the twins; a slot's own, on a host
+        // without them, by its handle.)
+        (index, bias, bias.is_some() && super::shader::raw_views() != 0)
     }
 
     /// The heap slot of the raw handle `props` of what a table's list word
@@ -10366,11 +10380,14 @@ impl<'a> Lower<'a> {
     /// in it, and the view's shift ([`Self::listed_shift`]) is then their
     /// offset. Every other handle takes the word as a slot, and what `src`
     /// may name of a table is noted for the host
-    /// ([`super::HostShader::slot_views`]).
+    /// ([`super::HostShader::slot_views`]); a raw unordered view's adds its
+    /// view's shift as well, as the model's `view_shift` does for every raw
+    /// access through a table.
     fn listed(&mut self, src: &Source, index: V, props: (u32, u32)) -> (V, Option<V>) {
         if props != (11, 0) {
             self.note_slot(src);
-            return (index, None);
+            let raw = props.0 & 0xFF == 11 && props.1 == 0;
+            return (index, raw.then(|| self.listed_shift(index)));
         }
         let slot = self.in_heap(index).1;
         (slot, Some(self.listed_shift(index)))
@@ -10561,7 +10578,10 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
-    /// (`shader.rs` `SLOT_SHIFTS`), in the current block.
+    /// (`shader.rs` `SLOT_SHIFTS`), in the current block. On a host without
+    /// raw twins that table is the view heap's table of strides, which holds
+    /// the shift in a word's bias bits (`shader.rs` `VIEW_BIAS_MASK`), where
+    /// the host's view makers write it: those bits.
     fn shift_at(&mut self, index: V) -> V {
         let c = self.cur;
         // Inside the table whatever the index: a root view has no bounds of
@@ -10577,7 +10597,14 @@ impl<'a> Lower<'a> {
         let align = self.s.m.i32(4);
         let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align]);
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let word = self.as_int(f);
+        if super::shader::raw_views() != 0 {
+            return word;
+        }
+        let at = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+        let bits = self.s.m.bin(c, Bin::LShr, word, at);
+        let fifteen = self.s.m.i32(super::shader::VIEW_BIAS_MASK >> super::shader::VIEW_BIAS_SHIFT);
+        self.s.m.bin(c, Bin::And, bits, fifteen)
     }
 
     /// `offset` plus `bias` in `block`, keeping 32-bit sentinel and negative
