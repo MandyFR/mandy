@@ -28,17 +28,41 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 }
 
 /// Leonida: `LEONIDA_RESOLUTION=<width>x<height>` (`leonida_loader::resolution`), the title's output size on either
-/// console and with any upscaler, `LEONIDA_SERIES_S_OUTPUT=1440|2160` its older alias; said either way. Unset, the
-/// console's own output, and `LEONIDA_SERIES_S_OUTPUT` alone is no longer read anywhere else.
+/// console and with any upscaler, `LEONIDA_SERIES_S_OUTPUT=1440|2160` its older alias; said either way. Unset or `auto`:
+/// the size of the screen the title's window opens on (read here, before the loader writes the size and before the
+/// title makes its window), as the closest size the loader can write (`resolution::for_screen`); `native`: the
+/// console's own. An older output switch set by hand (`LEONIDA_OUTPUT`, `LEONIDA_OUTPUT_1440`, `LEONIDA_OUTPUT_ASPECT`)
+/// keeps its own recipe over auto.
 #[cfg(windows)]
 fn resolution(console: Console) {
-    use leonida_loader::resolution::{ENV, Plan, ask, plan};
+    use leonida_loader::resolution::{AUTO_ENV, Asked, ENV, Plan, ask, asked_size, for_screen, plan};
     let var = |name: &str| std::env::var(name).ok();
     let dlss = cfg!(feature = "dlss") && var("LEONIDA_UPSCALE").as_deref() == Some("dlss");
     let own = var("LEONIDA_OWN_UPSCALER").is_some_and(|v| v != "0");
     let alias = var(leonida_loader::series_s_output::ENV);
     let series_s = matches!(console, Console::SeriesS);
-    match plan(var(ENV).as_deref(), alias.as_deref(), series_s, dlss, own, var("LEONIDA_RENDER_SCALE").as_deref()) {
+    let screen = leonida_hle::modules::lifecycle::screen_size();
+    // What auto comes to on this PC, for the F1 menu's Auto choice and the mip bias, whatever is asked this start.
+    match screen.map(for_screen) {
+        // SAFETY: set before the title's threads start (as `output_aspect_size` sets its own).
+        Some((w, h)) => unsafe { std::env::set_var(AUTO_ENV, format!("{w}x{h}")) },
+        // SAFETY: as above.
+        None => unsafe { std::env::remove_var(AUTO_ENV) },
+    }
+    let set = |name: &'static str| var(name).filter(|v| !v.trim().is_empty() && v.trim() != "0").map(|_| name);
+    let older = set("LEONIDA_OUTPUT")
+        .or_else(|| set("LEONIDA_OUTPUT_1440"))
+        .or_else(|| set(leonida_loader::output_aspect::ENV));
+    let asked = asked_size(var(ENV).as_deref(), alias.as_deref(), older, screen);
+    match &asked {
+        Asked::Auto { size: (w, h), screen: (sw, sh) } => {
+            println!("display        your screen {sw}x{sh}: output {w}x{h} ({ENV} unset or auto; F1 > Output resolution changes it)")
+        }
+        Asked::Older(name) => println!("display        {name} is set: it decides the output, not your screen's size ({ENV} auto)"),
+        Asked::Unset => println!("display        your screen's size was not read: the console's own output ({ENV} auto)"),
+        _ => {}
+    }
+    match plan(&asked, series_s, dlss, own, var("LEONIDA_RENDER_SCALE").as_deref()) {
         Plan::Off => {}
         Plan::Native((w, h)) => println!("display        {ENV}: {w}x{h} is this console's own output; nothing changed"),
         Plan::Refused(why) => println!("display        {why}"),

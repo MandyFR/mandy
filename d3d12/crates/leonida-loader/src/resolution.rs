@@ -1,5 +1,10 @@
 //! Leonida: the title's output size on either console (`LEONIDA_RESOLUTION=<width>x<height>`), with any upscaler.
-//! Off by default: unset, the console's own output (1920x1080 on Series S, 3840x2160 on Series X).
+//! Unset, empty or `auto`: the size of the player's screen ([`for_screen`]: the screen the title's window opens on,
+//! read by leonida.exe at the start), as the closest size the loader can write; `native`: the console's own output
+//! (1920x1080 on Series S, 3840x2160 on Series X), as before. The order ([`asked_size`]): an explicit size or `native`,
+//! then the older `LEONIDA_SERIES_S_OUTPUT`, then an older output switch set by hand (`LEONIDA_OUTPUT`,
+//! `LEONIDA_OUTPUT_1440`, `LEONIDA_OUTPUT_ASPECT`: auto stands aside for it), then the screen, then the console's own
+//! when the screen is not read.
 //!
 //! What it writes, all or none (`hooks.rs`, `resolution_patches`):
 //! - the asked size into the title's video settings each time they are stored (the output size at +0x654/+0x658 of
@@ -29,8 +34,14 @@
 
 use std::sync::OnceLock;
 
-/// The switch: one of [`SIZES`] as `WIDTHxHEIGHT`; unset, empty or `native`: the console's own output.
+/// The switch: one of [`SIZES`] as `WIDTHxHEIGHT`, `native` (the console's own output), or unset, empty or `auto` (the
+/// screen's size, [`for_screen`]).
 pub const ENV: &str = "LEONIDA_RESOLUTION";
+
+/// Set by leonida.exe at the start, not by hand: the size [`ENV`]'s auto comes to on this PC ([`for_screen`] of the
+/// screen read), `WIDTHxHEIGHT`, for the parts that foresee the output (the F1 menu's Auto choice and summary, the mip
+/// bias). Unset when the screen was not read.
+pub const AUTO_ENV: &str = "LEONIDA_RESOLUTION_AUTO";
 
 /// The native ultrawide output: the one size the title does not list ([`Output::mode_row`]), which also takes the
 /// temporal scale of 1.0 ([`Output::full_temporal`]).
@@ -44,7 +55,26 @@ pub fn native(series_s: bool) -> (u32, u32) {
     if series_s { (1920, 1080) } else { (3840, 2160) }
 }
 
-/// The size `text` asks for: `Ok(None)` for the console's own, `Err` for a size not offered.
+/// The output for a screen of `screen` pixels (its display mode): the largest of [`SIZES`] that fits in it both ways
+/// (never more pixels than the screen shows, which is what made a 3840x2160 output on a 2560x1440 screen run at 1-2
+/// fps), by area, so 3440x1440 only on a screen at least that wide and tall (an ultrawide one; 3840x2160 wins on a 4K
+/// screen); a screen smaller than every size (1024x768, a portrait screen): the smallest, 1280x720, which the window
+/// then shrinks to fit. A 2560x1600 screen gets 2560x1440, 1920x1200 1920x1080, 5120x1440 3440x1440.
+pub fn for_screen(screen: (u32, u32)) -> (u32, u32) {
+    SIZES
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w <= screen.0 && h <= screen.1)
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+        .unwrap_or(SIZES[SIZES.len() - 1])
+}
+
+/// Whether `text` (of [`ENV`]) leaves the size to the screen: unset, empty or `auto`.
+pub fn is_auto(text: Option<&str>) -> bool {
+    text.is_none_or(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("auto"))
+}
+
+/// The size `text` asks for: `Ok(None)` for the console's own, `Err` for a size not offered. Never auto ([`is_auto`]).
 fn parse(text: &str) -> Result<Option<(u32, u32)>, ()> {
     let text = text.trim();
     if text.is_empty() || text.eq_ignore_ascii_case("native") {
@@ -100,6 +130,64 @@ pub struct Output {
     pub full_temporal: bool,
 }
 
+/// Which output size is asked for at one start, before the console and the upscaler are weighed ([`plan`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Asked {
+    /// None: the console's own output, nothing written (auto with the screen not read).
+    Unset,
+    /// The console's own asked for (`native`, `LEONIDA_SERIES_S_OUTPUT=1080`).
+    Native,
+    /// A size set by hand ([`ENV`] or `LEONIDA_SERIES_S_OUTPUT`).
+    Size((u32, u32)),
+    /// [`ENV`] unset or `auto`: the size for the screen of `screen` pixels ([`for_screen`]).
+    Auto { size: (u32, u32), screen: (u32, u32) },
+    /// Auto stands aside for an older output switch set by hand (its name), which the loader writes as before.
+    Older(&'static str),
+    /// A value not taken; the console's own output stays. Why, in a sentence.
+    Refused(String),
+}
+
+/// The output size asked for, in this order: [`ENV`] set to a size or `native` (`asked`); else
+/// `LEONIDA_SERIES_S_OUTPUT` (`alias`); else, with [`ENV`] unset or `auto`, an older output switch set by hand
+/// (`older`: the name of the first of `LEONIDA_OUTPUT`, `LEONIDA_OUTPUT_1440`, `LEONIDA_OUTPUT_ASPECT` set) keeps its
+/// own recipe; else the size for the `screen` read ([`for_screen`]); else (screen not read) the console's own.
+pub fn asked_size(
+    asked: Option<&str>,
+    alias: Option<&str>,
+    older: Option<&'static str>,
+    screen: Option<(u32, u32)>,
+) -> Asked {
+    let alias = alias.filter(|t| !t.trim().is_empty());
+    match (asked.filter(|t| !is_auto(Some(t))), alias) {
+        (Some(text), _) => match parse(text) {
+            Ok(Some(size)) => Asked::Size(size),
+            Ok(None) => Asked::Native,
+            Err(()) => {
+                let offered: Vec<String> = SIZES.iter().map(|(w, h)| format!("{w}x{h}")).collect();
+                Asked::Refused(format!(
+                    "{ENV}={} is not one of {}, native or auto; the console's own output stays",
+                    text.trim(),
+                    offered.join(", ")
+                ))
+            }
+        },
+        (None, Some(text)) => match from_series_s_output(text) {
+            Ok(Some(size)) => Asked::Size(size),
+            Ok(None) => Asked::Native,
+            Err(()) => Asked::Refused(format!(
+                "{}={} wants 1440 or 2160; the console's own output stays",
+                crate::series_s_output::ENV,
+                text.trim()
+            )),
+        },
+        (None, None) => match (older, screen) {
+            (Some(name), _) => Asked::Older(name),
+            (None, Some(screen)) => Asked::Auto { size: for_screen(screen), screen },
+            (None, None) => Asked::Unset,
+        },
+    }
+}
+
 /// What [`ENV`] (or its alias) comes to for one start.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Plan {
@@ -113,43 +201,17 @@ pub enum Plan {
     Refused(String),
 }
 
-/// What [`ENV`]'s value `asked` (else `LEONIDA_SERIES_S_OUTPUT`'s, `alias`) comes to on the console `series_s`, with
-/// the title's upscale made by DLSS (`dlss`: `LEONIDA_UPSCALE=dlss` in a build with DLSS) and not by the title's own
-/// upscaler (`own_upscaler`), the render scale asked for being `render_scale` (`LEONIDA_RENDER_SCALE`).
-pub fn plan(
-    asked: Option<&str>,
-    alias: Option<&str>,
-    series_s: bool,
-    dlss: bool,
-    own_upscaler: bool,
-    render_scale: Option<&str>,
-) -> Plan {
-    let asked = asked.filter(|t| !t.trim().is_empty());
-    let size = match (asked, alias) {
-        (Some(text), _) => match parse(text) {
-            Ok(size) => size,
-            Err(()) => {
-                let offered: Vec<String> = SIZES.iter().map(|(w, h)| format!("{w}x{h}")).collect();
-                return Plan::Refused(format!(
-                    "{ENV}={} is not one of {} (or native); the console's own output stays",
-                    text.trim(),
-                    offered.join(", ")
-                ));
-            }
-        },
-        (None, Some(text)) => match from_series_s_output(text) {
-            Ok(size) => size,
-            Err(()) => {
-                return Plan::Refused(format!(
-                    "{}={} wants 1440 or 2160; the console's own output stays",
-                    crate::series_s_output::ENV,
-                    text.trim()
-                ));
-            }
-        },
-        (None, None) => None,
+/// What the size `asked` ([`asked_size`]) comes to on the console `series_s`, with the title's upscale made by DLSS
+/// (`dlss`: `LEONIDA_UPSCALE=dlss` in a build with DLSS) and not by the title's own upscaler (`own_upscaler`), the
+/// render scale asked for being `render_scale` (`LEONIDA_RENDER_SCALE`). Auto and a size set by hand are written the
+/// same way, on either console and with any upscaler.
+pub fn plan(asked: &Asked, series_s: bool, dlss: bool, own_upscaler: bool, render_scale: Option<&str>) -> Plan {
+    let size = match asked {
+        Asked::Unset | Asked::Older(_) => return Plan::Off,
+        Asked::Native => return Plan::Native(native(series_s)),
+        Asked::Refused(why) => return Plan::Refused(why.clone()),
+        Asked::Size(size) | Asked::Auto { size, .. } => *size,
     };
-    let Some(size) = size else { return Plan::Off };
     if size == native(series_s) {
         return Plan::Native(size);
     }
@@ -185,6 +247,87 @@ pub(crate) fn asked() -> Option<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`plan`] of a size set by hand (`asked`, `alias`), the screen not read: the rules before auto.
+    fn p(asked: Option<&str>, alias: Option<&str>, series_s: bool, dlss: bool, own: bool, scale: Option<&str>) -> Plan {
+        plan(&asked_size(asked, alias, None, None), series_s, dlss, own, scale)
+    }
+
+    #[test]
+    fn the_screen_gets_the_largest_size_that_fits_in_it() {
+        for (screen, size) in [
+            ((3840, 2160), (3840, 2160)),
+            ((2560, 1440), (2560, 1440)),
+            ((1920, 1080), (1920, 1080)),
+            ((3440, 1440), (3440, 1440)),
+            // Never more pixels than the screen: the 1-2 fps of a 4K output on a 1440p screen.
+            ((2560, 1600), (2560, 1440)),
+            ((1920, 1200), (1920, 1080)),
+            ((3840, 2400), (3840, 2160)),
+            ((3840, 1600), (3440, 1440)),
+            ((5120, 1440), (3440, 1440)),
+            ((5120, 2880), (3840, 2160)),
+            ((7680, 4320), (3840, 2160)),
+            ((1680, 1050), (1664, 936)),
+            ((1366, 768), (1280, 720)),
+            ((1600, 900), (1280, 720)),
+            // Smaller than every size, or portrait: the smallest, the window shrinks to fit.
+            ((1024, 768), (1280, 720)),
+            ((1080, 1920), (1280, 720)),
+            ((0, 0), (1280, 720)),
+        ] {
+            assert_eq!(for_screen(screen), size, "{screen:?}");
+            assert!(SIZES.contains(&for_screen(screen)));
+        }
+    }
+
+    #[test]
+    fn a_size_set_by_hand_wins_then_the_alias_then_an_older_switch_then_the_screen() {
+        let screen = Some((2560, 1440));
+        let auto = Asked::Auto { size: (2560, 1440), screen: (2560, 1440) };
+        // Unset, empty and auto: the screen's.
+        for asked in [None, Some(""), Some(" auto "), Some("AUTO")] {
+            assert!(is_auto(asked));
+            assert_eq!(asked_size(asked, None, None, screen), auto, "{asked:?}");
+        }
+        // A size or native set by hand wins over everything.
+        assert_eq!(asked_size(Some("1920x1080"), Some("2160"), Some("LEONIDA_OUTPUT"), screen), Asked::Size((1920, 1080)));
+        assert_eq!(asked_size(Some("native"), None, Some("LEONIDA_OUTPUT"), screen), Asked::Native);
+        assert!(!is_auto(Some("native")));
+        // The alias next, over an older switch and the screen.
+        assert_eq!(asked_size(Some("auto"), Some("2160"), Some("LEONIDA_OUTPUT"), screen), Asked::Size((3840, 2160)));
+        assert_eq!(asked_size(None, Some("1080"), None, screen), Asked::Native);
+        // An older output switch set by hand: auto stands aside, its own recipe is written.
+        assert_eq!(asked_size(None, None, Some("LEONIDA_OUTPUT"), screen), Asked::Older("LEONIDA_OUTPUT"));
+        assert_eq!(p_auto(None, Some("LEONIDA_OUTPUT"), screen, false), Plan::Off);
+        // The screen not read: the console's own.
+        assert_eq!(asked_size(None, None, None, None), Asked::Unset);
+        assert_eq!(p_auto(None, None, None, false), Plan::Off);
+        // A size not offered is refused, never taken for auto.
+        assert!(matches!(asked_size(Some("2560x1600"), None, None, screen), Asked::Refused(why) if why.contains("auto")));
+    }
+
+    fn p_auto(asked: Option<&str>, older: Option<&'static str>, screen: Option<(u32, u32)>, series_s: bool) -> Plan {
+        plan(&asked_size(asked, None, older, screen), series_s, true, false, Some("0.6667"))
+    }
+
+    #[test]
+    fn auto_writes_the_screens_size_on_either_console_with_or_without_dlss() {
+        // The case of the report: Series X, DLSS Quality, a 2560x1440 screen: a 2560x1440 output, not 3840x2160.
+        let o = on(p_auto(None, None, Some((2560, 1440)), false));
+        assert_eq!((o.width, o.height, o.series_s, o.scale), (2560, 1440, false, None));
+        for (series_s, dlss, own) in [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (false, false, true)] {
+            let o = on(plan(&asked_size(None, None, None, Some((2560, 1440))), series_s, dlss, own, None));
+            assert_eq!((o.width, o.height), (2560, 1440), "{series_s} {dlss} {own}");
+        }
+        // Written as the same size set by hand.
+        assert_eq!(p_auto(None, None, Some((3440, 1440)), true), p(Some("3440x1440"), None, true, true, false, Some("0.6667")));
+        // The screen's size is the console's own: nothing to write.
+        assert_eq!(p_auto(None, None, Some((3840, 2160)), false), Plan::Native((3840, 2160)));
+        assert_eq!(p_auto(None, None, Some((1920, 1200)), true), Plan::Native((1920, 1080)));
+        // Native by hand keeps the console's own on a smaller screen.
+        assert_eq!(p_auto(Some("native"), None, Some((2560, 1440)), false), Plan::Native((3840, 2160)));
+    }
 
     #[test]
     fn the_sizes_offered_and_the_alias() {
@@ -231,34 +374,34 @@ mod tests {
 
     #[test]
     fn the_console_own_size_writes_nothing() {
-        assert_eq!(plan(None, None, true, true, false, None), Plan::Off);
-        assert_eq!(plan(Some(""), Some(""), false, false, false, None), Plan::Off);
-        assert_eq!(plan(Some("1920x1080"), None, true, false, false, None), Plan::Native((1920, 1080)));
-        assert_eq!(plan(Some("3840x2160"), None, false, true, false, None), Plan::Native((3840, 2160)));
-        assert!(matches!(plan(Some("4k"), None, true, true, false, None), Plan::Refused(why) if why.contains(ENV)));
-        assert!(matches!(plan(None, Some("720"), true, true, false, None), Plan::Refused(_)));
+        assert_eq!(p(None, None, true, true, false, None), Plan::Off);
+        assert_eq!(p(Some(""), Some(""), false, false, false, None), Plan::Off);
+        assert_eq!(p(Some("1920x1080"), None, true, false, false, None), Plan::Native((1920, 1080)));
+        assert_eq!(p(Some("3840x2160"), None, false, true, false, None), Plan::Native((3840, 2160)));
+        assert!(matches!(p(Some("4k"), None, true, true, false, None), Plan::Refused(why) if why.contains(ENV)));
+        assert!(matches!(p(None, Some("720"), true, true, false, None), Plan::Refused(_)));
     }
 
     #[test]
     fn series_s_with_dlss_holds_the_scene_to_1280x720() {
-        let o = on(plan(Some("2560x1440"), None, true, true, false, None));
+        let o = on(p(Some("2560x1440"), None, true, true, false, None));
         assert_eq!((o.width, o.height, o.scale, o.larger_budgets, o.mode_row), (2560, 1440, Some(0.5), false, false));
-        let o = on(plan(Some("3840x2160"), None, true, true, false, Some("0.6667")));
+        let o = on(p(Some("3840x2160"), None, true, true, false, Some("0.6667")));
         assert_eq!((o.scale, o.larger_budgets), (Some(1.0 / 3.0), true));
         // The alias, the same; the switch wins over it.
-        assert_eq!(plan(None, Some("1440"), true, true, false, None), plan(Some("2560x1440"), None, true, true, false, None));
-        assert_eq!(on(plan(Some("1664x936"), Some("2160"), true, true, false, None)).height, 936);
+        assert_eq!(p(None, Some("1440"), true, true, false, None), p(Some("2560x1440"), None, true, true, false, None));
+        assert_eq!(on(p(Some("1664x936"), Some("2160"), true, true, false, None)).height, 936);
     }
 
     #[test]
     fn series_s_without_dlss_gets_the_larger_budgets_above_1080_lines() {
         for (own, dlss) in [(false, false), (true, true)] {
-            let o = on(plan(Some("2560x1440"), None, true, dlss, own, None));
+            let o = on(p(Some("2560x1440"), None, true, dlss, own, None));
             assert_eq!((o.scale, o.larger_budgets), (None, true));
         }
         // Below its own output: the stock budgets hold it.
         for size in ["1664x936", "1280x720"] {
-            let o = on(plan(Some(size), None, true, false, false, None));
+            let o = on(p(Some(size), None, true, false, false, None));
             assert_eq!((o.scale, o.larger_budgets, o.mode_row), (None, false, false), "{size}");
         }
     }
@@ -266,26 +409,26 @@ mod tests {
     #[test]
     fn series_x_keeps_its_scene_and_budgets_and_3440_takes_the_mode_row() {
         for size in ["2560x1440", "1920x1080", "1664x936", "1280x720"] {
-            let o = on(plan(Some(size), None, false, true, false, None));
+            let o = on(p(Some(size), None, false, true, false, None));
             assert_eq!((o.series_s, o.scale, o.larger_budgets, o.mode_row), (false, None, false, false), "{size}");
         }
-        assert!(on(plan(Some("3440x1440"), None, false, false, false, None)).mode_row);
-        assert!(on(plan(Some("3440x1440"), None, true, true, false, None)).mode_row);
+        assert!(on(p(Some("3440x1440"), None, false, false, false, None)).mode_row);
+        assert!(on(p(Some("3440x1440"), None, true, true, false, None)).mode_row);
     }
 
     #[test]
     fn only_the_ultrawide_output_takes_the_full_temporal_scale() {
         // 3440x1440 on Series X, any upscaler; on Series S unless DLSS pins the scene.
         for (dlss, own) in [(false, false), (true, false), (false, true)] {
-            assert!(on(plan(Some("3440x1440"), None, false, dlss, own, None)).full_temporal, "{dlss} {own}");
+            assert!(on(p(Some("3440x1440"), None, false, dlss, own, None)).full_temporal, "{dlss} {own}");
         }
-        assert!(on(plan(Some("3440x1440"), None, true, false, false, None)).full_temporal);
-        let pinned = on(plan(Some("3440x1440"), None, true, true, false, None));
+        assert!(on(p(Some("3440x1440"), None, true, false, false, None)).full_temporal);
+        let pinned = on(p(Some("3440x1440"), None, true, true, false, None));
         assert!(pinned.scale.is_some() && !pinned.full_temporal, "the pinned scene scale writes that float");
         // No other size.
         for size in ["2560x1440", "1920x1080", "1664x936", "1280x720"] {
-            assert!(!on(plan(Some(size), None, false, false, false, None)).full_temporal, "{size}");
+            assert!(!on(p(Some(size), None, false, false, false, None)).full_temporal, "{size}");
         }
-        assert!(!on(plan(Some("3840x2160"), None, true, false, false, None)).full_temporal);
+        assert!(!on(p(Some("3840x2160"), None, true, false, false, None)).full_temporal);
     }
 }

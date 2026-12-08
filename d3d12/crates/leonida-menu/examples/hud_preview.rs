@@ -164,7 +164,7 @@ fn main() {
             card("Upscaling", "Who enlarges the picture. Greyed choices do not run on this card. FSR 3.1 is slow on Series S.", &["DLSS", "FSR 4 (AMD)", "FSR 3.1 (game's own)", "Simple resize"], 0, 0, high, &[1]),
             card("Render resolution", "Share of the screen's lines the game draws; lower is faster.", &["Game's choice", "Quality (67 %)", "Balanced (60 %)", "Performance (50 %)", "Ultra performance (33 %)", "75 %", "DLAA, native (100 %, Series X)"], 0, 0, high, &[]),
             card("Frame generation", "One at a time, NVIDIA's or AMD's. Greyed choices do not run on this card.", &["Off", "NVIDIA \u{b7} DLSS 2x", "NVIDIA \u{b7} DLSS 3x", "NVIDIA \u{b7} DLSS 4x", "NVIDIA \u{b7} DLSS 5x", "NVIDIA \u{b7} DLSS 6x", "NVIDIA \u{b7} Smooth Motion", "AMD \u{b7} FSR 3", "AMD \u{b7} FSR 4", "AMD \u{b7} FSR auto"], 1, 0, high, &[2, 3, 4, 5, 8]),
-            card("Output resolution", "The size of the picture the game makes for the screen. Native: the console's own. The render resolution is a part of it.", &["Native (default)", "3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"], 3, 0, high, &[]),
+            card("Output resolution", "The size of the picture the game makes for the screen. Auto: your screen's size. Native: the console's own. The render resolution is a part of it. Applies at the next start: the game makes its window once.", &["Auto (your screen: 2560x1440)", "Native (console)", "3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"], 0, 0, high, &[]),
             card("Ray tracing", "The game's rays on the card's ray-tracing cores. The one to use.", &["Off", "On"], 0, 0, high, &[]),
         ],
         selected: Some(0),

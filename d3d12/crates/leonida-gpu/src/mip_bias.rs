@@ -245,7 +245,11 @@ fn expected() -> Option<f32> {
     static EXPECTED: OnceLock<Option<f32>> = OnceLock::new();
     *EXPECTED.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
-        let resolution = var("LEONIDA_RESOLUTION");
+        // Unset or `auto`: the size leonida.exe found for the screen (`LEONIDA_RESOLUTION_AUTO`, leonida-loader's
+        // `resolution::for_screen`), unless the older Series S switch asks for one.
+        let resolution = var("LEONIDA_RESOLUTION")
+            .filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("auto"))
+            .or_else(|| var("LEONIDA_SERIES_S_OUTPUT").filter(|v| !v.trim().is_empty()).map_or_else(|| var("LEONIDA_RESOLUTION_AUTO"), |_| None));
         let (upscale, own, fsr, scale, output) = (
             var("LEONIDA_UPSCALE"),
             var("LEONIDA_OWN_UPSCALER"),

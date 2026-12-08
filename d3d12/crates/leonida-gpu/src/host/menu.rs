@@ -107,8 +107,12 @@ const CONSOLE: &str = "LEONIDA_MENU_CONSOLE";
 const FRAMEGEN: &str = "LEONIDA_MENU_FRAMEGEN";
 /// The Series X output's shape (`leonida_loader::output_aspect::ENV`): a Series X row, hidden on Series S.
 const OUTPUT_ASPECT: &str = "LEONIDA_OUTPUT_ASPECT";
-/// The title's output size (`leonida_loader::resolution::ENV`): `WIDTHxHEIGHT`, or unset for the console's own.
+/// The title's output size (`leonida_loader::resolution::ENV`): `WIDTHxHEIGHT`, `native` for the console's own, or
+/// unset for the screen's ([`auto_size`]).
 const RESOLUTION: &str = "LEONIDA_RESOLUTION";
+/// Set by leonida.exe at the start (`leonida_loader::resolution::AUTO_ENV`): what [`RESOLUTION`]'s Auto comes to on
+/// this PC, `WIDTHxHEIGHT`.
+const RESOLUTION_AUTO: &str = "LEONIDA_RESOLUTION_AUTO";
 
 const OFF_ON: &[(&str, &str)] = &[("0", "Off"), ("1", "On")];
 const UNSET_ON: &[(&str, &str)] = &[("", "Off"), ("1", "On")];
@@ -131,10 +135,11 @@ const ITEMS: &[Item] = &[
     // (`4`: FSR 4 where the card is offered it, RDNA 4; auto: FSR 4 on AMD cards) or NVIDIA's driver Smooth Motion.
     // Grouped by maker (NVIDIA's, then AMD's); what this card cannot run is greyed (`framegen_avail`).
     Item { var: FRAMEGEN, label: "Frame generation", help: "One at a time, NVIDIA's or AMD's. Greyed choices do not run on this card.", values: &[("", "Off"), ("dlss2", "NVIDIA \u{b7} DLSS 2x"), ("dlss3", "NVIDIA \u{b7} DLSS 3x"), ("dlss4", "NVIDIA \u{b7} DLSS 4x"), ("dlss5", "NVIDIA \u{b7} DLSS 5x"), ("dlss6", "NVIDIA \u{b7} DLSS 6x"), ("smooth", "NVIDIA \u{b7} Smooth Motion"), ("fsr3", "AMD \u{b7} FSR 3"), ("fsr4", "AMD \u{b7} FSR 4"), ("fsrauto", "AMD \u{b7} FSR auto")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
-    // The title's output size on either console (`leonida_loader::resolution`): unset, the console's own (Series S
-    // 1920x1080, Series X 3840x2160). Not greyed: the loader writes any of them. The detail panel names the screen's
-    // size and marks the choice that matches it (`screen_choice`).
-    Item { var: RESOLUTION, label: "Output resolution", help: "The size of the picture the game makes for the screen. Native: the console's own. The render resolution is a part of it.", values: &[("", "Native (default)"), ("3840x2160", "3840x2160"), ("3440x1440", "3440x1440"), ("2560x1440", "2560x1440"), ("1920x1080", "1920x1080"), ("1664x936", "1664x936"), ("1280x720", "1280x720")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
+    // The title's output size on either console (`leonida_loader::resolution`): unset, Auto, the screen's size as the
+    // closest the loader writes (its label names it: `auto_label`); `native`, the console's own (Series S 1920x1080,
+    // Series X 3840x2160). Not greyed: the loader writes any of them. The detail panel names the screen's size and
+    // marks the choice that matches it (`screen_choice`). A restart: the title makes its window and buffers once.
+    Item { var: RESOLUTION, label: "Output resolution", help: "The size of the picture the game makes for the screen. Auto: your screen's size. Native: the console's own. The render resolution is a part of it. Applies at the next start: the game makes its window once.", values: &[("", "Auto (your screen)"), ("native", "Native (console)"), ("3840x2160", "3840x2160"), ("3440x1440", "3440x1440"), ("2560x1440", "2560x1440"), ("1920x1080", "1920x1080"), ("1664x936", "1664x936"), ("1280x720", "1280x720")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
     // Frame generation runs with it when asked for (play-nvidia.ps1, `settings_rules`), not on Series X under 20 GB.
     Item { var: "LEONIDA_HW_RT", label: "Ray tracing", help: "The game's rays on the card's ray-tracing cores. The one to use.", values: &[("", "Off"), ("1", "On")], live: false, page: Page::Quick, group: "", impact: Some(Impact::High) },
     // DLSS's model by its version: K is DLSS 4.0, M and L DLSS 4.5. Greyed unless the upscale is DLSS (`Avail::Needs`).
@@ -343,14 +348,37 @@ struct Pc {
     screen: Option<(u32, u32)>,
 }
 
-/// Leonida: the title's output size for the values chosen, as the loader takes them (`leonida_loader::resolution`:
-/// [`RESOLUTION`] when it is one of its sizes, else the console's own, 1920x1080 on Series S, 3840x2160 on Series X).
+/// A size written `WIDTHxHEIGHT`.
+fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once(['x', 'X'])?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// Leonida: what the Auto choice of [`RESOLUTION`] comes to on this PC: the size leonida.exe found for the screen at
+/// the start ([`RESOLUTION_AUTO`], the loader's `resolution::for_screen`); none when the screen was not read (Auto is
+/// then the console's own).
+fn auto_size() -> Option<(u32, u32)> {
+    std::env::var(RESOLUTION_AUTO).ok().as_deref().and_then(parse_size)
+}
+
+/// Leonida: the name of [`RESOLUTION`]'s Auto choice, with the size it comes to when known ([`auto_size`]).
+fn auto_label() -> String {
+    match auto_size() {
+        Some((w, h)) => trf("Auto (your screen: {size})", &[("size", &format!("{w}x{h}"))]),
+        None => tr("Auto (your screen)").to_owned(),
+    }
+}
+
+/// Leonida: the title's output size for the values chosen, as the loader takes them (`leonida_loader::resolution`):
+/// [`RESOLUTION`] when it is one of its sizes; Auto (unset) the screen's ([`auto_size`]); else, or not read, the
+/// console's own, 1920x1080 on Series S, 3840x2160 on Series X.
 fn output_size(values: &[String]) -> (u32, u32) {
     let series_x = value_in(values, CONSOLE) == "series-x";
-    value_in(values, RESOLUTION)
-        .split_once('x')
-        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-        .unwrap_or(if series_x { (3840, 2160) } else { (1920, 1080) })
+    let own = if series_x { (3840, 2160) } else { (1920, 1080) };
+    match value_in(values, RESOLUTION) {
+        "" => auto_size().unwrap_or(own),
+        value => parse_size(value).unwrap_or(own),
+    }
 }
 
 /// DLSS's scene scales, largest first (`leonida_loader::series_s_output::DLSS_SCALES`; leonida-gpu does not depend on
@@ -606,8 +634,8 @@ fn memory_advice(vram: Option<u64>) -> Vec<(String, Tone)> {
 }
 
 /// Leonida: the choice of the Output resolution row ([`RESOLUTION`]) that is the screen's own size `screen` (none:
-/// not read, or a size the row does not offer, such as 5120x1440). 1920x1080 is that size, not Native, which is the
-/// console's own output.
+/// not read, or a size the row does not offer, such as 5120x1440, which Auto makes 3440x1440: [`screen_output`]).
+/// 1920x1080 is that size, not Native, which is the console's own output.
 fn screen_choice(screen: Option<(u32, u32)>) -> Option<&'static str> {
     let (w, h) = screen?;
     let row = ITEMS.iter().find(|i| i.var == RESOLUTION)?;
@@ -628,23 +656,42 @@ fn screen_lines(screen: Option<(u32, u32)>) -> Vec<(String, Tone)> {
     lines
 }
 
-/// Leonida: the output size the Auto action picks ([`RESOLUTION`]'s value; `""`: the console's own).
-/// - Series X: the console's own (the usual advice there: keep the output, lower the render scale instead).
-/// - Series S without DLSS: its own 1920x1080 (without DLSS the scene is 2/3 of the output, above what Series S holds).
-/// - Series S with DLSS, the screen's own size when it is 2560x1440 or 3840x2160 and the card has room for it:
-///   3840x2160 only at the top Series S tier of the launcher's rule (tier 2, 9 to 14 GB, not capped lower by the RAM
-///   or a laptop: never on 6 to 8 GB cards, and one run of it peaked at 5.6 GB), 2560x1440 from 8 GB (whole GB, as
-///   [`memory_advice_line`] rounds). Any other screen (3440x1440 among them, not run on Series S here): its own.
+/// Leonida: the output the loader's auto picks for a screen of `screen` pixels (`leonida_loader::resolution::for_screen`,
+/// which leonida-gpu does not depend on): the largest of the row's sizes that fits in the screen both ways, by area;
+/// none fits: the smallest, 1280x720.
+fn screen_output(screen: (u32, u32)) -> (u32, u32) {
+    let row = ITEMS.iter().find(|i| i.var == RESOLUTION).expect("the Output resolution row");
+    let sizes = || row.values.iter().filter_map(|(v, _)| parse_size(v));
+    sizes()
+        .filter(|&(w, h)| w <= screen.0 && h <= screen.1)
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+        .or_else(|| sizes().min_by_key(|&(w, h)| u64::from(w) * u64::from(h)))
+        .unwrap_or((1280, 720))
+}
+
+/// Leonida: the output size the Auto action picks ([`RESOLUTION`]'s value; `""`: Auto, the screen's size
+/// ([`screen_output`]); `native`: the console's own).
+/// - Series X: Auto (a 3840x2160 output on a smaller screen is drawn and then shrunk: 1-2 fps at 1440 lines).
+/// - Series S, a screen whose size comes to 1080 lines or fewer, or a screen not read: Auto (at most its own output).
+/// - Series S above 1080 lines: Auto with DLSS when the card has room for the screen's size: 3840x2160 only at the top
+///   Series S tier of the launcher's rule (tier 2, 9 to 14 GB, not capped lower by the RAM or a laptop: never on 6 to
+///   8 GB cards, and one run of it peaked at 5.6 GB), 2560x1440 from 8 GB (whole GB, as [`memory_advice_line`]
+///   rounds). Otherwise Native, its own 1920x1080: without DLSS the scene is 2/3 of the output, above what Series S
+///   holds; any other size (3440x1440 among them) was not run on Series S here.
 fn auto_output(pick: &AutoPick, dlss: bool, vram: u64, screen: Option<(u32, u32)>) -> &'static str {
-    if !pick.series_s || !dlss {
+    let Some(size) = screen.map(screen_output).filter(|_| pick.series_s) else {
+        return "";
+    };
+    if size.1 <= 1080 {
         return "";
     }
     let gb = (vram + GIB / 2) / GIB;
-    match screen_choice(screen) {
-        Some("3840x2160") if pick.tier == 2 => "3840x2160",
-        Some("2560x1440") if gb >= 8 => "2560x1440",
-        _ => "",
-    }
+    let room = match size {
+        (3840, 2160) => pick.tier == 2,
+        (2560, 1440) => gb >= 8,
+        _ => false,
+    };
+    if dlss && room { "" } else { "native" }
 }
 
 /// Leonida: the size in pixels of the screen the game's window is on (its monitor's display mode, which DPI scaling
@@ -751,7 +798,9 @@ fn items_of(page: Page) -> Vec<usize> {
 }
 
 fn get(var: &str) -> String {
-    std::env::var(var).unwrap_or_default()
+    let value = std::env::var(var).unwrap_or_default();
+    // The output size written `auto` by hand is the row's Auto, as unset.
+    if var == RESOLUTION && value.trim().eq_ignore_ascii_case("auto") { String::new() } else { value }
 }
 
 /// Whether the frame-rate line is shown at the top while the menu is closed
@@ -991,7 +1040,6 @@ fn live(item: &Item) -> bool {
 /// Whether `LEONIDA_LIVE_UPSCALER` asks for the upscaler to change while running.
 fn live_upscaler() -> bool {
     std::env::var("LEONIDA_LIVE_UPSCALER").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
-}
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -1729,12 +1777,9 @@ impl Menu {
         if !(pick.frame_gen && dlss && self.set_if_runs_in(values, FRAMEGEN, "dlss2")) {
             self.set_if_runs_in(values, FRAMEGEN, "");
         }
-        let output = if preset == PERFORMANCE || !series_s {
-            ""
-        } else {
-            let as_series_s = AutoPick { series_s: true, tier: pick.tier.min(2), ..pick.clone() };
-            auto_output(&as_series_s, dlss, pc.vram, pc.screen)
-        };
+        // Performance on Series S: the no-DLSS rule (its own output above 1080 lines); Series X: the screen's.
+        let as_console = AutoPick { series_s, tier: pick.tier.min(2), ..pick.clone() };
+        let output = auto_output(&as_console, dlss && preset != PERFORMANCE, pc.vram, pc.screen);
         self.set_if_runs_in(values, RESOLUTION, output);
         let rays = preset == QUALITY && if series_s { pick.tier >= 2 } else { pick.tier >= 4 };
         self.set_if_runs_in(values, "LEONIDA_HW_RT", if rays { "1" } else { "" });
@@ -2280,9 +2325,15 @@ impl Menu {
         if !scale.is_empty() {
             what.push(tr(shown("LEONIDA_RENDER_SCALE")).to_owned());
         }
-        if !output.is_empty() {
-            what.push(output.to_owned());
-        }
+        // The output: Auto with the size it comes to for this screen, else Native.
+        what.push(match (output, screen) {
+            ("", Some(screen)) => {
+                let (w, h) = screen_output(screen);
+                trf("Auto (your screen: {size})", &[("size", &format!("{w}x{h}"))])
+            }
+            ("", None) => tr("Auto (your screen)").to_owned(),
+            _ => tr("Native (console)").to_owned(),
+        });
         what.push(trf("frame generation: {choice}", &[("choice", tr(shown(FRAMEGEN)))]));
         let mut card = if vram > 0 { trf("{gb} GB card", &[("gb", &whole_gb(vram))]) } else { tr("card memory not read").to_owned() };
         if let Some(ram) = ram.filter(|&r| r > 0) {
@@ -2516,11 +2567,11 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
         } else {
             tr(item.help).to_owned()
         },
-        values: item.values.iter().map(|(_, name)| tr(name).to_owned()).collect(),
+        values: item.values.iter().map(|(v, name)| choice_name(item, v, name)).collect(),
         chosen,
         shown: chosen.map_or_else(
             || if value.is_empty() { tr("Default").to_owned() } else { value.to_owned() },
-            |i| tr(item.values[i].1).to_owned(),
+            |i| choice_name(item, item.values[i].0, item.values[i].1),
         ),
         mark: if live(item) { Mark::Live } else { Mark::Restart },
         changed: value != started,
@@ -2529,6 +2580,12 @@ fn setting_card(item: &Item, value: &str, started: &str) -> Setting {
         impact: item.impact,
         default: Some(default_index(item)),
     }
+}
+
+/// The name of the choice `value` (named `name`) of `item` in this run's language: the Output resolution row's Auto with
+/// the size it comes to ([`auto_label`]).
+fn choice_name(item: &Item, value: &str, name: &str) -> String {
+    if item.var == RESOLUTION && value.is_empty() { auto_label() } else { tr(name).to_owned() }
 }
 
 /// Leonida: a card that only tells (an action card, a key of the Interface page): its label, help and what it shows on
@@ -3602,7 +3659,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         menu.auto("NVIDIA GeForce RTX 4070", 12 * GIB, Some(32 * GIB), None);
         assert_eq!((value(&menu, CONSOLE), value(&menu, "LEONIDA_UPSCALE"), value(&menu, "LEONIDA_RENDER_SCALE"), value(&menu, FRAMEGEN)), ("series-s".into(), "dlss".into(), "".into(), "dlss2".into()));
         assert!(menu.waiting() >= 1);
-        assert_eq!(menu.note, trf("Auto: {what} ({card}). Save to keep it", &[("what", &format!("Series S, DLSS, {}", trf("frame generation: {choice}", &[("choice", tr("NVIDIA \u{b7} DLSS 2x"))]))), ("card", &format!("{}, {}", trf("{gb} GB card", &[("gb", "12")]), trf("{gb} GB of RAM", &[("gb", "32")])))]));
+        assert_eq!(menu.note, trf("Auto: {what} ({card}). Save to keep it", &[("what", &format!("Series S, DLSS, {}, {}", tr("Auto (your screen)"), trf("frame generation: {choice}", &[("choice", tr("NVIDIA \u{b7} DLSS 2x"))]))), ("card", &format!("{}, {}", trf("{gb} GB card", &[("gb", "12")]), trf("{gb} GB of RAM", &[("gb", "32")])))]));
         // 8 GB: DLSS Quality too (Series S's own 2/3) and the DLSS version back on K; the launcher's NoFrameGen mask:
         // frame generation off.
         let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070 Laptop GPU"), "-CardMask 'NoFrameGen'");
@@ -3637,8 +3694,9 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         let item = &ITEMS[row];
         assert_eq!((item.label, item.page, item.live), ("Output resolution", Page::Quick, false));
         let values: Vec<&str> = item.values.iter().map(|(v, _)| *v).collect();
-        // Native, then the loader's sizes (`leonida_loader::resolution::SIZES`; leonida-gpu does not depend on it).
-        assert_eq!(values, ["", "3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"]);
+        // Auto (the default), Native, then the loader's sizes (`leonida_loader::resolution::SIZES`; leonida-gpu does not
+        // depend on it).
+        assert_eq!(values, ["", "native", "3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"]);
         // Among the rows the preset sets, before ray tracing.
         assert_eq!(ITEMS[row + 1].var, "LEONIDA_HW_RT");
         // Never greyed, on either console and whatever the upscaler or the card.
@@ -3676,35 +3734,56 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
     }
 
     #[test]
-    fn auto_picks_the_screens_size_on_series_s_with_dlss_from_the_right_memory() {
+    fn auto_output_follows_the_loaders_rule_for_the_screen() {
+        // The loader's `resolution::for_screen` cases: the largest size that fits, else 1280x720.
+        for (screen, size) in [
+            ((3840, 2160), (3840, 2160)),
+            ((2560, 1440), (2560, 1440)),
+            ((2560, 1600), (2560, 1440)),
+            ((3840, 1600), (3440, 1440)),
+            ((5120, 1440), (3440, 1440)),
+            ((1680, 1050), (1664, 936)),
+            ((1366, 768), (1280, 720)),
+            ((1024, 768), (1280, 720)),
+        ] {
+            assert_eq!(screen_output(screen), size, "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn auto_picks_the_screen_on_series_x_and_on_series_s_with_dlss_from_the_right_memory() {
         let (s4k, s1440) = (Some((3840, 2160)), Some((2560, 1440)));
         let rtx = |name: &str, gb: u64, screen| auto_output(&auto_pick(gb * GIB, Some(32 * GIB), name), true, gb * GIB, screen);
-        // 10 and 12 GB: the top Series S tier, 3840x2160 and 2560x1440 both.
-        assert_eq!(rtx("NVIDIA GeForce RTX 3080", 10, s4k), "3840x2160");
-        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, s1440), "2560x1440");
-        // 8 GB: 2560x1440 yes, 3840x2160 never; 6 GB: neither.
-        assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s1440), "2560x1440");
-        assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s4k), "");
-        assert_eq!(rtx("NVIDIA GeForce RTX 3060 Laptop GPU", 6, s1440), "");
+        // 10 and 12 GB: the top Series S tier, 3840x2160 and 2560x1440 both: Auto, the screen's size.
+        assert_eq!(rtx("NVIDIA GeForce RTX 3080", 10, s4k), "");
+        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, s1440), "");
+        // 8 GB: 2560x1440 yes, 3840x2160 never (Native); 6 GB: neither.
+        assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s1440), "");
+        assert_eq!(rtx("NVIDIA GeForce RTX 4060", 8, s4k), "native");
+        assert_eq!(rtx("NVIDIA GeForce RTX 3060 Laptop GPU", 6, s1440), "native");
         // A 12 GB card on a 16 GB PC: the launcher caps it at tier 1, so no 3840x2160.
         let pick = auto_pick(12 * GIB, Some(16 * GIB), "NVIDIA GeForce RTX 4070");
-        assert_eq!((auto_output(&pick, true, 12 * GIB, s4k), auto_output(&pick, true, 12 * GIB, s1440)), ("", "2560x1440"));
-        // Other screens, no screen read, no DLSS, Series X: the console's own.
-        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, Some((3440, 1440))), "");
+        assert_eq!((auto_output(&pick, true, 12 * GIB, s4k), auto_output(&pick, true, 12 * GIB, s1440)), ("native", ""));
+        // Series S on a 3440x1440 screen (not run here): Native; at or under 1080 lines, or not read: Auto.
+        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, Some((3440, 1440))), "native");
         assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, Some((1920, 1080))), "");
+        assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, Some((1366, 768))), "");
         assert_eq!(rtx("NVIDIA GeForce RTX 4070", 12, None), "");
+        // Series S without DLSS above 1080 lines: Native.
         let pick = auto_pick(12 * GIB, Some(32 * GIB), "NVIDIA GeForce RTX 4070");
-        assert_eq!(auto_output(&pick, false, 12 * GIB, s1440), "");
+        assert_eq!(auto_output(&pick, false, 12 * GIB, s1440), "native");
+        // Series X (the 4090's pick): Auto, never the 3840x2160 drawn for a smaller screen.
         let pick = auto_pick(24 * GIB, Some(64 * GIB), "NVIDIA GeForce RTX 4090");
-        assert_eq!(auto_output(&pick, true, 24 * GIB, s4k), "");
-        // Through the action: the row set and named in the note; the console's own elsewhere.
+        assert!(!pick.series_s);
+        assert_eq!((auto_output(&pick, true, 24 * GIB, s4k), auto_output(&pick, true, 24 * GIB, s1440)), ("", ""));
+        // Through the action: the row set to Auto, a size chosen by hand replaced.
         let mut menu = menu_on(Some("NVIDIA GeForce RTX 4070"), "");
-        menu.auto("NVIDIA GeForce RTX 4070", 12 * GIB, Some(32 * GIB), s1440);
-        assert_eq!(menu.values[resolution_row()], "2560x1440");
-        assert!(menu.note.contains("2560x1440"), "{}", menu.note);
         menu.values[resolution_row()] = "1280x720".into();
-        menu.auto("NVIDIA GeForce RTX 4090", 24 * GIB, Some(64 * GIB), s4k);
+        menu.auto("NVIDIA GeForce RTX 4070", 12 * GIB, Some(32 * GIB), s1440);
         assert_eq!(menu.values[resolution_row()], "");
+        assert!(menu.note.contains("2560x1440"), "{}", menu.note);
+        menu.auto("NVIDIA GeForce RTX 4060", 8 * GIB, Some(32 * GIB), s4k);
+        assert_eq!(menu.values[resolution_row()], "native");
     }
 
     /// A menu on the card `name` with `vram_gb` of its own memory, `ram_gb` of RAM and the screen `screen`.
@@ -3730,18 +3809,18 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         // An RTX 4070 with 12 GB on a 2560x1440 screen.
         let mut menu = menu_pc("NVIDIA GeForce RTX 4070", 12, 32, s1440);
         menu.apply_preset(PERFORMANCE);
-        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "0.5", "dlss2", "", ""]));
+        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "0.5", "dlss2", "native", ""]));
         assert_eq!(menu.preset_now(&menu.pc()), PERFORMANCE);
         assert!(menu.waiting() > 0, "waiting for a save");
         assert_eq!(menu.note, trf("Preset: {preset}. Save to keep it", &[("preset", tr("Performance"))]));
         menu.apply_preset(BALANCED);
-        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "2560x1440", ""]));
+        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "", ""]));
         // Quality at 12 GB: Series S still (the Auto pick's Series X starts at 14 GB), ray tracing on from 9 GB.
         menu.apply_preset(QUALITY);
-        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "2560x1440", "1"]));
+        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "", "1"]));
         // Auto: the Auto action's rows, ray tracing left as it was.
         menu.apply_preset(AUTO);
-        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "2560x1440", "1"]));
+        assert_eq!(keys_of(&menu), strings(["series-s", "dlss", "", "dlss2", "", "1"]));
         assert_eq!(menu.preset_now(&menu.pc()), AUTO, "the one chosen last wins when two hold the same values");
         // An RTX 4090 with 24 GB: Quality is Series X, DLSS Quality, ray tracing on; an RTX 4080 with 16 GB: no rays on
         // Series X (play-nvidia.ps1 drops frame generation with them under 20 GB).
@@ -3751,9 +3830,12 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         let mut mid = menu_pc("NVIDIA GeForce RTX 4080", 16, 32, Some((3840, 2160)));
         mid.apply_preset(QUALITY);
         assert_eq!(keys_of(&mid), strings(["series-x", "dlss", "0.6667", "dlss2", "", ""]));
-        // Balanced on that 4080: Series S at the screen's 3840x2160 (14 GB and more counts as the top Series S tier).
+        // Balanced on that 4080: Series S at the screen's 3840x2160, Auto (14 GB and more counts as the top Series S
+        // tier); Performance there: Native, its own 1920x1080.
         mid.apply_preset(BALANCED);
-        assert_eq!(keys_of(&mid), strings(["series-s", "dlss", "", "dlss2", "3840x2160", ""]));
+        assert_eq!(keys_of(&mid), strings(["series-s", "dlss", "", "dlss2", "", ""]));
+        mid.apply_preset(PERFORMANCE);
+        assert_eq!(keys_of(&mid)[4], "native");
         // An AMD RX 6750 XT: FSR 4, no frame generation; a GTX: the simple resize.
         let mut amd = menu_pc("AMD Radeon RX 6750 XT", 12, 32, None);
         amd.apply_preset(PERFORMANCE);
@@ -3845,7 +3927,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         assert_eq!(scale_name(scene_scale(&values)), tr("Performance"));
         // Series X, its own 3840x2160, DLSS Quality.
         set(&mut values, CONSOLE, "series-x");
-        set(&mut values, RESOLUTION, "");
+        set(&mut values, RESOLUTION, "native");
         set(&mut values, "LEONIDA_RENDER_SCALE", "0.6667");
         assert_eq!((render_size(&values), output_size(&values)), ((2560, 1440), (3840, 2160)));
         // 3440x1440 without a scale asked: the whole of it (the title's temporal scale set to 1.0).
@@ -3853,7 +3935,7 @@ if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
         set(&mut values, RESOLUTION, "3440x1440");
         assert_eq!(render_size(&values), (3440, 1440));
         // The strip's parts, the video memory against the card's: Info under it, Warn over it.
-        set(&mut values, RESOLUTION, "");
+        set(&mut values, RESOLUTION, "native");
         set(&mut values, FRAMEGEN, "dlss2");
         let parts = summary(&values, &pc(16));
         assert_eq!(parts.len(), 4);
