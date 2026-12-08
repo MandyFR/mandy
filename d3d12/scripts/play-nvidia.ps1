@@ -476,19 +476,66 @@ $console = if ($SeriesX) { 'series-x' } else { 'series-s' }
 # The render scale of each DLSS mode (rendered lines over output lines; the layer picks DLSS's own mode by it).
 $dlssScale = @{ quality = '0.6667'; balanced = '0.6'; performance = '0.5'; ultra = '0.3333' }
 if ($DlssDir) { $settings.LEONIDA_DLSS_DIR = $DlssDir }
+# Leonida: the size in pixels of the screen the game's window opens on (LEONIDA_MONITOR's display, else the primary
+# one), its display mode, as leonida.exe reads it (leonida-hle's lifecycle.rs, screen_size); $null when not read.
+function Get-ScreenSize {
+    try {
+        if (-not ('Leonida.Screen' -as [type])) {
+            Add-Type -Namespace Leonida -Name Screen -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+static extern bool EnumDisplaySettingsW(string device, int mode, ref DevMode dm);
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+struct DevMode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+    public short SpecVersion; public short DriverVersion; public short Size; public short DriverExtra; public int Fields;
+    public int PositionX; public int PositionY; public int DisplayOrientation; public int DisplayFixedOutput;
+    public short Color; public short Duplex; public short YResolution; public short TTOption; public short Collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string FormName;
+    public short LogPixels; public int BitsPerPel; public int PelsWidth; public int PelsHeight;
+    public int DisplayFlags; public int DisplayFrequency; public int ICMMethod; public int ICMIntent; public int MediaType;
+    public int DitherType; public int Reserved1; public int Reserved2; public int PanningWidth; public int PanningHeight;
+}
+public static int[] Size(string device) {
+    var dm = new DevMode(); dm.Size = (short)Marshal.SizeOf(typeof(DevMode));
+    if (!EnumDisplaySettingsW(device, -1, ref dm) || dm.PelsWidth <= 0 || dm.PelsHeight <= 0) return null;
+    return new int[] { dm.PelsWidth, dm.PelsHeight };
+}
+'@
+        }
+        $monitor = "$($settings.LEONIDA_MONITOR)$($More.LEONIDA_MONITOR)"
+        $size = $null
+        if ($monitor -match '^\s*([1-9]\d*)\s*$') { $size = [Leonida.Screen]::Size("\.\DISPLAY$($Matches[1])") }
+        # (A $null string reaches the method as an empty one: [NullString] for the primary display.)
+        if (-not $size) { $size = [Leonida.Screen]::Size([NullString]::Value) }
+        $size
+    } catch { $null }
+}
+# Leonida: the output the runtime's auto makes for the screen (leonida-loader's resolution.rs, for_screen): the largest
+# size it writes that fits in the screen both ways, by area, else 1280x720; $null when the screen is not read.
+function Get-AutoOutput {
+    $screen = Get-ScreenSize
+    if (-not $screen) { return $null }
+    $sizes = @(@(3840, 2160), @(3440, 1440), @(2560, 1440), @(1920, 1080), @(1664, 936), @(1280, 720))
+    $fit = @($sizes | Where-Object { $_[0] -le $screen[0] -and $_[1] -le $screen[1] } | Sort-Object { $_[0] * $_[1] } -Descending)
+    if ($fit.Count) { , $fit[0] } else { , @(1280, 720) }
+}
 if ($Resolution -or $Lowest) {
     # The older path: a render scale and the title's own upscaler (rendered height over output height). -Lowest sets
     # the lowest scale of the title's own dynamic resolution instead, which picks the scale above it by itself.
     $height = if ($Resolution) { $Resolution } else { $Lowest }
+    # The output the runtime makes, which the height is a share of (leonida-loader's resolution.rs): LEONIDA_RESOLUTION
+    # set to a size or native (-More, else the F1 menu's file); else LEONIDA_OUTPUT from -More; else (unset or auto) the
+    # screen's size as the closest one the loader writes (Get-AutoOutput); else the console's own. Nothing is forced
+    # here: the output follows the screen with or without DLSS (a 3840x2160 output for a 2560x1440 screen ran at 1-2 fps).
     $outHeight = if ($SeriesX) { 2160 } else { 1080 }
-    # Series X at 1440 lines or fewer: the title's own output is 2560x1440 (LEONIDA_OUTPUT, the loader's hooks.rs),
-    # not 3840x2160 shrunk into the window afterwards. The frame takes as long (it is not the pixels': 2026-11-27),
-    # the picture was the same in the runs of that day, and the card and the PC hold about 1.5 GB less.
-    # -More @{LEONIDA_OUTPUT='3840x2160'} is the 4K output as before.
-    if ($SeriesX -and [int]$height -le 1440 -and -not $More.ContainsKey('LEONIDA_OUTPUT')) {
-        $settings.LEONIDA_OUTPUT = '2560x1440'
-        $outHeight = 1440
-    }
+    $askedOutput = if ($More.ContainsKey('LEONIDA_RESOLUTION')) { "$($More.LEONIDA_RESOLUTION)" }
+        elseif ((Test-Path (Join-Path $root 'leonida-settings.txt')) -and
+            ((Get-Content (Join-Path $root 'leonida-settings.txt') -Raw) -match '(?m)^\s*LEONIDA_RESOLUTION\s*=\s*(\S*)')) { $Matches[1] }
+        else { '' }
+    if ($askedOutput -match '^\s*(\d+)[xX](\d+)\s*$') { $outHeight = [int]$Matches[2] }
+    elseif ($askedOutput -match '^\s*native\s*$') { }
+    elseif ($More.ContainsKey('LEONIDA_OUTPUT') -and "$($More.LEONIDA_OUTPUT)" -match '^\s*\d+[xX](\d+)\s*$') { $outHeight = [int]$Matches[1] }
+    elseif ($auto = Get-AutoOutput) { $outHeight = $auto[1] }
     if ([int]$height -gt $outHeight) {
         Write-Host "That console outputs ${outHeight}p: ${height}p is above it."
         exit 1

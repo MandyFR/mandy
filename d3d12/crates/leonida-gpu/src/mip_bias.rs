@@ -170,8 +170,10 @@ struct Settings<'a> {
     fsr_upscaler: Option<&'a str>,
     /// The render scale asked for.
     render_scale: Option<&'a str>,
-    /// The larger Series S output asked for.
+    /// The larger Series S output asked for (the older switch).
     series_s_output: Option<&'a str>,
+    /// The output size asked for (`LEONIDA_RESOLUTION`, `WxH`), which wins over the older switch.
+    resolution: Option<&'a str>,
 }
 
 /// The scales leonida-loader can pin the title's FidelityFX upscaler to (`hooks.rs`' `FSR_SCALES`); another render
@@ -207,11 +209,19 @@ fn expected_ratio(s: &Settings<'_>) -> Option<f32> {
         .and_then(|t| t.parse::<f32>().ok())
         .filter(|v| (0.2..=1.0).contains(v));
     if s.series_s {
-        let output = match s.series_s_output.map(str::trim) {
-            Some("1440") => Some((2560u32, 1440u32)),
-            Some("2160") => Some((3840, 2160)),
-            _ => None,
-        };
+        // leonida-loader's `resolution::plan`: a size above Series S' 1080 lines pins the scene with DLSS.
+        let asked_size = s.resolution.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("native"));
+        let output = match asked_size {
+            Some(text) => text
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))),
+            None => match s.series_s_output.map(str::trim) {
+                Some("1440") => Some((2560u32, 1440u32)),
+                Some("2160") => Some((3840, 2160)),
+                _ => None,
+            },
+        }
+        .filter(|&(_, h)| h > 1080);
         if let Some(output) = output {
             let fits = |scale: f32| {
                 let at = |v: u32| (v as f32 * scale).round() as u32;
@@ -235,6 +245,11 @@ fn expected() -> Option<f32> {
     static EXPECTED: OnceLock<Option<f32>> = OnceLock::new();
     *EXPECTED.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
+        // Unset or `auto`: the size leonida.exe found for the screen (`LEONIDA_RESOLUTION_AUTO`, leonida-loader's
+        // `resolution::for_screen`), unless the older Series S switch asks for one.
+        let resolution = var("LEONIDA_RESOLUTION")
+            .filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("auto"))
+            .or_else(|| var("LEONIDA_SERIES_S_OUTPUT").filter(|v| !v.trim().is_empty()).map_or_else(|| var("LEONIDA_RESOLUTION_AUTO"), |_| None));
         let (upscale, own, fsr, scale, output) = (
             var("LEONIDA_UPSCALE"),
             var("LEONIDA_OWN_UPSCALER"),
@@ -250,6 +265,7 @@ fn expected() -> Option<f32> {
             fsr_upscaler: fsr.as_deref(),
             render_scale: scale.as_deref(),
             series_s_output: output.as_deref(),
+            resolution: resolution.as_deref(),
         })
     })
 }
@@ -668,6 +684,12 @@ mod tests {
         assert!(close(out("1440", Some("0.6667")), 0.5));
         assert!(close(out("2160", None), 1.0 / 3.0));
         assert!(close(out("1080", Some("0.5")), 0.5));
+        // The output size switch, which wins over it: the same scene above 1080 lines, the render scale below.
+        let size = |r, o| expected_ratio(&Settings { resolution: Some(r), series_s_output: o, ..dlss_on_s() });
+        assert!(close(size("2560x1440", None), 0.5));
+        assert!(close(size("3840x2160", Some("1440")), 1.0 / 3.0));
+        assert!(close(size("1664x936", Some("2160")), 2.0 / 3.0));
+        assert!(close(size("native", Some("1440")), 0.5));
         // Series X: only with the loader's FidelityFX upscaler, at its own 1 unless pinned.
         let x = Settings { series_s: false, ..dlss_on_s() };
         assert_eq!(expected_ratio(&x), None);

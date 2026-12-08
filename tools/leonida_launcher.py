@@ -9364,7 +9364,7 @@ def run_gui() -> int:
                         small=t("Series X: pick one for DLSS"), width=16,
                         tip=t("Auto: Series S uses DLSS by itself, Series X uses the game's own upscaler. A mode makes "
                               "DLSS draw the picture from that share of the lines, on Series X too (-Dlss)."))
-            self.select(picture, "resolution", s["resolution"], t("Resolution"),
+            self.select(picture, "resolution", s["resolution"], t("Render scale"),
                         [("", t("Default"))] + [(r, r) for r in RESOLUTIONS if r],
                         tip=t("Lines the game renders. Left out with a DLSS mode."))
             # -Aspect and -PresentScale (play-nvidia.ps1: the window's shape; the game still draws 16:9).

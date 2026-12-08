@@ -22,7 +22,7 @@
   "How the game is drawn and scaled": "Cómo se dibuja y escala el juego",
   "Profile": "Perfil",
   "NVIDIA's upscaler (its files come from Tools). Off: the picture is stretched instead.": "El escalador de NVIDIA (sus archivos vienen de Herramientas). Desactivado: la imagen se estira en su lugar.",
-  "Resolution": "Resolución",
+  "Render scale": "Escala de render",
   "Quality": "Calidad",
   "Frame generation": "Generación de fotogramas",
   "More frames shown per frame rendered": "Más fotogramas mostrados por fotograma renderizado",

@@ -38,6 +38,7 @@ pub mod overlay;
 pub mod paint;
 pub mod png;
 pub mod settings;
+pub mod shown;
 #[cfg(windows)]
 pub mod poll;
 pub mod style;

@@ -418,6 +418,108 @@ fn output_aspect_patches(store: &[u8], output: (u32, u32)) -> Option<Vec<OwnedPa
     ])
 }
 
+// Leonida: the output size on either console (`LEONIDA_RESOLUTION`, `crate::resolution`). The same places as the
+// Series S output and the output aspect above (the console's UI pool, the settings code and its jump, the SDR mode
+// row for a size the title does not list), each checked against its stock bytes before anything is written. Overlap:
+// it covers what `series_s_output_patches` writes for 2560x1440 and 3840x2160 on Series S, and keeps its fix found in
+// runs on top (the other consoles' render-target pool and 64 KiB-page heap, [`SERIES_S_LARGER`], at 3840x2160 with
+// DLSS, and above 1920x1080 without a DLSS scene pinned).
+
+/// The patches for `out`, given the bytes `store` now at [`SETTINGS_STORE`]: `None` when they are not the stock ones.
+/// All or none ([`apply_all`]): the console's UI pool for two 3840x2160 legacy surfaces and two targets of the output
+/// (Series S: `mov eax` at [`UI_POOL_S`]; Series X: `mov ecx` at [`SCANOUT_RESERVATION`], 64 MiB as shipped), the SDR
+/// mode row when the title does not list the size, the settings code in the padding and the store's jump to it, and
+/// on Series S [`SERIES_S_LARGER`] when the plan says so.
+fn resolution_patches(store: &[u8], out: &crate::resolution::Output) -> Option<Vec<OwnedPatch>> {
+    let [cave, jump] = settings_patches(
+        store,
+        out.width,
+        out.height,
+        ["resolution: the settings code in the padding", "resolution: the settings store jumps to it"],
+    )?;
+    let mut patches = resolution_own_patches(out);
+    // The settings code after the pool and the mode row, the budgets last, as listed above.
+    let at = patches.iter().position(|p| SERIES_S_LARGER.iter().any(|l| l.rva == p.rva)).unwrap_or(patches.len());
+    patches.splice(at..at, [cave, jump]);
+    Some(patches)
+}
+
+/// [`resolution_patches`] without the settings code and its jump: the UI pool, the mode row and the budgets.
+fn resolution_own_patches(out: &crate::resolution::Output) -> Vec<OwnedPatch> {
+    let size = (out.width, out.height);
+    let mut patches = Vec::with_capacity(6);
+    let (rva, opcode, stock) = if out.series_s {
+        (UI_POOL_S, 0xB8, crate::resolution::ui_pool((1920, 1080)))
+    } else {
+        (SCANOUT_RESERVATION, 0xB9, scanout_pool_bytes(3840, 2160))
+    };
+    let pool = |bytes: u32| [&[opcode][..], &bytes.to_le_bytes()].concat();
+    patches.push(OwnedPatch {
+        what: "resolution: the UI pool for two 3840x2160 legacy surfaces and two targets of the output",
+        rva,
+        expect: pool(stock),
+        new: pool(crate::resolution::ui_pool(size)),
+    });
+    if out.mode_row {
+        let pair = |w: u32, h: u32| [w.to_le_bytes(), h.to_le_bytes()].concat();
+        patches.push(OwnedPatch {
+            what: "resolution: the SDR mode row, the output's size the title does not list",
+            rva: OUTPUT_ROW,
+            expect: pair(3840, 2160),
+            new: pair(out.width, out.height),
+        });
+    }
+    if out.full_temporal {
+        // The other port's native ultrawide output (`ultrawide_output`, GPL-3.0-or-later): the temporal scene scale
+        // from the stock 2/3 to 1.0, checked with the rest.
+        patches.push(OwnedPatch {
+            what: "resolution: the temporal scene scale 1.0 at the native ultrawide output",
+            rva: TEMPORAL_SCALE,
+            expect: (2.0f32 / 3.0).to_le_bytes().to_vec(),
+            new: 1.0f32.to_le_bytes().to_vec(),
+        });
+    }
+    if out.series_s && out.larger_budgets {
+        patches.extend(
+            SERIES_S_LARGER
+                .iter()
+                .map(|p| OwnedPatch { what: p.what, rva: p.rva, expect: p.expect.to_vec(), new: p.new.to_vec() }),
+        );
+    }
+    patches
+}
+
+/// `out` as written when a render scale is asked for or not (`asked`: [`RENDER_SCALE_ENV`] or
+/// [`RENDER_SCALE_MIN_ENV`]): that scale is written to the temporal scale itself, so the ultrawide output's 1.0
+/// ([`crate::resolution::Output::full_temporal`]) is left out then.
+fn resolution_with_scale_asked(out: &crate::resolution::Output, asked: bool) -> crate::resolution::Output {
+    let mut out = *out;
+    if out.full_temporal && asked {
+        out.full_temporal = false;
+        tracing::info!(
+            "{}: the render scale asked for decides the scene, not the ultrawide output's temporal scale of 1.0",
+            crate::resolution::ENV
+        );
+    }
+    out
+}
+
+/// Writes `out` (`LEONIDA_RESOLUTION`) into the image at `base`. Returns how many places were written; 0 when they
+/// could not all be (then nothing is).
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn resolution(base: usize, out: &crate::resolution::Output) -> usize {
+    // SAFETY: the store is inside the mapped image of this build; only read here.
+    let store = unsafe { std::slice::from_raw_parts((base + SETTINGS_STORE) as *const u8, SETTINGS_STORE_LEN) }.to_vec();
+    let Some(patches) = resolution_patches(&store, out) else {
+        tracing::warn!("{}: the settings store is not the stock one; the console's own output stays", crate::resolution::ENV);
+        return 0;
+    };
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &patches) }
+}
+
 /// The Series X render-target heap at `mb` MiB, the heap table's total grown by as much (Darner's `prepare_rt_heap`).
 /// Both or neither ([`apply_all`]).
 fn series_x_rt_heap_patches(mb: u32) -> Vec<OwnedPatch> {
@@ -783,6 +885,8 @@ struct Levers {
     series_s: Option<crate::series_s_output::Output>,
     /// Leonida: the Series X output `crate::output_aspect` decided on (`LEONIDA_OUTPUT_ASPECT`).
     aspect: Option<(u32, u32)>,
+    /// Leonida: the output size `crate::resolution` decided on (`LEONIDA_RESOLUTION`).
+    resolution: Option<crate::resolution::Output>,
 }
 
 impl Levers {
@@ -798,6 +902,7 @@ impl Levers {
             }),
             series_s: crate::series_s_output::asked(),
             aspect: crate::output_aspect::asked(),
+            resolution: crate::resolution::asked(),
         }
     }
 
@@ -809,6 +914,7 @@ impl Levers {
             && self.output.is_none()
             && self.series_s.is_none()
             && self.aspect.is_none()
+            && self.resolution.is_none()
     }
 }
 
@@ -817,15 +923,53 @@ impl Levers {
 /// # Safety
 /// As `disarm_watchdog`.
 unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
-    let Levers { scale, min, own, fsr, output, series_s, aspect } = levers;
+    let Levers { scale, min, own, fsr, output, series_s, aspect, resolution: asked_size } = levers;
     let (own, fsr) = (*own, *fsr);
     let mut applied = 0;
+    let mut scale = scale.clone();
+    let (mut output, mut series_s, mut aspect) = (output.clone(), *series_s, *aspect);
+    // Leonida: the output size (`LEONIDA_RESOLUTION`) first. It wins over the older output switches, which write the
+    // same places for another recipe: those are left out whenever it is asked for, written or not. Written, a scene
+    // scale it pins (Series S with DLSS) is the pinned scale.
+    if let Some(out) = asked_size {
+        if output.is_some() || series_s.is_some() || aspect.is_some() {
+            tracing::warn!(
+                "{} wins over {OUTPUT_ENV} / {OUTPUT_1440_ENV} / {} / {}: those are left out",
+                crate::resolution::ENV,
+                crate::series_s_output::ENV,
+                crate::output_aspect::ENV
+            );
+            (output, series_s, aspect) = (None, None, None);
+        }
+        let out = &resolution_with_scale_asked(out, scale.is_some() || min.is_some());
+        // SAFETY: forwarded from this function's contract.
+        let done = unsafe { resolution(base, out) };
+        if done > 0 {
+            tracing::warn!(
+                width = out.width,
+                height = out.height,
+                series_s = out.series_s,
+                scale = ?out.scale,
+                larger_budgets = out.larger_budgets,
+                full_temporal = out.full_temporal,
+                "{}: experimental, the title outputs this size",
+                crate::resolution::ENV
+            );
+            if out.mode_row {
+                // The display mode reported and the interface's place follow it, as for the output aspect.
+                crate::output_aspect::set_applied((out.width, out.height));
+            }
+            if let Some(pinned) = out.scale {
+                scale = Some(pinned.to_string());
+            }
+        }
+        applied += done;
+    }
     // Leonida: the Series S output first. Written, its scene scale (at most 1280x720) is the pinned scale, in place of
     // any asked for; not written, nothing of it is and the scale asked for stays.
-    let mut scale = scale.clone();
     if let Some(out) = series_s {
         // SAFETY: forwarded from this function's contract.
-        let done = unsafe { series_s_output(base, *out) };
+        let done = unsafe { series_s_output(base, out) };
         if done > 0 {
             let (w, h) = out.scene();
             tracing::warn!(
@@ -843,9 +987,8 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
     // [`OUTPUT_1440_ENV`], which patch the same mode row and UI pool for another recipe: those are left out whenever
     // an aspect is asked for, written or not. Its scene scale is the pinned one unless the player asked for a render
     // scale ([`RENDER_SCALE_ENV`] or [`RENDER_SCALE_MIN_ENV`]), which then decides the scene.
-    let mut output = output.clone();
     let mut aspect_written = None;
-    if let Some(asked) = *aspect {
+    if let Some(asked) = aspect {
         if output.is_some() {
             tracing::warn!(
                 "{} wins over {OUTPUT_ENV} / {OUTPUT_1440_ENV}: those are left out",
@@ -1754,6 +1897,50 @@ mod tests {
 
     /// Bytes at the store that are not the stock ones (here zeros) give no patch at all, and through the levers
     /// nothing is written and the scale asked for stays.
+    #[test]
+    fn the_resolution_patches_by_console_and_size() {
+        use crate::resolution::{Plan, asked_size, plan};
+        let out = |size: &str, series_s: bool, dlss: bool| match plan(&asked_size(Some(size), None, None, None, None), series_s, dlss, false, None) {
+            Plan::On(o) => o,
+            other => panic!("{other:?}"),
+        };
+        let places = |o: &crate::resolution::Output| resolution_own_patches(o).iter().map(|p| p.rva).collect::<Vec<_>>();
+        let pool = |p: &OwnedPatch| u32::from_le_bytes(p.new[1..5].try_into().unwrap());
+        // Series S, 2560x1440 with DLSS: its own pool (mov eax, 82 MiB) grown to 94 MiB, nothing else.
+        let o = out("2560x1440", true, true);
+        assert_eq!(places(&o), [UI_POOL_S]);
+        let p = &resolution_own_patches(&o)[0];
+        assert_eq!((p.expect[0], u32::from_le_bytes(p.expect[1..5].try_into().unwrap()), pool(p)), (0xB8, 0x0520_0000, 0x05E0_0000));
+        // Series S, 3840x2160: the budgets found in runs go with it.
+        assert_eq!(places(&out("3840x2160", true, true)), [UI_POOL_S, SERIES_S_TARGET_POOL.rva, SERIES_S_TRANSIENT_HEAP.rva]);
+        // Series S, 1280x720: a smaller pool (72 MiB), the stock budgets.
+        let o = out("1280x720", true, false);
+        assert_eq!((places(&o), pool(&resolution_own_patches(&o)[0])), (vec![UI_POOL_S], 0x0480_0000));
+        // Series X: its own pool (mov ecx, 64 MiB), the mode row for 3440x1440 only, never Series S' budgets.
+        let o = out("2560x1440", false, true);
+        let p = &resolution_own_patches(&o)[0];
+        assert_eq!((places(&o), p.expect.clone(), pool(p)), (vec![SCANOUT_RESERVATION], vec![0xB9, 0, 0, 0, 4], 0x05E0_0000));
+        // 3440x1440: the mode row, and the other port's temporal scale of 1.0 unless a scene scale is pinned (Series S
+        // with DLSS) or a render scale asked for.
+        let o = out("3440x1440", false, false);
+        assert_eq!(places(&o), [SCANOUT_RESERVATION, OUTPUT_ROW, TEMPORAL_SCALE]);
+        let p = resolution_own_patches(&o).pop().unwrap();
+        assert_eq!((p.expect, p.new), ([0xAB, 0xAA, 0x2A, 0x3F].to_vec(), 1.0f32.to_le_bytes().to_vec()));
+        assert_eq!(places(&resolution_with_scale_asked(&o, true)), [SCANOUT_RESERVATION, OUTPUT_ROW]);
+        assert_eq!(resolution_with_scale_asked(&o, false), o);
+        assert_eq!(places(&out("3440x1440", true, true)), [UI_POOL_S, OUTPUT_ROW]);
+        assert_eq!(
+            places(&out("3440x1440", true, false)),
+            [UI_POOL_S, OUTPUT_ROW, TEMPORAL_SCALE, SERIES_S_TARGET_POOL.rva, SERIES_S_TRANSIENT_HEAP.rva]
+        );
+        // Not the stock settings store: nothing at all.
+        assert!(resolution_patches(&[0; SETTINGS_STORE_LEN], &out("1920x1080", false, true)).is_none());
+        // The pool of the older Series S output and of the output aspect is this one.
+        for size in crate::resolution::SIZES {
+            assert_eq!(ui_pool(size.0, size.1), crate::resolution::ui_pool(size));
+        }
+    }
+
     #[test]
     fn the_series_s_output_needs_the_stock_settings_store() {
         assert!(series_s_output_patches(&[0; SETTINGS_STORE_LEN], 2560, 1440).is_none());

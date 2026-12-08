@@ -110,6 +110,8 @@ pub(crate) mod publish;
 pub mod series_s_output;
 // Leonida: the Series X output at 1440 lines in another shape (`LEONIDA_OUTPUT_ASPECT`), after Darner #143.
 pub mod output_aspect;
+// Leonida: the output size on either console (`LEONIDA_RESOLUTION`), any upscaler.
+pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, any(feature = "diagnostics", test)))]
 mod profile;

@@ -2229,6 +2229,16 @@ fn vendor_in_effect(made: Option<Option<u32>>, predicted: impl FnOnce() -> Optio
     made.unwrap_or_else(predicted)
 }
 
+/// Leonida: the dedicated memory in bytes (`DedicatedVideoMemory`) of the card the host device will be made on, as
+/// `Host::new` chooses it (`LEONIDA_ADAPTER`, else the high-performance card), asked before any device is made: for the
+/// output size's auto at the start (`leonida_loader::resolution::for_screen_on`). `None`: not known.
+pub fn chosen_card_memory() -> Option<u64> {
+    let adapter = chosen_adapter_logged(false)?;
+    // SAFETY: a plain query on the adapter.
+    let memory = unsafe { adapter.GetDesc1() }.ok()?.DedicatedVideoMemory as u64;
+    (memory > 0).then_some(memory)
+}
+
 /// The vendor of the card the device will be on, before it is made: the chosen card's, unless that
 /// refuses a 12_0 device (asked with no device made: a null result pointer only checks support),
 /// then the default card's, as `Host::new` falls back to it. No device is made here, so this can
@@ -7663,6 +7673,7 @@ mod hud;
 mod trainer;
 // Leonida: our overlays on a layer of their own under frame generation (`LEONIDA_HUD_AFTER_FG`).
 mod ui_layer;
+mod menu_blur;
 mod place;
 mod send;
 // Leonida: what the texture block puts ahead of a submission's lists (`LEONIDA_EVENT_MEMORY`).
@@ -17486,6 +17497,12 @@ impl Host {
                 ui_layer::Path::Buffer => None,
                 _ => p.ui_layer.begin(self, copy, shown, format),
             };
+            // Leonida: while the F1 menu is open the game's picture behind it is blurred and darkened, in the buffer
+            // itself (the real frame under frame generation), before the overlays (`menu_blur`).
+            p.menu.backdrop(self, copy, &back, shown, format);
+            // Leonida: the F1 menu and F3's pictures are scaled for the size the picture is shown at on screen, so
+            // they take the same room whatever the buffer's size (`menu::shown_size`, `leonida_menu::shown`).
+            leonida_menu::shown::set(menu::shown_size());
             let target = layer.as_ref().unwrap_or(&back);
             p.panel.draw(self, copy, target, shown, format);
             p.hud.draw(self, copy, target, shown, format);
@@ -18680,6 +18697,10 @@ extern "system" fn window_proc(
         // SAFETY: a null cursor hides it while it is over this window.
         unsafe { SetCursor(None) };
         return LRESULT(1);
+    }
+    // Leonida: while the F1 menu is open, the wheel scrolls it (`crate::MENU_WHEEL`).
+    if crate::menu_takes_mouse(message, wparam.0) {
+        return LRESULT(0);
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }

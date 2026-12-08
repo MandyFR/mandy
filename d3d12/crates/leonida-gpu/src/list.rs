@@ -1410,7 +1410,7 @@ pub(crate) fn upscale_create_flags() -> Option<u32> {
     (v >> 32 != 0).then_some(v as u32)
 }
 
-/// DLSS's quality mode (`PerfQualityValue`: 0 performance, 1 balanced, 2 quality, 3 ultra performance) for an
+/// DLSS's quality mode (`PerfQualityValue`: 0 performance, 1 balanced, 2 quality, 3 ultra performance, 5 DLAA) for an
 /// upscale from `render` lines to `output` lines, by the modes' own ratios (2/3, 0.58, 1/2, 1/3): 2160 lines from
 /// 1440 are quality, from 1296 or 1253 balanced, from 1080 performance, from 720 ultra performance. Anything from
 /// 0.62 up is quality, as every upscale was before the mode followed the sizes (Series S: 720 lines to 1080).
@@ -1418,6 +1418,8 @@ pub(crate) fn upscale_create_flags() -> Option<u32> {
 pub(crate) fn dlss_mode(render: u32, output: u32) -> i32 {
     let ratio = f64::from(render) / f64::from(output.max(1));
     match ratio {
+        // The whole output drawn: DLAA, DLSS's own mode for it (5), not quality at 1:1.
+        r if r >= 0.99 => 5,
         r if r >= 0.62 => 2,
         r if r >= 0.54 => 1,
         r if r >= 0.42 => 0,
@@ -1455,6 +1457,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
     let mut done = false;
     #[cfg_attr(not(feature = "dlss"), allow(unused_mut))]
     let mut by_dlss = false;
+    let mut by_fsr4 = false;
     with_state!(
         this,
         "a long list call: upscale",
@@ -1493,6 +1496,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 fov: up.fov,
             };
             done = crate::fsr4::record(host.adapter_vendor_id(), &host.device, &list.list, &inputs);
+            by_fsr4 = done;
             // Frame generation's inputs, as for a stretched upscale: the title's depth, motion vectors and jitter.
             if done && crate::fg::collecting() {
                 // SAFETY: a live resource.
@@ -1549,7 +1553,12 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                     if up.render[0] == 0 { scene.Width as u32 } else { up.render[0] },
                     if up.render[1] == 0 { scene.Height } else { up.render[1] },
                 ];
-                crate::host::facts::note_upscale(by_dlss, scene, [out.Width as u32, out.Height]);
+                let by = match (by_dlss, by_fsr4) {
+                    (true, _) => crate::host::facts::Ran::Dlss,
+                    (_, true) => crate::host::facts::Ran::Fsr4,
+                    _ => crate::host::facts::Ran::Stretch,
+                };
+                crate::host::facts::note_upscale(by, scene, [out.Width as u32, out.Height]);
             }
         }
         // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory
@@ -4585,7 +4594,8 @@ mod tests {
         // Series X, 2160 lines out: 1440 quality, 1296 and 1253 balanced, 1080 performance, 720 ultra performance.
         assert_eq!([1440, 1296, 1253, 1252, 1080, 720].map(|lines| dlss_mode(lines, 2160)), [2, 1, 1, 1, 0, 3]);
         // Series S as before: 720 lines to 1080 are quality, and so is anything nearer to the output.
-        assert_eq!([720, 810, 1080].map(|lines| dlss_mode(lines, 1080)), [2, 2, 2]);
+        assert_eq!([720, 810, 1080].map(|lines| dlss_mode(lines, 1080)), [2, 2, 5]);
+        assert_eq!(dlss_mode(1440, 1440), 5, "the whole output drawn: DLAA");
         assert_eq!(dlss_mode(540, 1080), 0);
         assert_eq!(dlss_mode(0, 0), 3);
     }

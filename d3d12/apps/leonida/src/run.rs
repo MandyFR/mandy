@@ -27,28 +27,81 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
-/// Leonida: `LEONIDA_SERIES_S_OUTPUT=1440|2160` (`leonida_loader::series_s_output`): on the Series S profile with
-/// DLSS, the output the loader writes into the title; said either way, and refused without DLSS. After Darner
-/// (TrustNo1/Darner, GPL-3.0-or-later) commits f3080a5, d55c9fd, cb07682 by Jesper-Andersson.
+/// Leonida: `LEONIDA_RESOLUTION=<width>x<height>` (`leonida_loader::resolution`), the title's output size on either
+/// console and with any upscaler, `LEONIDA_SERIES_S_OUTPUT=1440|2160` its older alias; said either way. Unset or `auto`:
+/// the size of the screen the title's window opens on (read here, before the loader writes the size and before the
+/// title makes its window), as the closest size the loader can write (`resolution::for_screen`); `native`: the
+/// console's own. An older output switch set by hand (`LEONIDA_OUTPUT`, `LEONIDA_OUTPUT_1440`, `LEONIDA_OUTPUT_ASPECT`)
+/// keeps its own recipe over auto.
 #[cfg(windows)]
-fn series_s_output(console: Console) {
-    use leonida_loader::series_s_output::{ENV, Plan, ask, plan};
+fn resolution(console: Console) {
+    use leonida_loader::resolution::{AUTO_CAP_ENV, AUTO_ENV, Asked, ENV, Plan, ask, asked_size, for_screen_on, plan, whole_gb};
     let var = |name: &str| std::env::var(name).ok();
     let dlss = cfg!(feature = "dlss") && var("LEONIDA_UPSCALE").as_deref() == Some("dlss");
     let own = var("LEONIDA_OWN_UPSCALER").is_some_and(|v| v != "0");
-    match plan(var(ENV).as_deref(), matches!(console, Console::SeriesS), dlss, own, var("LEONIDA_RENDER_SCALE").as_deref()) {
+    let alias = var(leonida_loader::series_s_output::ENV);
+    let series_s = matches!(console, Console::SeriesS);
+    let screen = leonida_hle::modules::lifecycle::screen_size();
+    // The card the host device will be made on: auto is capped at 1440 lines on 8 GB or less (unknown: no cap).
+    let card_memory = leonida_gpu::chosen_card_memory();
+    // What auto comes to on this PC, for the F1 menu's Auto choice and the mip bias, whatever is asked this start.
+    match screen.map(|s| for_screen_on(s, card_memory)) {
+        Some(((w, h), capped)) => {
+            // SAFETY: set before the title's threads start (as `output_aspect_size` sets its own).
+            unsafe { std::env::set_var(AUTO_ENV, format!("{w}x{h}")) };
+            match card_memory.filter(|_| capped) {
+                // SAFETY: as above.
+                Some(memory) => unsafe { std::env::set_var(AUTO_CAP_ENV, whole_gb(memory).to_string()) },
+                // SAFETY: as above.
+                None => unsafe { std::env::remove_var(AUTO_CAP_ENV) },
+            }
+        }
+        None => {
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var(AUTO_ENV);
+                std::env::remove_var(AUTO_CAP_ENV);
+            }
+        }
+    }
+    let set = |name: &'static str| var(name).filter(|v| !v.trim().is_empty() && v.trim() != "0").map(|_| name);
+    let older = set("LEONIDA_OUTPUT")
+        .or_else(|| set("LEONIDA_OUTPUT_1440"))
+        .or_else(|| set(leonida_loader::output_aspect::ENV));
+    let asked = asked_size(var(ENV).as_deref(), alias.as_deref(), older, screen, card_memory);
+    match &asked {
+        Asked::Auto { size: (w, h), screen: (sw, sh), capped } => {
+            let cap = match card_memory.filter(|_| *capped) {
+                Some(memory) => format!(", capped for a {} GB card", whole_gb(memory)),
+                None => String::new(),
+            };
+            println!("display        your screen {sw}x{sh}: output {w}x{h}{cap} ({ENV} unset or auto; F1 > Output resolution changes it)")
+        }
+        Asked::Older(name) => println!("display        {name} is set: it decides the output, not your screen's size ({ENV} auto)"),
+        Asked::Unset => println!("display        your screen's size was not read: the console's own output ({ENV} auto)"),
+        _ => {}
+    }
+    match plan(&asked, series_s, dlss, own, var("LEONIDA_RENDER_SCALE").as_deref()) {
         Plan::Off => {}
+        Plan::Native((w, h)) => println!("display        {ENV}: {w}x{h} is this console's own output; nothing changed"),
         Plan::Refused(why) => println!("display        {why}"),
         Plan::On(output) => {
-            let (w, h) = output.scene();
+            let scene = match output.scale {
+                Some(scale) => {
+                    let at = |v: u32| (v as f32 * scale).round() as u32;
+                    format!("a {}x{} scene through DLSS", at(output.width), at(output.height))
+                }
+                None => "the render scale asked for, or the game's own".to_owned(),
+            };
             println!(
-                "display        Series S output {}x{} from a {w}x{h} scene through DLSS ({ENV}, experimental)",
-                output.width, output.height
+                "display        output {}x{} on {} from {scene} ({ENV}, experimental)",
+                output.width,
+                output.height,
+                if series_s { "Series S" } else { "Series X" }
             );
-            if output.height > 1440 {
+            if output.larger_budgets {
                 println!(
-                    "display        3840x2160 on Series S: the title gets the Series X render-target pool and heap; one \
-                     run elsewhere peaked at 5.6 GB of video memory, so a card under 10 GB may run short"
+                    "display        Series S above its own scene: the title gets the Series X render-target pool and                      heap; 3840x2160 peaked at 5.6 GB of video memory in one run, so a card under 10 GB may run short"
                 );
             }
             ask(output);
@@ -164,7 +217,9 @@ pub fn run(
     leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Leonida: the Series S profile's output at 1440p or 4K (`LEONIDA_SERIES_S_OUTPUT`, after Darner), decided here
     // where the console and the DLSS build are known, before the loader patches the image. Refused without DLSS.
-    series_s_output(console);
+    // Leonida: the output size (`LEONIDA_RESOLUTION`, or the older `LEONIDA_SERIES_S_OUTPUT` as its alias): it wins
+    // over the older output switches in the loader.
+    resolution(console);
     // Leonida: the Series X output's shape (`LEONIDA_OUTPUT_ASPECT`, after Darner #143), decided the same way; the
     // display mode follows it once the loader has written it, and so does the interface's place in the picture.
     output_aspect(console);
