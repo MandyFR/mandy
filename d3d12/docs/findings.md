@@ -2648,3 +2648,40 @@ and two runs cannot rule a cost under about a millisecond a frame in or out.
   off while Streamline presents or frames are generated instead); the interface is not released after a good start (nothing ends
   the device); and the reads that come before the line are not placed against the call itself, which the log does not time, nor
   is it known which of the title's threads' readings the frame's simulation uses.
+## A smaller budget for the texture pool's empty blocks (2026-12-07, LEONIDA_VRAM_BUDGET_MB)
+
+The texture pool keeps its empty 64 MiB blocks so that the next texture costs a cut of 6 microseconds instead of an
+allocation of 310 (`crates/leonida-gpu/src/pool.rs`, its module doc). How many it keeps is one rule (`pool::spares`):
+64 while the card's memory in use is under 85 % of the budget the system gives the process, else 2. The staging pool's
+empty blocks follow the same limit.
+`LEONIDA_VRAM_BUDGET_MB=<MB>` sets the budget that one rule counts, never above what the system gives; unset or `0`, as
+before. A port of the V540 branch's `211f31aaa7`.
+
+- **On an RX 7900 XTX the rule never bites by itself.** The system gives the process 23,748 MB, and the gate's standard
+  scene used 12,942 MB of them (54 %) near the end of a run (`20261207-001930-taa-base`: `main` `f873ff9be6` with an
+  uncommitted counter of compute dispatches, `-SeriesX -NoDlss -NoFrameGen -NoPrecompile`), the pool at 48 blocks
+  (3,072 MB) holding 2,297 MB of textures.
+- **One A/B run** (`20261207-005100-vram-budget-ab`: `main` `f873ff9be6` plus this change, exe `dc62a3ee9f37ebc1`,
+  `diagnostics,mimalloc`, driver 32.0.32029.2010, the same arguments, `LEONIDA_AB=4,LEONIDA_VRAM_BUDGET_MB` with
+  `LEONIDA_VRAM_BUDGET_MB=12000`; PASS, clean exit, 60.4 s in the world, 2 min 02 s in all). The switch turned by turns
+  inside the run, 4 s a phase. The memory-in-blocks line comes every 5 s, so there is one in most phases, up to four
+  seconds after the phase began, in the state the pool has then:
+
+  | in the world | without the switch | with it, 12,000 MB |
+  |---|---|---|
+  | texture blocks | 3,008 to 3,072 MB (47 to 48 blocks) | 2,368 to 2,432 MB (37 to 38 blocks) |
+  | of them empty, by the census lines | 12 | 2 |
+  | staging blocks | 1,024 MB (16 blocks) in the world's first phase | 640 MB (10 blocks) from the first phase with it, and so it stayed |
+  | the card's memory in use, by the lines that show the pool in each state | 12,508, 12,717, 12,866 MB | 12,074, 12,115, 12,226 MB |
+  | blocks made since the start, after the world's filling | 10 to 11 more in each phase without it, 32 to 41 ms of making | none in a phase with it |
+
+  Before the world (1,850 to 2,769 MB in use, under 85 % of 12,000 MB) the pool grew from 960 to 1,152 MB with the
+  menus' textures and not with the phases: where the card has room even by the smaller budget, the cap changes nothing.
+  In the world the pool kept 12 empty blocks without the switch and 2 with it (the census lines), so each phase with
+  it let 10 empty blocks go (640 MB of the pool's blocks; 434 to 640 MB of the card's memory by the system's own
+  count), and each phase without it made them again, 3.2 to 3.7 ms a block, on the threads that grow the pool.
+- **Frame time: no clear difference** (`tools/d3d12_ab_compare.py phases`: 8 pairs of blocks, 5 left out for a draw
+  jump; median frame time -5.4 +- 4.0 ms by the pairs' mean, -0.6 by their median, 5 of 8 pairs of one sign). No cost of
+  making the blocks again shows in the frame times here.
+- **Not measured**: a card that is short of memory, where the 64 empty blocks are 4 GiB the card has not got (there the
+  cap is what the switch is for); phases longer than 4 s, where the pool is not made again every few seconds.
