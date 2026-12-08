@@ -105,3 +105,9 @@ LEONIDA_WAIT_RESIDENT=0
 # untold on all three. To watch: frames over 100 ms 10 -> 14 on the RTX 5090 (one run). The gates and their sources:
 # d3d12/docs/findings.md, "Held holes: the gates". LEONIDA_HOLES_KEPT=0 turns it off.
 LEONIDA_HOLES_KEPT=all
+
+# Pipeline tags on by default (2026-12-08, OreoFR): every run writes pipeline-tags.txt (keys and four numbers, no
+# shader) in the pipelines cache folder, so the list shipped with a release can be merged from many PCs
+# (d3d12/docs/pipeline-list.md). Nothing changes when the game starts: everything is still precompiled first. The lock
+# is taken once per new key and twice a frame (Enlighted, 4853). LEONIDA_PIPELINE_TAGS=0 turns it off.
+LEONIDA_PIPELINE_TAGS=1
