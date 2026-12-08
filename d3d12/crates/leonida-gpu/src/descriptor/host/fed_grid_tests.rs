@@ -6,21 +6,21 @@ use windows::core::{Interface, s};
 
 use super::*;
 
-const K64: u64 = 64 << 10;
+pub(super) const K64: u64 = 64 << 10;
 /// The fed part's bytes in these tests.
-const PART: u64 = 4 * K64;
+pub(super) const PART: u64 = 4 * K64;
 /// Where the title buffer the views are of lies in the fed part: 4 bytes past a 64 KiB line, which is 8 bytes past a
 /// 12-byte element of the copy (65,540 = 12 * 5,461 + 8) and 4 past an 8-byte one.
 const BASE: u64 = K64 + 4;
 /// The title buffer's bytes.
-const WIDTH: u64 = 4096;
+pub(super) const WIDTH: u64 = 4096;
 /// DXGI formats (`DXGI_FORMAT`): 12-byte and 8-byte elements.
 const R32G32B32_FLOAT: u32 = 6;
 const R32G32_FLOAT: u32 = 16;
 
 /// A placed typed buffer view of the title's: `format`, from element `first`, `count` elements, of the title buffer of
 /// [`WIDTH`] bytes at `base`; a shader view, or an unordered access view.
-fn typed(unordered: bool, base: u64, format: u32, first: u32, count: u32) -> View {
+pub(super) fn typed(unordered: bool, base: u64, format: u32, first: u32, count: u32) -> View {
     let mut resource = [0u32; 14];
     (resource[0], resource[4]) = (1, WIDTH as u32);
     let mut desc = [0u32; 16];
@@ -39,7 +39,7 @@ fn typed(unordered: bool, base: u64, format: u32, first: u32, count: u32) -> Vie
 
 /// `n` CPU descriptor slots of the views' kind, shader visible or not: the heap, the first slot's CPU and GPU handles
 /// (the GPU's 0 if not shader visible) and the step between slots.
-fn slots(visible: bool, n: u32) -> (ID3D12DescriptorHeap, usize, u64, usize) {
+pub(super) fn slots(visible: bool, n: u32) -> (ID3D12DescriptorHeap, usize, u64, usize) {
     let host = host().expect("a host");
     let flags = if visible { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE };
     // SAFETY: plain creation and queries of a live heap.
@@ -61,14 +61,14 @@ fn slots(visible: bool, n: u32) -> (ID3D12DescriptorHeap, usize, u64, usize) {
 }
 
 /// The bytes of the descriptor at CPU handle `at`.
-fn descriptor(at: usize, step: usize) -> Vec<u8> {
+pub(super) fn descriptor(at: usize, step: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; step];
     assert!(crate::host::read_into(at as *const u8, &mut bytes), "the slot's bytes read");
     bytes
 }
 
 /// A buffer shader view of `count` elements of `format` from element `first`, the rest as the title's.
-fn srv(format: DXGI_FORMAT, first: u64, count: u32, flags: D3D12_BUFFER_SRV_FLAGS) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(super) fn srv(format: DXGI_FORMAT, first: u64, count: u32, flags: D3D12_BUFFER_SRV_FLAGS) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -81,7 +81,7 @@ fn srv(format: DXGI_FORMAT, first: u64, count: u32, flags: D3D12_BUFFER_SRV_FLAG
 
 /// Runs the test `name` (its path in the crate) alone in a child process with the event memory on (`on`) or off;
 /// true in the child, which does the work.
-fn alone(name: &str, on: bool) -> bool {
+pub(super) fn alone(name: &str, on: bool) -> bool {
     if crate::shadow::alone::is_child(name) {
         return true;
     }
@@ -315,27 +315,37 @@ fn with_the_event_memory_off_a_typed_view_off_its_element_gets_a_copy_of_its_own
 
 /// A typed view on the grid from a line above the copy's start is checked against that grid's buffer, which ends where
 /// the copy does and so is shorter than the copy's (the line the buffer starts at is past the copy's first): a view that
-/// ends at the copy's end is made on it, one an element longer is refused, not made past the buffer's end (which the host
-/// answers by removing the device, `buffer_view_ok`). The view 3 lines and 4 bytes into the copy (8 bytes past one of
-/// its 12-byte elements) is on an element of the buffer from the line above the copy's start (`LEAD` + 4 bytes into it).
+/// ends at the copy's end is made on it, and one an element longer is cut to it (`elements_inside`, the model's), not
+/// made past the buffer's end (which the host answers by removing the device, `buffer_view_ok`). The view 3 lines and 4
+/// bytes into the copy (8 bytes past one of its 12-byte elements) is on an element of the buffer from the line above
+/// the copy's start (`LEAD` + 4 bytes into it).
 #[test]
-fn a_view_on_a_grid_above_the_copys_start_past_the_copys_end_is_refused() {
-    if !alone("descriptor::host::fed_grid_tests::a_view_on_a_grid_above_the_copys_start_past_the_copys_end_is_refused", true) {
+fn a_view_on_a_grid_above_the_copys_start_past_the_copys_end_is_cut_to_the_grids_buffer() {
+    if !alone("descriptor::host::fed_grid_tests::a_view_on_a_grid_above_the_copys_start_past_the_copys_end_is_cut_to_the_grids_buffer", true) {
         return;
     }
     let Some((start, fed)) = crate::heapfeed::fed_alone(PART, |_| ()) else {
         return; // no host GPU
     };
+    let host = host().expect("a host");
     let base = start + 3 * K64 + 4;
     let (grid, at, bytes) = fed.on_element(base, 12).expect("a buffer on the element's grid");
     let lead = crate::shadow::LEAD;
     assert_eq!((at, bytes), (lead + 4, PART - K64), "the buffer from the line above the copy's start");
     let fits = ((bytes - at) / 12) as u32;
-    let (_heap, cpu, _, step) = slots(false, 2);
-    let made = make(&typed(false, base, R32G32B32_FLOAT, 0, fits), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, None);
+    let (_heap, cpu, _, step) = slots(false, 3);
+    let slot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + i * step };
+    let made = make(&typed(false, base, R32G32B32_FLOAT, 0, fits), slot(0), None);
     assert!(matches!(&made, Some((Some(k), _)) if k.as_raw() == grid.as_raw()), "to the copy's end: made on the grid, {made:?}");
-    let past = make(&typed(false, base, R32G32B32_FLOAT, 0, fits + 1), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + step }, None);
-    assert!(past.is_none(), "past the grid's buffer's end: refused, not {past:?}");
+    let past = make(&typed(false, base, R32G32B32_FLOAT, 0, fits + 1), slot(1), None);
+    assert!(matches!(&past, Some((Some(k), _)) if k.as_raw() == grid.as_raw()), "past it: made on the grid, {past:?}");
+    // SAFETY: a live buffer and a slot of the test's.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(&grid, Some(&srv(DXGI_FORMAT_R32G32B32_FLOAT, at / 12, fits, D3D12_BUFFER_SRV_FLAG_NONE)), slot(2))
+    };
+    assert_eq!(descriptor(slot(0).ptr, step), descriptor(slot(2).ptr, step), "to the copy's end");
+    assert_eq!(descriptor(slot(1).ptr, step), descriptor(slot(2).ptr, step), "past it: cut to the grid's buffer");
 }
 
 /// A raw view off 16 bytes in the fed heap keeps its copy of its own bytes (`view_home`): the fed heap's answer is for

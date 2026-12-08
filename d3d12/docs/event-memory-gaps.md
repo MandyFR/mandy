@@ -1304,8 +1304,8 @@ the same answer, as in the model. It is taken by typed views only (no stride, no
   - Where the heap has raw twins (2^22 views; not the 3090), the twin of a view on the grid is made on the grid's buffer,
     from the 16 bytes at or below the view's first byte (`twin_window`, `settle_twin`, its bias in `TWIN_BIAS`): the model
     has no twins.
-  - The model's clamp of a view's elements to its buffer (`elements_inside`) and its float view of a typeless typed view
-    (`typeless_as_float`) are not ported: a view past its buffer's end is refused (`buffer_view_ok`), as before.
+  - The model's float view of a typeless typed view (`typeless_as_float`) is not ported. Its cut of a view's elements
+    to its buffer (`elements_inside`) is, for every buffer view: see "Buffer views cut to their buffer" below.
   - The model's diagnostics counts at this place are three plain counters here, in every build (`shadow::GRID_VIEWS`),
     printed per frame on the line of views off their copy's elements (`shadow::exact_line`, with the frame line) when one
     is not zero: typed shader views of the fed heap made on the element's grid (counted once made; the model's
@@ -1318,8 +1318,9 @@ the same answer, as in the model. It is taken by typed views only (no stride, no
     (`Shadow::is_shown_by`). The model's `shows` compares with the copy's own buffer only, so with the switch on it
     counts every typed view made on a grid there, a false alarm; ours keeps the count at 0 while the pass and the slots
     agree, as its note says.
-- Device safety: the view is checked against the grid's buffer (`buffer_view_ok`, its width `LEAD` plus the copy's bytes
-  on 64 KiB, less the heap byte the buffer starts at), so it lies inside that buffer, and the buffer inside the copy's
+- Device safety: the view's elements are cut to the grid's buffer (`elements_inside`) and the view is checked against
+  it (`buffer_view_ok`, its width `LEAD` plus the copy's bytes on 64 KiB, less the heap byte the buffer starts at), so it
+  lies inside that buffer, and the buffer inside the copy's
   host heap (the fed part is 0xae0_0000 bytes, a multiple of 64 KiB; a placement past the heap's end would be refused by
   the runtime, `uav_buffer_from` answering none: a null view). The view's first byte is a whole number of elements into
   the grid's buffer (`grid_start`). No aliasing barrier is recorded between the card buffer and a grid's buffer, as in the
@@ -1340,7 +1341,7 @@ the same answer, as in the model. It is taken by typed views only (no stride, no
     slot, a take finds it with the fed heap's copy resolved, and the slot holds the descriptor of a fresh making (it fails
     where the set keeps another buffer than the view is made on);
   - a view on a grid from a line above the copy's start (a buffer shorter than the copy's) that ends at the copy's end is
-    made on it, and one an element longer is refused, not made past the buffer's end;
+    made on it, and one an element longer is cut to it (`elements_inside`), not made past the buffer's end;
   - raw and structured views off 16 bytes keep their copies of their own bytes (they fail where `view_home`'s gate takes
     either), and a structured view left on the fed heap's copy (`LEONIDA_VIEW_BYTES=0`) is null, not made on a grid (red
     before);
@@ -1354,6 +1355,23 @@ the same answer, as in the model. It is taken by typed views only (no stride, no
     in a run, so a grid's buffer can be placed below it (red before: the copy lay at its heap's first byte).
 - Not tested: a translated program's typed read of such a view through a list (the dispatch reads it through a table of
   its own), a host with raw twins (the twin is checked by its descriptor only), and no game run.
+
+## Buffer views cut to their buffer (`leonida-gpu` `descriptor::host`)
+
+- A buffer view whose elements run past the end of the host buffer it is made on (the console lets a view reach past its
+  buffer, the host refuses one) is made with its elements cut to that buffer, as the model's (`elements_inside`, in
+  `buffer_srv` and `buffer_uav`, before `buffer_view_ok`): the elements wholly inside, counted in the view's unit (4
+  bytes for a view made raw). Before, such a view was refused and left null (every read of it zero). A view with no
+  element inside keeps its count and is refused, as before. The host buffer is the copy's, the grid's for a view of the
+  fed heap on the element's grid, or the copy of the view's own bytes (`view_home`, ours alone, whose bytes are the
+  view's: nothing to cut there).
+- It is the model's for every copy, so it is ours with `LEONIDA_EVENT_MEMORY` off too: with the switch off, the one
+  change is that views past their copy's end are made, cut, where they were null.
+- Tests (`descriptor::host::cut_float_tests`): `elements_inside`'s counts (all inside, cut, whole elements only, none
+  inside, more room than a count holds); a typed shader view 16 elements past its copy's end, the switch off, is made
+  with the descriptor of the view cut by hand, and one inside keeps its count; over the fed heap, a typed shader view
+  and a typed unordered view past the copy's end are made cut (all red before: refused, null); on the element's grid,
+  see the section above.
 
 ## Front-end calls wired (storage, pieces, unlock mode, video, budget)
 
