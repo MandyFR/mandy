@@ -367,7 +367,7 @@ impl Publisher {
             self.full = true;
             leonida_gpu::classes::freeze();
             tracing::warn!(
-                "MEMCLASS: {} MiB of table snapshots published, no more: the classes the copy layer reads stay as they were",
+                "MEMCLASS: {} MiB of table snapshots published, no more: the classes the copy layer reads are no longer served, class_of answers nothing",
                 self.bytes >> 20
             );
             return false;

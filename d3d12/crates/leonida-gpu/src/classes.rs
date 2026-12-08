@@ -387,6 +387,8 @@ mod tests {
         assert_eq!(got, [(0x5000, 0x1000)]);
     }
 
+    // This one takes the crate's `HOOK` and `FROZEN` for good: it publishes a hook and freezes the
+    // table, and neither can be undone, so no other test of this crate may expect a virgin state.
     #[test]
     fn a_published_table_answers_a_class_without_counting() {
         assert_eq!(served(None, 0x1000), None, "no table, no answer");
