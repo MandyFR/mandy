@@ -223,7 +223,8 @@ fn chain_from(context: &CONTEXT) -> [u64; DEPTH] {
                 if !goes_on_as_leaf(pc) {
                     break;
                 }
-                ctx.Rip = *(rsp as *const u64);
+                // After a garbage unwind `rsp` may not be 8-byte aligned.
+                ctx.Rip = (rsp as *const u64).read_unaligned();
                 ctx.Rsp = rsp + 8;
             } else {
                 let mut data = std::ptr::null_mut();
@@ -712,6 +713,31 @@ mod tests {
         let chain = chain_at(stub.page as u64 + 4, stack.as_ptr() as u64 + 32, stack.as_ptr() as u64);
         std::hint::black_box(&stack);
         assert_eq!(chain, [stub.page as u64 + 4, 0, 0, 0, 0, 0]);
+    }
+
+    // A leaf function of this module without unwind data, as the title's leaf functions are: `ret`.
+    std::arch::global_asm!(".globl leonida_writers_test_leaf", "leonida_writers_test_leaf:", "ret");
+    unsafe extern "C" {
+        fn leonida_writers_test_leaf();
+    }
+
+    #[test]
+    fn a_leafs_return_address_is_read_on_a_misaligned_stack() {
+        let leaf = leonida_writers_test_leaf as unsafe extern "C" fn() as usize as u64;
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `leaf`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(leaf, &mut image, std::ptr::null_mut()) };
+        assert!(entry.is_null(), "the leaf has no unwind data");
+        // After a garbage unwind (an odd `rbp`) the stack pointer can be on the stack and not 8-byte aligned. One
+        // byte in: the leaf's return address, into a function of ours; then 0.
+        let mut stack = [0u64; 4];
+        let rsp = stack.as_mut_ptr().cast::<u8>().wrapping_add(1);
+        // SAFETY: bytes 1..9 of `stack`.
+        unsafe { rsp.cast::<u64>().write_unaligned(our_function()) };
+        std::hint::black_box(&stack);
+        let chain = chain_at(leaf, rsp as u64, 0);
+        std::hint::black_box(&stack);
+        assert_eq!(chain, [leaf, our_function(), 0, 0, 0, 0]);
     }
 
     #[test]

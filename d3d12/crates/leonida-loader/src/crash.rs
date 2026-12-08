@@ -754,8 +754,8 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             if !goes_on_as_leaf(context.Rip, first) {
                 break;
             }
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
+            // SAFETY: `rsp` is inside this thread's stack; after a garbage unwind it may not be 8-byte aligned.
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
             context.Rsp += 8;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
@@ -1871,5 +1871,46 @@ mod tests {
         assert!(!unsafe { report("first-chance exception", &raw const info, false) });
         drop(outer);
         assert!(Reporting::enter().is_some(), "the report's end lets the next one through");
+    }
+
+    #[test]
+    fn a_report_lets_the_next_report_of_its_thread_through() {
+        // Two exceptions in a row on one thread, neither raised by a report: each is reported.
+        // SAFETY: zeroed EXCEPTION_RECORD and CONTEXT are valid; with `Rsp` 0 the walk stops at the faulting pc.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_BREAKPOINT;
+        // SAFETY: as above.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        let info = EXCEPTION_POINTERS { ExceptionRecord: &raw mut record, ContextRecord: &raw mut context.0 };
+        // SAFETY: valid EXCEPTION_POINTERS built above.
+        assert!(unsafe { report("first-chance exception", &raw const info, false) }, "the first report is made");
+        // SAFETY: as above.
+        assert!(unsafe { report("first-chance exception", &raw const info, false) }, "the second report is made");
+    }
+
+    // A leaf function of this module without unwind data, as the title's leaf functions are: `ret`.
+    std::arch::global_asm!(".globl leonida_crash_test_leaf", "leonida_crash_test_leaf:", "ret");
+    unsafe extern "C" {
+        fn leonida_crash_test_leaf();
+    }
+
+    #[test]
+    fn a_leafs_return_address_is_read_on_a_misaligned_stack() {
+        let leaf = leonida_crash_test_leaf as unsafe extern "C" fn() as usize as u64;
+        assert_eq!(entry_start_at(leaf), None, "the leaf has no unwind data");
+        // After a garbage unwind (an odd `rbp`) the stack pointer can be on the stack and not 8-byte aligned. One
+        // byte in: the leaf's return address, into a function of ours; then 0.
+        let mut stack = [0u64; 4];
+        let rsp = stack.as_mut_ptr().cast::<u8>().wrapping_add(1);
+        // SAFETY: bytes 1..9 of `stack`.
+        unsafe { rsp.cast::<u64>().write_unaligned(our_function()) };
+        std::hint::black_box(&stack);
+        // SAFETY: a zeroed CONTEXT is valid.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rip = leaf;
+        context.0.Rsp = rsp as u64;
+        let frames = unwind(context.0);
+        std::hint::black_box(&stack);
+        assert_eq!(frames, [leaf, our_function()]);
     }
 }
