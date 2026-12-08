@@ -637,5 +637,11 @@
   "Medium": "Medio",
   "High": "Alto",
   "Ultra": "Ultra",
-  "Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), Medium above. Sun shadows never below Medium.": "Auto: desactivado en tarjetas de 8 GB o menos (allí cuesta cerca de una quinta parte de la tasa de fotogramas), Medio por encima. Las sombras del sol nunca por debajo de Medio."
+  "Auto: off on cards with 8 GB or less (it costs about a fifth of the frame rate there), Medium above. Sun shadows never below Medium.": "Auto: desactivado en tarjetas de 8 GB o menos (allí cuesta cerca de una quinta parte de la tasa de fotogramas), Medio por encima. Las sombras del sol nunca por debajo de Medio.",
+  "Save logs for a bug report": "Guardar los registros para un informe de error",
+  "The newest play log, crashes.log and Windows' crash record in one zip, in Downloads": "El registro de juego más reciente, crashes.log y el registro de fallos de Windows en un zip, en Descargas",
+  "Saving the logs ...": "Guardando los registros ...",
+  "Could not save the logs: {error}": "No se pudieron guardar los registros: {error}",
+  "Saved: {path}": "Guardado: {path}",
+  "The logs may name folders of your PC: send this zip privately (a DM), not in a public channel.": "Los registros pueden nombrar carpetas de tu PC: envía este zip en privado (MD), no en un canal público."
 }

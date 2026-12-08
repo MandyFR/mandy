@@ -20,9 +20,13 @@ What the runtime logs of the card (d3d12/crates/leonida-gpu/src), through `traci
 """
 from __future__ import annotations
 
+import calendar
 import os
 import re
+import subprocess
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 
 MAX_LINES = 25
 MAX_LINE = 200
@@ -335,17 +339,215 @@ def shown_args(args: list[str]) -> str:
     return " ".join(words)[:MAX_LINE]
 
 
+# ---------------------------------------------------------------- a crash Windows saw (0xC0000409 and the like)
+
+# A fast fail (0xC0000409, __fastfail / a failed stack cookie) ends the process without running the runtime's crash
+# handler, so neither the play log nor crashes.log says where it died. Windows' own "Application Error" event (event
+# log Application, event id 1000, readable without admin) still names the faulting module, its version, the exception
+# code and the offset in that module. Read as XML: its Data names (AppName, ModuleName, ...) are the same in every
+# Windows language, where the text form's labels are translated.
+APP_ERROR_QUERY = "*[System[Provider[@Name='Application Error'] and (EventID=1000)]]"
+RUNTIME_EXES = ("leonida.exe", "gta6rt.exe")      # d3d12/target/<build>/leonida.exe, and the Vulkan runtime's
+CRASH_WINDOW = 24 * 3600                          # an event older than this and than the newest log is not this one
+_EVENT_NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+_MODULE = re.compile(r"[\w.+ -]{1,64}")
+_VERSION = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){0,3}")
+_HEX = re.compile(r"(?:0x)?([0-9A-Fa-f]{1,16})")
+
+
+def read_app_error_events(count: int = 30, run=subprocess.run) -> str:
+    """The newest `count` Application Error events (id 1000) as wevtutil's XML, "" when they cannot be read (not
+    Windows, wevtutil missing or refused)."""
+    try:
+        done = run(["wevtutil", "qe", "Application", "/q:" + APP_ERROR_QUERY, f"/c:{count}", "/rd:true", "/f:xml"],
+                   capture_output=True, timeout=20,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if done.returncode != 0:
+        return ""
+    return done.stdout.decode("utf-8", errors="replace") if isinstance(done.stdout, bytes) else str(done.stdout)
+
+
+def _event_time(text: str) -> float | None:
+    """TimeCreated's SystemTime (UTC, 2026-12-08T19:01:45.4836579Z) as a Unix time."""
+    m = re.match(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})", text or "")
+    if not m:
+        return None
+    try:
+        return float(calendar.timegm(time.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M:%S")))
+    except (ValueError, OverflowError):
+        return None
+
+
+def parse_app_error_events(xml_text: str) -> list[dict]:
+    """Every event of wevtutil's XML output (one <Event> after another, no root): its EventData fields by name
+    (AppName, ModuleName, ModuleVersion, ExceptionCode, FaultingOffset, ...) and "time", the Unix time it was logged
+    (None when it does not say). An event that does not parse is skipped."""
+    events = []
+    for chunk in re.findall(r"<Event[ >].*?</Event>", xml_text or "", re.DOTALL):
+        try:
+            root = ET.fromstring(chunk)
+        except ET.ParseError:
+            continue
+        fields: dict = {}
+        for data in root.iter(_EVENT_NS + "Data"):
+            name = data.get("Name")
+            if name:
+                fields[name] = (data.text or "").strip()
+        created = root.find(f"{_EVENT_NS}System/{_EVENT_NS}TimeCreated")
+        fields["time"] = _event_time(created.get("SystemTime", "") if created is not None else "")
+        record = root.find(f"{_EVENT_NS}System/{_EVENT_NS}EventRecordID")
+        fields["record"] = (record.text or "").strip() if record is not None else ""
+        events.append(fields)
+    return events
+
+
+def runtime_crashes(events: list[dict], exes=RUNTIME_EXES) -> list[dict]:
+    """The events whose faulting application is one of `exes` (case does not matter), newest first."""
+    names = {e.lower() for e in exes}
+    mine = [e for e in events if e.get("AppName", "").strip().lower() in names]
+    return sorted(mine, key=lambda e: e.get("time") or 0.0, reverse=True)
+
+
+def recent_crash(events: list[dict], since: float | None = None, now: float | None = None) -> dict | None:
+    """The newest runtime crash (runtime_crashes) logged after `since` (when the newest play log started) or within
+    CRASH_WINDOW of `now`, None otherwise."""
+    now = time.time() if now is None else now
+    floor = now - CRASH_WINDOW if since is None else min(since, now - CRASH_WINDOW)
+    for event in runtime_crashes(events):
+        if event.get("time") is not None and event["time"] >= floor:
+            return event
+    return None
+
+
+def _hex(value: str) -> str:
+    m = _HEX.fullmatch((value or "").strip())
+    return "0x" + m.group(1).lower() if m else "?"
+
+
+def crash_line(event: dict) -> str:
+    """The block's line on a crash: "Last crash: <module> <version>, code 0x..., offset 0x..., <local time>". The
+    module's name and version only when they look like a file name and a version (anything else is <removed>)."""
+    module = event.get("ModuleName", "").strip()
+    module = module if _MODULE.fullmatch(module) and not HOME_FOLDER.search(module) else REMOVED
+    version = event.get("ModuleVersion", "").strip()
+    shown = module + (" " + version if _VERSION.fullmatch(version) else "")
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event["time"])) if event.get("time") else "time unknown"
+    return (f"Last crash: {shown}, code {_hex(event.get('ExceptionCode', ''))}, "
+            f"offset {_hex(event.get('FaultingOffset', ''))}, {when}")[:MAX_LINE]
+
+
+def event_text(events: list[dict]) -> str:
+    """The zip's application-error.txt: every field of each event as "Name: value", newest first."""
+    out = []
+    for i, event in enumerate(events):
+        when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(event["time"])) if event.get("time") else "unknown"
+        out.append(f"Event {i + 1} (Application Error, id 1000), logged {when}")
+        out += [f"  {k}: {v}" for k, v in event.items() if k not in ("time",)]
+        out.append("")
+    return "\n".join(out)
+
+
+def newest_crashes_log(data_dirs) -> str | None:
+    """The newest <data>/<title id>/crashes.log (d3d12/apps/leonida/src/run.rs crash_log_file: beside the title's temp
+    folder) of the data folders `data_dirs`, None without one."""
+    best, stamp = None, -1.0
+    for data in data_dirs:
+        try:
+            names = os.listdir(data)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(data, name, "crashes.log")
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) > stamp:
+                    best, stamp = path, os.path.getmtime(path)
+            except OSError:
+                continue
+    return best
+
+
+def log_started(path: str | None) -> float | None:
+    """When the start a play log is of began: the time a launcher log's name holds (launch_started), else the file's
+    creation time on Windows (its change time elsewhere); None without a log."""
+    if not path:
+        return None
+    started = launch_started(path)
+    if started is not None:
+        return started
+    try:
+        return os.path.getctime(path)
+    except OSError:
+        return None
+
+
+def count_lines(path: str | None) -> int | None:
+    """The number of lines of a file, None when it cannot be read."""
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+
+
+# ---------------------------------------------------------------- the zip for a bug report
+
+ZIP_INFO = "info.txt"
+ZIP_CRASHES = "crashes.log"
+ZIP_EVENTS = "application-error.txt"
+
+
+def bug_pack_name(now: float | None = None) -> str:
+    """mandy-bug-report-<YYYYMMDD>-<HHMMSS>.zip, in local time."""
+    return time.strftime("mandy-bug-report-%Y%m%d-%H%M%S.zip", time.localtime(time.time() if now is None else now))
+
+
+def write_bug_pack(folder: str, info: str, play_log: str | None, crashes: str | None, events: str,
+                   now: float | None = None) -> str:
+    """One zip in `folder` with only: info.txt (the copied info), the play log under its own name, crashes.log when
+    there is one, and application-error.txt when `events` has text. The logs are copied byte for byte. Its path."""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, bug_pack_name(now))
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr(ZIP_INFO, info.replace("\r\n", "\n").encode("utf-8"))
+        for source, name in ((play_log, os.path.basename(play_log or "")), (crashes, ZIP_CRASHES)):
+            if source and os.path.isfile(source):
+                try:
+                    z.write(source, name)
+                except OSError:
+                    pass
+        if events.strip():
+            z.writestr(ZIP_EVENTS, events.replace("\r\n", "\n").encode("utf-8"))
+    return path
+
+
+def bug_pack_folder(home: str | None = None) -> str:
+    """Where the zip goes: the user's Downloads folder, else the Desktop, else the home folder."""
+    home = home or os.path.expanduser("~")
+    for name in ("Downloads", "Desktop"):
+        if os.path.isdir(os.path.join(home, name)):
+            return os.path.join(home, name)
+    return home
+
+
 # ---------------------------------------------------------------- the block
 
 def build_report(version: str, system: str, console: str, args: list[str], variables: dict, log_head: str | None,
                  log_tail: str | None, driver: str | None = None, nvidia: bool = True, branch: str = "",
-                 beta: str | None = None, launch: str | None = None) -> str:
+                 beta: str | None = None, launch: str | None = None, crash: str | None = None,
+                 crash_log: int | None = None) -> str:
     """The block, at most MAX_LINES lines. `version`: leonida_version(); `system`: Windows' name and build; `console`:
     the profile the next PLAY runs; `args`: the switches PLAY passes; `variables`: the LEONIDA_* values in effect;
     `log_head` and `log_tail`: the ends of the newest play log, None when there is none. `driver` is only for a caller
     that has it from elsewhere; otherwise it is the log's (#3325). `nvidia`: the start's card is an NVIDIA one.
     `branch`: the copy's branch; `beta`: on the beta copy, BETA.md's build line ("" without one), None on main.
-    `launch`: how the last start ended, from the launcher's log (launch_result), None without one."""
+    `launch`: how the last start ended, from the launcher's log (launch_result), None without one. `crash`: crash_line
+    of Windows' newest event of the runtime (recent_crash), None without one; `crash_log`: the lines of crashes.log,
+    None when there is none."""
     gpu = gpu_from_log((log_head or "") + "\n" + (log_tail or ""))
     driver = driver or gpu["driver"]
     options = describe_options(args, nvidia)
@@ -370,6 +572,8 @@ def build_report(version: str, system: str, console: str, args: list[str], varia
         "Options: " + (shown_args(args) or "(defaults)"),
         "Variables: " + ("; ".join(shown)[:MAX_LINE] if shown else "(none)"),
         *([f"Last start: {launch[:MAX_LINE]}"] if launch else []),
+        *([crash] if crash else []),
+        *([f"Crash log: crashes.log present ({crash_log} lines)"] if crash_log is not None else []),
     ]
     if log_head is None and log_tail is None:
         tail = ["Last errors: no play log found (start the game with PLAY, or use Run in diagnostic mode)"]

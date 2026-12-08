@@ -13,7 +13,10 @@ its commit), plus the build below.
 
 ## This build
 
-- Built on 2026-12-04 from `main` at `528614662`.
+- Built on 2026-12-08 from `beta2` at `5160693e93`: beta2 (the memory work, with the vehicle spawn wait) promoted into beta by a commit that keeps both histories and takes beta2's tree (`a19b0801ed`).
+- Updated on 2026-12-08: held holes (`LEONIDA_HOLES_KEPT=all`) and pipeline tags (`LEONIDA_PIPELINE_TAGS=1`) on by default (`334d7a6f2e`).
+- Updated on 2026-12-08: NVIDIA's shader heap raised at every NVIDIA start, with or without ray tracing (#3637, `0a4d031100`).
+- The lines below are the beta of 2026-12-04, kept as its history.
 - Updated on 2026-12-04: #3420 (LDS exact-first, enlighted) added on top at OreoFR's request, before its in-game run on the RTX 3090.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
 - Updated on 2026-12-04: #3415 and #3416 added on top (no rebuild).
