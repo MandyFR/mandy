@@ -320,6 +320,9 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) class: CopyClass,
     pub(crate) to: &'a ID3D12Resource,
     pub(crate) from: &'a ID3D12Resource,
+    /// `from` is an upload arena (`crate::staging`), not a buffer of the copy's own: a copy of the fed heap out of one
+    /// can go as a row of the scatter (`crate::copy_queue`, `LEONIDA_HEAP_SCATTER`).
+    pub(crate) arena: bool,
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
