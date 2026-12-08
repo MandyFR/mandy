@@ -17,12 +17,15 @@ its commit), plus the build below.
 - Updated on 2026-12-08: held holes (`LEONIDA_HOLES_KEPT=all`) and pipeline tags (`LEONIDA_PIPELINE_TAGS=1`) on by default (`334d7a6f2e`).
 - Updated on 2026-12-08: NVIDIA's shader heap raised at every NVIDIA start, with or without ray tracing (#3637, `0a4d031100`).
 - Updated on 2026-12-08: `main` at `1862db42e` merged in (XCL credited for the console instruction decoder; docs only).
-- Updated on 2026-12-08: 15 pull requests added on top: #3565, #3574, #3576, #3594, #3601, #3604, #3605, #3606,
-  #3607, #3612, #3618, #3623, #3633, #3644, #3657. Tools, tests and documentation first; of the runtime changes,
+- Updated on 2026-12-08: 15 pull requests added on top: #3565, #3574, #3576, #3594, #3601, #3604, #3605, #3606,  #3607, #3612, #3618, #3623, #3633, #3644, #3657. Tools, tests and documentation first; of the runtime changes,
   #3618 is off unless a folder is given, #3623 is opt-in in the code and turned on here by `beta-defaults.txt`,
   #3612's shape cache is on by default (`LEONIDA_SHAPE_CACHE=0` turns it off) and #3644 is a fix, as the table says.
   #3634 (PSO release) is left out: it conflicts in code with #3618 in
   `pipeline.rs` (both move the shader's host code), and comes in once one is fitted onto the other.
+- **Expect one long first start after this update.** #3618 adds files to the shader translator, so its fingerprint
+  changed: the cached translations no longer count, and the first start translates every shader again and builds their
+  pipelines once more (about an hour on some PCs, minutes on others). It is expected, it happens once, and it stays
+  valid afterwards. Going back to the beta of before this update and forward again pays it again.
 - The lines below are the beta of 2026-12-04, kept as its history.
 - Updated on 2026-12-04: #3420 (LDS exact-first, enlighted) added on top at OreoFR's request, before its in-game run on the RTX 3090.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
